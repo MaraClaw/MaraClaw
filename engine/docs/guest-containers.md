@@ -89,6 +89,8 @@ Use the engine's **Stop**, then **Start**, to pick up missing variables without
 changing the image. Docker cannot change a created container's environment.
 If a stopped guest is missing a managed key and has the expected writable host state
 bind, the engine recreates it with the current environment and reuses that directory.
+An environment-only recreation does not restore files from storage, so it keeps local
+edits and still applies the saved MCP configuration. Quota recovery remains unchanged.
 Values that changed, variables that were removed, and image-only defaults do not trigger
 replacement. Files outside the mounted state directory are not carried over. A running
 guest is never replaced by Start, and a Docker restart outside the engine does not apply
