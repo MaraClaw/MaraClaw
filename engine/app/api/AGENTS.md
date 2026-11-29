@@ -36,6 +36,8 @@ Flat FastAPI routers. Most export `router` and are mounted from `app/main.py`.
 
 ## Dependencies
 
+- Multipart uploads set FastAPI's `max_body_size` on the POST (file ceiling plus 64 KiB of framing). Use `MultipartBodyRoute` so the framework checks the entire body, including chunked uploads, before form parsing can spool it or a dependency runs. Accepted bodies are buffered in memory up to the route ceiling; keep each handler's exact file checks. Do not set an app-wide or router-wide body default.
+
 - Users: `current_user: UserRecord = Depends(get_current_user)` - not `User`.
 - Admin: `get_current_admin` / `require_role(...)` (both inherit `must_change_password` gate from `get_current_user`).
 - Agents: `await check_agent_access(current_user, agent_id)`; no discarded DB argument is accepted.
