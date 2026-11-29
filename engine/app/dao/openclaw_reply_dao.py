@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import ClassVar, final
 from uuid import NIL, UUID, uuid5
 
@@ -14,6 +14,7 @@ from app.services.openclaw_transcript import ReplyMedia, TranscriptReply
 
 AGENT_PAGE = 20
 RECEIPT_PAGE = 20
+PENDING_FROM = "chat_messages m JOIN openclaw_reply_receipts r ON r.message_id = m.id WHERE r.publish_pending"
 
 
 @final
@@ -153,23 +154,48 @@ class OpenClawReplyDAO(BaseDAO[OpenClawReplyBinding]):
                 )
             return ChatMessageRecord.from_row(row) if row is not None else None
 
-    async def pending_publications_many(self, binding_ids: Sequence[UUID]) -> dict[UUID, tuple[ChatMessageRecord, ...]]:
+    async def pending_publications_many(
+        self, binding_ids: Sequence[UUID], skip: Collection[UUID] = ()
+    ) -> dict[UUID, tuple[ChatMessageRecord, ...]]:
+        """The oldest ``RECEIPT_PAGE`` pending replies per binding, counted after ``skip`` is left out."""
         async with self.session() as db:
             rows = await db.fetchall(
                 "SELECT * FROM (SELECT m.*, r.binding_id, row_number() OVER "
                 "(PARTITION BY r.binding_id ORDER BY m.created_at, m.id) AS receipt_rank "
-                "FROM chat_messages m JOIN openclaw_reply_receipts r ON r.message_id = m.id "
-                "WHERE r.binding_id = ANY(%(ids)s) AND r.publish_pending) ranked "
+                f"FROM {PENDING_FROM} AND r.binding_id = ANY(%(ids)s) AND r.message_id <> ALL(%(skip)s::uuid[])) ranked "
                 "WHERE receipt_rank <= %(limit)s ORDER BY binding_id, created_at, id",
-                {"ids": list(binding_ids), "limit": RECEIPT_PAGE},
+                {"ids": list(binding_ids), "skip": list(skip), "limit": RECEIPT_PAGE},
             )
         grouped: dict[UUID, list[ChatMessageRecord]] = {}
         for row in rows:
             grouped.setdefault(uuid_from_row(row["binding_id"]), []).append(ChatMessageRecord.from_row(row))
         return {binding_id: tuple(messages) for binding_id, messages in grouped.items()}
 
-    async def pending_publications(self, binding_id: UUID) -> tuple[ChatMessageRecord, ...]:
-        return (await self.pending_publications_many((binding_id,))).get(binding_id, ())
+    async def pending_publications(
+        self, binding_id: UUID, skip: Collection[UUID] = ()
+    ) -> tuple[ChatMessageRecord, ...]:
+        return (await self.pending_publications_many((binding_id,), skip)).get(binding_id, ())
+
+    async def pending_publication(self, binding_id: UUID, message_id: UUID) -> ChatMessageRecord | None:
+        """This reply if it is still pending, wherever it sits in the binding's queue."""
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"SELECT m.* FROM {PENDING_FROM} AND r.binding_id = %(binding)s AND r.message_id = %(message)s",
+                {"binding": binding_id, "message": message_id},
+            )
+        return ChatMessageRecord.from_row(row) if row is not None else None
+
+    async def pending_message_ids(
+        self, binding_ids: Collection[UUID], message_ids: Collection[UUID]
+    ) -> frozenset[UUID]:
+        """Which of ``message_ids`` are pending on ``binding_ids``; a page limit never hides one."""
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT r.message_id FROM {PENDING_FROM} AND r.binding_id = ANY(%(bindings)s) "
+                "AND r.message_id = ANY(%(messages)s)",
+                {"bindings": list(binding_ids), "messages": list(message_ids)},
+            )
+        return frozenset(uuid_from_row(row["message_id"]) for row in rows)
 
     async def checkpoint(self, binding_id: UUID, cursor: dict[str, int]) -> None:
         async with self.session() as db:

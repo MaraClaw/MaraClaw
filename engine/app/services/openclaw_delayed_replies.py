@@ -31,11 +31,13 @@ from app.services.openclaw_transcript import (
     recover_media,
 )
 from app.services.quota_guard import AgentExpired
+from app.services.realtime_runtime.contracts import RoutingOutcome
 from app.services.response_identity import ResponseGuard, response_guard
 
 SWEEP_BUDGET = 2.0
 BACKSTOP = 60.0
 PROGRESS_BUDGET_SECONDS: Final = 300.0
+MAX_PUBLISH_ATTEMPTS: Final = 5
 
 
 async def _record_page(
@@ -70,18 +72,21 @@ async def _record_page(
     return tuple(inserted)
 
 
-async def _publish(binding: OpenClawReplyBinding, message: ChatMessageRecord) -> None:
+async def _publish(binding: OpenClawReplyBinding, message_id: UUID) -> bool:
+    """Send one pending reply; True when a retryable drop keeps it pending for a later attempt.
+
+    Each attempt authorizes, re-reads this exact receipt, sends and clears in one locked transaction, so a clear or
+    transfer committed since the last attempt suppresses the send. A raised send counts as a failed publication.
+    """
     from app.api.websocket import manager
 
     async with connection_ctx() as db:
         agent = await _authorized(binding)
         if agent is None:
-            return
-        pending = await openclaw_reply_dao.pending_publications(binding.id)
-        current_message = next((row for row in pending if row.id == message.id), None)
-        if current_message is None:
-            return
-        message = current_message
+            return False
+        message = await openclaw_reply_dao.pending_publication(binding.id, message_id)
+        if message is None:
+            return False
         event: dict[str, object] = {
             "type": ChatEventType.DONE,
             "role": "assistant",
@@ -92,18 +97,27 @@ async def _publish(binding: OpenClawReplyBinding, message: ChatMessageRecord) ->
         }
         if bool(message.attachments):
             event["attachments"] = [ref.as_dict() for ref in message.attachments]
-        await manager.send_to_session(
-            str(agent.id),
-            str(binding.session_id),
-            event,
-            user_id=str(binding.user_id),
-            send_timeout=1.0,
-        )
+        try:
+            outcome = await manager.send_to_session(
+                str(agent.id),
+                str(binding.session_id),
+                event,
+                user_id=str(binding.user_id),
+                send_timeout=1.0,
+            )
+        except DbError, PsycopgError:
+            raise
+        except Exception as error:  # a raised send is a failed publication, as in publish_chunk; cancellation passes
+            logger.warning("[OpenClaw] reply send raised agent={} error={}", binding.agent_id, type(error).__name__)
+            outcome = RoutingOutcome(publication_failed=True)
+        if outcome.retryable_drop:
+            return True
         await db.execute(
             "UPDATE openclaw_reply_receipts SET publish_pending = FALSE WHERE binding_id = %(binding)s "
             "AND message_id = %(message)s",
             {"binding": binding.id, "message": message.id},
         )
+        return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,7 +137,8 @@ def _by_agent(bindings: tuple[OpenClawReplyBinding, ...]) -> list[list[OpenClawR
 
 @final
 class DelayedReplyRecovery:
-    """Hint state lives on the instance: a restart or a new instance re-reads every binding once."""
+    """Hint and publish-attempt state live on the instance: a restart or a new instance re-reads every binding once
+    and gives every pending receipt a fresh ``MAX_PUBLISH_ATTEMPTS``."""
 
     def __init__(
         self,
@@ -138,6 +153,7 @@ class DelayedReplyRecovery:
         self._clock = clock
         self._idle: dict[UUID, _Idle] = {}
         self._lap: set[UUID] = set()
+        self._attempts: dict[tuple[UUID, UUID], int] = {}
         self.database_failed: bool = False
 
     async def scan_once(self) -> int:
@@ -154,7 +170,7 @@ class DelayedReplyRecovery:
             groups = _by_agent(bindings)
             ids = [binding.id for binding in bindings]
             media = await openclaw_reply_dao.pending_media_many(ids)
-            publications = await openclaw_reply_dao.pending_publications_many(ids)
+            publications = await openclaw_reply_dao.pending_publications_many(ids, self._exhausted())
             self._lap.update(ids)
             for index, group in enumerate(groups):
                 count += await self._scan_agent(group, media, publications)
@@ -165,7 +181,29 @@ class DelayedReplyRecovery:
                 self._after = None
                 self._idle = {key: value for key, value in self._idle.items() if key in self._lap}
                 self._lap.clear()
+                await self._forget_settled()
                 return count
+
+    async def _deliver(self, binding: OpenClawReplyBinding, message: ChatMessageRecord) -> None:
+        """Publish once; a retryable drop keeps the receipt pending and counts toward this instance's cap."""
+        if not await _publish(binding, message.id):
+            return
+        key = (binding.id, message.id)
+        self._attempts[key] = attempts = self._attempts.get(key, 0) + 1
+        if attempts == MAX_PUBLISH_ATTEMPTS:
+            logger.warning("[OpenClaw] reply retries exhausted agent={} message={}", binding.agent_id, message.id)
+
+    def _exhausted(self) -> list[UUID]:
+        """Receipts out of attempts: left out of every pending query, so they cannot fill its page."""
+        return [message for (_, message), tries in self._attempts.items() if tries >= MAX_PUBLISH_ATTEMPTS]
+
+    async def _forget_settled(self) -> None:
+        """Drop the counts of receipts no longer pending, judged by the table and not by the limited page."""
+        if self._attempts:
+            pending = await openclaw_reply_dao.pending_message_ids(
+                {binding for binding, _ in self._attempts}, {message for _, message in self._attempts}
+            )
+            self._attempts = {key: tries for key, tries in self._attempts.items() if key[1] in pending}
 
     def _stale(self, binding_id: UUID, hint: TranscriptHint, now: float) -> bool:
         idle = self._idle.get(binding_id)
@@ -204,9 +242,11 @@ class DelayedReplyRecovery:
                     messages = await _record_page(binding, page, root)
                     count += len(messages)
                     if messages:
-                        pending = await openclaw_reply_dao.pending_publications(binding.id)
+                        for message in messages:
+                            self._attempts.pop((binding.id, message.id), None)
+                        pending = await openclaw_reply_dao.pending_publications(binding.id, self._exhausted())
                 for message in pending:
-                    await _publish(binding, message)
+                    await self._deliver(binding, message)
                 if not page:
                     self._idle[binding.id] = _Idle(source.hint, now)
             except AgentExpired:
