@@ -1,4 +1,3 @@
-import anyio
 from fastapi import HTTPException
 
 from app.dao.gateway_message_dao import gateway_message_dao
@@ -7,19 +6,23 @@ from app.db.session import connection_ctx
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
 from app.services.openclaw_gateway_delivery import RecordedReport, adopt_recovered_report
-from app.services.openclaw_recovered_inputs import successful_recovery
+from app.services.openclaw_guest_reads import GuestReads
 from app.services.openclaw_reply_authorization import authorize_reply_binding
 from app.services.openclaw_turns import runtime_session_key
 
 
-async def settle_recovered_report(agent: AgentRecord, claimed: GatewayMessageRecord) -> RecordedReport | None:
-    from app.services.agent_manager import agent_manager
+async def settle_recovered_report(
+    agent: AgentRecord, claimed: GatewayMessageRecord, reads: GuestReads | None = None
+) -> RecordedReport | None:
+    """Adopt the published successful reply of one delivered turn, from the guest witness in ``reads``.
 
+    Raises ``GuestReadError`` when the transcript cannot be read. Without a lap's ``reads``, only this turn is read.
+    """
     if claimed.reply_binding_id is None or claimed.delivered_at is None:
         return None
-    witness = await anyio.to_thread.run_sync(
-        successful_recovery, agent_manager._agent_dir(agent.id), runtime_session_key(claimed), claimed.id
-    )
+    if reads is None:
+        reads = GuestReads([(agent, claimed)])
+    witness = await reads.recovery(agent, claimed)
     if witness is None:
         return None
     binding = await openclaw_reply_dao.get(claimed.reply_binding_id)

@@ -11,7 +11,12 @@ from app.config import get_settings
 from app.db.session import get_connection
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
-from app.services import openclaw_dispatch_reconciler as module, openclaw_routing as routing
+from app.services import (
+    openclaw_dispatch_reconciler as module,
+    openclaw_guest_reads as guest_reads,
+    openclaw_routing as routing,
+)
+from app.services.openclaw_guest_reads import GuestReads
 from app.services.openclaw_native_capacity import native_capacity
 from worker_progress_fixtures import WorkerHTTP, worker_http
 
@@ -301,7 +306,7 @@ async def test_dispatch_suspended_dependency_keeps_delivered_input_and_recovers_
     monkeypatch.setattr(module.gateway_message_dao, "pending_dispatch_page", pending)
     monkeypatch.setattr(module.gateway_message_dao, "delivered_dispatch_page", delivered_page)
     monkeypatch.setattr(module.agent_dao, "get_many", agents)
-    monkeypatch.setattr(module, "_interrupted", evidence)
+    monkeypatch.setattr(GuestReads, "interrupted", evidence)
     monkeypatch.setattr(module.delivery, "settle_native_report", settle)
     monkeypatch.setattr(module.delivery, "publish_report", publish)
     wake = Mock()
@@ -326,7 +331,7 @@ async def test_dispatch_suspended_dependency_keeps_delivered_input_and_recovers_
 
 
 @pytest.mark.parametrize("error", [OSError, sqlite3.OperationalError])
-async def test_dispatch_unreadable_guest_evidence_is_a_failed_scan_without_replay(
+async def test_dispatch_unreadable_guest_evidence_leaves_the_turn_delivered_and_the_loop_beating(
     monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP, error: type[Exception]
 ) -> None:
     agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
@@ -343,12 +348,15 @@ async def test_dispatch_unreadable_guest_evidence_is_a_failed_scan_without_repla
     monkeypatch.setattr(module.gateway_message_dao, "pending_dispatch_page", AsyncMock(return_value=([], None)))
     monkeypatch.setattr(module.gateway_message_dao, "delivered_dispatch_page", delivered_page)
     monkeypatch.setattr(module.agent_dao, "get_many", AsyncMock(return_value=[agent]))
-    read = Mock(side_effect=error("private guest read failure"))
     settle = AsyncMock()
+    release = AsyncMock()
     wake = Mock()
-    monkeypatch.setattr(module, "interrupted_before_consumption", read)
+    warning = Mock()
+    monkeypatch.setattr(guest_reads, "open_transcript", Mock(side_effect=error("private guest read failure")))
     monkeypatch.setattr(module.delivery, "settle_native_report", settle)
+    monkeypatch.setattr(module.gateway_message_dao, "release_delivery", release)
     monkeypatch.setattr(module, "wake_shared_lane", wake)
+    monkeypatch.setattr(module.logger, "warning", warning)
     monkeypatch.setattr(module.anyio, "sleep", worker_http.pacing.wait)
     worker_http.runtime.tasks.start(
         "dispatch", module.openclaw_dispatch_reconciler_loop(), requirement="loop", progress_budget_seconds=300
@@ -356,13 +364,12 @@ async def test_dispatch_unreadable_guest_evidence_is_a_failed_scan_without_repla
     await worker_http.pacing.paused()
     for _ in range(4):
         await worker_http.pacing.step()
-    await worker_http.ready(expected=False)
+        await worker_http.ready(expected=True)
     assert delivered.status == "delivered"
     settle.assert_not_awaited()
+    release.assert_not_awaited()
     wake.assert_not_called()
-    read.side_effect, read.return_value = None, False
-    await worker_http.pacing.step()
-    await worker_http.ready(expected=True)
-    assert delivered.status == "delivered"
-    settle.assert_not_awaited()
-    wake.assert_not_called()
+    logged = [call.args for call in warning.call_args_list]
+    assert logged
+    assert all(line.endswith("code=guest_read_failed") and ids == [agent.id, delivered.id] for line, *ids in logged)
+    assert not any("private" in str(arg) for args in logged for arg in args)

@@ -6,9 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from app.services.openclaw_recovered_inputs import successful_recovery
+from app.services.openclaw_guest_reads import GuestReadError, Turn, read_turns
+from app.services.openclaw_recovered_inputs import SuccessfulRecovery
 from test_openclaw_delayed_replies import append
 from test_openclaw_interrupted_inputs import KEY, MESSAGE, open_guest, seed, tombstone
+
+
+def successful_recovery(root: Path) -> SuccessfulRecovery | GuestReadError | None:
+    return read_turns(root, [Turn(KEY, MESSAGE)])[MESSAGE].recovery
 
 
 @pytest.fixture
@@ -43,9 +48,9 @@ def test_exact_successful_witness_reads_live_wal_without_pending_input_or_cursor
         db.commit()
     assert (tmp_path / "agents/main/agent/openclaw-agent.sqlite-wal").stat().st_size > 0
 
-    witness = successful_recovery(tmp_path, KEY, MESSAGE)
+    witness = successful_recovery(tmp_path)
 
-    assert witness is not None
+    assert isinstance(witness, SuccessfulRecovery)
     assert (witness.source_run_id, witness.session_key, witness.transcript_run_id, witness.event_id) == (
         MESSAGE,
         KEY,
@@ -148,8 +153,16 @@ def test_incomplete_ambiguous_or_malformed_success_evidence_is_refused(
     )
     db.commit()
 
-    assert successful_recovery(tmp_path, KEY, MESSAGE) is None
+    assert successful_recovery(tmp_path) is None
 
 
 def test_missing_guest_database_is_not_success_evidence(tmp_path: Path) -> None:
-    assert successful_recovery(tmp_path / "absent", KEY, MESSAGE) is None
+    assert successful_recovery(tmp_path / "absent") is None
+
+
+def test_unreadable_guest_database_is_not_a_witness_either_way(tmp_path: Path) -> None:
+    database = tmp_path / "agents/main/agent/openclaw-agent.sqlite"
+    database.parent.mkdir(parents=True)
+    database.write_bytes(b"this is not a SQLite database" * 100)
+
+    assert isinstance(successful_recovery(tmp_path), GuestReadError)
