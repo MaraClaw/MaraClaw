@@ -244,6 +244,7 @@ async def _reconcile(
     frozen = await frozen_paths(agent_dir, sides, paths)
     actions = plan(sides, paths, frozen, now_ns)
     report.frozen = len(frozen)
+    report.refused = sum(1 for rel in frozen if sides.refused(rel))
     for rel, reason in frozen.items():
         logger.debug(f"Workspace mirror froze {rel} of agent {agent_id}: {reason}")
     base_count = sum(1 for entry in sides.manifest.values() if entry.generation == generation)

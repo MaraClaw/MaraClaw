@@ -51,15 +51,16 @@ def object_failure(exc: BaseException) -> ObjectFailure | None:
     """How a failure of one object lasts, or None when it may be about more than that object.
 
     A key the provider will not serve or that is no managed key keeps failing until something changes; a conditional
-    write that kept racing is worth another try next time. A failed delete is per-object only while the provider
-    named no code: a code such as ``AccessDenied`` or ``InternalError`` may hold for every key.
+    write that kept racing is worth another try next time. A failed delete is per-object only while every code the
+    provider named is object-specific (none at all, or one of ``_OBJECT_CODES``) and is retried, never recorded as
+    refused: a code such as ``AccessDenied``, ``SlowDown`` or ``InternalError``, alone or mixed in, may hold for every key.
     """
     match exc:
         case StorageObjectRefusedError() | ManagedKeyError():
             return ObjectFailure.PERMANENT
         case StorageConditionalRaceError():
             return ObjectFailure.TRANSIENT
-        case StorageDeleteFailedError() if not exc.codes:
+        case StorageDeleteFailedError() if exc.codes <= _OBJECT_CODES:
             return ObjectFailure.TRANSIENT
         case _:
             return None
