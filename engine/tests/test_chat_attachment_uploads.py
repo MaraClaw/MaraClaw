@@ -1,13 +1,13 @@
-from io import BytesIO
 from pathlib import Path
 from unittest.mock import AsyncMock
 from urllib.parse import quote
 
+import httpx
 import pytest
-from fastapi import UploadFile
 
 from app.api import upload
 from app.api.file_previews import PreviewMetadata
+from app.main import app
 from app.records.chat_attachment import ChatAttachment
 from app.services import chat_submissions
 from app.services.storage_runtime import facade
@@ -46,10 +46,15 @@ async def test_real_upload_roundtrips_attachment_submission_and_preview(
     monkeypatch.setattr(upload, "get_storage_backend", lambda: ctx.storage)
     monkeypatch.setattr(facade, "get_storage_backend", lambda: ctx.storage)
     monkeypatch.setattr(chat_submissions, "get_storage_backend", lambda: ctx.storage)
-    with BytesIO(content) as stream:
-        uploaded = await upload.upload_file(
-            file=UploadFile(stream, filename=filename), agent_id=str(state.agent.id), current_user=state.user
+    monkeypatch.setitem(app.dependency_overrides, upload.get_current_user, lambda: state.user)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/api/chat/upload",
+            data={"agent_id": str(state.agent.id)},
+            files={"file": (filename, content, "application/pdf")},
         )
+    assert response.status_code == 200
+    uploaded = response.json()
 
     # When: the actual returned reference crosses chat validation and authenticated preview transport.
     attachment = ChatAttachment(path=uploaded["workspace_path"], name=uploaded["filename"])

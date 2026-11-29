@@ -1,6 +1,9 @@
 import pytest
 
+from app.api import upload
 from app.api.upload import validate_upload_filename
+from app.services.document_parser import MAX_INPUT_BYTES
+from upload_body_fixtures import assert_multipart_ceiling_refuses
 
 
 @pytest.mark.parametrize("filename", ["../secret.pdf", "nested/file.pdf", "nested\\file.pdf", ".", ".."])
@@ -19,3 +22,12 @@ def test_validate_upload_filename_accepts_a_plain_filename():
 
     # Then: the storage name is preserved
     assert filename == "report.pdf"
+
+
+@pytest.mark.parametrize("declared_length", [True, False], ids=["declared", "chunked"])
+async def test_chat_ceiling_refuses_before_parsing_or_authorizing(
+    monkeypatch: pytest.MonkeyPatch, declared_length: bool
+) -> None:
+    await assert_multipart_ceiling_refuses(
+        monkeypatch, "/api/chat/upload", MAX_INPUT_BYTES, upload, "validate_upload_filename", declared_length
+    )
