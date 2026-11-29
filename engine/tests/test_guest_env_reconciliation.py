@@ -1,16 +1,25 @@
 """Starts reconcile missing managed variables without replacing current or unverified guests."""
 
+from collections.abc import AsyncGenerator
 from pathlib import Path
+from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 from pywhales.components.container.models import ContainerConfig, Mount
 
 from app.core.domain.agents import AgentStatus
+from app.core.json_types import JsonObject
+from app.dao.agent_mcp_dao import agent_mcp_server_dao
 from app.records.agent import AgentRecord
-from app.services import agent_manager as module
+from app.services import agent_manager as module, agent_materialize, agent_mcp_config
 from app.services.agent_manager import AgentManager
+from app.services.agent_mcp_sync import encrypted_record
 from app.services.guest_admission import GuestStartPreflightError
 from app.services.guest_identity import AGENT_LABEL
+from app.services.storage_runtime.base import StorageEntry
+from app.services.storage_runtime.local import LocalStorageBackend
+from app.services.workspace_mirror import ReconcileReport
 from test_guest_start_replay import env, ready_guest
 from test_guest_start_safety import Docker
 
@@ -79,6 +88,45 @@ async def test_stopped_guest_missing_managed_environment_recreates_on_same_image
     assert isinstance(volumes, list)
     assert (str(directory), "/home/node/custom-state", "rw") in volumes
     assert marker.read_bytes() == b"keep agent state"
+
+
+async def test_env_recreation_keeps_guest_edits_and_syncs_saved_mcp_config(
+    stopped_guest: tuple[AgentManager, Docker, AgentRecord], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    manager, docker, agent = stopped_guest
+    del docker.guests["old"].config.env[-2]
+    directory = manager._agent_dir(agent.id)
+    database = directory / "workspace/data.db"
+    database.parent.mkdir()
+    _ = database.write_bytes(b"newer guest contents")
+
+    # Use a separate durable store to exercise the real out-of-mirror-scope materialization rule.
+    store_path = tmp_path / "durable-storage"
+    store_path.mkdir()
+    store = LocalStorageBackend(str(store_path))
+    await store.write_bytes(f"{agent.id}/workspace/data.db", b"older stored contents")
+
+    async def list_files(prefix: str) -> AsyncGenerator[StorageEntry]:
+        async for entry in store.walk(prefix.rstrip("/")):
+            if not entry.is_dir:
+                yield entry
+
+    monkeypatch.setattr(store, "list_files_flat", list_files)
+    monkeypatch.setattr(agent_materialize, "durable_store", lambda: store)
+    monkeypatch.setattr(agent_materialize, "reconcile_agent", AsyncMock(return_value=ReconcileReport()))
+
+    async def materialize(agent_id: UUID, *, restored: frozenset[str] = frozenset()) -> Path:
+        _ = await agent_materialize.materialize_agent_files(store, str(agent_id), directory, restored=restored)
+        return directory
+
+    monkeypatch.setattr(manager, "_materialize_agent_dir", materialize)
+    saved: JsonObject = {"transport": "sse", "url": "https://mcp.invalid/sse"}
+    record = encrypted_record(agent.id, "saved", saved)
+    monkeypatch.setattr(agent_mcp_server_dao, "list_for_agent", AsyncMock(return_value=[record]))
+
+    assert await manager.start_container(agent) == "created-1"
+    assert database.read_bytes() == b"newer guest contents"
+    assert agent_mcp_config.config_servers(agent_mcp_config.read_config(directory / "openclaw.json"))["saved"] == saved
 
 
 @pytest.mark.parametrize("scenario", ["current", "running", "different-mount"])

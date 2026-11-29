@@ -152,7 +152,11 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
                 )
                 if image is not None:
                     reference = await manager.replace_container(
-                        agent, image=image, operation_id=start_operation_id.get()
+                        agent,
+                        image=image,
+                        rehydrate=layer_blocked,
+                        reconcile_mcp=not layer_blocked,
+                        operation_id=start_operation_id.get(),
                     )
                     if reference is None:
                         return None

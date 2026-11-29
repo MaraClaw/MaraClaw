@@ -608,6 +608,7 @@ class AgentManager:
         *,
         image: str | None = None,
         rehydrate: bool = True,
+        reconcile_mcp: bool = False,
         create_only: bool = False,
         operation_id: uuid.UUID | None = None,
     ) -> str | None:
@@ -616,6 +617,7 @@ class AgentManager:
         ``image`` overrides the agent's pinned image, which overrides the configured one.
         ``rehydrate=False`` reuses the on-disk state as-is (no storage materialization or
         gogcli restore); the OpenClaw upgrade executor needs that to keep its snapshot exact.
+        An environment-only restart reconciles saved MCP config even without rehydration.
         Returns container_id or None if Docker not available. The new guest is only ``creating``: its caller
         publishes ``running`` once the current boot's bootstrap event and readiness are proven.
         """
@@ -684,7 +686,12 @@ class AgentManager:
                 agent.container_id = None
                 try:
                     agent_dir, container_envs, gogcli_volumes = await self._apply_guest_state(
-                        agent, models, rehydrate=rehydrate, client=client, guest_image=guest_image
+                        agent,
+                        models,
+                        rehydrate=rehydrate,
+                        reconcile_mcp=reconcile_mcp,
+                        client=client,
+                        guest_image=guest_image,
                     )
                     guest_state_volume = (str(agent_dir), GUEST_STATE_PATH, "rw")
                     # A stop seen before Docker creates a container creates nothing.
@@ -803,7 +810,14 @@ class AgentManager:
             _ = prepare_native_gateway_files(stage)
 
     async def _apply_guest_state(
-        self, agent: AgentRecord, models: _GuestModels, *, rehydrate: bool, client: DockerClient, guest_image: str
+        self,
+        agent: AgentRecord,
+        models: _GuestModels,
+        *,
+        rehydrate: bool,
+        client: DockerClient,
+        guest_image: str,
+        reconcile_mcp: bool = False,
     ) -> tuple[Path, dict[str, str], list[tuple[str, str, str]]]:
         """Write the guest's mounted state; every old owned writer must already be stopped.
 
@@ -827,7 +841,7 @@ class AgentManager:
         self._atomic_write_json(
             agent_dir / "openclaw.json", preserve_guest_resources(agent_dir / "openclaw.json", config)
         )
-        if rehydrate:
+        if rehydrate or reconcile_mcp:
             from app.services.agent_mcp_sync import sync_mcp_config
 
             _ = await sync_mcp_config(agent.id, agent_dir / "openclaw.json")
