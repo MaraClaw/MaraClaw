@@ -365,6 +365,20 @@ claim also starts a fresh guest transcript key. Only locally mounted pinned gues
 SQLite storage is supported; other guest storage/schema layouts need a separate
 adapter. No historical ownership backfill or guest context migration is included.
 
+## Realtime recovery after a Redis drop
+
+The pub/sub subscriber waits between failed subscribes with jittered, capped
+`ReconnectBackoff` delays that start over once a subscription has stayed healthy;
+there is no fixed sleep. After a resubscribe `ConnectionManager.close_local_connections`
+withdraws every local socket from delivery and presence synchronously, as stalled-send
+eviction does, so the subscriber handles the next event at once. The sockets are then
+closed with `RESUBSCRIBE_CLOSE_CODE` (1012) in owned tasks, each step under
+`EVICTION_CLOSE_TIMEOUT_SECONDS`, and `drain_evictions()` lets them finish or hit
+their bounds in the `realtime` shutdown step before the Redis and database pools
+close. A client that receives 1012 reconnects with jitter and refetches history, which
+is also how it recovers what the dropped subscription lost. A socket that stayed
+connected gets a delayed reply through the capped same-UUID retry above.
+
 ## Focused verification
 
 Run from `engine/`:
