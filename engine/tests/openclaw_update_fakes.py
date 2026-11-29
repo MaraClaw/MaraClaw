@@ -14,12 +14,12 @@ import anyio.lowlevel
 import pytest
 from pywhales.exceptions import DockerException
 
+from app.config import get_settings
 from app.dao.openclaw_update_dao import SUCCEEDED_SWEEP_LIMIT
 from app.records.agent import AgentRecord
 from app.records.openclaw_update import OpenClawUpdateRunRecord, RunJournal
 from app.services import openclaw_update_executor
 from app.services.agent_manager import guest_container_name
-from app.config import get_settings
 from app.services.docker_capacity import DockerBusyError, DockerPriority, docker_priority
 from app.services.guest_image import image_repository
 from app.services.openclaw_update_docker import ContainerInfo
@@ -124,7 +124,7 @@ class FakeDocker:
         return found is not None and found.running
 
 
-def use_registry_image(monkeypatch: pytest.MonkeyPatch, image: str = REGISTRY_IMAGE) -> None:
+def use_target_image(monkeypatch: pytest.MonkeyPatch, image: str = REGISTRY_IMAGE) -> None:
     """Configure the upgrade target; a registry reference is pulled first, a bare local one is only inspected."""
     monkeypatch.setattr(get_settings(), "MARACLAW_OPENCLAW_IMAGE", image)
 

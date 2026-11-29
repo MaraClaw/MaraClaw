@@ -25,6 +25,7 @@ from openclaw_update_fakes import (
     FakeManager,
     FakeStore,
     use_probe_clock,
+    use_target_image,
 )
 from progress_fakes import FakeClock, Pacer
 from thread_lane_fixtures import forbid_shared_threads
@@ -52,6 +53,7 @@ async def test_busy_run_does_not_block_the_next_run_in_the_same_pass(
     manager = FakeManager(docker, tmp_path)
     (manager._agent_dir(agent.id) / "workspace").mkdir(parents=True)
     use_probe_clock(monkeypatch, docker)
+    use_target_image(monkeypatch)
     monkeypatch.setattr(executor_module, "LIFECYCLE_LOCK_TIMEOUT_SECONDS", 0)
     skips: list[tuple[UUID, UUID]] = []
     crashes: list[tuple[UUID, UUID]] = []

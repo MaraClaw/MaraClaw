@@ -36,12 +36,14 @@ from host_disk_fakes import full_disk
 from openclaw_update_fakes import (
     NEW_IMAGE,
     OLD_IMAGE,
+    REGISTRY_IMAGE,
     FakeContainer,
     FakeDocker,
     FakeManager,
     FakeStore,
     record_backoff,
     use_probe_clock,
+    use_target_image,
 )
 from thread_lane_fixtures import forbid_shared_threads
 
@@ -88,6 +90,7 @@ class Harness:
 def h(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Harness:
     harness = Harness(tmp_path)
     use_probe_clock(monkeypatch, harness.docker)
+    use_target_image(monkeypatch)
     return harness
 
 
@@ -840,20 +843,26 @@ def _backoff_steps(attempts: int) -> list[float]:
 
 
 @pytest.mark.parametrize("fail_start", [False, True])
+@pytest.mark.parametrize(
+    ("image", "resolution"), [(REGISTRY_IMAGE, ["pull", "image_id"]), ("openclaw:2026.11.12", ["image_id"])]
+)
 async def test_every_docker_call_of_an_upgrade_takes_its_own_background_slot(
-    h: Harness, monkeypatch: pytest.MonkeyPatch, fail_start: bool
+    h: Harness, monkeypatch: pytest.MonkeyPatch, fail_start: bool, image: str, resolution: list[str]
 ) -> None:
     # Given the lane the executor reaches and snapshot copies as the only work left on anyio's threads.
+    use_target_image(monkeypatch, image)
     lane = BusyLane(monkeypatch, executor_module)
     h.manager.fail_start = fail_start
     # When an upgrade, or the rollback of one, runs end to end.
     with file_work_only(monkeypatch):
         await h.executor.process(h.run.id)
     # Then each call the Docker adapter served was admitted on its own, at background priority.
-    served = len(h.docker.pulled) + len(h.docker.inspected) + len(h.docker.calls)
+    served = len(h.docker.pulled) + len(h.docker.resolved) + len(h.docker.inspected) + len(h.docker.calls)
     served += int(h.docker.probe_clock / h.docker.probe_seconds)
     assert len(lane.admitted) == served
     assert {priority for _operation, priority in lane.admitted} == {DockerPriority.BACKGROUND}
+    # And a registry image is pulled and its pin inspected in two admissions, a local one inspected in one.
+    assert [operation for operation, _priority in lane.admitted][: len(resolution)] == resolution
     # And the replacement's own lifecycle calls inherit that priority.
     assert h.manager.priorities == [DockerPriority.BACKGROUND]
     assert h.stored_run.state == ("failed" if fail_start else "succeeded")
@@ -963,11 +972,11 @@ async def test_a_lane_that_outlasts_every_retry_leaves_the_run_in_cutover_for_th
     assert h.stored_agent.openclaw_image_id == OLD_IMAGE
 
 
-@pytest.mark.parametrize("step", ["pull", "inspect"])
+@pytest.mark.parametrize("step", ["pull", "image_id", "inspect"])
 async def test_a_refusal_before_the_cutover_is_journaled_skips_the_pass_and_the_next_one_upgrades(
     h: Harness, monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
-    # Given the lane refuses the pull, or the inspection that precedes the journal, once.
+    # Given the lane refuses the pull, the inspection of its pin or the one that precedes the journal, once.
     lane = BusyLane(monkeypatch, executor_module)
     lane.refuse_first(1, step)
     # When the pass runs.
