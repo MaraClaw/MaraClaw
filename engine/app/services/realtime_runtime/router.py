@@ -29,7 +29,6 @@ import json
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping
-from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import Protocol, assert_never, cast
 
@@ -42,6 +41,7 @@ from app.core import access_cache
 from app.core.events import get_pubsub_redis, get_redis
 from app.core.json_types import int_from_row, json_loads_object, json_object_from
 from app.core.logging import logger
+from app.runtime.tasks import ReconnectBackoff, cancel_tasks
 from app.schemas.chat_wire import ChatEventType
 from app.services.realtime_runtime.chat_authorization import (
     DeliveryVerdict,
@@ -74,6 +74,11 @@ PUBSUB_PREFIX = "realtime:ws"
 DEFAULT_SEND_TIMEOUT_SECONDS = 5.0
 TERMINAL_SEND_TIMEOUT_SECONDS = 15.0
 TERMINAL_EVENT_TYPES = frozenset({ChatEventType.DONE, ChatEventType.ERROR})
+# Waits between consecutive failed subscribe attempts: jittered doubling from ``RECONNECT_BASE_SECONDS`` up to
+# ``RECONNECT_CAP_SECONDS``, starting over once a subscription stayed acknowledged for ``RECONNECT_HEALTHY_SECONDS``.
+RECONNECT_BASE_SECONDS = 1.0
+RECONNECT_CAP_SECONDS = 30.0
+RECONNECT_HEALTHY_SECONDS = 60.0
 # How long one delivery waits for a canonical-session authorization decision, counted from the decision's start rather
 # than from the event, so a slow decision holds the serial subscriber loop once and the events after it skip at once.
 # The decision keeps running past a wait and still fills the socket's cache. These bound a wait, never a send.
@@ -127,6 +132,11 @@ class RealtimeRouter:
         self._started: bool = False
         self._subscription: AcknowledgedPubSub | None = None
         self._acknowledgments: int = 0
+        self._reconnect: ReconnectBackoff = ReconnectBackoff(
+            base_seconds=RECONNECT_BASE_SECONDS,
+            cap_seconds=RECONNECT_CAP_SECONDS,
+            healthy_seconds=RECONNECT_HEALTHY_SECONDS,
+        )
 
     @property
     def ready(self) -> bool:
@@ -479,6 +489,7 @@ class RealtimeRouter:
             return
         self._started = True
         self._acknowledgments = 0
+        self._reconnect.failures = 0
         self._subscriber_task = asyncio.create_task(
             self._subscriber_loop(deliver_local, on_resubscribe), name="realtime-subscriber"
         )
@@ -496,9 +507,7 @@ class RealtimeRouter:
                 if exc is not None:
                     logger.warning(f"[Realtime] Subscriber task failed before shutdown: {exc}")
             else:
-                _ = task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
+                await cancel_tasks((task,), label="Realtime subscriber")
             self._subscriber_task = None
         await cancel_pending_decisions()
         self._subscription = None
@@ -509,11 +518,15 @@ class RealtimeRouter:
         while True:
             pubsub = AcknowledgedPubSub(redis.connection_pool)
             self._subscription = pubsub
+            healthy_since: float | None = None
             try:
                 await pubsub.subscribe(self._instance_channel())
                 while True:
                     get_message = cast("_ReadPubSubMessage", pubsub.get_message)
                     message_raw = await get_message(ignore_subscribe_messages=False, timeout=1.0)
+                    # Remember established health before a later Redis read can clear the acknowledgment.
+                    if healthy_since is not None and pubsub.acknowledged and self._reconnect.failures:
+                        self._reconnect.settle(healthy_since)
                     if message_raw is None or not message_raw:
                         continue
                     message = dict[str, object](message_raw)
@@ -521,6 +534,7 @@ class RealtimeRouter:
                     if message.get("type") == "subscribe":
                         pubsub.acknowledged = channel in (self._instance_channel(), self._instance_channel().encode())
                         if pubsub.acknowledged:
+                            healthy_since = self._reconnect.started()
                             await self._acknowledged(on_resubscribe)
                     elif message.get("type") == "unsubscribe":
                         pubsub.acknowledged = False
@@ -529,12 +543,17 @@ class RealtimeRouter:
             except Exception as exc:
                 logger.warning("[Realtime] Subscription lost: {}", type(exc).__name__)
             finally:
+                if not pubsub.acknowledged:
+                    healthy_since = None
                 pubsub.acknowledged = False
                 try:
                     await pubsub.aclose()
                 except Exception as exc:
                     logger.warning("[Realtime] Subscription close failed: {}", type(exc).__name__)
-            await asyncio.sleep(1.0)
+            # Every acknowledgment starts a new run. If redis-py cleared it, credit only the health already observed
+            # by a successful poll, not time spent without an acknowledgment.
+            started_at = self._reconnect.started() if healthy_since is None else healthy_since
+            await asyncio.sleep(self._reconnect.next_delay(started_at))
 
     async def _acknowledged(self, on_resubscribe: ResubscribeHook | None) -> None:
         self._acknowledgments += 1
