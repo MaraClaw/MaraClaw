@@ -868,7 +868,7 @@ async def upload_tenant_logo(
     if file.content_type not in {"image/png", "image/jpeg", "image/webp"}:
         raise HTTPException(status_code=400, detail="Logo must be a PNG, JPEG, or WebP image")
 
-    data = await file.read()
+    data = await file.read(_LOGO_MAX_BYTES + 1)
     if len(data) > _LOGO_MAX_BYTES:
         raise HTTPException(status_code=400, detail="Logo image must be 1 MB or smaller")
     try:
