@@ -392,10 +392,10 @@ class RealtimeRouter:
                 return None
 
         acl_version = await read_delivery_acl_version(agent_id, targets, prefetched=lookup_acl_version)
-        failed = evicted = skipped = 0
+        failed = evicted = evicted_before_send = skipped = 0
 
         async def deliver(target: tuple[WebSocket, str | None]) -> bool:
-            nonlocal failed, evicted, skipped
+            nonlocal failed, evicted, evicted_before_send, skipped
             ws, target_session = target
             try:
                 verdict = await authorize_chat_delivery(
@@ -414,6 +414,7 @@ class RealtimeRouter:
             # Authorization may have awaited while another delivery evicted this socket from our snapshot.
             if observer is not None and not observer.is_live(ws):
                 evicted += 1
+                evicted_before_send += 1
                 return False
             try:
                 async with asyncio.timeout(send_timeout):
@@ -434,7 +435,12 @@ class RealtimeRouter:
 
         delivered = await fan_out(targets, deliver)
         return RoutingOutcome(
-            local_targets=len(targets), delivered=delivered, failed=failed, evicted=evicted, skipped=skipped
+            local_targets=len(targets),
+            delivered=delivered,
+            failed=failed,
+            evicted=evicted,
+            evicted_before_send=evicted_before_send,
+            skipped=skipped,
         )
 
     async def _lookup(

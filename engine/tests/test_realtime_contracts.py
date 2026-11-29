@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import override
 from unittest.mock import AsyncMock, MagicMock, Mock, call
@@ -389,6 +390,7 @@ async def test_routing_returns_its_outcome_counts_remote_publish_errors_and_keep
         local_targets=3, delivered=1, failed=1, evicted=1, remote_instances=2, remote_publish_errors=1
     )
     assert outcome.dropped
+    assert outcome.retryable_drop
     assert sorted(published) == ["realtime:ws:instance:down", "realtime:ws:instance:up"]
     assert any("ConnectionError" in warning for warning in warnings)
     # The stalled socket went back to its owner; the router remembers nothing about any socket.
@@ -436,6 +438,7 @@ async def test_a_skipped_socket_counts_as_dropped_and_a_revoked_one_goes_back_to
 
     assert outcome == RoutingOutcome(local_targets=4, delivered=1, skipped=1)
     assert outcome.dropped
+    assert outcome.retryable_drop
     assert waits == [router.CHUNK_AUTHORIZATION_WAIT_SECONDS] * 4
     # The router closes nothing itself: each revoked socket goes to its owner once, with the code of its verdict.
     assert sorted(observer.refusals, key=lambda refusal: refusal[1]) == [
@@ -472,6 +475,7 @@ async def test_an_event_nobody_may_receive_is_not_dropped(monkeypatch: pytest.Mo
 
     assert outcome == RoutingOutcome(local_targets=0 if listener == "none" else 1)
     assert not outcome.dropped
+    assert not outcome.retryable_drop
 
 
 async def test_eviction_closes_once_with_its_own_code_in_a_bounded_task_the_manager_holds(
@@ -558,3 +562,79 @@ async def test_a_subscriber_gap_tells_every_local_socket_in_bounded_batches() ->
     await asyncio.wait_for(closing, 5)
     assert peak == bound
     assert [peer.closes for peer in peers] == [[websocket.RESUBSCRIBE_CLOSE_CODE]] * len(peers)
+
+
+class Failing(Peer):
+    """A peer whose text sends raise, as a socket whose transport broke does."""
+
+    @override
+    async def _send(self, frame: Message) -> None:
+        if frame["type"] == "websocket.send":
+            raise ConnectionResetError("transport broke")
+        await super()._send(frame)
+
+
+@pytest.mark.parametrize(
+    ("sockets", "expected", "retryable"),
+    [
+        (("stalled",), RoutingOutcome(local_targets=1, failed=1, evicted=1), False),
+        (("stale",), RoutingOutcome(local_targets=1, evicted=1, evicted_before_send=1), False),
+        (("failing",), RoutingOutcome(local_targets=1, failed=1), True),
+        (
+            ("failing", "stale"),
+            RoutingOutcome(local_targets=2, failed=1, evicted=1, evicted_before_send=1),
+            True,
+        ),
+        (
+            ("stalled", "stale"),
+            RoutingOutcome(local_targets=2, failed=1, evicted=2, evicted_before_send=1),
+            False,
+        ),
+    ],
+    ids=[
+        "timeout-eviction-alone",
+        "stale-snapshot-alone",
+        "failed-send-alone",
+        "failed-send-beside-stale",
+        "timeout-eviction-beside-stale",
+    ],
+)
+async def test_only_a_send_failure_on_a_socket_the_delivery_did_not_withdraw_is_a_retryable_drop(
+    monkeypatch: pytest.MonkeyPatch, sockets: tuple[str, ...], expected: RoutingOutcome, retryable: bool
+) -> None:
+    # Given listeners that stall, fail their send or were already evicted in the delivery's snapshot.
+    makers: dict[str, Callable[[], Peer]] = {"stalled": lambda: Peer(stalled=True), "failing": Failing, "stale": Peer}
+    listeners = {name: await makers[name]().accepted() for name in sockets}
+    instance = router.RealtimeRouter()
+    instance.instance_id = "local"
+    observer = Observer()
+    observer.evicted.extend(listener for name, listener in listeners.items() if name == "stale")
+
+    async def allow(
+        _socket: WebSocket, _agent: str, _session: str | None, acl_version: str | None = None, *, wait_seconds: float
+    ) -> DeliveryVerdict:
+        return DeliveryVerdict.ALLOWED
+
+    async def presence(_agent: str, _session: str, _user: str | None, _with_acl_version: bool) -> router.PresenceLookup:
+        return router.PresenceLookup({})
+
+    monkeypatch.setattr(router, "authorize_chat_delivery", allow)
+    monkeypatch.setattr(instance, "_session_lookup", presence)
+
+    # When one event is routed to them.
+    outcome = await asyncio.wait_for(
+        instance.route_message(
+            agent_id="agent",
+            message={"type": "chunk", "seq": 0},
+            local_connections=[(listener, "session", "user") for listener in listeners.values()],
+            session_id="session",
+            send_timeout=0.0,
+            observer=observer,
+        ),
+        5,
+    )
+
+    # Then a socket withdrawn here or before is gone and needs no retry, while a failed send on a live one may succeed.
+    assert outcome == expected
+    assert outcome.dropped
+    assert outcome.retryable_drop is retryable
