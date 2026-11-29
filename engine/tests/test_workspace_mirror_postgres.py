@@ -5,7 +5,7 @@ import itertools
 import os
 import shutil
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID
@@ -610,6 +610,22 @@ async def test_a_conditional_race_freezes_the_path_for_the_pass_and_the_next_pas
     await mirror.world.assert_ledger_consistent()
 
 
+async def test_a_transient_failure_of_an_upload_keeps_its_base_so_the_next_pass_pushes_the_edit(mirror: Mirror):
+    rel = "workspace/a.txt"
+    _ = mirror.write(rel, b"v1")
+    _ = await mirror.run()
+    _ = mirror.write(rel, b"v2 edit", age_ns=AGED_NS // 2)
+    fault: PutFault = "reject_409"
+    mirror.world.s3.state.put_faults[mirror.key(rel)] = fault
+
+    raced = await mirror.run()
+    del mirror.world.s3.state.put_faults[mirror.key(rel)]
+    retried = await mirror.run()
+
+    assert (raced.failed, raced.pushed, raced.conflicts) == (1, 0, 0)
+    assert (retried.pushed, retried.conflicts, mirror.stored(rel), mirror.read(rel)) == (1, 0, b"v2 edit", b"v2 edit")
+
+
 def _settling_guest_file(mirror: Mirror, rel: str) -> None:
     _ = mirror.write(rel, b"guest", age_ns=SECOND_NS)
 
@@ -652,7 +668,7 @@ async def _synced_then_edited_in_storage(mirror: Mirror, rel: str, *, guest_edit
 
 
 @contextmanager
-def _downloads_that_race(mirror: Mirror, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _downloads_that_race(mirror: Mirror, monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     async def raced(key: str) -> MaterializedFile:
         raise StorageConditionalRaceError(key, 3)
 
