@@ -323,13 +323,39 @@ Publication intent is durable too. `done` is sent after the chat commit, using t
 same UUID for enrichment and retries; a process crash between send and acknowledgement
 can repeat a transport event, so message UUID deduplication remains necessary.
 
+Each scan makes one publication attempt per pending receipt, and only a retryable
+`RoutingOutcome` (`retryable_drop`: a skipped socket, a failed send that did not
+evict, a remote publish error or a failed publication) leaves `publish_pending` set.
+A send that raised counts as a failed publication; database errors and cancellation
+are not drops, propagate to the scan's failure boundary and spend no attempt. A drop
+that was only evictions (the client reconnects and refetches history), a delivery and
+a send with no live target clear the flag at once. Attempts are counted per receipt in
+process memory on the `DelayedReplyRecovery` instance, like the idle hints: the count
+survives laps while the receipt stays pending, even when its binding's transcript cannot
+be read or it is unauthorized for a while. At the end of each lap the counts of receipts
+the table no longer holds as pending (a clear or transfer deleted the binding, or the
+flag was cleared) are dropped, judged by a query over only the tracked receipts and not
+by the page the scan happened to read. `MAX_PUBLISH_ATTEMPTS` is 5, the first send
+included, spaced by the two-second scan interval: nothing sleeps inside a transaction,
+so a failing receipt neither delays the others nor holds locks between attempts. After
+the fifth retryable drop the flag stays set, one warning is logged, and that instance
+sends nothing more for the receipt, takes no authorization locks for it and does not
+reread the transcript on its account, until a media enrichment rewrites it (a fresh
+count) or the process restarts. A restarted worker retries the same message UUID with a
+fresh count of 5.
+Exhausted receipts are left out of the pending query before it ranks and limits each
+binding to its oldest 20, so any number of them never hides a newer reply on the same
+binding: the newer reply publishes while the exhausted ones wait for a restart.
+
 Persistence and publication reauthorize under shared tenant/user locks followed by
 agent, session and binding locks. Owner/tenant changes, including transfer away and
 back, revoke the epoch transactionally. Session scope changes or deletion and raw
 history deletion revoke it too; the clear DAO explicitly revokes even empty history.
-Clear or transfer committed between persistence and publication therefore suppresses
-the obsolete send. A new claim gets a fresh guest key, preventing old replies from
-entering the new epoch. Sends filter by the bound user.
+Every attempt, not only the first, authorizes, re-reads that exact receipt by binding
+and message, sends and clears in one locked transaction, so a clear or transfer committed between persistence
+and publication, or between two attempts, suppresses the obsolete send. A new claim
+gets a fresh guest key, preventing old replies from entering the new epoch. Sends
+filter by the bound user.
 
 These tables and triggers are **fresh-baseline only**; no existing-database upgrade
 is supplied. Historical unbound replies have no trustworthy dispatch ownership
@@ -351,7 +377,8 @@ CHAT_SUBMISSION_TEST_DATABASE_URL='<isolated QA database>' uv run pytest \
   tests/test_shared_gateway_postgres.py tests/test_shared_gateway_surface.py \
   tests/test_openclaw_native_dispatch_postgres.py
 CHAT_SUBMISSION_TEST_DATABASE_URL='<isolated QA database>' uv run pytest \
-  tests/test_openclaw_delayed_replies.py tests/test_openclaw_delayed_replies_postgres.py
+  tests/test_openclaw_delayed_replies.py tests/test_openclaw_delayed_reply_scans.py \
+  tests/test_openclaw_delayed_replies_postgres.py
 ```
 
 PostgreSQL tests create and drop unique schemas and exercise competing claims,
