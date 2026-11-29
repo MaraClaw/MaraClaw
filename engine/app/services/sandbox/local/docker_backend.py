@@ -64,7 +64,7 @@ class DockerClientLike(Protocol):
 
 
 class DockerClientFactory(Protocol):
-    def __call__(self) -> DockerClientLike: ...
+    def __call__(self, *, default_timeout: float | None = None) -> DockerClientLike: ...
 
 
 def _is_docker_factory(value: object) -> TypeIs[DockerClientFactory]:
@@ -165,8 +165,19 @@ class DockerBackend(BaseSandboxBackend):
         """Lazy load docker client."""
         if self._client is None:
             docker_client_cls = _get_docker()
-            self._client = docker_client_cls()
+            self._client = docker_client_cls(default_timeout=self._cli_timeout())
         return self._client
+
+    def _cli_timeout(self) -> float | None:
+        """Deadline for each Docker CLI launch, so a stuck call cannot pin an anyio worker thread for good.
+
+        It is the guest client's ``OPENCLAW_DOCKER_CLI_TIMEOUT_SECONDS`` (0 leaves launches unbounded), raised to
+        ``max_timeout`` because ``container.wait`` legitimately blocks for as long as an execution may run.
+        """
+        from app.config import get_settings  # app.config imports this package through SandboxConfig
+
+        configured = get_settings().OPENCLAW_DOCKER_CLI_TIMEOUT_SECONDS
+        return max(configured, float(self.config.max_timeout)) if configured > 0 else None
 
     @override
     def get_capabilities(self) -> SandboxCapabilities:
