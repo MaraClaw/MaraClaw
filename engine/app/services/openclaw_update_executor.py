@@ -42,6 +42,7 @@ from app.services.agent_setup_lock import (
 )
 from app.services.docker_capacity import DockerBusyError, DockerPriority, background_docker, run_docker
 from app.services.guest_identity import GuestOwnershipError, require_guest_owner
+from app.services.guest_image import is_local_reference
 from app.services.openclaw_update_docker import ContainerInfo
 from app.services.openclaw_update_snapshot import commit_snapshot, drop_snapshot, restore_snapshot
 from app.services.openclaw_update_store import UpgradeStore
@@ -66,9 +67,10 @@ ROLLBACK_FAILED = "rollback_failed"
 
 
 class UpgradeDockerAdapter(Protocol):
-    """Blocking container operations consumed by the cutover and rollback paths."""
+    """Blocking Docker operations consumed by the cutover and rollback paths; each is one CLI call."""
 
     def pull(self, reference: str) -> str: ...
+    def image_id(self, reference: str) -> str: ...
     def inspect(self, reference: str) -> ContainerInfo | None: ...
     def set_restart(self, reference: str, policy: str) -> None: ...
     def stop(self, reference: str) -> None: ...
@@ -166,7 +168,7 @@ class UpgradeExecutor:
                     async with setup_workspace_lock(agent_dir, timeout_seconds=lock_timeout):
                         pass
                     try:
-                        target_image = await self._docker(self.docker.pull, get_settings().MARACLAW_OPENCLAW_IMAGE)
+                        target_image = await self._target_image(get_settings().MARACLAW_OPENCLAW_IMAGE)
                     except (ClientNotFoundError, DockerException, OSError) as exc:
                         logger.warning("[OpenClawUpdate] pull failed run={}: {}", run.id, exc)
                         pull_failed = True
@@ -279,6 +281,15 @@ class UpgradeExecutor:
                     refusals - 1, base_seconds=BUSY_RETRY_BASE_SECONDS, cap_seconds=BUSY_RETRY_CAP_SECONDS
                 )
                 await anyio.sleep(delay)
+
+    async def _target_image(self, reference: str) -> str:
+        """The immutable id of the configured image: a local reference is inspected, a registry one is pulled first.
+
+        The pull and the inspection of the pin it returns are two lane calls. A refusal between them leaves nothing
+        to undo before the journal, so the next pass repeats the pull.
+        """
+        pinned = reference if is_local_reference(reference) else await self._docker(self.docker.pull, reference)
+        return await self._docker(self.docker.image_id, pinned, abandon_on_cancel=True)
 
     async def _owned_container(
         self, agent_id: UUID, reference: str, *, journaled: bool = False

@@ -41,22 +41,14 @@ class UpgradeDocker:
         self.client: DockerClient = client
 
     def pull(self, reference: str) -> str:
-        """Resolve local images or freshly pull registry images; return an immutable image id.
+        """Freshly pull a registry reference; return the reference that names what was pulled.
 
         The SDK's returned ``Image`` is a lazy handle on the tag, so inspecting it (or the tag)
         after the pull can see a concurrently retargeted tag. The ``Digest:`` line the daemon
-        prints names the pulled manifest; ``repo@digest`` cannot be retargeted. A digest-pinned
-        configuration is pulled too (it may not be cached locally) and then inspected as is.
+        prints names the pulled manifest; ``repo@digest`` cannot be retargeted, so that is what
+        ``image_id`` must inspect next. A digest-pinned configuration is pulled too (it may not be
+        cached locally) and is returned as is. Only the pull is launched here.
         """
-        if is_local_reference(reference):
-            try:
-                return self.client.image.inspect(reference).id
-            except NoSuchImage as exc:
-                raise OSError(
-                    f"Local OpenClaw image {reference} is missing; build it with the guest image project's "
-                    "build-openclaw-local-dockerfile.sh "
-                    "on the worker's Docker daemon before retrying the upgrade"
-                ) from exc
         stream = self.client.image.pull(
             reference, stream_logs=True, timeout=get_settings().OPENCLAW_GUEST_IMAGE_PULL_TIMEOUT_SECONDS
         )
@@ -69,10 +61,23 @@ class UpgradeDocker:
                 if matched is not None:
                     digest = str(matched.group(1))
         if "@" in reference:
-            return self.client.image.inspect(reference).id
+            return reference
         if digest is None:
             raise OSError(f"docker pull of {reference} reported no digest")
-        return self.client.image.inspect(f"{image_repository(reference)}@{digest}").id
+        return f"{image_repository(reference)}@{digest}"
+
+    def image_id(self, reference: str) -> str:
+        """One inspection: the immutable id of a local reference, or of the pin ``pull`` returned."""
+        try:
+            return self.client.image.inspect(reference).id
+        except NoSuchImage as exc:
+            if not is_local_reference(reference):
+                raise
+            raise OSError(
+                f"Local OpenClaw image {reference} is missing; build it with the guest image project's "
+                "build-openclaw-local-dockerfile.sh "
+                "on the worker's Docker daemon before retrying the upgrade"
+            ) from exc
 
     def inspect(self, reference: str) -> ContainerInfo | None:
         try:

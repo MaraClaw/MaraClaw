@@ -19,11 +19,15 @@ from app.records.agent import AgentRecord
 from app.records.openclaw_update import OpenClawUpdateRunRecord, RunJournal
 from app.services import openclaw_update_executor
 from app.services.agent_manager import guest_container_name
+from app.config import get_settings
 from app.services.docker_capacity import DockerBusyError, DockerPriority, docker_priority
+from app.services.guest_image import image_repository
 from app.services.openclaw_update_docker import ContainerInfo
 
 NEW_IMAGE = "sha256:new-image"
 OLD_IMAGE = "sha256:old-image"
+PULLED_DIGEST = "sha256:" + "d" * 64
+REGISTRY_IMAGE = "registry.example/ns/openclaw:2026.11.12"
 
 
 @dataclass(slots=True)
@@ -41,6 +45,7 @@ class FakeDocker:
     containers: dict[str, FakeContainer] = field(default_factory=dict[str, FakeContainer])
     pull_error: bool = False
     pulled: list[str] = field(default_factory=list[str])
+    resolved: list[str] = field(default_factory=list[str])
     inspected: list[str] = field(default_factory=list[str])
     ready_results: dict[str, list[bool]] = field(default_factory=dict[str, list[bool]])
     on_ready: Callable[[str], None] | None = None
@@ -62,6 +67,10 @@ class FakeDocker:
         self.pulled.append(reference)
         if self.pull_error:
             raise DockerException(["docker", "pull", reference], 1)
+        return f"{image_repository(reference)}@{PULLED_DIGEST}"
+
+    def image_id(self, reference: str) -> str:
+        self.resolved.append(reference)
         return NEW_IMAGE
 
     def inspect(self, reference: str) -> ContainerInfo | None:
@@ -113,6 +122,11 @@ class FakeDocker:
         if script:
             return script.pop(0)
         return found is not None and found.running
+
+
+def use_registry_image(monkeypatch: pytest.MonkeyPatch, image: str = REGISTRY_IMAGE) -> None:
+    """Configure the upgrade target; a registry reference is pulled first, a bare local one is only inspected."""
+    monkeypatch.setattr(get_settings(), "MARACLAW_OPENCLAW_IMAGE", image)
 
 
 def use_probe_clock(monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> None:
