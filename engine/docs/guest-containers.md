@@ -28,17 +28,13 @@ An ordinary [start](../app/services/guest_start.py) means **ensure running**, no
 replace. A single owned running guest is reused without rewriting its workspace,
 configuration or credentials. An owned `exited` or `created` guest is started in
 place, after its limits are brought to the current [target](#guest-limits), unless its
-container layer alone blocks the [workspace disk quota](#workspace-disk-quota) (then it
-is recreated). Both paths require application readiness before publishing `running`:
+container layer alone blocks the [workspace disk quota](#workspace-disk-quota) or it
+is missing an engine-managed [environment variable](#guest-environment). In those
+cases the engine can recreate it on the same image. These paths require application readiness before publishing `running`:
 two consecutive successful [bootstrap-aware probes](#bootstrap-handshake) within
 a 120-second bound. Conflicting ownership, multiple owned guests or an
 unresumable state fail rather than replacing a guest.
 If none exists, the engine prepares and creates one, then checks readiness.
-
-Each new or replacement guest receives `PRIMARY_WORKSPACE_ID` from its agent row.
-PostgreSQL assigns the unique, 20-character lowercase hexadecimal UUID abbreviation
-once per agent, including existing rows on [bootstrap upgrade](../app/scripts/AGENTS.md#supported-legacy-upgrades).
-Resuming an already-created guest does not change its environment.
 
 New and replacement guests bind the existing host agent directory at
 `/home/node/custom-state`, with `OPENCLAW_STATE_DIR` pointing there and
@@ -80,6 +76,23 @@ including first creation with no old guest; upgrades skip workspace rehydration.
 Preparation is no guarantee that Docker creation succeeds; the guest image is
 checked separately, [before admission](#guest-image-before-admission).
 Replacement is not atomic; failure after removal can leave no guest.
+
+### Guest Environment
+
+New guests and image upgrades use the same [engine-managed environment](../app/services/guest_environment.py).
+Add future guest variables there, not in individual start or upgrade paths.
+This includes `PRIMARY_WORKSPACE_ID` from the agent row: PostgreSQL assigns the
+20-character UUID abbreviation once, including existing rows on
+[bootstrap upgrade](../app/scripts/AGENTS.md#supported-legacy-upgrades).
+
+Use the engine's **Stop**, then **Start**, to pick up missing variables without
+changing the image. Docker cannot change a created container's environment.
+If a stopped guest is missing a managed key and has the expected writable host state
+bind, the engine recreates it with the current environment and reuses that directory.
+Values that changed, variables that were removed, and image-only defaults do not trigger
+replacement. Files outside the mounted state directory are not carried over. A running
+guest is never replaced by Start, and a Docker restart outside the engine does not apply
+this check. A legacy guest whose state mount masks skills still requires an explicit update.
 
 For OAuth subscription models (SuperGrok and ChatGPT), the engine hands off
 credentials for profiles not already in the guest's canonical store through
