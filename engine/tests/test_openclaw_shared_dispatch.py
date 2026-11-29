@@ -1,7 +1,7 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -102,7 +102,7 @@ async def test_ordinary_claim_uses_locked_scope_and_exact_model(
         lock_order.append("claim")
         return message
 
-    apply = Mock()
+    apply = AsyncMock()
     monkeypatch.setattr(claims, "load_agent_for_new_work", fresh)
     monkeypatch.setattr(claims.gateway_message_dao, "claim_ordinary_head", claim)
     resolve = AsyncMock(return_value=resolved)
@@ -112,7 +112,7 @@ async def test_ordinary_claim_uses_locked_scope_and_exact_model(
     assert await claims.claim_ordinary_turn(agent, message.id) is message
     assert lock_order == ["guest", "begin", "tenant", "owner", "agent", "fresh", "claim", "commit"]
     resolve.assert_awaited_once_with(agent, "openai/frozen")
-    apply.assert_called_once_with(agent, resolved.bundle, model)
+    apply.assert_awaited_once_with(agent, resolved.bundle, model)
 
 
 @pytest.mark.parametrize("failure", ["missing-model", "config-write"])
@@ -130,7 +130,7 @@ async def test_claim_preparation_failure_rolls_back_delivery(
             return_value=None if failure == "missing-model" else ResolvedModel(ModelBundle(primary=model), model)
         ),
     )
-    monkeypatch.setattr(claims, "apply_guest_model", Mock(side_effect=GuestConfigWriteError()))
+    monkeypatch.setattr(claims, "apply_guest_model", AsyncMock(side_effect=GuestConfigWriteError()))
     with pytest.raises(GuestConfigWriteError):
         await claims.claim_ordinary_turn(agent, message.id)
     assert lock_order[-1] == "rollback"

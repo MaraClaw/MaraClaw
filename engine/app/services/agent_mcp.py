@@ -10,6 +10,7 @@ from app.core.domain.agents import AgentStatus, PermissionAccessLevel
 from app.core.json_types import JsonObject, is_json_object
 from app.core.permissions import check_agent_access
 from app.core.security import load_user_principal
+from app.core.thread_slots import SlotsBusyError
 from app.dao.agent_mcp_dao import agent_mcp_server_dao
 from app.db.session import connection_ctx, flush_request_transaction
 from app.records.agent import AgentRecord
@@ -65,6 +66,12 @@ async def _publish(agent: AgentRecord, name: str, entry: JsonObject | None) -> b
     except HTTPException as exc:
         raise HTTPException(
             503, detail={"code": "mcp_saved_sync_pending", "saved": True, "sync_error": exc.detail}
+        ) from None
+    except SlotsBusyError as exc:
+        raise HTTPException(
+            503,
+            detail={"code": "mcp_saved_sync_pending", "saved": True, "sync_error": "mcp_config_busy"},
+            headers={"Retry-After": str(exc.retry_after_seconds)},
         ) from None
 
 

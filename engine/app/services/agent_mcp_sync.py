@@ -1,11 +1,11 @@
 """Database-authoritative native MCP publication. Callers hold the exclusive workspace flock."""
 
 import json
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from anyio import to_thread
 from fastapi import HTTPException
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
@@ -16,6 +16,7 @@ from app.dao.agent_mcp_dao import agent_mcp_server_dao
 from app.records.agent import AgentRecord
 from app.records.agent_mcp import AgentMCPServerRecord
 from app.services import agent_mcp_config as native
+from app.services.guest_config_lane import GUEST_CONFIG_LANE
 
 if TYPE_CHECKING:
     from app.services.agent_manager import AgentManager
@@ -58,23 +59,27 @@ def reconcile_config(config: JsonObject, desired: dict[str, JsonObject | None]) 
     return {**config, "mcp": {**mcp, "servers": dict(servers)}}
 
 
-async def sync_mcp_config(agent_id: UUID, path: Path, *, running: bool = False) -> bool:
-    desired = await desired_servers(agent_id)
-    if not await to_thread.run_sync(path.exists):
+def _reconcile_file(path: Path, desired: dict[str, JsonObject | None], running: bool) -> bool:
+    if not path.exists():
         return False
     if not desired:
         return True
-    config = await to_thread.run_sync(native.read_config, path)
+    config = native.read_config(path)
     updated = reconcile_config(config, desired)
     if updated != config and running:
         native.require_hot_reload(config)
     try:
-        mode = (await to_thread.run_sync(path.stat)).st_mode & 0o777
+        mode = path.stat().st_mode & 0o777
     except OSError:
         raise HTTPException(503, detail="mcp_config_io_error") from None
     if updated != config or mode != 0o600:
-        await to_thread.run_sync(native.write_config, path, updated)
+        native.write_config(path, updated)
     return True
+
+
+async def sync_mcp_config(agent_id: UUID, path: Path, *, running: bool = False) -> bool:
+    desired = await desired_servers(agent_id)
+    return await GUEST_CONFIG_LANE.run(partial(_reconcile_file, path, desired, running))
 
 
 async def restore_existing_guest(manager: AgentManager, agent: AgentRecord, *, running: bool = False) -> None:
@@ -83,14 +88,14 @@ async def restore_existing_guest(manager: AgentManager, agent: AgentRecord, *, r
     desired = await desired_servers(agent.id)
     if not desired:
         return
-    if not await to_thread.run_sync(path.exists):
+    if not await GUEST_CONFIG_LANE.run(path.exists):
         from app.dao.llm_dao import llm_model_dao
         from app.services.enterprise_llm import owned_model_or_none
 
         ids = [item for item in (agent.primary_model_id, agent.fallback_model_id) if item]
         models = {row.id: row for row in await llm_model_dao.get_many(ids)} if ids else {}
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _ = manager.write_guest_config(
+        await GUEST_CONFIG_LANE.run(partial(path.parent.mkdir, parents=True, exist_ok=True))
+        _ = await manager.write_guest_config_async(
             agent,
             primary=owned_model_or_none(
                 models.get(agent.primary_model_id) if agent.primary_model_id else None, agent.tenant_id

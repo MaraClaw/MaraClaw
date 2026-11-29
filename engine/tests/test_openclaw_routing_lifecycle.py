@@ -12,6 +12,7 @@ from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
 from app.services import openclaw_gateway_delivery as delivery, openclaw_gateway_rpc as rpc, openclaw_routing as routing
 from app.services.openclaw_native_capacity import native_capacity
+from thread_lane_fixtures import ParkedThread
 
 
 @pytest.fixture
@@ -142,6 +143,41 @@ async def test_graceful_drain_joins_active_turn(agent: AgentRecord, monkeypatch:
         await draining
     assert completed.is_set()
     assert not routing._wake_tasks
+
+
+async def test_drain_releases_native_executor_with_a_running_thread_and_cancels_its_queue(
+    agent: AgentRecord,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(get_settings(), "OPENCLAW_PROCESS_MAX_PARALLEL_TURNS", 1)
+    capacity, held = native_capacity(), ParkedThread()
+    row = GatewayMessageRecord(uuid4(), agent.id, "one")
+    monkeypatch.setattr(routing.gateway_message_dao, "lane_head", AsyncMock(return_value=row))
+
+    async def execute(*_args: object) -> None:
+        await capacity.run(held.run)
+
+    monkeypatch.setattr(routing, "_run_inbox_wake", execute)
+    routing._start_lane(agent, row)
+    queued = asyncio.Event()
+
+    async def cannot_start() -> None:
+        queued.set()
+        await capacity.run(lambda: pytest.fail("queued native work ran after shutdown"))
+
+    try:
+        await asyncio.wait_for(held.entered.wait(), 5)
+        pending = asyncio.create_task(cannot_start())
+        await asyncio.wait_for(queued.wait(), 5)
+        await asyncio.wait_for(routing.drain_wake_tasks(0), 5)
+        assert not held.finished.is_set()
+        assert held.daemon is False
+        assert capacity.executor is None
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(pending, 5)
+    finally:
+        held.release.set()
+        await asyncio.wait_for(held.finished.wait(), 5)
 
 
 async def test_repeated_cancel_drain_reaps_only_owned_work(agent: AgentRecord, monkeypatch: pytest.MonkeyPatch) -> None:

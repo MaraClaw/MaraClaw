@@ -232,7 +232,7 @@ def close_wake_admission() -> None:
 
 
 async def drain_wake_tasks(grace_seconds: float = 20.0) -> None:
-    """Join owned turns, including repeated-cancel cleanup, before runtime resources close."""
+    """Drain owned turns within the shutdown step's budget, then release their pool without joining threads."""
     close_wake_admission()
     try:
         await drain_on_cancel(_wake_admission.drain(grace_seconds))

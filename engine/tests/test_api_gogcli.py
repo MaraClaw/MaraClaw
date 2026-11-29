@@ -1,15 +1,24 @@
 import uuid
+from collections.abc import Sequence
 from types import SimpleNamespace
+from typing import Any, cast
 
+import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 from pydantic import SecretStr
+from starlette.types import ExceptionHandler
 
 from app.api import gogcli as gogcli_api
 from app.api.gogcli import GogcliKeyringSecretRequest, set_gogcli_keyring_secret
 from app.core.domain.users import UserRole
+from app.core.security import get_current_user
+from app.main import docker_busy
 from app.records.user import UserRecord
-from app.services import gogcli_runtime
+from app.services import gogcli_oauth, gogcli_runtime
+from app.services.docker_capacity import DockerBusyError, DockerPriority
+from docker_lane_fakes import BusyLane
+from thread_lane_fixtures import forbid_shared_threads
 
 
 def _user(role: str = "member") -> UserRecord:
@@ -351,3 +360,71 @@ async def test_auth_status_endpoint_marks_snapshotted_state_needs_reauth(monkeyp
         "account_hint": None,
         "detail": "Needs re-authentication",
     }
+
+
+class _GogCli:
+    """The gog exec seam: records each exec and answers with no output."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def execute(self, container_id: str, command: Sequence[str], /, *, stream: bool = False) -> str:
+        assert stream is False
+        self.calls.append((container_id, tuple(command)))
+        return ""
+
+
+def _running_agent() -> Any:
+    agent = _agent(enabled=True)
+    agent.container_id = "container-oauth"
+    return agent
+
+
+@pytest.mark.parametrize("operation", ["start", "status"])
+async def test_a_gogcli_exec_takes_one_interactive_lane_slot_and_no_shared_thread(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    # Given the lane the exec must reach and a guest that answers.
+    cli = _GogCli()
+    lane = BusyLane(monkeypatch, gogcli_oauth)
+    agent = _running_agent()
+    # When a request-driven OAuth start or status check runs with anyio's worker threads forbidden.
+    with forbid_shared_threads(monkeypatch):
+        if operation == "start":
+            _ = await gogcli_oauth.start_gogcli_auth(cli, agent, "maraclaw@example.com")
+        else:
+            _ = await gogcli_oauth.get_gogcli_auth_status(cli, agent)
+    # Then the exec was admitted once, at interactive priority.
+    assert lane.admitted == [("execute", DockerPriority.INTERACTIVE)]
+    assert len(cli.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [("POST", "auth/start", {"account_email": "maraclaw@example.com"}), ("GET", "auth/status", None)],
+)
+async def test_a_busy_docker_lane_answers_the_gogcli_routes_with_503_and_never_runs_the_exec(
+    monkeypatch: pytest.MonkeyPatch, method: str, path: str, body: dict[str, str] | None
+) -> None:
+    # Given the lane refuses the exec because its queue is full.
+    agent = _running_agent()
+    cli = _GogCli()
+
+    async def check_access(_current_user, _agent_id):
+        return agent, "manage"
+
+    monkeypatch.setattr(gogcli_api, "check_agent_access", check_access)
+    monkeypatch.setattr(gogcli_api.agent_manager, "docker_client", SimpleNamespace(container=cli))
+    BusyLane(monkeypatch, gogcli_oauth).refuse_first(1)
+    app = FastAPI()
+    app.include_router(gogcli_api.router)
+    app.add_exception_handler(DockerBusyError, cast("ExceptionHandler", docker_busy))
+    app.dependency_overrides[get_current_user] = lambda: _user()
+    # When the user calls the route.
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.request(method, f"/agents/{agent.id}/gogcli/{path}", json=body)
+    # Then the request is retryable: 503 with Retry-After, and no exec reached the guest.
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "5"
+    assert response.json()["detail"]["code"] == "docker_busy"
+    assert cli.calls == []

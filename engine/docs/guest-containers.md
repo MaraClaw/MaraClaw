@@ -332,7 +332,10 @@ Calls that carry their own deadline keep it: native gateway turns
 and image pulls. The pull deadline is `OPENCLAW_GUEST_IMAGE_PULL_TIMEOUT_SECONDS`, for
 a registry or digest-pinned guest image on ordinary starts and replacements and on
 [OpenClaw upgrades](openclaw-updates.md#image-preparation-and-retry). The sandbox
-Docker backend uses its own client and is not affected.
+[Docker backend](../app/services/sandbox/local/docker_backend.py) builds its own client
+with the same CLI deadline, raised to `SANDBOX_MAX_TIMEOUT` when that is longer because
+`container.wait` blocks for a whole execution (`0` leaves it unbounded), so a stalled
+call cannot hold an anyio worker thread; it stays on anyio's threads, not the Docker lane.
 
 Both values come from the settings object that `get_settings` caches, so a running
 engine process keeps the value it first read; changing either needs a restart. The

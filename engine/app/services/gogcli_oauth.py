@@ -1,13 +1,17 @@
-"""OAuth handoff helpers for gogcli inside OpenClaw containers."""
+"""OAuth handoff helpers for gogcli inside OpenClaw containers.
+
+Each exec is a request-driven Docker call: it takes one interactive slot of the Docker lane, and a full queue raises
+``DockerBusyError`` for the HTTP boundary to answer 503 with ``Retry-After``.
+"""
 
 from collections.abc import Iterable, Sequence
 from typing import ClassVar, Final, Protocol
 
-from anyio.to_thread import run_sync
 from pydantic import BaseModel, ConfigDict
 from pywhales import ClientNotFoundError
 from pywhales.exceptions import DockerException, NoSuchContainer
 
+from app.services.docker_capacity import DockerPriority, run_docker
 from app.services.gogcli_runtime import GogcliAuthStatus, extract_gogcli_auth_url, parse_gogcli_auth_status
 
 type DockerExecuteOutput = str | Iterable[tuple[str, bytes]] | None
@@ -89,7 +93,7 @@ async def _execute_gogcli_command(
         return docker_client.execute(container_id, argv, stream=False)
 
     try:
-        return _docker_execute_result_parts(await run_sync(execute))
+        return _docker_execute_result_parts(await run_docker(execute, priority=DockerPriority.INTERACTIVE))
     except DockerException as error:
         return _docker_exception_result_parts(error)
 

@@ -252,6 +252,12 @@ class Settings(BaseSettings):
     # Threads of the system email lane: authentication, broadcast, admission and incident mail (the leased workers send
     # up to 5 + 5 + 5 + 4 at once) and the invitation, reset, verification and SMTP-test sends of request handlers.
     SYSTEM_EMAIL_LANE_THREADS: int = Field(default=32, ge=1, le=128)
+    # Threads of the guest-config lane: every openclaw.json rewrite a native claim, a company model push or an MCP
+    # restore makes (atomic JSON writes with fsync, the OAuth profile read, the config rehearsal) runs there, apart from
+    # the event loop and every other thread pool, as do a guest start's rehearsal and state preparation and the MCP
+    # config sync. A step holds a thread for as long as its fsync takes, so a slow volume can occupy no more than this
+    # many; further callers wait for a thread, up to 8 per thread, and are then refused.
+    GUEST_CONFIG_LANE_THREADS: int = Field(default=8, ge=1, le=64)
     # Public auth throttling: fixed windows in Redis, checked before any password check or email send.
     AUTH_RATE_LIMIT_WINDOW_SECONDS: int = Field(default=300, ge=1)
     # Attempts per window for one account (login, forgot-password, resend-verification each count separately).
