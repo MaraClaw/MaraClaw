@@ -7,15 +7,18 @@ from pathlib import Path
 from typing import override
 
 import anyio
+import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 
 from app.api import files
 from app.core.domain.users import UserRole
+from app.core.security import get_current_user
 from app.core.thread_slots import SlotsBusyError
 from app.records.agent import AgentRecord
 from app.records.user import UserRecord
 from app.services.agent_manager import AgentManager
+from app.services.document_parser import MAX_INPUT_BYTES
 from app.services.storage_runtime.base import (
     ConditionalWriteResult,
     MaterializedFile,
@@ -25,6 +28,7 @@ from app.services.storage_runtime.base import (
 )
 from app.services.storage_runtime.fallback import FallbackStorageBackend
 from materialize_fixtures import GatedObject, Pause, temp_contents, temp_files, temp_root
+from upload_body_fixtures import assert_multipart_ceiling_refuses
 
 __all__ = ["temp_root"]
 
@@ -143,6 +147,49 @@ def make_agent(agent_id: uuid.UUID, creator_id: uuid.UUID) -> AgentRecord:
 
 async def allow_access(user, agent_id: uuid.UUID):
     return make_agent(agent_id, user.id), "manage"
+
+
+@pytest.mark.parametrize(
+    ("path", "first_handler_step"),
+    [
+        pytest.param(
+            "/api/agents/00000000-0000-0000-0000-000000000001/files/upload", "check_agent_access", id="workspace"
+        ),
+        pytest.param("/api/enterprise/knowledge-base/upload", "_upload_filename", id="enterprise"),
+    ],
+)
+@pytest.mark.parametrize("declared_length", [True, False], ids=["declared", "chunked"])
+async def test_workspace_and_enterprise_ceilings_refuse_before_parsing_or_authorizing(
+    monkeypatch: pytest.MonkeyPatch, path: str, first_handler_step: str, declared_length: bool
+) -> None:
+    await assert_multipart_ceiling_refuses(
+        monkeypatch, path, MAX_INPUT_BYTES, files, first_handler_step, declared_length
+    )
+
+
+async def test_in_limit_chunked_enterprise_upload_reaches_storage(monkeypatch: pytest.MonkeyPatch) -> None:
+    user = UserRecord(id=uuid.uuid4(), tenant_id=uuid.uuid4(), role=UserRole.ORG_ADMIN)
+    storage = PrefixOnlyStorage()
+    monkeypatch.setattr(files, "get_storage_backend", lambda: storage)
+    app = FastAPI()
+    app.include_router(files.enterprise_kb_router, prefix="/api")
+    app.dependency_overrides[get_current_user] = lambda: user
+
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b'--kb\r\nContent-Disposition: form-data; name="file"; filename="guide.bin"\r\n\r\n'
+        yield b"enterprise guide"
+        yield b"\r\n--kb--\r\n"
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/api/enterprise/knowledge-base/upload",
+            headers={"Content-Type": "multipart/form-data; boundary=kb"},
+            content=chunks(),
+        )
+    assert response.status_code == 200
+    assert response.json()["size"] == len(b"enterprise guide")
+    assert response.json()["path"] == "guide.bin"
+    assert storage.objects == {f"enterprise_info_{user.tenant_id}/guide.bin": b"enterprise guide"}
 
 
 @pytest.mark.asyncio

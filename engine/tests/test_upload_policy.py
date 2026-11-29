@@ -115,3 +115,8 @@ async def test_workspace_image_upload_uses_file_limit(
     assert response.status_code == expected_status
     if expected_status == 200:
         assert response.json()["size"] == size
+    else:
+        assert response.json()["detail"] == (
+            "Document is too large to read safely (50.0 MB). "
+            "Please split or convert it to a smaller text/Markdown excerpt first."
+        )
