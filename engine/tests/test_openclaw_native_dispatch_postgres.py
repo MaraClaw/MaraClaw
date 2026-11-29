@@ -1,18 +1,30 @@
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import anyio
 import pytest
 
 import test_shared_gateway_postgres as shared_fixtures
+from app.core.json_types import JsonObject
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.db.connection import DbConnection
 from app.db.errors import LockNotAvailableError
 from app.db.session import get_connection, transaction
 from app.records.agent import AgentRecord
-from app.services import openclaw_gateway_delivery as delivery
+from app.records.gateway_message import GatewayMessageRecord
+from app.services import openclaw_gateway_delivery as delivery, openclaw_native_claims as claims
+from app.services.agent_manager import AgentManager, agent_manager
+from app.services.llm.turn import ModelBundle
+from app.services.openclaw_guest_config import GuestConfigWriteError
+from app.services.openclaw_model_selection import ResolvedModel
 from app.services.openclaw_shared_dispatch import claim_ready_shared
+from guest_config_fakes import BlockingCalls, blocking, subscription_model
 from test_chat_submission_postgres import ReceiptDatabase
+from thread_lane_fixtures import ParkedThread
+
+__all__ = ["blocking"]
 
 receipt_database = shared_fixtures.receipt_database
 pooled_database = shared_fixtures.pooled_database
@@ -115,6 +127,75 @@ async def test_ordinary_claim_race_keeps_uncertain_head_and_blocks_recovery(
         pending, _ = await gateway_message_dao.pending_dispatch_page(50)
     assert blocked is None
     assert [item.id for item in pending] == []
+
+
+@pytest.mark.parametrize("writable", [True, False], ids=["commit", "rollback"])
+async def test_ordinary_claim_holds_the_row_until_guest_config_is_written(
+    pooled_database: ReceiptDatabase, blocking: BlockingCalls, monkeypatch: pytest.MonkeyPatch, writable: bool
+) -> None:
+    db = pooled_database
+    path = agent_manager._agent_dir(db.agent.id) / "openclaw.json"
+    path.parent.mkdir()
+    model = subscription_model(db.agent.tenant_id)
+    async with transaction(db.first):
+        message = await gateway_message_dao.create(
+            obj_in={
+                "agent_id": db.agent.id,
+                "content": "configure before delivery",
+                "status": "pending",
+                "guest_model_ref": "xai/grok-4.8",
+            }
+        )
+    monkeypatch.setattr(
+        claims, "resolve_stored_model", AsyncMock(return_value=ResolvedModel(ModelBundle(primary=model), model))
+    )
+    parked = ParkedThread()
+    write = AgentManager._atomic_write_json
+
+    def park_write(manager: AgentManager, target: Path, config: JsonObject) -> bool:
+        if target == path:
+            parked.run()
+            if not writable:
+                raise OSError("workspace volume unavailable")
+        return write(manager, target, config)
+
+    monkeypatch.setattr(AgentManager, "_atomic_write_json", park_write)
+    claimed: list[GatewayMessageRecord | None] = []
+
+    async def claim() -> None:
+        if writable:
+            claimed.append(await claims.claim_ordinary_turn(db.agent, message.id))
+        else:
+            with pytest.raises(GuestConfigWriteError):
+                _ = await claims.claim_ordinary_turn(db.agent, message.id)
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(claim)
+            try:
+                await parked.entered.wait()
+                async with transaction(db.second):
+                    uncommitted = await gateway_message_dao.get_for_agent(message.id, db.agent.id)
+                    assert uncommitted is not None
+                    assert uncommitted.status == "pending"
+                with pytest.raises(LockNotAvailableError):
+                    async with transaction(db.second):
+                        await db.second.execute(
+                            "SELECT id FROM agents WHERE id = %(id)s FOR UPDATE NOWAIT", {"id": db.agent.id}
+                        )
+            finally:
+                parked.release.set()
+
+    async with transaction(db.second):
+        stored = await gateway_message_dao.get_for_agent(message.id, db.agent.id)
+    assert stored is not None
+    if writable:
+        assert path.is_file()
+        assert [row.id for row in claimed if row is not None] == [message.id]
+        assert stored.status == "delivered"
+        blocking.assert_only_on_the_lane()
+    else:
+        assert (stored.status, stored.delivered_at, path.exists()) == ("pending", None, False)
 
 
 async def test_native_settlement_holds_agent_lock_before_report_and_blocks_competing_claim(
