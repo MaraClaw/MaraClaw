@@ -394,6 +394,8 @@ class Settings(BaseSettings):
     SCHEDULE_MAX_CONCURRENT_EXECUTIONS: int = Field(default=8, ge=1, le=256)
     # Per-worker cap on concurrently running trigger invocations (claimed triggers and agent-to-agent wakes share it).
     TRIGGER_MAX_CONCURRENT_INVOCATIONS: int = Field(default=8, ge=1, le=256)
+    # Per-worker cap on concurrently running agent heartbeats.
+    HEARTBEAT_CONCURRENCY: int = Field(default=10, ge=1, le=100)
     # Wall-clock budget of one background run. When it runs out the run stops at its next guarded checkpoint and is
     # recorded as timed out, so a hung tool cannot hold its lease or capacity slot indefinitely.
     SCHEDULE_RUN_BUDGET_SECONDS: float = Field(default=1800.0, gt=0, le=86400, allow_inf_nan=False)

@@ -34,7 +34,7 @@ HEARTBEAT_INTERVAL_SECONDS = 60.0
 HEARTBEAT_MD_MAX_CHARS: Final = 16_000
 """Characters of HEARTBEAT.md that go into the heartbeat instruction; a longer file is cut and ends in a marker."""
 PROGRESS_BUDGET_SECONDS: Final = 300.0
-HEARTBEAT_CONCURRENCY: Final = 10
+HEARTBEAT_CONCURRENCY: Final = get_settings().HEARTBEAT_CONCURRENCY
 """Heartbeats one worker runs at once, and the most agents a tick selects as due."""
 _HEARTBEAT_SEMAPHORE = asyncio.Semaphore(HEARTBEAT_CONCURRENCY)
 _HEARTBEAT_TASKS: set[asyncio.Task[None]] = set()
