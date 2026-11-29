@@ -21,6 +21,7 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Protocol
 from uuid import UUID
 
@@ -325,17 +326,26 @@ class UpgradeExecutor:
                 logger.warning("[OpenClawUpdate] post-success cleanup left an artifact run={}: {}", run.id, exc)
 
     async def _ready(self, reference: str) -> bool:
-        """Two consecutive in-guest ``/readyz`` passes within the bound."""
-        deadline = anyio.current_time() + self.ready_timeout
+        """Two consecutive in-guest ``/readyz`` passes, excluding time spent waiting for Docker admission."""
+
+        def ready(timeout: float) -> tuple[bool, float]:
+            admitted_at = monotonic()
+            return self.docker.ready(reference, timeout), admitted_at
+
+        deadline = monotonic() + self.ready_timeout
         passes = 0
-        while (remaining := deadline - anyio.current_time()) > 0:
-            probed = await self._docker(self.docker.ready, reference, remaining, journaled=True, abandon_on_cancel=True)
+        while (requested_at := monotonic()) < deadline:
+            probed, admitted_at = await self._docker(
+                ready, deadline - requested_at, journaled=True, abandon_on_cancel=True
+            )
+            # Queueing and refusal backoff are not evidence of an unready guest.
+            deadline += admitted_at - requested_at
             passes = passes + 1 if probed else 0
-            if anyio.current_time() >= deadline:
+            if (remaining := deadline - monotonic()) <= 0:
                 return False
             if passes >= READY_PASSES:
                 return True
-            await anyio.sleep(min(self.ready_interval, max(0, deadline - anyio.current_time())))
+            await anyio.sleep(min(self.ready_interval, remaining))
         return False
 
     async def _rollback(self, run: OpenClawUpdateRunRecord, agent_dir: Path, code: str) -> None:

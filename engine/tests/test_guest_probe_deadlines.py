@@ -51,7 +51,8 @@ async def test_upgrade_rejects_second_pass_at_or_after_deadline(tmp_path, monkey
     monkeypatch.setattr(
         type(harness.docker), "ready", lambda _docker, reference, timeout=120.0: ready(reference, timeout)
     )
-    monkeypatch.setattr(openclaw_update_executor, "anyio", SimpleNamespace(current_time=lambda: now, sleep=sleep))
+    monkeypatch.setattr(openclaw_update_executor, "monotonic", lambda: now)
+    monkeypatch.setattr(openclaw_update_executor, "anyio", SimpleNamespace(sleep=sleep))
     # When readiness completes its second successful command.
     result = await harness.executor._ready("old-id")
     # Then an expired readiness budget cannot authorize publication.
@@ -111,7 +112,8 @@ async def test_readiness_caps_sleep_to_remaining_deadline(tmp_path, monkeypatch,
     harness.executor.ready_timeout = 120.0
     harness.executor.ready_interval = 2.0
     monkeypatch.setattr(type(harness.docker), "ready", probe)
-    monkeypatch.setattr(openclaw_update_executor, "anyio", SimpleNamespace(current_time=lambda: now, sleep=sleep))
+    monkeypatch.setattr(openclaw_update_executor, "monotonic", lambda: now)
+    monkeypatch.setattr(openclaw_update_executor, "anyio", SimpleNamespace(sleep=sleep))
     # When a normal polling interval would overrun the remaining budget.
     result = (
         await harness.executor._ready("old-id")

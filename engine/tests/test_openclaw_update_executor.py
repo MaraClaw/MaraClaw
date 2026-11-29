@@ -932,6 +932,45 @@ async def test_a_few_refusals_delay_a_rollback_step_without_skipping_or_repeatin
     )
 
 
+@pytest.mark.parametrize("admission", ["backoff", "queued"])
+@pytest.mark.parametrize("fail_start", [False, True], ids=["cutover", "rollback"])
+async def test_a_healthy_guest_keeps_its_readiness_budget_behind_a_busy_lane(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, admission: str, fail_start: bool
+) -> None:
+    lane = BusyLane(monkeypatch, executor_module)
+    _ = record_backoff(monkeypatch, h.docker)
+    h.manager.fail_start = fail_start
+    h.executor.ready_timeout = executor_module.READY_TIMEOUT_SECONDS
+    refusals = executor_module.BUSY_RETRY_ATTEMPTS - 1 if admission == "backoff" else 0
+    left = refusals
+
+    def busy(operation: str) -> bool:
+        nonlocal left
+        if operation != "ready":
+            return False
+        if left:
+            left -= 1
+            return True
+        left = refusals
+        if admission == "queued":
+            # Admission takes a whole readiness window, but each admitted probe passes in a second.
+            h.docker.probe_clock += h.executor.ready_timeout
+        return False
+
+    lane.refusing = busy
+    await h.executor.process(h.run.id)
+
+    if fail_start:
+        assert (h.stored_run.state, h.stored_run.failure_code) == ("failed", "start_failed")
+        assert h.running_names() == {guest_container_name(h.agent.id): "old-id"}
+        assert (h.stored_agent.status, h.stored_agent.openclaw_image_id) == ("running", OLD_IMAGE)
+    else:
+        assert h.stored_run.state == "succeeded"
+        assert h.stored_agent.openclaw_image_id == NEW_IMAGE
+    assert lane.refused == ["ready"] * (READY_PASSES * refusals)
+    assert [operation for operation, _priority in lane.admitted].count("ready") == READY_PASSES
+
+
 @pytest.mark.parametrize("phase", ["before_new_writer", "after_new_writer"])
 async def test_a_lane_that_outlasts_every_retry_leaves_the_run_in_cutover_for_the_next_pass_to_roll_back(
     h: Harness, monkeypatch: pytest.MonkeyPatch, phase: str

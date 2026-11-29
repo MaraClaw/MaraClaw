@@ -54,7 +54,7 @@ class FakeDocker:
     probe_clock: float = 0.0
 
     def clock(self) -> float:
-        """Virtual time that advances only by ``probe_seconds`` per readiness probe, whatever the machine's load."""
+        """Virtual time driven by the probes and any waits scripted by the test."""
         return self.probe_clock
 
     def _find(self, ref: str) -> FakeContainer | None:
@@ -131,9 +131,7 @@ def use_target_image(monkeypatch: pytest.MonkeyPatch, image: str = REGISTRY_IMAG
 
 def use_probe_clock(monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> None:
     """Measure the executor's readiness budget on ``docker.clock`` instead of the event loop's wall clock."""
-    monkeypatch.setattr(
-        openclaw_update_executor, "anyio", SimpleNamespace(current_time=docker.clock, sleep=anyio.sleep)
-    )
+    monkeypatch.setattr(openclaw_update_executor, "monotonic", docker.clock)
 
 
 def record_backoff(monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> list[float]:
@@ -142,9 +140,11 @@ def record_backoff(monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> list[
 
     async def sleep(seconds: float) -> None:
         delays.append(seconds)
+        docker.probe_clock += seconds
         await anyio.lowlevel.checkpoint()
 
-    monkeypatch.setattr(openclaw_update_executor, "anyio", SimpleNamespace(current_time=docker.clock, sleep=sleep))
+    use_probe_clock(monkeypatch, docker)
+    monkeypatch.setattr(openclaw_update_executor, "anyio", SimpleNamespace(sleep=sleep))
     return delays
 
 
