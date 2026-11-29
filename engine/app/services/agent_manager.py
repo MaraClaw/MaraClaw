@@ -864,6 +864,8 @@ class AgentManager:
         tavily_skill = json_object_from(skill_entries[TAVILY_SEARCH_SKILL_FOLDER])
         tavily_env = json_object_from(tavily_skill["env"])
         container_envs.update({key: value for key, value in tavily_env.items() if isinstance(value, str)})
+        if isinstance(workspace_id := getattr(agent, "primary_workspace_id", None), str):
+            container_envs["PRIMARY_WORKSPACE_ID"] = workspace_id
         gateway_key = _read_gateway_key_file(agent_dir)
         if gateway_key not in (None, ""):
             container_envs["MARACLAW_GATEWAY_API_KEY"] = gateway_key

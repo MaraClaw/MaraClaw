@@ -2,6 +2,7 @@
 
 import json
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -40,12 +41,14 @@ class _Docker:
         self.system = SimpleNamespace(info=lambda: SimpleNamespace(logging_driver="json-file"))
         self.images: list[str] = []
         self.mounts: list[tuple[str, str, str]] = []
+        self.environment: dict[str, str] = {}
 
     def run(
-        self, image: str, *_args: object, volumes: list[tuple[str, str, str]], **_kwargs: object
+        self, image: str, *_args: object, volumes: list[tuple[str, str, str]], envs: dict[str, str], **_kwargs: object
     ) -> SimpleNamespace:
         self.images.append(image)
         self.mounts = volumes
+        self.environment = envs
         return SimpleNamespace(id="new-container-id")
 
 
@@ -141,3 +144,15 @@ async def test_default_start_still_rehydrates(tmp_path, monkeypatch):
     await env.manager.start_container(env.agent)
     assert env.materialized == [env.agent_id]
     assert env.restored == [env.agent_id]
+
+
+@pytest.mark.parametrize("image", [None, "sha256:target"], ids=["first-start", "image-replacement"])
+async def test_new_guest_receives_the_stored_workspace_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, image: str | None
+) -> None:
+    workspace_id = "86c21f335599449fb992"
+    env = _Env(tmp_path, monkeypatch, openclaw_image_id=None, primary_workspace_id=workspace_id)
+
+    await env.manager.start_container(env.agent, image=image, rehydrate=image is None)
+
+    assert env.docker.environment["PRIMARY_WORKSPACE_ID"] == workspace_id
