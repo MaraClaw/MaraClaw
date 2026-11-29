@@ -2,10 +2,12 @@
 
 import asyncio
 import contextlib
+import math
 import time
 import uuid
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import anyio
@@ -22,6 +24,7 @@ from app.dao.chat_dao import chat_message_dao, chat_session_dao
 from app.db.session import connection_ctx
 from app.records.agent import AgentRecord
 from app.records.user import UserRecord
+from app.runtime.tasks import cancel_tasks
 from app.schemas.chat_wire import ChatEventType, ChatRejectionReason, serialize_chat_server_event
 from app.services import chat_tickets
 from app.services.chat_persist import persist_chat_message
@@ -55,10 +58,11 @@ from app.services.realtime_runtime.chat_authorization import (
     read_delivery_acl_version,
 )
 from app.services.realtime_runtime.contracts import RealtimePresence, RoutingOutcome
-from app.services.realtime_runtime.fanout import encode_event_text, fan_out
+from app.services.realtime_runtime.fanout import LOCAL_FANOUT_CONCURRENCY, encode_event_text, fan_out
 from app.services.realtime_runtime.router import (
     DEFAULT_SEND_TIMEOUT_SECONDS,
     PRESENCE_REFRESH_SECONDS,
+    PRESENCE_TTL_SECONDS,
     UserSocketLimitError,
     resolve_authorization_wait,
     resolve_send_timeout,
@@ -139,6 +143,26 @@ async def _send_chat_event(websocket: WebSocket, message: RealtimeMessage) -> No
     await websocket.send_json(serialize_chat_server_event(message))
 
 
+@dataclass(frozen=True, slots=True)
+class _Withdrawal:
+    """Why a socket left delivery: the code its client is closed with, the name of its close task and, when a failed
+    close is reported at all, the operation it is reported under (a stalled peer's close fails as a matter of course)."""
+
+    close_code: int
+    name: str
+    close_failure_operation: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PresenceRemoval:
+    """A withdrawn socket's registered presence and the presence refresh that was in flight when it was withdrawn."""
+
+    agent_id: str
+    connection_id: str
+    presence: RealtimePresence
+    refreshing: asyncio.Event | None
+
+
 class ConnectionManager:
     """Manage WebSocket connections per agent, evict the ones whose sends keep timing out and close the revoked ones.
 
@@ -153,8 +177,13 @@ class ConnectionManager:
         self._send_timeouts: dict[WebSocket, int] = {}
         # Sockets withdrawn from delivery: evicted after stalling, or closed because their canonical-session access ended.
         self._withdrawn: weakref.WeakSet[WebSocket] = weakref.WeakSet()
-        # Presence ids of withdrawn sockets until their Redis removal finished; this instance's presence reads skip them.
-        self._withdrawn_presence: set[str] = set()
+        # Presence ids of withdrawn sockets mapped to the loop time until which this instance's presence reads skip
+        # them: forever while their Redis removal is pending, then until the record's TTL if the removal failed.
+        self._withdrawn_presence: dict[str, float] = {}
+        # Presence refreshes in flight, so a withdrawal removes presence only after the refresh that could rewrite it.
+        self._refreshing: dict[WebSocket, asyncio.Event] = {}
+        # Caps the Redis presence removals in flight across every withdrawal, so a mass withdrawal cannot flood Redis.
+        self._presence_gate: asyncio.Semaphore = asyncio.Semaphore(LOCAL_FANOUT_CONCURRENCY)
         self._eviction_tasks: set[asyncio.Task[None]] = set()
 
     async def connect(
@@ -217,7 +246,8 @@ class ConnectionManager:
         if timeouts < STALLED_SEND_EVICTION_THRESHOLD:
             self._send_timeouts[websocket] = timeouts
             return False
-        self._withdraw(agent_id, websocket, EVICTION_CLOSE_CODE, name="ws-eviction")
+        self._remove_local(agent_id, websocket)
+        self._withdraw(agent_id, websocket, _Withdrawal(EVICTION_CLOSE_CODE, "ws-eviction"))
         logger.warning(
             "[WS] Evicted chat socket for agent {} after {} consecutive send timeouts",
             agent_id,
@@ -233,7 +263,8 @@ class ConnectionManager:
         """
         if not self._listed(agent_id, websocket):
             return
-        self._withdraw(agent_id, websocket, close_code, name="ws-revocation")
+        self._remove_local(agent_id, websocket)
+        self._withdraw(agent_id, websocket, _Withdrawal(close_code, "ws-revocation"))
         logger.info(
             "[WS] Closing chat socket for agent {} with {}: canonical session access revoked", agent_id, close_code
         )
@@ -243,64 +274,119 @@ class ConnectionManager:
             ws is websocket for ws, _, _ in self._local_connections(agent_id)
         )
 
-    def _withdraw(self, agent_id: str, websocket: WebSocket, close_code: int, *, name: str) -> None:
-        """Withdraw the socket from delivery and presence without awaiting, then close it in an owned, bounded task."""
+    def _withdraw(self, agent_id: str, websocket: WebSocket, withdrawal: _Withdrawal) -> None:
+        """Withdraw a socket that is already off its agent's list from delivery and presence without awaiting, then
+        retire it in an owned task that removes its presence and closes it, each step bounded."""
         self._withdrawn.add(websocket)
         _ = self._send_timeouts.pop(websocket, None)
-        self._remove_local(agent_id, websocket)
         registered = realtime_router.registered(websocket)
-        # The handler's presence refresh rewrites expired presence under this id; cleared, it has nothing to rewrite.
+        # The handler's presence refresh rewrites expired presence under this id; cleared, it has nothing to rewrite, and
+        # the handler's own disconnect finds nothing to remove, so the removal below is the only one.
         websocket.state.realtime_connection_id = None
         websocket.state.realtime_presence = None
+        removal = None
         if registered is not None:
-            self._withdrawn_presence.add(registered[0])
-        task = asyncio.create_task(self._close_withdrawn(agent_id, websocket, registered, close_code), name=name)
+            connection_id, presence = registered
+            self._withdrawn_presence[connection_id] = math.inf
+            removal = _PresenceRemoval(agent_id, connection_id, presence, self._refreshing.get(websocket))
+        task = asyncio.create_task(self._retire(agent_id, websocket, withdrawal, removal), name=withdrawal.name)
         self._eviction_tasks.add(task)
         task.add_done_callback(self._eviction_tasks.discard)
 
-    async def _close_withdrawn(
-        self,
-        agent_id: str,
-        websocket: WebSocket,
-        registered: tuple[str, RealtimePresence] | None,
-        close_code: int,
+    async def _retire(
+        self, agent_id: str, websocket: WebSocket, withdrawal: _Withdrawal, removal: _PresenceRemoval | None
     ) -> None:
-        """Remove the withdrawn socket's Redis presence, then close it with ``close_code``; each step is bounded."""
-        if registered is not None:
-            connection_id, presence = registered
-            try:
-                async with asyncio.timeout(EVICTION_CLOSE_TIMEOUT_SECONDS):
-                    await realtime_router.unregister_connection_id(
-                        agent_id=agent_id, connection_id=connection_id, presence=presence
-                    )
-            except Exception as error:
-                report_exception(error, source="websocket", operation="eviction-presence")
-                logger.warning(
-                    "[WS] Failed to remove presence of evicted socket for agent {}: {}", agent_id, type(error).__name__
-                )
-            finally:
-                # A record left behind expires with its TTL: the refresh can no longer find its id.
-                self._withdrawn_presence.discard(connection_id)
+        """Remove the withdrawn socket's Redis presence and close it, side by side; neither waits for the other.
+
+        A close never sits behind the queue of presence removals: the Redis that dropped a subscription is often slow
+        to answer, and a client that is not told to reconnect keeps missing events. A removal never sits behind a peer
+        that is not reading. A client that reconnects before its old record is gone counts it against its own socket
+        cap, is refused with 4029 and backs off; by its retry the record is removed or expired.
+        """
+        async with asyncio.TaskGroup() as group:
+            if removal is not None:
+                _ = group.create_task(self._remove_presence(removal))
+            _ = group.create_task(self._close(agent_id, websocket, withdrawal))
+
+    async def _close(self, agent_id: str, websocket: WebSocket, withdrawal: _Withdrawal) -> None:
+        """Close the withdrawn socket with the withdrawal's code, under one `EVICTION_CLOSE_TIMEOUT_SECONDS` bound."""
         if WebSocketState.DISCONNECTED in (websocket.application_state, websocket.client_state):
             return
         try:
             async with asyncio.timeout(EVICTION_CLOSE_TIMEOUT_SECONDS):
-                await websocket.close(code=close_code)
+                await websocket.close(code=withdrawal.close_code)
         except Exception as error:
+            if withdrawal.close_failure_operation is not None:
+                report_exception(error, source="websocket", operation=withdrawal.close_failure_operation)
             logger.warning("[WS] Failed to close withdrawn socket for agent {}: {}", agent_id, type(error).__name__)
 
-    async def drain_evictions(self) -> None:
-        """Wait for the eviction and revocation closes in flight; every step of one is bounded, so this returns within
-        those bounds."""
+    async def _remove_presence(self, removal: _PresenceRemoval) -> None:
+        """Remove one withdrawn socket's presence from Redis, once, after the refresh that was in flight at withdrawal.
+
+        Time queued for a slot of `_presence_gate` is not part of the bound: every removal gets its own
+        `EVICTION_CLOSE_TIMEOUT_SECONDS` for the wait on that refresh and the Redis call, however many slow removals
+        were ahead of it. The id stays out of this instance's presence reads until the removal is confirmed; a removal
+        that failed, timed out or was cancelled (queued or not) leaves the record to expire, so the id stays out until
+        then too.
+        """
+        removed = False
+        try:
+            async with self._presence_gate, asyncio.timeout(EVICTION_CLOSE_TIMEOUT_SECONDS):
+                if removal.refreshing is not None:
+                    _ = await removal.refreshing.wait()
+                await realtime_router.unregister_connection_id(
+                    agent_id=removal.agent_id, connection_id=removal.connection_id, presence=removal.presence
+                )
+            removed = True
+        except Exception as error:
+            report_exception(error, source="websocket", operation="eviction-presence")
+            logger.warning(
+                "[WS] Failed to remove presence of evicted socket for agent {}: {}",
+                removal.agent_id,
+                type(error).__name__,
+            )
+        finally:
+            if removed:
+                del self._withdrawn_presence[removal.connection_id]
+            else:
+                self._withdrawn_presence[removal.connection_id] = (
+                    asyncio.get_running_loop().time() + PRESENCE_TTL_SECONDS
+                )
+
+    def _hidden_presence(self) -> Collection[str]:
+        """The presence ids this instance's reads skip, after dropping the holds that outlived the record's TTL."""
+        now = asyncio.get_running_loop().time()
+        for connection_id in [id_ for id_, until in self._withdrawn_presence.items() if until <= now]:
+            del self._withdrawn_presence[connection_id]
+        return self._withdrawn_presence.keys()
+
+    async def drain_evictions(self, grace_seconds: float | None = None) -> None:
+        """Wait for the closes of withdrawn sockets in flight, then return.
+
+        Every step of one is bounded, so without a grace the wait ends within those bounds. With one (shutdown), what is
+        still running after ``grace_seconds`` is cancelled and joined up to the step's deadline, so no Redis call of a
+        withdrawal is left running when the pools close.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = None if grace_seconds is None else loop.time() + grace_seconds
         while self._eviction_tasks:
-            _ = await asyncio.gather(*self._eviction_tasks, return_exceptions=True)
+            timeout = None if deadline is None else max(0.0, deadline - loop.time())
+            _, pending = await asyncio.wait(tuple(self._eviction_tasks), timeout=timeout)
+            if pending:
+                await cancel_tasks(tuple(self._eviction_tasks), label="WebSocket closes")
+                return
 
     async def refresh_presence(self, agent_id: str, websocket: WebSocket) -> None:
+        refreshed = asyncio.Event()
+        self._refreshing[websocket] = refreshed
         try:
             await realtime_router.refresh_connection(agent_id=agent_id, websocket=websocket)
         except RedisError as error:
             report_exception(error, source="websocket", operation="presence-refresh")
             logger.warning("[WS] Failed to refresh presence for agent {}: {}", agent_id, error)
+        finally:
+            del self._refreshing[websocket]
+            refreshed.set()
 
     def _local_connections(self, agent_id: str) -> list[WebSocketConnection]:
         return self.active_connections.get(agent_id, [])
@@ -381,20 +467,18 @@ class ConnectionManager:
         _ = await fan_out(targets, deliver)
 
     async def close_local_connections(self) -> None:
-        """Close every local chat socket with a reconnectable code so each client refetches what a lost subscription dropped."""
-        sockets = [ws for connections in list(self.active_connections.values()) for ws, _, _ in list(connections)]
+        """Withdraw every local chat socket and close each with ``RESUBSCRIBE_CLOSE_CODE``, so each client reconnects and
+        refetches what a lost subscription dropped.
 
-        async def close(ws: WebSocket) -> bool:
-            try:
-                async with asyncio.timeout(DEFAULT_SEND_TIMEOUT_SECONDS):
-                    await ws.close(code=RESUBSCRIBE_CLOSE_CODE)
-            except Exception as error:
-                report_exception(error, source="websocket", operation="resubscribe-close")
-                logger.warning(f"[WS] Failed to close connected client after resubscribe: {error}")
-                return False
-            return True
-
-        _ = await fan_out(sockets, close)
+        There is no await here: when this returns every socket is off delivery and out of this instance's presence
+        reads, and the closes (each under ``EVICTION_CLOSE_TIMEOUT_SECONDS``) run in tasks the manager owns, so the
+        subscriber takes the next event while they finish and a stalled client delays no other.
+        """
+        withdrawal = _Withdrawal(RESUBSCRIBE_CLOSE_CODE, "ws-resubscribe", close_failure_operation="resubscribe-close")
+        for agent_id, connections in self.active_connections.items():
+            self.active_connections[agent_id] = []
+            for websocket, _, _ in connections:
+                self._withdraw(agent_id, websocket, withdrawal)
 
     async def send_message(self, agent_id: str, message: RealtimeMessage) -> RoutingOutcome:
         return await realtime_router.route_message(
@@ -439,7 +523,7 @@ class ConnectionManager:
 
     async def get_active_session_ids(self, agent_id: str) -> list[str]:
         """Return distinct session IDs for all active WS connections of an agent."""
-        return await realtime_router.get_active_session_ids(agent_id, hidden=self._withdrawn_presence)
+        return await realtime_router.get_active_session_ids(agent_id, hidden=self._hidden_presence())
 
     async def is_user_viewing_session(self, agent_id: str, session_id: str, user_id: str) -> bool:
         """Return True if the given platform user currently has this exact session open."""
@@ -447,7 +531,7 @@ class ConnectionManager:
             agent_id=agent_id,
             session_id=session_id,
             user_id=user_id,
-            hidden=self._withdrawn_presence,
+            hidden=self._hidden_presence(),
         )
 
 

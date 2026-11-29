@@ -7,13 +7,16 @@ from typing import override
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import WebSocket
 from redis.asyncio import ConnectionPool, Redis
 from redis.asyncio.connection import Connection
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 from redis.exceptions import ConnectionError as RedisConnectionError
+from starlette.types import Message
 from tests.realtime_pipeline_fixtures import PresencePipeline
 
+from app.api import websocket
 from app.core import events
 from app.runtime.tasks import ReconnectBackoff
 from app.services.realtime_runtime import router
@@ -563,3 +566,62 @@ async def test_a_healthy_poll_resets_backoff_before_redis_clears_the_ack_on_disc
         ],
     )
     assert delays == [1.0, 2.0, 1.0]
+
+
+async def test_the_resubscribe_hook_withdraws_every_socket_and_the_next_event_is_handled_while_their_closes_pend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a listed socket whose close is held open, and a subscription that was lost once.
+    pool = ConnectionPool()
+    connection = MemoryConnection()
+    monkeypatch.setattr(pool, "make_connection", lambda: connection)
+    redis = Redis(connection_pool=pool)
+    gate = asyncio.Event()
+    closes: list[int] = []
+
+    async def existing() -> Redis:
+        return redis
+
+    async def receive() -> Message:
+        return {"type": "websocket.connect"}
+
+    async def send(message: Message) -> None:
+        if message["type"] == "websocket.close":
+            closes.append(message["code"])
+            await gate.wait()
+
+    socket = WebSocket({"type": "websocket", "headers": []}, receive, send)
+    await socket.accept()
+    manager = websocket.ConnectionManager()
+    manager.active_connections["agent"] = [(socket, "session", "user")]
+    delivered: list[tuple[bool, list[tuple[WebSocket, str | None, str | None]], bool]] = []
+    handled = asyncio.Event()
+
+    async def deliver(**_kwargs: object) -> None:
+        delivered.append((manager.is_live(socket), list(manager.active_connections["agent"]), gate.is_set()))
+        handled.set()
+
+    monkeypatch.setattr(router, "get_pubsub_redis", existing)
+    instance = router.RealtimeRouter()
+    try:
+        await instance.start(deliver, manager.close_local_connections)
+        assert (await next_command(connection))[0] == "SUBSCRIBE"
+        await settled_ack(connection, instance._instance_channel())
+        await asyncio.wait_for(handled.wait(), 1)
+        handled.clear()
+
+        # When the subscription is re-established and the event right behind its acknowledgment arrives.
+        await reconnect_and_reack(connection, instance)
+        await asyncio.wait_for(handled.wait(), 1)
+
+        # Then the hook had withdrawn the socket before that event was delivered, whose handling did not wait for the
+        # close; the close still ends up delivered with the resubscribe code.
+        assert delivered == [(True, [(socket, "session", "user")], False), (False, [], False)]
+        gate.set()
+        await asyncio.wait_for(manager.drain_evictions(), 1)
+        assert closes == [websocket.RESUBSCRIBE_CLOSE_CODE]
+    finally:
+        gate.set()
+        await instance.stop()
+        await redis.aclose()
+        await pool.aclose()

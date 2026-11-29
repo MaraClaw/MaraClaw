@@ -15,6 +15,7 @@ from app.services.realtime_runtime import router
 from app.services.realtime_runtime.chat_authorization import DeliveryVerdict
 from app.services.realtime_runtime.contracts import LocalDeliverer, RoutingOutcome, encode_session_member
 from app.services.realtime_runtime.fanout import LOCAL_FANOUT_CONCURRENCY
+from loop_clock_fixtures import SETTLE_TURNS, freeze_loop_clock
 
 
 @pytest.mark.parametrize("encoding", ["mapping", "text", "bytes", "bytearray"])
@@ -522,46 +523,119 @@ async def test_resubscribe_still_closes_every_listed_socket_with_1012_and_not_th
     assert evicted.closes == [websocket.EVICTION_CLOSE_CODE]
 
 
-async def test_a_subscriber_gap_tells_every_local_socket_in_bounded_batches() -> None:
-    # Given more sockets than one batch holds, spread over two agents, whose closes are held open.
-    bound = LOCAL_FANOUT_CONCURRENCY
-    gate, saturated = asyncio.Event(), asyncio.Event()
-    in_flight = peak = 0
+async def test_a_subscriber_gap_withdraws_every_local_socket_before_any_close_finishes() -> None:
+    # Given more sockets than one fan-out batch holds, spread over two agents, whose closes are held open.
+    gate, all_closing = asyncio.Event(), asyncio.Event()
+    in_flight = 0
 
     class Holding(Peer):
         @override
         async def _send(self, frame: Message) -> None:
-            nonlocal in_flight, peak
+            nonlocal in_flight
             if frame["type"] != "websocket.close":
                 await super()._send(frame)
                 return
             in_flight += 1
-            peak = max(peak, in_flight)
-            if in_flight >= bound:
-                saturated.set()
-            try:
-                await gate.wait()
-            finally:
-                in_flight -= 1
+            if in_flight == len(peers):
+                all_closing.set()
+            await gate.wait()
             await super()._send(frame)
 
     manager = websocket.ConnectionManager()
-    peers = [Holding() for _ in range(2 * (bound + 3))]
+    peers = [Holding() for _ in range(2 * (LOCAL_FANOUT_CONCURRENCY + 3))]
     for index, peer in enumerate(peers):
         manager.active_connections.setdefault(f"agent-{index % 2}", []).append(
             (await peer.accepted(), "session", "user")
         )
 
-    # When the subscription is re-established.
-    closing = asyncio.create_task(manager.close_local_connections())
-    await asyncio.wait_for(saturated.wait(), 5)
+    # When the subscription is re-established, the hook the subscriber awaits returns with every close still held.
+    await asyncio.wait_for(manager.close_local_connections(), 5)
 
-    # Then only one batch is closing at a time, and once released every socket has been told with 1012.
-    assert in_flight == bound
+    # Then no socket is listed or live, each close runs in a task the manager holds, and none waits for another.
+    assert manager.active_connections == {"agent-0": [], "agent-1": []}
+    assert not any(manager.is_live(peer.socket) for peer in peers)
+    assert len(manager._eviction_tasks) == len(peers)
+    await asyncio.wait_for(all_closing.wait(), 5)
     gate.set()
-    await asyncio.wait_for(closing, 5)
-    assert peak == bound
+    await asyncio.wait_for(manager.drain_evictions(), 5)
     assert [peer.closes for peer in peers] == [[websocket.RESUBSCRIBE_CLOSE_CODE]] * len(peers)
+
+
+async def test_a_stalled_resubscribe_close_holds_no_other_close_and_is_cancelled_by_a_drain_that_ran_out_of_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a client that never acknowledges its close, beside a healthy one, under a bound the test never reaches.
+    monkeypatch.setattr(websocket, "EVICTION_CLOSE_TIMEOUT_SECONDS", 3600.0)
+    stalled, healthy = Peer(stall_close=True), Peer()
+    manager = websocket.ConnectionManager()
+    manager.active_connections["agent"] = [
+        (await stalled.accepted(), "session", "user"),
+        (await healthy.accepted(), "session", "user"),
+    ]
+
+    # When the subscription is re-established.
+    await manager.close_local_connections()
+
+    # Then the healthy client is closed while the stalled one is still being closed.
+    closing = set(manager._eviction_tasks)
+    _, pending = await asyncio.wait(closing, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+    (stalled_task,) = pending
+    assert healthy.closes == [websocket.RESUBSCRIBE_CLOSE_CODE]
+    assert not stalled.close_cancelled
+
+    # And a drain without grace cancels what is left and joins it before returning.
+    await asyncio.wait_for(manager.drain_evictions(0.0), 5)
+    assert stalled_task.cancelled()
+    assert stalled.close_cancelled
+    assert not manager._eviction_tasks
+
+
+async def test_a_drain_that_ran_out_of_grace_also_cancels_work_withdrawn_after_it_began(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a drain waiting on one stalled close, on a loop clock the test moves, and a second socket withdrawn after
+    # the drain took its snapshot.
+    clock = freeze_loop_clock(monkeypatch)
+    monkeypatch.setattr(websocket, "EVICTION_CLOSE_TIMEOUT_SECONDS", 3600.0)
+    first, second = Peer(stall_close=True), Peer(stall_close=True)
+    manager = websocket.ConnectionManager()
+    manager.active_connections["agent"] = [(await first.accepted(), "session", "user")]
+    manager.active_connections["other"] = [(await second.accepted(), "session", "user")]
+    manager.refused("agent", first.socket, 4003)
+    draining = asyncio.create_task(manager.drain_evictions(30.0))
+    for _ in range(SETTLE_TURNS):
+        await asyncio.sleep(0)
+    manager.refused("other", second.socket, 4003)
+
+    # When the grace passes.
+    await clock.advance(30.0)
+    await asyncio.wait_for(draining, 5)
+
+    # Then both closes were cancelled and joined, not just the one the drain was waiting on.
+    assert first.close_cancelled
+    assert second.close_cancelled
+    assert not manager._eviction_tasks
+
+
+async def test_a_resubscribe_close_that_hits_its_bound_is_reported_and_the_socket_stays_withdrawn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(websocket, "EVICTION_CLOSE_TIMEOUT_SECONDS", 0.0)  # expires at the close's first suspension
+    report = Mock()
+    monkeypatch.setattr(websocket, "report_exception", report)
+    stalled = Peer(stall_close=True)
+    manager = websocket.ConnectionManager()
+    manager.active_connections["agent"] = [(await stalled.accepted(), "session", "user")]
+
+    await manager.close_local_connections()
+    await asyncio.wait_for(manager.drain_evictions(), 5)
+
+    assert stalled.closes == [websocket.RESUBSCRIBE_CLOSE_CODE]
+    assert stalled.close_cancelled
+    assert not manager.is_live(stalled.socket)
+    report.assert_called_once()
+    assert isinstance(report.call_args.args[0], TimeoutError)
+    assert report.call_args.kwargs == {"source": "websocket", "operation": "resubscribe-close"}
 
 
 class Failing(Peer):
