@@ -103,13 +103,18 @@ class Saturation:
 
 def saturate(lane: ThreadLane, places: int) -> Saturation:
     """Park `places` callers on `lane`; eager tasks reach their thread or queue place before this returns."""
-    asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
     parked = threading.Event()
 
     def stay() -> None:
         assert parked.wait(10)
 
-    return Saturation(parked, [asyncio.create_task(lane.run(stay)) for _ in range(places)])
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        return Saturation(parked, [asyncio.create_task(lane.run(stay)) for _ in range(places)])
+    finally:
+        loop.set_task_factory(previous)
 
 
 def guest_dir(root: Path, agent_id: UUID) -> Path:

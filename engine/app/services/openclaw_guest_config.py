@@ -13,11 +13,11 @@ class GuestConfigWriteError(RuntimeError):
 
 
 async def apply_guest_model(agent: AgentRecord, bundle: ModelBundle, selected: LLMModelRecord | None) -> None:
-    """Rewrite ``openclaw.json`` with ``selected`` as the guest model, on the guest-config lane.
+    """Write the assigned model slots to ``openclaw.json`` on the guest-config lane.
 
     The caller must already be inside ``guest_write_section``: this never takes the workspace flock again
     (it is not recursive) and holds no database row lock of its own. It returns once the file is written, so a caller
-    holding a claim transaction still commits only after the write.
+    holding a claim transaction still commits only after the write. The selected turn model travels in the RPC.
     """
     try:
         _ = await agent_manager.write_guest_config_async(

@@ -491,6 +491,8 @@ class AgentManager:
                 )
                 return path
             config = self._generate_openclaw_config(agent, primary, fallback=fallback)
+            # A JSON replacement can land before OAuth sync fails. Never let the previous fingerprint hide it.
+            _ = _guest_config_fingerprints.pop(str(agent.id), None)
             wrote = self._atomic_write_json(path, preserve_guest_resources(path, config))
             self._sync_guest_oauth(agent_dir, primary, fallback)
             _guest_config_fingerprints[str(agent.id)] = fingerprint
@@ -864,6 +866,7 @@ class AgentManager:
         with GUEST_CONFIG_SCOPES.hold(agent.id):
             config = self._generate_openclaw_config(agent, models.primary, fallback=models.fallback)
             (agent_dir / ".openclaw").mkdir(parents=True, exist_ok=True)
+            _ = _guest_config_fingerprints.pop(str(agent.id), None)
             self._atomic_write_json(
                 agent_dir / "openclaw.json", preserve_guest_resources(agent_dir / "openclaw.json", config)
             )

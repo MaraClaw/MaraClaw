@@ -1,12 +1,12 @@
 """A bounded set of dedicated threads for blocking work, apart from the event loop's default executor.
 
-`asyncio.to_thread` and `anyio.to_thread` share one pool with everything else in the process. A `ThreadLane` owns its
-threads, so slow work in one subsystem (S3 calls, document conversion) never queues behind or in front of another's.
+`asyncio.to_thread` uses the loop's default executor and `anyio.to_thread` shares its worker limiter with other AnyIO
+work. A `ThreadLane` owns its threads, so slow work in one subsystem never queues behind or in front of another's.
 
 - `run` takes a no-argument callable and returns its result. Waiting for a free slot is cancellable and holds nothing.
 - Default (`abandon_on_cancel=False`), same as `anyio.to_thread.run_sync`: an `anyio` cancel scope cannot interrupt
   the wait, so the call returns its result and the cancellation lands at the caller's next checkpoint. Use it for writes
-  and deletes.
+  and deletes. Direct task cancellation waits for already running work before raising.
 - `abandon_on_cancel=True`: a cancelled caller returns at once and the thread keeps running. Use it only when the
   worker owns and releases everything it opens (a GET that reads and closes its own body), or when the caller must be
   able to leave at a deadline (a conversion), because nobody awaits it.
@@ -16,9 +16,7 @@ threads, so slow work in one subsystem (S3 calls, document conversion) never que
   and the queue full raises `SlotsBusyError` before it starts anything and holds nothing.
 - `close` refuses queued and new calls without joining running threads. A new lifespan can `reopen` the lane.
 
-Users: `S3Connection.lane` (`app/services/storage_runtime/AGENTS.md`), the document conversion lane
-(`app/services/document_conversion/conversion_lane.py`), the agent email lane (`email_service.AGENT_EMAIL_LANE`) and the
-system email lane (`system_email_service.SYSTEM_EMAIL_LANE`; `app/services/AGENTS.md`).
+Users: S3, document conversion, agent and system email, and guest config (see `app/services/AGENTS.md`).
 """
 
 from __future__ import annotations
