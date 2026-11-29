@@ -4,6 +4,7 @@ from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -24,17 +25,44 @@ from app.services.guest_admission import (
     GuestStartStoppedError,
     guest_admission,
 )
+from app.services.guest_environment import GUEST_STATE_PATH, guest_environment, guest_environment_missing
 from app.services.guest_identity import guest_resolutions, inspect_guest_container, owned_guest_containers
 from app.services.guest_limits import GuestLimits, limits_differ, resolve_guest_limits
 from app.services.guest_readiness import guest_ready
 
 if TYPE_CHECKING:
-    from pywhales import DockerClient
+    from pywhales import Container, DockerClient
 
     from app.services.agent_manager import AgentManager
 
 start_operation_id: ContextVar[UUID | None] = ContextVar("start_operation_id", default=None)
 settings = get_settings()
+
+
+def _restart_image(inspected: Container, agent: AgentRecord, agent_dir: Path, *, layer_blocked: bool) -> str | None:
+    if not layer_blocked:
+        # Automatic env replacement must keep the exact state mount. An unverified mount is resumed as before.
+        if not any(
+            mount.destination == GUEST_STATE_PATH
+            and getattr(mount, "type", None) == "bind"
+            and getattr(mount, "rw", None) is True
+            and getattr(mount, "source", None) == str(agent_dir.absolute())
+            for mount in inspected.mounts or []
+        ):
+            return None
+        config = inspected.config
+        if config is None:
+            raise GuestStartPreflightError("Guest environment inspection is incomplete", code="runtime_failed")
+        try:
+            desired, _ = guest_environment(agent, agent_dir, settings)
+            if not guest_environment_missing(desired, config.env):
+                return None
+        except (OSError, ValueError) as exc:
+            raise GuestStartPreflightError("Guest environment could not be prepared", code="runtime_failed") from exc
+    image = inspected.image
+    if image is None or image == "":
+        raise GuestStartPreflightError("Guest image is missing from inspection", code="runtime_failed")
+    return image
 
 
 async def _apply_limits(client: DockerClient, agent: AgentRecord, reference: str, limits: GuestLimits) -> None:
@@ -114,20 +142,23 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
             if state is None or state.status not in ("running", "exited", "created"):
                 raise GuestStartPreflightError("Guest is not in a resumable state")
             resume = state.status in ("exited", "created")
-            if (
-                resume
-                and any(mount.destination == "/home/node/custom-state" for mount in inspected.mounts or [])
-                and await layer_caused_block(agent)
-            ):
-                # Only the container's writable layer keeps the agent over its workspace allowance, and the durable
-                # state is on the host mount: a new container on the guest's own image clears the layer.
-                reference = await manager.replace_container(
-                    agent, image=inspected.image, operation_id=start_operation_id.get()
+            if resume and any(mount.destination == GUEST_STATE_PATH for mount in inspected.mounts or []):
+                layer_blocked = await layer_caused_block(agent)
+                image = await run_docker(
+                    partial(
+                        _restart_image, inspected, agent, manager._agent_dir(agent.id), layer_blocked=layer_blocked
+                    ),
+                    abandon_on_cancel=True,
                 )
-                if reference is None:
-                    return None
-                await remeasure_after_recreation(agent)
-                return await _await_ready(client, agent, created=True)
+                if image is not None:
+                    reference = await manager.replace_container(
+                        agent, image=image, operation_id=start_operation_id.get()
+                    )
+                    if reference is None:
+                        return None
+                    if layer_blocked:
+                        await remeasure_after_recreation(agent)
+                    return await _await_ready(client, agent, created=True)
             target: GuestLimits | None = None
             if resume:
                 if host_config is None or host_config.memory is None:
