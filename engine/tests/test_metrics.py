@@ -1,5 +1,6 @@
 """Prometheus metrics: text exposition, request and pool series, and the token-guarded scrape route."""
 
+import asyncio
 import hmac
 import json
 import math
@@ -9,6 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -20,8 +22,11 @@ from app.api.metrics import build_metrics_router
 from app.config import Settings, get_settings
 from app.core import metrics
 from app.db import pool as pool_module
+from app.records.agent import AgentRecord
 from app.runtime.readiness import Readiness
 from app.runtime.tasks import OwnedTasks, RestartPolicy
+from app.services import docker_capacity, openclaw_native_capacity as native
+from thread_lane_fixtures import ParkedThread
 from worker_progress_fixtures import Incarnations, Pacing
 
 TOKEN = "s3cret-token"
@@ -232,7 +237,76 @@ async def test_the_metrics_route_serves_prometheus_text_to_the_right_token(schem
         "# TYPE maraclaw_cache_invalidation_fenced_total counter",
         "# TYPE maraclaw_cache_invalidation_last_batch_size gauge",
         "# TYPE maraclaw_wecom_kf_budget_stopped_total counter",
+        'maraclaw_docker_lane_running{priority="interactive"} 0',
+        'maraclaw_docker_lane_waiting{priority="background"} 0',
+        "maraclaw_native_turns_active 0",
+        "maraclaw_native_lanes_waiting 0",
+        'maraclaw_thread_slots_running{lane="s3-lane"} 0',
+        'maraclaw_redis_pool_waiting{pool="pubsub"} 0',
     } <= set(response.text.splitlines())
+
+
+async def test_http_scrape_sees_saturation_on_another_thread_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = _app()
+    scrape_loop = asyncio.get_running_loop()
+    ready = asyncio.Future[tuple[asyncio.AbstractEventLoop, asyncio.Event, asyncio.Event]]()
+    monkeypatch.setattr(native, "WAITING_LANES_PER_AGENT", 1)
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+
+    async def worker() -> None:
+        other_loop, advance, drained = asyncio.get_running_loop(), asyncio.Event(), asyncio.Event()
+        capacity, held = native.native_capacity(), ParkedThread()
+        capacity.reserve(agent.id)
+        assert capacity.enqueue(agent, native.LaneKey(agent.id, "waiting"))
+        assert not capacity.enqueue(agent, native.LaneKey(agent.id, "refused"))
+        docker = docker_capacity.docker_capacity()
+        docker.limit = 1
+        running = asyncio.create_task(docker.run(held.run, priority=docker_capacity.DockerPriority.BACKGROUND))
+        queued = asyncio.Event()
+
+        async def queued_call() -> None:
+            queued.set()
+            await docker.run(lambda: None)
+
+        pending = asyncio.create_task(queued_call())
+        try:
+            await asyncio.wait_for(held.entered.wait(), 5)
+            await asyncio.wait_for(queued.wait(), 5)
+            scrape_loop.call_soon_threadsafe(ready.set_result, (other_loop, advance, drained))
+            await asyncio.wait_for(advance.wait(), 5)
+        finally:
+            held.release.set()
+            await asyncio.gather(running, pending)
+            capacity.discard_waiting()
+            capacity.release(agent.id)
+            docker_capacity.shutdown_docker_capacity()
+            native.shutdown_native_capacity()
+            scrape_loop.call_soon_threadsafe(drained.set)
+
+    worker_task = asyncio.create_task(asyncio.to_thread(lambda: asyncio.run(worker())))
+    other_loop, advance, drained = await asyncio.wait_for(ready, 5)
+    try:
+        active = (await _scrape(app, f"Bearer {TOKEN}")).text.splitlines()
+        assert {
+            'maraclaw_docker_lane_running{priority="background"} 1',
+            'maraclaw_docker_lane_waiting{priority="interactive"} 1',
+            "maraclaw_native_turns_active 1",
+            "maraclaw_native_lanes_waiting 1",
+        } <= set(active)
+        refused = next(line for line in active if line.startswith("maraclaw_native_lanes_refused_total "))
+        assert int(refused.rsplit(" ", 1)[1]) >= 1
+    finally:
+        other_loop.call_soon_threadsafe(advance.set)
+        await asyncio.wait_for(drained.wait(), 5)
+        await worker_task
+    idle = (await _scrape(app, f"Bearer {TOKEN}")).text.splitlines()
+    assert {
+        'maraclaw_docker_lane_running{priority="background"} 0',
+        'maraclaw_docker_lane_waiting{priority="interactive"} 0',
+        "maraclaw_native_turns_active 0",
+        "maraclaw_native_lanes_waiting 0",
+        refused,
+    } <= set(idle)
 
 
 async def test_a_scrape_reports_each_required_loop_by_name_only(monkeypatch: pytest.MonkeyPatch) -> None:

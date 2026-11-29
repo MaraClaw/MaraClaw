@@ -1,10 +1,14 @@
 """Counter and gauge primitives of ``core/metrics.py``: naming, the shared text format and caller-owned values."""
 
-import pytest
+import asyncio
+from unittest.mock import AsyncMock
 
-from app.core import metrics, rate_limit, redis_cache
+import pytest
+import redis.asyncio as redis
+
+from app.core import events, metrics, rate_limit, redis_cache, thread_slots
 from app.db import session
-from app.services import cache_invalidation_worker as worker
+from app.services import cache_invalidation_worker as worker, docker_capacity, openclaw_native_capacity
 
 
 def test_a_counter_name_ends_in_total_exactly_once() -> None:
@@ -43,11 +47,27 @@ def test_the_domain_families_render_from_plain_state_with_no_redis_pool_or_break
         (worker, "get_cache_redis"),
         (session, "get_pool"),
         (redis_cache._breaker, "admit"),
+        (events, "get_redis"),
+        (events, "get_cache_redis"),
+        (events, "get_pubsub_redis"),
+        (events._CommandPool, "get_connection"),
+        (events._FailFastPool, "get_connection"),
+        (thread_slots.ThreadSlots, "acquire_async"),
+        (docker_capacity, "docker_capacity"),
+        (openclaw_native_capacity, "native_capacity"),
     ):
         monkeypatch.setattr(owner, name, forbidden)
 
     text = metrics.render_metrics(
-        (*redis_cache.metric_families(), *rate_limit.metric_families(), *worker.metric_families())
+        (
+            *redis_cache.metric_families(),
+            *rate_limit.metric_families(),
+            *worker.metric_families(),
+            *docker_capacity.metric_families(),
+            *openclaw_native_capacity.metric_families(),
+            *thread_slots.metric_families(),
+            *events.metric_families(),
+        )
     )
 
     for series in (
@@ -58,5 +78,70 @@ def test_the_domain_families_render_from_plain_state_with_no_redis_pool_or_break
         "maraclaw_cache_invalidation_retried_total",
         "maraclaw_cache_invalidation_fenced_total",
         "maraclaw_cache_invalidation_last_batch_size",
+        "maraclaw_docker_lane_running",
+        "maraclaw_docker_lane_waiting",
+        "maraclaw_docker_lane_refused_total",
+        "maraclaw_native_turns_active",
+        "maraclaw_native_lanes_waiting",
+        "maraclaw_native_lanes_refused_total",
+        "maraclaw_thread_slots_running",
+        "maraclaw_thread_slots_waiting",
+        "maraclaw_thread_slots_refused_total",
+        "maraclaw_redis_pool_running",
+        "maraclaw_redis_pool_waiting",
+        "maraclaw_redis_pool_refused_total",
     ):
         assert f"# TYPE {series} " in text
+
+
+async def test_redis_pool_metrics_distinguish_command_cache_and_pubsub_overload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(events._CommandPool, "ensure_connection", AsyncMock())
+    monkeypatch.setattr(events._FailFastPool, "ensure_connection", AsyncMock())
+    command = events._CommandPool(max_connections=1, timeout=10)
+    cache = events._FailFastPool(max_connections=1)
+    pubsub = events._PubSubPool(max_connections=1)
+    for name, pool in (("_redis_client", command), ("_cache_redis_client", cache), ("_pubsub_redis_client", pubsub)):
+        monkeypatch.setattr(events, name, redis.Redis.from_pool(pool))
+
+    def samples() -> dict[str, int]:
+        return {
+            label: int(value)
+            for line in metrics.render(events.metric_families()).splitlines()
+            if not line.startswith("#")
+            for label, value in (line.rsplit(" ", 1),)
+        }
+
+    before = samples()
+    held = [await pool.get_connection() for pool in (command, cache, pubsub)]
+    queued = asyncio.Event()
+
+    async def checkout() -> None:
+        queued.set()
+        connection = await command.get_connection()
+        await command.release(connection)
+
+    waiting = asyncio.create_task(checkout())
+    await queued.wait()
+    command.timeout = 0
+    try:
+        for pool in (command, cache, pubsub):
+            with pytest.raises(events.RedisPoolOverloadError):
+                _ = await pool.get_connection()
+        live = samples()
+        for kind in ("command", "cache", "pubsub"):
+            label = f'{{pool="{kind}"}}'
+            assert live[f"maraclaw_redis_pool_running{label}"] == 1
+            assert live[f"maraclaw_redis_pool_waiting{label}"] == int(kind == "command")
+            counter = f"maraclaw_redis_pool_refused_total{label}"
+            assert live[counter] == before[counter] + 1
+    finally:
+        for pool, connection in zip((command, cache, pubsub), held, strict=True):
+            await pool.release(connection)
+        await waiting
+        drained = samples()
+        await events.close_redis()
+    for kind in ("command", "cache", "pubsub"):
+        assert drained[f'maraclaw_redis_pool_running{{pool="{kind}"}}'] == 0
+        assert drained[f'maraclaw_redis_pool_waiting{{pool="{kind}"}}'] == 0

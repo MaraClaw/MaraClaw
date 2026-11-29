@@ -25,8 +25,10 @@ from app.runtime import lifecycle, shutdown_budget
 from app.runtime.shutdown_budget import SETTLE_FRACTION, STEP_SHARES, TAIL_SECONDS, TAIL_SHARES, ShutdownBudget
 from app.services import heartbeat, scheduler_tasks
 from app.services.agent_setup_lock import drain_on_cancel
+from app.services.openclaw_native_capacity import native_capacity
 from app.services.realtime_runtime import router as realtime
 from producer_admission_fixtures import producer_admission
+from thread_lane_fixtures import ParkedThread
 
 __all__ = ["producer_admission"]
 
@@ -38,6 +40,7 @@ HUNG_NAMES = {
     "background task": "stubborn route work",
     "producer task": "heartbeat:stubborn",
     "producer drain": "shutdown: inbox wakes",
+    "parser cleanup": "shutdown: document parser",
 }
 
 
@@ -122,7 +125,14 @@ def test_stop_ends_within_budget_naming_what_hangs_and_closing_every_resource(
 
     if "producer drain" in hangs:
         monkeypatch.setattr(lifecycle, "drain_wake_tasks", drain_forever)
-    stubborn_kinds = hangs - {"producer drain"}
+    parser_release = asyncio.Event()
+
+    async def reap_forever() -> None:
+        await parser_release.wait()
+
+    if "parser cleanup" in hangs:
+        monkeypatch.setattr(lifecycle, "shutdown_document_parser", reap_forever)
+    stubborn_kinds = hangs - {"producer drain", "parser cleanup"}
 
     async def stop() -> tuple[float, list[asyncio.Task[object]], list[asyncio.Task[object]]]:
         loop = asyncio.get_running_loop()
@@ -159,6 +169,7 @@ def test_stop_ends_within_budget_naming_what_hangs_and_closing_every_resource(
         elapsed = loop.time() - started
         running = [task for task in hung if not task.done()]
         release.set()
+        parser_release.set()
         _ = await asyncio.gather(*hung, return_exceptions=True)
         return elapsed, hung, running
 
@@ -285,6 +296,31 @@ async def stop_runtime() -> float:
     started = loop.time()
     await runtime.stop()
     return loop.time() - started
+
+
+async def test_stop_closes_pools_and_logging_while_native_executor_work_is_still_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    held, events = ParkedThread(), []
+    warnings = record_warnings(monkeypatch)
+
+    def before_database() -> None:
+        assert not held.finished.is_set()
+
+    fake_resources(monkeypatch, events, before_database)
+    native = asyncio.create_task(native_capacity().run(held.run))
+    runtime = lifecycle.Runtime()
+    runtime.pool_attempted = runtime.logging_attempted = True
+    try:
+        await asyncio.wait_for(held.entered.wait(), 5)
+        await asyncio.wait_for(runtime.stop(), 5)
+        assert not held.finished.is_set()
+        assert events == RESOURCES
+        assert any("Native capacity closed with 1 jobs in flight" in warning for warning in warnings)
+    finally:
+        held.release.set()
+        await asyncio.wait_for(native, 5)
+        background_tasks.start_background_tasks()
 
 
 @pytest.mark.parametrize(
@@ -454,7 +490,7 @@ def test_a_step_never_takes_the_time_reserved_for_the_steps_after_it() -> None:
     assert budget.slice("wrappers") == STEP_SHARES["route background tasks"] + STEP_SHARES["wrappers"]
     # When every step before the tail overran, those steps get nothing and the tail keeps its reserve.
     now = 75 - TAIL_SECONDS + 1
-    assert budget.slice("incident alerts") == 0
+    assert budget.slice("document parser") == 0
     assert budget.slice("database") == TAIL_SHARES["database"] - 1
     now = 75 - TAIL_SHARES["logging"]
     assert budget.slice("MCP sessions") == 0
@@ -462,7 +498,7 @@ def test_a_step_never_takes_the_time_reserved_for_the_steps_after_it() -> None:
     now = 0.0
     half = ShutdownBudget(TAIL_SECONDS + sum(STEP_SHARES.values()) / 2, lambda: now)
     assert half.slice("route background tasks") == STEP_SHARES["route background tasks"] / 2
-    now = half.slice("incident alerts")
+    now = half.slice("document parser")
     assert now == sum(STEP_SHARES.values()) / 2
     assert half.slice("database") == TAIL_SHARES["database"]
 

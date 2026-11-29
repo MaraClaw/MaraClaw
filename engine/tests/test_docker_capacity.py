@@ -10,6 +10,7 @@ import anyio.lowlevel
 import pytest
 
 from app.config import get_settings
+from app.core.metrics import render
 from app.services.docker_capacity import (
     DockerBusyError,
     DockerCapacity,
@@ -17,9 +18,11 @@ from app.services.docker_capacity import (
     background_docker,
     docker_capacity,
     docker_priority,
+    metric_families,
     run_docker,
     shutdown_docker_capacity,
 )
+from thread_lane_fixtures import ParkedThread
 
 caller: ContextVar[str | None] = ContextVar("lane_test_caller", default=None)
 
@@ -211,6 +214,33 @@ async def test_shutdown_returns_while_a_lane_call_is_blocked():
         gate.release.set()
 
 
+async def test_shutdown_drops_priority_queues_while_a_call_is_still_running() -> None:
+    capacity, held = docker_capacity(), ParkedThread()
+    queued, ran = asyncio.Event(), threading.Event()
+
+    async def wait_for_slot() -> None:
+        queued.set()
+        await capacity.run(ran.set, priority=DockerPriority.BACKGROUND)
+
+    capacity.limit = 1
+    running = asyncio.create_task(capacity.run(held.run))
+    try:
+        await asyncio.wait_for(held.entered.wait(), 5)
+        waiting = asyncio.create_task(wait_for_slot())
+        await asyncio.wait_for(queued.wait(), 5)
+        assert 'maraclaw_docker_lane_waiting{priority="background"} 1' in render(metric_families())
+        shutdown_docker_capacity()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiting, 5)
+        assert not held.finished.is_set()
+        assert not ran.is_set()
+        assert 'maraclaw_docker_lane_waiting{priority="background"} 0' in render(metric_families())
+    finally:
+        held.release.set()
+        await running
+        shutdown_docker_capacity()
+
+
 async def test_lane_size_and_queue_bound_come_from_settings(monkeypatch: pytest.MonkeyPatch):
     # Given the configured lane threads and queue bound.
     settings = get_settings()
@@ -283,9 +313,18 @@ async def test_background_docker_context_sets_the_priority_of_nested_calls():
 
 async def test_full_queue_refuses_the_next_call_of_its_priority_only():
     # Given a one-slot lane that may queue one call per priority, with its slot and its background place taken.
-    capacity = DockerCapacity(limit=1, queue_limit=1)
+    capacity = docker_capacity()
+    capacity.limit = capacity.queue_limit = 1
     gate = Gate()
     refused, queued = threading.Event(), threading.Event()
+    prefix = 'maraclaw_docker_lane_refused_total{priority="background"} '
+
+    def refusals() -> int:
+        return next(
+            int(line.removeprefix(prefix)) for line in render(metric_families()).splitlines() if line.startswith(prefix)
+        )
+
+    before = refusals()
     try:
         with anyio.fail_after(5):
             async with anyio.create_task_group() as group:
@@ -300,10 +339,21 @@ async def test_full_queue_refuses_the_next_call_of_its_priority_only():
                 group.start_soon(capacity.run, refused.set)
                 await anyio.lowlevel.checkpoint()
                 assert not refused.is_set()
+                assert refusals() == before + 1
+                assert {
+                    'maraclaw_docker_lane_waiting{priority="background"} 1',
+                    'maraclaw_docker_lane_waiting{priority="interactive"} 1',
+                    'maraclaw_docker_lane_running{priority="interactive"} 1',
+                } <= set(render(metric_families()).splitlines())
                 gate.release.set()
+        assert {
+            'maraclaw_docker_lane_waiting{priority="background"} 0',
+            'maraclaw_docker_lane_waiting{priority="interactive"} 0',
+            'maraclaw_docker_lane_running{priority="interactive"} 0',
+        } <= set(render(metric_families()).splitlines())
     finally:
         gate.release.set()
-        capacity.shutdown()
+        shutdown_docker_capacity()
     assert queued.is_set()
     assert refused.is_set()
 

@@ -1,4 +1,4 @@
-"""Reopen trigger, heartbeat and inbox-wake admission after tests that run a real ``Runtime.stop``."""
+"""Restore process-wide admission after tests that run a real ``Runtime.stop``."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from collections.abc import Iterator
 
 import pytest
 
+from app.runtime.thread_workers import reopen_thread_workers
 from app.services import heartbeat, openclaw_routing, trigger_daemon
 
 
@@ -18,7 +19,9 @@ def reopen_producer_admission() -> None:
 @pytest.fixture(autouse=True)
 def producer_admission() -> Iterator[None]:
     reopen_producer_admission()
+    reopen_thread_workers()
     try:
         yield
     finally:
         reopen_producer_admission()
+        reopen_thread_workers()

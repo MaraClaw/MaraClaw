@@ -12,10 +12,14 @@ from fastapi import FastAPI
 
 from app.api import background_tasks
 from app.config import get_settings
+from app.core.thread_slots import SlotsClosedError
 from app.runtime import lifecycle, loop_lag, tasks as owned_tasks
 from app.runtime.tasks import OwnedTasks, RestartPolicy
 from app.services import mcp_client
+from app.services.document_parser import runtime as document_parser
 from app.services.mcp_client import MCPSessionPool
+from app.services.storage_runtime import facade
+from app.services.storage_runtime.quota_s3 import ManagedS3StorageBackend
 from producer_admission_fixtures import producer_admission
 from test_mcp_recovery import TOOL_RESULT, FakeMCPServer, call
 from worker_progress_fixtures import (
@@ -109,6 +113,46 @@ async def test_shutdown_closes_tavily_then_mcp_after_outbound_client(monkeypatch
     runtime.pool_attempted = True
     await runtime.stop()
     assert events == ["database", "redis", "llm", "outbound", "tavily", "mcp"]
+
+
+async def test_shutdown_closes_thread_workers_before_the_database_and_reopens_for_a_new_lifespan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.document_conversion.conversion_lane import CONVERSION_LANE
+    from app.services.email_service import AGENT_EMAIL_LANE
+    from app.services.system_email_service import SYSTEM_EMAIL_LANE
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "STORAGE_BACKEND", "s3")
+    monkeypatch.setattr(settings, "STORAGE_LOCAL_FALLBACK_ENABLED", False)
+    monkeypatch.setattr(facade, "_storage_backend", None)
+    events: list[str] = []
+    fake_resources(monkeypatch, events)
+    fake_http_pools(monkeypatch, events)
+    runtime = lifecycle.Runtime()
+    runtime.pool_attempted = True
+
+    async def close_database() -> None:
+        # The facade didn't need an S3 client before shutdown; late initialization must not open a lane.
+        storage = facade.get_storage_backend()
+        assert isinstance(storage, ManagedS3StorageBackend)
+        for lane in (CONVERSION_LANE, AGENT_EMAIL_LANE, SYSTEM_EMAIL_LANE, storage.lane):
+            with pytest.raises(SlotsClosedError):
+                await lane.run(lambda: pytest.fail("a shutdown lane ran work"))
+        with pytest.raises(document_parser.DocumentParseError, match="parser is closed"):
+            _ = await document_parser.convert_document_isolated_async(b"document", "late.docx")
+        events.append("closed")
+
+    monkeypatch.setattr(lifecycle, "close_pool", close_database)
+    await runtime.stop()
+    # This assertion also catches an error swallowed by the lifecycle's cleanup boundary.
+    assert events[0] == "closed"
+    lifecycle.reopen_thread_workers()
+    assert await CONVERSION_LANE.run(lambda: 7) == 7
+    storage = facade.get_storage_backend()
+    assert isinstance(storage, ManagedS3StorageBackend)
+    assert await storage.lane.run(lambda: 7) == 7
+    storage.lane.close()
 
 
 def pooled_mcp(monkeypatch: pytest.MonkeyPatch, *, shutdown_timeout_seconds: float = 2.0) -> FakeMCPServer:

@@ -19,16 +19,18 @@ from app.core.logging import logger
 # Seconds for each step before the tail, in ``Runtime.stop`` order, at the default 75 s budget. Another budget scales
 # them in proportion. Drains wait half of their slice for work to finish before they cancel it.
 STEP_SHARES: dict[str, float] = {
-    "route background tasks": 14,
+    "route background tasks": 12,
     "wrappers": 4,
     "schedule executions": 6,
-    "connector managers": 8,
+    "connector managers": 6,
     "trigger invocations": 6,
     "heartbeats": 6,
     "inbox wakes": 6,
-    "ss-local": 4,
+    "ss-local": 3,
     "realtime": 2,
     "incident alerts": 4,
+    "thread lanes": 1,
+    "document parser": 4,
 }
 # Seconds reserved at the end of every budget for the shared resources, whatever the steps before them took.
 TAIL_SHARES: dict[str, float] = {

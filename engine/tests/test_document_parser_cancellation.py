@@ -9,6 +9,7 @@ import pytest
 
 from app.core.thread_slots import ThreadSlots
 from app.services.document_parser import DocumentParseError, runtime
+from thread_lane_fixtures import forbid_shared_threads
 
 
 class ControlledProcess:
@@ -154,12 +155,12 @@ async def test_unreaped_worker_quarantines_capacity_and_temporary_files(monkeypa
         assert not permits.acquire(blocking=False)
         assert process.root is not None
         assert process.root.exists()
-        assert runtime._QUARANTINED_JOBS[-1][0] is process
+        assert runtime._QUARANTINED_JOBS[-1].process is process
     finally:
-        retained_process, temporary = runtime._QUARANTINED_JOBS.pop()
-        assert retained_process is process
+        retained = runtime._QUARANTINED_JOBS.pop()
+        assert retained.process is process
         process.alive = False
-        temporary.cleanup()
+        retained.directory.cleanup()
         permits.release()
 
 
@@ -189,11 +190,49 @@ async def test_cancel_preserves_cancellation_when_cleanup_quarantines_worker(mon
         process.allow_reap.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        retained_process, temporary = runtime._QUARANTINED_JOBS.pop()
-        assert retained_process is process
+        retained = runtime._QUARANTINED_JOBS.pop()
+        assert retained.process is process
         process.alive = False
-        temporary.cleanup()
+        retained.directory.cleanup()
         permits.release()
+
+
+async def test_shutdown_reaps_quarantine_and_refuses_queued_and_new_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    process = ControlledProcess()
+    permits = bind_process(monkeypatch, process)
+    kill = runtime.kill_process
+    monkeypatch.setattr(runtime, "kill_process", lambda _: False)
+    with pytest.raises(runtime.DocumentParseTimeoutError):
+        await runtime.convert_document_isolated_async(b"document", "report.docx", timeout_seconds=0)
+    assert process.root is not None
+    assert process.root.exists()
+
+    queued = asyncio.Event()
+
+    async def convert() -> None:
+        queued.set()
+        _ = await runtime.convert_document_isolated_async(b"document", "queued.docx")
+
+    pending = asyncio.create_task(convert())
+    await queued.wait()
+    process.allow_reap.set()
+    monkeypatch.setattr(runtime, "kill_process", kill)
+    try:
+        with forbid_shared_threads(monkeypatch):
+            await asyncio.wait_for(runtime.shutdown_document_parser(), 5)
+        with pytest.raises(DocumentParseError, match="parser is closed"):
+            await pending
+        with pytest.raises(DocumentParseError, match="parser is closed"):
+            await runtime.convert_document_isolated_async(b"document", "async.docx")
+        with pytest.raises(DocumentParseError, match="parser is closed"):
+            _ = runtime.convert_document_isolated(b"document", "sync.docx")
+        assert process.reaped.is_set()
+        assert not process.root.exists()
+        assert not runtime._QUARANTINED_JOBS
+    finally:
+        runtime.reopen_document_parser()
+    assert permits.acquire(blocking=False)
+    permits.release()
 
 
 async def test_start_failure_before_launch_restores_capacity(monkeypatch: pytest.MonkeyPatch) -> None:

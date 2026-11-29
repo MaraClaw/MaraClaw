@@ -8,13 +8,15 @@ import multiprocessing as mp
 import tempfile
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from typing import Final, cast
 
-from app.core.thread_slots import ThreadSlots
+from app.core.logging import logger
+from app.core.thread_slots import SlotsClosedError, ThreadSlots
 from app.services.document_parser.child_workers import (
     TIMEOUT_SECONDS,
     convert_worker,
@@ -32,10 +34,103 @@ from app.services.document_parser.worker_cleanup import ProcessLike, kill_proces
 
 SLOT_WAIT_SECONDS: Final = 5.0
 MAX_CONCURRENCY: Final = 2
-_CONVERT_PERMITS = ThreadSlots(MAX_CONCURRENCY)
+_CONVERT_PERMITS = ThreadSlots(MAX_CONCURRENCY, name="document-parser")
 # A job holds a slot for as long as its thread runs, so these threads never queue and never touch the default executor.
-_PARSER_THREADS = ThreadPoolExecutor(max_workers=MAX_CONCURRENCY, thread_name_prefix="document-parser")
-_QUARANTINED_JOBS: list[tuple[ProcessLike, tempfile.TemporaryDirectory[str]]] = []
+_parser_threads: ThreadPoolExecutor | None = ThreadPoolExecutor(
+    max_workers=MAX_CONCURRENCY, thread_name_prefix="document-parser"
+)
+_PARSER_LOCK = Lock()
+
+
+@dataclass(eq=False, slots=True)
+class _ParserRun:
+    permits: ThreadSlots
+    executor: ThreadPoolExecutor
+    stopped: Event = field(default_factory=Event)
+
+
+@dataclass(frozen=True, slots=True)
+class _QuarantinedJob:
+    process: ProcessLike
+    directory: tempfile.TemporaryDirectory[str]
+    permits: ThreadSlots
+
+
+_RUNNING_JOBS: set[_ParserRun] = set()
+_QUARANTINED_JOBS: list[_QuarantinedJob] = []
+
+
+def reopen_document_parser() -> None:
+    global _parser_threads
+    with _PARSER_LOCK:
+        if _parser_threads is None:
+            _parser_threads = ThreadPoolExecutor(max_workers=MAX_CONCURRENCY, thread_name_prefix="document-parser")
+            _CONVERT_PERMITS.reopen()
+
+
+async def shutdown_document_parser() -> None:
+    """Stop admitting parser jobs and reap quarantined children off-loop, without joining parser threads."""
+    global _parser_threads
+    with _PARSER_LOCK:
+        executor, _parser_threads = _parser_threads, None
+        _ = _CONVERT_PERMITS.close()
+        for run in _RUNNING_JOBS:
+            run.stopped.set()
+        running = len(_RUNNING_JOBS)
+        quarantined = tuple(_QUARANTINED_JOBS)
+        _QUARANTINED_JOBS.clear()
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
+    if running:
+        logger.warning("[shutdown] Document parser closed with {} jobs in flight", running)
+    if quarantined:
+        # The parse executor may be full of unresponsive jobs. Reap independently under the lifecycle step's budget.
+        reaper = ThreadPoolExecutor(max_workers=1, thread_name_prefix="document-parser-reaper")
+        try:
+            await asyncio.get_running_loop().run_in_executor(reaper, _reap_quarantine, quarantined)
+        finally:
+            reaper.shutdown(wait=False, cancel_futures=True)
+
+
+def _reap_quarantine(jobs: tuple[_QuarantinedJob, ...]) -> None:
+    for job in jobs:
+        if kill_process(job.process):
+            try:
+                job.directory.cleanup()
+            except OSError as exc:
+                logger.warning("[shutdown] Could not remove quarantined parser scratch: {}", exc)
+            finally:
+                job.permits.release()
+        else:
+            with _PARSER_LOCK:
+                _QUARANTINED_JOBS.append(job)
+            logger.warning("[shutdown] Document parser child pid={} remains quarantined", job.process.pid)
+
+
+def _new_run() -> _ParserRun:
+    with _PARSER_LOCK:
+        if (executor := _parser_threads) is None:
+            raise DocumentParseError("Document parser is closed")
+        return _ParserRun(_CONVERT_PERMITS, executor)
+
+
+def _admit_run(run: _ParserRun) -> None:
+    """Called under the parser lock after the slot is granted; reject a previous lifespan's waiter."""
+    if run.executor is not _parser_threads:
+        raise DocumentParseError("Document parser is closed")
+    _RUNNING_JOBS.add(run)
+
+
+def _finish_run(run: _ParserRun, *, reaped: bool = True) -> None:
+    with _PARSER_LOCK:
+        _RUNNING_JOBS.remove(run)
+    if reaped:
+        run.permits.release()
+
+
+def _release_cancelled_job(job: Future[str], run: _ParserRun) -> None:
+    if job.cancelled():
+        _finish_run(run)
 
 
 def convert_document_isolated(
@@ -126,24 +221,35 @@ async def _run_owned_async(
     slot_wait_seconds: float,
 ) -> str:
     _check_input_size(data)
+    run = _new_run()
     try:
         async with asyncio.timeout(slot_wait_seconds):
-            await _CONVERT_PERMITS.acquire_async()
+            await run.permits.acquire_async()
     except TimeoutError as exc:
         raise _slot_timeout(slot_wait_seconds) from exc
-    stopped = Event()
+    except SlotsClosedError as exc:
+        raise DocumentParseError("Document parser is closed") from exc
     try:
-        owner = asyncio.get_running_loop().run_in_executor(
-            _PARSER_THREADS,
-            partial(_run_in_slot, data, filename, worker, extra, timeout_seconds=timeout_seconds, stopped=stopped),
-        )
+        with _PARSER_LOCK:
+            _admit_run(run)
+            try:
+                job = run.executor.submit(
+                    partial(_run_in_slot, data, filename, worker, extra, timeout_seconds=timeout_seconds, run=run)
+                )
+            except BaseException:
+                _RUNNING_JOBS.remove(run)
+                raise
     except BaseException:
-        _CONVERT_PERMITS.release()
+        run.permits.release()
         raise
+    job.add_done_callback(partial(_release_cancelled_job, run=run))
+    owner = asyncio.wrap_future(job)
     try:
         return await asyncio.shield(owner)
     except asyncio.CancelledError:
-        stopped.set()
+        if job.cancelled():
+            raise DocumentParseError("Document parser is closed") from None
+        run.stopped.set()
         while not owner.done():
             try:
                 await asyncio.shield(owner)
@@ -166,9 +272,19 @@ def _run_isolated(
     slot_wait_seconds: float,
 ) -> str:
     _check_input_size(data)
-    if not _CONVERT_PERMITS.acquire(timeout=slot_wait_seconds):
-        raise _slot_timeout(slot_wait_seconds)
-    return _run_in_slot(data, filename, worker, extra, timeout_seconds=timeout_seconds, stopped=Event())
+    run = _new_run()
+    try:
+        if not run.permits.acquire(timeout=slot_wait_seconds):
+            raise _slot_timeout(slot_wait_seconds)
+    except SlotsClosedError as exc:
+        raise DocumentParseError("Document parser is closed") from exc
+    try:
+        with _PARSER_LOCK:
+            _admit_run(run)
+    except DocumentParseError:
+        run.permits.release()
+        raise
+    return _run_in_slot(data, filename, worker, extra, timeout_seconds=timeout_seconds, run=run)
 
 
 def _check_input_size(data: bytes) -> None:
@@ -192,7 +308,7 @@ def _run_in_slot(
     extra: int | None,
     *,
     timeout_seconds: float,
-    stopped: Event,
+    run: _ParserRun,
 ) -> str:
     """Run one job in the slot the caller holds; the slot returns only once the child is confirmed reaped."""
     reaped = True
@@ -203,14 +319,13 @@ def _run_in_slot(
             worker,
             extra,
             timeout_seconds=timeout_seconds,
-            stopped=stopped,
+            run=run,
         )
     except DocumentParseTimeoutError as exc:
         reaped = exc.child_reaped
         raise
     finally:
-        if reaped:
-            _CONVERT_PERMITS.release()
+        _finish_run(run, reaped=reaped)
 
 
 def _spawn_job(
@@ -220,15 +335,15 @@ def _spawn_job(
     extra: int | None,
     *,
     timeout_seconds: float,
-    stopped: Event,
+    run: _ParserRun,
 ) -> str:
     tmp: tempfile.TemporaryDirectory[str] | None = None
     spawned: ProcessLike | None = None
     started = False
     child_reaped = True
     try:
-        if stopped.is_set():
-            return ""
+        if run.stopped.is_set():
+            raise DocumentParseError("Document parse was stopped")
         tmp = tempfile.TemporaryDirectory(prefix="anydoc-")
         root = Path(tmp.name)
         src = root / "input.bin"
@@ -247,14 +362,14 @@ def _spawn_job(
                 daemon=True,
             ),
         )
-        if stopped.is_set():
-            return ""
+        if run.stopped.is_set():
+            raise DocumentParseError("Document parse was stopped")
         spawned.start()
         started = True
         deadline = time.monotonic() + timeout_seconds
         while spawned.is_alive():
-            if stopped.is_set():
-                return ""
+            if run.stopped.is_set():
+                raise DocumentParseError("Document parse was stopped")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise DocumentParseTimeoutError(
@@ -284,7 +399,14 @@ def _spawn_job(
                 with contextlib.suppress(OSError):
                     tmp.cleanup()
             elif spawned is not None:
-                _QUARANTINED_JOBS.append((spawned, tmp))
+                job = _QuarantinedJob(spawned, tmp, run.permits)
+                with _PARSER_LOCK:
+                    closing = run.executor is not _parser_threads
+                    if not closing:
+                        _QUARANTINED_JOBS.append(job)
+                if closing:
+                    # Shutdown already took its snapshot. The thread which still owns this child tries the reap.
+                    _reap_quarantine((job,))
         if not child_reaped:
             raise DocumentParseTimeoutError(
                 "Document parser cleanup failed; worker capacity quarantined.", child_reaped=False
