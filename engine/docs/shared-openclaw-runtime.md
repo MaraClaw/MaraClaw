@@ -87,6 +87,11 @@ still be current at settlement. A second conclusive case, read by
 exactly one assistant `stop`/`end_turn` event. Source, delivery and recovery markers
 must be inactive. Tombstone and event share one contained, bounded, read-only live-WAL
 SQLite snapshot; event lookup ignores the advanced reply cursor and never rewinds it.
+Each delivered page opens one snapshot per agent for both kinds of evidence. A
+transcript or settlement failure is logged with that turn's IDs; the scan still
+checks later turns and advances the delivered cursor. A database error withholds
+the progress beat without blocking later rows. The next page or lap reads fresh
+evidence, and checks for a published reply are never cached.
 `openclaw_recovered_dispatch` then reauthorizes tenant/users, agent, session and
 binding in that lock order and adopts only the exact `(binding, event)` receipt's
 existing deterministic assistant, matching agent, user and conversation, with no
