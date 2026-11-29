@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
-from app.api import organization_admissions as api
+from app.api import organization_admission_evidence, organization_admissions as api
 from app.core.domain.users import UserRole
 from app.core.security import get_current_user
 from app.records.capacity_order import CapacityEvidence, CapacityRecipient
@@ -21,11 +21,15 @@ from app.schemas.organization_admission import (
     OrganizationAdmissionDecisionRequest,
     OrganizationAdmissionQuote,
     OrganizationAdmissionQuoteRequest,
+    OrganizationAdmissionQuoteTerms,
 )
 from app.services import organization_admissions
+from app.services.capacity_evidence import MAX_EVIDENCE_BYTES
 from app.services.organization_admission_credentials import seal, unseal
+from app.services.organization_admission_quote_token import mint_quote_token
 from app.services.organization_admissions import OrganizationAdmissionView
 from app.services.organization_plans import plan_for
+from upload_body_fixtures import assert_multipart_ceiling_refuses
 
 PHONE = "+84912345678"
 CATALOG = {
@@ -159,8 +163,46 @@ def _quote() -> OrganizationAdmissionQuote:
 async def client():
     app = FastAPI()
     app.include_router(api.router, prefix="/api")
+    app.include_router(organization_admission_evidence.router, prefix="/api")
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://organization.test") as http:
         yield http, app
+
+
+@pytest.mark.parametrize("declared_length", [True, False], ids=["declared", "chunked"])
+async def test_admission_ceiling_refuses_before_parsing_or_checking_the_quote(
+    monkeypatch: pytest.MonkeyPatch, declared_length: bool
+) -> None:
+    await assert_multipart_ceiling_refuses(
+        monkeypatch,
+        "/api/organization-admissions",
+        MAX_EVIDENCE_BYTES,
+        organization_admission_evidence,
+        "verify_submission_token",
+        declared_length,
+    )
+
+
+async def test_anonymous_in_limit_evidence_reaches_submission_with_its_verified_quote(
+    client: tuple[AsyncClient, FastAPI], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    http, _ = client
+    quote = _quote()
+    terms = OrganizationAdmissionQuoteTerms.model_validate(
+        {**quote.model_dump(exclude={"plan", "quote_token"}), "expires_at": datetime.now(UTC) + timedelta(hours=1)}
+    )
+    submit = AsyncMock(return_value=REFERENCE)
+    monkeypatch.setattr(organization_admission_evidence, "submit_request", submit)
+    proof = b"%PDF-1.7\nproof"
+
+    response = await http.post(
+        "/api/organization-admissions",
+        data={"quote_token": mint_quote_token(terms)},
+        files={"file": ("proof.pdf", proof, "application/pdf")},
+    )
+
+    assert response.status_code == 202
+    assert response.json() == {"status": "pending", "reference": REFERENCE}
+    submit.assert_awaited_once_with(terms, data=proof, filename="proof.pdf", client_ip="127.0.0.1")
 
 
 async def test_catalog_is_public_and_exact(client: tuple[AsyncClient, FastAPI]):
