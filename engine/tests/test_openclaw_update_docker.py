@@ -5,15 +5,19 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import override
+from typing import Any, cast, override
 
 import pytest
 from pywhales import DockerClient, Image
 from pywhales.exceptions import DockerException, NoSuchImage
 
 from app.config import get_settings
+from app.services import openclaw_update_executor as executor_module
+from app.services.docker_capacity import DockerPriority
 from app.services.guest_image import image_repository
 from app.services.openclaw_update_docker import UpgradeDocker
+from app.services.openclaw_update_executor import UpgradeExecutor
+from docker_lane_fakes import BusyLane
 
 DIGEST = "sha256:" + "a" * 64
 PULLED_ID = "sha256:" + "1" * 64
@@ -68,48 +72,67 @@ def _docker(monkeypatch: pytest.MonkeyPatch, *pull_lines: str, cached: bool = Tr
     return UpgradeDocker(client), daemon
 
 
+def _executor(monkeypatch: pytest.MonkeyPatch, docker: UpgradeDocker) -> tuple[UpgradeExecutor, BusyLane]:
+    """The executor's own resolution of the configured image over the real adapter, with its lane admissions recorded."""
+    lane = BusyLane(monkeypatch, executor_module)
+    return UpgradeExecutor(cast("Any", None), docker, cast("Any", None)), lane
+
+
 @pytest.mark.parametrize("reference", ["openclaw:2026.11.12", "openclaw"])
-def test_local_image_returns_immutable_id_without_pulling(monkeypatch: pytest.MonkeyPatch, reference: str) -> None:
+async def test_local_image_is_one_inspection_admission_without_a_pull(
+    monkeypatch: pytest.MonkeyPatch, reference: str
+) -> None:
     # Given a cached local image distinct from the registry's image.
     docker, daemon = _docker(monkeypatch, f"Digest: {DIGEST}")
+    executor, lane = _executor(monkeypatch, docker)
     # When an upgrade resolves the local reference.
-    image_id = docker.pull(reference)
-    # Then one local inspection supplies the immutable id without a pull.
+    image_id = await executor._target_image(reference)
+    # Then one local inspection, admitted on its own, supplies the immutable id; no pull is launched or admitted.
     assert image_id == RETARGETED_ID
+    assert lane.admitted == [("image_id", DockerPriority.BACKGROUND)]
     assert daemon.inspected == [reference]
     assert daemon.pulled == []
 
 
 @pytest.mark.parametrize("reference", ["openclaw:2026.11.12", "openclaw"])
-def test_missing_local_image_requires_build_without_pulling(monkeypatch: pytest.MonkeyPatch, reference: str) -> None:
+async def test_missing_local_image_requires_build_without_pulling(
+    monkeypatch: pytest.MonkeyPatch, reference: str
+) -> None:
     # Given a local target absent from the worker's Docker daemon.
     docker, daemon = _docker(monkeypatch, f"Digest: {DIGEST}", cached=False)
+    executor, lane = _executor(monkeypatch, docker)
     # When an upgrade resolves the missing reference.
     with pytest.raises(OSError, match=r"build-openclaw-local-dockerfile\.sh") as raised:
-        _ = docker.pull(reference)
+        _ = await executor._target_image(reference)
     # Then the error identifies the target and its cause; no registry pull is attempted.
     assert reference in str(raised.value)
     assert isinstance(raised.value.__cause__, NoSuchImage)
+    assert lane.admitted == [("image_id", DockerPriority.BACKGROUND)]
     assert daemon.inspected == [reference]
     assert daemon.pulled == []
 
 
 @pytest.mark.parametrize("reference", ["ns/openclaw:1", "ns/openclaw", "registry.example:5000/ns/openclaw:1"])
-def test_cached_registry_image_is_still_pulled(monkeypatch: pytest.MonkeyPatch, reference: str) -> None:
+async def test_cached_registry_image_is_still_pulled_and_its_pin_inspected_in_a_second_admission(
+    monkeypatch: pytest.MonkeyPatch, reference: str
+) -> None:
     # Given a cached namespaced image whose tag differs from the registry manifest.
     docker, daemon = _docker(monkeypatch, f"Digest: {DIGEST}")
+    executor, lane = _executor(monkeypatch, docker)
     # When an upgrade resolves the registry reference.
-    image_id = docker.pull(reference)
-    # Then it uses the freshly pulled manifest rather than the cached mutable tag.
+    image_id = await executor._target_image(reference)
+    # Then it uses the freshly pulled manifest rather than the cached mutable tag, one CLI call per admission.
     assert image_id == PULLED_ID
+    assert lane.admitted == [("pull", DockerPriority.BACKGROUND), ("image_id", DockerPriority.BACKGROUND)]
     assert daemon.pulled == [reference]
     assert daemon.inspected == [f"{image_repository(reference)}@{DIGEST}"]
 
 
 @pytest.mark.parametrize("reference", ["ns/openclaw:1", "registry.example:5000/ns/openclaw:1"])
-def test_registry_pull_failure_does_not_use_cached_image(monkeypatch: pytest.MonkeyPatch, reference: str) -> None:
+async def test_registry_pull_failure_does_not_use_cached_image(monkeypatch: pytest.MonkeyPatch, reference: str) -> None:
     # Given a cached registry image and a failing registry pull.
     docker, daemon = _docker(monkeypatch)
+    executor, lane = _executor(monkeypatch, docker)
     failure = DockerException(["docker", "pull", reference], 1, stderr=b"pull access denied")
 
     def pull(reference: str, *, stream_logs: bool, timeout: float) -> Iterator[tuple[str, bytes]]:
@@ -121,38 +144,66 @@ def test_registry_pull_failure_does_not_use_cached_image(monkeypatch: pytest.Mon
     monkeypatch.setattr(docker.client.image, "pull", pull)
     # When an upgrade attempts the required fresh pull.
     with pytest.raises(DockerException) as raised:
-        _ = docker.pull(reference)
-    # Then the registry failure propagates without inspecting a cached fallback.
+        _ = await executor._target_image(reference)
+    # Then the registry failure propagates without a second admission or a cached fallback.
     assert raised.value is failure
+    assert lane.admitted == [("pull", DockerPriority.BACKGROUND)]
     assert daemon.pulled == [reference]
     assert daemon.inspected == []
 
 
-def test_pull_returns_the_pulled_digests_image_even_if_the_tag_moved(monkeypatch: pytest.MonkeyPatch):
+async def test_a_pinned_registry_image_missing_after_the_pull_is_not_blamed_on_the_local_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given the pin's inspection finds no image although the pull succeeded.
+    docker, daemon = _docker(monkeypatch, f"Digest: {DIGEST}")
+    executor, _lane = _executor(monkeypatch, docker)
+    missing = NoSuchImage(["docker", "image", "inspect", "ns/openclaw"], 1, stderr=b"No such image")
+
+    def inspect(reference: str) -> Image:
+        daemon.inspected.append(reference)
+        raise missing
+
+    monkeypatch.setattr(docker.client.image, "inspect", inspect)
+    # When the upgrade resolves the registry reference.
+    with pytest.raises(NoSuchImage) as raised:
+        _ = await executor._target_image("ns/openclaw:1")
+    # Then the daemon's own error propagates, not the local-image build instruction.
+    assert raised.value is missing
+
+
+async def test_the_pulled_digests_image_is_inspected_even_if_the_tag_moved(
+    monkeypatch: pytest.MonkeyPatch,
+):
     docker, daemon = _docker(
         monkeypatch, "1.2.3: Pulling from ns/openclaw", f"Digest: {DIGEST}", "Status: Downloaded newer image"
     )
-    assert docker.pull("registry.example:5000/ns/openclaw:1.2.3") == PULLED_ID
+    executor, _lane = _executor(monkeypatch, docker)
+    assert await executor._target_image("registry.example:5000/ns/openclaw:1.2.3") == PULLED_ID
     assert daemon.inspected == [f"registry.example:5000/ns/openclaw@{DIGEST}"]
 
 
-def test_pull_without_a_reported_digest_fails_instead_of_trusting_the_tag(monkeypatch: pytest.MonkeyPatch):
+async def test_pull_without_a_reported_digest_fails_instead_of_trusting_the_tag(monkeypatch: pytest.MonkeyPatch):
     docker, daemon = _docker(monkeypatch, "Status: Image is up to date")
+    executor, lane = _executor(monkeypatch, docker)
     with pytest.raises(OSError, match="no digest"):
-        _ = docker.pull("ns/openclaw:1")
+        _ = await executor._target_image("ns/openclaw:1")
+    assert lane.admitted == [("pull", DockerPriority.BACKGROUND)]
     assert daemon.inspected == []
 
 
 @pytest.mark.parametrize("reference", [f"ns/openclaw@{DIGEST}", f"openclaw@{DIGEST}"])
-def test_digest_pinned_reference_is_pulled_before_it_is_inspected(
+async def test_digest_pinned_reference_is_pulled_before_it_is_inspected(
     monkeypatch: pytest.MonkeyPatch, reference: str
 ) -> None:
     # Given a digest-pinned image that is not cached locally: inspect only succeeds after a pull.
     docker, daemon = _docker(monkeypatch, f"Digest: {DIGEST}", cached=False)
+    executor, lane = _executor(monkeypatch, docker)
     # When an upgrade resolves either a bare or namespaced digest pin.
-    image_id = docker.pull(reference)
-    # Then it pulls before inspecting the exact pinned manifest.
+    image_id = await executor._target_image(reference)
+    # Then it pulls in one admission, then inspects the exact pinned manifest in another.
     assert image_id == PULLED_ID
+    assert lane.admitted == [("pull", DockerPriority.BACKGROUND), ("image_id", DockerPriority.BACKGROUND)]
     assert daemon.pulled == [reference]
     assert daemon.inspected == [reference]
 
