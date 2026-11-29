@@ -1,4 +1,4 @@
-"""The human-lane claim: native dispatch and pending recovery use ``claim_ready_shared`` for each canonical session.
+"""The human-lane claim: native dispatch and pending recovery use ``claim_shared_turn`` for each canonical session.
 
 Every canonical (agent, user) session is its own FIFO lane; lanes of one agent run in parallel up to the agent limit.
 Order, never reversed: guest-write flock -> one short database transaction { tenant/owner/agent shared locks ->

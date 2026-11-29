@@ -1,7 +1,7 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -11,6 +11,7 @@ from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
 from app.records.llm import LLMModelRecord
 from app.services import openclaw_gateway_delivery as delivery, openclaw_native_claims as claims
+from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.llm.turn import ModelBundle
 from app.services.openclaw_guest_config import GuestConfigWriteError
 from app.services.openclaw_model_selection import ResolvedModel
@@ -133,6 +134,21 @@ async def test_claim_preparation_failure_rolls_back_delivery(
     with pytest.raises(GuestConfigWriteError):
         await claims.claim_ordinary_turn(agent, message.id)
     assert lock_order[-1] == "rollback"
+
+
+async def test_ordinary_claim_refused_by_the_busy_guest_flock_opens_no_transaction_and_delivers_nothing(
+    agent: AgentRecord, lock_order: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    busy = MagicMock()
+    busy.__aenter__ = AsyncMock(side_effect=WorkspaceLockTimeoutError("busy"))
+    busy.__aexit__ = AsyncMock(return_value=False)
+    claim = AsyncMock()
+    monkeypatch.setattr(claims, "guest_write_section", lambda _agent: busy)
+    monkeypatch.setattr(claims.gateway_message_dao, "claim_ordinary_head", claim)
+    with pytest.raises(WorkspaceLockTimeoutError):
+        _ = await claims.claim_ordinary_turn(agent, uuid4())
+    assert lock_order == []
+    claim.assert_not_awaited()
 
 
 @pytest.mark.parametrize("changed", ["owner", "tenant"])

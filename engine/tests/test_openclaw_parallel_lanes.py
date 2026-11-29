@@ -11,8 +11,12 @@ from app.dao.chat_dao import chat_session_dao
 from app.records.agent import AgentRecord
 from app.records.chat import ChatSessionRecord
 from app.records.gateway_message import GatewayMessageRecord
-from app.records.openclaw_dispatch import SharedDispatchRequest
-from app.services import openclaw_native_capacity as capacity_module, openclaw_routing as routing
+from app.records.openclaw_dispatch import SharedClaimResult, SharedDispatchRequest
+from app.services import (
+    openclaw_native_capacity as capacity_module,
+    openclaw_routing as routing,
+    openclaw_wake_claim as wake_claim,
+)
 
 
 async def _checkpoint() -> None:
@@ -347,10 +351,10 @@ class HumanLanes:
         found = self.sessions.get(session_id)
         return found if found is not None and found.agent_id == agent_id else None
 
-    async def human_claim(self, request: SharedDispatchRequest) -> GatewayMessageRecord | None:
+    async def human_claim(self, request: SharedDispatchRequest) -> SharedClaimResult:
         assert request.agent_id == self.turns.agent.id
         self.requests.append(request.session_id)
-        return self.turns.head_of(str(request.session_id))
+        return SharedClaimResult(self.turns.head_of(str(request.session_id)))
 
     async def ordinary_claim(self, _agent: AgentRecord, _message_id: UUID) -> GatewayMessageRecord | None:
         raise AssertionError("a canonical conversation must be claimed on its human lane")
@@ -366,8 +370,8 @@ def human_lanes(turns: Turns, monkeypatch: pytest.MonkeyPatch) -> HumanLanes:
     value = HumanLanes(turns)
     monkeypatch.setattr(routing.gateway_message_dao, "get_for_agent", value.gateway_row)
     monkeypatch.setattr(chat_session_dao, "get_for_agent", value.session)
-    monkeypatch.setattr(routing, "claim_ready_shared", value.human_claim)
-    monkeypatch.setattr(routing, "claim_ordinary_turn", value.ordinary_claim)
+    monkeypatch.setattr(wake_claim, "claim_shared_turn", value.human_claim)
+    monkeypatch.setattr(wake_claim, "claim_ordinary_turn", value.ordinary_claim)
     monkeypatch.setattr(routing, "_run_inbox_wake", value.execute)
     return value
 
