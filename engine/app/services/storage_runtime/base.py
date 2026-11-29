@@ -141,9 +141,12 @@ class StorageConditionalRaceError(RuntimeError):
 
 
 class StorageDeleteFailedError(RuntimeError):
-    def __init__(self, key: str, failed: int):
+    """Objects a delete could not remove; `codes` are the provider error codes it reported for them, if any."""
+
+    def __init__(self, key: str, failed: int, codes: frozenset[str] = frozenset()):
         self.key: str = key
         self.failed: int = failed
+        self.codes: frozenset[str] = codes
         super().__init__(f"{failed} objects under {key or 'the storage root'} could not be deleted")
 
 

@@ -12,6 +12,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import assert_never
 from uuid import UUID
 
 import anyio
@@ -34,6 +35,7 @@ from app.services.storage_runtime.base import StorageBackend
 from app.services.storage_runtime.channel_files import lstat_guest_path
 from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
+from app.services.storage_runtime.object_failures import PER_OBJECT_ERRORS, ObjectFailure, object_failure
 from app.services.storage_runtime.quota_errors import (
     StorageAccountingUnavailableError,
     StorageFileTooLargeError,
@@ -41,8 +43,9 @@ from app.services.storage_runtime.quota_errors import (
     StorageQuotaExceededError,
 )
 from app.services.workspace_mirror_local import complete_generation, read_or_create_generation, unsettled
-from app.services.workspace_mirror_ops import Done, FrozenPathError, Outcome, PathWork, run
+from app.services.workspace_mirror_ops import Done, FrozenPathError, Outcome, PathWork, refusal, run
 from app.services.workspace_mirror_plan import (
+    DOWNLOADS,
     MASS_DELETE_RESTORES,
     PUSHES,
     STORE_WRITES,
@@ -115,6 +118,8 @@ class ReconcileReport:
     conflicts: int = 0
     frozen: int = 0
     too_large: int = 0
+    failed: int = 0
+    refused: int = 0
     quota_exhausted: bool = False
     accounting_unavailable: bool = False
     mass_delete_guarded: bool = False
@@ -134,8 +139,8 @@ class ReconcileReport:
 
     @property
     def finished(self) -> bool:
-        """Every path was settled or deliberately frozen: no budget cut and no hold on the whole pass."""
-        return not (self.budget_exhausted or self.remote_missing_guarded)
+        """Every path was settled or deliberately frozen: no budget cut, no hold on the whole pass, no failed path."""
+        return not (self.budget_exhausted or self.remote_missing_guarded or self.failed or self.refused)
 
 
 def agents_root() -> Path:
@@ -174,6 +179,7 @@ _COUNTERS = {
     Outcome.DELETED_LOCAL: "deleted_local",
     Outcome.CONFLICT: "conflicts",
     Outcome.TOO_LARGE: "too_large",
+    Outcome.REFUSED: "refused",
 }
 _FORGETS = frozenset({Outcome.DELETED_REMOTE, Outcome.DELETED_LOCAL, Outcome.DROPPED})
 
@@ -198,6 +204,10 @@ class _Ledger:
         if counter is not None:
             setattr(self.report, counter, getattr(self.report, counter) + 1)
         self.changed.extend(done.changed)
+
+    async def discard_base(self, rel: str) -> None:
+        """Drop the row of a path whose download failed: an older base must not outlive it and plan a delete."""
+        _ = await workspace_mirror_entry_dao.delete_paths(self.agent_id, [rel])
 
     async def forget(self, stale: set[str]) -> None:
         """Drop the rows of paths gone from both sides and of every other generation this pass did not rewrite."""
@@ -310,6 +320,21 @@ async def _execute(
                 f"Workspace mirror of agent {agent_id} could not reach the storage ledger; writes retry next pass"
             )
             continue
+        except PER_OBJECT_ERRORS as exc:
+            failure = object_failure(exc)
+            if failure is None:
+                raise
+            logger.warning(f"Workspace mirror of agent {agent_id} could not settle {rel}: {type(exc).__name__}: {exc}")
+            match failure:
+                case ObjectFailure.TRANSIENT:
+                    report.failed += 1
+                    if work.entry is not None and action in DOWNLOADS:
+                        await ledger.discard_base(rel)
+                    continue
+                case ObjectFailure.PERMANENT:
+                    done = refusal(work)
+                case _:
+                    assert_never(failure)
         await ledger.apply(rel, done)
 
 
@@ -404,7 +429,7 @@ async def _sync_one(agent_id: UUID, agent_dir: Path, store: StorageBackend, rel:
     reason = freeze_reason(local, remote, base, now_ns=now_ns, settle_local=False)
     if reason is not None:
         raise MirrorBusyError(f"{rel} cannot be synced yet: {reason}")
-    action = decide(rel, base, local, remote, now=moment(now_ns), retry_too_large=True)
+    action = decide(rel, base, local, remote, now=moment(now_ns), ignore_skips=True)
     if action is Action.DELETE_LOCAL:
         # Guest deletes are left to a pass, where the mass-delete guard can hold them back.
         raise FileNotFoundError(f"{rel} was deleted from storage")

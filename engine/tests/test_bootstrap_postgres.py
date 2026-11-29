@@ -614,6 +614,58 @@ async def test_legacy_gateway_messages_without_reply_binding_are_upgraded_in_pla
     assert (created.content, created.reply_binding_id) == ("New", None)
 
 
+_MIRROR_SKIP_CHECKS = (
+    "SELECT conname, pg_get_constraintdef(oid) AS definition FROM pg_constraint "
+    "WHERE conrelid = 'agent_workspace_mirror_entries'::regclass AND contype = 'c' ORDER BY conname"
+)
+_MIRROR_ENTRY = (
+    "INSERT INTO agent_workspace_mirror_entries "
+    "(agent_id, path, generation, local_ino, local_size, local_mtime_ns, local_ctime_ns, skip_reason) "
+    "VALUES (%(agent)s, %(path)s, %(generation)s, 1, 1, 1, 1, %(skip)s)"
+)
+
+
+async def test_legacy_workspace_mirror_entries_accept_refused_paths_without_changing_their_rows(
+    schema_db: DbConnection,
+) -> None:
+    # Given a fresh schema recorded as the contract, then reverted to the check that only knew 'too_large' with a row.
+    await bootstrap_db.main()
+    fresh = await schema_db.fetchall(_MIRROR_SKIP_CHECKS)
+    assert len(fresh) == 1
+    tenant_id, user_id, agent_id = uuid4(), uuid4(), uuid4()
+    await schema_db.execute(
+        "INSERT INTO tenants (id, name, slug, tier) VALUES (%(tenant)s, 'Legacy', 'legacy', 'ultra')",
+        {"tenant": tenant_id},
+    )
+    await schema_db.execute(
+        "INSERT INTO users (id, tenant_id, display_name) VALUES (%(user)s, %(tenant)s, 'Legacy')",
+        {"user": user_id, "tenant": tenant_id},
+    )
+    await schema_db.execute(
+        "INSERT INTO agents (id, name, role_description, creator_id, tenant_id, max_triggers, min_poll_interval_min, "
+        "webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes) "
+        "VALUES (%(agent)s, 'Legacy', 'Legacy', %(user)s, %(tenant)s, 1, 1, 1, 'company', 'use', 1)",
+        {"agent": agent_id, "user": user_id, "tenant": tenant_id},
+    )
+    await schema_db.execute(f'ALTER TABLE agent_workspace_mirror_entries DROP CONSTRAINT "{fresh[0]["conname"]}"')
+    await schema_db.execute(
+        "ALTER TABLE agent_workspace_mirror_entries "
+        "ADD CONSTRAINT legacy_skip_reason CHECK (skip_reason IS NULL OR skip_reason IN ('too_large'))"
+    )
+    params: dict[str, object] = {"agent": agent_id, "path": "workspace/big.bin", "generation": uuid4()}
+    await schema_db.execute(_MIRROR_ENTRY, {**params, "skip": "too_large"})
+    # When bootstrap upgrades it and then reruns.
+    await bootstrap_db.main()
+    await bootstrap_db.main()
+    # Then the row survives, the check matches the fresh definition, and 'refused' is accepted but an unknown reason is not.
+    assert await schema_db.fetchall(_MIRROR_SKIP_CHECKS) == fresh
+    rows = await schema_db.fetchall("SELECT path, skip_reason FROM agent_workspace_mirror_entries")
+    assert rows == [{"path": "workspace/big.bin", "skip_reason": "too_large"}]
+    await schema_db.execute(_MIRROR_ENTRY, {**params, "path": "workspace/cold.bin", "skip": "refused"})
+    with pytest.raises(CheckViolationError):
+        await schema_db.execute(_MIRROR_ENTRY, {**params, "path": "workspace/other.bin", "skip": "oversized"})
+
+
 async def test_legacy_gateway_report_plans_accept_files_without_changing_rows_or_other_checks(
     schema_db: DbConnection,
 ) -> None:

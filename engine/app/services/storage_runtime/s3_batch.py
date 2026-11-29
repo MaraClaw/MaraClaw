@@ -29,13 +29,20 @@ class DeleteVerdicts:
     """How ``DeleteObjects`` answered for the object keys it was sent.
 
     ``changed`` keys failed their ETag, ``absent`` keys were not there, ``refused`` keys met a definitive refusal; none of
-    the three deleted anything. A key in no set got no usable answer and is unconfirmed.
+    the three deleted anything. A key in no set got no usable answer and is unconfirmed. ``failure_codes`` are the
+    codes the provider reported for every other failed key, whatever they were.
     """
 
     deleted: frozenset[str]
     changed: frozenset[str]
     absent: frozenset[str]
     refused: frozenset[str]
+    failure_codes: frozenset[str]
+
+
+def error_codes(response: Mapping[str, object]) -> frozenset[str]:
+    """The code of every error a ``DeleteObjects`` answer lists; an entry that names no code counts as ``""``."""
+    return frozenset(str(item.get("Code") or "") for item in mapping_items(response.get("Errors")))
 
 
 def delete_verdicts(response: Mapping[str, object], sent: Collection[str]) -> DeleteVerdicts:
@@ -53,6 +60,9 @@ def delete_verdicts(response: Mapping[str, object], sent: Collection[str]) -> De
         changed=frozenset(key for key, code in codes.items() if code == _PRECONDITION_FAILED),
         absent=frozenset(key for key, code in codes.items() if code in _ABSENT_CODES),
         refused=frozenset(key for key, code in codes.items() if code in _REFUSED_CODES),
+        failure_codes=frozenset(
+            code for code in codes.values() if code != _PRECONDITION_FAILED and code not in _ABSENT_CODES
+        ),
     )
 
 

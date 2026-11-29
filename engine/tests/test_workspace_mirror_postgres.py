@@ -5,13 +5,19 @@ import itertools
 import os
 import shutil
 import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 
 from agent_deletion_fixtures import deletion_scenario
+from app.db.errors import DbError
 from app.services import workspace_mirror
 from app.services.storage_runtime import quota_s3
+from app.services.storage_runtime.base import MaterializedFile, StorageConditionalRaceError
+from app.services.storage_runtime.object_failures import StorageObjectRefusedError
 from app.services.storage_runtime.quota_errors import StorageAccountingUnavailableError
 from app.services.workspace_mirror import (
     MirrorBusyError,
@@ -26,7 +32,7 @@ from app.services.workspace_mirror import (
 )
 from app.services.workspace_mirror_plan import conflict_path
 from managed_storage_fixtures import quota_world
-from s3_wire_server import Gate
+from s3_wire_server import Gate, PutFault, Throttle
 from workspace_mirror_fixtures import AGED_NS, HOUR_NS, SECOND_NS, Mirror, mirror, sha256_hex
 
 __all__ = ["deletion_scenario", "mirror", "quota_world"]
@@ -443,6 +449,273 @@ async def test_sync_path_neither_deletes_nor_uploads_a_file_whose_stored_copy_va
         _ = await sync_path(await mirror.agent(), rel)
 
     assert (mirror.read(rel), mirror.stored(rel)) == (b"alpha", None)
+
+
+async def test_an_object_storage_refuses_to_serve_is_skipped_while_every_later_path_syncs(mirror: Mirror):
+    gone = mirror.write("workspace/d.txt", b"delete me")
+    _ = await mirror.run()
+    gone.unlink()
+    await mirror.put("workspace/a.bin", b"cold")
+    mirror.archive("workspace/a.bin")
+    _ = mirror.write("workspace/b.txt", b"b")
+    await mirror.put("workspace/c.txt", b"c")
+
+    report = await mirror.run()
+
+    assert (report.refused, report.failed, report.pushed, report.pulled, report.deleted_remote) == (1, 0, 1, 1, 1)
+    assert (mirror.stored("workspace/b.txt"), mirror.read("workspace/c.txt"), mirror.stored("workspace/d.txt")) == (
+        b"b",
+        b"c",
+        None,
+    )
+    refused = (await mirror.entries())["workspace/a.bin"]
+    assert (refused.skip_reason, refused.remote_etag, refused.remote_token, mirror.stored("workspace/a.bin")) == (
+        "refused",
+        None,
+        None,
+        b"cold",
+    )
+
+
+async def test_a_pass_with_a_refused_path_never_finishes_its_generation(mirror: Mirror):
+    await mirror.put("workspace/a.bin", b"cold")
+    mirror.archive("workspace/a.bin")
+    await mirror.put("workspace/b.txt", b"b")
+
+    first = await mirror.run()
+    mirror.thaw("workspace/a.bin")
+    mirror.clock.now_ns += 2 * HOUR_NS
+    second = await mirror.run()
+    third = await mirror.run()
+
+    assert [(r.had_base, r.refused, r.pulled, r.finished) for r in (first, second, third)] == [
+        (False, 1, 1, False),
+        (False, 0, 1, True),
+        (True, 0, 0, True),
+    ]
+    assert (mirror.read("workspace/a.bin"), (await mirror.entries())["workspace/a.bin"].skip_reason) == (b"cold", None)
+
+
+async def test_a_failed_pull_leaves_no_base_that_could_delete_the_stored_object(mirror: Mirror):
+    rel = "workspace/a.bin"
+    await mirror.put(rel, b"cold")
+    mirror.archive(rel)
+
+    first = await mirror.run()
+    writes, downloads = mirror.store_writes(), mirror.downloads(rel)
+    waiting = await mirror.run()
+    mirror.clock.now_ns += 2 * HOUR_NS
+    retried = await mirror.run()
+
+    assert [(r.refused, r.deleted_remote, r.pulled) for r in (first, waiting, retried)] == [(1, 0, 0)] * 3
+    assert (mirror.store_writes() - writes, mirror.downloads(rel) - downloads) == (0, 1)
+    assert (mirror.stored(rel), mirror.read(rel), (await mirror.entries())[rel].remote_etag) == (b"cold", None, None)
+
+
+async def test_a_refused_path_with_a_guest_file_keeps_both_sides_and_makes_no_conflict_copy(mirror: Mirror):
+    rel = "workspace/a.bin"
+    _ = mirror.write(rel, b"guest")
+    await mirror.put(rel, b"cold")
+    mirror.archive(rel)
+
+    report = await mirror.run()
+
+    assert (report.refused, report.conflicts, mirror.read(rel), mirror.stored(rel)) == (1, 0, b"guest", b"cold")
+    assert (mirror.agent_dir / "workspace/conflicts").exists() is False
+
+
+async def test_a_refused_path_is_forgotten_once_neither_side_holds_it(mirror: Mirror):
+    rel = "workspace/a.bin"
+    await mirror.put(rel, b"cold")
+    mirror.archive(rel)
+    _ = await mirror.run()
+    await mirror.world.backend.delete(mirror.key(rel))
+
+    report = await mirror.run()
+
+    assert (report.refused, report.deleted_remote, await mirror.entries()) == (0, 0, {})
+
+
+async def test_a_restore_with_a_refused_path_fails_but_keeps_what_it_pulled(mirror: Mirror):
+    await mirror.put("workspace/a.bin", b"cold")
+    mirror.archive("workspace/a.bin")
+    await mirror.put("workspace/b.txt", b"b")
+
+    with pytest.raises(MirrorReconcileError) as failed:
+        _ = await mirror.run(MirrorMode.PULL_ONLY)
+    with pytest.raises(MirrorReconcileError):
+        _ = await mirror.run(MirrorMode.PULL_ONLY)
+    mirror.thaw("workspace/a.bin")
+    mirror.clock.now_ns += 2 * HOUR_NS
+    finished = await mirror.run(MirrorMode.PULL_ONLY)
+
+    assert (failed.value.had_base, mirror.read("workspace/b.txt"), mirror.read("workspace/a.bin")) == (
+        False,
+        b"b",
+        b"cold",
+    )
+    assert (finished.finished, finished.pulled) == (True, 1)
+
+
+async def _assert_the_pass_stops_before(mirror: Mirror, later: str) -> None:
+    with pytest.raises(MirrorReconcileError):
+        _ = await mirror.run()
+
+    assert mirror.stored(later) is None
+
+
+async def test_a_provider_that_denies_a_download_still_stops_the_pass(mirror: Mirror):
+    await mirror.put("workspace/a.txt", b"stored")
+    mirror.world.s3.state.throttles[("GET", mirror.key("workspace/a.txt"))] = Throttle(
+        status=403, code="AccessDenied", remaining=100
+    )
+    _ = mirror.write("workspace/z.txt", b"later")
+
+    await _assert_the_pass_stops_before(mirror, "workspace/z.txt")
+
+
+async def test_a_provider_that_denies_an_upload_still_stops_the_pass(mirror: Mirror):
+    _ = mirror.write("workspace/a.txt", b"guest")
+    fault: PutFault = "reject_403"
+    mirror.world.s3.state.put_faults[mirror.key("workspace/a.txt")] = fault
+    _ = mirror.write("workspace/z.txt", b"later")
+
+    await _assert_the_pass_stops_before(mirror, "workspace/z.txt")
+
+
+async def test_a_provider_that_denies_a_delete_still_stops_the_pass(mirror: Mirror):
+    gone = mirror.write("workspace/a.txt", b"guest")
+    _ = await mirror.run()
+    gone.unlink()
+    mirror.world.s3.state.refused_deletes.add(mirror.key("workspace/a.txt"))
+    _ = mirror.write("workspace/z.txt", b"later")
+
+    await _assert_the_pass_stops_before(mirror, "workspace/z.txt")
+    assert mirror.stored("workspace/a.txt") == b"guest"
+
+
+async def test_a_conditional_race_freezes_the_path_for_the_pass_and_the_next_pass_retries_it(mirror: Mirror):
+    rel = "workspace/a.txt"
+    _ = mirror.write(rel, b"alpha")
+    _ = mirror.write("workspace/b.txt", b"beta")
+    fault: PutFault = "reject_409"
+    mirror.world.s3.state.put_faults[mirror.key(rel)] = fault
+
+    raced = await mirror.run()
+    del mirror.world.s3.state.put_faults[mirror.key(rel)]
+    retried = await mirror.run()
+
+    assert (raced.failed, raced.pushed, raced.finished, mirror.stored("workspace/b.txt")) == (1, 1, False, b"beta")
+    assert (retried.failed, retried.pushed, mirror.stored(rel)) == (0, 1, b"alpha")
+    await mirror.world.assert_ledger_consistent()
+
+
+def _settling_guest_file(mirror: Mirror, rel: str) -> None:
+    _ = mirror.write(rel, b"guest", age_ns=SECOND_NS)
+
+
+def _hard_linked_guest_file(mirror: Mirror, rel: str) -> None:
+    (mirror.agent_dir / "workspace/linked.bin").hardlink_to(mirror.write(rel, b"guest"))
+
+
+@pytest.mark.parametrize(
+    "freeze",
+    [
+        pytest.param(_settling_guest_file, id="settling"),
+        pytest.param(_hard_linked_guest_file, id="hard-link"),
+    ],
+)
+async def test_a_refused_path_that_is_frozen_still_keeps_the_generation_pending(
+    mirror: Mirror, freeze: Callable[[Mirror, str], None]
+):
+    rel = "workspace/a.bin"
+    await mirror.put(rel, b"cold")
+    mirror.archive(rel)
+    await mirror.put("workspace/b.txt", b"b")
+    first = await mirror.run()
+    freeze(mirror, rel)
+
+    second = await mirror.run()
+    third = await mirror.run()
+
+    assert [(r.had_base, r.refused, r.finished) for r in (first, second, third)] == [(False, 1, False)] * 3
+    assert (mirror.stored(rel), mirror.read(rel)) == (b"cold", b"guest")
+
+
+async def _synced_then_edited_in_storage(mirror: Mirror, rel: str, *, guest_edit: bool) -> None:
+    """A synced file, then a stored edit, and a guest edit too when asked: the next pass pulls or compares."""
+    _ = mirror.write(rel, b"v1")
+    _ = await mirror.run()
+    await mirror.put(rel, b"v2")
+    if guest_edit:
+        _ = mirror.write(rel, b"guest edit", age_ns=AGED_NS // 2)
+
+
+@contextmanager
+def _downloads_that_race(mirror: Mirror, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    async def raced(key: str) -> MaterializedFile:
+        raise StorageConditionalRaceError(key, 3)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(mirror.world.backend, "materialize", raced)
+        yield
+
+
+@pytest.mark.parametrize("guest_edit", [False, True], ids=["pull", "compare"])
+async def test_a_download_that_failed_transiently_leaves_no_base_to_delete_the_stored_object_later(
+    mirror: Mirror, monkeypatch: pytest.MonkeyPatch, guest_edit: bool
+):
+    rel = "workspace/a.txt"
+    await _synced_then_edited_in_storage(mirror, rel, guest_edit=guest_edit)
+    with _downloads_that_race(mirror, monkeypatch):
+        failed = await mirror.run()
+    rows_after_the_failure = await mirror.entries()
+    (mirror.agent_dir / rel).unlink()
+    await mirror.put(rel, b"v1")
+
+    retried = await mirror.run()
+
+    assert (failed.failed, failed.finished, rows_after_the_failure) == (1, False, {})
+    assert (retried.deleted_remote, retried.pulled, mirror.stored(rel), mirror.read(rel)) == (0, 1, b"v1", b"v1")
+
+
+async def test_a_database_error_while_dropping_a_base_after_a_failed_download_stops_the_pass(
+    mirror: Mirror, monkeypatch: pytest.MonkeyPatch
+):
+    await _synced_then_edited_in_storage(mirror, "workspace/a.txt", guest_edit=False)
+    _ = mirror.write("workspace/z.txt", b"later")
+
+    async def unreachable(agent_id: UUID, paths: Sequence[str]) -> int:
+        raise DbError("manifest unreachable")
+
+    monkeypatch.setattr(workspace_mirror.workspace_mirror_entry_dao, "delete_paths", unreachable)
+    with _downloads_that_race(mirror, monkeypatch), pytest.raises(MirrorReconcileError) as stopped:
+        _ = await mirror.run()
+
+    assert (type(stopped.value.__cause__), mirror.stored("workspace/z.txt")) == (DbError, None)
+
+
+async def test_sync_path_still_surfaces_a_refused_object_and_records_nothing(mirror: Mirror):
+    rel = "workspace/a.bin"
+    _ = mirror.write(rel, b"guest")
+    await mirror.put(rel, b"cold")
+    mirror.archive(rel)
+
+    with pytest.raises(StorageObjectRefusedError):
+        _ = await sync_path(await mirror.agent(), rel)
+
+    assert (mirror.read(rel), mirror.stored(rel), await mirror.entries()) == (b"guest", b"cold", {})
+
+
+async def test_mirror_agent_returns_the_report_of_a_pass_that_skipped_a_refused_path(mirror: Mirror):
+    await mirror.put("workspace/a.bin", b"cold")
+    mirror.archive("workspace/a.bin")
+    _ = mirror.write("workspace/b.txt", b"b")
+
+    report = await mirror_agent(await mirror.agent())
+
+    assert report is not None
+    assert (report.refused, report.pushed, mirror.stored("workspace/b.txt")) == (1, 1, b"b")
 
 
 async def test_mirror_agent_runs_a_full_pass_under_the_agent_locks(mirror: Mirror):

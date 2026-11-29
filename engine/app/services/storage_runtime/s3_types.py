@@ -28,6 +28,9 @@ class _ClientErrorLike(Protocol):
     @property
     def response(self) -> ClientErrorResponse: ...
 
+    @property
+    def operation_name(self) -> str: ...
+
 
 def mapping_items(value: object) -> list[Mapping[str, object]]:
     """The mappings in a response list field; an absent or malformed field is an empty list."""
@@ -39,6 +42,11 @@ def mapping_items(value: object) -> list[Mapping[str, object]]:
 def client_error_response(exc: _ClientErrorLike) -> ClientErrorResponse:
     """The parsed error payload of a ``botocore.exceptions.ClientError``."""
     return exc.response
+
+
+def client_error_operation(exc: _ClientErrorLike) -> str:
+    """The S3 operation a ``botocore.exceptions.ClientError`` answered, such as ``GetObject``."""
+    return exc.operation_name
 
 
 class S3ClientOptions(TypedDict, total=False):

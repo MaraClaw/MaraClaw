@@ -18,6 +18,7 @@ from app.services.storage_runtime.base import (
     content_hash_bytes,
 )
 from app.services.storage_runtime.bounded import read_bounded
+from app.services.storage_runtime.object_failures import refused_object
 from app.services.storage_runtime.owned_copy import materialize_copy
 from app.services.storage_runtime.s3_connection import response_version_id
 from app.services.storage_runtime.s3_types import client_error_response
@@ -39,6 +40,9 @@ def _get_response(get_object: Callable[[], Mapping[str, object]]) -> Mapping[str
     except ClientError as exc:
         if client_error_response(exc).get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
             raise FileNotFoundError from exc
+        refused = refused_object(exc)
+        if refused is not None:
+            raise refused from exc
         raise
 
 

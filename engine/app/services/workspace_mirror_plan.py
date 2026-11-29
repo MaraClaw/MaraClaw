@@ -15,7 +15,7 @@ from app.services.workspace_mirror_scope import (
 )
 
 SETTLE_NS = SETTLE_SECONDS * 1_000_000_000
-TOO_LARGE_RETRY = timedelta(hours=1)
+SKIP_RETRY = timedelta(hours=1)
 MASS_DELETE_MIN = 20
 CONFLICTS_DIRECTORY = "workspace/conflicts"
 
@@ -38,10 +38,14 @@ class Action(StrEnum):
     DELETE_LOCAL = "delete_local"
     DROP = "drop"
     COMPARE = "compare"
+    # A path storage refused earlier and still refuses until something changes or its retry window ends: nothing moves.
+    HELD = "held"
 
 
 PUSHES = frozenset({Action.PUSH_CREATE, Action.PUSH_UPDATE})
+DOWNLOADS = frozenset({Action.PULL, Action.COMPARE})
 STORE_WRITES = PUSHES | {Action.DELETE_REMOTE}
+_REFUSED_HOLDS = PUSHES | DOWNLOADS
 
 
 def scope_directories() -> tuple[str, ...]:
@@ -103,15 +107,21 @@ def freeze_reason(
     return None
 
 
-def _backing_off(entry: WorkspaceMirrorEntryRecord, local: LocalFile | None, now: datetime) -> bool:
-    """A file storage refused as too large is offered again only once it changed or an hour went by."""
-    return (
-        entry.skip_reason == "too_large"
-        and local is not None
-        and local_matches(entry, local)
-        and entry.synced_at is not None
-        and now - entry.synced_at < TOO_LARGE_RETRY
-    )
+def _holds(entry: WorkspaceMirrorEntryRecord, action: Action, local: LocalFile | None, now: datetime) -> bool:
+    """Whether the skip the entry recorded still stands for `action`: nothing changed and its hour is not over.
+
+    A file storage refused as too large is offered again only once it changed or an hour went by. An object storage
+    refuses for good (archived, not a managed key) is tried again after the hour, or once the guest file changed.
+    """
+    if entry.synced_at is None or now - entry.synced_at >= SKIP_RETRY:
+        return False
+    match entry.skip_reason:
+        case "too_large":
+            return action in PUSHES and local is not None and local_matches(entry, local)
+        case "refused":
+            return action in _REFUSED_HOLDS and (local is None or local_matches(entry, local))
+        case None:
+            return False
 
 
 def _without_base(local: LocalFile | None, remote: Remote | None) -> Action:
@@ -150,9 +160,13 @@ def decide(
     remote: Remote | None,
     *,
     now: datetime,
-    retry_too_large: bool = False,
+    ignore_skips: bool = False,
 ) -> Action:
-    """The one action for a path; `entry` is its base, a manifest row of the current generation, or None."""
+    """The one action for a path; `entry` is its base, a manifest row of the current generation, or None.
+
+    A row that records a refusal (`skip_reason`) is a base only for what the guest holds: it never names a stored
+    object, so the path is never planned as a delete. `ignore_skips` offers a skipped path again before its hour.
+    """
     if entry is None:
         return _without_base(local, remote)
     # A too-large entry never reached storage, so its local bytes count as unsynced.
@@ -164,9 +178,9 @@ def decide(
         action = Action.DELETE_LOCAL if remote is None else Action.PULL
     else:
         action = _both_sides(local, remote)
-    if action in PUSHES and not retry_too_large and _backing_off(entry, local, now):
-        return Action.NOOP
-    return action
+    if ignore_skips or not _holds(entry, action, local, now):
+        return action
+    return Action.NOOP if entry.skip_reason == "too_large" else Action.HELD
 
 
 # A held-back delete becomes the copy the other way: a vanished guest tree is restored from storage and a vanished

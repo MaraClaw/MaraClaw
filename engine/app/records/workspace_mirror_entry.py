@@ -12,7 +12,7 @@ from pydantic import TypeAdapter
 
 from app.core.json_types import datetime_from_row, int_from_row, str_from_row, str_from_row_opt, uuid_from_row
 
-MirrorSkipReason = Literal["too_large"]
+MirrorSkipReason = Literal["too_large", "refused"]
 
 _skip_reason = TypeAdapter(MirrorSkipReason | None)
 

@@ -986,7 +986,8 @@ END $$;
 -- columns fingerprint the guest-visible file (inode, size, mtime and ctime in ns) and content_sha256 its bytes at that
 -- moment, while remote_etag, remote_size and remote_token describe the stored object it matched. A row is written only
 -- after its path finished, and a row whose generation differs from the agent directory's marker is no base. skip_reason
--- marks a file the mirror refuses to upload.
+-- marks a path the mirror holds back: 'too_large' a file storage refuses to take, 'refused' an object storage refuses
+-- to serve or take for good. A 'refused' row never names a stored object (no remote_* columns), so it is no deletion base.
 CREATE TABLE IF NOT EXISTS agent_workspace_mirror_entries (
     agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
     path TEXT NOT NULL,
@@ -1000,10 +1001,32 @@ CREATE TABLE IF NOT EXISTS agent_workspace_mirror_entries (
     remote_etag TEXT,
     remote_size BIGINT,
     remote_token TEXT,
-    skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('too_large')),
+    skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('too_large', 'refused')),
     synced_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (agent_id, path)
 );
+
+-- Explicit legacy upgrade: a manifest created before 'refused' only accepts 'too_large'. Replace just the check on
+-- skip_reason that lacks it, found in the catalog first so a rerun locks nothing; rows are kept.
+DO $$
+DECLARE
+    legacy_constraints TEXT[];
+    legacy_constraint TEXT;
+BEGIN
+    SELECT array_agg(conname::text) INTO legacy_constraints
+    FROM pg_constraint
+    WHERE conrelid = 'agent_workspace_mirror_entries'::regclass AND contype = 'c'
+        AND pg_get_constraintdef(oid) LIKE '%skip_reason%'
+        AND pg_get_constraintdef(oid) NOT LIKE '%refused%';
+    IF legacy_constraints IS NOT NULL THEN
+        FOREACH legacy_constraint IN ARRAY legacy_constraints LOOP
+            EXECUTE format('ALTER TABLE agent_workspace_mirror_entries DROP CONSTRAINT %I', legacy_constraint);
+        END LOOP;
+        ALTER TABLE agent_workspace_mirror_entries
+            ADD CONSTRAINT agent_workspace_mirror_entries_skip_reason_check
+            CHECK (skip_reason IS NULL OR skip_reason IN ('too_large', 'refused'));
+    END IF;
+END $$;
 
 -- Tier-upsell evidence: one 'threshold' row per continuous stretch an agent's resource stayed at or above the pressure
 -- threshold of its limit (memory, workspace_disk, managed_storage: bytes; cpu: millicpus), one 'oom_kill' row per guest
