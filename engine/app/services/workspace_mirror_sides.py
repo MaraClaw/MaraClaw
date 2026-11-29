@@ -39,6 +39,11 @@ class Sides:
         entry = self.manifest.get(rel)
         return entry if entry is not None and entry.generation == self.generation else None
 
+    def refused(self, rel: str) -> bool:
+        """Whether storage permanently refused this path in an earlier pass and the row still stands."""
+        entry = self.base(rel)
+        return entry is not None and entry.skip_reason == "refused"
+
 
 def moment(now_ns: int) -> datetime:
     return datetime.fromtimestamp(now_ns / 1_000_000_000, UTC)
