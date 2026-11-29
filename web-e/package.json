@@ -1,7 +1,7 @@
 {
   "name": "web-e",
   "private": true,
-  "version": "1.1.25",
+  "version": "1.1.26",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -29,8 +29,8 @@
     "clsx": "^2.1.1",
     "framer-motion": "^14.14.0",
     "libphonenumber-js": "^1.13.17",
-    "lru-cache": "^11.5.3",
-    "lucide-react": "^1.83.0",
+    "lru-cache": "^11.5.4",
+    "lucide-react": "^1.84.0",
     "qrcode.react": "4.2.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

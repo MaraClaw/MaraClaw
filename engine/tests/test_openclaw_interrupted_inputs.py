@@ -1,4 +1,4 @@
-"""Interruption evidence reader over a real live-WAL SQLite file shaped like OpenClaw 2026.11.10."""
+"""Interruption evidence reader over a real live-WAL SQLite file shaped like OpenClaw 2026.11.12."""
 
 import json
 import sqlite3

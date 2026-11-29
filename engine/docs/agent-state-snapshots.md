@@ -15,7 +15,7 @@ Every regular file under the agent directory except:
 - the engine's own `.maraclaw-mirror-generation` and `.maraclaw-rpc*` files;
 - SQLite sidecars: `-shm` files never count as a change, and no `-wal`, `-shm` or `-journal` file is ever placed by a restore.
 
-The archive itself is OpenClaw's own: `openclaw backup create --no-include-workspace` of the whole state directory, which also skips `logs/`, `tmp/` and `plugin-skills/`. It can still hold files the mirror owns (OpenClaw 2026.11.10 archives the workspace bootstrap files); a restore never places them.
+The archive itself is OpenClaw's own: `openclaw backup create --no-include-workspace` of the whole state directory, which also skips `logs/`, `tmp/` and `plugin-skills/`. It can still hold files the mirror owns (OpenClaw 2026.11.12 archives the workspace bootstrap files); a restore never places them.
 
 An agent "has OpenClaw state" when `agents/main/agent/openclaw-agent.sqlite` or `state/openclaw.sqlite` is a regular file in its directory.
 
@@ -102,10 +102,10 @@ Archives contain secrets: auth profiles, client credentials, the gateway token a
 - An agent whose engine turns hold the setup lock at every pass is never snapshotted; only the starvation warning shows it.
 - Backoff and the walk bound mean an agent with more than 100,000 state entries is never snapshotted: it is rejected at every attempt and only the starvation warning shows it.
 - A snapshot taken while the guest writes on its own (outside an engine turn) can be rejected by the integrity or quiescence checks. It is retried after the failure backoff.
-- The quiescence check reads the agent database schema of OpenClaw 2026.11.10 (`session_nodes.entry_json`, `session_pending_inputs`). A runtime that tracks runs elsewhere passes it.
+- The quiescence check reads the agent database schema of OpenClaw 2026.11.12 (`session_nodes.entry_json`, `session_pending_inputs`). A runtime that tracks runs elsewhere passes it.
 - The one-off containers (1 GiB each: one per worker process, one per restoring start) are outside aggregate memory admission.
 - The failure classes are coarse. A local error that never clears, such as an agent directory on another filesystem (hard links fail with `EXDEV`), counts as transient and fails every start until it is fixed. A nonzero exit without evidence of a transient failure or a reported disk-full error is a refusal once the disk has its required headroom.
 - A restoring process that dies after placement and before its cleanup leaves the stage, which holds the agent's secrets, in a mode 0700 directory under `_state_snapshots/restore/<agent id>/` until that agent's next restore clears it.
 - A worker process sweeps every backup container and the whole `_state_snapshots/create/` tree when it starts, so a second worker-role process on the same Docker daemon or agents root kills a backup in flight; that agent is snapshotted at a later pass.
 - Files placed by a restore belong to the engine's user; that works only because the engine image's `maraclaw` user and the guest's `node` user are both uid 1000.
-- Measured on macOS Docker Desktop (arm64) with `arm64-openclaw:2026.11.10`; Linux hosts are not verified.
+- Measured on macOS Docker Desktop (arm64) with `arm64-openclaw:2026.11.12`; Linux hosts are not verified.
