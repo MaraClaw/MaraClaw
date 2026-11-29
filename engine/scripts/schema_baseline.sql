@@ -922,7 +922,16 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agents_c
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agents_api_key_hash ON agents (api_key_hash) WHERE api_key_hash IS NOT NULL$ddl$);
 
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agents_heartbeat ON agents (heartbeat_enabled, status) WHERE heartbeat_enabled IS TRUE$ddl$);
+-- Heartbeat selection (agent_dao.list_heartbeat_candidates). The due bound is an expression index, not a stored column:
+-- the UTC wall-clock instant the next heartbeat is due (last_heartbeat_at plus the interval, 240 minutes for 0,
+-- -infinity for an agent that never ran). Every writer of last_heartbeat_at or heartbeat_interval_minutes moves it in
+-- the same statement, and creating it rewrites no row. AT TIME ZONE 'UTC' keeps it immutable, which timestamptz plus an
+-- interval is not. The query repeats the expression, both flags and the status list verbatim. Time zones, active
+-- hours, organization state and expiry stay query-time filters.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agents_heartbeat_due ON agents ((COALESCE((last_heartbeat_at AT TIME ZONE 'UTC') + make_interval(mins => COALESCE(NULLIF(heartbeat_interval_minutes, 0), 240)), '-infinity'::timestamp)), id) WHERE heartbeat_enabled IS TRUE AND is_expired IS FALSE AND status IN ('running', 'idle')$ddl$);
+
+-- An agent past expires_at is selected whatever its interval or active hours, so expiry has its own bound.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agents_heartbeat_expiry ON agents (expires_at, id) WHERE heartbeat_enabled IS TRUE AND is_expired IS FALSE AND status IN ('running', 'idle') AND expires_at IS NOT NULL$ddl$);
 
 -- Human messages accepted per agent on one local calendar day (agents of organizations only); a row holding an
 -- earlier usage_date counts as zero, so there is no reset job.

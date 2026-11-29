@@ -118,6 +118,14 @@ _HEARTBEAT_CANDIDATE_COLUMNS = (
     "timezone",
 )
 
+_HEARTBEAT_DUE_SQL = (
+    "COALESCE((a.last_heartbeat_at AT TIME ZONE 'UTC') "
+    "+ make_interval(mins => COALESCE(NULLIF(a.heartbeat_interval_minutes, 0), 240)), '-infinity'::timestamp)"
+)
+"""The UTC instant an agent's next heartbeat is due: the expression ``ix_agents_heartbeat_due`` indexes."""
+_HEARTBEAT_RUNNABLE_SQL = "a.heartbeat_enabled IS TRUE AND a.is_expired IS FALSE AND a.status IN ('running', 'idle')"
+"""The predicate of ``ix_agents_heartbeat_due`` and ``ix_agents_heartbeat_expiry``, which only a query repeating it can read."""
+
 
 @final
 class AgentDAO(BaseDAO[AgentRecord]):
@@ -552,43 +560,58 @@ class AgentDAO(BaseDAO[AgentRecord]):
                 agent.last_monthly_reset = now
 
     async def list_heartbeat_candidates(self, now: datetime, limit: int) -> Sequence[AgentRecord]:
-        """At most ``limit`` agents whose heartbeat is due at ``now``, longest overdue first (claim columns only).
+        """At most ``limit`` agents whose heartbeat is due at ``now``, earliest due first (claim columns only).
 
         Due means heartbeat enabled, a runnable status, not expired, an active organization, the interval elapsed
-        since ``last_heartbeat_at`` and ``now`` inside the active hours in the agent's effective timezone (agent,
-        then organization, then UTC; an unknown zone counts as UTC and unparsable hours as always active). An agent
-        whose ``expires_at`` has passed is returned too, so the tick persists its expiry.
+        since ``last_heartbeat_at`` (an agent that never ran is due at once) and ``now`` inside the active hours in the
+        agent's effective timezone (agent, then organization, then UTC; an unknown zone counts as UTC and unparsable
+        hours as always active). The interval bound reads ``ix_agents_heartbeat_due`` in due order, so the cost follows
+        the agents whose interval has elapsed. An agent whose ``expires_at`` has passed is returned too, ahead of those
+        and through ``ix_agents_heartbeat_expiry``, so the tick persists its expiry.
+
+        Agents that are due but outside their hours still cost one residual evaluation each per call, so the zone is
+        resolved by a hashed lookup and ``OFFSET 0`` makes the hours parse run once per agent, not once per use.
         """
         cols = ", ".join(f"a.{col}" for col in _HEARTBEAT_CANDIDATE_COLUMNS)
+        picked = ", ".join(f"d.{col}" for col in _HEARTBEAT_CANDIDATE_COLUMNS)
         async with self.session() as db:
             rows = await db.fetchall(
                 f"""
                 WITH zones AS MATERIALIZED (SELECT name FROM pg_timezone_names)
-                SELECT {cols}
-                FROM agents a
-                LEFT JOIN tenants x ON x.id = a.tenant_id
-                LEFT JOIN zones z ON z.name = COALESCE(NULLIF(a.timezone, ''), NULLIF(x.timezone, ''), 'UTC')
-                CROSS JOIN LATERAL (
-                    SELECT regexp_match(
-                        COALESCE(NULLIF(a.heartbeat_active_hours, ''), '09:00-18:00'),
-                        '^\\s*(\\d{{1,15}})\\s*:\\s*(\\d{{1,15}})\\s*-\\s*(\\d{{1,15}})\\s*:\\s*(\\d{{1,15}})\\s*$'
-                    ) AS hours
-                ) AS h
-                CROSS JOIN LATERAL (
-                    SELECT EXTRACT(HOUR FROM local_now) * 60 + EXTRACT(MINUTE FROM local_now) AS minutes
-                    FROM (SELECT %(now)s AT TIME ZONE COALESCE(z.name, 'UTC') AS local_now) AS l
-                ) AS c
-                WHERE a.heartbeat_enabled IS TRUE AND a.status = ANY(%(statuses)s) AND a.is_expired IS FALSE
-                  AND (
-                    a.expires_at <= %(now)s
-                    OR (
-                        (a.tenant_id IS NULL OR x.is_active IS TRUE)
-                        AND (
-                            a.last_heartbeat_at IS NULL
-                            OR a.last_heartbeat_at
-                                <= %(now)s - make_interval(mins => COALESCE(NULLIF(a.heartbeat_interval_minutes, 0), 240))
-                        )
-                        AND (
+                SELECT {picked}
+                FROM (
+                    (
+                        SELECT {cols}, 0 AS lane, a.expires_at AT TIME ZONE 'UTC' AS due_at
+                        FROM agents a
+                        WHERE {_HEARTBEAT_RUNNABLE_SQL} AND a.expires_at <= %(now)s
+                        ORDER BY a.expires_at, a.id
+                        LIMIT %(limit)s
+                    )
+                    UNION ALL
+                    (
+                        SELECT {cols}, 1 AS lane, {_HEARTBEAT_DUE_SQL} AS due_at
+                        FROM agents a
+                        LEFT JOIN tenants x ON x.id = a.tenant_id
+                        CROSS JOIN LATERAL (
+                            SELECT CASE WHEN w.name IN (SELECT name FROM zones) THEN w.name ELSE 'UTC' END AS name
+                            FROM (SELECT COALESCE(NULLIF(a.timezone, ''), NULLIF(x.timezone, ''), 'UTC') AS name) AS w
+                        ) AS z
+                        CROSS JOIN LATERAL (
+                            SELECT regexp_match(
+                                COALESCE(NULLIF(a.heartbeat_active_hours, ''), '09:00-18:00'),
+                                '^\\s*(\\d{{1,15}})\\s*:\\s*(\\d{{1,15}})\\s*-\\s*(\\d{{1,15}})\\s*:\\s*(\\d{{1,15}})\\s*$'
+                            ) AS hours
+                            OFFSET 0
+                        ) AS h
+                        CROSS JOIN LATERAL (
+                            SELECT EXTRACT(HOUR FROM local_now) * 60 + EXTRACT(MINUTE FROM local_now) AS minutes
+                            FROM (SELECT %(now)s AT TIME ZONE z.name AS local_now) AS l
+                        ) AS c
+                        WHERE {_HEARTBEAT_RUNNABLE_SQL}
+                          AND (a.expires_at IS NULL OR a.expires_at > %(now)s)
+                          AND (a.tenant_id IS NULL OR x.is_active IS TRUE)
+                          AND {_HEARTBEAT_DUE_SQL} <= %(now)s AT TIME ZONE 'UTC'
+                          AND (
                             h.hours IS NULL
                             OR CASE
                                 WHEN h.hours[1]::bigint * 60 + h.hours[2]::bigint <= h.hours[3]::bigint * 60 + h.hours[4]::bigint
@@ -597,13 +620,15 @@ class AgentDAO(BaseDAO[AgentRecord]):
                                 ELSE c.minutes >= h.hours[1]::bigint * 60 + h.hours[2]::bigint
                                     OR c.minutes < h.hours[3]::bigint * 60 + h.hours[4]::bigint
                             END
-                        )
+                          )
+                        ORDER BY {_HEARTBEAT_DUE_SQL}, a.id
+                        LIMIT %(limit)s
                     )
-                  )
-                ORDER BY a.last_heartbeat_at NULLS FIRST, a.id
+                ) AS d
+                ORDER BY d.lane, d.due_at, d.id
                 LIMIT %(limit)s
                 """,
-                {"now": now, "statuses": ["running", "idle"], "limit": limit},
+                {"now": now, "limit": limit},
             )
             return [AgentRecord.from_row(row) for row in rows]
 

@@ -1348,6 +1348,51 @@ async def test_deletion_indexes_exist_and_a_rerun_leaves_them_alone(schema_db: D
     assert await schema_db.fetchall(_DELETION_INDEX_ROWS, names) == first
 
 
+_HEARTBEAT_INDEX_ROWS = (
+    "SELECT i.relname AS name, i.oid::text AS oid, x.indisvalid AS valid, pg_get_indexdef(i.oid) AS definition "
+    "FROM pg_class i JOIN pg_index x ON x.indexrelid = i.oid WHERE x.indrelid = 'agents'::regclass "
+    "AND i.relname LIKE 'ix_agents_heartbeat%%' ORDER BY i.relname"
+)
+
+
+async def test_heartbeat_indexes_are_partial_and_a_lost_one_is_rebuilt_without_rewriting_agents(
+    schema_db: DbConnection,
+) -> None:
+    # Given the baseline bootstrapped once.
+    await bootstrap_db.main()
+    first = await schema_db.fetchall(_HEARTBEAT_INDEX_ROWS)
+    # Then the due bound indexes the immutable UTC expression and the expiry bound indexes expires_at, both partial.
+    assert [row["name"] for row in first] == ["ix_agents_heartbeat_due", "ix_agents_heartbeat_expiry"]
+    due, expiry = (str(row["definition"]) for row in first)
+    for token in ("last_heartbeat_at AT TIME ZONE 'UTC'", "heartbeat_interval_minutes", "'-infinity'", ", id) WHERE"):
+        assert token in due, due
+    assert ".agents USING btree (expires_at, id) WHERE" in expiry
+    for definition in (due, expiry):
+        for token in ("heartbeat_enabled IS TRUE", "is_expired IS FALSE", "'running'", "'idle'"):
+            assert token in definition, definition
+    # When the baseline reruns, Then neither index was rebuilt.
+    await bootstrap_db.main()
+    assert await schema_db.fetchall(_HEARTBEAT_INDEX_ROWS) == first
+    # And when one is missing from a populated table, the rerun builds it again without rewriting the table.
+    creator_id = uuid4()
+    await schema_db.execute("INSERT INTO users (id, display_name) VALUES (%(id)s, 'Owner')", {"id": creator_id})
+    await schema_db.execute(
+        "INSERT INTO agents (id, name, role_description, creator_id, max_triggers, min_poll_interval_min, "
+        "webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes) "
+        "VALUES (%(id)s, 'Idle', 'Populated', %(creator)s, 20, 5, 5, 'company', 'use', 240)",
+        {"id": uuid4(), "creator": creator_id},
+    )
+    table_node = "SELECT pg_relation_filenode('agents')::bigint AS node"
+    node = await schema_db.fetchval(table_node)
+    await schema_db.execute("DROP INDEX ix_agents_heartbeat_due")
+    await bootstrap_db.main()
+    assert await schema_db.fetchval(table_node) == node
+    rebuilt = await schema_db.fetchall(_HEARTBEAT_INDEX_ROWS)
+    assert [(row["name"], row["definition"], row["valid"]) for row in rebuilt] == [
+        (row["name"], row["definition"], True) for row in first
+    ]
+
+
 async def test_clearing_messages_revokes_bindings_only_for_a_canonical_session_id(schema_db: DbConnection) -> None:
     # Given a bootstrapped schema, a bound web session, and a bound agent transfer trigger left as defined.
     await bootstrap_db.main()

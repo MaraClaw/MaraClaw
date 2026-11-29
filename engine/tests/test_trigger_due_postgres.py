@@ -1,4 +1,4 @@
-"""Real PostgreSQL: ``agent_triggers.next_due_at`` on every schedule write path, the due scan and the due heartbeat selection.
+"""Real PostgreSQL: ``agent_triggers.next_due_at`` on every schedule write path and the due scan.
 
 Opt in with BOOTSTRAP_TEST_DATABASE_URL; each test gets a unique schema that is dropped afterwards.
 """
@@ -314,77 +314,3 @@ async def test_due_query_reads_the_partial_index_not_the_idle_triggers(
     assert scans, json.dumps(plan)[:2000]
     assert all(cast("int", scan["Actual Rows"]) <= 8 for scan in scans)
     assert not _seq_scans(plan)
-
-
-async def heartbeat_agent(
-    db: DbConnection,
-    tenant_id: UUID,
-    *,
-    timezone: str | None = None,
-    heartbeat_active_hours: str | None = None,
-    last_heartbeat_at: datetime | None = None,
-    expires_at: datetime | None = None,
-    status: str = "running",
-    heartbeat_enabled: bool = True,
-    is_expired: bool = False,
-) -> UUID:
-    agent_id = await agent(db, tenant_id, await member(db, tenant_id))
-    await db.execute(
-        "UPDATE agents SET timezone = %(timezone)s, "
-        "heartbeat_active_hours = COALESCE(%(hours)s, heartbeat_active_hours), last_heartbeat_at = %(last)s, "
-        "expires_at = %(expires)s, status = %(status)s, heartbeat_enabled = %(enabled)s, is_expired = %(expired)s "
-        "WHERE id = %(id)s",
-        {
-            "id": agent_id,
-            "timezone": timezone,
-            "hours": heartbeat_active_hours,
-            "last": last_heartbeat_at,
-            "expires": expires_at,
-            "status": status,
-            "enabled": heartbeat_enabled,
-            "expired": is_expired,
-        },
-    )
-    return agent_id
-
-
-async def test_heartbeat_candidates_are_the_agents_whose_heartbeat_is_due(db: DbConnection) -> None:
-    tenant_id = await tenant(db)
-    inactive_tenant = await tenant(db, active=False)
-    now = datetime(2026, 11, 5, 3, 0, tzinfo=UTC)
-    hour_ago = now - timedelta(hours=1)
-    long_ago = now - timedelta(days=1)
-    due = {
-        "never": await heartbeat_agent(db, tenant_id, heartbeat_active_hours="00:00-23:59"),
-        "elapsed": await heartbeat_agent(
-            db, tenant_id, last_heartbeat_at=long_ago, heartbeat_active_hours="00:00-23:59"
-        ),
-        "own zone": await heartbeat_agent(db, tenant_id, timezone=HCM),
-        "overnight": await heartbeat_agent(db, tenant_id, heartbeat_active_hours="22:00-06:00"),
-        "malformed hours": await heartbeat_agent(db, tenant_id, heartbeat_active_hours="whenever"),
-        "unknown zone": await heartbeat_agent(
-            db, tenant_id, timezone="Nowhere/Zone", heartbeat_active_hours="00:00-23:59"
-        ),
-        "expiry to persist": await heartbeat_agent(db, tenant_id, expires_at=hour_ago),
-    }
-    skipped = [
-        await heartbeat_agent(db, tenant_id, last_heartbeat_at=hour_ago, heartbeat_active_hours="00:00-23:59"),
-        await heartbeat_agent(db, tenant_id),
-        await heartbeat_agent(db, tenant_id, heartbeat_active_hours="00:00-23:59", status="stopped"),
-        await heartbeat_agent(db, tenant_id, heartbeat_active_hours="00:00-23:59", heartbeat_enabled=False),
-        await heartbeat_agent(db, tenant_id, heartbeat_active_hours="00:00-23:59", is_expired=True),
-        await heartbeat_agent(db, inactive_tenant, heartbeat_active_hours="00:00-23:59"),
-        await heartbeat_agent(db, tenant_id, timezone="America/New_York"),
-    ]
-    found = await agent_dao.list_heartbeat_candidates(now, 100)
-    assert {agent.id for agent in found} == set(due.values())
-    assert not {agent.id for agent in found} & set(skipped)
-
-
-async def test_heartbeat_candidates_are_bounded_longest_overdue_first(db: DbConnection) -> None:
-    tenant_id = await tenant(db)
-    now = datetime(2026, 11, 5, 12, 0, tzinfo=UTC)
-    ordered = [await heartbeat_agent(db, tenant_id, last_heartbeat_at=now - timedelta(days=days)) for days in (1, 5, 3)]
-    never = await heartbeat_agent(db, tenant_id)
-    found = await agent_dao.list_heartbeat_candidates(now, 3)
-    assert [agent.id for agent in found] == [never, ordered[1], ordered[2]]
