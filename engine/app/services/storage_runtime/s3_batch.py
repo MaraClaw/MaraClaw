@@ -47,16 +47,18 @@ def error_codes(response: Mapping[str, object]) -> frozenset[str]:
 
 def delete_verdicts(response: Mapping[str, object], sent: Collection[str]) -> DeleteVerdicts:
     answered = set(sent)
+    deleted: set[str] = set()
+    for item in mapping_items(response.get("Deleted")):
+        key = item.get("Key")
+        if isinstance(key, str) and key in answered:
+            deleted.add(key)
     codes = {
         key: str(item.get("Code") or "")
         for item in mapping_items(response.get("Errors"))
         if isinstance(key := item.get("Key"), str) and key in answered
     }
     return DeleteVerdicts(
-        deleted=frozenset(
-            key for item in mapping_items(response.get("Deleted")) if isinstance(key := item.get("Key"), str)
-        )
-        & answered,
+        deleted=frozenset(deleted),
         changed=frozenset(key for key, code in codes.items() if code == _PRECONDITION_FAILED),
         absent=frozenset(key for key, code in codes.items() if code in _ABSENT_CODES),
         refused=frozenset(key for key, code in codes.items() if code in _REFUSED_CODES),
