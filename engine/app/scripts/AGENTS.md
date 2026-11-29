@@ -41,6 +41,8 @@ One-off modules. Run from `engine/`: `uv run python -m app.scripts.bootstrap_db`
 - The workspace file revision upgrade adds `content_omitted` with a constant false default. Existing revision content is kept.
 - The primary workspace ID upgrade adds `agents.primary_workspace_id` with a per-row abbreviated UUID default and a unique index. Existing agent data is kept; reruns do not reassign IDs or lock `agents` against writers. The first upgrade rewrites `agents`; schedule it in a maintenance window for large installations.
 
+- The workspace mirror upgrade replaces only a check on `agent_workspace_mirror_entries.skip_reason` that does not accept `refused`, found in the catalog by its predicate (a rerun matches nothing and locks nothing), with the named `agent_workspace_mirror_entries_skip_reason_check` accepting `too_large` and `refused`. Rows are kept. `tests/test_bootstrap_postgres.py` proves the populated legacy upgrade, the fresh definition, the accepted and rejected reasons and the rerun.
+
 Before upgrading a database that lacks `agent_triggers.next_due_at`, take a backup and stop older engine processes that can write triggers. Start the upgraded engine with the normal Docker launcher (or run `uv run python -m app.scripts.bootstrap_db` from `engine/` before starting upgraded processes). Do not resume old writers after bootstrap: they can create triggers without due times. An upgrade can hold locks while building indexes and backfilling; schedule a maintenance window.
 
 No other upgrade path or historical backfill; add none without a blocked bootstrap and a preserved-rows PostgreSQL test.
