@@ -1,5 +1,5 @@
 from collections import Counter
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -20,7 +20,7 @@ from app.records.outbound_plan import OutboundChunk, OutboundPlan, OutboundTarge
 from app.services import gateway_report_relay as relay
 from app.services.channels.outbound_identity import OutboundPreflight
 from app.services.channels.outbound_plan import ConfiguredOutbound
-from app.services.channels.types import normalize_channel_type
+from app.services.channels.types import im_provider_key
 from app.services.openclaw_routing import PreparedOpenClawMessage
 
 
@@ -33,6 +33,7 @@ class RelayStore:
         self.session = ChatSessionRecord(
             uuid4(), self.source.id, uuid4(), source_channel="slack", external_conv_id="C1"
         )
+        self.other_sessions: dict[UUID, ChatSessionRecord] = {}
         self.config = ChannelConfigRecord(uuid4(), self.source.id, app_id="account", app_secret="secret")
         self.message = GatewayMessageRecord(
             uuid4(),
@@ -60,18 +61,39 @@ class RelayStore:
         self.block_enqueue = False
         self.enqueue_entered = anyio.Event()
         self.claim_calls: list[int | None] = []
+        self.provider_free_calls: list[Mapping[str, int] | None] = []
+        self.stalled = set[str]()
+        self.unstall = anyio.Event()
+        self.active = Counter[str]()
+        self.peak = Counter[str]()
+        self.sent_by = Counter[str]()
         self.jitter = 1.0
 
     def clock(self) -> datetime:
         return self.now
 
-    def intent(self, kind: str = "agent") -> GatewayReportDeliveryRecord:
+    def session_on(self, channel: str) -> ChatSessionRecord:
+        """An IM session of the source agent on another channel, reachable by its own delivery intents."""
+        session = ChatSessionRecord(
+            uuid4(), self.source.id, uuid4(), source_channel=channel, external_conv_id=f"{channel}-{uuid4()}"
+        )
+        self.other_sessions[session.id] = session
+        return session
+
+    def lookup_session(self, session_id: UUID) -> ChatSessionRecord | None:
+        return self.session if session_id == self.session.id else self.other_sessions.get(session_id)
+
+    def provider_of(self, row: GatewayReportDeliveryRecord) -> str | None:
+        session = self.lookup_session(row.destination_id) if row.destination_kind == "im" else None
+        return im_provider_key(session.source_channel) if session is not None else None
+
+    def intent(self, kind: str = "agent", *, session: ChatSessionRecord | None = None) -> GatewayReportDeliveryRecord:
         assert kind in {"agent", "im"}
         row = GatewayReportDeliveryRecord(
             uuid4(),
             self.message.id,
             "agent" if kind == "agent" else "im",
-            self.destination.id if kind == "agent" else self.session.id,
+            self.destination.id if kind == "agent" else (session or self.session).id,
             tenant_id=self.source.tenant_id,
             available_at=self.now,
             created_at=self.now,
@@ -80,17 +102,32 @@ class RelayStore:
         return row
 
     async def claim_batch(
-        self, *, limit: int, lease_seconds: float, now: datetime, per_tenant_limit: int | None = None
+        self,
+        *,
+        limit: int,
+        lease_seconds: float,
+        now: datetime,
+        per_tenant_limit: int | None = None,
+        provider_free: Mapping[str, int] | None = None,
     ) -> list[GatewayReportDeliveryRecord]:
-        eligible = [
-            r
-            for r in self.rows.values()
-            if r.delivered_at is None
-            and r.terminal_at is None
-            and r.available_at is not None
-            and r.available_at <= now
-            and (r.lease_expires_at is None or r.lease_expires_at <= now)
-        ]
+        free = dict(provider_free or {})
+        taken = Counter[str]()
+        eligible: list[GatewayReportDeliveryRecord] = []
+        for r in self.rows.values():
+            if (
+                r.delivered_at is not None
+                or r.terminal_at is not None
+                or r.available_at is None
+                or r.available_at > now
+                or (r.lease_expires_at is not None and r.lease_expires_at > now)
+            ):
+                continue
+            provider = self.provider_of(r)
+            if provider in free:
+                if taken[provider] >= free[provider]:
+                    continue  # past the provider's allowance: never leased, so no attempt and no new available_at
+                taken[provider] += 1
+            eligible.append(r)
         ranks = Counter[UUID | None]()
         ranked: list[tuple[int, GatewayReportDeliveryRecord]] = []
         for r in eligible:
@@ -99,11 +136,12 @@ class RelayStore:
         cap = limit if per_tenant_limit is None else per_tenant_limit
         due = [r for rank, r in sorted(ranked, key=lambda item: item[0]) if rank <= cap][:limit]
         self.claim_calls.append(per_tenant_limit)
+        self.provider_free_calls.append(provider_free)
         for row in due:
             row.claim_token = uuid4()
             row.lease_expires_at = now + timedelta(seconds=lease_seconds)
             row.attempts += 1
-        return [replace(row) for row in due]
+        return [replace(row, provider_key=self.provider_of(row)) for row in due]
 
     async def lock_claim(self, claim: GatewayReportDeliveryRecord, *, now: datetime) -> bool:
         row = self.rows.get(claim.id)
@@ -191,7 +229,7 @@ class RelayStore:
         return [agent for agent in (self.source, self.destination) if agent.id in ids]
 
     async def get_session(self, session_id: UUID) -> ChatSessionRecord | None:
-        return self.session if session_id == self.session.id else None
+        return self.lookup_session(session_id)
 
     async def prepare(self, *, agent: AgentRecord, content: str) -> PreparedOpenClawMessage:
         assert not self.transaction.get()
@@ -235,7 +273,7 @@ class RelayStore:
     async def outbound(self, agent: AgentRecord, session: ChatSessionRecord) -> ConfiguredOutbound:
         target = OutboundTarget.model_validate(
             {
-                "provider": normalize_channel_type(session.source_channel),
+                "provider": im_provider_key(session.source_channel),
                 "config_id": self.config.id,
                 "account": [self.config.app_id or ""],
                 "destination": session.external_conv_id,
@@ -250,7 +288,16 @@ class RelayStore:
     async def send_chunk(
         self, outbound: ConfiguredOutbound, chunk: OutboundChunk, *, clock: Callable[[], datetime] | None = None
     ) -> None:
-        await self.send(agent=self.source, session=self.session, content=chunk.text, strict=True)
+        provider = outbound.target.provider.value
+        self.active[provider] += 1
+        self.peak[provider] = max(self.peak[provider], self.active[provider])
+        try:
+            if provider in self.stalled:
+                await self.unstall.wait()
+            await self.send(agent=self.source, session=self.session, content=chunk.text, strict=True)
+            self.sent_by[provider] += 1
+        finally:
+            self.active[provider] -= 1
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(relay, "agent_work_blocking_codes", AsyncMock(return_value=()))

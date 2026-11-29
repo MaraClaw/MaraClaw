@@ -303,6 +303,8 @@ class Settings(BaseSettings):
     GATEWAY_REPORT_MAX_ATTEMPTS: int = Field(default=30, ge=1)
     GATEWAY_REPORT_MAX_AGE_HOURS: int = Field(default=24, ge=1)
     GATEWAY_REPORT_TENANT_CLAIM_LIMIT: int = Field(default=5, ge=1)
+    # An IM provider can occupy at most this many concurrent slots in one relay process.
+    GATEWAY_REPORT_PROVIDER_CLAIM_LIMIT: int = Field(default=5, ge=1)
     # Master switch for Feishu/WeCom/DingTalk token sharing. 0 disables.
     IM_TOKEN_CACHE_TTL_SECONDS: int = 1
 

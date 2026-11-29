@@ -36,9 +36,10 @@ from app.services.channels.outbound_errors import (
 from app.services.channels.outbound_identity import preflight_outbound
 from app.services.channels.outbound_plan import build_plan, configured_outbound
 from app.services.channels.outbound_transport import send_chunk
-from app.services.channels.types import CHANNEL_TYPES, normalize_channel_type
+from app.services.channels.types import im_provider_key
 from app.services.channels.whatsapp_window import WhatsAppReplyWindowError
 from app.services.gateway_report_relay_identity import PresendIdentityContentionError, lock_identity as _lock_identity
+from app.services.gateway_report_slots import DeliverySlots
 from app.services.gateway_report_wake import listen, subscribe_wakes
 from app.services.openclaw_routing import enqueue_prepared_openclaw_message, prepare_openclaw_message
 from app.services.turn_timing import RelayTimeline
@@ -146,9 +147,11 @@ async def _im_destination(claim: GatewayReportDeliveryRecord, message: GatewayMe
         raise _IdentityError("destination_session_unavailable")
     if session.agent_id != message.agent_id:
         raise _IdentityError("destination_relationship_changed")
-    channel = CHANNEL_TYPES.get(normalize_channel_type(session.source_channel) or "")
-    if channel is None or not channel.supports_inbound or not (session.external_conv_id or "").strip():
+    provider = im_provider_key(session.source_channel)
+    if provider is None or not (session.external_conv_id or "").strip():
         raise InvalidReportDestinationError("IM session no longer has a usable reply channel")
+    if provider != claim.provider_key:
+        raise InvalidReportDestinationError("IM provider changed after the claim")
     return session
 
 
@@ -339,39 +342,39 @@ PROGRESS_BUDGET_SECONDS: Final = 300.0
 
 
 async def _run_claim(
-    claim: GatewayReportDeliveryRecord, clock: Callable[[], datetime], slots: anyio.Semaphore, done: Callable[[], None]
+    claim: GatewayReportDeliveryRecord, clock: Callable[[], datetime], slots: DeliverySlots, done: Callable[[], None]
 ) -> None:
     try:
         await deliver_claim(claim, clock)
     except Exception as exc:
         logger.warning("[GatewayReportRelay] delivery task failed intent={}: {}", claim.id, exc)
     finally:
-        slots.release()
+        slots.finish(claim)
         done()
 
 
 async def _claim_into(
-    tasks: TaskGroup, slots: anyio.Semaphore, clock: Callable[[], datetime], done: Callable[[], None]
+    tasks: TaskGroup, slots: DeliverySlots, clock: Callable[[], datetime], done: Callable[[], None]
 ) -> list[GatewayReportDeliveryRecord]:
-    """Wait for a free slot, then claim up to every free slot and start those deliveries without awaiting them."""
-    await slots.acquire()
-    free = 1
-    for _ in range(slots.value):  # only this caller acquires, so the count cannot shrink underneath it
-        slots.acquire_nowait()
-        free += 1
+    """Wait for a free slot, then claim up to every free slot and start those deliveries without awaiting them.
+
+    A provider already holding GATEWAY_REPORT_PROVIDER_CLAIM_LIMIT of this process's slots has none of its rows leased.
+    """
+    free = await slots.reserve()
     try:
+        settings = get_settings()
         claims = await gateway_report_delivery_dao.claim_batch(
             limit=free,
             lease_seconds=60,
             now=clock(),
-            per_tenant_limit=get_settings().GATEWAY_REPORT_TENANT_CLAIM_LIMIT,
+            per_tenant_limit=settings.GATEWAY_REPORT_TENANT_CLAIM_LIMIT,
+            provider_free=slots.provider_free(settings.GATEWAY_REPORT_PROVIDER_CLAIM_LIMIT),
         )
     except BaseException:
-        for _ in range(free):
-            slots.release()
+        slots.give_back(free)
         raise
-    for _ in range(free - len(claims)):
-        slots.release()
+    slots.give_back(free - len(claims))
+    slots.start(claims)
     # Start all bounded claims together instead of consuming the last item's lease waiting in line.
     for claim in claims:
         tasks.start_soon(_run_claim, claim, clock, slots, done)
@@ -386,7 +389,7 @@ async def relay_batch(clock: Callable[[], datetime] = _utcnow) -> int:
     """One claim of up to MAX_IN_FLIGHT deliveries, awaited to completion."""
     claims = list[GatewayReportDeliveryRecord]()
     async with anyio.create_task_group() as tasks:
-        claims = await _claim_into(tasks, anyio.Semaphore(MAX_IN_FLIGHT), clock, _no_wake)
+        claims = await _claim_into(tasks, DeliverySlots(MAX_IN_FLIGHT), clock, _no_wake)
     return len(claims)
 
 
@@ -397,7 +400,7 @@ async def start_gateway_report_relay(*, idle_timeout: float = 1.0, clock: Callab
     (same-process signal or Redis subscriber) and otherwise polls every ``idle_timeout`` seconds.
     """
     progress = loop_progress()
-    slots = anyio.Semaphore(MAX_IN_FLIGHT)
+    slots = DeliverySlots(MAX_IN_FLIGHT)
     with listen() as wake:
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(subscribe_wakes)
