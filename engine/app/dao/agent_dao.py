@@ -54,6 +54,7 @@ _AGENT_COLUMNS = (
     "openclaw_last_seen",
     "status",
     "setup_pending",
+    "primary_workspace_id",
     "container_id",
     "container_port",
     "openclaw_image_id",

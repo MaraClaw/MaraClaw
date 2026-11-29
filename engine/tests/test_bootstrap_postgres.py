@@ -1,4 +1,5 @@
 import os
+import re
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from app.core.domain.users import UserRole
 from app.core.json_types import int_from_row
 from app.core.row_memo import clear_row_memo
 from app.core.security import check_generations, create_access_token, load_user_from_access_token
+from app.dao.agent_dao import agent_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.user_dao import user_dao
 from app.dao.workspace_dao import workspace_file_revision_dao
@@ -63,6 +65,55 @@ async def schema_db(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[DbConnecti
         finally:
             await close_pool()
             await db.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+async def test_agent_workspace_id_is_generated_on_create_and_loaded_unchanged(schema_db: DbConnection) -> None:
+    await bootstrap_db.main()
+    await bootstrap_db.init_pool()
+    creator = uuid4()
+    await schema_db.execute("INSERT INTO users (id, display_name) VALUES (%(id)s, 'Owner')", {"id": creator})
+
+    agents = [await agent_dao.create(obj_in={"name": name, "creator_id": creator}) for name in ("One", "Two")]
+
+    assert agents[0].primary_workspace_id != agents[1].primary_workspace_id
+    for agent in agents:
+        workspace_id = agent.primary_workspace_id
+        assert workspace_id is not None
+        assert re.fullmatch(r"[a-f0-9]{20}", workspace_id)
+        reloaded = await agent_dao.get(agent.id)
+        assert reloaded is not None
+        assert reloaded.primary_workspace_id == workspace_id
+
+
+async def test_legacy_agents_receive_workspace_ids_without_changing_existing_data(schema_db: DbConnection) -> None:
+    await bootstrap_db.main()
+    await schema_db.execute("ALTER TABLE agents DROP COLUMN IF EXISTS primary_workspace_id")
+    creator = uuid4()
+    await schema_db.execute("INSERT INTO users (id, display_name) VALUES (%(id)s, 'Owner')", {"id": creator})
+    for name in ("One", "Two"):
+        await schema_db.execute(
+            "INSERT INTO agents (id, name, role_description, creator_id, max_triggers, min_poll_interval_min, "
+            "webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes, container_id) "
+            "VALUES (%(id)s, %(name)s, 'Legacy', %(creator)s, 20, 5, 5, 'company', 'use', 240, %(container)s)",
+            {"id": uuid4(), "name": name, "creator": creator, "container": f"guest-{name}"},
+        )
+    state_query = "SELECT id, name, creator_id, container_id, updated_at FROM agents ORDER BY id"
+    old_rows = await schema_db.fetchall(state_query)
+
+    await bootstrap_db.main()
+
+    assert await schema_db.fetchall(state_query) == old_rows
+    ids = await schema_db.fetchall("SELECT id, primary_workspace_id FROM agents ORDER BY id")
+    workspace_ids = {str(row["primary_workspace_id"]) for row in ids}
+    assert len(workspace_ids) == 2
+    assert all(re.fullmatch(r"[a-f0-9]{20}", value) for value in workspace_ids)
+    with pytest.raises(UniqueViolationError):
+        await schema_db.execute(
+            "UPDATE agents SET primary_workspace_id = %(workspace)s WHERE id = %(id)s",
+            {"workspace": ids[0]["primary_workspace_id"], "id": ids[1]["id"]},
+        )
+    await bootstrap_db.main()
+    assert await schema_db.fetchall("SELECT id, primary_workspace_id FROM agents ORDER BY id") == ids
 
 
 async def test_existing_channel_enum_accepts_new_integrations_without_replacing_legacy_rows(

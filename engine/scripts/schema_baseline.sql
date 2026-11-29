@@ -853,6 +853,7 @@ CREATE TABLE IF NOT EXISTS agents (
 	openclaw_last_seen TIMESTAMP WITH TIME ZONE, 
 	status agent_status_enum NOT NULL DEFAULT 'creating', 
     setup_pending BOOLEAN NOT NULL DEFAULT false,
+    primary_workspace_id VARCHAR(20) NOT NULL DEFAULT left(replace(gen_random_uuid()::text, '-', ''), 20),
 	container_id VARCHAR(100), 
 	container_port INTEGER, 
 	openclaw_image_id VARCHAR(200),
@@ -901,6 +902,19 @@ CREATE TABLE IF NOT EXISTS agents (
 	FOREIGN KEY(fallback_model_id) REFERENCES llm_models (id), 
 	FOREIGN KEY(template_id) REFERENCES agent_templates (id)
 );
+
+-- Explicit legacy upgrade: assign each existing agent its own workspace ID once.
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute WHERE attrelid = 'agents'::regclass AND attname = 'primary_workspace_id'
+        AND attnum > 0 AND NOT attisdropped
+    ) THEN
+        ALTER TABLE agents ADD COLUMN primary_workspace_id VARCHAR(20) NOT NULL
+            DEFAULT left(replace(gen_random_uuid()::text, '-', ''), 20);
+    END IF;
+END $$;
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_agents_primary_workspace_id ON agents (primary_workspace_id)$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agents_tenant_id ON agents (tenant_id)$ddl$);
 

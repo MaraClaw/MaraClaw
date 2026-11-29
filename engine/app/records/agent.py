@@ -66,6 +66,7 @@ class AgentRecord:
     openclaw_last_seen: datetime | None = None
     status: AgentStatus = AgentStatus.CREATING
     setup_pending: bool = False
+    primary_workspace_id: str | None = field(default=None, kw_only=True)
     container_id: str | None = None
     container_port: int | None = None
     openclaw_image_id: str | None = None
@@ -126,6 +127,7 @@ class AgentRecord:
             openclaw_last_seen=datetime_from_row(row.get("openclaw_last_seen")),
             status=AgentStatus(str_from_row(row.get("status"), "creating")),
             setup_pending=bool(row.get("setup_pending", False)),
+            primary_workspace_id=str_from_row(row.get("primary_workspace_id")) or None,
             container_id=str_from_row(row.get("container_id")) or None,
             container_port=int_from_row(row["container_port"]) if row.get("container_port") is not None else None,
             openclaw_image_id=str_from_row(row.get("openclaw_image_id")) or None,
