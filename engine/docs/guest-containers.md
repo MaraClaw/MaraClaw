@@ -35,6 +35,11 @@ a 120-second bound. Conflicting ownership, multiple owned guests or an
 unresumable state fail rather than replacing a guest.
 If none exists, the engine prepares and creates one, then checks readiness.
 
+Each new or replacement guest receives `PRIMARY_WORKSPACE_ID` from its agent row.
+PostgreSQL assigns the unique, 20-character lowercase hexadecimal UUID abbreviation
+once per agent, including existing rows on [bootstrap upgrade](../app/scripts/AGENTS.md#supported-legacy-upgrades).
+Resuming an already-created guest does not change its environment.
+
 New and replacement guests bind the existing host agent directory at
 `/home/node/custom-state`, with `OPENCLAW_STATE_DIR` pointing there and
 `OPENCLAW_CONFIG_PATH=/home/node/custom-state/openclaw.json`. `HOME` and
