@@ -12,6 +12,7 @@ from app.services.storage_runtime.object_failures import (
     ObjectFailure,
     StorageObjectRefusedError,
     object_failure,
+    refused_object,
 )
 from app.services.storage_runtime.quota_errors import (
     ManagedKeyError,
@@ -82,6 +83,15 @@ async def test_a_broad_provider_refusal_of_a_read_keeps_stopping_the_caller(wire
 
     assert not isinstance(raised.value, StorageObjectRefusedError)
     assert object_failure(raised.value) is None
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_backpressure_status_stays_fatal_even_with_an_object_refusal_code(status: int):
+    exc = ClientError(
+        {"Error": {"Code": "InvalidObjectState"}, "ResponseMetadata": {"HTTPStatusCode": status}},
+        "GetObject",
+    )
+    assert refused_object(exc) is None
 
 
 async def test_a_batch_delete_the_provider_refused_with_a_code_is_not_a_per_object_failure(wire: S3Server):

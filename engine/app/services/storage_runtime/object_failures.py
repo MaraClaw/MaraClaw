@@ -30,7 +30,11 @@ class StorageObjectRefusedError(ClientError):
 
 def refused_object(exc: ClientError) -> StorageObjectRefusedError | None:
     """``exc`` as a per-object refusal when the provider answered with a code that names one object, else None."""
-    code = client_error_response(exc).get("Error", {}).get("Code", "")
+    response = client_error_response(exc)
+    status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    if status is not None and (status == 429 or status >= 500):
+        return None
+    code = response.get("Error", {}).get("Code", "")
     return StorageObjectRefusedError(exc) if code in _OBJECT_CODES else None
 
 
