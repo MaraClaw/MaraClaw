@@ -1,6 +1,8 @@
 """Blocking Docker operations used by the OpenClaw upgrade executor.
 
-Every method blocks; callers run them through ``anyio.to_thread.run_sync``.
+Every method blocks and is one Docker CLI call. The executor admits each through ``docker_capacity.run_docker`` at
+background priority, so a call holds one slot of the Docker lane for its own duration and never borrows anyio's
+default worker threads.
 """
 
 from __future__ import annotations

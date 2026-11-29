@@ -14,7 +14,9 @@ from app.runtime.tasks import LoopProgress, OwnedTasks
 from app.services import openclaw_update_executor as executor_module, openclaw_update_worker as worker
 from app.services.agent_manager import guest_container_name
 from app.services.agent_setup_lock import setup_workspace_lock
+from app.services.docker_capacity import DockerBusyError, DockerPriority
 from app.services.openclaw_update_executor import UpgradeExecutor
+from docker_lane_fakes import BusyLane
 from openclaw_update_fakes import (
     NEW_IMAGE,
     OLD_IMAGE,
@@ -25,6 +27,7 @@ from openclaw_update_fakes import (
     use_probe_clock,
 )
 from progress_fakes import FakeClock, Pacer
+from thread_lane_fixtures import forbid_shared_threads
 
 
 async def test_busy_run_does_not_block_the_next_run_in_the_same_pass(
@@ -321,4 +324,76 @@ async def test_time_inside_executor_process_is_exempt_and_never_cancelled(
     assert harness.tasks.ready()
     harness.clock.now += 2
     assert not harness.tasks.ready()
+    await harness.tasks.stop()
+
+
+async def test_a_run_the_docker_lane_refuses_resumes_next_pass_without_a_crash_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given two pending runs, the first of which the lane refuses past its retries.
+    first = OpenClawUpdateRunRecord(id=uuid4(), notice_id=uuid4(), agent_id=uuid4(), state="pending")
+    second = OpenClawUpdateRunRecord(id=uuid4(), notice_id=uuid4(), agent_id=uuid4(), state="pending")
+    store = FakeStore({}, {first.id: first, second.id: second})
+    docker = FakeDocker()
+    executor = UpgradeExecutor(store, docker, FakeManager(docker, tmp_path))
+    processed: list[UUID] = []
+    deferred: list[tuple[UUID, UUID]] = []
+    crashes: list[tuple[UUID, UUID]] = []
+
+    async def process(run_id: UUID) -> None:
+        if run_id == first.id:
+            raise DockerBusyError
+        processed.append(run_id)
+
+    monkeypatch.setattr(executor, "process", process)
+    monkeypatch.setattr(worker.logger, "info", lambda _message, run_id, agent_id: deferred.append((run_id, agent_id)))
+    monkeypatch.setattr(
+        worker.logger, "exception", lambda _message, run_id, agent_id: crashes.append((run_id, agent_id))
+    )
+    progress = LoopProgress(worker.PROGRESS_BUDGET_SECONDS, anyio.current_time)
+    # When one pass drives both.
+    assert await worker.drive_active_runs(store, executor, progress) == 2
+    # Then the other run still ran, and the refused one is deferred to the next pass rather than logged as a crash.
+    assert processed == [second.id]
+    assert deferred == [(first.id, first.agent_id)]
+    assert crashes == []
+
+
+async def test_docker_is_reacquired_through_one_background_lane_slot_per_attempt(
+    stalled_worker: WorkerHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a worker without Docker, and the lane its reacquisition must go through.
+    harness = stalled_worker
+    lane = BusyLane(monkeypatch, worker)
+    with forbid_shared_threads(monkeypatch):
+        await harness.start()
+        # When Docker appears for its next attempt.
+        harness.manager.available = True
+        await harness.pacer.release()
+    # Then both attempts were admitted at background priority, and the second installed the client.
+    assert lane.admitted == [("reacquire_docker_client", DockerPriority.BACKGROUND)] * 2
+    assert harness.manager.docker_client is harness.docker
+    await harness.tasks.stop()
+
+
+async def test_a_refused_reacquisition_never_ran_and_is_retried_after_the_backoff(
+    stalled_worker: WorkerHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given the lane refuses the worker's first reacquisition.
+    harness = stalled_worker
+    lane = BusyLane(monkeypatch, worker)
+    lane.refuse_first(1)
+    # When the worker starts without active runs.
+    await harness.start()
+    # Then the refused call never reached the manager, the worker backs off and stays ready.
+    assert lane.refused == ["reacquire_docker_client"]
+    assert harness.manager.reacquisitions == 0
+    assert harness.pacer.waits == [5.0]
+    assert harness.tasks.ready()
+    # When the backoff ends with Docker available.
+    harness.manager.available = True
+    await harness.pacer.release()
+    # Then the retry installs the client.
+    assert harness.manager.reacquisitions == 1
+    assert harness.manager.docker_client is harness.docker
     await harness.tasks.stop()

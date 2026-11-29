@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import anyio
+import anyio.lowlevel
 import pytest
 from pywhales.exceptions import DockerException
 
@@ -18,6 +19,7 @@ from app.records.agent import AgentRecord
 from app.records.openclaw_update import OpenClawUpdateRunRecord, RunJournal
 from app.services import openclaw_update_executor
 from app.services.agent_manager import guest_container_name
+from app.services.docker_capacity import DockerBusyError, DockerPriority, docker_priority
 from app.services.openclaw_update_docker import ContainerInfo
 
 NEW_IMAGE = "sha256:new-image"
@@ -120,6 +122,18 @@ def use_probe_clock(monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> None
     )
 
 
+def record_backoff(monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> list[float]:
+    """Like ``use_probe_clock``, and the executor's sleeps are recorded instead of waited out."""
+    delays: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        delays.append(seconds)
+        await anyio.lowlevel.checkpoint()
+
+    monkeypatch.setattr(openclaw_update_executor, "anyio", SimpleNamespace(current_time=docker.clock, sleep=sleep))
+    return delays
+
+
 class FakeManager:
     """Stands in for AgentManager: starts a named container and dirties the agent directory like a live writer."""
 
@@ -128,6 +142,8 @@ class FakeManager:
         self.docker_client: FakeDocker = docker
         self.root: Path = root
         self.starts: list[tuple[str, bool]] = []
+        self.priorities: list[DockerPriority] = []
+        self.busy_start: bool = False
         self.fail_start: bool = False
         self.on_start_failure: Callable[[], None] | None = None
         self.after_start: Callable[[], Awaitable[None]] | None = None
@@ -139,8 +155,11 @@ class FakeManager:
         self, agent: AgentRecord, *, image: str | None = None, rehydrate: bool = True
     ) -> str | None:
         self.starts.append((image or "", rehydrate))
+        self.priorities.append(docker_priority.get())
         agent_dir = self._agent_dir(agent.id)
         (agent_dir / "workspace" / "written-by-new-writer.txt").write_text("new", encoding="utf-8")
+        if self.busy_start:
+            raise DockerBusyError
         if self.fail_start:
             if self.on_start_failure is not None:
                 self.on_start_failure()

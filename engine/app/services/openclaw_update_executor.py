@@ -4,6 +4,14 @@ Exclusion is the per-agent workspace flock shared with setup, deletion and the
 write gates; no leases or fencing. Whoever holds the lock owns the run, so a run
 found in ``cutover`` under the lock was interrupted and is rolled back, never
 rolled forward. A mutation is always journaled before it happens.
+
+Every Docker CLI call takes one slot of the Docker lane at background priority and holds it for that call only, so
+interactive guest starts keep their place during an upgrade; snapshot copies stay on anyio's threads. A full lane
+queue refuses a call before it runs, so repeating a refused call never replays a mutation. Before the run is
+journaled in ``cutover``, and in post-success cleanup, a refusal skips the pass: the run, or the leftover artifact,
+is picked up by the next one. Once journaled, a step waits the refusal out with capped backoff; when the attempts are
+spent the refusal leaves the run in ``cutover`` for the next pass to roll back, and never marks it published, failed
+or rolled back.
 """
 
 from __future__ import annotations
@@ -25,12 +33,14 @@ from app.config import get_settings
 from app.core.logging import logger
 from app.records.agent import AgentRecord
 from app.records.openclaw_update import OpenClawUpdateRunRecord, RunJournal
+from app.runtime.tasks import capped_backoff
 from app.services.agent_manager import guest_container_name
 from app.services.agent_setup_lock import (
     LIFECYCLE_LOCK_TIMEOUT_SECONDS,
     WorkspaceLockTimeoutError,
     setup_workspace_lock,
 )
+from app.services.docker_capacity import DockerBusyError, DockerPriority, background_docker, run_docker
 from app.services.guest_identity import GuestOwnershipError, require_guest_owner
 from app.services.openclaw_update_docker import ContainerInfo
 from app.services.openclaw_update_snapshot import commit_snapshot, drop_snapshot, restore_snapshot
@@ -40,6 +50,10 @@ READY_TIMEOUT_SECONDS = 120.0
 READY_INTERVAL_SECONDS = 2.0
 READY_PASSES = 2
 ARTIFACT_LOOKBACK = timedelta(days=30)
+# A journaled step repeats a refused call with doubling delays, about a minute in all, before the next pass takes over.
+BUSY_RETRY_ATTEMPTS = 8
+BUSY_RETRY_BASE_SECONDS = 1.0
+BUSY_RETRY_CAP_SECONDS = 15.0
 
 NOT_RUNNING = "not_running"
 PULL_FAILED = "pull_failed"
@@ -137,7 +151,7 @@ class UpgradeExecutor:
             self._artifact_cursor = None
 
     async def process(self, run_id: UUID) -> None:
-        """Advance one active run. Blocking Docker/filesystem work runs in unabandoned threads."""
+        """Advance one active run; a Docker lane refusal the run cannot absorb propagates to the worker's pass."""
         run = await self.store.get_run(run_id)
         if run is None or not run.active:
             return
@@ -152,9 +166,7 @@ class UpgradeExecutor:
                     async with setup_workspace_lock(agent_dir, timeout_seconds=lock_timeout):
                         pass
                     try:
-                        target_image = await to_thread.run_sync(
-                            self.docker.pull, get_settings().MARACLAW_OPENCLAW_IMAGE
-                        )
+                        target_image = await self._docker(self.docker.pull, get_settings().MARACLAW_OPENCLAW_IMAGE)
                     except (ClientNotFoundError, DockerException, OSError) as exc:
                         logger.warning("[OpenClawUpdate] pull failed run={}: {}", run.id, exc)
                         pull_failed = True
@@ -185,7 +197,7 @@ class UpgradeExecutor:
             and not agent.setup_pending
             and agent.container_id not in (None, "")
         ):
-            old = await to_thread.run_sync(self.docker.inspect, agent.container_id)
+            old = await self._docker(self.docker.inspect, agent.container_id, abandon_on_cancel=True)
         if old is None:
             await self.store.finish_failed(run.id, NOT_RUNNING)
             return
@@ -217,12 +229,13 @@ class UpgradeExecutor:
             await self._cleanup_success(started, agent_dir)
 
     async def _swap(self, run: OpenClawUpdateRunRecord, agent: AgentRecord, plan: _Plan) -> None:
-        await to_thread.run_sync(self.docker.set_restart, plan.old_id, "no")
-        await to_thread.run_sync(self.docker.stop, plan.old_id)
-        await to_thread.run_sync(self.docker.rename, plan.old_id, plan.parked)
+        await self._docker(self.docker.set_restart, plan.old_id, "no", journaled=True)
+        await self._docker(self.docker.stop, plan.old_id, journaled=True)
+        await self._docker(self.docker.rename, plan.old_id, plan.parked, journaled=True)
         _ = await to_thread.run_sync(commit_snapshot, plan.agent_dir, run.id)
         replacement = replace(agent, container_id=None)
-        new_id = await self.manager.start_container(replacement, image=plan.target, rehydrate=False)
+        with background_docker():
+            new_id = await self.manager.start_container(replacement, image=plan.target, rehydrate=False)
         if new_id is None:
             raise _CutoverError(START_FAILED)
         await self.store.set_journal(run.id, plan.journal(new_id))
@@ -230,7 +243,7 @@ class UpgradeExecutor:
             raise _CutoverError(NOT_READY)
         keep_stopped = agent.status == "stopped"
         if keep_stopped:
-            await to_thread.run_sync(self.docker.stop, new_id)
+            await self._docker(self.docker.stop, new_id, journaled=True)
         published = await self.store.publish_success(
             run.id,
             agent.id,
@@ -243,8 +256,34 @@ class UpgradeExecutor:
         if not published:
             raise _CutoverError(PUBLISH_CONFLICT)
 
-    async def _owned_container(self, agent_id: UUID, reference: str) -> ContainerInfo | None:
-        container = await to_thread.run_sync(self.docker.inspect, reference)
+    async def _docker[*Ts, R](
+        self, function: Callable[[*Ts], R], *args: *Ts, journaled: bool = False, abandon_on_cancel: bool = False
+    ) -> R:
+        """Run one Docker CLI call in a slot of its own on the background lane.
+
+        A call the lane refuses never ran, so repeating it cannot replay a mutation. A ``journaled`` call is a step the
+        run's journal already depends on: it waits the refusal out with capped backoff and raises ``DockerBusyError``
+        only once its attempts are spent. Any other call lets the refusal skip the pass.
+        """
+        refusals = 0
+        while True:
+            try:
+                return await run_docker(
+                    function, *args, priority=DockerPriority.BACKGROUND, abandon_on_cancel=abandon_on_cancel
+                )
+            except DockerBusyError:
+                refusals += 1
+                if not journaled or refusals >= BUSY_RETRY_ATTEMPTS:
+                    raise
+                delay = capped_backoff(
+                    refusals - 1, base_seconds=BUSY_RETRY_BASE_SECONDS, cap_seconds=BUSY_RETRY_CAP_SECONDS
+                )
+                await anyio.sleep(delay)
+
+    async def _owned_container(
+        self, agent_id: UUID, reference: str, *, journaled: bool = False
+    ) -> ContainerInfo | None:
+        container = await self._docker(self.docker.inspect, reference, journaled=journaled, abandon_on_cancel=True)
         if container is not None:
             require_guest_owner(agent_id, reference, container.agent_id)
         return container
@@ -255,7 +294,7 @@ class UpgradeExecutor:
             return
         container = await self._owned_container(run.agent_id, reference)
         if container is not None and container.id != live_id:
-            await to_thread.run_sync(self.docker.remove, container.id)
+            await self._docker(self.docker.remove, container.id)
 
     async def _cleanup_success(self, candidate: OpenClawUpdateRunRecord, agent_dir: Path) -> None:
         """Caller holds the exclusive workspace lock, including the immediate publish path."""
@@ -271,7 +310,7 @@ class UpgradeExecutor:
         ):
             try:
                 await cleanup()
-            except (ClientNotFoundError, DockerException, GuestOwnershipError, OSError) as exc:
+            except (ClientNotFoundError, DockerBusyError, DockerException, GuestOwnershipError, OSError) as exc:
                 logger.warning("[OpenClawUpdate] post-success cleanup left an artifact run={}: {}", run.id, exc)
 
     async def _ready(self, reference: str) -> bool:
@@ -279,7 +318,8 @@ class UpgradeExecutor:
         deadline = anyio.current_time() + self.ready_timeout
         passes = 0
         while (remaining := deadline - anyio.current_time()) > 0:
-            passes = passes + 1 if await to_thread.run_sync(self.docker.ready, reference, remaining) else 0
+            probed = await self._docker(self.docker.ready, reference, remaining, journaled=True, abandon_on_cancel=True)
+            passes = passes + 1 if probed else 0
             if anyio.current_time() >= deadline:
                 return False
             if passes >= READY_PASSES:
@@ -292,6 +332,9 @@ class UpgradeExecutor:
         journal = run.journal
         try:
             await self._restore_original(run, agent_dir, journal)
+        except DockerBusyError:
+            # A lane that stayed busy is not a failed step: the run stays in ``cutover`` and the next pass repeats this.
+            raise
         except Exception:
             logger.exception("[OpenClawUpdate] rollback failed run={}; artifacts preserved", run.id)
             await self.store.mark_rollback_failed(run.agent_id, journal.get("old_image_id"))
@@ -300,41 +343,40 @@ class UpgradeExecutor:
         await self.store.finish_failed(run.id, code)
 
     async def _restore_original(self, run: OpenClawUpdateRunRecord, agent_dir: Path, journal: RunJournal) -> None:
-        run_in = to_thread.run_sync
         old_id, canonical = journal.get("old_container_id"), journal.get("canonical_name")
         if old_id is None or canonical is None:
             return
-        original = await self._owned_container(run.agent_id, old_id)
+        original = await self._owned_container(run.agent_id, old_id, journaled=True)
         writers: dict[str, ContainerInfo] = {}
         for writer in (journal.get("new_container_id"), canonical):
-            current = await self._owned_container(run.agent_id, writer) if writer is not None else None
+            current = await self._owned_container(run.agent_id, writer, journaled=True) if writer is not None else None
             if current is not None and current.id != old_id:
                 writers[current.id] = current
         for writer in writers.values():
-            await run_in(self.docker.remove, writer.id)
+            await self._docker(self.docker.remove, writer.id, journaled=True)
         if original is not None:
             # An interrupted run may have died before the swap stopped it; stop is a no-op otherwise.
-            await run_in(self.docker.stop, old_id)
-        _ = await run_in(restore_snapshot, agent_dir, run.id)
+            await self._docker(self.docker.stop, old_id, journaled=True)
+        _ = await to_thread.run_sync(restore_snapshot, agent_dir, run.id)
         agent = await self.store.get_agent(run.agent_id)
         if agent is None:
             if original is not None:
-                await run_in(self.docker.remove, old_id)
-            await run_in(drop_snapshot, agent_dir, run.id)
+                await self._docker(self.docker.remove, old_id, journaled=True)
+            await to_thread.run_sync(drop_snapshot, agent_dir, run.id)
             return
         if original is None:
             raise _CutoverError(ROLLBACK_FAILED)
         if original.name != canonical:
-            await run_in(self.docker.rename, old_id, canonical)
-        await run_in(self.docker.set_restart, old_id, "unless-stopped")
+            await self._docker(self.docker.rename, old_id, canonical, journaled=True)
+        await self._docker(self.docker.set_restart, old_id, "unless-stopped", journaled=True)
         if _desired_running(agent):
-            await run_in(self.docker.start, old_id)
+            await self._docker(self.docker.start, old_id, journaled=True)
             if not await self._ready(old_id):
                 raise _CutoverError(ROLLBACK_FAILED)
         old_image = journal.get("old_image_id")
         if old_image is not None:
             await self.store.pin_image(agent.id, old_image)
-        await run_in(drop_snapshot, agent_dir, run.id)
+        await to_thread.run_sync(drop_snapshot, agent_dir, run.id)
 
 
 type ExecutorFactory = Callable[[], UpgradeExecutor]
