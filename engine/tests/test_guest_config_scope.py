@@ -59,6 +59,29 @@ def primary_of(path: Path) -> str:
     return primary
 
 
+async def test_a_failed_oauth_sync_does_not_leave_a_fingerprint_that_hides_the_new_file(
+    guest_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guest = AgentRecord(id=uuid4(), name="A", creator_id=uuid4())
+    path = guest_dir(guest_root, guest.id) / "openclaw.json"
+    original, attempted = api_key_model("opus"), api_key_model("haiku")
+    _ = await agent_manager.write_guest_config_async(guest, primary=original)
+    sync_oauth = agent_manager._sync_guest_oauth
+
+    def fail_attempt(_directory: Path, *models: LLMModelRecord | None) -> None:
+        if attempted in models:
+            raise OSError("OAuth profile store unavailable")
+        sync_oauth(_directory, *models)
+
+    monkeypatch.setattr(agent_manager, "_sync_guest_oauth", fail_attempt)
+    with pytest.raises(OSError, match="OAuth profile store unavailable"):
+        _ = await agent_manager.write_guest_config_async(guest, primary=attempted)
+    assert primary_of(path) == "anthropic/haiku"
+
+    _ = await agent_manager.write_guest_config_async(guest, primary=original)
+    assert primary_of(path) == "anthropic/opus"
+
+
 async def test_overlapping_writes_for_one_agent_run_one_after_the_other_on_the_lane_and_transfer_paths(
     guest_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
