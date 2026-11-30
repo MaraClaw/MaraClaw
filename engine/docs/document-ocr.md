@@ -68,8 +68,12 @@ process. A pass beats after it finishes, an idle one included; a job runs inside
    reclaiming it still finishes its whole OCR run.
 3. **Read.** The original is read with the bounded storage read (`MAX_INPUT_BYTES`) and its SHA-256 compared with the job's.
    A missing original or a different digest settles `superseded` before any OCR.
-4. **OCR.** `ocr_document_isolated_async(data, filename)` runs in the parser's killable child. `UnsupportedDocumentError` or
-   blank text settles `empty`.
+4. **OCR.** `ocr_document_isolated_async(data, filename, max_pages=...)` runs in the parser's killable child and reads at
+   most the page cap of the job's organization tier (`OrganizationOcrPageLimit`: Pro 2, Max 3, Ultra 5), counted from page 1.
+   An enterprise job takes its own organization's tier, an agent job its agent's, a system agent's included (a system
+   organization has a tier too). A job with no organization to read a tier from, an agent whose row is gone or an agent
+   with none, reads the Pro cap.
+   `UnsupportedDocumentError` or blank text settles `empty`.
 5. **Re-check.** The original is read and hashed again before the write: minutes to an hour may have passed, and a sidecar of replaced
    bytes would occupy the name the new original's job needs. A change settles `superseded`.
 6. **Write.** The markdown is written as UTF-8 `text/plain; charset=utf-8` with `create_bytes_if_absent`, trying each

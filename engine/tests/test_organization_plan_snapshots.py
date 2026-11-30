@@ -18,6 +18,7 @@ from app.records.organization_plan import (
     OrganizationGuestMillicpus,
     OrganizationGuestPidsLimit,
     OrganizationIncludedAgents,
+    OrganizationOcrPageLimit,
     OrganizationPlan,
     OrganizationPlanId,
     OrganizationPlanName,
@@ -159,6 +160,15 @@ def test_catalog_grants_per_agent_workspace_disk():
     assert [plan.workspace_disk_bytes for plan in ORGANIZATION_PLANS] == list(OrganizationWorkspaceDiskBytes)
 
 
+def test_catalog_grants_scanned_pdf_ocr_pages():
+    assert [(plan.id, plan.ocr_max_pages) for plan in ORGANIZATION_PLANS] == [
+        (OrganizationPlanId.PRO, 2),
+        (OrganizationPlanId.MAX, 3),
+        (OrganizationPlanId.ULTRA, 5),
+    ]
+    assert [plan.ocr_max_pages for plan in ORGANIZATION_PLANS] == list(OrganizationOcrPageLimit)
+
+
 def test_catalog_prices_the_organization_fee_per_month():
     assert [(plan.id, plan.monthly_price_usd, plan.included_accounts) for plan in ORGANIZATION_PLANS] == [
         (OrganizationPlanId.PRO, 79, 5),
@@ -195,6 +205,7 @@ def test_current_snapshot_round_trips_as_current():
     assert stored.guest_cpu_shares is OrganizationGuestCpuShares.ULTRA
     assert stored.guest_pids_limit is OrganizationGuestPidsLimit.ULTRA
     assert stored.workspace_disk_bytes is OrganizationWorkspaceDiskBytes.ULTRA
+    assert stored.ocr_max_pages is OrganizationOcrPageLimit.ULTRA
     assert stored.additional_account_monthly_usd is OrganizationAdditionalAccountMonthlyUsd.ULTRA
     assert (raw["monthly_price_usd"], raw["additional_account_monthly_usd"]) == (699, 3)
     assert stored.annual_price_usd is OrganizationAnnualPriceUsd.ULTRA
@@ -211,6 +222,7 @@ def test_current_snapshot_round_trips_as_current():
     assert raw["guest_cpu_shares"] == 2048
     assert raw["guest_pids_limit"] == 1024
     assert raw["workspace_disk_bytes"] == 8_589_934_592
+    assert raw["ocr_max_pages"] == 5
     assert stored.model_dump(mode="json") == raw
 
 
@@ -234,6 +246,7 @@ _BAD_INCLUDED = (None, True, 0, 1, 3, 4, 11, 5.5)
 _BAD_AGENT_PRICES = (None, True, 0, 1, 34, 50, 100, 49.5)
 _BAD_ADDONS = (None, 0, -1, 1.5, "ten")
 _BAD_DAILY = (None, True, 0, 1, 99, 101, 250, 501, 100.5)
+_BAD_OCR_PAGES = (None, True, 0, 1, 4, 6, 100, 2.5)
 _BAD_NAMES = (None, True, 0, "", "pro", "PRO", "Pro ", "Max quoted", "Enterprise")
 _BAD_CURRENCIES = (None, True, 840, "usd", "EUR", "", " USD ")
 
@@ -259,6 +272,8 @@ _BAD_CURRENCIES = (None, True, 840, "usd", "EUR", "", " USD ")
         *({**_current(), "daily_messages_per_agent": value} for value in _BAD_DAILY),
         {**_current(), "daily_messages_per_agent": OrganizationAgentLimit.MAX},
         *({key: value for key, value in _current().items() if key != field} for field in _GUEST_RESOURCE_FIELDS),
+        {key: value for key, value in _current().items() if key != "ocr_max_pages"},
+        *({**_current(), "ocr_max_pages": value} for value in _BAD_OCR_PAGES),
         *({**_current(), "storage_limit_bytes": value} for value in _BAD_BYTES),
         *({**_current(), "max_file_size_bytes": value} for value in _BAD_BYTES),
         {**_current(), "storage_limit_bytes": OrganizationFileLimitBytes.MAX},
@@ -290,6 +305,8 @@ _BAD_CURRENCIES = (None, True, 840, "usd", "EUR", "", " USD ")
         *(f"daily-messages-{value!r}" for value in _BAD_DAILY),
         "daily-messages-holds-agent-limit",
         *(f"no-{field.replace('_', '-')}" for field in _GUEST_RESOURCE_FIELDS),
+        "no-ocr-max-pages",
+        *(f"ocr-max-pages-{value!r}" for value in _BAD_OCR_PAGES),
         *(f"storage-{value!r}" for value in _BAD_BYTES),
         *(f"file-{value!r}" for value in _BAD_BYTES),
         "storage-holds-file-limit",

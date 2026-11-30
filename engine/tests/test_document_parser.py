@@ -491,7 +491,9 @@ async def test_ocr_document_isolated_async_when_ocr_lane_is_busy_then_times_out_
     assert _OCR_PERMITS.acquire(timeout=0)
     try:
         with pytest.raises(DocumentParseTimeoutError, match="parser slot"):
-            await ocr_document_isolated_async(_fixture("scanned_text.pdf"), "scanned_text.pdf", slot_wait_seconds=0.05)
+            await ocr_document_isolated_async(
+                _fixture("scanned_text.pdf"), "scanned_text.pdf", slot_wait_seconds=0.05, max_pages=2
+            )
     finally:
         _OCR_PERMITS.release()
 
@@ -501,9 +503,26 @@ async def test_ocr_document_isolated_async_when_scanned_pdf_then_reads_its_text(
     # The one real granite run: the child is killed at the OCR budget, so this wait only bounds a stuck parent.
     budget = get_settings().DOCUMENT_OCR_TIMEOUT_SECONDS + 100
     markdown = await asyncio.wait_for(
-        ocr_document_isolated_async(_fixture("scanned_text.pdf"), "scanned_text.pdf"), timeout=budget
+        ocr_document_isolated_async(_fixture("scanned_text.pdf"), "scanned_text.pdf", max_pages=2), timeout=budget
     )
     assert "INVOICE 4821" in markdown
+
+
+async def test_ocr_document_isolated_async_when_max_pages_is_given_then_the_child_reads_that_many_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a run that only records the request it would hand the child.
+    seen: list[WorkerRequest] = []
+
+    async def record(data: bytes, filename: str, worker: object, request: WorkerRequest, **limits: object) -> str:
+        seen.append(request)
+        return "text"
+
+    monkeypatch.setattr("app.services.document_parser.runtime._run_owned_async", record)
+    # When the OCR runs with a cap of three pages.
+    await ocr_document_isolated_async(b"%PDF-1.4", "scan.pdf", max_pages=3)
+    # Then the child's options carry that cap.
+    assert [request.options.max_pages for request in seen] == [3]
 
 
 async def test_ocr_document_isolated_async_when_every_page_is_blank_then_raises_unsupported_without_the_model(
@@ -512,7 +531,9 @@ async def test_ocr_document_isolated_async_when_every_page_is_blank_then_raises_
     # The weights directory is empty: a run that got as far as granite would fail as unavailable instead.
     monkeypatch.setattr(get_settings(), "DOCLING_ARTIFACTS_PATH", str(tmp_path))
     with pytest.raises(UnsupportedDocumentError, match="No text could be recognized"):
-        await asyncio.wait_for(ocr_document_isolated_async(_fixture("scanned.pdf"), "scanned.pdf"), timeout=120)
+        await asyncio.wait_for(
+            ocr_document_isolated_async(_fixture("scanned.pdf"), "scanned.pdf", max_pages=2), timeout=120
+        )
 
 
 async def test_ocr_document_isolated_async_when_encrypted_then_raises_encrypted_without_the_model(
@@ -520,7 +541,9 @@ async def test_ocr_document_isolated_async_when_encrypted_then_raises_encrypted_
 ) -> None:
     monkeypatch.setattr(get_settings(), "DOCLING_ARTIFACTS_PATH", str(tmp_path))
     with pytest.raises(EncryptedDocumentError):
-        await asyncio.wait_for(ocr_document_isolated_async(_fixture("encrypted.pdf"), "encrypted.pdf"), timeout=120)
+        await asyncio.wait_for(
+            ocr_document_isolated_async(_fixture("encrypted.pdf"), "encrypted.pdf", max_pages=2), timeout=120
+        )
 
 
 def test_page_contrasts_when_blank_and_text_pages_then_only_the_blank_one_is_under_the_threshold() -> None:

@@ -200,17 +200,17 @@ async def ocr_document_isolated_async(
     max_output_chars: int | None = None,
     timeout_seconds: float | None = None,
     slot_wait_seconds: float = SLOT_WAIT_SECONDS,
+    max_pages: int,
 ) -> str:
     """Read a scanned PDF with granite-docling in a killable child, on the OCR lane.
 
     Takes minutes a page. The lane has one slot of its own, so a run never delays a DOCX/PDF parse. Blank pages among
-    the first ``DOCUMENT_OCR_MAX_PAGES`` are skipped before the model is loaded; pages past that cap are not read and the
-    text says so. Raises ``UnsupportedDocumentError`` when no text is recognized (every page blank included) and
+    the first ``max_pages`` are skipped before the model is loaded; pages past that cap are not read and the text says
+    so. Raises ``UnsupportedDocumentError`` when no text is recognized (every page blank included) and
     ``DocumentParseTimeoutError`` once the child is killed at ``DOCUMENT_OCR_TIMEOUT_SECONDS``.
     """
-    settings = get_settings()
-    budget = settings.DOCUMENT_OCR_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
-    request = WorkerRequest(parse_options(budget, max_pages=settings.DOCUMENT_OCR_MAX_PAGES), budget, max_output_chars)
+    budget = get_settings().DOCUMENT_OCR_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+    request = WorkerRequest(parse_options(budget, max_pages=max_pages), budget, max_output_chars)
     return await _run_owned_async(
         data,
         filename,

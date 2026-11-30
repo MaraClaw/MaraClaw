@@ -358,11 +358,8 @@ class Settings(BaseSettings):
     # weights: a PDF parse or an OCR run without them fails closed as unavailable. Empty means not configured.
     DOCLING_ARTIFACTS_PATH: str = ""
     # Seconds the OCR child of one scanned PDF may run before it is killed. granite-docling takes about 15 minutes a page
-    # on 4 Linux CPUs, a blank page included, so this fits the default page cap with room to spare.
+    # on 4 Linux CPUs, a blank page included.
     DOCUMENT_OCR_TIMEOUT_SECONDS: float = Field(default=3600.0, gt=0, le=7200, allow_inf_nan=False)
-    # Pages of a scanned PDF the OCR reads, counted from the first page; blank pages in that range are skipped without
-    # OCR. Later pages are not read and the text ends with a note saying so.
-    DOCUMENT_OCR_MAX_PAGES: int = Field(default=3, ge=1, le=100)
 
     # Process role
     PROCESS_ROLE: str = "all"

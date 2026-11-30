@@ -18,9 +18,11 @@ from psycopg import Error as PsycopgError
 from app.config import get_settings
 from app.core.domain.documents import DocumentOcrState
 from app.core.logging import logger, new_trace_id
+from app.dao.agent_dao import agent_dao
 from app.dao.document_ocr_job_dao import document_ocr_job_dao
 from app.db.errors import DbError
 from app.records.document_ocr_job import DocumentOcrJobRecord
+from app.records.organization_plan import OrganizationOcrPageLimit
 from app.runtime.tasks import capped_backoff, loop_progress
 from app.services.document_parser import (
     MAX_INPUT_BYTES,
@@ -37,6 +39,7 @@ from app.services.document_parser import (
 )
 from app.services.openclaw_update_exclusion import guest_write_section
 from app.services.openclaw_update_gate import OpenClawUpdateGateError
+from app.services.organization_plans import plan_for, tier_for_tenant
 from app.services.storage import get_storage_backend
 from app.services.storage_runtime.base import StorageBackend, StorageReadLimitExceededError
 from app.services.storage_runtime.quota_errors import StorageQuotaError
@@ -123,13 +126,29 @@ def _write_section(claim: DocumentOcrJobRecord) -> AbstractAsyncContextManager[N
     return guest_write_section(claim.agent_id) if claim.agent_id is not None else nullcontext()
 
 
+async def _page_cap(claim: DocumentOcrJobRecord) -> int:
+    """Pages the job's organization tier lets the OCR read.
+
+    An enterprise job takes its own organization, an agent job its agent's, a system agent's included. A job with no
+    organization to read a tier from (the agent is gone, or belongs to none) gets the Pro cap.
+    """
+    tenant_id = claim.tenant_id
+    if claim.agent_id is not None:
+        agent = await agent_dao.get(claim.agent_id)
+        tenant_id = agent.tenant_id if agent is not None else None
+    if tenant_id is None:
+        return int(OrganizationOcrPageLimit.PRO)  # The lowest tier's cap.
+    return int(plan_for(await tier_for_tenant(tenant_id)).ocr_max_pages)
+
+
 async def _ocr_and_publish(claim: DocumentOcrJobRecord) -> Outcome:
     storage = get_storage_backend()
     original = await _read_original(storage, claim)
     if original is None:
         return DocumentOcrState.SUPERSEDED
+    max_pages = await _page_cap(claim)
     try:
-        markdown = await ocr_document_isolated_async(original, claim.filename)
+        markdown = await ocr_document_isolated_async(original, claim.filename, max_pages=max_pages)
     except UnsupportedDocumentError:
         return DocumentOcrState.EMPTY
     del original

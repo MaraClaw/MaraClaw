@@ -157,6 +157,14 @@ class OrganizationWorkspaceDiskBytes(IntEnum):
     ULTRA = 8_589_934_592
 
 
+class OrganizationOcrPageLimit(IntEnum):
+    """Pages of one scanned PDF the granite OCR reads, counted from the first, per tier; the only place the numbers live."""
+
+    PRO = 2
+    MAX = 3
+    ULTRA = 5
+
+
 class OrganizationPlan(BaseModel):
     """Whole-USD commercial terms. The human account count includes the org admin; model charges are separate.
 
@@ -186,6 +194,7 @@ class OrganizationPlan(BaseModel):
     guest_cpu_shares: OrganizationGuestCpuShares
     guest_pids_limit: OrganizationGuestPidsLimit
     workspace_disk_bytes: OrganizationWorkspaceDiskBytes
+    ocr_max_pages: OrganizationOcrPageLimit
     storage_addon_bytes: int = Field(ge=1)
     storage_addon_monthly_usd: int = Field(ge=1)
     workspace_disk_addon_bytes: int = Field(ge=1)

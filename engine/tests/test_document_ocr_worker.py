@@ -2,6 +2,8 @@ import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -9,7 +11,9 @@ from fastapi import HTTPException
 
 from app.core.domain.documents import DocumentOcrState, DocumentScope
 from app.db.errors import DbError
+from app.records.agent import AgentRecord
 from app.records.document_ocr_job import DocumentOcrJobRecord
+from app.records.organization_plan import OrganizationPlanId
 from app.runtime.tasks import OwnedTasks
 from app.services import document_ocr_worker as worker
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
@@ -36,6 +40,11 @@ class Clock:
     @classmethod
     def now(cls, tz: object = None) -> datetime:
         return NOW
+
+
+def agent_of(claim: DocumentOcrJobRecord, *, tenant_id: UUID | None, system: bool = False) -> AgentRecord:
+    assert claim.agent_id is not None
+    return AgentRecord(id=claim.agent_id, name="scanner", creator_id=uuid4(), tenant_id=tenant_id, is_system=system)
 
 
 def job(
@@ -126,12 +135,21 @@ class World:
     storage: FakeStorage
     ocr: FakeOCR
     section: FakeSection
+    agents: AsyncMock
+    tier: AsyncMock
     sleeps: list[float] = field(default_factory=list[float])
 
 
 @pytest.fixture
 def world(monkeypatch: pytest.MonkeyPatch) -> World:
-    built = World(FakeJobs(), FakeStorage({KEY: ORIGINAL}), FakeOCR(), FakeSection())
+    built = World(
+        FakeJobs(),
+        FakeStorage({KEY: ORIGINAL}),
+        FakeOCR(),
+        FakeSection(),
+        AsyncMock(return_value=None),
+        AsyncMock(return_value=OrganizationPlanId.PRO),
+    )
 
     async def record_sleep(seconds: float) -> None:
         if seconds == worker.RENEW_SECONDS:
@@ -143,6 +161,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(worker, "get_storage_backend", lambda: built.storage)
     monkeypatch.setattr(worker, "ocr_document_isolated_async", built.ocr)
     monkeypatch.setattr(worker, "guest_write_section", built.section)
+    monkeypatch.setattr(worker, "agent_dao", SimpleNamespace(get=built.agents))
+    monkeypatch.setattr(worker, "tier_for_tenant", built.tier)
     monkeypatch.setattr(worker, "datetime", Clock)
     monkeypatch.setattr(worker, "sleep", record_sleep)
     return built
@@ -168,6 +188,67 @@ async def test_an_enterprise_scan_needs_no_guest_fence(world: World) -> None:
     # Then the sidecar is written without entering the fence.
     assert [key for key, _, _ in world.storage.writes] == [SIDECARS[0]]
     assert world.jobs.settlements == [(DocumentOcrState.DONE, None, None)]
+
+
+@pytest.mark.parametrize(
+    ("tier", "pages"),
+    [
+        pytest.param(OrganizationPlanId.PRO, 2, id="pro"),
+        pytest.param(OrganizationPlanId.MAX, 3, id="max"),
+        pytest.param(OrganizationPlanId.ULTRA, 5, id="ultra"),
+    ],
+)
+async def test_an_agent_scan_reads_the_page_cap_of_its_organization_tier(
+    world: World, tier: OrganizationPlanId, pages: int
+) -> None:
+    # Given an agent scan whose agent belongs to an organization of the tier.
+    claim = job()
+    tenant_id = uuid4()
+    world.agents.return_value = agent_of(claim, tenant_id=tenant_id)
+    world.tier.return_value = tier
+    # When the worker runs it.
+    await worker._run(claim)
+    # Then the OCR is capped at that tier's pages, read from the agent's organization.
+    assert world.ocr.max_pages == [pages]
+    world.agents.assert_awaited_once_with(claim.agent_id)
+    world.tier.assert_awaited_once_with(tenant_id)
+
+
+async def test_an_enterprise_scan_reads_the_page_cap_of_its_own_organization_tier(world: World) -> None:
+    # Given a knowledge-base scan of an organization on the Max tier.
+    claim = job(DocumentScope.ENTERPRISE)
+    world.tier.return_value = OrganizationPlanId.MAX
+    # When the worker runs it.
+    await worker._run(claim)
+    # Then the OCR is capped at three pages, from the job's own organization and with no agent looked up.
+    assert world.ocr.max_pages == [3]
+    world.tier.assert_awaited_once_with(claim.tenant_id)
+    world.agents.assert_not_awaited()
+
+
+async def test_a_system_agent_scan_reads_the_page_cap_of_its_system_organization_tier(world: World) -> None:
+    # Given an agent scan whose agent is a system agent of an organization on the Ultra tier.
+    claim = job()
+    tenant_id = uuid4()
+    world.agents.return_value = agent_of(claim, tenant_id=tenant_id, system=True)
+    world.tier.return_value = OrganizationPlanId.ULTRA
+    # When the worker runs it.
+    await worker._run(claim)
+    # Then the OCR is capped at that tier's five pages, like any other agent of the organization.
+    assert world.ocr.max_pages == [5]
+    world.tier.assert_awaited_once_with(tenant_id)
+
+
+@pytest.mark.parametrize("kind", ["no-organization", "agent-gone"])
+async def test_a_scan_with_no_organization_to_read_a_tier_from_reads_the_pro_page_cap(world: World, kind: str) -> None:
+    # Given an agent scan whose agent belongs to no organization, or no longer exists.
+    claim = job()
+    world.agents.return_value = None if kind == "agent-gone" else agent_of(claim, tenant_id=None)
+    # When the worker runs it.
+    await worker._run(claim)
+    # Then the OCR is capped at the Pro tier's two pages and no tier was read.
+    assert world.ocr.max_pages == [2]
+    world.tier.assert_not_awaited()
 
 
 async def test_a_taken_first_name_falls_through_to_the_next_candidate(world: World) -> None:

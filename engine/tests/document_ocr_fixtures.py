@@ -70,11 +70,13 @@ class FakeOCR:
     def __init__(self) -> None:
         self.result: str | Exception = "# Scanned text"
         self.calls: list[tuple[bytes, str]] = []
+        self.max_pages: list[int] = []
         self.during: Callable[[], Awaitable[None]] | None = None
         self.cancelled: bool = False
 
-    async def __call__(self, data: bytes, filename: str, *, max_output_chars: int | None = None) -> str:
+    async def __call__(self, data: bytes, filename: str, *, max_output_chars: int | None = None, max_pages: int) -> str:
         self.calls.append((data, filename))
+        self.max_pages.append(max_pages)
         try:
             if self.during is not None:
                 await self.during()
