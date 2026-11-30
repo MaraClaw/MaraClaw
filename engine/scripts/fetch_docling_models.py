@@ -11,9 +11,9 @@ an artifacts path:
   layout model and granite-docling whole, through the downloader `docling-tools models download` uses, and the accurate
   TableFormer weights alone (two files of `docling-project/docling-models`, each checked against its sha256).
   `HF_ENDPOINT` selects a mirror.
-- The RapidOCR torch weights for docling's default recognition language (`ch`), in `RapidOcr/`, from the ModelScope host
-  RapidOCR publishes them on, each file checked against its sha256. `HF_ENDPOINT` does not reach that host: a build
-  without access to it needs its own copy of these four files.
+- The RapidOCR torch weights for the language the adapter pins (`en`; docling resolves `ch` to the same files), in
+  `RapidOcr/`, from the ModelScope host RapidOCR publishes them on, each file checked against its sha256. `HF_ENDPOINT`
+  does not reach that host: a build without access to it needs its own copy of these four files.
 
 A checksum mismatch fails the run and leaves no file behind. The network is needed here and nowhere else. Move a revision
 or a URL only with the docling version that needs it; CI keys its weights cache on this file.
@@ -78,8 +78,9 @@ MODELS: Final = (
     PinnedModel("ibm-granite/granite-docling-258M", "982fe3b40f2fa73c365bdb1bcacf6c81b7184bfe"),
 )
 
-# The checkpoints `RapidOcrModel` resolves for the torch backend and the `ch` language at the small model size: detection,
-# angle classification and recognition, plus the recognizer's character list. Each lands directly in `RapidOcr/`.
+# The checkpoints `RapidOcrModel` resolves for the torch backend and the `en` language (`ch` resolves to the same four) at
+# the small model size: detection, angle classification and recognition, plus the recognizer's character list. Each
+# lands directly in `RapidOcr/`.
 RAPIDOCR_DIRECTORY: Final = "RapidOcr"
 _RAPIDOCR_RELEASE: Final = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0"
 RAPIDOCR_FILES: Final = (
