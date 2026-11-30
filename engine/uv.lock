@@ -529,30 +529,30 @@ wheels = [
 
 [[package]]
 name = "boto3"
-version = "1.44.14"
+version = "1.44.15"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "botocore" },
     { name = "jmespath" },
     { name = "s3transfer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b0/53/12af6b1aa24d0179c51f8176df9651ea60026cea869d4ff41f7efe8da019/boto3-1.44.14.tar.gz", hash = "sha256:46d88885d6ef1863ef0f3622300a61c69f7d95424819751077c80ddebc4ca461", size = 112756, upload-time = "2026-11-29T22:42:34.282Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/80/99/3d79148462a1164fce48a1df29c524123caa9b3f54aebea08ce653094483/boto3-1.44.15.tar.gz", hash = "sha256:578f6f3c6fa240ab822978e10824643407e18f5e8cd88d7dec0872fc37e9a5d9", size = 112733, upload-time = "2026-11-30T07:28:23.145Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4a/6b/8a773a9599cf5e24b98f0145f6f4704a3da9554de4111776729e9ff17f9f/boto3-1.44.14-py3-none-any.whl", hash = "sha256:e32345c0439e94fb08c1c806578ea7b86ecd446fd7c7c0960bc1742fd89aaabe", size = 140172, upload-time = "2026-11-29T22:42:33.145Z" },
+    { url = "https://files.pythonhosted.org/packages/f1/d8/638d3cb31dc039ecc9855d849bd0808c53f7f41b8ac93d48d553d594fa9c/boto3-1.44.15-py3-none-any.whl", hash = "sha256:1d8db9d5c4cd9a5efa7cf72ebf7652413dc2a84d46164a4e1a516618ed6fab40", size = 140173, upload-time = "2026-11-30T07:28:21.948Z" },
 ]
 
 [[package]]
 name = "botocore"
-version = "1.44.14"
+version = "1.44.15"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jmespath" },
     { name = "python-dateutil" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/de/8b/f0543e19cd325415b32fb8ab351b5096bc4abb92636497e04a1106d3c9c5/botocore-1.44.14.tar.gz", hash = "sha256:218052b546bb5ffb34df9964256d7bbe73a0cc5ce1c090c910f5222743f4ff9f", size = 17478709, upload-time = "2026-11-29T22:42:29.651Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0f/3a/bdcfa24510e0928fd9cb154aadb85a113a80e3b66d537efe134ecf1e011e/botocore-1.44.15.tar.gz", hash = "sha256:60a9b482f0a4ba662fb9f33fd5ace3e59ef3ae6046fd6020250837554e3dbafa", size = 17526483, upload-time = "2026-11-30T07:28:18.817Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2a/1f/4f8d3a730ed837f74aeecccac8f9c96b1d8fe44f8033de25ef0acdd6b0c9/botocore-1.44.14-py3-none-any.whl", hash = "sha256:1f3cd69aada0fdc7b0b9e2fe5b9af7a527a1a9051151b05c5f16d4d23a4c0523", size = 17184544, upload-time = "2026-11-29T22:42:25.443Z" },
+    { url = "https://files.pythonhosted.org/packages/8f/bd/54a671d6220b5a1f6b90380b3a5acad88c73ec964a9def72a0f0dae16107/botocore-1.44.15-py3-none-any.whl", hash = "sha256:60fb3d91996cce855ef9c5ae9615151cd4c674f12fae33ccc7cfe72b36abcb3d", size = 17233487, upload-time = "2026-11-30T07:28:14.29Z" },
 ]
 
 [[package]]
@@ -1173,14 +1173,14 @@ wheels = [
 
 [[package]]
 name = "docling"
-version = "2.154.0"
+version = "2.155.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "docling-slim", extra = ["standard"] },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6f/9d/7ad81d261a4ec7f790439927cfb29f0ff3dd3f6433441c40005cb695bda1/docling-2.154.0.tar.gz", hash = "sha256:f3874b514ab0ce1eeda25b011377047f19fae720240916562d09a2a4ce9fbc01", size = 9313, upload-time = "2026-11-26T16:31:45.838Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e5/2d/47b6c6f63c468159c5993d1cd0a18243ac08505a906c80f9c141fbddd3af/docling-2.155.0.tar.gz", hash = "sha256:a06179450853d7f62a72a607a2de4f5a1870cd996d0488854ac04750d2416135", size = 9315, upload-time = "2026-11-30T12:01:03.667Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d6/da/097ce1cf659c5f769757ef7bd63048305f743d5f7113c009c8d405e859b2/docling-2.154.0-py3-none-any.whl", hash = "sha256:c250d716286147ad07b8e7a53d2cd2cea81183b8fa6e583441a1d62d43731de3", size = 5366, upload-time = "2026-11-26T16:31:44.802Z" },
+    { url = "https://files.pythonhosted.org/packages/80/f2/c99d15b512f824efe494e1e38e3f614dbdda66ff6c5e874c81037736c7ce/docling-2.155.0-py3-none-any.whl", hash = "sha256:37dd8d713fe0961b6ad6c9ade62b19a572a85b440644e8f3c717d415dda925d8", size = 5367, upload-time = "2026-11-30T12:01:01.413Z" },
 ]
 
 [[package]]
@@ -1265,7 +1265,7 @@ wheels = [
 
 [[package]]
 name = "docling-slim"
-version = "2.154.0"
+version = "2.155.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "certifi" },
@@ -1278,9 +1278,9 @@ dependencies = [
     { name = "requests" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/84/32/b5bda6fd987341172631eb6941fc54b0a547808f7c0fe8a68622175b3a17/docling_slim-2.154.0.tar.gz", hash = "sha256:9b486a01140e5e03af06e5ca78eea7034f1268b7b1d6473790613a66af5bceec", size = 1099372, upload-time = "2026-11-26T16:30:22.983Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a5/dc/d5fa262ef94ba167cace610d1f21093e8117ae9ce11f05e2602d19d165db/docling_slim-2.155.0.tar.gz", hash = "sha256:ebcb7753600e7ac8746c48ba4f4590dd46ed51281570fac8a278f945928eaa66", size = 1113576, upload-time = "2026-11-30T11:59:43.393Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d8/3e/420172effc1cc13c66eddd39f7136fcb452afdc87313f83a33f3334ff4c9/docling_slim-2.154.0-py3-none-any.whl", hash = "sha256:b2949fedbb9deed8b7d8458f47e71007687094543d4f632a8f2f8aa0f57c46cd", size = 1312421, upload-time = "2026-11-26T16:30:20.791Z" },
+    { url = "https://files.pythonhosted.org/packages/0c/53/ab057e9365a604c59c4323b9f6a66910385df913b36923248de35ba6be18/docling_slim-2.155.0-py3-none-any.whl", hash = "sha256:49706bb18d7935da78944ddf91b80dc06cfc3b9d0c561feff801d4a7fc42e77a", size = 1329891, upload-time = "2026-11-30T11:59:41.596Z" },
 ]
 
 [package.optional-dependencies]
@@ -2333,16 +2333,16 @@ requires-dist = [
     { name = "azure-identity", marker = "extra == 'teams'", specifier = ">=1.27.0" },
     { name = "basedpyright", marker = "extra == 'dev'", specifier = ">=1.40.2" },
     { name = "beautifulsoup4", specifier = ">=4.15.0" },
-    { name = "boto3", specifier = ">=1.44.14" },
+    { name = "boto3", specifier = ">=1.44.15" },
     { name = "celery-fastapi", extras = ["all"], specifier = ">=0.2.0" },
     { name = "croniter", specifier = ">=7.0.0" },
     { name = "dingtalk-stream", specifier = ">=0.24.3" },
     { name = "discord-py", specifier = ">=2.7.1" },
     { name = "doclang", specifier = ">=0.10.1" },
-    { name = "docling", specifier = ">=2.154.0" },
+    { name = "docling", specifier = ">=2.155.0" },
     { name = "docling-core", specifier = ">=2.108.0" },
     { name = "docling-parse", specifier = ">=7.28.0" },
-    { name = "docling-slim", extras = ["format-opendocument"], specifier = ">=2.154.0" },
+    { name = "docling-slim", extras = ["format-opendocument"], specifier = ">=2.155.0" },
     { name = "fastapi", extras = ["standard"], specifier = ">=0.165.0" },
     { name = "gunicorn", specifier = ">=27.0.1" },
     { name = "h2", specifier = ">=4.4.1" },
@@ -2386,8 +2386,8 @@ requires-dist = [
     { name = "tenacity", specifier = ">=9.2.1" },
     { name = "torch", marker = "sys_platform != 'linux'", specifier = ">=2.15.0" },
     { name = "torch", marker = "sys_platform == 'linux'", specifier = ">=2.15.0", index = "https://download.pytorch.org/whl/cpu" },
-    { name = "torchvision", marker = "sys_platform != 'linux'", specifier = ">=0.29.0" },
-    { name = "torchvision", marker = "sys_platform == 'linux'", specifier = ">=0.29.0", index = "https://download.pytorch.org/whl/cpu" },
+    { name = "torchvision", marker = "sys_platform != 'linux'", specifier = ">=0.29.2" },
+    { name = "torchvision", marker = "sys_platform == 'linux'", specifier = ">=0.29.2", index = "https://download.pytorch.org/whl/cpu" },
     { name = "trafilatura", specifier = ">=2.4.0" },
     { name = "ty", marker = "extra == 'dev'", specifier = ">=0.0.114" },
     { name = "typing-extensions", specifier = ">=4.16.0" },

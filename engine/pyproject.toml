@@ -40,7 +40,7 @@ dependencies = [
     "weasyprint>=70.0",
     "markdown>=3.11.4",
     "beautifulsoup4>=4.15.0",
-    "boto3>=1.44.14",
+    "boto3>=1.44.15",
     "s3transfer>=0.19.3",
     "uvloop>=0.23.0",
     "httptools>=0.9.0",
@@ -62,13 +62,13 @@ dependencies = [
     "orjson>=3.13.0",
     "tenacity>=9.2.1",
     "phonenumbers>=9.0.44",
-    "docling>=2.154.0",
+    "docling>=2.155.0",
     "doclang>=0.10.1",
     "docling-core>=2.108.0",
     "docling-parse>=7.28.0",
-    "docling-slim[format-opendocument]>=2.154.0",
+    "docling-slim[format-opendocument]>=2.155.0",
     "torch>=2.15.0",
-    "torchvision>=0.29.0",
+    "torchvision>=0.29.2",
 ]
 
 [project.optional-dependencies]

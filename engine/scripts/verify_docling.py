@@ -5,8 +5,9 @@ Runs at image build time, after the application and the baked weights are in pla
     python /app/scripts/verify_docling.py
 
 It reads `DOCLING_ARTIFACTS_PATH` like the engine does, requires the offline switches the image sets, and converts the
-supported.docx and supported.pdf fixtures through `convert_document`. The PDF takes the standard pipeline from the
-baked layout weights. The granite-docling weights only have to be there: a CPU run of them takes minutes per page.
+supported.docx, supported.pdf and table_image.pdf fixtures through `convert_document`. The PDFs take the standard pipeline
+from the baked layout, TableFormer and RapidOCR weights: table_image.pdf must come back with its table rows and the text of
+its picture. The granite-docling weights only have to be there: a CPU run of them takes minutes per page.
 """
 
 from __future__ import annotations
@@ -18,7 +19,11 @@ from pathlib import Path
 
 ENGINE = Path(__file__).resolve().parents[1]
 FIXTURES = ENGINE / "tests" / "fixtures" / "documents"
-CONVERSIONS = (("supported.docx", "Quarterly Report"), ("supported.pdf", "Hello from PDF"))
+CONVERSIONS = (
+    ("supported.docx", ("Quarterly Report",)),
+    ("supported.pdf", ("Hello from PDF",)),
+    ("table_image.pdf", ("| Item | Qty | Price |", "| Widget | 4 | 12.50 |", "| Gizmo | 1 | 99.00 |", "RECEIPT 7305")),
+)
 OFFLINE_SWITCHES = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
 
 
@@ -27,7 +32,7 @@ def main() -> int:
     sys.path.insert(0, str(ENGINE))
     from app.config import get_settings
     from app.services.document_parser import DocumentParseError, convert_document
-    from scripts.fetch_docling_models import MODELS
+    from scripts.fetch_docling_models import WEIGHT_DIRECTORIES
 
     print(f"python={sys.version.split()[0]}")
     print(f"docling={importlib.metadata.version('docling')}")
@@ -36,20 +41,22 @@ def main() -> int:
             print(f"{switch} must be 1: the image has to parse without a network", file=sys.stderr)
             return 1
     artifacts = Path(get_settings().DOCLING_ARTIFACTS_PATH)
-    for model in MODELS:
-        directory = artifacts / model.directory
+    for name in WEIGHT_DIRECTORIES:
+        directory = artifacts / name
         if not directory.is_dir() or not any(not entry.name.startswith(".") for entry in directory.iterdir()):
             print(f"missing or empty model weights: {directory}", file=sys.stderr)
             return 1
-        print(f"weights_ok={model.directory}")
-    for name, needle in CONVERSIONS:
+        print(f"weights_ok={name}")
+    for name, needles in CONVERSIONS:
         try:
             markdown = convert_document((FIXTURES / name).read_bytes(), name)
         except DocumentParseError as exc:
             print(f"{name} did not convert: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
-        if needle not in markdown:
-            print(f"{name} lost {needle!r}; got:\n{markdown[:400]}", file=sys.stderr)
+        # Table cells are padded to a column width, so compare with runs of whitespace collapsed.
+        squashed = " ".join(markdown.split())
+        if lost := next((needle for needle in needles if needle not in squashed), None):
+            print(f"{name} lost {lost!r}; got:\n{markdown[:400]}", file=sys.stderr)
             return 1
         print(f"convert_ok={name}")
     return 0

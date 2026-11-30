@@ -6,7 +6,10 @@ from pathlib import Path, PurePosixPath
 from typing import Final
 
 import pytest
-from scripts.fetch_docling_models import MODELS
+from scripts.fetch_docling_models import MODELS, RAPIDOCR_DIRECTORY, RAPIDOCR_FILES, WEIGHT_DIRECTORIES
+
+from app.core.domain.documents import DocumentType
+from app.services.document_parser.docling_adapter import ParseOptions, _format_option
 
 DOCKERFILE: Final = Path(__file__).resolve().parents[1] / "Dockerfile"
 PRODUCTION_STAGE: Final = "FROM python:3.15.2-slim-trixie AS production"
@@ -362,19 +365,71 @@ def test_model_weights_reject_policy_mutations(needle: str, replacement: str) ->
         _assert_model_weights(candidate)
 
 
-def test_fetched_models_are_the_ones_docling_loads_at_pinned_commits() -> None:
-    # Given the layout model the standard PDF pipeline selects and the model of the OCR pipeline
+def test_fetched_models_are_the_ones_docling_loads_at_pinned_commits(tmp_path: Path) -> None:
+    # Given the options of the standard PDF pipeline as the adapter builds them, and the model of the OCR pipeline
     from docling.datamodel import vlm_model_specs
-    from docling.datamodel.pipeline_options import LayoutObjectDetectionOptions, PdfPipelineOptions
+    from docling.datamodel.pipeline_options import (
+        LayoutObjectDetectionOptions,
+        PdfPipelineOptions,
+        RapidOcrOptions,
+        TableFormerMode,
+        TableStructureOptions,
+    )
+    from docling.models.stages.ocr.rapid_ocr_model import RapidOcrModel, _rapidocr_artifacts, _resolve_rapidocr
+    from docling.models.stages.table_structure.table_structure_model import TableStructureModel
+    from rapidocr.utils.typings import EngineType
 
-    layout = PdfPipelineOptions().layout_options
+    parse_options = ParseOptions(
+        cpus=1, artifacts_path=str(tmp_path), document_timeout_seconds=1.0, max_pages=1, max_file_bytes=1
+    )
+    option = _format_option(DocumentType.PDF, parse_options)
+    assert option is not None
+    pipeline = option.pipeline_options
+    assert isinstance(pipeline, PdfPipelineOptions)
+    layout = pipeline.layout_options
     assert isinstance(layout, LayoutObjectDetectionOptions)
+    assert pipeline.do_table_structure
+    assert isinstance(pipeline.table_structure_options, TableStructureOptions)
+    assert pipeline.table_structure_options.mode == TableFormerMode.ACCURATE
     # Then the fetch script downloads exactly those repositories, each at a full commit SHA, never a moving ref.
-    assert {model.repo_id for model in MODELS} == {
-        layout.model_spec.repo_id,
-        vlm_model_specs.GRANITEDOCLING_TRANSFORMERS.repo_id,
+    table_directory = TableStructureModel._model_repo_folder
+    assert {model.directory for model in MODELS} == {
+        layout.model_spec.repo_id.replace("/", "--"),
+        table_directory,
+        vlm_model_specs.GRANITEDOCLING_TRANSFORMERS.repo_id.replace("/", "--"),
     }
     assert all(re.fullmatch(r"[0-9a-f]{40}", model.revision) for model in MODELS)
+    # And the TableFormer files are the accurate set docling reads, each with a sha256.
+    table_model = next(model for model in MODELS if model.directory == table_directory)
+    accurate = f"{TableStructureModel._model_path}/accurate"
+    assert {file.path for file in table_model.files} == {
+        f"{accurate}/tableformer_accurate.safetensors",
+        f"{accurate}/tm_config.json",
+    }
+    # And the RapidOCR files are the checkpoints and URLs docling resolves for the backend, language and size in use.
+    ocr = pipeline.ocr_options
+    assert pipeline.do_ocr
+    assert isinstance(ocr, RapidOcrOptions)
+    resolved = _resolve_rapidocr(ocr.lang[0], ocr.backend)
+    assert resolved.ppocr_version is not None
+    assert resolved.rapidocr_code is not None
+    root = Path(RapidOcrModel._model_repo_folder)
+    artifacts = _rapidocr_artifacts(
+        root,
+        EngineType(ocr.backend),
+        resolved.ppocr_version,
+        resolved.rapidocr_code,
+        model_size=ocr.model_size,
+    )
+    assert RapidOcrModel._model_repo_folder == RAPIDOCR_DIRECTORY
+    assert {file.path: file.url for file in RAPIDOCR_FILES} == {
+        str(destination.relative_to(root)): url
+        for artifact in artifacts.values()
+        for destination, url in artifact.files.items()
+    }
+    assert all(file.url.startswith("https://") for file in RAPIDOCR_FILES)
+    assert all(re.fullmatch(r"[0-9a-f]{64}", file.sha256) for file in (*table_model.files, *RAPIDOCR_FILES))
+    assert (*(model.directory for model in MODELS), RAPIDOCR_DIRECTORY) == WEIGHT_DIRECTORIES
 
 
 def test_context_excludes_local_inputs_and_preserves_runtime_inputs() -> None:
