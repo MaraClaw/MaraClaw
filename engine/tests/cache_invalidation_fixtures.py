@@ -59,7 +59,7 @@ async def cache_replay(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[CacheRe
             (access_cache, "get_cache_redis"),
             (redis_cache, "_client"),
             (agent_context_cache, "get_cache_redis"),
-            (cache_invalidation_worker, "get_cache_redis"),
+            (cache_invalidation_worker, "get_redis"),
         ):
 
             async def get_client() -> Redis:

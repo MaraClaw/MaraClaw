@@ -98,7 +98,7 @@ async def test_a_pipeline_failure_retries_the_whole_batch_and_does_not_loop_agai
 
     statements.clear()
     with monkeypatch.context() as outage:
-        outage.setattr(worker, "get_cache_redis", unavailable)
+        outage.setattr(worker, "get_redis", unavailable)
         down = await worker.replay_cache_invalidations()
     await broken.aclose()
     assert down == worker.ReplayPass(claimed=worker.BATCH_SIZE, reached_redis=False)

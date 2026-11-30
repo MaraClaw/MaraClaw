@@ -323,7 +323,7 @@ async def test_recovered_generation_rejects_late_real_redis_snapshot_fill(
             return client
 
         monkeypatch.setattr(redis_cache, "_client", real_client)
-        monkeypatch.setattr(worker, "get_cache_redis", real_client)
+        monkeypatch.setattr(worker, "get_redis", real_client)
         monkeypatch.setattr(session, "_flush_cache_invalidations", AsyncMock())
         row_memo.clear_row_memo()
         if kind == "user":

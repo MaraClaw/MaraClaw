@@ -44,7 +44,7 @@ def test_the_domain_families_render_from_plain_state_with_no_redis_pool_or_break
     for owner, name in (
         (redis_cache, "_client"),
         (rate_limit, "get_redis"),
-        (worker, "get_cache_redis"),
+        (worker, "get_redis"),
         (session, "get_pool"),
         (redis_cache._breaker, "admit"),
         (events, "get_redis"),
