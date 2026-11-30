@@ -1,5 +1,5 @@
 # ─── Backend Dockerfile (Optimized) ─────────────────────
-# Multi-stage: deps → production
+# Multi-stage: deps → models → production
 # Linux docker CLI for pywhales (host binaries are the wrong OS).
 FROM docker:29.10.1-cli AS dockercli
 
@@ -29,6 +29,7 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
     apt-get update && \
     apt-get install -y --no-install-recommends \
         gcc=4:14.2.0-1 \
+        g++=4:14.2.0-1 \
         libc6-dev=2.41-12+deb13u5 \
         libpq-dev=17.12-0+deb13u1 \
         libcairo2=1.18.4-1+b1 \
@@ -42,13 +43,29 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
 COPY pyproject.toml uv.lock ./
 ARG MARACLAW_PIP_INDEX_URL
 ARG MARACLAW_PIP_TRUSTED_HOST
+ARG MARACLAW_TORCH_INDEX_URL
+# The lock takes torch and torchvision from the CPU-only PyTorch index on Linux. PyPI alone cannot satisfy those pins, so the
+# install reads both indexes; the hashes of the lock, not the index order, decide which artifact is accepted.
 RUN set -eu; set --; \
     if [ -n "${MARACLAW_PIP_INDEX_URL:-}" ]; then set -- "$@" --index-url "$MARACLAW_PIP_INDEX_URL"; fi; \
     if [ -n "${MARACLAW_PIP_TRUSTED_HOST:-}" ]; then set -- "$@" --trusted-host "$MARACLAW_PIP_TRUSTED_HOST"; fi; \
     pip install --no-cache-dir "$@" uv==0.13.10 && \
     uv export --locked --no-dev --no-emit-project --format requirements.txt --output-file /tmp/requirements.txt && \
-    uv pip install --system --no-cache --require-hashes "$@" -r /tmp/requirements.txt && \
+    uv pip install --system --no-cache --require-hashes "$@" \
+        --extra-index-url "${MARACLAW_TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}" \
+        --index-strategy unsafe-best-match -r /tmp/requirements.txt && \
     rm -f /tmp/requirements.txt
+
+# ─── Model weights ──────────────────────────────────────
+# The docling weights at pinned revisions (scripts/fetch_docling_models.py, also run by CI). Baked in, so the parser never
+# downloads at runtime. HF_ENDPOINT points the download at a mirror.
+FROM deps AS models
+ARG HF_ENDPOINT
+COPY scripts/fetch_docling_models.py /tmp/fetch_docling_models.py
+RUN set -eu; \
+    if [ -z "${HF_ENDPOINT:-}" ]; then unset HF_ENDPOINT; fi; \
+    python /tmp/fetch_docling_models.py /opt/docling-models && \
+    rm -f /tmp/fetch_docling_models.py
 
 # ─── Production ─────────────────────────────────────────
 FROM python:3.15.2-slim-trixie AS production
@@ -91,6 +108,10 @@ RUN useradd --create-home maraclaw && \
 COPY --from=deps /usr/local/lib/python3.15/site-packages/ /usr/local/lib/python3.15/site-packages/
 COPY --from=deps /usr/local/bin/ /usr/local/bin/
 COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=models --chown=maraclaw:maraclaw /opt/docling-models /opt/docling-models
+ENV DOCLING_ARTIFACTS_PATH=/opt/docling-models \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1
 COPY --from=whatsapp /usr/local/bin/node /usr/local/bin/node
 
 # Copy application code
@@ -103,8 +124,8 @@ COPY --from=zalo --chown=maraclaw:maraclaw /bridge/dist/ /app/connectors/zalo/di
 COPY --from=zalo --chown=maraclaw:maraclaw /bridge/node_modules/ /app/connectors/zalo/node_modules/
 RUN test "$(node --version)" = "v26.13.1"
 
-# Prove firecrawl-anydoc imports and converts in this image (not host-only).
-RUN python /app/scripts/verify_anydoc.py
+# Prove docling converts in this image, offline from the baked weights (not host-only).
+RUN python /app/scripts/verify_docling.py
 
 # Bubblewrap 0.12 rejects setuid execution. Keep it unprivileged even if an
 # upstream package supplies the bit; non-root sandboxing requires host userns.

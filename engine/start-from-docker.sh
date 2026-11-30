@@ -26,6 +26,8 @@
 #                        containers (default: maraclaw_network)
 #   APT_MIRROR           build-time apt mirror           (e.g. mirrors.ustc.edu.cn)
 #   MARACLAW_PIP_INDEX_URL, MARACLAW_PIP_TRUSTED_HOST      (build-time pip mirror)
+#   MARACLAW_TORCH_INDEX_URL                               (build-time CPU PyTorch index; default download.pytorch.org/whl/cpu)
+#   HF_ENDPOINT                                            (build-time Hugging Face mirror for the docling weights)
 #   ENV_FILE             path to env file to source      (default: .env)
 #   SHUTDOWN_HTTP_GRACE_SECONDS, SHUTDOWN_CLEANUP_BUDGET_SECONDS (or UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN)
 #                        their sum plus 10 s is the container's --stop-timeout (default: 115)
@@ -146,6 +148,8 @@ if [ "$DO_BUILD" = "1" ]; then
     [ -n "${APT_MIRROR:-}" ]                && BUILD_ARGS+=(--build-arg "APT_MIRROR=$APT_MIRROR")
     [ -n "${MARACLAW_PIP_INDEX_URL:-}" ]     && BUILD_ARGS+=(--build-arg "MARACLAW_PIP_INDEX_URL=$MARACLAW_PIP_INDEX_URL")
     [ -n "${MARACLAW_PIP_TRUSTED_HOST:-}" ]  && BUILD_ARGS+=(--build-arg "MARACLAW_PIP_TRUSTED_HOST=$MARACLAW_PIP_TRUSTED_HOST")
+    [ -n "${MARACLAW_TORCH_INDEX_URL:-}" ]   && BUILD_ARGS+=(--build-arg "MARACLAW_TORCH_INDEX_URL=$MARACLAW_TORCH_INDEX_URL")
+    [ -n "${HF_ENDPOINT:-}" ]               && BUILD_ARGS+=(--build-arg "HF_ENDPOINT=$HF_ENDPOINT")
     [ "${PULL:-0}" = "1" ]                  && BUILD_ARGS+=(--pull)
 
     echo "[docker-run] Building image: $IMAGE_NAME"
