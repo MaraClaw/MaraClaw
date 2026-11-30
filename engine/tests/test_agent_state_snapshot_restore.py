@@ -342,7 +342,7 @@ async def test_a_snapshot_this_image_must_not_restore_is_held_and_the_start_goes
         ("2026.9.30", "2026.11.12", True),
         ("2026.11.12", "2026.11.12", True),
         ("2026.11.12-beta.2", "2026.11.12", True),
-        ("2026.11.11", "2026.11.12", False),
+        ("2026.11.13", "2026.11.12", False),
         ("2027.1.1", "2026.11.12", False),
         ("nightly", "2026.11.12", False),
     ],
