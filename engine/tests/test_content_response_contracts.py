@@ -119,6 +119,7 @@ FIXED_CASES = [
             "filename": "a.txt",
             "size": 1,
             "extracted_text_path": None,
+            "ocr_status": None,
         },
     ),
     (file_contracts.EnterpriseFileEntry, {"name": "a", "path": "a", "is_dir": True, "size": 0, "url": None}),

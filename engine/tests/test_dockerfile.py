@@ -1,3 +1,4 @@
+import itertools
 import re
 import shlex
 import subprocess
@@ -5,9 +6,14 @@ from pathlib import Path, PurePosixPath
 from typing import Final
 
 import pytest
+from scripts.fetch_docling_models import MODELS
 
 DOCKERFILE: Final = Path(__file__).resolve().parents[1] / "Dockerfile"
 PRODUCTION_STAGE: Final = "FROM python:3.15.2-slim-trixie AS production"
+MODELS_STAGE: Final = "FROM deps AS models"
+MODEL_WEIGHTS: Final = "/opt/docling-models"
+FETCH_SCRIPT: Final = "/tmp/fetch_docling_models.py"
+TORCH_CPU_INDEX: Final = "https://download.pytorch.org/whl/cpu"
 APT_INSTALL: Final = "apt-get install -y --no-install-recommends"
 APPROVED_DIRECT_PINS: Final = (
     "tini=0.19.0-3+b8",
@@ -109,9 +115,11 @@ REQUIRED_INPUTS: Final = (
     "entrypoint.sh",
     "pyproject.toml",
     "uv.lock",
-    "scripts/verify_anydoc.py",
+    "scripts/verify_docling.py",
+    "scripts/fetch_docling_models.py",
     "scripts/schema_baseline.sql",
-    "tests/fixtures/anydoc/supported.docx",
+    "tests/fixtures/documents/supported.docx",
+    "tests/fixtures/documents/supported.pdf",
     "docker/openclaw/entrypoint.sh",
 )
 
@@ -126,6 +134,7 @@ def _dependency_run(source: str) -> str:
 def _assert_locked_dependencies(source: str) -> None:
     deps, _, production = source.partition(PRODUCTION_STAGE)
     assert "libc6-dev=2.41-12+deb13u5" in deps
+    assert "g++=4:14.2.0-1" in deps
     copies = [shlex.split(line) for line in deps.splitlines() if line.startswith("COPY ")]
     assert ["COPY", "pyproject.toml", "uv.lock", "./"] in copies
     run = _dependency_run(source)
@@ -143,18 +152,22 @@ def _assert_locked_dependencies(source: str) -> None:
     assert install[:3] == ["uv", "pip", "install"]
     assert {"--system", "--no-cache", "--require-hashes"} <= set(install)
     assert install[install.index("-r") + 1] == requirements
+    assert "--extra-index-url" in install
+    assert install[install.index("--extra-index-url") + 1] == "${MARACLAW_TORCH_INDEX_URL:-" + TORCH_CPU_INDEX + "}"
+    assert "--index-strategy" in install
+    assert install[install.index("--index-strategy") + 1] == "unsafe-best-match"
     assert cleanup == ["rm", "-f", requirements]
     assert not {"--extra", "--all-extras", "--only-dev", "--all-groups", "--group", "--no-hashes"} & set(export)
-    assert not {"--index-url", "--trusted-host", "$@"} & set(export)
+    assert not {"--index-url", "--trusted-host", "--extra-index-url", "--index-strategy", "$@"} & set(export)
     for path in ("/usr/local/lib/python3.15/site-packages/", "/usr/local/bin/"):
         assert f"COPY --from=deps {path} {path}" in production
     assert "COPY --chown=maraclaw:maraclaw . ." in production
-    assert "RUN python /app/scripts/verify_anydoc.py" in production
+    assert "RUN python /app/scripts/verify_docling.py" in production
     # Execute only this RUN with command stubs: capture argv, never install or remove files.
     stubs = "\n".join(
         f"{name}() {{ printf '{name}'; printf '\\t%s' \"$@\"; printf '\\n'; }}" for name in ("pip", "uv", "rm")
     )
-    for index, host in (
+    mirrors = (
         (None, None),
         ("https://mirror.example/simple", None),
         (None, "mirror.example"),
@@ -162,7 +175,8 @@ def _assert_locked_dependencies(source: str) -> None:
         ("https://mirror.example/simple", ""),
         ("", "mirror.example"),
         ("https://mirror.example/simple", "mirror.example"),
-    ):
+    )
+    for (index, host), torch in itertools.product(mirrors, (None, "", "https://torch.example/whl/cpu")):
         result = subprocess.run(
             ["/bin/sh"],
             input=f"{stubs}\n{run}",
@@ -171,7 +185,11 @@ def _assert_locked_dependencies(source: str) -> None:
             text=True,
             env={
                 name: value
-                for name, value in (("MARACLAW_PIP_INDEX_URL", index), ("MARACLAW_PIP_TRUSTED_HOST", host))
+                for name, value in (
+                    ("MARACLAW_PIP_INDEX_URL", index),
+                    ("MARACLAW_PIP_TRUSTED_HOST", host),
+                    ("MARACLAW_TORCH_INDEX_URL", torch),
+                )
                 if value is not None
             },
         )
@@ -190,6 +208,10 @@ def _assert_locked_dependencies(source: str) -> None:
             "--no-cache",
             "--require-hashes",
             *expected,
+            "--extra-index-url",
+            torch or TORCH_CPU_INDEX,
+            "--index-strategy",
+            "unsafe-best-match",
             "-r",
             requirements,
         ]
@@ -232,6 +254,7 @@ def test_dependencies_are_locked_system_installs() -> None:
     ("needle", "replacement"),
     [
         ("libc6-dev=2.41-12+deb13u5", ""),
+        ("g++=4:14.2.0-1", ""),
         ("COPY pyproject.toml uv.lock ./", "COPY pyproject.toml ./"),
         ("--locked", "--frozen"),
         ("--system", ""),
@@ -240,6 +263,9 @@ def test_dependencies_are_locked_system_installs() -> None:
         ("--no-dev", "--no-dev --all-extras"),
         ("uv==0.13.10", "uv"),
         ("--require-hashes", ""),
+        ('--extra-index-url "${MARACLAW_TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}"', ""),
+        ("--index-strategy unsafe-best-match", ""),
+        ("--index-strategy unsafe-best-match", "--index-strategy first-index"),
         ('--no-cache-dir "$@"', "--no-cache-dir"),
         ('--require-hashes "$@"', "--require-hashes"),
         ('--index-url "$MARACLAW_PIP_INDEX_URL"', ""),
@@ -259,6 +285,96 @@ def test_dependencies_reject_policy_mutations(needle: str, replacement: str) -> 
     # When / Then
     with pytest.raises(AssertionError):
         _assert_locked_dependencies(candidate)
+
+
+def _stage(source: str, header: str) -> str:
+    return source.partition(header)[2].partition("\nFROM ")[0]
+
+
+def _assert_model_weights(source: str) -> None:
+    models = _stage(source, MODELS_STAGE)
+    production = _stage(source, PRODUCTION_STAGE)
+    assert "ARG HF_ENDPOINT" in models
+    assert f"COPY scripts/fetch_docling_models.py {FETCH_SCRIPT}" in models
+    weights_copy = f"COPY --from=models --chown=maraclaw:maraclaw {MODEL_WEIGHTS} {MODEL_WEIGHTS}"
+    assert weights_copy in production
+    environment = {
+        name: value
+        for line in production.replace("\\\n", " ").splitlines()
+        if line.startswith("ENV ")
+        for name, _, value in (token.partition("=") for token in shlex.split(line.removeprefix("ENV ")))
+    }
+    assert {"DOCLING_ARTIFACTS_PATH": MODEL_WEIGHTS, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}.items() <= (
+        environment.items()
+    )
+    # The build-time proof runs with the weights and the offline switches already in place.
+    verify = production.index("RUN python /app/scripts/verify_docling.py")
+    assert production.index(weights_copy) < verify
+    assert production.index("ENV DOCLING_ARTIFACTS_PATH") < verify
+    run = next(
+        line.removeprefix("RUN ") for line in models.replace("\\\n", " ").splitlines() if line.startswith("RUN ")
+    )
+    stubs = "\n".join(
+        f"{name}() {{ printf '{name}'; printf '\\t%s' \"$@\"; printf '\\t%s\\n' \"${{HF_ENDPOINT-unset}}\"; }}"
+        for name in ("python", "rm")
+    )
+    for endpoint in (None, "", "https://hf-mirror.example"):
+        result = subprocess.run(
+            ["/bin/sh"],
+            input=f"{stubs}\n{run}",
+            check=True,
+            capture_output=True,
+            text=True,
+            env={} if endpoint is None else {"HF_ENDPOINT": endpoint},
+        )
+        # An empty HF_ENDPOINT build arg must not reach huggingface_hub as an endpoint.
+        seen = endpoint or "unset"
+        assert [line.split("\t") for line in result.stdout.splitlines()] == [
+            ["python", FETCH_SCRIPT, MODEL_WEIGHTS, seen],
+            ["rm", "-f", FETCH_SCRIPT, seen],
+        ]
+
+
+def test_model_weights_are_baked_for_offline_parsing() -> None:
+    # Given / When / Then
+    _assert_model_weights(DOCKERFILE.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("needle", "replacement"),
+    [
+        ("HF_HUB_OFFLINE=1", "HF_HUB_OFFLINE=0"),
+        ("TRANSFORMERS_OFFLINE=1", "TRANSFORMERS_OFFLINE=0"),
+        ("DOCLING_ARTIFACTS_PATH=/opt/docling-models", "DOCLING_ARTIFACTS_PATH=/models"),
+        ("COPY --from=models --chown=maraclaw:maraclaw", "COPY --from=models"),
+        ("ARG HF_ENDPOINT\n", ""),
+        ('if [ -z "${HF_ENDPOINT:-}" ]; then unset HF_ENDPOINT; fi; ', ""),
+        ("python /tmp/fetch_docling_models.py /opt/docling-models", "python /tmp/fetch_docling_models.py /opt/other"),
+    ],
+)
+def test_model_weights_reject_policy_mutations(needle: str, replacement: str) -> None:
+    # Given
+    source = DOCKERFILE.read_text(encoding="utf-8")
+    candidate = source.replace(needle, replacement, 1)
+    assert candidate != source
+    # When / Then
+    with pytest.raises(AssertionError):
+        _assert_model_weights(candidate)
+
+
+def test_fetched_models_are_the_ones_docling_loads_at_pinned_commits() -> None:
+    # Given the layout model the standard PDF pipeline selects and the model of the OCR pipeline
+    from docling.datamodel import vlm_model_specs
+    from docling.datamodel.pipeline_options import LayoutObjectDetectionOptions, PdfPipelineOptions
+
+    layout = PdfPipelineOptions().layout_options
+    assert isinstance(layout, LayoutObjectDetectionOptions)
+    # Then the fetch script downloads exactly those repositories, each at a full commit SHA, never a moving ref.
+    assert {model.repo_id for model in MODELS} == {
+        layout.model_spec.repo_id,
+        vlm_model_specs.GRANITEDOCLING_TRANSFORMERS.repo_id,
+    }
+    assert all(re.fullmatch(r"[0-9a-f]{40}", model.revision) for model in MODELS)
 
 
 def test_context_excludes_local_inputs_and_preserves_runtime_inputs() -> None:

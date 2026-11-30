@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import uuid
 from collections.abc import Awaitable
 from io import BytesIO
@@ -13,6 +14,8 @@ import pytest
 from fastapi import HTTPException, UploadFile
 
 from app.api import files as files_api, upload as upload_api
+from app.core.domain.documents import DocumentOcrState, DocumentScope, DocumentType
+from app.services import document_sidecar
 from app.services.agent_tool_exec import document_reading, documents
 from app.services.agent_tool_exec._agent_tool_exec_storage import read_document
 from app.services.document_parser import MAX_INPUT_BYTES
@@ -27,7 +30,7 @@ def _open_guest_write_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     open_guest_write_gate(monkeypatch)
 
 
-FIXTURES = Path(__file__).resolve().parent / "fixtures" / "anydoc"
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "documents"
 
 
 def _fixture(name: str) -> bytes:
@@ -83,6 +86,61 @@ def make_agent(creator_id: uuid.UUID, **overrides: object) -> SimpleNamespace:
     return SimpleNamespace(**values)
 
 
+async def _allow_access(_user: object, _agent_id: uuid.UUID) -> object:
+    return make_agent(uuid.uuid4()), "manage"
+
+
+class OcrJobs:
+    """The document_ocr_jobs boundary: records what is queued and answers a chosen job state."""
+
+    def __init__(self) -> None:
+        self.queued: list[dict[str, Any]] = []
+        self.state: DocumentOcrState | None = None
+        self.enqueue_error: Exception | None = None
+        self.state_error: Exception | None = None
+
+    async def enqueue(self, **job: Any) -> bool:
+        if self.enqueue_error is not None:
+            raise self.enqueue_error
+        self.queued.append(job)
+        return True
+
+    async def latest_state(self, _storage_key: str) -> DocumentOcrState | None:
+        if self.state_error is not None:
+            raise self.state_error
+        return self.state
+
+
+@pytest.fixture
+def ocr_jobs(monkeypatch: pytest.MonkeyPatch) -> OcrJobs:
+    jobs = OcrJobs()
+    monkeypatch.setattr(document_sidecar, "enqueue_document_ocr", jobs.enqueue)
+    monkeypatch.setattr(documents, "document_ocr_state", jobs.latest_state)
+    return jobs
+
+
+def _queued_job(
+    data: bytes,
+    filename: str,
+    storage_key: str,
+    *,
+    scope: DocumentScope = DocumentScope.AGENT,
+    agent_id: uuid.UUID | None = None,
+    tenant_id: uuid.UUID | None = None,
+) -> dict[str, Any]:
+    """The job a scanned PDF at ``storage_key`` queues, with the two sidecar names tried in order."""
+    return {
+        "scope": scope,
+        "agent_id": agent_id,
+        "tenant_id": tenant_id,
+        "storage_key": storage_key,
+        "sidecar_keys": [storage_key.removesuffix(".pdf") + ".md", storage_key + ".md"],
+        "filename": filename,
+        "content_sha256": hashlib.sha256(data).hexdigest(),
+        "size_bytes": len(data),
+    }
+
+
 async def test_chat_upload_when_docx_then_keeps_response_fields_and_extracts(monkeypatch: pytest.MonkeyPatch) -> None:
     data = _fixture("supported.docx")
     upload: Any = MemoryUpload("report.docx", data)
@@ -118,14 +176,60 @@ async def test_chat_upload_when_plain_text_then_decodes_locally() -> None:
     assert result["extracted_text"] == "hello csv-looking,1,2"
 
 
-async def test_chat_upload_when_scanned_pdf_then_preserves_failure_prefix() -> None:
-    upload: Any = MemoryUpload("scan.pdf", _fixture("scanned.pdf"))
+async def test_chat_upload_when_scanned_pdf_without_agent_then_says_ocr_needs_an_agent(ocr_jobs: OcrJobs) -> None:
+    upload: Any = MemoryUpload("scan.pdf", _fixture("scanned_text.pdf"))
     result = await upload_api.upload_file(
         file=upload,
         agent_id="",
         current_user=make_user(),
     )
+    assert result["extracted_text"] == (
+        "[PDF text extraction failed] This PDF has no text layer (scanned); "
+        "OCR is only available for files attached to an agent."
+    )
+    assert ocr_jobs.queued == []
+
+
+async def test_chat_upload_when_scanned_pdf_with_agent_then_queues_ocr_for_the_saved_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs
+) -> None:
+    storage = LocalStorageBackend(str(tmp_path))
+    agent_id = uuid.uuid4()
+    data = _fixture("scanned_text.pdf")
+    _bind_storage(monkeypatch, storage, tmp_path)
+    monkeypatch.setattr(upload_api, "check_agent_access", _allow_access)
+    await storage.write_bytes(f"{agent_id}/workspace/uploads/scan.pdf", b"an earlier attachment")
+
+    upload: Any = MemoryUpload("scan.pdf", data)
+    result = await upload_api.upload_file(file=upload, agent_id=str(agent_id), current_user=make_user())
+
+    saved = f"{agent_id}/workspace/uploads/scan_1.pdf"
+    assert result["workspace_path"] == "workspace/uploads/scan_1.pdf"
+    assert await storage.read_bytes(saved) == data
+    assert ocr_jobs.queued == [_queued_job(data, "scan_1.pdf", saved, agent_id=agent_id)]
+    text = result["extracted_text"]
+    assert text.startswith("[")
+    assert text.endswith("]")
+    assert "workspace/uploads/scan_1.md" in text
+    assert "workspace/uploads/scan.md" not in text
+
+
+async def test_chat_upload_when_scanned_pdf_cannot_be_queued_then_keeps_original_and_reports_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs
+) -> None:
+    storage = LocalStorageBackend(str(tmp_path))
+    agent_id = uuid.uuid4()
+    data = _fixture("scanned_text.pdf")
+    _bind_storage(monkeypatch, storage, tmp_path)
+    monkeypatch.setattr(upload_api, "check_agent_access", _allow_access)
+    ocr_jobs.enqueue_error = ConnectionError("database unavailable")
+
+    upload: Any = MemoryUpload("scan.pdf", data)
+    result = await upload_api.upload_file(file=upload, agent_id=str(agent_id), current_user=make_user())
+
     assert result["extracted_text"].startswith("[PDF text extraction failed]")
+    assert await storage.read_bytes(f"{agent_id}/workspace/uploads/scan.pdf") == data
+    assert ocr_jobs.queued == []
 
 
 async def test_chat_upload_when_storage_backed_then_retains_original(
@@ -209,11 +313,7 @@ async def test_chat_upload_when_extraction_cancelled_then_keeps_saved_attachment
     async def cancelled_parser(_content: bytes, _filename: str) -> str:
         raise asyncio.CancelledError
 
-    def reject_sync_parser(_content: bytes, _filename: str) -> str:
-        raise AssertionError("request extraction must own asynchronous worker cancellation")
-
     monkeypatch.setattr(upload_api, "check_agent_access", allow_access)
-    monkeypatch.setattr(upload_api, "convert_document_isolated", reject_sync_parser)
     monkeypatch.setattr(upload_api, "convert_document_isolated_async", cancelled_parser, raising=False)
     payload = _fixture("supported.docx")
     with pytest.raises(asyncio.CancelledError):
@@ -246,11 +346,12 @@ async def test_agent_upload_when_office_file_then_writes_same_stem_sidecar(
 
     assert result["path"] == "workspace/knowledge_base/brief.docx"
     assert result["extracted_text_path"] == "workspace/knowledge_base/brief.md"
+    assert result["ocr_status"] is None
     assert result["filename"] == "brief.docx"
     original = tmp_path / str(agent.id) / "workspace" / "knowledge_base" / "brief.docx"
     sidecar = tmp_path / str(agent.id) / "workspace" / "knowledge_base" / "brief.md"
     assert original.exists()
-    assert sidecar.read_text(encoding="utf-8").startswith("# Quarterly Report")
+    assert sidecar.read_text(encoding="utf-8").startswith("## Quarterly Report")
 
 
 async def test_enterprise_upload_when_encrypted_then_keeps_original_without_sidecar(
@@ -274,7 +375,56 @@ async def test_enterprise_upload_when_encrypted_then_keeps_original_without_side
     assert not (tmp_path / f"enterprise_info_{user.tenant_id}" / "secret.md").exists()
 
 
-async def test_preview_when_docx_then_returns_anydoc_text(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+async def test_agent_upload_when_scanned_pdf_then_queues_ocr_and_writes_no_sidecar(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs
+) -> None:
+    user = make_user()
+    agent = make_agent(user.id, tenant_id=user.tenant_id)
+    storage = LocalStorageBackend(str(tmp_path))
+    data = _fixture("scanned_text.pdf")
+
+    async def fake_check_agent_access(_current_user: object, _agent_id: uuid.UUID) -> object:
+        return agent, "manage"
+
+    _bind_storage(monkeypatch, storage, tmp_path)
+    monkeypatch.setattr(files_api, "check_agent_access", fake_check_agent_access)
+
+    upload: Any = MemoryUpload("scan.pdf", data)
+    result = await files_api.upload_file_to_workspace(
+        agent_id=agent.id, file=upload, path="workspace/knowledge_base", current_user=user
+    )
+
+    stored = f"{agent.id}/workspace/knowledge_base/scan.pdf"
+    assert result["path"] == "workspace/knowledge_base/scan.pdf"
+    assert result["extracted_text_path"] is None
+    assert result["ocr_status"] == "queued"
+    assert await storage.read_bytes(stored) == data
+    assert not await storage.is_file(f"{agent.id}/workspace/knowledge_base/scan.md")
+    assert ocr_jobs.queued == [_queued_job(data, "scan.pdf", stored, agent_id=agent.id)]
+
+
+async def test_enterprise_upload_when_scanned_pdf_then_queues_ocr_for_the_tenant(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs
+) -> None:
+    user = make_user(role="org_admin")
+    storage = LocalStorageBackend(str(tmp_path))
+    data = _fixture("scanned_text.pdf")
+    _bind_storage(monkeypatch, storage, tmp_path)
+
+    upload: Any = MemoryUpload("scan.pdf", data)
+    result = await files_api.upload_enterprise_kb_file(file=upload, sub_path="knowledge_base", current_user=user)
+
+    stored = f"enterprise_info_{user.tenant_id}/knowledge_base/scan.pdf"
+    assert result["path"] == "knowledge_base/scan.pdf"
+    assert result["extracted_text_path"] is None
+    assert result["ocr_status"] == "queued"
+    assert await storage.read_bytes(stored) == data
+    assert ocr_jobs.queued == [
+        _queued_job(data, "scan.pdf", stored, scope=DocumentScope.ENTERPRISE, tenant_id=user.tenant_id)
+    ]
+
+
+async def test_preview_when_docx_then_returns_docling_text(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     user = make_user()
     agent = make_agent(user.id, tenant_id=user.tenant_id)
     storage = LocalStorageBackend(str(tmp_path))
@@ -290,12 +440,12 @@ async def test_preview_when_docx_then_returns_anydoc_text(monkeypatch: pytest.Mo
 
     result = await files_api.preview_file(agent_id=agent.id, path=rel, current_user=user)
 
-    assert result["kind"] == "docx"
+    assert result["kind"] == DocumentType.DOCX
     assert "Hello from DOCX" in result["text"]
     assert result["download_url"].endswith(rel)
 
 
-async def test_preview_when_pptx_then_returns_anydoc_text(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+async def test_preview_when_pptx_then_returns_docling_text(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     user = make_user()
     agent = make_agent(user.id, tenant_id=user.tenant_id)
     storage = LocalStorageBackend(str(tmp_path))
@@ -309,7 +459,7 @@ async def test_preview_when_pptx_then_returns_anydoc_text(monkeypatch: pytest.Mo
     monkeypatch.setattr(files_api, "check_agent_access", fake_check_agent_access)
 
     result = await files_api.preview_file(agent_id=agent.id, path=rel, current_user=user)
-    assert result["kind"] == "pptx"
+    assert result["kind"] == DocumentType.PPTX
     assert "Hello from PPTX" in result["text"]
 
 
@@ -327,7 +477,7 @@ async def test_preview_when_pdf_then_keeps_download_payload(monkeypatch: pytest.
     monkeypatch.setattr(files_api, "check_agent_access", fake_check_agent_access)
 
     result = await files_api.preview_file(agent_id=agent.id, path=rel, current_user=user)
-    assert result["kind"] == "pdf"
+    assert result["kind"] == DocumentType.PDF
     assert result["url"] == result["download_url"]
     assert "text" not in result
 
@@ -346,7 +496,7 @@ async def test_preview_when_xlsx_then_preserves_sheets_payload(monkeypatch: pyte
     monkeypatch.setattr(files_api, "check_agent_access", fake_check_agent_access)
 
     result = await files_api.preview_file(agent_id=agent.id, path=rel, current_user=user)
-    assert result["kind"] == "xlsx"
+    assert result["kind"] == DocumentType.XLSX
     assert "sheets" in result
     assert result["sheets"][0]["title"] == "Metrics"
     rows = result["sheets"][0]["rows"]
@@ -355,7 +505,7 @@ async def test_preview_when_xlsx_then_preserves_sheets_payload(monkeypatch: pyte
     assert "Revenue" in result["text"]
 
 
-def test_read_document_when_supported_office_then_uses_anydoc(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_read_document_when_supported_office_then_uses_docling(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     source = tmp_path / "report.docx"
     source.write_bytes(_fixture("supported.docx"))
     monkeypatch.setattr("app.services.agent_tools._resolve_tool_source_path", lambda *_args, **_kwargs: source)
@@ -372,7 +522,7 @@ def test_read_document_when_malformed_then_returns_typed_message(
     source.write_bytes(_fixture("malformed.docx"))
     monkeypatch.setattr("app.services.agent_tools._resolve_tool_source_path", lambda *_args, **_kwargs: source)
     assert document_reading._read_document_sync(tmp_path, "broken.docx") == (
-        "Document is missing a required part (word/document.xml)."
+        "Document is malformed and could not be converted."
     )
 
 
@@ -404,7 +554,7 @@ def test_read_document_when_scanned_pdf_then_returns_ocr_message(
     source.write_bytes(_fixture("scanned.pdf"))
     monkeypatch.setattr("app.services.agent_tools._resolve_tool_source_path", lambda *_args, **_kwargs: source)
     assert document_reading._read_document_sync(tmp_path, "scan.pdf") == (
-        "This PDF looks scanned or image-only and needs OCR."
+        "This PDF has no text layer (scanned or image-only); its text is read by background OCR."
     )
 
 
@@ -477,6 +627,7 @@ async def test_enterprise_upload_when_supported_office_then_writes_sidecar(
 
     assert result["path"] == "knowledge_base/policy.docx"
     assert result["extracted_text_path"] == "knowledge_base/policy.md"
+    assert result["ocr_status"] is None
     original = tmp_path / f"enterprise_info_{user.tenant_id}" / "knowledge_base" / "policy.docx"
     sidecar = tmp_path / f"enterprise_info_{user.tenant_id}" / "knowledge_base" / "policy.md"
     assert original.exists()
@@ -605,10 +756,9 @@ async def test_storage_document_retains_output_limit_with_bounded_input(tmp_path
 @pytest.mark.parametrize(
     ("fixture", "message"),
     [
-        ("malformed.docx", "missing a required part (word/document.xml)"),
+        ("malformed.docx", "malformed and could not be converted"),
         ("encrypted.odt", "encrypted or password-protected"),
-        ("resource_limited.ods", "exceeded a parser safety limit (max_expansion)"),
-        ("scanned.pdf", "OCR"),
+        ("resource_limited.ods", "exceeded a parser safety limit (max_repeated_cells)"),
     ],
 )
 async def test_storage_document_retains_typed_parser_errors(tmp_path, monkeypatch, fixture, message):
@@ -620,6 +770,140 @@ async def test_storage_document_retains_typed_parser_errors(tmp_path, monkeypatc
     result = await documents._read_document_from_storage(agent_id, f"workspace/{fixture}")
 
     assert message in result
+
+
+async def _scan_in_storage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[LocalStorageBackend, uuid.UUID, bytes]:
+    agent_id = uuid.uuid4()
+    storage = LocalStorageBackend(str(tmp_path))
+    data = _fixture("scanned_text.pdf")
+    await storage.write_bytes(f"{agent_id}/workspace/scan.pdf", data)
+    monkeypatch.setattr("app.services.storage.get_storage_backend", lambda: storage)
+    return storage, agent_id, data
+
+
+@pytest.mark.parametrize("sidecar", ["scan.md", "scan.pdf.md"])
+async def test_read_document_when_scanned_pdf_has_a_sidecar_then_returns_its_bounded_text(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, sidecar: str
+) -> None:
+    storage, agent_id, _ = await _scan_in_storage(monkeypatch, tmp_path)
+    await storage.write_bytes(f"{agent_id}/workspace/{sidecar}", b"recognized words")
+
+    full = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
+    bounded = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf", max_chars=4)
+
+    assert full == "recognized words"
+    assert bounded == "reco\n\n...[truncated, 16 chars total]"
+    assert ocr_jobs.queued == []
+
+
+async def test_read_document_when_both_sidecars_exist_then_prefers_the_stem_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs
+) -> None:
+    storage, agent_id, _ = await _scan_in_storage(monkeypatch, tmp_path)
+    await storage.write_bytes(f"{agent_id}/workspace/scan.md", b"from the stem name")
+    await storage.write_bytes(f"{agent_id}/workspace/scan.pdf.md", b"from the full name")
+
+    assert await documents._read_document_from_storage(agent_id, "workspace/scan.pdf") == "from the stem name"
+    assert ocr_jobs.queued == []
+
+
+@pytest.mark.parametrize("state", [DocumentOcrState.PENDING, DocumentOcrState.RUNNING])
+async def test_read_document_when_scanned_pdf_ocr_is_active_then_names_the_sidecar_and_queues_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, state: DocumentOcrState
+) -> None:
+    _, agent_id, _ = await _scan_in_storage(monkeypatch, tmp_path)
+    ocr_jobs.state = state
+
+    result = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
+
+    assert "workspace/scan.md" in result
+    assert ocr_jobs.queued == []
+
+
+@pytest.mark.parametrize("state", [DocumentOcrState.FAILED, DocumentOcrState.SUPERSEDED])
+async def test_read_document_when_scanned_pdf_ocr_did_not_complete_then_promises_no_sidecar(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, state: DocumentOcrState
+) -> None:
+    _, agent_id, _ = await _scan_in_storage(monkeypatch, tmp_path)
+    ocr_jobs.state = state
+
+    result = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
+
+    assert "OCR" in result
+    assert "workspace/scan.md" not in result
+    assert ocr_jobs.queued == []
+
+
+async def test_read_document_when_scanned_pdf_ocr_found_no_text_then_says_so(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs
+) -> None:
+    _, agent_id, _ = await _scan_in_storage(monkeypatch, tmp_path)
+    ocr_jobs.state = DocumentOcrState.EMPTY
+
+    result = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
+
+    assert result == "No text could be recognized in this document."
+    assert ocr_jobs.queued == []
+
+
+@pytest.mark.parametrize("state", [None, DocumentOcrState.DONE])
+async def test_read_document_when_scanned_pdf_has_no_job_or_sidecar_then_queues_ocr(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, state: DocumentOcrState | None
+) -> None:
+    _, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
+    ocr_jobs.state = state
+
+    result = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
+
+    assert "workspace/scan.md" in result
+    assert ocr_jobs.queued == [_queued_job(data, "scan.pdf", f"{agent_id}/workspace/scan.pdf", agent_id=agent_id)]
+
+
+async def test_read_document_when_scanned_pdf_ocr_cannot_be_queued_then_returns_text_without_a_promise(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs
+) -> None:
+    _, agent_id, _ = await _scan_in_storage(monkeypatch, tmp_path)
+    ocr_jobs.enqueue_error = ConnectionError("database unavailable")
+
+    result = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
+
+    assert "workspace/scan.md" not in result
+    assert ocr_jobs.queued == []
+
+
+async def test_read_document_when_ocr_state_cannot_be_read_then_returns_a_failure_text(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs
+) -> None:
+    _, agent_id, _ = await _scan_in_storage(monkeypatch, tmp_path)
+    ocr_jobs.state_error = ConnectionError("database unavailable")
+
+    result = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
+
+    assert result.startswith("Document read failed")
+    assert ocr_jobs.queued == []
+
+
+async def test_read_document_when_enterprise_pdf_is_scanned_then_queues_ocr_for_the_tenant(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs
+) -> None:
+    tenant_id = uuid.uuid4()
+    agent_id = uuid.uuid4()
+    storage = LocalStorageBackend(str(tmp_path))
+    data = _fixture("scanned_text.pdf")
+    stored = f"enterprise_info_{tenant_id}/knowledge_base/scan.pdf"
+    await storage.write_bytes(stored, data)
+    monkeypatch.setattr("app.services.storage.get_storage_backend", lambda: storage)
+
+    result = await documents._read_document_from_storage(
+        agent_id, "enterprise_info/knowledge_base/scan.pdf", tenant_id=str(tenant_id)
+    )
+
+    assert "enterprise_info/knowledge_base/scan.md" in result
+    assert ocr_jobs.queued == [
+        _queued_job(data, "scan.pdf", stored, scope=DocumentScope.ENTERPRISE, tenant_id=tenant_id)
+    ]
 
 
 async def test_agent_upload_when_markdown_exists_then_does_not_clobber(
@@ -652,7 +936,7 @@ async def test_agent_upload_when_markdown_exists_then_does_not_clobber(
     assert "Quarterly Report" in alt.read_text(encoding="utf-8")
 
 
-async def test_preview_when_companion_exists_then_skips_anydoc(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+async def test_preview_when_companion_exists_then_skips_parser(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     user = make_user()
     agent = make_agent(user.id, tenant_id=user.tenant_id)
     storage = LocalStorageBackend(str(tmp_path))
@@ -666,14 +950,14 @@ async def test_preview_when_companion_exists_then_skips_anydoc(monkeypatch: pyte
         return agent, "manage"
 
     async def fail_convert(*_args: object, **_kwargs: object) -> str:
-        raise AssertionError("anydoc should not run when a companion exists")
+        raise AssertionError("the parser should not run when a companion exists")
 
     _bind_storage(monkeypatch, storage, tmp_path)
     monkeypatch.setattr(files_api, "check_agent_access", fake_check_agent_access)
     monkeypatch.setattr(files_api, "convert_document_isolated_async", fail_convert)
 
     result = await files_api.preview_file(agent_id=agent.id, path=rel, current_user=user)
-    assert result["kind"] == "docx"
+    assert result["kind"] == DocumentType.DOCX
     assert result["text"] == "sidecar only"
 
 
@@ -730,14 +1014,14 @@ def test_sidecar_rel_options_when_named_then_ignores_temp_stem() -> None:
     assert files_api._sidecar_rel_options("policy.docx", "policy.docx") == ["policy.md", "policy.docx.md"]
 
 
-async def test_preview_when_xls_openpyxl_fails_then_still_returns_payload(
+async def test_preview_when_xlsx_openpyxl_fails_then_still_returns_payload(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     user = make_user()
     agent = make_agent(user.id, tenant_id=user.tenant_id)
     storage = LocalStorageBackend(str(tmp_path))
-    rel = "workspace/legacy.xls"
-    await storage.write_bytes(f"{agent.id}/{rel}", b"not-a-real-xls")
+    rel = "workspace/broken.xlsx"
+    await storage.write_bytes(f"{agent.id}/{rel}", b"not-a-real-xlsx")
 
     async def fake_check_agent_access(_current_user: object, _agent_id: uuid.UUID) -> object:
         return agent, "manage"
@@ -746,6 +1030,6 @@ async def test_preview_when_xls_openpyxl_fails_then_still_returns_payload(
     monkeypatch.setattr(files_api, "check_agent_access", fake_check_agent_access)
 
     result = await files_api.preview_file(agent_id=agent.id, path=rel, current_user=user)
-    assert result["kind"] == "xlsx"
+    assert result["kind"] == DocumentType.XLSX
     assert "sheets" not in result
     assert "Preview extraction failed" in result["text"]

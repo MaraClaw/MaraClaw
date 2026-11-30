@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from app.services.document_parser import (
     MAX_INPUT_BYTES,
     DocumentParseError,
     DocumentTooLargeError,
+    ScannedDocumentError,
     convert_document_isolated,
     convert_document_isolated_async,
     decode_text_bytes,
@@ -57,13 +59,22 @@ def _read_document_from_bytes(data: bytes, filename: str, max_chars: int = 8000)
     return content
 
 
-async def _read_document_from_bytes_async(data: bytes, filename: str, max_chars: int = 8000) -> str:
+async def _read_document_from_bytes_async(
+    data: bytes,
+    filename: str,
+    max_chars: int = 8000,
+    *,
+    on_scanned: Callable[[int], Awaitable[str]] | None = None,
+) -> str:
+    """Parse already-loaded bytes; ``on_scanned`` answers for a scanned PDF, given the clamped ``max_chars``."""
     max_chars = min(max(int(max_chars), 1), _READ_DOCUMENT_MAX_CHARS)
     local = _local_document_text(data, filename, max_chars)
     if local is not None:
         return local
     try:
         content = await convert_document_isolated_async(data, filename, max_output_chars=max_chars)
+    except ScannedDocumentError as exc:
+        return await on_scanned(max_chars) if on_scanned is not None else format_parse_failure(exc)
     except DocumentParseError as exc:
         return format_parse_failure(exc)
     except OSError as exc:

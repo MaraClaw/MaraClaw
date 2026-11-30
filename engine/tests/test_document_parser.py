@@ -1,16 +1,30 @@
 from __future__ import annotations
 
+import asyncio
+import io
+import json
 import multiprocessing as mp
+import os
 import resource
+import subprocess
+import sys
+import tomllib
+import zipfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from app.config import get_settings
+from app.core.domain.documents import DocumentType
 from app.services.document_parser import (
     MAX_INPUT_BYTES,
+    OFFICE_EXTENSIONS,
+    DocumentParseUnavailableError,
     EncryptedDocumentError,
-    MissingDocumentPartError,
+    MalformedDocumentError,
     ResourceLimitedDocumentError,
+    ScannedDocumentError,
     UnsupportedDocumentError,
     convert_document,
     convert_document_isolated,
@@ -20,17 +34,113 @@ from app.services.document_parser import (
     is_plain_text_document,
     needs_extraction,
     normalize_markdown,
+    ocr_document_isolated_async,
     preview_kind,
     save_extracted_markdown,
 )
+from app.services.document_parser.blank_pages import BLANK_PAGE_STDDEV, page_contrasts, select_ocr_pages
+from app.services.document_parser.child_workers import WorkerRequest
 from app.services.document_parser.errors import DocumentParseError, DocumentParseTimeoutError, DocumentTooLargeError
-from app.services.document_parser.runtime import _CONVERT_PERMITS, _error_from_payload, convert_worker
+from app.services.document_parser.runtime import (
+    _CONVERT_PERMITS,
+    _OCR_PERMITS,
+    _error_from_payload,
+    convert_worker,
+)
+from app.services.document_parser.service import TIMEOUT_SECONDS, parse_options
 
-FIXTURES = Path(__file__).resolve().parent / "fixtures" / "anydoc"
+ENGINE = Path(__file__).resolve().parents[1]
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "documents"
+# A compound-file header: what a legacy .doc / .xls (or an encrypted OOXML package) starts with.
+LEGACY_OFFICE = bytes.fromhex("d0cf11e0a1b11ae1") + b"\0" * 504
 
 
 def _fixture(name: str) -> bytes:
     return (FIXTURES / name).read_bytes()
+
+
+@pytest.fixture
+def docling_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The model weights a PDF parse and the OCR need. Missing weights fail the test; they never skip it."""
+    configured = os.environ.get("DOCLING_ARTIFACTS_PATH", "")
+    weights = Path(configured)
+    assert configured, "DOCLING_ARTIFACTS_PATH must point at the docling model weights"
+    assert weights.is_dir(), "DOCLING_ARTIFACTS_PATH is not a directory"
+    monkeypatch.setattr(get_settings(), "DOCLING_ARTIFACTS_PATH", configured)
+
+
+def _text_pdf(pages: list[str]) -> bytes:
+    """A small text PDF with one line per page."""
+    font_id = 3 + 2 * len(pages)
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{' '.join(f'{3 + 2 * i} 0 R' for i in range(len(pages)))}] /Count {len(pages)} >>".encode(),
+    ]
+    for index, text in enumerate(pages):
+        stream = f"BT /F1 24 Tf 72 700 Td ({text}) Tj ET".encode()
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {4 + 2 * index} 0 R "
+            f"/Resources << /Font << /F1 {font_id} 0 R >> >> >>".encode()
+        )
+        objects.append(b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream")
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    document = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(document))
+        document += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
+    table = len(document)
+    document += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
+    document += b"".join(f"{offset:010d} 00000 n \n".encode() for offset in offsets)
+    document += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n".encode()
+    return bytes(document)
+
+
+def _odt(text: str) -> bytes:
+    manifest = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3">'
+        '<manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.text"/>'
+        '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>'
+        "</manifest:manifest>"
+    )
+    content = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+        'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3">'
+        f"<office:body><office:text><text:p>{text}</text:p></office:text></office:body></office:document-content>"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(zipfile.ZipInfo("mimetype"), "application/vnd.oasis.opendocument.text")
+        archive.writestr("META-INF/manifest.xml", manifest)
+        archive.writestr("content.xml", content)
+    return buffer.getvalue()
+
+
+def _epub(text: str) -> bytes:
+    container = (
+        '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        '<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
+    )
+    package = (
+        '<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" '
+        'unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">x'
+        "</dc:identifier><dc:title>T</dc:title><dc:language>en</dc:language></metadata><manifest>"
+        '<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/>'
+        "</spine></package>"
+    )
+    page = (
+        '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>T</title></head>'
+        f"<body><p>{text}</p></body></html>"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip")
+        archive.writestr("META-INF/container.xml", container)
+        archive.writestr("content.opf", package)
+        archive.writestr("c1.xhtml", page)
+    return buffer.getvalue()
 
 
 def test_needs_extraction_covers_office_but_not_local_text() -> None:
@@ -38,13 +148,31 @@ def test_needs_extraction_covers_office_but_not_local_text() -> None:
     assert needs_extraction("deck.pptx")
     assert needs_extraction("sheet.xlsx")
     assert needs_extraction("notes.pdf")
+    assert needs_extraction("notes.odt")
+    assert needs_extraction("book.epub")
     assert not needs_extraction("notes.csv")
     assert not needs_extraction("readme.md")
     assert is_plain_text_document("notes.csv")
     assert decode_text_bytes(b"hello") == "hello"
-    assert preview_kind("notes.odt") == "docx"
-    assert preview_kind("sheet.ods") == "docx"
-    assert preview_kind("legacy.xls") == "xlsx"
+
+
+def test_legacy_binary_formats_are_neither_extracted_nor_previewed() -> None:
+    legacy = {".doc", ".dot", ".ppt", ".pot", ".pps", ".xls", ".xlsb", ".rtf"}
+    assert OFFICE_EXTENSIONS.isdisjoint(legacy)
+    for extension in legacy:
+        assert not needs_extraction(f"legacy{extension}")
+        assert preview_kind(f"legacy{extension}") is None
+
+
+def test_preview_kind_when_supported_suffix_then_matches_its_viewer() -> None:
+    assert preview_kind("notes.odt") == DocumentType.DOCX
+    assert preview_kind("sheet.ods") == DocumentType.DOCX
+    assert preview_kind("book.epub") == DocumentType.DOCX
+    assert preview_kind("report.docm") == DocumentType.DOCX
+    assert preview_kind("sheet.xlsm") == DocumentType.XLSX
+    assert preview_kind("deck.ppsx") == DocumentType.PPTX
+    assert preview_kind("deck.odp") == DocumentType.PPTX
+    assert preview_kind("notes.pdf") == DocumentType.PDF
 
 
 def test_decode_text_bytes_when_utf8_with_invalid_byte_then_keeps_cjk() -> None:
@@ -74,25 +202,72 @@ def test_normalize_markdown_collapses_blank_lines_and_nulls() -> None:
         ("supported.docx", "Quarterly Report"),
         ("supported.pptx", "Hello from PPTX"),
         ("supported.xlsx", "Revenue"),
-        ("supported.pdf", "Hello from PDF"),
     ],
 )
 def test_convert_document_when_supported_then_returns_normalized_markdown(name: str, needle: str) -> None:
     markdown = convert_document(_fixture(name), name)
     assert needle in markdown
     assert "\x00" not in markdown
+    assert "<!-- image -->" not in markdown
+
+
+@pytest.mark.usefixtures("docling_weights")
+def test_convert_document_when_text_pdf_then_returns_its_text() -> None:
+    markdown = convert_document(_fixture("supported.pdf"), "supported.pdf")
+    assert "Hello from PDF" in markdown
+    assert "\x00" not in markdown
+
+
+def test_convert_document_when_odt_then_returns_its_text() -> None:
+    assert "Hello ODT body" in convert_document(_odt("Hello ODT body"), "notes.odt")
+
+
+def test_convert_document_when_epub_then_returns_its_text() -> None:
+    assert "Hello EPUB body" in convert_document(_epub("Hello EPUB body"), "book.epub")
+
+
+@pytest.mark.parametrize(
+    ("name", "as_name", "needle"),
+    [
+        ("supported.docx", "renamed.doc", "Quarterly Report"),
+        ("supported.docx", "renamed.pdf", "Quarterly Report"),
+        ("supported.xlsx", "renamed.docx", "Revenue"),
+    ],
+)
+def test_convert_document_when_misnamed_then_bytes_decide_the_format(name: str, as_name: str, needle: str) -> None:
+    assert needle in convert_document(_fixture(name), as_name)
+
+
+@pytest.mark.usefixtures("docling_weights")
+def test_convert_document_when_pdf_is_misnamed_then_parses_as_pdf() -> None:
+    assert "Hello from PDF" in convert_document(_fixture("supported.pdf"), "renamed.docx")
+
+
+@pytest.mark.usefixtures("docling_weights")
+def test_convert_document_when_over_page_cap_then_reads_the_first_pages_and_says_so() -> None:
+    pdf = _text_pdf(["Page one", "Page two"])
+    assert "Page two" in convert_document(pdf, "two.pdf")
+    markdown = convert_document(pdf, "two.pdf", options=replace(parse_options(), max_pages=1))
+    assert "Page one" in markdown
+    assert "Page two" not in markdown
+    assert markdown.endswith("]")
 
 
 def test_convert_document_when_malformed_then_raises_typed_error() -> None:
-    with pytest.raises(MissingDocumentPartError) as exc:
+    with pytest.raises(MalformedDocumentError) as exc:
         convert_document(_fixture("malformed.docx"), "malformed.docx")
-    assert exc.value.part == "word/document.xml"
-    assert "missing a required part" in format_parse_failure(exc.value)
+    assert "malformed" in format_parse_failure(exc.value)
 
 
-def test_convert_document_when_encrypted_then_raises_typed_error() -> None:
+def test_convert_document_when_office_name_is_not_a_document_then_raises_malformed() -> None:
+    with pytest.raises(MalformedDocumentError):
+        convert_document(b"garbage", "bad.docx")
+
+
+@pytest.mark.parametrize("name", ["encrypted.odt", "encrypted.pdf", "encrypted.docx"])
+def test_convert_document_when_encrypted_then_raises_typed_error(name: str) -> None:
     with pytest.raises(EncryptedDocumentError):
-        convert_document(_fixture("encrypted.odt"), "encrypted.odt")
+        convert_document(_fixture(name), name)
     assert format_parse_failure(EncryptedDocumentError("document is encrypted")) == (
         "Document is encrypted or password-protected."
     )
@@ -101,20 +276,45 @@ def test_convert_document_when_encrypted_then_raises_typed_error() -> None:
 def test_convert_document_when_resource_limited_then_raises_typed_error() -> None:
     with pytest.raises(ResourceLimitedDocumentError) as exc:
         convert_document(_fixture("resource_limited.ods"), "resource_limited.ods")
-    assert exc.value.limit == "max_expansion"
+    assert exc.value.limit == "max_repeated_cells"
     assert "safety limit" in format_parse_failure(exc.value)
 
 
-def test_convert_document_when_scanned_pdf_then_raises_unsupported() -> None:
-    with pytest.raises(UnsupportedDocumentError) as exc:
-        convert_document(_fixture("scanned.pdf"), "scanned.pdf")
-    assert "ocr" in str(exc.value).lower()
-    assert "OCR" in format_parse_failure(exc.value)
+def test_convert_document_when_archive_declares_too_many_members_then_raises_resource_limited() -> None:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("[Content_Types].xml", "wordprocessingml")
+        for index in range(5_001):
+            archive.writestr(f"part{index}", b"")
+    with pytest.raises(ResourceLimitedDocumentError) as exc:
+        convert_document(buffer.getvalue(), "many.docx")
+    assert exc.value.limit == "max_member_count"
 
 
-def test_convert_document_when_csv_then_stays_unsupported_for_anydoc() -> None:
+@pytest.mark.usefixtures("docling_weights")
+@pytest.mark.parametrize("name", ["scanned.pdf", "scanned_text.pdf"])
+def test_convert_document_when_scanned_pdf_then_raises_scanned_not_unsupported(name: str) -> None:
+    with pytest.raises(ScannedDocumentError) as exc:
+        convert_document(_fixture(name), name)
+    assert not isinstance(exc.value, UnsupportedDocumentError)
+    assert format_parse_failure(exc.value) != format_parse_failure(UnsupportedDocumentError("x"))
+
+
+@pytest.mark.parametrize("name", ["legacy.doc", "legacy.xls", "sheet.csv", "notes.rtf"])
+def test_convert_document_when_legacy_or_text_format_then_raises_unsupported(name: str) -> None:
+    data = b"a,b\n1,2\n" if name.endswith(".csv") else LEGACY_OFFICE
     with pytest.raises(UnsupportedDocumentError):
-        convert_document(b"a,b\n1,2\n", "sheet.csv")
+        convert_document(data, name)
+
+
+@pytest.mark.parametrize("weights_dir", ["absent", ""])
+def test_convert_document_when_pdf_weights_are_missing_then_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, weights_dir: str
+) -> None:
+    # "absent" is no directory at all; "" is an existing directory without the layout model in it.
+    monkeypatch.setattr(get_settings(), "DOCLING_ARTIFACTS_PATH", str(tmp_path / weights_dir))
+    with pytest.raises(DocumentParseUnavailableError):
+        convert_document(_fixture("supported.pdf"), "supported.pdf")
 
 
 def test_extract_and_sidecar_when_supported_then_write_same_stem_utf8(tmp_path: Path) -> None:
@@ -138,7 +338,7 @@ def test_extract_when_encrypted_then_returns_none() -> None:
     assert extract_document_text(_fixture("encrypted.odt"), "secret.odt") is None
 
 
-def test_convert_document_when_too_large_then_rejects_before_anydoc(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_convert_document_when_too_large_then_rejects_before_docling(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("app.services.document_parser.service.MAX_INPUT_BYTES", 8)
     with pytest.raises(DocumentTooLargeError) as exc:
         convert_document(b"0123456789", "big.pdf")
@@ -151,17 +351,21 @@ def test_convert_document_isolated_when_supported_then_matches_in_process() -> N
     assert convert_document_isolated(data, "supported.xlsx") == convert_document(data, "supported.xlsx")
 
 
-def test_convert_document_isolated_when_scanned_pdf_then_preserves_unsupported_error() -> None:
-    # Given
-    data = _fixture("scanned.pdf")
+@pytest.mark.usefixtures("docling_weights")
+def test_convert_document_isolated_when_text_pdf_then_returns_its_text() -> None:
+    assert "Hello from PDF" in convert_document_isolated(_fixture("supported.pdf"), "supported.pdf")
 
-    # When
-    with pytest.raises(UnsupportedDocumentError) as exc:
-        convert_document_isolated(data, "scanned.pdf")
 
-    # Then
-    assert "ocr" in str(exc.value).lower()
-    assert "OCR" in format_parse_failure(exc.value)
+@pytest.mark.usefixtures("docling_weights")
+def test_convert_document_isolated_when_scanned_pdf_then_preserves_scanned_error() -> None:
+    with pytest.raises(ScannedDocumentError):
+        convert_document_isolated(_fixture("scanned.pdf"), "scanned.pdf")
+
+
+def test_convert_document_isolated_when_resource_limited_then_preserves_the_limit() -> None:
+    with pytest.raises(ResourceLimitedDocumentError) as exc:
+        convert_document_isolated(_fixture("resource_limited.ods"), "resource_limited.ods")
+    assert exc.value.limit == "max_repeated_cells"
 
 
 def test_convert_document_isolated_when_worker_hangs_then_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -206,10 +410,100 @@ def test_convert_document_isolated_when_slots_busy_then_times_out_waiting() -> N
         _CONVERT_PERMITS.release()
 
 
+def test_convert_document_isolated_when_ocr_lane_is_busy_then_the_parse_still_completes() -> None:
+    assert _OCR_PERMITS is not _CONVERT_PERMITS
+    assert _OCR_PERMITS.acquire(timeout=0)
+    try:
+        assert "Quarterly Report" in convert_document_isolated(_fixture("supported.docx"), "supported.docx")
+    finally:
+        _OCR_PERMITS.release()
+
+
+async def test_ocr_document_isolated_async_when_ocr_lane_is_busy_then_times_out_waiting() -> None:
+    assert _OCR_PERMITS.acquire(timeout=0)
+    try:
+        with pytest.raises(DocumentParseTimeoutError, match="parser slot"):
+            await ocr_document_isolated_async(_fixture("scanned_text.pdf"), "scanned_text.pdf", slot_wait_seconds=0.05)
+    finally:
+        _OCR_PERMITS.release()
+
+
+@pytest.mark.usefixtures("docling_weights")
+async def test_ocr_document_isolated_async_when_scanned_pdf_then_reads_its_text() -> None:
+    # The one real granite run: the child is killed at the OCR budget, so this wait only bounds a stuck parent.
+    budget = get_settings().DOCUMENT_OCR_TIMEOUT_SECONDS + 100
+    markdown = await asyncio.wait_for(
+        ocr_document_isolated_async(_fixture("scanned_text.pdf"), "scanned_text.pdf"), timeout=budget
+    )
+    assert "INVOICE 4821" in markdown
+
+
+async def test_ocr_document_isolated_async_when_every_page_is_blank_then_raises_unsupported_without_the_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The weights directory is empty: a run that got as far as granite would fail as unavailable instead.
+    monkeypatch.setattr(get_settings(), "DOCLING_ARTIFACTS_PATH", str(tmp_path))
+    with pytest.raises(UnsupportedDocumentError, match="No text could be recognized"):
+        await asyncio.wait_for(ocr_document_isolated_async(_fixture("scanned.pdf"), "scanned.pdf"), timeout=120)
+
+
+async def test_ocr_document_isolated_async_when_encrypted_then_raises_encrypted_without_the_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(get_settings(), "DOCLING_ARTIFACTS_PATH", str(tmp_path))
+    with pytest.raises(EncryptedDocumentError):
+        await asyncio.wait_for(ocr_document_isolated_async(_fixture("encrypted.pdf"), "encrypted.pdf"), timeout=120)
+
+
+def test_page_contrasts_when_blank_and_text_pages_then_only_the_blank_one_is_under_the_threshold() -> None:
+    assert page_contrasts(_fixture("scanned.pdf"), 3) == [pytest.approx(0.0)]
+    assert page_contrasts(_fixture("scanned_text.pdf"), 3)[0] >= BLANK_PAGE_STDDEV
+    # One line of ordinary text is far enough above the threshold that a sparse page is never mistaken for a blank one.
+    assert page_contrasts(_fixture("supported.pdf"), 3)[0] >= 2 * BLANK_PAGE_STDDEV
+    assert page_contrasts(_text_pdf(["", "Page two"]), 3)[0] < BLANK_PAGE_STDDEV
+
+
+def test_select_ocr_pages_when_every_page_has_content_then_keeps_the_original_bytes() -> None:
+    pdf = _text_pdf(["Page one", "Page two"])
+    pages = select_ocr_pages(pdf, 5)
+    assert (pages.data, pages.count, pages.total) == (pdf, 2, 2)
+
+
+def test_select_ocr_pages_when_every_page_is_blank_then_reads_none() -> None:
+    pages = select_ocr_pages(_fixture("scanned.pdf"), 3)
+    assert (pages.count, pages.total) == (0, 1)
+
+
+def test_select_ocr_pages_when_some_pages_are_blank_then_only_the_others_go_to_ocr() -> None:
+    pages = select_ocr_pages(_text_pdf(["", "Page two", "", "Page four"]), 4)
+    assert (pages.count, pages.total) == (2, 4)
+    assert len(page_contrasts(pages.data, 10)) == 2
+    assert all(contrast >= BLANK_PAGE_STDDEV for contrast in page_contrasts(pages.data, 10))
+
+
+def test_select_ocr_pages_when_a_blank_page_is_inside_the_cap_then_no_page_beyond_it_takes_its_place() -> None:
+    pdf = _text_pdf(["Page one", "", "Page three"])
+    pages = select_ocr_pages(pdf, 2)
+    assert (pages.count, pages.total) == (1, 3)
+    assert len(page_contrasts(pages.data, 10)) == 1
+
+
+def test_select_ocr_pages_when_the_pdf_cannot_be_opened_then_raises_a_typed_error() -> None:
+    with pytest.raises(EncryptedDocumentError):
+        select_ocr_pages(_fixture("encrypted.pdf"), 3)
+    with pytest.raises(MalformedDocumentError):
+        select_ocr_pages(b"%PDF-1.4 not a document", 3)
+
+
 def test_error_from_payload_when_invalid_json_then_typed_parse_error() -> None:
     error = _error_from_payload("{not json")
     assert isinstance(error, DocumentParseError)
     assert "unreadable error" in str(error)
+
+
+def test_error_from_payload_when_scanned_then_rebuilds_the_scanned_error() -> None:
+    payload = json.dumps({"type": "ScannedDocumentError", "message": "needs OCR"})
+    assert isinstance(_error_from_payload(payload), ScannedDocumentError)
 
 
 def test_convert_worker_when_parse_fails_then_writes_typed_payload(tmp_path: Path) -> None:
@@ -223,7 +517,7 @@ def test_convert_worker_when_parse_fails_then_writes_typed_payload(tmp_path: Pat
     # When
     process = mp.get_context("spawn").Process(
         target=convert_worker,
-        args=(str(src), "encrypted.odt", str(out), str(err), None),
+        args=(str(src), "encrypted.odt", str(out), str(err), WorkerRequest(parse_options(), TIMEOUT_SECONDS)),
         daemon=True,
     )
     process.start()
@@ -244,14 +538,66 @@ def test_convert_worker_when_parse_fails_then_writes_typed_payload(tmp_path: Pat
     assert isinstance(_error_from_payload(payload), EncryptedDocumentError)
 
 
+_CHILD_PROBE = """
+import json, os, resource, sys
+from app.services.document_parser.child_workers import WorkerRequest, _harden_child
+from app.services.document_parser.docling_adapter import ParseOptions
+
+options = ParseOptions(cpus=2, artifacts_path="", document_timeout_seconds=5.0, max_pages=1, max_file_bytes=1)
+_harden_child(WorkerRequest(options, 10.0), 8 * 1024**3)
+import torch
+
+print(json.dumps({
+    "threads": torch.get_num_threads(),
+    "affinity": len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
+    "cpu_limit": resource.getrlimit(resource.RLIMIT_CPU)[0],
+    "offline": [os.environ.get("HF_HUB_OFFLINE"), os.environ.get("TRANSFORMERS_OFFLINE")],
+}))
+"""
+
+
+def test_harden_child_when_cpu_cap_is_two_then_the_child_holds_to_two_cpus() -> None:
+    probe = subprocess.run(  # noqa: S603
+        [sys.executable, "-I", "-c", _CHILD_PROBE],
+        cwd=ENGINE,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    report = json.loads(probe.stdout.strip().splitlines()[-1])
+    assert report["threads"] == 2
+    assert report["offline"] == ["1", "1"]
+    # CPU time is summed over threads: 2 CPUs for a 10 s budget need at least 20 s of it, and far less than 10 CPUs' worth.
+    assert 2 * 10 <= report["cpu_limit"] < 10 * 10
+    if sys.platform == "linux":
+        assert report["affinity"] == min(2, len(os.sched_getaffinity(0)))
+    else:
+        assert report["affinity"] is None
+
+
+def test_api_process_import_does_not_load_docling_or_torch() -> None:
+    probe = (
+        "import app.main, sys\n"
+        "loaded = {'torch', 'docling', 'transformers'} & set(sys.modules)\n"
+        "sys.exit(f'loaded {sorted(loaded)}' if loaded else 0)\n"
+    )
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-I", "-c", probe], cwd=ENGINE, capture_output=True, text=True, timeout=120, check=False
+    )
+    assert done.returncode == 0, done.stderr[-500:]
+
+
 def test_max_input_budget_matches_read_document_ceiling() -> None:
     assert MAX_INPUT_BYTES == 50 * 1024 * 1024
 
 
-def test_pyproject_pins_published_firecrawl_anydoc() -> None:
-    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile"
-    assert "firecrawl-anydoc==0.2.5" in pyproject.read_text(encoding="utf-8")
-    dockerfile_text = dockerfile.read_text(encoding="utf-8")
-    assert "FROM python:3.15.2-slim-trixie AS production" in dockerfile_text
-    assert "python /app/scripts/verify_anydoc.py" in dockerfile_text
+def test_pyproject_drops_anydoc_and_pins_cpu_torch_for_linux() -> None:
+    pyproject = tomllib.loads((ENGINE / "pyproject.toml").read_text(encoding="utf-8"))
+    dependencies = [str(entry).lower() for entry in pyproject["project"]["dependencies"]]
+    assert not any("anydoc" in entry for entry in dependencies)
+    uv = pyproject["tool"]["uv"]
+    assert {"name": "pytorch-cpu", "url": "https://download.pytorch.org/whl/cpu", "explicit": True} in uv["index"]
+    for package in ("torch", "torchvision"):
+        assert uv["sources"][package] == [{"index": "pytorch-cpu", "marker": "sys_platform == 'linux'"}]
+    assert 'name = "firecrawl-anydoc"' not in (ENGINE / "uv.lock").read_text(encoding="utf-8")

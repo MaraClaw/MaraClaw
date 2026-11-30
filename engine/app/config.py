@@ -346,6 +346,18 @@ class Settings(BaseSettings):
     # Chrome processes HTML-to-PDF and slide rendering may run at once, shared by both. A render that cannot get one
     # within 30 s falls back to WeasyPrint (PDF) or the DOM conversion (PPTX).
     DOCUMENT_CHROME_MAX_CONCURRENCY: int = Field(default=2, ge=1, le=16)
+    # Inbound document parsing (docling). CPUs one parser child may use, parse and OCR alike: its torch/BLAS threads, its
+    # scheduler affinity where the platform has one, and its CPU-time limit (cpus x the child's wall-clock budget).
+    DOCUMENT_PARSER_CPUS: int = Field(default=4, ge=1, le=32)
+    # Directory holding the docling model weights (layout model, granite-docling). A parser child never downloads
+    # weights: a PDF parse or an OCR run without them fails closed as unavailable. Empty means not configured.
+    DOCLING_ARTIFACTS_PATH: str = ""
+    # Seconds the OCR child of one scanned PDF may run before it is killed. granite-docling takes about 15 minutes a page
+    # on 4 Linux CPUs, a blank page included, so this fits the default page cap with room to spare.
+    DOCUMENT_OCR_TIMEOUT_SECONDS: float = Field(default=3600.0, gt=0, le=7200, allow_inf_nan=False)
+    # Pages of a scanned PDF the OCR reads, counted from the first page; blank pages in that range are skipped without
+    # OCR. Later pages are not read and the text ends with a note saying so.
+    DOCUMENT_OCR_MAX_PAGES: int = Field(default=3, ge=1, le=100)
 
     # Process role
     PROCESS_ROLE: str = "all"
@@ -458,6 +470,14 @@ class Settings(BaseSettings):
     # How many agents the workspace mirror worker mirrors at once, never two of the same organization. Each in-flight
     # agent holds one transfer buffer, so this also bounds the mirror's memory.
     WORKSPACE_MIRROR_CONCURRENCY: int = Field(default=4, ge=1, le=32)
+    # The worker that OCRs scanned PDFs one job at a time and writes the markdown sidecar later: seconds between polls of
+    # an empty queue, the lease on a claimed job (renewed every 30 seconds while it runs), the claims one job gets before
+    # it is marked failed (a run takes minutes to an hour on CPU and a timeout counts, so 2 means one retry), and the days
+    # a settled job stays readable before it is purged.
+    DOCUMENT_OCR_POLL_SECONDS: float = Field(default=5.0, ge=1, le=60, allow_inf_nan=False)
+    DOCUMENT_OCR_LEASE_SECONDS: int = Field(default=180, ge=90, le=3600)
+    DOCUMENT_OCR_MAX_ATTEMPTS: int = Field(default=2, ge=1, le=20)
+    DOCUMENT_OCR_RETENTION_DAYS: int = Field(default=30, ge=1, le=365)
     # With the workspace mirror active, a worker keeps one recovery snapshot per agent in S3 of the OpenClaw state the
     # mirror does not cover (sessions, Knowledge, auth profiles, gateway token); a start on an empty host restores it.
     AGENT_STATE_SNAPSHOT_ENABLED: bool = True

@@ -2,7 +2,11 @@ from typing import Literal, NotRequired
 
 from typing_extensions import TypedDict
 
-type FilePreviewKind = Literal["markdown", "html", "text", "csv", "pdf", "xlsx", "docx", "pptx", "image", "binary"]
+from app.core.domain.documents import DocumentType
+
+type PreviewDocumentType = Literal[DocumentType.PDF, DocumentType.XLSX, DocumentType.DOCX, DocumentType.PPTX]
+type FilePreviewKind = Literal["markdown", "html", "text", "csv", "image", "binary"] | PreviewDocumentType
+type FileOcrStatus = Literal["queued"]
 
 
 class FilePreviewBase(TypedDict):
@@ -25,19 +29,19 @@ class CsvFilePreview(FilePreviewBase):
 
 
 class PdfFilePreview(FilePreviewBase):
-    kind: Literal["pdf"]
+    kind: Literal[DocumentType.PDF]
     url: str
 
 
 class SpreadsheetFilePreview(FilePreviewBase):
-    kind: Literal["xlsx"]
+    kind: Literal[DocumentType.XLSX]
     text: str
     sheets: NotRequired[list[dict[str, object]]]
     companion_path: NotRequired[str]
 
 
 class OfficeFilePreview(FilePreviewBase):
-    kind: Literal["docx", "pptx"]
+    kind: Literal[DocumentType.DOCX, DocumentType.PPTX]
     text: str
     companion_path: str | None
 
@@ -96,6 +100,7 @@ class FileUploadResponse(FilePathAcknowledgement):
     filename: str
     size: int
     extracted_text_path: str | None
+    ocr_status: FileOcrStatus | None
 
 
 class EnterpriseFileEntry(TypedDict):

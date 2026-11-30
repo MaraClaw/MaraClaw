@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, ConfigDict
 
 from app.api.multipart_body import MULTIPART_OVERHEAD_BYTES, MultipartBodyRoute
+from app.core.domain.documents import DocumentScope, DocumentType
 from app.core.permissions import check_agent_access
 from app.core.security import get_current_user
 from app.db.session import optional_connection_ctx
@@ -20,14 +21,15 @@ from app.services.document_parser import (
     MAX_INPUT_BYTES,
     OFFICE_EXTENSIONS,
     TEXT_EXTENSIONS,
-    convert_document_isolated,
     convert_document_isolated_async,
     decode_text_bytes,
+    document_type,
     format_parse_failure,
     needs_extraction,
     read_bytes_limited,
 )
-from app.services.document_parser.errors import DocumentParseError, DocumentTooLargeError
+from app.services.document_parser.errors import DocumentParseError, DocumentTooLargeError, ScannedDocumentError
+from app.services.document_sidecar import queue_ocr_for_scanned, sidecar_destination, sidecar_rel_options
 from app.services.openclaw_update_exclusion import guest_write_section
 from app.services.storage import get_storage_backend, guess_content_type, normalize_storage_key
 
@@ -71,42 +73,66 @@ def validate_upload_filename(filename: str) -> str:
     return filename
 
 
-def extract_text(content: bytes, filename: str, extension: str) -> str:
-    """Extract text from upload bytes. Ordinary text stays local; office files use anydoc."""
-    if extension in TEXT_EXTENSIONS:
-        return decode_text_bytes(content)
-
-    if not needs_extraction(filename):
-        return f"[Unsupported file format: {extension}]"
-
-    try:
-        extracted = convert_document_isolated(content, filename)
-    except DocumentParseError as exc:
-        return _upload_extract_failure(extension, exc)
-    if extracted:
-        return extracted
-    return _upload_extract_failure(extension, None)
-
-
-async def extract_text_async(content: bytes, filename: str, extension: str) -> str:
+async def extract_text_async(
+    content: bytes,
+    filename: str,
+    extension: str,
+    *,
+    agent_id: uuid.UUID | None = None,
+    workspace_path: str = "",
+) -> str:
+    """Extract text from upload bytes; ``workspace_path`` is where the original was stored for ``agent_id``."""
     if extension in TEXT_EXTENSIONS:
         return decode_text_bytes(content)
     if not needs_extraction(filename):
         return f"[Unsupported file format: {extension}]"
     try:
         extracted = await convert_document_isolated_async(content, filename)
+    except ScannedDocumentError:
+        return await _scanned_pdf_message(content, filename, agent_id, workspace_path)
     except DocumentParseError as exc:
-        return _upload_extract_failure(extension, exc)
-    return extracted or _upload_extract_failure(extension, None)
+        return _upload_extract_failure(filename, exc)
+    return extracted or _upload_extract_failure(filename, None)
 
 
-def _upload_extract_failure(extension: str, exc: DocumentParseError | None) -> str:
+async def _scanned_pdf_message(content: bytes, filename: str, agent_id: uuid.UUID | None, workspace_path: str) -> str:
+    """Queue the OCR of a stored scanned PDF and tell the model where its text will appear."""
+    if agent_id is None:
+        return (
+            "[PDF text extraction failed] This PDF has no text layer (scanned); "
+            "OCR is only available for files attached to an agent."
+        )
+    sidecar_rels = sidecar_rel_options(workspace_path, filename)
+    queued = await queue_ocr_for_scanned(
+        scope=DocumentScope.AGENT,
+        agent_id=agent_id,
+        tenant_id=None,
+        storage_key=normalize_storage_key(f"{agent_id}/{workspace_path}"),
+        sidecar_keys=[normalize_storage_key(f"{agent_id}/{rel}") for rel in sidecar_rels],
+        filename=filename,
+        content=content,
+    )
+    if not queued:
+        return (
+            "[PDF text extraction failed] This PDF has no text layer (scanned) "
+            "and its background OCR could not be queued. Try uploading it again later."
+        )
+    return (
+        "[Scanned PDF: it has no text layer, so no text is attached. OCR is running in the background and may take a "
+        f"while. The text will be saved as {sidecar_destination(sidecar_rels)}; read_document on the PDF returns it "
+        "once it exists.]"
+    )
+
+
+def _upload_extract_failure(filename: str, exc: DocumentParseError | None) -> str:
+    extension = Path(filename).suffix.lower()
     detail = format_parse_failure(exc) if exc is not None else f"Unsupported file format: {extension}"
-    if extension == ".pdf":
+    doc_type = document_type(filename)
+    if doc_type == DocumentType.PDF:
         return f"[PDF text extraction failed] {detail}" if exc is not None else "[PDF text extraction failed]"
-    if extension in {".docx", ".doc", ".docm"}:
+    if doc_type == DocumentType.DOCX:
         return f"[DOCX text extraction failed] {detail}" if exc is not None else "[DOCX text extraction failed]"
-    if extension in {".xlsx", ".xls", ".xlsm", ".xlsb"}:
+    if doc_type == DocumentType.XLSX:
         return f"[Excel text extraction failed] {detail}" if exc is not None else "[Excel text extraction failed]"
     if exc is not None:
         return f"[{detail}]"
@@ -139,6 +165,7 @@ async def upload_file(
 
     # Determine save directory
     workspace_path = ""
+    agent_uuid: uuid.UUID | None = None
     if agent_id:
         try:
             agent_uuid = uuid.UUID(agent_id)
@@ -175,11 +202,9 @@ async def upload_file(
         image_data_url = f"data:{mime};base64,{b64}"
         extracted = f"[Image file: {filename}; visual model analysis required]"
     elif ext in EXTRACTABLE:
-        extracted = await extract_text_async(content, filename, ext)
+        extracted = await extract_text_async(content, filename, ext, agent_id=agent_uuid, workspace_path=workspace_path)
     else:
-        extracted = (
-            f"[File saved. Text extraction is not supported for {ext}; the agent can use the read_document tool.]"
-        )
+        extracted = f"[File saved. Text extraction is not supported for {ext}.]"
 
     # Truncate if too long
     if len(extracted) > 6000:

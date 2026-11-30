@@ -44,7 +44,7 @@ def make_user(*, identity: IdentityRecord | None = None) -> UserRecord:
     )
 
 
-@pytest.mark.parametrize("suffix", ["docx", "pptx", "xls"])
+@pytest.mark.parametrize("suffix", ["docx", "pptx", "xlsx", "ods"])
 async def test_preview_cancel_reaches_owned_parser(monkeypatch, tmp_path, suffix):
     # Given
     user = UserRecord(id=uuid.uuid4(), tenant_id=uuid.uuid4())

@@ -1,0 +1,201 @@
+"""Idempotent OCR job enqueue in the caller's transaction and independently committed, leased settlement."""
+
+from collections.abc import AsyncGenerator, Callable, Mapping
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from typing import ClassVar, Final
+from uuid import uuid4
+
+from app.core.domain.documents import DocumentOcrState
+from app.dao.base import BaseDAO
+from app.db.connection import DbConnection
+from app.db.pool import get_pool
+from app.db.session import transaction
+from app.records.document_ocr_job import DocumentOcrJobRecord, NewDocumentOcrJob
+
+EXHAUSTED_BATCH: Final = 100
+
+
+@asynccontextmanager
+async def _job_transaction() -> AsyncGenerator[DbConnection]:
+    # Explicit db means transaction() owns this checkout, even inside a request.
+    async with get_pool().connection() as raw, transaction(DbConnection(raw)) as db:
+        yield db
+
+
+class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
+    table: ClassVar[str] = "document_ocr_jobs"
+    columns: ClassVar[tuple[str, ...]] = (
+        "id",
+        "scope",
+        "agent_id",
+        "tenant_id",
+        "storage_key",
+        "sidecar_keys",
+        "filename",
+        "content_sha256",
+        "size_bytes",
+        "state",
+        "attempts",
+        "available_at",
+        "claim_token",
+        "lease_expires_at",
+        "last_error",
+        "created_at",
+        "updated_at",
+        "settled_at",
+    )
+    record_factory: Callable[[Mapping[str, object]], DocumentOcrJobRecord] = DocumentOcrJobRecord.from_row
+    # A claim token changes on every reclaim, so the token alone fences a holder whose lease lapsed unclaimed.
+    _FENCE: ClassVar[str] = "id = %(id)s AND claim_token = %(claim_token)s AND state = 'running'"
+
+    async def enqueue(self, job: NewDocumentOcrJob) -> bool:
+        """Join the caller's transaction; False when the same original already has an active job."""
+        async with self.session() as db:
+            row = await db.fetchone(
+                """INSERT INTO document_ocr_jobs
+                   (id, scope, agent_id, tenant_id, storage_key, sidecar_keys, filename, content_sha256, size_bytes)
+                   VALUES (%(id)s, %(scope)s, %(agent_id)s, %(tenant_id)s, %(storage_key)s, %(sidecar_keys)s,
+                           %(filename)s, %(content_sha256)s, %(size_bytes)s)
+                   ON CONFLICT (storage_key, content_sha256) WHERE state IN ('pending', 'running') DO NOTHING
+                   RETURNING id""",
+                {
+                    "id": uuid4(),
+                    "scope": job.scope.value,
+                    "agent_id": job.agent_id,
+                    "tenant_id": job.tenant_id,
+                    "storage_key": job.storage_key,
+                    "sidecar_keys": list(job.sidecar_keys),
+                    "filename": job.filename,
+                    "content_sha256": job.content_sha256,
+                    "size_bytes": job.size_bytes,
+                },
+            )
+        return row is not None
+
+    async def latest_state(self, storage_key: str) -> DocumentOcrState | None:
+        async with self.session() as db:
+            state = await db.fetchval(
+                """SELECT state FROM document_ocr_jobs WHERE storage_key = %(storage_key)s
+                   ORDER BY created_at DESC, id DESC LIMIT 1""",
+                {"storage_key": storage_key},
+            )
+        return None if state is None else DocumentOcrState(state)
+
+    async def claim(self, *, lease_seconds: int, max_attempts: int, now: datetime) -> DocumentOcrJobRecord | None:
+        """Claim the oldest due job: a pending one, or a running one whose lease lapsed. Both count an attempt."""
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        params = {
+            "now": now,
+            "lease_until": now + timedelta(seconds=lease_seconds),
+            "max_attempts": max_attempts,
+            "batch": EXHAUSTED_BATCH,
+        }
+        async with _job_transaction() as db:
+            await db.execute(
+                """WITH exhausted AS (
+                       SELECT id FROM document_ocr_jobs
+                       WHERE attempts >= %(max_attempts)s
+                         AND (state = 'pending' OR (state = 'running' AND lease_expires_at <= %(now)s))
+                       ORDER BY available_at, id LIMIT %(batch)s FOR UPDATE SKIP LOCKED
+                   ) UPDATE document_ocr_jobs AS job
+                     SET state = 'failed', settled_at = %(now)s, updated_at = %(now)s,
+                         claim_token = NULL, lease_expires_at = NULL, last_error = 'attempt_limit'
+                     FROM exhausted WHERE job.id = exhausted.id""",
+                params,
+            )
+            row = await db.fetchone(
+                f"""WITH due AS (
+                        SELECT id FROM document_ocr_jobs
+                        WHERE attempts < %(max_attempts)s
+                          AND ((state = 'pending' AND available_at <= %(now)s)
+                               OR (state = 'running' AND lease_expires_at <= %(now)s))
+                        ORDER BY available_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+                    ) UPDATE document_ocr_jobs AS job
+                      SET state = 'running', claim_token = gen_random_uuid(), lease_expires_at = %(lease_until)s,
+                          attempts = job.attempts + 1, updated_at = %(now)s
+                      FROM due WHERE job.id = due.id RETURNING {self._select_list("job")}""",
+                params,
+            )
+        return None if row is None else self.record_factory(row)
+
+    async def renew_lease(self, claim: DocumentOcrJobRecord, *, lease_seconds: int, now: datetime) -> bool:
+        """Extend the lease; False once another worker reclaimed the job or its row is gone."""
+        async with _job_transaction() as db:
+            row = await db.fetchone(
+                f"""UPDATE document_ocr_jobs SET lease_expires_at = %(lease_until)s, updated_at = %(now)s
+                    WHERE {self._FENCE} RETURNING id""",
+                {
+                    "id": claim.id,
+                    "claim_token": claim.claim_token,
+                    "now": now,
+                    "lease_until": now + timedelta(seconds=lease_seconds),
+                },
+            )
+        return row is not None
+
+    async def mark_done(self, claim: DocumentOcrJobRecord, *, now: datetime) -> bool:
+        return await self._settle(claim, DocumentOcrState.DONE, error=None, now=now)
+
+    async def mark_empty(self, claim: DocumentOcrJobRecord, *, now: datetime) -> bool:
+        return await self._settle(claim, DocumentOcrState.EMPTY, error=None, now=now)
+
+    async def mark_superseded(self, claim: DocumentOcrJobRecord, *, now: datetime) -> bool:
+        return await self._settle(claim, DocumentOcrState.SUPERSEDED, error=None, now=now)
+
+    async def mark_failed(self, claim: DocumentOcrJobRecord, *, error: str, now: datetime) -> bool:
+        return await self._settle(claim, DocumentOcrState.FAILED, error=error, now=now)
+
+    async def retry(
+        self, claim: DocumentOcrJobRecord, *, error: str, available_at: datetime, max_attempts: int, now: datetime
+    ) -> bool:
+        """Return the job to pending after ``available_at``, or fail it once its attempts are spent."""
+        async with _job_transaction() as db:
+            row = await db.fetchone(
+                f"""UPDATE document_ocr_jobs
+                    SET state = CASE WHEN attempts >= %(max_attempts)s THEN 'failed' ELSE 'pending' END,
+                        settled_at = CASE WHEN attempts >= %(max_attempts)s THEN %(now)s ELSE NULL END,
+                        available_at = %(available_at)s, last_error = %(error)s, updated_at = %(now)s,
+                        claim_token = NULL, lease_expires_at = NULL
+                    WHERE {self._FENCE} RETURNING id""",
+                {
+                    "id": claim.id,
+                    "claim_token": claim.claim_token,
+                    "now": now,
+                    "available_at": available_at,
+                    "error": error,
+                    "max_attempts": max_attempts,
+                },
+            )
+        return row is not None
+
+    async def _settle(
+        self, claim: DocumentOcrJobRecord, state: DocumentOcrState, *, error: str | None, now: datetime
+    ) -> bool:
+        async with _job_transaction() as db:
+            row = await db.fetchone(
+                f"""UPDATE document_ocr_jobs SET state = %(state)s, settled_at = %(now)s, updated_at = %(now)s,
+                    claim_token = NULL, lease_expires_at = NULL, last_error = %(error)s
+                    WHERE {self._FENCE} RETURNING id""",
+                {"id": claim.id, "claim_token": claim.claim_token, "state": state.value, "now": now, "error": error},
+            )
+        return row is not None
+
+    async def purge_settled(self, *, older_than: datetime, limit: int) -> int:
+        if limit <= 0:
+            return 0
+        async with _job_transaction() as db:
+            rows = await db.fetchall(
+                """WITH expired AS (
+                       SELECT id FROM document_ocr_jobs
+                       WHERE settled_at < %(cutoff)s
+                       ORDER BY settled_at, id LIMIT %(limit)s FOR UPDATE SKIP LOCKED
+                   ) DELETE FROM document_ocr_jobs AS job USING expired
+                     WHERE job.id = expired.id RETURNING job.id""",
+                {"cutoff": older_than, "limit": limit},
+            )
+        return len(rows)
+
+
+document_ocr_job_dao = DocumentOcrJobDAO()

@@ -167,6 +167,10 @@ class Runtime:
                 PROGRESS_BUDGET_SECONDS as CHAT_HISTORY_RETENTION_BUDGET_SECONDS,
                 start_chat_history_retention_worker,
             )
+            from app.services.document_ocr_worker import (
+                PROGRESS_BUDGET_SECONDS as DOCUMENT_OCR_BUDGET_SECONDS,
+                start_document_ocr_worker,
+            )
             from app.services.gateway_report_relay import (
                 PROGRESS_BUDGET_SECONDS as GATEWAY_REPORT_RELAY_BUDGET_SECONDS,
                 start_gateway_report_relay,
@@ -264,6 +268,12 @@ class Runtime:
                 "chat_history_retention",
                 start_chat_history_retention_worker,
                 progress_budget_seconds=CHAT_HISTORY_RETENTION_BUDGET_SECONDS,
+                policy=restarts,
+            )
+            self.tasks.start_supervised(
+                "document_ocr",
+                start_document_ocr_worker,
+                progress_budget_seconds=DOCUMENT_OCR_BUDGET_SECONDS,
                 policy=restarts,
             )
             self.tasks.start_supervised(

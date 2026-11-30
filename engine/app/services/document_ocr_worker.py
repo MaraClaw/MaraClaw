@@ -1,0 +1,312 @@
+"""Leased OCR of scanned PDFs: one job at a time, markdown sidecar written beside the stored original."""
+
+import hashlib
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, nullcontext
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from functools import partial
+from time import monotonic
+from typing import Final, Literal
+
+import anyio.to_thread
+from anyio import CancelScope, create_task_group, sleep
+from botocore.exceptions import BotoCoreError, ClientError
+from fastapi import HTTPException
+from psycopg import Error as PsycopgError
+
+from app.config import get_settings
+from app.core.domain.documents import DocumentOcrState
+from app.core.logging import logger, new_trace_id
+from app.dao.document_ocr_job_dao import document_ocr_job_dao
+from app.db.errors import DbError
+from app.records.document_ocr_job import DocumentOcrJobRecord
+from app.runtime.tasks import capped_backoff, loop_progress
+from app.services.document_parser import (
+    MAX_INPUT_BYTES,
+    DocumentParseError,
+    DocumentParseTimeoutError,
+    DocumentParseUnavailableError,
+    DocumentTooLargeError,
+    EncryptedDocumentError,
+    MalformedDocumentError,
+    MissingDocumentPartError,
+    ResourceLimitedDocumentError,
+    UnsupportedDocumentError,
+    ocr_document_isolated_async,
+)
+from app.services.openclaw_update_exclusion import guest_write_section
+from app.services.openclaw_update_gate import OpenClawUpdateGateError
+from app.services.storage import get_storage_backend
+from app.services.storage_runtime.base import StorageBackend, StorageReadLimitExceededError
+from app.services.storage_runtime.quota_errors import StorageQuotaError
+
+RENEW_SECONDS: Final = 30
+# Readiness fails when no pass finished this long. A job runs exempt, so the longest silence is the poll sleep
+# (at most 60 seconds) plus one claim and one settlement.
+PROGRESS_BUDGET_SECONDS: Final = 300.0
+# Retry delay by attempts used, for causes that clear in seconds or minutes (an upgrade cutover, busy storage, a database
+# blip). An OCR timeout spent a whole run (up to an hour on CPU) and its cause, a loaded host or a heavy document, is still
+# there after a minute: it waits at least TIMEOUT_RETRY_SECONDS, and jobs queued meanwhile get the worker first.
+RETRY_SECONDS: Final = (60, 240, 960, 3600)
+TIMEOUT_RETRY_SECONDS: Final = 900
+PURGE_LIMIT: Final = 500
+PURGE_INTERVAL_SECONDS: Final = 60
+DB_RETRY_BASE_SECONDS: Final = 1.0
+DB_RETRY_CAP_SECONDS: Final = 30.0
+SETTLE_ATTEMPTS: Final = 3
+SIDECAR_CONTENT_TYPE: Final = "text/plain; charset=utf-8"
+UNEXPECTED: Final = "unexpected"
+# Gate and storage refusals that clear by themselves: 409 upgrade running, 423 transfer cleanup, 503/507 storage.
+_RETRYABLE_STATUSES: Final = frozenset({409, 423, 503, 507})
+
+type Outcome = Literal[DocumentOcrState.DONE, DocumentOcrState.EMPTY, DocumentOcrState.SUPERSEDED]
+
+
+@dataclass(frozen=True, slots=True)
+class _Failure:
+    error: str
+    retry: bool
+    timed_out: bool = False
+
+
+class _LeaseLostError(Exception):
+    """Another worker reclaimed the job, or its row is gone."""
+
+
+def _failure(exc: Exception) -> _Failure:
+    match exc:
+        case DocumentTooLargeError() | StorageReadLimitExceededError():
+            return _Failure("too_large", retry=False)
+        case EncryptedDocumentError():
+            return _Failure("encrypted", retry=False)
+        case ResourceLimitedDocumentError():
+            return _Failure("resource_limited", retry=False)
+        case MalformedDocumentError() | MissingDocumentPartError():
+            return _Failure("malformed", retry=False)
+        case DocumentParseTimeoutError():
+            return _Failure("timeout", retry=True, timed_out=True)
+        case DocumentParseUnavailableError():
+            return _Failure("unavailable", retry=True)
+        case OpenClawUpdateGateError():
+            return _Failure(exc.code, retry=True)
+        case StorageQuotaError():
+            return _Failure(exc.code, retry=exc.status_code in _RETRYABLE_STATUSES)
+        case HTTPException() if exc.status_code in _RETRYABLE_STATUSES:
+            return _Failure(f"http_{exc.status_code}", retry=True)
+        case TimeoutError():
+            return _Failure("timeout", retry=True)
+        case DbError() | PsycopgError() | OSError() | BotoCoreError() | ClientError():
+            return _Failure(type(exc).__name__, retry=True)
+        case DocumentParseError():
+            return _Failure("parse_failed", retry=False)
+        case _:
+            return _Failure(UNEXPECTED, retry=False)
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+async def _read_original(storage: StorageBackend, claim: DocumentOcrJobRecord) -> bytes | None:
+    """The stored original, or None once it is gone or no longer the bytes this job was queued for."""
+    try:
+        data = await storage.read_bytes_bounded(claim.storage_key, MAX_INPUT_BYTES)
+    except FileNotFoundError:
+        return None
+    if await anyio.to_thread.run_sync(_sha256_hex, data) != claim.content_sha256:
+        return None
+    return data
+
+
+def _write_section(claim: DocumentOcrJobRecord) -> AbstractAsyncContextManager[None]:
+    return guest_write_section(claim.agent_id) if claim.agent_id is not None else nullcontext()
+
+
+async def _ocr_and_publish(claim: DocumentOcrJobRecord) -> Outcome:
+    storage = get_storage_backend()
+    original = await _read_original(storage, claim)
+    if original is None:
+        return DocumentOcrState.SUPERSEDED
+    try:
+        markdown = await ocr_document_isolated_async(original, claim.filename)
+    except UnsupportedDocumentError:
+        return DocumentOcrState.EMPTY
+    del original
+    if not markdown.strip():
+        return DocumentOcrState.EMPTY
+    # Minutes may have passed: a sidecar of replaced bytes would occupy the name the new original's job needs.
+    if await _read_original(storage, claim) is None:
+        return DocumentOcrState.SUPERSEDED
+    payload = markdown.encode("utf-8")
+    async with _write_section(claim):
+        settings = get_settings()
+        if not await document_ocr_job_dao.renew_lease(
+            claim, lease_seconds=settings.DOCUMENT_OCR_LEASE_SECONDS, now=datetime.now(UTC)
+        ):
+            raise _LeaseLostError
+        for key in claim.sidecar_keys:
+            if (await storage.create_bytes_if_absent(key, payload, content_type=SIDECAR_CONTENT_TYPE)).ok:
+                logger.info("[DocumentOcr] Sidecar written job_id={} chars={}", claim.id, len(markdown))
+                return DocumentOcrState.DONE
+    logger.info("[DocumentOcr] Every sidecar name is taken; nothing written job_id={}", claim.id)
+    return DocumentOcrState.DONE
+
+
+async def _under_lease[Result](claim: DocumentOcrJobRecord, work: Callable[[], Awaitable[Result]]) -> Result:
+    """Run ``work`` while renewing the lease; cancel it and raise ``_LeaseLostError`` if another worker took the job."""
+    lease_seconds = get_settings().DOCUMENT_OCR_LEASE_SECONDS
+    lost: bool = False
+
+    async def keep_alive(scope: CancelScope) -> None:
+        nonlocal lost
+        while True:
+            await sleep(RENEW_SECONDS)
+            try:
+                renewed = await document_ocr_job_dao.renew_lease(
+                    claim, lease_seconds=lease_seconds, now=datetime.now(UTC)
+                )
+            except (DbError, PsycopgError, OSError) as exc:
+                logger.warning(
+                    "[DocumentOcr] Lease renewal failed; will retry job_id={}: {}", claim.id, type(exc).__name__
+                )
+                continue
+            if not renewed:
+                lost = True
+                scope.cancel()
+                return
+
+    results: list[Result] = []
+    failures: list[Exception] = []
+    async with create_task_group() as group:
+        group.start_soon(keep_alive, group.cancel_scope)
+        try:
+            results.append(await work())
+        except Exception as error:
+            failures.append(error)
+        finally:
+            group.cancel_scope.cancel()
+    if lost:
+        raise _LeaseLostError
+    if failures:
+        raise failures[0]
+    return results[0]
+
+
+async def _apply(claim: DocumentOcrJobRecord, settlement: Outcome | _Failure, *, max_attempts: int) -> bool:
+    now = datetime.now(UTC)
+    match settlement:
+        case DocumentOcrState.DONE:
+            return await document_ocr_job_dao.mark_done(claim, now=now)
+        case DocumentOcrState.EMPTY:
+            return await document_ocr_job_dao.mark_empty(claim, now=now)
+        case DocumentOcrState.SUPERSEDED:
+            return await document_ocr_job_dao.mark_superseded(claim, now=now)
+        case _Failure(error=error, retry=True, timed_out=timed_out):
+            delay = RETRY_SECONDS[min(claim.attempts, len(RETRY_SECONDS)) - 1]
+            if timed_out:
+                delay = max(delay, TIMEOUT_RETRY_SECONDS)
+            return await document_ocr_job_dao.retry(
+                claim,
+                error=error,
+                available_at=now + timedelta(seconds=delay),
+                max_attempts=max_attempts,
+                now=now,
+            )
+        case _Failure(error=error):
+            return await document_ocr_job_dao.mark_failed(claim, error=error, now=now)
+
+
+async def _settle(claim: DocumentOcrJobRecord, settlement: Outcome | _Failure) -> None:
+    """Commit the settlement; a database error is retried a few times, then left to lease recovery (the job reruns)."""
+    max_attempts = get_settings().DOCUMENT_OCR_MAX_ATTEMPTS
+    for attempt in range(SETTLE_ATTEMPTS):
+        try:
+            settled = await _apply(claim, settlement, max_attempts=max_attempts)
+        except (DbError, PsycopgError, OSError) as exc:
+            logger.warning(
+                "[DocumentOcr] Settlement failed job_id={} attempt={}: {}", claim.id, attempt + 1, type(exc).__name__
+            )
+            if attempt + 1 < SETTLE_ATTEMPTS:
+                await sleep(
+                    capped_backoff(attempt, base_seconds=DB_RETRY_BASE_SECONDS, cap_seconds=DB_RETRY_CAP_SECONDS)
+                )
+            continue
+        if not settled:
+            logger.warning("[DocumentOcr] Settlement fenced out job_id={}; another worker owns the job", claim.id)
+        return
+    logger.warning("[DocumentOcr] Settlement left to lease recovery job_id={}", claim.id)
+
+
+async def _run(claim: DocumentOcrJobRecord) -> None:
+    settlement: Outcome | _Failure
+    try:
+        settlement = await _under_lease(claim, partial(_ocr_and_publish, claim))
+    except _LeaseLostError:
+        logger.warning("[DocumentOcr] Lease lost job_id={}; leaving the job to its new owner", claim.id)
+        return
+    except Exception as exc:
+        settlement = _failure(exc)
+        if settlement.error == UNEXPECTED:
+            logger.exception("[DocumentOcr] Unexpected failure job_id={}", claim.id)
+        else:
+            logger.warning(
+                "[DocumentOcr] Failed job_id={} attempt={} error={} retry={}",
+                claim.id,
+                claim.attempts,
+                settlement.error,
+                settlement.retry,
+            )
+    else:
+        logger.info("[DocumentOcr] Finished job_id={} scope={} outcome={}", claim.id, claim.scope, settlement)
+    await _settle(claim, settlement)
+
+
+async def start_document_ocr_worker() -> None:
+    """Claim and run one job per pass; beat after every finished pass, idle ones included.
+
+    A job runs exempt (it has its own lease), so its minutes are not staleness. Database errors from the purge
+    and the claim start no OCR and are retried in place with capped backoff, never beating; a purge failure
+    never blocks claiming. Everything else lives in the job row, so an interrupted pass is recovered by its lease.
+    """
+    progress = loop_progress()
+    next_purge = 0.0
+    purge_failures = claim_failures = 0
+    while True:
+        new_trace_id()
+        settings = get_settings()
+        now = datetime.now(UTC)
+        if monotonic() >= next_purge:
+            try:
+                await document_ocr_job_dao.purge_settled(
+                    older_than=now - timedelta(days=settings.DOCUMENT_OCR_RETENTION_DAYS), limit=PURGE_LIMIT
+                )
+            except (DbError, PsycopgError, OSError) as exc:
+                logger.warning("[DocumentOcr] Purge failed; will retry: {}", type(exc).__name__)
+                next_purge = monotonic() + capped_backoff(
+                    purge_failures, base_seconds=DB_RETRY_BASE_SECONDS, cap_seconds=DB_RETRY_CAP_SECONDS
+                )
+                purge_failures += 1
+            else:
+                next_purge = monotonic() + PURGE_INTERVAL_SECONDS
+                purge_failures = 0
+        try:
+            claim = await document_ocr_job_dao.claim(
+                lease_seconds=settings.DOCUMENT_OCR_LEASE_SECONDS,
+                max_attempts=settings.DOCUMENT_OCR_MAX_ATTEMPTS,
+                now=now,
+            )
+        except (DbError, PsycopgError, OSError) as exc:
+            logger.warning("[DocumentOcr] Claim failed; will retry: {}", type(exc).__name__)
+            await sleep(
+                capped_backoff(claim_failures, base_seconds=DB_RETRY_BASE_SECONDS, cap_seconds=DB_RETRY_CAP_SECONDS)
+            )
+            claim_failures += 1
+            continue
+        claim_failures = 0
+        if claim is not None:
+            with progress.exempt(restart_on_error=False):
+                await _run(claim)
+        progress.beat()
+        if claim is None:
+            await sleep(settings.DOCUMENT_OCR_POLL_SECONDS)

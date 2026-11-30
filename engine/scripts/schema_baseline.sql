@@ -2479,6 +2479,49 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_broadcas
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_broadcast_emails_tenant ON broadcast_emails (tenant_id)$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_broadcast_emails_scope ON broadcast_emails (tenant_id, broadcast_id)$ddl$);
 
+-- Off-request OCR of scanned PDFs: the worker role claims one job under a lease, OCRs the stored original and writes
+-- the markdown sidecar beside it. storage_key and sidecar_keys are storage keys, never bytes; the enqueuer orders the
+-- candidate sidecar keys. An agent job carries agent_id only and an enterprise job tenant_id only.
+CREATE TABLE IF NOT EXISTS document_ocr_jobs (
+    id UUID PRIMARY KEY,
+    scope TEXT NOT NULL CHECK (scope IN ('agent', 'enterprise')),
+    agent_id UUID REFERENCES agents(id) ON DELETE CASCADE,
+    tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+    storage_key TEXT NOT NULL,
+    sidecar_keys TEXT[] NOT NULL CHECK (cardinality(sidecar_keys) >= 1),
+    filename TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
+    size_bytes BIGINT NOT NULL CHECK (size_bytes >= 0),
+    state TEXT NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'running', 'done', 'empty', 'superseded', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    available_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+    claim_token UUID,
+    lease_expires_at TIMESTAMP WITH TIME ZONE,
+    last_error TEXT,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+    settled_at TIMESTAMP WITH TIME ZONE,
+    CHECK ((scope = 'agent') = (agent_id IS NOT NULL)),
+    CHECK ((scope = 'enterprise') = (tenant_id IS NOT NULL)),
+    CHECK ((claim_token IS NULL) = (lease_expires_at IS NULL)),
+    CHECK ((state = 'running') = (claim_token IS NOT NULL)),
+    CHECK ((state IN ('pending', 'running')) = (settled_at IS NULL))
+);
+-- One active job per original: an enqueue of the same bytes under the same key is a no-op while it is pending or running.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_document_ocr_jobs_active
+    ON document_ocr_jobs (storage_key, content_sha256) WHERE state IN ('pending', 'running')$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_due
+    ON document_ocr_jobs (available_at, id) WHERE state = 'pending'$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_lease
+    ON document_ocr_jobs (lease_expires_at, id) WHERE state = 'running'$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_latest
+    ON document_ocr_jobs (storage_key, created_at DESC, id DESC)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_settled
+    ON document_ocr_jobs (settled_at, id) WHERE settled_at IS NOT NULL$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_agent ON document_ocr_jobs (agent_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_tenant ON document_ocr_jobs (tenant_id)$ddl$);
+
 CREATE TABLE IF NOT EXISTS broadcast_submissions (
     id UUID PRIMARY KEY,
     tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
