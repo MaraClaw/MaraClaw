@@ -67,6 +67,9 @@ class ParseOptions:
     document_timeout_seconds: float
     max_pages: int
     max_file_bytes: int
+    # A PDF of at least this many pages that is nothing but text is read from pdfium alone (`plain_text_pdf`); 0 turns
+    # that off, which is what a caller that builds options by hand gets. `parse_options` fills it from the settings.
+    plain_text_pdf_min_pages: int = 0
 
 
 class _RepeatLimitError(Exception):
@@ -99,6 +102,12 @@ def _refuse_repeat_overflow(limit: int) -> Generator[None]:
 
 def convert_to_markdown(data: bytes, kind: DocumentType, options: ParseOptions) -> str:
     """Convert one sniffed document to raw Markdown. Raises a typed `DocumentParseError`."""
+    if kind == DocumentType.PDF:
+        # Imported here because `plain_text_pdf` reads `_finish_pdf` from this module.
+        from app.services.document_parser.plain_text_pdf import plain_text_markdown
+
+        if (markdown := plain_text_markdown(data, options)) is not None:
+            return markdown
     try:
         return _convert(data, kind, options)
     except DocumentParseError:

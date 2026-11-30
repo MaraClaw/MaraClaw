@@ -266,6 +266,7 @@ def parse_options(kill_budget_seconds: float = TIMEOUT_SECONDS, *, max_pages: in
         document_timeout_seconds=max(kill_budget_seconds - _DOCUMENT_TIMEOUT_MARGIN_SECONDS, kill_budget_seconds / 2),
         max_pages=max_pages,
         max_file_bytes=MAX_INPUT_BYTES,
+        plain_text_pdf_min_pages=settings.DOCUMENT_PARSER_PLAIN_TEXT_PDF_MIN_PAGES,
     )
 
 

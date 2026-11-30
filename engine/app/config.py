@@ -349,6 +349,11 @@ class Settings(BaseSettings):
     # Inbound document parsing (docling). CPUs one parser child may use, parse and OCR alike: its torch/BLAS threads, its
     # scheduler affinity where the platform has one, and its CPU-time limit (cpus x the child's wall-clock budget).
     DOCUMENT_PARSER_CPUS: int = Field(default=4, ge=1, le=32)
+    # A PDF of at least this many pages whose every page holds text objects and nothing else (no image, rule, shading or
+    # form object) is read straight from pdfium in milliseconds, without docling's layout model: that costs about 1.3 s a
+    # page on 4 CPUs, so 20 pages already outrun the 30 s parse limit. It loses headings, columns and tables; every other
+    # PDF keeps the full docling parse. 0 turns the fast path off.
+    DOCUMENT_PARSER_PLAIN_TEXT_PDF_MIN_PAGES: int = Field(default=20, ge=0, le=10000)
     # Directory holding the docling model weights (layout model, granite-docling). A parser child never downloads
     # weights: a PDF parse or an OCR run without them fails closed as unavailable. Empty means not configured.
     DOCLING_ARTIFACTS_PATH: str = ""

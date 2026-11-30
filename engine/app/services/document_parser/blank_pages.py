@@ -1,13 +1,14 @@
 """Pick the pages of a scanned PDF worth OCR: granite-docling spends as long on a blank page as on a full one.
 
 Only the OCR child runs this, before the model is loaded. pypdfium2 comes with docling (`docling-slim[standard]`) and
-ships no type information, so the few calls made here go through the protocols below.
+ships no type information, so the few calls made here go through the protocols below, which `plain_text_pdf` shares.
 """
 
 from __future__ import annotations
 
 import importlib
 import io
+from collections.abc import Iterator
 from dataclasses import dataclass
 from types import TracebackType
 from typing import TYPE_CHECKING, BinaryIO, Final, Protocol, Self, cast
@@ -32,13 +33,26 @@ class _Bitmap(Protocol):
     def to_pil(self) -> Image.Image: ...
 
 
-class _Page(Protocol):
+class _PageObject(Protocol):
+    @property
+    def type(self) -> int: ...
+
+
+class _TextPage(Protocol):
+    def get_text_range(self) -> str: ...
+
+
+class Page(Protocol):
     def get_size(self) -> tuple[float, float]: ...
 
     def render(self, *, scale: float, grayscale: bool) -> _Bitmap: ...
 
+    def get_objects(self, *, max_depth: int) -> Iterator[_PageObject]: ...
 
-class _Document(Protocol):
+    def get_textpage(self) -> _TextPage: ...
+
+
+class Document(Protocol):
     def __enter__(self) -> Self: ...
 
     def __exit__(
@@ -47,26 +61,26 @@ class _Document(Protocol):
 
     def __len__(self) -> int: ...
 
-    def __getitem__(self, index: int) -> _Page: ...
+    def __getitem__(self, index: int) -> Page: ...
 
-    def import_pages(self, pdf: _Document, pages: list[int]) -> None: ...
+    def import_pages(self, pdf: Document, pages: list[int]) -> None: ...
 
     def save(self, dest: BinaryIO) -> None: ...
 
 
 class _DocumentClass(Protocol):
-    def __call__(self, data: bytes) -> _Document: ...
+    def __call__(self, data: bytes) -> Document: ...
 
-    def new(self) -> _Document: ...
+    def new(self) -> Document: ...
 
 
-class _Pdfium(Protocol):
+class Pdfium(Protocol):
     PdfDocument: _DocumentClass
     PdfiumError: type[Exception]
 
 
-def _pdfium() -> _Pdfium:
-    return cast("_Pdfium", importlib.import_module("pypdfium2"))
+def load_pdfium() -> Pdfium:
+    return cast("Pdfium", importlib.import_module("pypdfium2"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,15 +111,15 @@ def select_ocr_pages(data: bytes, max_pages: int) -> OcrPages:
         keep = [index for index in range(looked_at) if _contrast(document[index]) >= BLANK_PAGE_STDDEV]
         if len(keep) in (0, looked_at):
             return OcrPages(data, len(keep), total)
-        with _pdfium().PdfDocument.new() as subset:
+        with load_pdfium().PdfDocument.new() as subset:
             subset.import_pages(document, keep)
             buffer = io.BytesIO()
             subset.save(buffer)
     return OcrPages(buffer.getvalue(), len(keep), total)
 
 
-def _open(data: bytes) -> _Document:
-    pdfium = _pdfium()
+def _open(data: bytes) -> Document:
+    pdfium = load_pdfium()
     try:
         return pdfium.PdfDocument(data)
     except pdfium.PdfiumError as exc:
@@ -115,7 +129,7 @@ def _open(data: bytes) -> _Document:
         raise MalformedDocumentError("Document could not be converted.") from exc
 
 
-def _contrast(page: _Page) -> float:
+def _contrast(page: Page) -> float:
     from PIL import ImageStat
 
     width, height = page.get_size()
