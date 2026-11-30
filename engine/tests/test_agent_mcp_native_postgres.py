@@ -9,20 +9,25 @@ from agent_mcp_fixtures import MCPHarness, client, mcp, mcp_db
 from app.services.agent_manager import agent_manager
 from app.services.agent_mcp_sync import restore_existing_guest
 from app.services.agent_setup_lock import setup_workspace_lock
+from guest_config_fakes import BlockingCalls, blocking
 from test_agent_mcp_postgres import _SERVERS
 
-__all__ = ["client", "mcp", "mcp_db"]
+__all__ = ["blocking", "client", "mcp", "mcp_db"]
 
 
-async def test_native_guest_cli_reads_database_restored_config(mcp: MCPHarness, client: httpx.AsyncClient):
+async def test_native_guest_cli_reads_database_restored_config(
+    mcp: MCPHarness, client: httpx.AsyncClient, blocking: BlockingCalls
+):
     image = os.environ.get("MCP_TEST_NATIVE_IMAGE", "")
     if not image:
         pytest.skip("MCP_TEST_NATIVE_IMAGE required for isolated native OpenClaw CLI QA")
     mcp.path.unlink()
     for payload in _SERVERS:
         assert (await client.post(mcp.url, json=payload)).status_code == 201
+    blocking.reset()
     async with setup_workspace_lock(mcp.path.parent):
         await restore_existing_guest(agent_manager, mcp.agent)
+    blocking.assert_off_the_loop()
     script = """
 import fs from 'node:fs';
 import assert from 'node:assert/strict';

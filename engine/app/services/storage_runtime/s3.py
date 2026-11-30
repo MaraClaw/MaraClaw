@@ -28,7 +28,13 @@ from app.services.storage_runtime.base import (
     walk_order,
 )
 from app.services.storage_runtime.disposition import content_disposition
-from app.services.storage_runtime.s3_batch import copied_result, copy_conflict, delete_verdicts, quoted_etag
+from app.services.storage_runtime.s3_batch import (
+    copied_result,
+    copy_conflict,
+    delete_verdicts,
+    error_codes,
+    quoted_etag,
+)
 from app.services.storage_runtime.s3_connection import (
     S3CopySource,
     S3GetArguments,
@@ -253,6 +259,7 @@ class S3StorageBackend(S3CreateBackend):
         client = self._client_or_raise()
         prefix = self._object_key(key).rstrip("/") + "/"
         failed = 0
+        codes: frozenset[str] = frozenset()
         async for page in self._list_pages({"Bucket": self.bucket, "Prefix": prefix}):
             objects: list[S3ObjectIdentity] = []
             for item in mapping_items(page.get("Contents")):
@@ -265,8 +272,9 @@ class S3StorageBackend(S3CreateBackend):
                 partial(client.delete_objects, Bucket=self.bucket, Delete={"Objects": objects})
             )
             failed += len(mapping_items(response.get("Errors")))
+            codes |= error_codes(response)
         if failed:
-            raise StorageDeleteFailedError(key, failed)
+            raise StorageDeleteFailedError(key, failed, codes)
 
     @override
     async def delete_batch_if_match(self, versions: Sequence[StorageVersion]) -> dict[str, ConditionalWriteResult]:
@@ -278,6 +286,7 @@ class S3StorageBackend(S3CreateBackend):
         client = self._client_or_raise()
         results: dict[str, ConditionalWriteResult] = {}
         unconfirmed: list[str] = []
+        codes: frozenset[str] = frozenset()
         for chunk in batched(versions, BATCH_KEY_LIMIT, strict=False):
             sendable = {self._object_key(version.key): version for version in chunk if version.etag}
             results.update(
@@ -292,6 +301,7 @@ class S3StorageBackend(S3CreateBackend):
                 partial(client.delete_objects, Bucket=self.bucket, Delete={"Objects": objects})
             )
             verdicts = delete_verdicts(response, sendable)
+            codes |= verdicts.failure_codes
             for object_key, version in sendable.items():
                 if object_key in verdicts.deleted:
                     results[version.key] = deleted_result(version.key)
@@ -302,7 +312,7 @@ class S3StorageBackend(S3CreateBackend):
                 else:
                     unconfirmed.append(version.key)
         if unconfirmed:
-            raise StorageDeleteFailedError(unconfirmed[0], len(unconfirmed))
+            raise StorageDeleteFailedError(unconfirmed[0], len(unconfirmed), codes)
         return results
 
     @override

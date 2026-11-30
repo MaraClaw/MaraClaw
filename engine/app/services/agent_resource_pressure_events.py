@@ -15,7 +15,8 @@ backoff, which starts over once a child lived long enough to count as healthy.
 Isolation. The reader never beats the loop's progress budget and never raises, so a slow, failing or absent reader
 cannot make the worker unready or delay sampling. A handler runs between pipe reads and uses short DAO sessions, so no
 database connection is held while waiting on the pipe, and a failing handler is logged (error type and agent id only)
-without ending the stream. Malformed lines are skipped.
+without ending the stream. Malformed lines are skipped. The handler's one Docker inspection takes a background slot of
+the Docker lane (the reader's own child never does); a refused inspection is a missing one, so the kill is still stored.
 
 Correlation with the per-pass check. Docker emits ``oom`` for a kill of any process in the guest's cgroup, so this reader
 also records child-process kills of a running guest. ``State.OOMKilled`` stays set while that guest keeps running and
@@ -38,7 +39,7 @@ from typing import Final
 from uuid import UUID
 
 import anyio
-from anyio import BrokenResourceError, ClosedResourceError, EndOfStream, open_process, sleep, to_thread
+from anyio import BrokenResourceError, ClosedResourceError, EndOfStream, open_process, sleep
 from anyio.abc import ByteReceiveStream, Process
 from pywhales import DockerClient
 
@@ -50,6 +51,7 @@ from app.dao.agent_resource_pressure_episode_dao import agent_resource_pressure_
 from app.runtime.tasks import capped_backoff
 from app.services.agent_manager import agent_manager
 from app.services.agent_resource_pressure_docker import DOCKER_TIMEOUT_SECONDS, GuestInspection, inspect_guests
+from app.services.docker_capacity import DockerBusyError, DockerPriority, run_docker
 from app.services.guest_identity import AGENT_LABEL
 from app.services.organization_plans import plan_for, tier_for_tenant
 
@@ -115,21 +117,30 @@ def parse_oom_event(line: str) -> OomEvent | None:
 
 
 async def _inspect(container_id: str) -> GuestInspection | None:
-    """The guest as Docker reports it now; ``None`` when Docker cannot answer or no longer knows the container."""
+    """The guest as Docker reports it now; ``None`` when Docker cannot answer, is busy or no longer knows the container."""
     client = agent_manager.reacquire_docker_client()
     if client is None:
         return None
-    found = await to_thread.run_sync(
-        inspect_guests, client, [container_id], DOCKER_TIMEOUT_SECONDS, abandon_on_cancel=True
-    )
+    try:
+        found = await run_docker(
+            inspect_guests,
+            client,
+            [container_id],
+            DOCKER_TIMEOUT_SECONDS,
+            priority=DockerPriority.BACKGROUND,
+            abandon_on_cancel=True,
+        )
+    except DockerBusyError:
+        return None
     return None if found is None else found.get(container_id)
 
 
 async def record_oom_event(event: OomEvent) -> None:
     """Store the kill when its agent exists, is not a system agent and belongs to an organization.
 
-    The row carries the guest's applied memory limit like the per-pass rows do; when Docker cannot say (it is down, or
-    the guest is already gone) the tier's limit stands in, and a guest without a memory limit is not recorded.
+    The row carries the guest's applied memory limit like the per-pass rows do; when Docker cannot say (it is down, its
+    lane is busy, or the guest is already gone) the tier's limit stands in, and a guest without a memory limit is not
+    recorded.
     """
     agent = await agent_dao.get(event.agent_id)
     if agent is None or agent.is_system or agent.tenant_id is None:

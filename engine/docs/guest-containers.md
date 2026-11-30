@@ -28,8 +28,9 @@ An ordinary [start](../app/services/guest_start.py) means **ensure running**, no
 replace. A single owned running guest is reused without rewriting its workspace,
 configuration or credentials. An owned `exited` or `created` guest is started in
 place, after its limits are brought to the current [target](#guest-limits), unless its
-container layer alone blocks the [workspace disk quota](#workspace-disk-quota) (then it
-is recreated). Both paths require application readiness before publishing `running`:
+container layer alone blocks the [workspace disk quota](#workspace-disk-quota) or it
+is missing an engine-managed [environment variable](#guest-environment). In those
+cases the engine can recreate it on the same image. These paths require application readiness before publishing `running`:
 two consecutive successful [bootstrap-aware probes](#bootstrap-handshake) within
 a 120-second bound. Conflicting ownership, multiple owned guests or an
 unresumable state fail rather than replacing a guest.
@@ -76,6 +77,25 @@ Preparation is no guarantee that Docker creation succeeds; the guest image is
 checked separately, [before admission](#guest-image-before-admission).
 Replacement is not atomic; failure after removal can leave no guest.
 
+### Guest Environment
+
+New guests and image upgrades use the same [engine-managed environment](../app/services/guest_environment.py).
+Add future guest variables there, not in individual start or upgrade paths.
+This includes `PRIMARY_WORKSPACE_ID` from the agent row: PostgreSQL assigns the
+20-character UUID abbreviation once, including existing rows on
+[bootstrap upgrade](../app/scripts/AGENTS.md#supported-legacy-upgrades).
+
+Use the engine's **Stop**, then **Start**, to pick up missing variables without
+changing the image. Docker cannot change a created container's environment.
+If a stopped guest is missing a managed key and has the expected writable host state
+bind, the engine recreates it with the current environment and reuses that directory.
+An environment-only recreation does not restore files from storage, so it keeps local
+edits and still applies the saved MCP configuration. Quota recovery remains unchanged.
+Values that changed, variables that were removed, and image-only defaults do not trigger
+replacement. Files outside the mounted state directory are not carried over. A running
+guest is never replaced by Start, and a Docker restart outside the engine does not apply
+this check. A legacy guest whose state mount masks skills still requires an explicit update.
+
 For OAuth subscription models (SuperGrok and ChatGPT), the engine hands off
 credentials for profiles not already in the guest's canonical store through
 the retired `auth-profiles.json` and `oauth.json` files. If either file exists
@@ -94,7 +114,7 @@ is handled by the form of its reference, the same rule
 
 | Missing reference | Outcome |
 |---|---|
-| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.11.10`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
+| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.11.12`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
 | Namespaced/registry or digest-pinned reference | Pulled once, bounded by `OPENCLAW_GUEST_IMAGE_PULL_TIMEOUT_SECONDS`. A failed or timed-out pull fails the start with `runtime_failed` |
 
 A refusal is logged as a warning with the image reference and its cause. A Docker
@@ -312,7 +332,10 @@ Calls that carry their own deadline keep it: native gateway turns
 and image pulls. The pull deadline is `OPENCLAW_GUEST_IMAGE_PULL_TIMEOUT_SECONDS`, for
 a registry or digest-pinned guest image on ordinary starts and replacements and on
 [OpenClaw upgrades](openclaw-updates.md#image-preparation-and-retry). The sandbox
-Docker backend uses its own client and is not affected.
+[Docker backend](../app/services/sandbox/local/docker_backend.py) builds its own client
+with the same CLI deadline, raised to `SANDBOX_MAX_TIMEOUT` when that is longer because
+`container.wait` blocks for a whole execution (`0` leaves it unbounded), so a stalled
+call cannot hold an anyio worker thread; it stays on anyio's threads, not the Docker lane.
 
 Both values come from the settings object that `get_settings` caches, so a running
 engine process keeps the value it first read; changing either needs a restart. The

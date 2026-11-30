@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 
 import pytest
 from tests.burst_dispatch_fixtures import (
@@ -17,15 +18,23 @@ from tests.burst_dispatch_fixtures import (
 from app.dao.agent_dao import agent_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.db.session import connection_ctx
-from app.records.gateway_message import GatewayMessageRecord
-from app.records.openclaw_dispatch import SharedBlock, SharedDispatchRequest
-from app.services import openclaw_routing
+from app.records.openclaw_dispatch import SharedBlock, SharedClaimResult, SharedDispatchRequest
+from app.services import openclaw_native_dispatch, openclaw_routing, openclaw_wake_claim
 from app.services.agent_manager import guest_model_ref
+from app.services.openclaw_release_backoff import ReleaseBackoff
 from app.services.openclaw_shared_dispatch import claim_shared_turn
 
 __all__ = ["channel_db", "lane", "linked", "receipt_db"]
 # receipt_db silences the dispatcher; the retry-storm test needs the real one.
 schedule_inbox_wake = openclaw_routing._schedule_inbox_wake
+
+
+@dataclass
+class Clock:
+    now: float = 100.0
+
+    def __call__(self) -> float:
+        return self.now
 
 
 async def test_shared_fallback_selection_is_applied_even_with_nonshared_primary_pending(lane: Lane) -> None:
@@ -110,19 +119,29 @@ async def test_model_unavailable_blocks_the_canonical_lane_without_a_retry_storm
     agent = await agent_dao.get(lane.agent_id)
     assert agent is not None
     attempts: list[tuple[SharedBlock | None, SharedDispatchRequest]] = []
+    clock = Clock()
+    pacing = ReleaseBackoff(clock)
 
-    async def observed(request: SharedDispatchRequest) -> GatewayMessageRecord | None:
+    async def observed(request: SharedDispatchRequest) -> SharedClaimResult:
         result = await claim_shared_turn(request)
         attempts.append((result.blocked, request))
-        return result.message
+        return result
 
-    monkeypatch.setattr(openclaw_routing, "claim_ready_shared", observed)
+    monkeypatch.setattr(openclaw_wake_claim, "claim_shared_turn", observed)
+    monkeypatch.setattr(openclaw_wake_claim, "release_backoff", pacing)
+    monkeypatch.setattr(openclaw_routing, "release_backoff", pacing)
+    monkeypatch.setattr(openclaw_native_dispatch, "release_backoff", pacing)
     monkeypatch.setattr(openclaw_routing, "_schedule_inbox_wake", schedule_inbox_wake)
-    # When the real dispatcher is woken for the lane twice.
+    # When the real dispatcher is woken for the lane twice inside its wait, then once more after it.
     for message_id in (head, behind):
         openclaw_routing.wake_shared_lane(agent, message_id)
         await _join_wakes()
-    # Then each wake makes exactly one human-lane attempt, which stays blocked on the head without touching the guest.
+    # Then only the first wake made a human-lane attempt, which stays blocked on the head without touching the guest,
+    assert [blocked for blocked, _request in attempts] == ["model_unavailable"]
+    clock.now += 1.0
+    openclaw_routing.wake_shared_lane(agent, behind)
+    await _join_wakes()
+    # and the lane is tried again only once the wait is over.
     assert [blocked for blocked, _request in attempts] == ["model_unavailable", "model_unavailable"]
     assert {request.session_id for _blocked, request in attempts} == {await transcript(lane)}
     assert lane.guest.written == []

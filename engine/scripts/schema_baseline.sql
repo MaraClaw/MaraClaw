@@ -853,6 +853,7 @@ CREATE TABLE IF NOT EXISTS agents (
 	openclaw_last_seen TIMESTAMP WITH TIME ZONE, 
 	status agent_status_enum NOT NULL DEFAULT 'creating', 
     setup_pending BOOLEAN NOT NULL DEFAULT false,
+    primary_workspace_id VARCHAR(20) NOT NULL DEFAULT left(replace(gen_random_uuid()::text, '-', ''), 20),
 	container_id VARCHAR(100), 
 	container_port INTEGER, 
 	openclaw_image_id VARCHAR(200),
@@ -902,13 +903,35 @@ CREATE TABLE IF NOT EXISTS agents (
 	FOREIGN KEY(template_id) REFERENCES agent_templates (id)
 );
 
+-- Explicit legacy upgrade: assign each existing agent its own workspace ID once.
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute WHERE attrelid = 'agents'::regclass AND attname = 'primary_workspace_id'
+        AND attnum > 0 AND NOT attisdropped
+    ) THEN
+        ALTER TABLE agents ADD COLUMN primary_workspace_id VARCHAR(20) NOT NULL
+            DEFAULT left(replace(gen_random_uuid()::text, '-', ''), 20);
+    END IF;
+END $$;
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_agents_primary_workspace_id ON agents (primary_workspace_id)$ddl$);
+
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agents_tenant_id ON agents (tenant_id)$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agents_creator_id ON agents (creator_id)$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agents_api_key_hash ON agents (api_key_hash) WHERE api_key_hash IS NOT NULL$ddl$);
 
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agents_heartbeat ON agents (heartbeat_enabled, status) WHERE heartbeat_enabled IS TRUE$ddl$);
+-- Heartbeat selection (agent_dao.list_heartbeat_candidates). The due bound is an expression index, not a stored column:
+-- the UTC wall-clock instant the next heartbeat is due (last_heartbeat_at plus the interval, 240 minutes for 0,
+-- -infinity for an agent that never ran). Every writer of last_heartbeat_at or heartbeat_interval_minutes moves it in
+-- the same statement, and creating it rewrites no row. AT TIME ZONE 'UTC' keeps it immutable, which timestamptz plus an
+-- interval is not. The query repeats the expression, both flags and the status list verbatim. Time zones, active
+-- hours, organization state and expiry stay query-time filters.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agents_heartbeat_due ON agents ((COALESCE((last_heartbeat_at AT TIME ZONE 'UTC') + make_interval(mins => COALESCE(NULLIF(heartbeat_interval_minutes, 0), 240)), '-infinity'::timestamp)), id) WHERE heartbeat_enabled IS TRUE AND is_expired IS FALSE AND status IN ('running', 'idle')$ddl$);
+
+-- An agent past expires_at is selected whatever its interval or active hours, so expiry has its own bound.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agents_heartbeat_expiry ON agents (expires_at, id) WHERE heartbeat_enabled IS TRUE AND is_expired IS FALSE AND status IN ('running', 'idle') AND expires_at IS NOT NULL$ddl$);
 
 -- Human messages accepted per agent on one local calendar day (agents of organizations only); a row holding an
 -- earlier usage_date counts as zero, so there is no reset job.
@@ -963,7 +986,8 @@ END $$;
 -- columns fingerprint the guest-visible file (inode, size, mtime and ctime in ns) and content_sha256 its bytes at that
 -- moment, while remote_etag, remote_size and remote_token describe the stored object it matched. A row is written only
 -- after its path finished, and a row whose generation differs from the agent directory's marker is no base. skip_reason
--- marks a file the mirror refuses to upload.
+-- marks a path the mirror holds back: 'too_large' a file storage refuses to take, 'refused' an object storage refuses
+-- to serve or take for good. A 'refused' row never names a stored object (no remote_* columns), so it is no deletion base.
 CREATE TABLE IF NOT EXISTS agent_workspace_mirror_entries (
     agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
     path TEXT NOT NULL,
@@ -977,10 +1001,32 @@ CREATE TABLE IF NOT EXISTS agent_workspace_mirror_entries (
     remote_etag TEXT,
     remote_size BIGINT,
     remote_token TEXT,
-    skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('too_large')),
+    skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('too_large', 'refused')),
     synced_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (agent_id, path)
 );
+
+-- Explicit legacy upgrade: a manifest created before 'refused' only accepts 'too_large'. Replace just the check on
+-- skip_reason that lacks it, found in the catalog first so a rerun locks nothing; rows are kept.
+DO $$
+DECLARE
+    legacy_constraints TEXT[];
+    legacy_constraint TEXT;
+BEGIN
+    SELECT array_agg(conname::text) INTO legacy_constraints
+    FROM pg_constraint
+    WHERE conrelid = 'agent_workspace_mirror_entries'::regclass AND contype = 'c'
+        AND pg_get_constraintdef(oid) LIKE '%skip_reason%'
+        AND pg_get_constraintdef(oid) NOT LIKE '%refused%';
+    IF legacy_constraints IS NOT NULL THEN
+        FOREACH legacy_constraint IN ARRAY legacy_constraints LOOP
+            EXECUTE format('ALTER TABLE agent_workspace_mirror_entries DROP CONSTRAINT %I', legacy_constraint);
+        END LOOP;
+        ALTER TABLE agent_workspace_mirror_entries
+            ADD CONSTRAINT agent_workspace_mirror_entries_skip_reason_check
+            CHECK (skip_reason IS NULL OR skip_reason IN ('too_large', 'refused'));
+    END IF;
+END $$;
 
 -- Tier-upsell evidence: one 'threshold' row per continuous stretch an agent's resource stayed at or above the pressure
 -- threshold of its limit (memory, workspace_disk, managed_storage: bytes; cpu: millicpus), one 'oom_kill' row per guest

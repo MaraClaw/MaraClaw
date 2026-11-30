@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from functools import partial
 from uuid import uuid4
@@ -54,10 +54,21 @@ def _spy_claims(store: RelayStore, monkeypatch: pytest.MonkeyPatch) -> tuple[any
     real = store.claim_batch
 
     async def claim_batch(
-        *, limit: int, lease_seconds: float, now: datetime, per_tenant_limit: int | None = None
+        *,
+        limit: int,
+        lease_seconds: float,
+        now: datetime,
+        per_tenant_limit: int | None = None,
+        provider_free: Mapping[str, int] | None = None,
     ) -> list[GatewayReportDeliveryRecord]:
         limits.append(limit)
-        rows = await real(limit=limit, lease_seconds=lease_seconds, now=now, per_tenant_limit=per_tenant_limit)
+        rows = await real(
+            limit=limit,
+            lease_seconds=lease_seconds,
+            now=now,
+            per_tenant_limit=per_tenant_limit,
+            provider_free=provider_free,
+        )
         (claimed if rows else idle_poll).set()
         return rows
 

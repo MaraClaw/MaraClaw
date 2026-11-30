@@ -1,4 +1,5 @@
 import os
+import re
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from app.core.domain.users import UserRole
 from app.core.json_types import int_from_row
 from app.core.row_memo import clear_row_memo
 from app.core.security import check_generations, create_access_token, load_user_from_access_token
+from app.dao.agent_dao import agent_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.user_dao import user_dao
 from app.dao.workspace_dao import workspace_file_revision_dao
@@ -63,6 +65,55 @@ async def schema_db(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[DbConnecti
         finally:
             await close_pool()
             await db.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+async def test_agent_workspace_id_is_generated_on_create_and_loaded_unchanged(schema_db: DbConnection) -> None:
+    await bootstrap_db.main()
+    await bootstrap_db.init_pool()
+    creator = uuid4()
+    await schema_db.execute("INSERT INTO users (id, display_name) VALUES (%(id)s, 'Owner')", {"id": creator})
+
+    agents = [await agent_dao.create(obj_in={"name": name, "creator_id": creator}) for name in ("One", "Two")]
+
+    assert agents[0].primary_workspace_id != agents[1].primary_workspace_id
+    for agent in agents:
+        workspace_id = agent.primary_workspace_id
+        assert workspace_id is not None
+        assert re.fullmatch(r"[a-f0-9]{20}", workspace_id)
+        reloaded = await agent_dao.get(agent.id)
+        assert reloaded is not None
+        assert reloaded.primary_workspace_id == workspace_id
+
+
+async def test_legacy_agents_receive_workspace_ids_without_changing_existing_data(schema_db: DbConnection) -> None:
+    await bootstrap_db.main()
+    await schema_db.execute("ALTER TABLE agents DROP COLUMN IF EXISTS primary_workspace_id")
+    creator = uuid4()
+    await schema_db.execute("INSERT INTO users (id, display_name) VALUES (%(id)s, 'Owner')", {"id": creator})
+    for name in ("One", "Two"):
+        await schema_db.execute(
+            "INSERT INTO agents (id, name, role_description, creator_id, max_triggers, min_poll_interval_min, "
+            "webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes, container_id) "
+            "VALUES (%(id)s, %(name)s, 'Legacy', %(creator)s, 20, 5, 5, 'company', 'use', 240, %(container)s)",
+            {"id": uuid4(), "name": name, "creator": creator, "container": f"guest-{name}"},
+        )
+    state_query = "SELECT id, name, creator_id, container_id, updated_at FROM agents ORDER BY id"
+    old_rows = await schema_db.fetchall(state_query)
+
+    await bootstrap_db.main()
+
+    assert await schema_db.fetchall(state_query) == old_rows
+    ids = await schema_db.fetchall("SELECT id, primary_workspace_id FROM agents ORDER BY id")
+    workspace_ids = {str(row["primary_workspace_id"]) for row in ids}
+    assert len(workspace_ids) == 2
+    assert all(re.fullmatch(r"[a-f0-9]{20}", value) for value in workspace_ids)
+    with pytest.raises(UniqueViolationError):
+        await schema_db.execute(
+            "UPDATE agents SET primary_workspace_id = %(workspace)s WHERE id = %(id)s",
+            {"workspace": ids[0]["primary_workspace_id"], "id": ids[1]["id"]},
+        )
+    await bootstrap_db.main()
+    assert await schema_db.fetchall("SELECT id, primary_workspace_id FROM agents ORDER BY id") == ids
 
 
 async def test_existing_channel_enum_accepts_new_integrations_without_replacing_legacy_rows(
@@ -561,6 +612,58 @@ async def test_legacy_gateway_messages_without_reply_binding_are_upgraded_in_pla
     assert [claimed.reply_binding_id] == [row["id"] for row in binding]
     created = await gateway_message_dao.create(obj_in={"agent_id": agent_id, "content": "New"})
     assert (created.content, created.reply_binding_id) == ("New", None)
+
+
+_MIRROR_SKIP_CHECKS = (
+    "SELECT conname, pg_get_constraintdef(oid) AS definition FROM pg_constraint "
+    "WHERE conrelid = 'agent_workspace_mirror_entries'::regclass AND contype = 'c' ORDER BY conname"
+)
+_MIRROR_ENTRY = (
+    "INSERT INTO agent_workspace_mirror_entries "
+    "(agent_id, path, generation, local_ino, local_size, local_mtime_ns, local_ctime_ns, skip_reason) "
+    "VALUES (%(agent)s, %(path)s, %(generation)s, 1, 1, 1, 1, %(skip)s)"
+)
+
+
+async def test_legacy_workspace_mirror_entries_accept_refused_paths_without_changing_their_rows(
+    schema_db: DbConnection,
+) -> None:
+    # Given a fresh schema recorded as the contract, then reverted to the check that only knew 'too_large' with a row.
+    await bootstrap_db.main()
+    fresh = await schema_db.fetchall(_MIRROR_SKIP_CHECKS)
+    assert len(fresh) == 1
+    tenant_id, user_id, agent_id = uuid4(), uuid4(), uuid4()
+    await schema_db.execute(
+        "INSERT INTO tenants (id, name, slug, tier) VALUES (%(tenant)s, 'Legacy', 'legacy', 'ultra')",
+        {"tenant": tenant_id},
+    )
+    await schema_db.execute(
+        "INSERT INTO users (id, tenant_id, display_name) VALUES (%(user)s, %(tenant)s, 'Legacy')",
+        {"user": user_id, "tenant": tenant_id},
+    )
+    await schema_db.execute(
+        "INSERT INTO agents (id, name, role_description, creator_id, tenant_id, max_triggers, min_poll_interval_min, "
+        "webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes) "
+        "VALUES (%(agent)s, 'Legacy', 'Legacy', %(user)s, %(tenant)s, 1, 1, 1, 'company', 'use', 1)",
+        {"agent": agent_id, "user": user_id, "tenant": tenant_id},
+    )
+    await schema_db.execute(f'ALTER TABLE agent_workspace_mirror_entries DROP CONSTRAINT "{fresh[0]["conname"]}"')
+    await schema_db.execute(
+        "ALTER TABLE agent_workspace_mirror_entries "
+        "ADD CONSTRAINT legacy_skip_reason CHECK (skip_reason IS NULL OR skip_reason IN ('too_large'))"
+    )
+    params: dict[str, object] = {"agent": agent_id, "path": "workspace/big.bin", "generation": uuid4()}
+    await schema_db.execute(_MIRROR_ENTRY, {**params, "skip": "too_large"})
+    # When bootstrap upgrades it and then reruns.
+    await bootstrap_db.main()
+    await bootstrap_db.main()
+    # Then the row survives, the check matches the fresh definition, and 'refused' is accepted but an unknown reason is not.
+    assert await schema_db.fetchall(_MIRROR_SKIP_CHECKS) == fresh
+    rows = await schema_db.fetchall("SELECT path, skip_reason FROM agent_workspace_mirror_entries")
+    assert rows == [{"path": "workspace/big.bin", "skip_reason": "too_large"}]
+    await schema_db.execute(_MIRROR_ENTRY, {**params, "path": "workspace/cold.bin", "skip": "refused"})
+    with pytest.raises(CheckViolationError):
+        await schema_db.execute(_MIRROR_ENTRY, {**params, "path": "workspace/other.bin", "skip": "oversized"})
 
 
 async def test_legacy_gateway_report_plans_accept_files_without_changing_rows_or_other_checks(
@@ -1295,6 +1398,51 @@ async def test_deletion_indexes_exist_and_a_rerun_leaves_them_alone(schema_db: D
     # When the baseline reruns, Then no index was dropped, rebuilt or replaced.
     await bootstrap_db.main()
     assert await schema_db.fetchall(_DELETION_INDEX_ROWS, names) == first
+
+
+_HEARTBEAT_INDEX_ROWS = (
+    "SELECT i.relname AS name, i.oid::text AS oid, x.indisvalid AS valid, pg_get_indexdef(i.oid) AS definition "
+    "FROM pg_class i JOIN pg_index x ON x.indexrelid = i.oid WHERE x.indrelid = 'agents'::regclass "
+    "AND i.relname LIKE 'ix_agents_heartbeat%%' ORDER BY i.relname"
+)
+
+
+async def test_heartbeat_indexes_are_partial_and_a_lost_one_is_rebuilt_without_rewriting_agents(
+    schema_db: DbConnection,
+) -> None:
+    # Given the baseline bootstrapped once.
+    await bootstrap_db.main()
+    first = await schema_db.fetchall(_HEARTBEAT_INDEX_ROWS)
+    # Then the due bound indexes the immutable UTC expression and the expiry bound indexes expires_at, both partial.
+    assert [row["name"] for row in first] == ["ix_agents_heartbeat_due", "ix_agents_heartbeat_expiry"]
+    due, expiry = (str(row["definition"]) for row in first)
+    for token in ("last_heartbeat_at AT TIME ZONE 'UTC'", "heartbeat_interval_minutes", "'-infinity'", ", id) WHERE"):
+        assert token in due, due
+    assert ".agents USING btree (expires_at, id) WHERE" in expiry
+    for definition in (due, expiry):
+        for token in ("heartbeat_enabled IS TRUE", "is_expired IS FALSE", "'running'", "'idle'"):
+            assert token in definition, definition
+    # When the baseline reruns, Then neither index was rebuilt.
+    await bootstrap_db.main()
+    assert await schema_db.fetchall(_HEARTBEAT_INDEX_ROWS) == first
+    # And when one is missing from a populated table, the rerun builds it again without rewriting the table.
+    creator_id = uuid4()
+    await schema_db.execute("INSERT INTO users (id, display_name) VALUES (%(id)s, 'Owner')", {"id": creator_id})
+    await schema_db.execute(
+        "INSERT INTO agents (id, name, role_description, creator_id, max_triggers, min_poll_interval_min, "
+        "webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes) "
+        "VALUES (%(id)s, 'Idle', 'Populated', %(creator)s, 20, 5, 5, 'company', 'use', 240)",
+        {"id": uuid4(), "creator": creator_id},
+    )
+    table_node = "SELECT pg_relation_filenode('agents')::bigint AS node"
+    node = await schema_db.fetchval(table_node)
+    await schema_db.execute("DROP INDEX ix_agents_heartbeat_due")
+    await bootstrap_db.main()
+    assert await schema_db.fetchval(table_node) == node
+    rebuilt = await schema_db.fetchall(_HEARTBEAT_INDEX_ROWS)
+    assert [(row["name"], row["definition"], row["valid"]) for row in rebuilt] == [
+        (row["name"], row["definition"], True) for row in first
+    ]
 
 
 async def test_clearing_messages_revokes_bindings_only_for_a_canonical_session_id(schema_db: DbConnection) -> None:

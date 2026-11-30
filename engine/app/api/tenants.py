@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse, Response
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, computed_field
 
+from app.api.multipart_body import MULTIPART_OVERHEAD_BYTES, MultipartBodyRoute
 from app.api.tenant_invitations import router as invitation_preview_router
 from app.core.client_address import get_client_ip
 from app.core.domain.users import UserRole
@@ -62,7 +63,7 @@ from app.services.tenant_provisioning import (
 router = APIRouter(prefix="/tenants", tags=["tenants"])
 router.include_router(invitation_preview_router)
 # Logo routes read and write object storage, so they are mounted without `bind_crud_connection`.
-logo_router = APIRouter(prefix="/tenants", tags=["tenants"])
+logo_router = APIRouter(prefix="/tenants", tags=["tenants"], route_class=MultipartBodyRoute)
 
 
 # ─── Schemas ────────────────────────────────────────────
@@ -853,7 +854,9 @@ async def get_tenant_logo(tenant_id: uuid.UUID) -> Response:
     return Response(data, media_type="image/png")
 
 
-@logo_router.post("/{tenant_id}/logo", response_model=TenantOut)
+@logo_router.post(
+    "/{tenant_id}/logo", response_model=TenantOut, max_body_size=_LOGO_MAX_BYTES + MULTIPART_OVERHEAD_BYTES
+)
 async def upload_tenant_logo(
     tenant_id: uuid.UUID,
     file: UploadFile = File(...),
@@ -868,7 +871,7 @@ async def upload_tenant_logo(
     if file.content_type not in {"image/png", "image/jpeg", "image/webp"}:
         raise HTTPException(status_code=400, detail="Logo must be a PNG, JPEG, or WebP image")
 
-    data = await file.read()
+    data = await file.read(_LOGO_MAX_BYTES + 1)
     if len(data) > _LOGO_MAX_BYTES:
         raise HTTPException(status_code=400, detail="Logo image must be 1 MB or smaller")
     try:

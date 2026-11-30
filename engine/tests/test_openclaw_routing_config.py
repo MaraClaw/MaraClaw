@@ -243,13 +243,13 @@ def test_alternating_selected_slots_write_the_config_once(
 @pytest.mark.parametrize(
     "failure", [OSError("private path"), ValueError("private config"), RuntimeError("private bug")]
 )
-def test_config_write_failure_preserves_private_cause_without_exposing_it(
+async def test_config_write_failure_preserves_private_cause_without_exposing_it(
     monkeypatch: pytest.MonkeyPatch, failure: Exception
 ) -> None:
     agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
     primary = model("opus")
     monkeypatch.setattr(manager_module.agent_manager, "write_guest_config", Mock(side_effect=failure))
     with pytest.raises(GuestConfigWriteError) as raised:
-        apply_guest_model(agent, ModelBundle(primary=primary), primary)
+        await apply_guest_model(agent, ModelBundle(primary=primary), primary)
     assert raised.value.__cause__ is failure
     assert "private" not in str(raised.value)

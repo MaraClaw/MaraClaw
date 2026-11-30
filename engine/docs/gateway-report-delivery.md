@@ -28,6 +28,45 @@ crowd out another's replies. `FOR UPDATE SKIP LOCKED` stays: relays never wait o
 double-claim a row, and a row another relay holds still counts toward its tenant's cap
 for that batch.
 
+A claim also limits each IM provider, so one that slows down or times out cannot take every delivery slot from
+the others. `GATEWAY_REPORT_PROVIDER_CLAIM_LIMIT` (default 5, minimum 1) is the most deliveries to one provider that
+**one relay process** runs at once. The count is per process, not across replicas: each process counts only its own
+in-flight deliveries, so a fleet of N worker processes can hold up to N times the limit on a provider, and the limit
+caps nothing once it reaches the 20 slots of a process. It is read at claim time. Before each claim the relay tells
+`claim_batch` how many rows each provider may still lease (the limit less its in-flight deliveries, never below zero).
+
+- **Same statement as the lease.** The claim joins `chat_sessions` for IM destinations and takes a row's provider
+  from the session's `source_channel` through a table the DAO is handed from `IM_PROVIDER_KEYS` in
+  `channels/types.py`. That table and `configured_outbound` both come from `im_provider_key`, the one test of
+  whether a channel can take a report and which `OutboundProvider` carries it, over every registered channel name
+  and alias (`teams`, `ms_teams`, `msteams` and `microsoft_teams` are the one provider `microsoft_teams`; `zalo`
+  and `zalo_personal` are `zalo_personal`), so the claim and the delivery cannot disagree about an alias. Nothing is
+  stored on the intent, so there is no schema change.
+- **The channel is read as Python reads it.** The statement trims the characters `str.strip()` removes
+  and normalizes the ASCII channel keys without relying on the database's locale. Tabs, no-break and ideographic
+  spaces, mixed case and the Kelvin sign resolve to the same provider at claim and delivery time.
+- **Skipped rows are untouched.** A row past its provider's allowance is filtered out before tenant ranking or
+  locking: it is never leased, its `attempts` and `available_at` do not change, and it does not use up its tenant's
+  cap (a saturated provider's backlog cannot hold the tenant's rank and keep a healthy provider's rows of the same
+  tenant out of the batch). It stays due, and the next claim takes it once a delivery to its provider finishes and wakes
+  the relay. The allowance is shared out one row per tenant at a time, oldest first, then the tenant cap and the
+  batch limit apply as before. A row another relay holds still counts toward its provider's allowance for that batch,
+  as it does toward its tenant's.
+- **Not limited.** Agent destinations, IM intents whose session is gone, and sessions whose channel cannot take a
+  report (`web`, `agent`, the skill-only `atlassian` and `agentbay`, anything unregistered) belong to no provider
+  and are never held back; they retry or end as before.
+- **Release follows the lease.** The claim returns the bucket it charged as `provider_key` on the leased record,
+  and the process gives that provider's slot back when the delivery finishes, even if the session was pointed at
+  another channel in between. A failed claim charges no provider and returns every reserved slot.
+- **Delivery stays in the leased bucket.** Before it prepares or sends, the delivery compares the provider its
+  session resolves to now with the lease's `provider_key`, in the read before the preflight and again under the
+  identity fence. If they differ, including a row leased with no bucket whose session now has a provider, nothing is
+  sent: the attempt fails through the usual bounded retry, and the next claim charges the row to the provider it has
+  by then. A provider's ceiling therefore also bounds the sends it receives.
+
+Lease length, retry timing and jitter, attempt and age limits, `Retry-After`, at-least-once delivery and the
+`progress.beat()` after each claim are unchanged.
+
 `record_report` conceals the underlying model before `complete`: the result passes through
 `response_identity.response_guard`, so the stored result, assistant transcript, `done` event, IM chunks and agent
 forwards all read the same redacted text. The guard covers the turn's `guest_model_ref` and the agent's assigned

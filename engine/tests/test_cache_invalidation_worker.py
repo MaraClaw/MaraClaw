@@ -60,7 +60,7 @@ def install(monkeypatch: pytest.MonkeyPatch, client: FakeClient) -> None:
     async def get_client() -> FakeClient:
         return client
 
-    monkeypatch.setattr(worker, "get_cache_redis", get_client)
+    monkeypatch.setattr(worker, "get_redis", get_client)
 
 
 def claim(kind: CacheInvalidationKind) -> CacheInvalidationClaim:
@@ -118,7 +118,7 @@ async def test_an_unreachable_client_acknowledges_nothing(monkeypatch: pytest.Mo
     async def unavailable() -> FakeClient:
         raise RedisPoolOverloadError("no free connection")
 
-    monkeypatch.setattr(worker, "get_cache_redis", unavailable)
+    monkeypatch.setattr(worker, "get_redis", unavailable)
 
     assert await worker.publish_batch([claim(CacheInvalidationKind.VERSION)]) is None
 

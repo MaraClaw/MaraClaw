@@ -1,19 +1,27 @@
 import asyncio
 from dataclasses import dataclass
+from typing import get_args
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 
+from app.dao.chat_dao import chat_session_dao
 from app.records.agent import AgentRecord
+from app.records.chat import ChatSessionRecord
 from app.records.gateway_message import GatewayMessageRecord
+from app.records.openclaw_dispatch import SharedBlock, SharedClaimResult
 from app.services import (
     openclaw_gateway_rpc as rpc,
     openclaw_native_dispatch as dispatch,
     openclaw_release_backoff as backoff,
     openclaw_routing as routing,
+    openclaw_wake_claim as wake_claim,
 )
 from app.services.openclaw_native_capacity import LaneKey
+
+TRANSIENT = frozenset({"lock_timeout", "config_unwritable", "model_unavailable", "agent_unavailable", "reconnecting"})
+LEFT_ALONE = frozenset({"empty", "active", "not_due", "lane_missing", "lost", "cancelled"})
 
 
 @dataclass
@@ -107,3 +115,45 @@ async def test_refused_lane_is_not_reclaimed_until_its_wait_expires(monkeypatch:
     assert executed.await_count == 2
     settled.assert_awaited_once()
     assert not pacing.waiting(LaneKey.of(row))
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    return Clock()
+
+
+@pytest.fixture
+def pacing(clock: Clock, monkeypatch: pytest.MonkeyPatch) -> backoff.ReleaseBackoff:
+    value = backoff.ReleaseBackoff(clock)
+    monkeypatch.setattr(routing, "release_backoff", value)
+    monkeypatch.setattr(wake_claim, "release_backoff", value)
+    monkeypatch.setattr(dispatch, "release_backoff", value)
+    return value
+
+
+def test_every_refusal_is_either_paced_or_left_alone() -> None:
+    assert TRANSIENT.isdisjoint(LEFT_ALONE)
+    assert set(get_args(SharedBlock)) == TRANSIENT | LEFT_ALONE
+
+
+@pytest.mark.parametrize("block", sorted(TRANSIENT | LEFT_ALONE))
+async def test_human_lane_refusal_paces_only_the_transient_blocks(
+    clock: Clock, pacing: backoff.ReleaseBackoff, monkeypatch: pytest.MonkeyPatch, block: SharedBlock
+) -> None:
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    session = ChatSessionRecord(uuid4(), agent.id, uuid4(), is_primary=True)
+    requested = GatewayMessageRecord(uuid4(), agent.id, "turn", conversation_id=str(session.id))
+    monkeypatch.setattr(routing.gateway_message_dao, "get_for_agent", AsyncMock(return_value=requested))
+    monkeypatch.setattr(chat_session_dao, "get_for_agent", AsyncMock(return_value=session))
+    claim = AsyncMock(return_value=SharedClaimResult(None, block))
+    monkeypatch.setattr(wake_claim, "claim_shared_turn", claim)
+
+    assert await wake_claim.claim_wake(agent, requested.id) is None
+
+    claim.assert_awaited_once()
+    assert pacing.waiting(LaneKey.of(requested)) is (block in TRANSIENT)
+    assert not pacing.waiting(LaneKey(agent.id, "another lane"))
+    clock.now += 0.99
+    assert pacing.waiting(LaneKey.of(requested)) is (block in TRANSIENT)
+    clock.now += 0.01
+    assert not pacing.waiting(LaneKey.of(requested))

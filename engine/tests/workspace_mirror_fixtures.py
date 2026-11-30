@@ -81,6 +81,16 @@ class Mirror:
         state = self.world.s3.state
         return state.count("PUT") + state.count("DELETE") + state.count("MULTIDELETE")
 
+    def archive(self, rel: str) -> None:
+        """Stored bytes the provider lists and versions but refuses to serve, as an archived object is."""
+        self.world.s3.state.archived.add(self.key(rel))
+
+    def thaw(self, rel: str) -> None:
+        self.world.s3.state.archived.discard(self.key(rel))
+
+    def downloads(self, rel: str) -> int:
+        return self.world.s3.state.count("GET", self.key(rel))
+
 
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()

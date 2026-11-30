@@ -434,8 +434,12 @@ class _TickHarness:
         self.reconciles: list[asyncio.Task[object] | None] = []
         self.reconcile_cancelled: asyncio.Event = asyncio.Event()
         self.finish_reconcile_cleanup: asyncio.Event = asyncio.Event()
+        self.advance_claims: bool = False
+        self.limits: list[int] = []
+        self.expired: list[SimpleNamespace] = []
 
         async def candidates(now: datetime, limit: int) -> list[SimpleNamespace]:
+            self.limits.append(limit)
             if self.fail == "candidates":
                 raise OSError("candidate read failed")
             if self.block_candidates:
@@ -450,7 +454,7 @@ class _TickHarness:
             ]
             return due[:limit]
 
-        async def claim(_agent_id: uuid.UUID, **_kwargs: object) -> bool:
+        async def claim(agent_id: uuid.UUID, **kwargs: datetime | timedelta) -> bool:
             self.claims += 1
             if self.fail == "claim":
                 raise OSError("claim failed")
@@ -461,7 +465,13 @@ class _TickHarness:
                 except asyncio.CancelledError:
                     self.claim_cancelled = True
                     raise
+            if self.advance_claims and self.claim_accepted:
+                claimed = next(agent for agent in self.agents if agent.id == agent_id)
+                claimed.last_heartbeat_at = kwargs["now"]
             return self.claim_accepted
+
+        async def expire(agent: SimpleNamespace) -> None:
+            self.expired.append(agent)
 
         async def audit(action: str, *_args: object, **_kwargs: object) -> None:
             if action == "heartbeat_fire":
@@ -499,14 +509,29 @@ class _TickHarness:
 
         monkeypatch.setattr(agent_dao, "list_heartbeat_candidates", candidates)
         monkeypatch.setattr(agent_dao, "claim_heartbeat", claim)
+        monkeypatch.setattr(agent_dao, "mark_expired_stopped", expire)
         monkeypatch.setattr(agent_dao, "get", get_agent)
         monkeypatch.setattr("app.services.agent_stops.reconcile_stopped_containers", reconcile)
         monkeypatch.setattr("app.services.audit_logger.write_audit_log", audit)
 
 
+def _use_slots(monkeypatch: pytest.MonkeyPatch, count: int) -> asyncio.BoundedSemaphore:
+    """Size the worker's heartbeat slots, and so every tick's candidate limit, like the setting does."""
+    slots = asyncio.BoundedSemaphore(count)
+    monkeypatch.setattr(heartbeat, "HEARTBEAT_CONCURRENCY", count)
+    monkeypatch.setattr(heartbeat, "_HEARTBEAT_SEMAPHORE", slots)
+    return slots
+
+
+async def _completed_tick() -> heartbeat.TickOutcome:
+    outcome = await heartbeat._heartbeat_tick()
+    assert outcome is not heartbeat.TickOutcome.FAILED
+    return outcome
+
+
 @pytest.fixture
 async def tick(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_TickHarness]:
-    monkeypatch.setattr(heartbeat, "_HEARTBEAT_SEMAPHORE", asyncio.BoundedSemaphore(10))
+    _ = _use_slots(monkeypatch, 10)
     heartbeat.open_heartbeat_admission()
     try:
         yield _TickHarness(monkeypatch)
@@ -531,14 +556,14 @@ async def test_tick_claims_only_as_many_due_agents_as_free_slots(tick: _TickHarn
     for _ in range(held):
         assert await slots.acquire()
     try:
-        assert await heartbeat._heartbeat_tick()
+        assert await _completed_tick() is heartbeat.TickOutcome.MORE_DUE
         assert tick.claims == 0
         assert not heartbeat._HEARTBEAT_TASKS
 
         slots.release()
         held -= 1
         tick.agents.append(SimpleNamespace(**(vars(tick.agent) | {"id": uuid.uuid4()})))
-        assert await heartbeat._heartbeat_tick()
+        await _completed_tick()
         assert tick.claims == 1
         (run,) = heartbeat._HEARTBEAT_TASKS
         await tick.in_run.wait()
@@ -576,25 +601,25 @@ async def test_tick_selects_at_most_the_free_slots_and_claims_every_selected_age
     assert asked == [heartbeat.HEARTBEAT_CONCURRENCY]
     assert tick.claims == heartbeat.HEARTBEAT_CONCURRENCY
     tick.finish_claim.set()
-    assert await ticking
+    assert await ticking is heartbeat.TickOutcome.MORE_DUE
     assert len(heartbeat._HEARTBEAT_TASKS) == heartbeat.HEARTBEAT_CONCURRENCY
     tick.run_until.set()
     _ = await asyncio.gather(*heartbeat._HEARTBEAT_TASKS)
 
 
 async def test_tick_defers_a_due_agent_until_its_in_flight_heartbeat_finishes(tick: _TickHarness) -> None:
-    assert await heartbeat._heartbeat_tick()
+    await _completed_tick()
     (run,) = heartbeat._HEARTBEAT_TASKS
     await tick.in_run.wait()
 
-    assert await heartbeat._heartbeat_tick()
+    assert await _completed_tick() is heartbeat.TickOutcome.IDLE
     assert tick.claims == 1
     assert {run} == heartbeat._HEARTBEAT_TASKS
 
     tick.run_until.set()
     await run
     tick.run_until.clear()
-    assert await heartbeat._heartbeat_tick()
+    await _completed_tick()
     assert tick.claims == 2
     (next_run,) = heartbeat._HEARTBEAT_TASKS
     tick.run_until.set()
@@ -608,13 +633,13 @@ async def test_declined_claim_leaves_the_last_slot_available(tick: _TickHarness)
         assert await slots.acquire()
     try:
         tick.claim_accepted = False
-        assert await heartbeat._heartbeat_tick()
+        assert await _completed_tick() is heartbeat.TickOutcome.IDLE
         assert tick.claims == 1
         assert not heartbeat._HEARTBEAT_TASKS
         assert not slots.locked()
 
         tick.claim_accepted = True
-        assert await heartbeat._heartbeat_tick()
+        await _completed_tick()
         assert tick.claims == 2
         (run,) = heartbeat._HEARTBEAT_TASKS
         tick.run_until.set()
@@ -627,7 +652,7 @@ async def test_declined_claim_leaves_the_last_slot_available(tick: _TickHarness)
 
 async def test_audit_failure_does_not_drop_a_claimed_heartbeat(tick: _TickHarness) -> None:
     tick.fail = "audit"
-    assert await heartbeat._heartbeat_tick()
+    await _completed_tick()
     (run,) = heartbeat._HEARTBEAT_TASKS
     tick.run_until.set()
     await run
@@ -650,7 +675,7 @@ async def test_heartbeat_budget_releases_the_slot_and_next_interval_runs(
     for _ in range(9):
         assert await slots.acquire()
     try:
-        assert await heartbeat._heartbeat_tick()
+        await _completed_tick()
         (run,) = heartbeat._HEARTBEAT_TASKS
         await tick.in_run.wait()
         tick.agent.last_heartbeat_at = now
@@ -666,10 +691,10 @@ async def test_heartbeat_budget_releases_the_slot_and_next_interval_runs(
         assert not slots.locked()
         assert any("reason=run_budget_exceeded" in message and str(tick.agent_id) in message for message in warnings)
 
-        assert await heartbeat._heartbeat_tick()
+        await _completed_tick()
         assert tick.claims == 1
         now += timedelta(minutes=1)
-        assert await heartbeat._heartbeat_tick()
+        await _completed_tick()
         assert tick.claims == 2
         (next_run,) = heartbeat._HEARTBEAT_TASKS
         tick.run_until.set()
@@ -760,6 +785,113 @@ async def test_reopened_gate_claims_again(tick: _TickHarness) -> None:
     await heartbeat.drain_heartbeat_tasks(grace_seconds=1)
 
 
+def _other_agent(tick: _TickHarness, **changes: object) -> SimpleNamespace:
+    return SimpleNamespace(**(vars(tick.agent) | {"id": uuid.uuid4()} | changes))
+
+
+async def test_tick_that_fills_every_configured_slot_asks_for_another_once_one_frees(
+    tick: _TickHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given three configured slots and five due agents
+    _ = _use_slots(monkeypatch, 3)
+    tick.agents.extend(_other_agent(tick) for _ in range(4))
+    # When a tick runs
+    outcome = await heartbeat._heartbeat_tick()
+    # Then it selected and started exactly the configured slots and wants a selection as soon as one frees
+    assert tick.limits == [3]
+    assert tick.claims == 3
+    assert outcome is heartbeat.TickOutcome.MORE_DUE
+    assert heartbeat._HEARTBEAT_SEMAPHORE.locked()
+    tick.run_until.set()
+    _ = await asyncio.gather(*heartbeat._HEARTBEAT_TASKS)
+
+
+async def test_tick_that_saw_every_due_agent_leaves_the_next_one_to_the_cadence(
+    tick: _TickHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given three slots and two due agents
+    _ = _use_slots(monkeypatch, 3)
+    tick.agents.append(_other_agent(tick))
+    # When a tick starts both
+    outcome = await _completed_tick()
+    # Then nothing more is due
+    assert outcome is heartbeat.TickOutcome.IDLE
+    assert tick.claims == 2
+    tick.run_until.set()
+    _ = await asyncio.gather(*heartbeat._HEARTBEAT_TASKS)
+
+
+async def test_tick_that_found_every_slot_taken_asks_for_another_without_claiming(
+    tick: _TickHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given every slot held by earlier heartbeats and an agent due
+    slots = _use_slots(monkeypatch, 2)
+    for _ in range(2):
+        assert await slots.acquire()
+    try:
+        # When a tick runs
+        outcome = await _completed_tick()
+        # Then it started nothing and wants a selection once a slot frees
+        assert outcome is heartbeat.TickOutcome.MORE_DUE
+        assert tick.claims == 0
+    finally:
+        for _ in range(2):
+            slots.release()
+
+
+async def test_tick_whose_claims_were_all_lost_does_not_ask_for_another(
+    tick: _TickHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a full page of due agents whose claims another worker wins
+    _ = _use_slots(monkeypatch, 2)
+    tick.agents.append(_other_agent(tick))
+    tick.claim_accepted = False
+    # When a tick runs
+    outcome = await _completed_tick()
+    # Then contention alone never turns the loop into a busy poll: nothing moved on and no slot is taken
+    assert outcome is heartbeat.TickOutcome.IDLE
+    assert tick.claims == 2
+    assert not heartbeat._HEARTBEAT_SEMAPHORE.locked()
+
+
+@pytest.mark.parametrize(
+    ("expired", "expected"), [(1, heartbeat.TickOutcome.IDLE), (2, heartbeat.TickOutcome.MORE_DUE)]
+)
+async def test_tick_persists_expiry_without_a_slot_and_asks_for_more_after_a_full_page(
+    tick: _TickHarness, monkeypatch: pytest.MonkeyPatch, expired: int, expected: heartbeat.TickOutcome
+) -> None:
+    # Given two slots and agents whose expiry has passed
+    _ = _use_slots(monkeypatch, 2)
+    past = datetime.now(UTC) - timedelta(minutes=1)
+    tick.agents = [_other_agent(tick, expires_at=past) for _ in range(expired)]
+    # When a tick runs
+    outcome = await _completed_tick()
+    # Then every one is persisted as expired, none claims a heartbeat, and only a full page asks for another tick
+    assert tick.expired == tick.agents
+    assert tick.claims == 0
+    assert not heartbeat._HEARTBEAT_TASKS
+    assert outcome is expected
+
+
+async def test_tick_during_the_shutdown_drain_never_asks_for_another(
+    tick: _TickHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given every slot held, an agent due and a gate closed by the drain
+    slots = _use_slots(monkeypatch, 2)
+    for _ in range(2):
+        assert await slots.acquire()
+    heartbeat.close_heartbeat_admission()
+    try:
+        # When a tick runs
+        outcome = await _completed_tick()
+        # Then the claim was refused and the loop is not sent to wait for slots that nothing may use
+        assert outcome is heartbeat.TickOutcome.IDLE
+        assert tick.claims == 0
+    finally:
+        for _ in range(2):
+            slots.release()
+
+
 async def test_loop_survives_failed_tick_and_waits_between_ticks(monkeypatch: pytest.MonkeyPatch) -> None:
     ticks = 0
     waits: list[float] = []
@@ -767,12 +899,13 @@ async def test_loop_survives_failed_tick_and_waits_between_ticks(monkeypatch: py
     cadence_entered = asyncio.Event()
     release = asyncio.Event()
 
-    async def tick_once() -> None:
+    async def tick_once() -> heartbeat.TickOutcome:
         nonlocal ticks
         ticks += 1
         if ticks == 1:
             raise RuntimeError("tick failure")
         second_tick.set()
+        return heartbeat.TickOutcome.IDLE
 
     async def cadence(seconds: float) -> None:
         waits.append(seconds)
@@ -817,11 +950,12 @@ async def test_heartbeat_loop_recovers_from_tick_failure_once_per_cadence(monkey
     advance = asyncio.Event()
     second_tick = asyncio.Event()
 
-    async def tick() -> None:
+    async def tick() -> heartbeat.TickOutcome:
         ticks.append(len(ticks) + 1)
         if len(ticks) == 1:
             raise RuntimeError("tick failed")
         second_tick.set()
+        return heartbeat.TickOutcome.IDLE
 
     async def cadence(_seconds: float) -> None:
         waiting.set()
@@ -846,7 +980,9 @@ async def test_heartbeat_loop_recovers_from_tick_failure_once_per_cadence(monkey
 
 def _start_loop(worker_http: WorkerHTTP, monkeypatch: pytest.MonkeyPatch) -> asyncio.Task[object]:
     monkeypatch.setattr(heartbeat.asyncio, "sleep", worker_http.pacing.wait)
-    return worker_http.start_loop("heartbeat", heartbeat.start_heartbeat(), budget_seconds=BUDGET)
+    return worker_http.start_loop(
+        "heartbeat", heartbeat.start_heartbeat(clock=worker_http.pacing.clock), budget_seconds=BUDGET
+    )
 
 
 @pytest.mark.parametrize("stage", ["candidates", "claim"])
@@ -953,3 +1089,69 @@ async def test_heartbeat_executions_never_beat(
     assert tick.executed == [tick.agent_id]
     await worker_http.ready(expected=False)
     assert not loop.done()
+
+
+async def test_loop_selects_again_when_a_slot_frees_instead_of_after_the_cadence(
+    tick: _TickHarness, worker_http: WorkerHTTP, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given two slots, four due agents and a first tick that fills both slots
+    _ = _use_slots(monkeypatch, 2)
+    tick.advance_claims = True
+    tick.agents.extend(_other_agent(tick) for _ in range(3))
+    loop = _start_loop(worker_http, monkeypatch)
+    # Then the loop waits for a slot for at most one cadence
+    assert await worker_http.pacing.next_wait() == heartbeat.HEARTBEAT_INTERVAL_SECONDS
+    assert tick.claims == 2
+    # When the running heartbeats finish and free their slots
+    tick.run_until.set()
+    # Then the other two were started, and only the next selection found nothing due, all without a cadence passing
+    assert await worker_http.pacing.next_wait() == heartbeat.HEARTBEAT_INTERVAL_SECONDS
+    assert tick.claims == 4
+    assert len(tick.limits) == 3
+    assert worker_http.pacing.now == 0
+    assert sorted(tick.executed) == sorted(agent.id for agent in tick.agents)
+    # And stopped-container reconciliation kept to its own cadence through the refills
+    assert len(tick.reconciles) == 1
+    await worker_http.pacing.step(heartbeat.HEARTBEAT_INTERVAL_SECONDS)
+    assert len(tick.reconciles) == 2
+    assert not loop.done()
+
+
+async def test_loop_keeps_ticking_and_beating_while_every_slot_stays_held_past_the_progress_budget(
+    tick: _TickHarness, worker_http: WorkerHTTP, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given two slots held by heartbeats that outlast the progress budget, and more agents due
+    _ = _use_slots(monkeypatch, 2)
+    tick.advance_claims = True
+    tick.agents.extend(_other_agent(tick) for _ in range(3))
+    loop = _start_loop(worker_http, monkeypatch)
+    assert await worker_http.pacing.next_wait() == heartbeat.HEARTBEAT_INTERVAL_SECONDS
+    # When two budgets pass without a slot freeing
+    for _ in range(2):
+        await worker_http.pacing.step(BUDGET + 1)
+        # Then each cadence selected again and beat, so the worker stays ready
+        await worker_http.ready(expected=True)
+    assert len(tick.limits) == 3
+    assert tick.claims == 2
+    assert not loop.done()
+    tick.run_until.set()
+    await heartbeat.drain_heartbeat_tasks(grace_seconds=1)
+
+
+async def test_cancelling_the_loop_while_it_waits_for_a_slot_leaves_no_waiter_behind(
+    tick: _TickHarness, worker_http: WorkerHTTP, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a loop parked for a free slot while the one slot runs an admitted heartbeat
+    slots = _use_slots(monkeypatch, 1)
+    tick.agents.append(_other_agent(tick))
+    loop = _start_loop(worker_http, monkeypatch)
+    assert await worker_http.pacing.next_wait() == heartbeat.HEARTBEAT_INTERVAL_SECONDS
+    # When shutdown closes admission, cancels the loop and drains
+    heartbeat.close_heartbeat_admission()
+    loop.cancel()
+    _ = await asyncio.gather(loop, return_exceptions=True)
+    tick.run_until.set()
+    await heartbeat.drain_heartbeat_tasks(grace_seconds=1)
+    # Then the admitted heartbeat ran, its slot is free and nothing still waits on the slots
+    assert tick.executed == [tick.agent_id]
+    assert not slots.locked()

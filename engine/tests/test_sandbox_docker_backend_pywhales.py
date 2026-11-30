@@ -1,13 +1,19 @@
 import asyncio
+import sys
 import threading
 import tracemalloc
 from collections.abc import Generator, Iterable, Iterator
 from contextlib import contextmanager
+from functools import partial
+from time import monotonic
 from typing import Any, cast, override
 
 import pytest
 from anyio import CancelScope, current_time
+from pywhales import DockerClient
+from pywhales.exceptions import DockerTimeout
 
+from app.config import get_settings
 from app.services.sandbox.base import ExecutionDeadline, TerminationReason
 from app.services.sandbox.config import SandboxConfig
 from app.services.sandbox.local import docker_backend as docker_backend_module
@@ -495,7 +501,8 @@ class GatedClient(FakeDockerClient):
         if stage == self.parked_stage:
             self.gate.park()
 
-    def build(self) -> GatedClient:
+    def build(self, *, default_timeout: float | None = None) -> GatedClient:
+        assert default_timeout is None or default_timeout > 0
         self.reach("client")
         return self
 
@@ -672,3 +679,43 @@ async def test_scope_cancellation_is_redelivered_yet_the_container_is_still_remo
         assert client.container.remove_calls == [(client.created_container, True)]
     finally:
         await settle(client, task)
+
+
+@pytest.mark.parametrize(
+    ("configured", "max_timeout", "expected"),
+    [(120.0, 60, 120.0), (30.0, 300, 300.0), (0.0, 60, None)],
+)
+def test_client_is_built_with_a_cli_deadline_that_never_undercuts_the_longest_execution(
+    monkeypatch: pytest.MonkeyPatch, configured: float, max_timeout: int, expected: float | None
+) -> None:
+    # Given the guest client's CLI deadline setting and a sandbox that may run for ``max_timeout`` seconds.
+    built: list[float | None] = []
+
+    def factory(*, default_timeout: float | None = None) -> FakeDockerClient:
+        built.append(default_timeout)
+        return FakeDockerClient()
+
+    monkeypatch.setattr(docker_backend_module, "_get_docker", lambda: factory)
+    monkeypatch.setattr(get_settings(), "OPENCLAW_DOCKER_CLI_TIMEOUT_SECONDS", configured)
+    backend = DockerBackend(SandboxConfig(max_timeout=max_timeout))
+    # When the backend loads its client, twice.
+    _ = backend.client
+    _ = backend.client
+    # Then one client was built, with the deadline the setting gives (longer only to cover ``container.wait``), or none.
+    assert built == [expected]
+
+
+def test_a_stalled_cli_call_is_killed_at_the_configured_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a Docker CLI that never answers and a one second deadline from the settings.
+    stalled = "import time; time.sleep(30)"
+    monkeypatch.setattr(
+        docker_backend_module, "_docker_client_cls", partial(DockerClient, client_call=[sys.executable, "-c", stalled])
+    )
+    monkeypatch.setattr(get_settings(), "OPENCLAW_DOCKER_CLI_TIMEOUT_SECONDS", 1.0)
+    backend = DockerBackend(SandboxConfig(max_timeout=1))
+    # When the backend's own client makes a call.
+    started = monotonic()
+    with pytest.raises(DockerTimeout):
+        _ = backend.client.info()
+    # Then the call failed at the deadline instead of holding its worker thread for the stall.
+    assert monotonic() - started < 15

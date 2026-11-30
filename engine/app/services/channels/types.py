@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from app.core.domain.channels import ChannelType
+from app.records.outbound_plan import OutboundProvider
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +76,10 @@ CHANNEL_TYPES: Final[dict[str, ChannelKind]] = {
 }
 
 
+# Every character ``str.strip()`` removes, which ``normalize_channel_type`` relies on; SQL trims the same set.
+BLANK_CHARS: Final[str] = "".join(c for c in map(chr, range(0x3001)) if c.isspace())
+
+
 def normalize_channel_type(value: str | None) -> str | None:
     """Normalize a free-form channel name to the stored ``channel_type``."""
     if value in (None, ""):
@@ -99,6 +104,25 @@ def outbound_provider_key(value: str | None) -> str | None:
     if kind:
         return kind.outbound_key
     return stored
+
+
+def im_provider_key(value: str | None) -> OutboundProvider | None:
+    """The outbound provider a report to this channel is delivered through, else ``None`` (web, agent, skill-only, unknown).
+
+    The one place that decides which channels have a reply channel and which provider carries it, for the claim's
+    provider bucket, its delivery-time check and the outbound plan alike. Unlike ``outbound_provider_key``, which names
+    proactive tool routing (Teams is ``teams`` there), it returns the provider a persisted plan targets.
+    """
+    kind = CHANNEL_TYPES.get(normalize_channel_type(value) or "")
+    if kind is None or not kind.supports_inbound:
+        return None
+    return OutboundProvider.ZALO if kind.channel_type is ChannelType.ZALO else OutboundProvider(kind.channel_type)
+
+
+# Every stored channel name and alias a report can reach a provider through, with the key delivery resolves it to.
+IM_PROVIDER_KEYS: Final[dict[str, str]] = {
+    name: provider.value for name in (*CHANNEL_TYPES, *_ALIASES) if (provider := im_provider_key(name)) is not None
+}
 
 
 def is_known_channel_type(value: str | None) -> bool:

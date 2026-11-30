@@ -96,6 +96,11 @@ async def test_chat_upload_applies_filename_limit(
     if expected_status == 200:
         assert response.json()["size"] == size
         assert response.json()["is_image"] is is_image
+    else:
+        assert response.json()["detail"] == (
+            f"Document is too large to read safely ({size / 1024 / 1024:.1f} MB). "
+            "Please split or convert it to a smaller text/Markdown excerpt first."
+        )
 
 
 @pytest.mark.parametrize(("size", "expected_status"), [(50 * 1024 * 1024, 200), (50 * 1024 * 1024 + 1, 400)])
@@ -110,3 +115,8 @@ async def test_workspace_image_upload_uses_file_limit(
     assert response.status_code == expected_status
     if expected_status == 200:
         assert response.json()["size"] == size
+    else:
+        assert response.json()["detail"] == (
+            "Document is too large to read safely (50.0 MB). "
+            "Please split or convert it to a smaller text/Markdown excerpt first."
+        )

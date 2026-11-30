@@ -9,6 +9,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, status
 
+from app.api.multipart_body import MULTIPART_OVERHEAD_BYTES, MultipartBodyRoute
 from app.core.client_address import get_client_ip
 from app.core.security import get_current_user
 from app.records.user import UserRecord
@@ -18,13 +19,14 @@ from app.services.document_parser.errors import DocumentTooLargeError
 from app.services.document_parser.service import read_bytes_limited
 from app.services.organization_admissions import read_evidence, submit_request, verify_submission_token
 
-router = APIRouter(tags=["organization-admissions"])
+router = APIRouter(tags=["organization-admissions"], route_class=MultipartBodyRoute)
 
 
 @router.post(
     "/organization-admissions",
     response_model=OrganizationAdmissionAcknowledgment,
     status_code=status.HTTP_202_ACCEPTED,
+    max_body_size=MAX_EVIDENCE_BYTES + MULTIPART_OVERHEAD_BYTES,
 )
 async def submit_organization_admission(
     request: Request, quote_token: str = Form(...), file: UploadFile = File(...)

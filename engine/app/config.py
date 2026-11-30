@@ -252,6 +252,12 @@ class Settings(BaseSettings):
     # Threads of the system email lane: authentication, broadcast, admission and incident mail (the leased workers send
     # up to 5 + 5 + 5 + 4 at once) and the invitation, reset, verification and SMTP-test sends of request handlers.
     SYSTEM_EMAIL_LANE_THREADS: int = Field(default=32, ge=1, le=128)
+    # Threads of the guest-config lane: every openclaw.json rewrite a native claim, a company model push or an MCP
+    # restore makes (atomic JSON writes with fsync, the OAuth profile read, the config rehearsal) runs there, apart from
+    # the event loop and every other thread pool, as do a guest start's rehearsal and state preparation and the MCP
+    # config sync. A step holds a thread for as long as its fsync takes, so a slow volume can occupy no more than this
+    # many; further callers wait for a thread, up to 8 per thread, and are then refused.
+    GUEST_CONFIG_LANE_THREADS: int = Field(default=8, ge=1, le=64)
     # Public auth throttling: fixed windows in Redis, checked before any password check or email send.
     AUTH_RATE_LIMIT_WINDOW_SECONDS: int = Field(default=300, ge=1)
     # Attempts per window for one account (login, forgot-password, resend-verification each count separately).
@@ -303,6 +309,8 @@ class Settings(BaseSettings):
     GATEWAY_REPORT_MAX_ATTEMPTS: int = Field(default=30, ge=1)
     GATEWAY_REPORT_MAX_AGE_HOURS: int = Field(default=24, ge=1)
     GATEWAY_REPORT_TENANT_CLAIM_LIMIT: int = Field(default=5, ge=1)
+    # An IM provider can occupy at most this many concurrent slots in one relay process.
+    GATEWAY_REPORT_PROVIDER_CLAIM_LIMIT: int = Field(default=5, ge=1)
     # Master switch for Feishu/WeCom/DingTalk token sharing. 0 disables.
     IM_TOKEN_CACHE_TTL_SECONDS: int = 1
 
@@ -380,7 +388,7 @@ class Settings(BaseSettings):
 
     # Docker (for Agent containers)
     DOCKER_NETWORK: str = "maraclaw_network"
-    MARACLAW_OPENCLAW_IMAGE: str = "arm64-openclaw:2026.11.10"
+    MARACLAW_OPENCLAW_IMAGE: str = "arm64-openclaw:2026.11.12"
     OPENCLAW_GATEWAY_PORT: int = 18789
     OPENCLAW_THINKING_DEFAULT: (
         Literal["off", "minimal", "low", "medium", "high", "xhigh", "adaptive", "max", "ultra"] | None
@@ -394,6 +402,8 @@ class Settings(BaseSettings):
     SCHEDULE_MAX_CONCURRENT_EXECUTIONS: int = Field(default=8, ge=1, le=256)
     # Per-worker cap on concurrently running trigger invocations (claimed triggers and agent-to-agent wakes share it).
     TRIGGER_MAX_CONCURRENT_INVOCATIONS: int = Field(default=8, ge=1, le=256)
+    # Per-worker cap on concurrently running agent heartbeats.
+    HEARTBEAT_CONCURRENCY: int = Field(default=10, ge=1, le=100)
     # Wall-clock budget of one background run. When it runs out the run stops at its next guarded checkpoint and is
     # recorded as timed out, so a hung tool cannot hold its lease or capacity slot indefinitely.
     SCHEDULE_RUN_BUDGET_SECONDS: float = Field(default=1800.0, gt=0, le=86400, allow_inf_nan=False)

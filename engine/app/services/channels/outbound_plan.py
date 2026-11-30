@@ -6,8 +6,6 @@ from typing import assert_never
 from urllib.parse import urlsplit
 from uuid import UUID, uuid5
 
-from pydantic import TypeAdapter
-
 from app.core.domain.channels import ChannelType
 from app.core.json_types import json_as_str_or, json_object_from
 from app.dao.channel_config_dao import channel_config_dao
@@ -17,10 +15,9 @@ from app.records.channel_media import StoredFile
 from app.records.chat import ChatSessionRecord
 from app.records.outbound_plan import OutboundChunk, OutboundFileChunk, OutboundPlan, OutboundProvider, OutboundTarget
 from app.services.channels.google_chat import _service_account_info, parse_external_conv_id
-from app.services.channels.types import outbound_provider_key
+from app.services.channels.types import im_provider_key
 from app.services.wechat_channel import WECHAT_ILINK_BASE_URL
 
-_provider = TypeAdapter(OutboundProvider)
 _LIMITS: dict[OutboundProvider, int] = {
     OutboundProvider.FEISHU: 20000,
     OutboundProvider.SLACK: 4000,
@@ -44,7 +41,9 @@ class ConfiguredOutbound:
 
 
 async def configured_outbound(agent: AgentRecord, session: ChatSessionRecord) -> ConfiguredOutbound:
-    provider = _provider.validate_python(outbound_provider_key(session.source_channel))
+    provider = im_provider_key(session.source_channel)
+    if provider is None:
+        raise ValueError("IM provider is unavailable")
     channel_type = ChannelType.ZALO if provider == OutboundProvider.ZALO else ChannelType(provider)
     config = await channel_config_dao.get_configured_for_agent(agent.id, channel_type=channel_type)
     if config is None and provider == OutboundProvider.FEISHU and agent.tenant_id is not None:

@@ -21,7 +21,10 @@ from app.records.agent import AgentRecord
 from app.records.organization_plan import OrganizationPlanId
 from app.services import agent_resource_pressure as pressure, agent_resource_pressure_events as events
 from app.services.agent_resource_pressure_docker import GuestInspection
+from app.services.docker_capacity import DockerPriority
 from app.services.organization_plans import plan_for
+from docker_lane_fakes import BusyLane
+from thread_lane_fixtures import forbid_shared_threads
 
 GIB = 1024**3
 PRO = OrganizationPlanId.PRO
@@ -413,6 +416,36 @@ async def test_a_kill_is_still_stored_against_the_tier_limit_when_docker_cannot_
     (call,) = world.episodes.calls
     tier_limit = int(plan_for(PRO).guest_memory_bytes)
     assert (call["limit_value"], call["detail"]) == (tier_limit, {"tier_limit": tier_limit})
+
+
+async def test_the_inspection_takes_one_background_lane_slot_and_no_shared_thread(
+    world: World, monkeypatch: pytest.MonkeyPatch
+):
+    _ = _agent(world)
+    _guest(world)
+    lane = BusyLane(monkeypatch, events)
+
+    with forbid_shared_threads(monkeypatch):
+        await events.record_oom_event(_event())
+
+    assert lane.admitted == [("inspect", DockerPriority.BACKGROUND)]
+    assert world.docker.inspect_calls == [[CONTAINER]]
+
+
+async def test_a_kill_is_stored_against_the_tier_limit_when_the_lane_refuses_the_inspection(
+    world: World, monkeypatch: pytest.MonkeyPatch
+):
+    _ = _agent(world)
+    _guest(world)
+    lane = BusyLane(monkeypatch, events)
+    lane.refuse_first(1)
+
+    await events.record_oom_event(_event())
+
+    (call,) = world.episodes.calls
+    tier_limit = int(plan_for(PRO).guest_memory_bytes)
+    assert (call["limit_value"], call["detail"]) == (tier_limit, {"tier_limit": tier_limit})
+    assert (lane.refused, world.docker.inspect_calls, world.warnings.messages) == (["inspect"], [], [])
 
 
 async def test_a_guest_without_a_memory_limit_is_not_recorded(world: World):

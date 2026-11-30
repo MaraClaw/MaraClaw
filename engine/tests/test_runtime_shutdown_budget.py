@@ -8,19 +8,27 @@ through cancellation (``drain_on_cancel``) until the scenario releases it.
 import asyncio
 import selectors
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from itertools import accumulate
+from types import SimpleNamespace
 from typing import override
+from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import WebSocket
 from pydantic import ValidationError
+from starlette.types import Message
 
-from app.api import background_tasks
+from app.api import background_tasks, websocket
 from app.config import FARGATE_MAX_STOP_TIMEOUT_SECONDS, SHUTDOWN_KILL_MARGIN_SECONDS, Settings, get_settings
 from app.runtime import lifecycle, shutdown_budget
-from app.runtime.shutdown_budget import STEP_SHARES, TAIL_SECONDS, TAIL_SHARES, ShutdownBudget
+from app.runtime.shutdown_budget import SETTLE_FRACTION, STEP_SHARES, TAIL_SECONDS, TAIL_SHARES, ShutdownBudget
 from app.services import heartbeat, scheduler_tasks
 from app.services.agent_setup_lock import drain_on_cancel
+from app.services.openclaw_native_capacity import native_capacity
+from app.services.realtime_runtime import router as realtime
 from producer_admission_fixtures import producer_admission
+from thread_lane_fixtures import ParkedThread
 
 __all__ = ["producer_admission"]
 
@@ -32,6 +40,7 @@ HUNG_NAMES = {
     "background task": "stubborn route work",
     "producer task": "heartbeat:stubborn",
     "producer drain": "shutdown: inbox wakes",
+    "parser cleanup": "shutdown: document parser",
 }
 
 
@@ -116,7 +125,14 @@ def test_stop_ends_within_budget_naming_what_hangs_and_closing_every_resource(
 
     if "producer drain" in hangs:
         monkeypatch.setattr(lifecycle, "drain_wake_tasks", drain_forever)
-    stubborn_kinds = hangs - {"producer drain"}
+    parser_release = asyncio.Event()
+
+    async def reap_forever() -> None:
+        await parser_release.wait()
+
+    if "parser cleanup" in hangs:
+        monkeypatch.setattr(lifecycle, "shutdown_document_parser", reap_forever)
+    stubborn_kinds = hangs - {"producer drain", "parser cleanup"}
 
     async def stop() -> tuple[float, list[asyncio.Task[object]], list[asyncio.Task[object]]]:
         loop = asyncio.get_running_loop()
@@ -153,6 +169,7 @@ def test_stop_ends_within_budget_naming_what_hangs_and_closing_every_resource(
         elapsed = loop.time() - started
         running = [task for task in hung if not task.done()]
         release.set()
+        parser_release.set()
         _ = await asyncio.gather(*hung, return_exceptions=True)
         return elapsed, hung, running
 
@@ -201,6 +218,264 @@ def test_each_drain_waits_half_its_slice_before_it_cancels(monkeypatch: pytest.M
     }
 
 
+@dataclass(frozen=True)
+class Withdrawn:
+    """The seconds of loop time a withdrawn socket's presence removal and close take; `None` never ends."""
+
+    presence: float | None
+    close: float | None
+
+
+async def work(name: str, seconds: float | None, events: list[str]) -> None:
+    """Take `seconds` of loop time (or never end), and record how it ended."""
+    try:
+        if seconds is None:
+            await asyncio.Event().wait()
+        else:
+            await asyncio.sleep(seconds)
+    except asyncio.CancelledError:
+        events.append(f"{name}-cancelled")
+        raise
+    events.append(f"{name}-done")
+
+
+def realtime_scene(
+    monkeypatch: pytest.MonkeyPatch, withdrawn: Withdrawn, events: list[str]
+) -> tuple[websocket.ConnectionManager, realtime.RealtimeRouter]:
+    """A manager and router, both the lifecycle's and the websocket module's, whose presence removals take what
+    `withdrawn` says, under a close bound far past the realtime step's share."""
+    monkeypatch.setattr(websocket, "EVICTION_CLOSE_TIMEOUT_SECONDS", 3600.0)
+    instance = realtime.RealtimeRouter()
+
+    async def remove(*, agent_id: str, connection_id: str, presence: realtime.RealtimePresence) -> None:
+        await work("presence", withdrawn.presence, events)
+
+    monkeypatch.setattr(instance, "unregister_connection_id", remove)
+    manager = websocket.ConnectionManager()
+    monkeypatch.setattr(websocket, "realtime_router", instance)
+    monkeypatch.setattr(websocket, "manager", manager)
+    monkeypatch.setattr(lifecycle, "realtime_router", instance)
+    return manager, instance
+
+
+async def listed_socket(
+    manager: websocket.ConnectionManager, agent_id: str, withdrawn: Withdrawn, events: list[str], closes: list[int]
+) -> WebSocket:
+    """A registered, listed socket whose close takes what `withdrawn` says."""
+
+    async def receive() -> Message:
+        return {"type": "websocket.connect"}
+
+    async def send(message: Message) -> None:
+        if message["type"] == "websocket.close":
+            closes.append(message["code"])
+            await work("close", withdrawn.close, events)
+
+    socket = WebSocket({"type": "websocket", "headers": []}, receive, send)
+    await socket.accept()
+    socket.state.realtime_connection_id = agent_id
+    socket.state.realtime_presence = {"agent_id": agent_id}
+    manager.active_connections[agent_id] = [(socket, None, None)]
+    return socket
+
+
+async def withdraw_one_by_resubscribe_and_one_by_eviction(
+    manager: websocket.ConnectionManager, withdrawn: Withdrawn, events: list[str]
+) -> None:
+    evicted = await listed_socket(manager, "evicted", withdrawn, events, [])
+    assert [manager.timed_out("evicted", evicted) for _ in range(websocket.STALLED_SEND_EVICTION_THRESHOLD)][-1]
+    _ = await listed_socket(manager, "resubscribed", withdrawn, events, [])
+    await manager.close_local_connections()
+
+
+async def stop_runtime() -> float:
+    """Stop a runtime that attempted the realtime router, the pools and logging; return the loop time it took."""
+    loop = asyncio.get_running_loop()
+    runtime = lifecycle.Runtime()
+    runtime.pool_attempted = runtime.realtime_attempted = runtime.logging_attempted = True
+    started = loop.time()
+    await runtime.stop()
+    return loop.time() - started
+
+
+async def test_stop_closes_pools_and_logging_while_native_executor_work_is_still_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    held, events = ParkedThread(), []
+    warnings = record_warnings(monkeypatch)
+
+    def before_database() -> None:
+        assert not held.finished.is_set()
+
+    fake_resources(monkeypatch, events, before_database)
+    native = asyncio.create_task(native_capacity().run(held.run))
+    runtime = lifecycle.Runtime()
+    runtime.pool_attempted = runtime.logging_attempted = True
+    try:
+        await asyncio.wait_for(held.entered.wait(), 5)
+        await asyncio.wait_for(runtime.stop(), 5)
+        assert not held.finished.is_set()
+        assert events == RESOURCES
+        assert any("Native capacity closed with 1 jobs in flight" in warning for warning in warnings)
+    finally:
+        held.release.set()
+        await asyncio.wait_for(native, 5)
+        background_tasks.start_background_tasks()
+
+
+@pytest.mark.parametrize(
+    ("withdrawn", "ends_after", "expected"),
+    [
+        (Withdrawn(presence=0.3, close=0.4), 0.4, ["presence-done", "close-done"]),
+        (Withdrawn(presence=None, close=0.4), None, ["close-done", "presence-cancelled"]),
+        (Withdrawn(presence=0.3, close=None), None, ["presence-done", "close-cancelled"]),
+    ],
+    ids=["finish", "stalled-presence-removal", "stalled-close"],
+)
+def test_realtime_shutdown_lets_withdrawn_socket_work_finish_or_cancels_it_before_the_pools_close(
+    monkeypatch: pytest.MonkeyPatch, withdrawn: Withdrawn, ends_after: float | None, expected: list[str]
+) -> None:
+    # Given a socket the subscriber gap withdrew and one a stalled send evicted, both still being removed and closed.
+    events: list[str] = []
+    fake_resources(monkeypatch, events, lambda: None)
+
+    async def stop_router() -> None:
+        events.append("realtime-stopped")
+
+    manager, instance = realtime_scene(monkeypatch, withdrawn, events)
+    monkeypatch.setattr(instance, "stop", stop_router)
+
+    async def stop() -> float:
+        await withdraw_one_by_resubscribe_and_one_by_eviction(manager, withdrawn, events)
+        return await stop_runtime()
+
+    try:
+        elapsed = asyncio.run(stop(), loop_factory=VirtualClockLoop)
+    finally:
+        background_tasks.start_background_tasks()
+
+    # Then the router stopped first, each piece of work finished or was cancelled, within the drain's grace, and none of
+    # it was left for after the pools. Removal and close run side by side, so the step takes the slower of the two.
+    ends = dict(zip(STEP_SHARES, accumulate(STEP_SHARES.values()), strict=True))
+    assert elapsed == pytest.approx(ends["realtime"] / 2 if ends_after is None else ends_after)
+    assert events[0] == "realtime-stopped"
+    assert events[1 : events.index("database")] == [name for name in expected for _ in range(2)]
+    assert events[events.index("database") :] == ["database", "redis", "llm", "outbound", "tavily", "mcp", "logging"]
+    assert not manager._eviction_tasks
+
+
+def test_a_router_stop_that_raises_does_not_keep_the_realtime_step_from_draining_withdrawn_sockets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given withdrawn sockets still closing and a router whose stop fails.
+    events: list[str] = []
+    fake_resources(monkeypatch, events, lambda: None)
+
+    async def failing_stop() -> None:
+        events.append("realtime-stop-failed")
+        raise RuntimeError("stop failed")
+
+    withdrawn = Withdrawn(presence=0.3, close=0.4)
+    manager, instance = realtime_scene(monkeypatch, withdrawn, events)
+    monkeypatch.setattr(instance, "stop", failing_stop)
+
+    async def stop() -> float:
+        await withdraw_one_by_resubscribe_and_one_by_eviction(manager, withdrawn, events)
+        return await stop_runtime()
+
+    try:
+        elapsed = asyncio.run(stop(), loop_factory=VirtualClockLoop)
+    finally:
+        background_tasks.start_background_tasks()
+
+    # Then the drain still ran to completion before the pools closed, and the failure did not stop the other steps.
+    assert elapsed == pytest.approx(0.4)
+    assert events[: events.index("database")] == [
+        "realtime-stop-failed",
+        "presence-done",
+        "presence-done",
+        "close-done",
+        "close-done",
+    ]
+    assert events[events.index("database") :] == ["database", "redis", "llm", "outbound", "tavily", "mcp", "logging"]
+    assert not manager._eviction_tasks
+
+
+def test_a_stalled_subscriber_close_still_drains_within_the_step_deadline_and_admits_no_resubscribe_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given withdrawn sockets still closing, a listed one a resubscribe would withdraw, and a subscriber that sits in
+    # its close when the stop cancels it, and whose redis-py reconnect acknowledges again after the stop began.
+    events: list[str] = []
+    warnings = record_warnings(monkeypatch)
+    fake_resources(monkeypatch, events, lambda: None)
+    withdrawn = Withdrawn(presence=0.3, close=0.4)
+    manager, instance = realtime_scene(monkeypatch, withdrawn, events)
+    waiting_for_ack, late_ack, release_close = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    acknowledgments = 0
+
+    class StalledClose:
+        def __init__(self) -> None:
+            self.acknowledged = False
+
+        async def subscribe(self, channel: str) -> None:
+            return None
+
+        async def get_message(self, **_options: object) -> dict[str, object]:
+            nonlocal acknowledgments
+            acknowledgments += 1
+            if acknowledgments == 2:
+                waiting_for_ack.set()
+                await late_ack.wait()
+            if acknowledgments > 2:
+                await asyncio.Event().wait()
+            return {"type": "subscribe", "channel": instance._instance_channel().encode()}
+
+        async def aclose(self) -> None:
+            _ = await drain_on_cancel(release_close.wait())
+
+    async def pool() -> SimpleNamespace:
+        return SimpleNamespace(connection_pool=None)
+
+    monkeypatch.setattr(realtime, "get_pubsub_redis", pool)
+    monkeypatch.setattr(realtime, "AcknowledgedPubSub", lambda _pool: StalledClose())
+
+    async def stop() -> tuple[float, WebSocket, list[int]]:
+        await withdraw_one_by_resubscribe_and_one_by_eviction(manager, withdrawn, events)
+        listed_closes: list[int] = []
+        listed = await listed_socket(manager, "listed", withdrawn, events, listed_closes)
+        await instance.start(AsyncMock(), manager.close_local_connections)
+        subscriber = instance._subscriber_task
+        assert subscriber is not None
+        await waiting_for_ack.wait()
+
+        async def acknowledge_again() -> None:
+            await asyncio.sleep(0.2)  # while the withdrawn sockets, which need 0.4, are still closing
+            late_ack.set()
+
+        late = asyncio.create_task(acknowledge_again())
+        # When the runtime stops, the subscriber's close never returns, and its acknowledgment arrives meanwhile.
+        elapsed = await stop_runtime()
+        release_close.set()
+        _ = await asyncio.gather(subscriber, late, return_exceptions=True)
+        return elapsed, listed, listed_closes
+
+    try:
+        elapsed, listed, listed_closes = asyncio.run(stop(), loop_factory=VirtualClockLoop)
+    finally:
+        background_tasks.start_background_tasks()
+
+    # Then the stop gave up on the subscriber at the step's deadline, naming it, instead of holding the step, the
+    # withdrawn sockets were drained before the pools closed, and the late acknowledgment withdrew nothing.
+    ends = dict(zip(STEP_SHARES, accumulate(STEP_SHARES.values()), strict=True))
+    assert elapsed == pytest.approx(ends["realtime"] * (1 - SETTLE_FRACTION))
+    assert any("Realtime subscriber tasks" in warning for warning in warnings)
+    assert events[: events.index("database")] == ["presence-done"] * 2 + ["close-done"] * 2
+    assert not manager._eviction_tasks
+    assert manager.is_live(listed)
+    assert not listed_closes
+
+
 def test_a_step_never_takes_the_time_reserved_for_the_steps_after_it() -> None:
     # Given the default budget on a fake clock, whose pre-tail shares fill what the tail leaves.
     now = 0.0
@@ -215,7 +490,7 @@ def test_a_step_never_takes_the_time_reserved_for_the_steps_after_it() -> None:
     assert budget.slice("wrappers") == STEP_SHARES["route background tasks"] + STEP_SHARES["wrappers"]
     # When every step before the tail overran, those steps get nothing and the tail keeps its reserve.
     now = 75 - TAIL_SECONDS + 1
-    assert budget.slice("incident alerts") == 0
+    assert budget.slice("document parser") == 0
     assert budget.slice("database") == TAIL_SHARES["database"] - 1
     now = 75 - TAIL_SHARES["logging"]
     assert budget.slice("MCP sessions") == 0
@@ -223,7 +498,7 @@ def test_a_step_never_takes_the_time_reserved_for_the_steps_after_it() -> None:
     now = 0.0
     half = ShutdownBudget(TAIL_SECONDS + sum(STEP_SHARES.values()) / 2, lambda: now)
     assert half.slice("route background tasks") == STEP_SHARES["route background tasks"] / 2
-    now = half.slice("incident alerts")
+    now = half.slice("document parser")
     assert now == sum(STEP_SHARES.values()) / 2
     assert half.slice("database") == TAIL_SHARES["database"]
 

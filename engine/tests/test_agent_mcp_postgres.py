@@ -18,9 +18,10 @@ from app.services import agent_manager as manager_module, guest_readiness
 from app.services.agent_manager import AgentManager
 from app.services.agent_mcp_sync import desired_servers, sync_mcp_config
 from app.services.agent_setup_lock import setup_workspace_lock
+from guest_config_fakes import BlockingCalls, blocking
 from test_guest_start_safety import Docker
 
-__all__ = ["client", "mcp", "mcp_db"]
+__all__ = ["blocking", "client", "mcp", "mcp_db"]
 
 _SERVERS: list[JsonObject] = [
     {
@@ -67,7 +68,7 @@ async def test_crud_without_guest_file_is_encrypted_and_lists_only_database(mcp:
 
 @pytest.mark.parametrize("mode", ["running", "resume", "create", "recreate", "migrate"])
 async def test_database_restores_all_transports_on_real_lifecycle_paths(
-    mcp: MCPHarness, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, mode: str
+    mcp: MCPHarness, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, blocking: BlockingCalls, mode: str
 ):
     for payload in _SERVERS:
         assert (await client.post(mcp.url, json=payload)).status_code == 201
@@ -96,6 +97,7 @@ async def test_database_restores_all_transports_on_real_lifecycle_paths(
     monkeypatch.setattr(
         docker, "start", lambda reference: setattr(docker.inspect(reference).state, "status", "running"), raising=False
     )
+    blocking.reset()
     async with setup_workspace_lock(mcp.path.parent):
         if mode == "recreate":
             await manager.replace_container(agent)
@@ -104,6 +106,7 @@ async def test_database_restores_all_transports_on_real_lifecycle_paths(
                 docker.guests.clear()
                 agent.container_id = None
             await manager.start_container(agent)
+    blocking.assert_off_the_loop()
     assert mcp.servers() == expected
     assert mcp.path.stat().st_mode & 0o777 == 0o600
     if mode in {"running", "resume"}:

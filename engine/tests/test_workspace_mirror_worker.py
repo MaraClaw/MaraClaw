@@ -6,15 +6,18 @@ from uuid import UUID, uuid4
 import pytest
 from psycopg import OperationalError
 
+from agent_deletion_fixtures import deletion_scenario
 from app.config import get_settings
 from app.core.thread_slots import SlotsBusyError
 from app.db.errors import DbError
 from app.records.agent import AgentRecord
-from app.services import workspace_mirror_worker as worker
+from app.services import workspace_mirror, workspace_mirror_worker as worker
 from app.services.workspace_mirror import PASS_BUDGET_SECONDS, MirrorReconcileError, ReconcileReport
+from managed_storage_fixtures import quota_world
 from worker_progress_fixtures import WorkerHTTP, worker_http
+from workspace_mirror_fixtures import HOUR_NS, Mirror, mirror
 
-__all__ = ["worker_http"]
+__all__ = ["deletion_scenario", "mirror", "quota_world", "worker_http"]
 
 
 def _agents(count: int) -> list[AgentRecord]:
@@ -137,6 +140,38 @@ async def test_without_a_durable_store_the_loop_pages_nothing_but_keeps_beating(
     await worker_http.ready(expected=True)
     assert (directory.cursors, mirrored) == ([], [])
     assert sleeps == [get_settings().WORKSPACE_MIRROR_INTERVAL_SECONDS] * 2
+    assert not task.done()
+
+
+async def test_a_worker_pass_beats_and_retries_a_refused_object_after_its_backoff(
+    mirror: Mirror, monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP, sleeps: list[float], tmp_path: Path
+) -> None:
+    archived, healthy = "workspace/a.bin", "workspace/b.txt"
+    await mirror.put(archived, b"cold")
+    mirror.archive(archived)
+    _ = mirror.write(healthy, b"healthy")
+    agent = await mirror.agent()
+    directory = Directory([agent])
+    task = start(monkeypatch, worker_http, tmp_path, directory, [], mirror_with=workspace_mirror.mirror_agent)
+
+    await asyncio.wait_for(worker_http.pacing.entered.get(), 10)
+    assert mirror.stored(healthy) == b"healthy"
+    assert (await mirror.entries())[archived].skip_reason == "refused"
+    downloads = mirror.downloads(archived)
+    mirror.thaw(archived)
+
+    worker_http.pacing.now += worker.progress_budget_seconds() + 1
+    await worker_http.ready(expected=False)
+    worker_http.pacing.release()
+    await asyncio.wait_for(worker_http.pacing.entered.get(), 10)
+    await worker_http.ready(expected=True)
+    assert (mirror.read(archived), mirror.downloads(archived)) == (None, downloads)
+
+    mirror.clock.now_ns += HOUR_NS
+    worker_http.pacing.release()
+    await asyncio.wait_for(worker_http.pacing.entered.get(), 10)
+    assert mirror.read(archived) == b"cold"
+    assert (await mirror.entries())[archived].skip_reason is None
     assert not task.done()
 
 

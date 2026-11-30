@@ -30,7 +30,7 @@ from app.services.document_conversion.resource_policy import ResourcePolicy
 
 SLOT_WAIT_SECONDS: Final = 30.0
 TERMINATE_GRACE_SECONDS: Final = 2.0
-CHROME_SLOTS = ThreadSlots(get_settings().DOCUMENT_CHROME_MAX_CONCURRENCY)
+CHROME_SLOTS = ThreadSlots(get_settings().DOCUMENT_CHROME_MAX_CONCURRENCY, name="document-chrome")
 
 
 class ChromeBusyError(RuntimeError):

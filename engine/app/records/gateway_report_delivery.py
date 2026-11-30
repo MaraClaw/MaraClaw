@@ -54,6 +54,8 @@ class GatewayReportDeliveryRecord:
     created_at: datetime | None = None
     im_plan: OutboundPlan | None = None
     next_chunk: int = 0
+    # The provider bucket ``claim_batch`` charged this lease to; only a claim sets it, and it never follows the session.
+    provider_key: str | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, object]) -> GatewayReportDeliveryRecord:
@@ -76,4 +78,5 @@ class GatewayReportDeliveryRecord:
             created_at=datetime_from_row(row.get("created_at")),
             im_plan=OutboundPlan.model_validate(im_plan) if im_plan is not None else None,
             next_chunk=int_from_row(row.get("next_chunk")),
+            provider_key=str_from_row_opt(row.get("provider_key")),
         )

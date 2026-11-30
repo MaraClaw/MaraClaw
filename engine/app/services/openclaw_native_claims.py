@@ -39,5 +39,5 @@ async def claim_ordinary_turn(agent: AgentRecord, message_id: UUID) -> GatewayMe
             if resolved is None:
                 raise GuestConfigWriteError
             # A failed write rolls the delivery claim back in this transaction.
-            apply_guest_model(fresh, resolved.bundle, resolved.model)
+            await apply_guest_model(fresh, resolved.bundle, resolved.model)
         return message

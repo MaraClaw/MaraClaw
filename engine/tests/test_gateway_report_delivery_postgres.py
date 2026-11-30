@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
@@ -10,8 +11,10 @@ from psycopg.types.json import Jsonb
 from app.dao.gateway_report_delivery_dao import gateway_report_delivery_dao as dao
 from app.db.errors import CheckViolationError
 from app.db.session import transaction
+from app.records.gateway_report_delivery import DestinationKind, GatewayReportDeliveryRecord
 from app.records.outbound_plan import OutboundProvider, OutboundTarget
 from app.services.channels.outbound_plan import build_plan
+from app.services.channels.types import IM_PROVIDER_KEYS, im_provider_key
 from test_chat_submission_postgres import ReceiptDatabase, receipt_db
 
 __all__ = ["receipt_db"]
@@ -314,3 +317,247 @@ async def test_real_schema_rejects_failure_detail_outside_a_bounded_terminal_row
 async def update_in_transaction(db, statement, row_id):
     async with transaction(db.first):
         await db.first.execute(statement, {"id": row_id})
+
+
+PROVIDERS = frozenset(IM_PROVIDER_KEYS.values())
+NOT_IM_CHANNELS = ("web", "agent", "atlassian", "agentbay", "irc", "", " Web\t")
+# Names as Python strips and lowers them: padded with other whitespace, mixed case, a Kelvin sign for a k.
+PADDED_SPELLINGS = {
+    " Slack ": "slack",
+    "\tTEAMS\n": "microsoft_teams",
+    "\u00a0Microsoft_Teams\u3000": "microsoft_teams",
+    "\x1f ZALO_personal \x85": "zalo_personal",
+    "gChat\u2003": "google_chat",
+    "slac\u212a": "slack",
+    "DINGTAL\u212a\u2028": "dingtalk",
+}
+DUE_SINCE = datetime.now(UTC) - timedelta(hours=1)
+SLACK_ONLY = {"slack": 0}
+
+
+class RolledBackError(Exception):
+    """Ends a transaction a test only wanted to observe."""
+
+
+async def add_tenant(db: ReceiptDatabase) -> UUID:
+    tenant = uuid4()
+    async with transaction(db.first):
+        await db.first.execute(
+            "INSERT INTO tenants (id, name, slug, tier) VALUES (%(id)s, %(id)s::text, %(id)s::text, 'ultra')",
+            {"id": tenant},
+        )
+    return tenant
+
+
+async def add_delivery(
+    db: ReceiptDatabase,
+    *,
+    position: int = 0,
+    channel: str | None = None,
+    kind: DestinationKind = "im",
+    tenant: UUID | None = None,
+    status: str = "completed",
+) -> GatewayReportDeliveryRecord:
+    """A delivery due since ``DUE_SINCE`` plus ``position`` seconds; an IM one gets a session on ``channel``.
+
+    ``channel=None`` leaves an IM intent whose session does not exist.
+    """
+    message_id, destination_id = uuid4(), uuid4()
+    async with transaction(db.first):
+        await db.first.execute(
+            "INSERT INTO gateway_messages (id, agent_id, content, status, result) "
+            "VALUES (%(id)s, %(agent)s, 'request', %(status)s, 'result')",
+            {"id": message_id, "agent": db.agent.id, "status": status},
+        )
+        if kind == "im" and channel is not None:
+            await db.first.execute(
+                "INSERT INTO chat_sessions (id, agent_id, user_id, title, source_channel, external_conv_id) "
+                "VALUES (%(id)s, %(agent)s, %(user)s, 'Provider QA', %(channel)s, %(external)s)",
+                {
+                    "id": destination_id,
+                    "agent": db.agent.id,
+                    "user": db.user.id,
+                    "channel": channel,
+                    "external": f"conversation-{destination_id}",
+                },
+            )
+        created = await dao.create_intent(
+            message_id=message_id, destination_kind=kind, destination_id=destination_id, tenant_id=tenant
+        )
+        assert created is not None
+        await db.first.execute(
+            "UPDATE gateway_report_deliveries SET available_at = %(at)s WHERE id = %(id)s",
+            {"id": created.id, "at": DUE_SINCE + timedelta(seconds=position)},
+        )
+        due = await dao.get(created.id)
+    assert due is not None
+    return due
+
+
+async def claim_in_transaction(
+    db: ReceiptDatabase, *, per_tenant_limit: int | None = None, provider_free: Mapping[str, int] | None = None
+) -> list[GatewayReportDeliveryRecord]:
+    async with transaction(db.first):
+        return await dao.claim_batch(
+            limit=100,
+            lease_seconds=60,
+            now=datetime.now(UTC),
+            per_tenant_limit=per_tenant_limit,
+            provider_free=provider_free,
+        )
+
+
+async def stored(db: ReceiptDatabase, row: GatewayReportDeliveryRecord) -> GatewayReportDeliveryRecord:
+    async with transaction(db.second):
+        current = await dao.get(row.id)
+    assert current is not None
+    return current
+
+
+def untouched(current: GatewayReportDeliveryRecord, original: GatewayReportDeliveryRecord) -> bool:
+    return (current.attempts, current.claim_token, current.lease_expires_at, current.available_at) == (
+        0,
+        None,
+        None,
+        original.available_at,
+    )
+
+
+async def test_claim_resolves_every_channel_spelling_to_the_provider_delivery_resolves(receipt_db):
+    # Given due deliveries on every registered name and alias, padded and upper-cased ones, and destinations with no IM.
+    db = receipt_db
+    spellings = (*IM_PROVIDER_KEYS, *PADDED_SPELLINGS)
+    sessions = {raw: await add_delivery(db, channel=raw) for raw in (*spellings, *NOT_IM_CHANNELS)}
+    agent = await add_delivery(db, kind="agent")
+    orphan = await add_delivery(db, channel=None)
+    # When one claim leases them all.
+    claims = await claim_in_transaction(db)
+    # Then each lease carries the provider key the outbound plan resolves, and nothing else is bucketed.
+    buckets = {claim.id: claim.provider_key for claim in claims}
+    assert len(claims) == len(sessions) + 2
+    for raw, row in sessions.items():
+        assert buckets[row.id] == im_provider_key(raw), raw
+    assert buckets[sessions["teams"].id] == buckets[sessions["microsoft_teams"].id] == "microsoft_teams"
+    assert buckets[sessions["zalo"].id] == buckets[sessions["zalo_personal"].id] == "zalo_personal"
+    assert buckets[sessions["gchat"].id] == buckets[sessions["google_chat"].id] == "google_chat"
+    for raw, provider in PADDED_SPELLINGS.items():
+        assert buckets[sessions[raw].id] == provider, raw
+    assert {buckets[sessions[raw].id] for raw in NOT_IM_CHANNELS} == {None}
+    assert buckets[agent.id] is buckets[orphan.id] is None
+
+
+async def test_providers_at_their_ceiling_lease_nothing_but_agents_and_non_im_sessions_are_never_throttled(receipt_db):
+    # Given every IM provider with no free slot.
+    db = receipt_db
+    capped = {raw: await add_delivery(db, position=i, channel=raw) for i, raw in enumerate(IM_PROVIDER_KEYS)}
+    free = {raw: await add_delivery(db, position=i, channel=raw) for i, raw in enumerate(NOT_IM_CHANNELS)}
+    free["agent destination"] = await add_delivery(db, kind="agent")
+    free["no session"] = await add_delivery(db, channel=None)
+    # When the claim runs.
+    claims = await claim_in_transaction(db, provider_free=dict.fromkeys(PROVIDERS, 0))
+    # Then only the unthrottled rows are leased, and a skipped row keeps its attempts, lease and retry time.
+    assert {claim.id for claim in claims} == {row.id for row in free.values()}
+    assert {claim.attempts for claim in claims} == {1}
+    for row in capped.values():
+        assert untouched(await stored(db, row), row)
+
+
+async def test_saturated_provider_cannot_exhaust_the_tenant_rank_of_a_healthy_one(receipt_db):
+    # Given one tenant whose six oldest rows go to a saturated provider, with two newer telegram rows behind them.
+    db = receipt_db
+    tenant = await add_tenant(db)
+    slack = [await add_delivery(db, position=i, channel="slack", tenant=tenant) for i in range(6)]
+    telegram = [await add_delivery(db, position=6 + i, channel="telegram", tenant=tenant) for i in range(2)]
+    # When a tenant cap of three is applied without any provider allowance, the backlog starves telegram.
+    control: list[GatewayReportDeliveryRecord] = []
+
+    async def observe_without_allowance() -> None:
+        async with transaction(db.first):
+            control.extend(await dao.claim_batch(limit=20, lease_seconds=60, now=datetime.now(UTC), per_tenant_limit=3))
+            raise RolledBackError
+
+    with pytest.raises(RolledBackError):
+        await observe_without_allowance()
+    assert {claim.id for claim in control} == {row.id for row in slack[:3]}
+    # Then with slack at its ceiling the same cap is spent on telegram, and no slack row was leased.
+    claims = await claim_in_transaction(db, per_tenant_limit=3, provider_free={"slack": 0, "telegram": 5})
+    assert {claim.id for claim in claims} == {row.id for row in telegram}
+    for row in slack:
+        assert untouched(await stored(db, row), row)
+
+
+async def test_provider_allowance_is_shared_one_row_per_tenant_and_keeps_the_oldest_first(receipt_db):
+    # Given two tenants with five slack rows each, the first tenant's rows all older, and room for three.
+    db = receipt_db
+    first, second = await add_tenant(db), await add_tenant(db)
+    older = [await add_delivery(db, position=i, channel="slack", tenant=first) for i in range(5)]
+    newer = [await add_delivery(db, position=10 + i, channel="slack", tenant=second) for i in range(5)]
+    # When the claim leases at most three slack rows.
+    claims = await claim_in_transaction(db, provider_free={"slack": 3})
+    # Then the second tenant is not shut out by the first one's older backlog.
+    assert {claim.id for claim in claims} == {older[0].id, older[1].id, newer[0].id}
+    for row in (*older[2:], *newer[1:]):
+        assert untouched(await stored(db, row), row)
+
+
+async def test_rows_past_the_allowance_stay_due_and_are_leased_once_their_provider_has_room_again(receipt_db):
+    # Given four due slack rows and a ceiling of two.
+    db = receipt_db
+    rows = [await add_delivery(db, position=i, channel="slack") for i in range(4)]
+    # When the provider is claimed at its ceiling, then full, then with room again.
+    first = await claim_in_transaction(db, provider_free={"slack": 2})
+    full = await claim_in_transaction(db, provider_free=SLACK_ONLY)
+    later = await claim_in_transaction(db, provider_free={"slack": 2})
+    # Then the oldest two go first, nothing leaves while it is full, and the rest follow with one attempt each.
+    assert [claim.id for claim in sorted(first, key=lambda c: c.available_at or DUE_SINCE)] == [r.id for r in rows[:2]]
+    assert full == []
+    assert [claim.id for claim in sorted(later, key=lambda c: c.available_at or DUE_SINCE)] == [r.id for r in rows[2:]]
+    assert {(await stored(db, row)).attempts for row in rows} == {1}
+
+
+async def test_locked_rows_are_skipped_and_still_count_toward_the_provider_allowance(receipt_db):
+    # Given three due slack rows, the oldest locked by another relay's open claim.
+    db = receipt_db
+    rows = [await add_delivery(db, position=i, channel="slack") for i in range(3)]
+    async with transaction(db.second):
+        await db.second.fetchone(
+            "SELECT id FROM gateway_report_deliveries WHERE id = %(id)s FOR UPDATE", {"id": rows[0].id}
+        )
+        # When another relay claims with room for two, it never waits for that lock.
+        with anyio.fail_after(5):
+            claims = await claim_in_transaction(db, provider_free={"slack": 2})
+    # Then it leases only the unlocked one inside its allowance, never a third row, and the locked row is untouched.
+    assert [claim.id for claim in claims] == [rows[1].id]
+    assert untouched(await stored(db, rows[0]), rows[0])
+    assert untouched(await stored(db, rows[2]), rows[2])
+    # And once the lock is gone the oldest row is claimed with the next free slot.
+    again = await claim_in_transaction(db, provider_free={"slack": 2})
+    assert {claim.id for claim in again} == {rows[0].id, rows[2].id}
+
+
+async def test_rows_whose_message_is_not_completed_neither_lease_nor_use_the_allowance(receipt_db):
+    # Given two older slack rows whose reports are still pending and one completed row behind them.
+    db = receipt_db
+    waiting = [await add_delivery(db, position=i, channel="slack", status="pending") for i in range(2)]
+    ready = await add_delivery(db, position=5, channel="slack")
+    # When the claim has room for one slack row.
+    claims = await claim_in_transaction(db, provider_free={"slack": 1})
+    # Then the completed row takes it.
+    assert [claim.id for claim in claims] == [ready.id]
+    for row in waiting:
+        assert untouched(await stored(db, row), row)
+
+
+async def test_a_claimed_row_keeps_its_bucket_when_the_session_moves_to_another_channel(receipt_db):
+    # Given a slack delivery that has been leased.
+    db = receipt_db
+    row = await add_delivery(db, channel="slack")
+    (claim,) = await claim_in_transaction(db, provider_free={"slack": 1})
+    # When its session is later pointed at telegram.
+    async with transaction(db.first):
+        await db.first.execute(
+            "UPDATE chat_sessions SET source_channel = 'telegram' WHERE id = %(id)s", {"id": row.destination_id}
+        )
+    # Then the lease still names slack, which is what the relay releases the process slot under.
+    assert claim.provider_key == "slack"
+    assert (await stored(db, row)).provider_key is None

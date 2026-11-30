@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import json
 from collections.abc import Awaitable, Callable
-from typing import Final, Literal, Protocol, cast, override
+from typing import ClassVar, Final, Literal, Protocol, cast, override
 
 import redis.asyncio as redis
 from redis.asyncio.connection import AbstractConnection
@@ -21,6 +21,8 @@ from redis.exceptions import ConnectionError as RedisConnectionError, MaxConnect
 
 from app.config import get_settings
 from app.core.json_types import JsonObject
+from app.core.lane_metrics import Refusals
+from app.core.metrics import Family, Labels, counter_family, gauge_family
 
 _redis_client: redis.Redis | None = None
 _cache_redis_client: redis.Redis | None = None
@@ -28,6 +30,7 @@ _pubsub_redis_client: redis.Redis | None = None
 _redis_lock: asyncio.Lock | None = None
 
 type _PoolKind = Literal["command", "cache", "pubsub"]
+_refused: Refusals[_PoolKind] = Refusals()
 
 # redis-py reports a timed-out wait for a free connection as a plain ``ConnectionError`` with this message.
 _NO_CONNECTION_AVAILABLE: Final = "No connection available."
@@ -54,12 +57,19 @@ class _CommandPool(redis.BlockingConnectionPool):
             return await get_connection()
         except RedisConnectionError as error:
             if str(error) == _NO_CONNECTION_AVAILABLE and isinstance(error.__cause__, TimeoutError):
+                _refused.record("command")
                 raise RedisPoolOverloadError("Redis command pool exhausted") from error
             raise
+
+    def waiting(self) -> int:
+        # Redis-py's blocking pool parks queued checkouts on this condition. Inspecting the deque never acquires it.
+        return len(self._condition._waiters)
 
 
 class _FailFastPool(redis.ConnectionPool):
     """A pool that never waits: no free connection is pool overload at once."""
+
+    kind: ClassVar[_PoolKind] = "cache"
 
     @override
     async def get_connection(
@@ -69,7 +79,34 @@ class _FailFastPool(redis.ConnectionPool):
         try:
             return await get_connection()
         except MaxConnectionsError as error:
+            _refused.record(self.kind)
             raise RedisPoolOverloadError("Redis pool exhausted") from error
+
+
+class _PubSubPool(_FailFastPool):
+    kind: ClassVar[_PoolKind] = "pubsub"
+
+
+def metric_families() -> tuple[Family, ...]:
+    pools: tuple[tuple[_PoolKind, redis.Redis | None], ...] = (
+        ("command", _redis_client),
+        ("cache", _cache_redis_client),
+        ("pubsub", _pubsub_redis_client),
+    )
+    running: list[tuple[Labels, int]] = []
+    waiting: list[tuple[Labels, int]] = []
+    refused: list[tuple[Labels, int]] = []
+    for kind, client in pools:
+        pool = client.connection_pool if client is not None else None
+        label: Labels = (("pool", kind),)
+        running.append((label, len(pool._in_use_connections) if isinstance(pool, (_CommandPool, _FailFastPool)) else 0))
+        waiting.append((label, pool.waiting() if isinstance(pool, _CommandPool) else 0))
+        refused.append((label, _refused.get(kind)))
+    return (
+        gauge_family("maraclaw_redis_pool_running", "Redis connections checked out from the pool.", running),
+        gauge_family("maraclaw_redis_pool_waiting", "Redis checkouts waiting for a free connection.", waiting),
+        counter_family("maraclaw_redis_pool_refused", "Redis checkouts refused due to pool overload.", refused),
+    )
 
 
 def _lock() -> asyncio.Lock:
@@ -114,7 +151,7 @@ def _pool_kwargs(kind: _PoolKind) -> dict[str, object]:
 
 
 def _new_client(kind: _PoolKind) -> redis.Redis:
-    pool_class = _CommandPool if kind == "command" else _FailFastPool
+    pool_class = {"command": _CommandPool, "cache": _FailFastPool, "pubsub": _PubSubPool}[kind]
     from_url = cast("Callable[..., redis.ConnectionPool]", pool_class.from_url)
     pool = from_url(get_settings().REDIS_URL, **_pool_kwargs(kind))
     return redis.Redis.from_pool(pool)

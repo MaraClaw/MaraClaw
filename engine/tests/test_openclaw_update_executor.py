@@ -2,39 +2,50 @@
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import threading
 import uuid
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import override
 
 import pytest
-from anyio import Event, create_task_group, fail_after, from_thread
+from anyio import Event, create_task_group, fail_after
 from anyio.abc import TaskStatus
 from pywhales.exceptions import DockerException
 
 from app.core.domain.agents import AgentStatus
 from app.records.agent import AgentRecord
 from app.records.openclaw_update import OpenClawUpdateRunRecord, RunJournal, RunState
+from app.runtime.tasks import capped_backoff
 from app.services import openclaw_update_executor as executor_module
 from app.services.agent_manager import guest_container_name
 from app.services.agent_setup_lock import setup_workspace_lock
+from app.services.docker_capacity import DockerBusyError, DockerPriority
 from app.services.guest_identity import GuestOwnershipError
 from app.services.openclaw_update_docker import ContainerInfo
 from app.services.openclaw_update_executor import READY_PASSES, UpgradeExecutor
 from app.services.openclaw_update_snapshot import commit_snapshot, drop_snapshot, restore_snapshot, snapshot_path
+from docker_lane_fakes import BusyLane
 from host_disk_fakes import full_disk
 from openclaw_update_fakes import (
     NEW_IMAGE,
     OLD_IMAGE,
+    REGISTRY_IMAGE,
     FakeContainer,
     FakeDocker,
     FakeManager,
     FakeStore,
+    record_backoff,
     use_probe_clock,
+    use_target_image,
 )
+from thread_lane_fixtures import forbid_shared_threads
 
 
 class Harness:
@@ -79,6 +90,7 @@ class Harness:
 def h(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Harness:
     harness = Harness(tmp_path)
     use_probe_clock(monkeypatch, harness.docker)
+    use_target_image(monkeypatch)
     return harness
 
 
@@ -406,13 +418,14 @@ async def test_busy_workspace_leaves_active_run_untouched(
 class _PausedFailingPull(FakeDocker):
     """Fail the pull only after the test lets the other worker take ownership."""
 
+    loop: asyncio.AbstractEventLoop
     pulling: Event
     fail_pull: threading.Event
 
     @override
     def pull(self, reference: str) -> str:
         self.pulled.append(reference)
-        from_thread.run_sync(self.pulling.set)
+        self.loop.call_soon_threadsafe(self.pulling.set)
         assert self.fail_pull.wait(5)
         raise DockerException(["docker", "pull", reference], 1)
 
@@ -429,7 +442,7 @@ async def test_second_workers_failed_pull_cannot_terminate_a_run_the_first_worke
         await release.wait()
 
     failing = _PausedFailingPull(containers=h.docker.containers)
-    failing.pulling, failing.fail_pull = Event(), threading.Event()
+    failing.loop, failing.pulling, failing.fail_pull = asyncio.get_running_loop(), Event(), threading.Event()
     h.manager.after_start = hold_before_publication
 
     async def process(executor: UpgradeExecutor, done: Event) -> None:
@@ -798,3 +811,255 @@ async def test_reconcile_rereads_after_waiting_for_another_workspace_owner(
     # Then the sweep uses the fresh locked state, not the originally selected candidate.
     assert h.docker.calls == []
     assert snapshot_path(h.agent_dir, h.run.id).is_dir()
+
+
+@contextmanager
+def file_work_only(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    """Only the snapshot copies may use anyio's worker threads (here the loop itself); a Docker call there fails."""
+    snapshots = {commit_snapshot, restore_snapshot, drop_snapshot}
+
+    async def run_sync(function: Callable[..., object], *args: object) -> object:
+        assert function in snapshots, "a Docker call reached anyio's worker threads"
+        return function(*args)
+
+    with forbid_shared_threads(monkeypatch):
+        monkeypatch.setattr(executor_module, "to_thread", SimpleNamespace(run_sync=run_sync))
+        yield
+
+
+def _parked(h: Harness) -> str:
+    return f"{guest_container_name(h.agent.id)}-prev-{str(h.run.id)[:8]}"
+
+
+def _backoff_steps(attempts: int) -> list[float]:
+    return [
+        capped_backoff(
+            refusals,
+            base_seconds=executor_module.BUSY_RETRY_BASE_SECONDS,
+            cap_seconds=executor_module.BUSY_RETRY_CAP_SECONDS,
+        )
+        for refusals in range(attempts - 1)
+    ]
+
+
+@pytest.mark.parametrize("fail_start", [False, True])
+@pytest.mark.parametrize(
+    ("image", "resolution"), [(REGISTRY_IMAGE, ["pull", "image_id"]), ("openclaw:2026.11.12", ["image_id"])]
+)
+async def test_every_docker_call_of_an_upgrade_takes_its_own_background_slot(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, fail_start: bool, image: str, resolution: list[str]
+) -> None:
+    # Given the lane the executor reaches and snapshot copies as the only work left on anyio's threads.
+    use_target_image(monkeypatch, image)
+    lane = BusyLane(monkeypatch, executor_module)
+    h.manager.fail_start = fail_start
+    # When an upgrade, or the rollback of one, runs end to end.
+    with file_work_only(monkeypatch):
+        await h.executor.process(h.run.id)
+    # Then each call the Docker adapter served was admitted on its own, at background priority.
+    served = len(h.docker.pulled) + len(h.docker.resolved) + len(h.docker.inspected) + len(h.docker.calls)
+    served += int(h.docker.probe_clock / h.docker.probe_seconds)
+    assert len(lane.admitted) == served
+    assert {priority for _operation, priority in lane.admitted} == {DockerPriority.BACKGROUND}
+    # And a registry image is pulled and its pin inspected in two admissions, a local one inspected in one.
+    assert [operation for operation, _priority in lane.admitted][: len(resolution)] == resolution
+    # And the replacement's own lifecycle calls inherit that priority.
+    assert h.manager.priorities == [DockerPriority.BACKGROUND]
+    assert h.stored_run.state == ("failed" if fail_start else "succeeded")
+
+
+@pytest.mark.parametrize("step", ["set_restart", "stop", "rename", "ready"])
+async def test_a_few_refusals_delay_a_cutover_step_without_skipping_or_repeating_it(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    # Given the lane refuses the first three calls of one journaled cutover step.
+    lane = BusyLane(monkeypatch, executor_module)
+    delays = record_backoff(monkeypatch, h.docker)
+    lane.refuse_first(3, step)
+    # When the run executes.
+    await h.executor.process(h.run.id)
+    # Then the step waited with doubling delays, and every mutation still ran exactly once, in order.
+    assert lane.refused == [step] * 3
+    assert [delay for delay in delays if delay > 0] == [1.0, 2.0, 4.0]
+    assert h.stored_run.state == "succeeded"
+    assert h.docker.calls == [
+        ("restart", "old-id=no"),
+        ("stop", "old-id"),
+        ("rename", f"old-id->{_parked(h)}"),
+        ("remove", "old-id"),
+    ]
+
+
+@pytest.mark.parametrize("step", ["stop", "rename", "set_restart", "start", "ready"])
+async def test_a_few_refusals_delay_a_rollback_step_without_skipping_or_repeating_it(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    # Given the new start fails and the lane then refuses the first three calls of one rollback step.
+    lane = BusyLane(monkeypatch, executor_module)
+    delays = record_backoff(monkeypatch, h.docker)
+    h.manager.fail_start = True
+    left = 3
+
+    def refusing(operation: str) -> bool:
+        nonlocal left
+        if operation != step or not h.manager.starts or left == 0:
+            return False
+        left -= 1
+        return True
+
+    lane.refusing = refusing
+    # When the run rolls back.
+    await h.executor.process(h.run.id)
+    # Then it waited, then finished the same rollback as without refusals: nothing skipped, nothing replayed.
+    canonical = guest_container_name(h.agent.id)
+    assert lane.refused == [step] * 3
+    assert [delay for delay in delays if delay > 0] == [1.0, 2.0, 4.0]
+    assert (h.stored_run.state, h.stored_run.failure_code) == ("failed", "start_failed")
+    assert h.docker.calls == [
+        ("restart", "old-id=no"),
+        ("stop", "old-id"),
+        ("rename", f"old-id->{_parked(h)}"),
+        ("stop", "old-id"),
+        ("rename", f"old-id->{canonical}"),
+        ("restart", "old-id=unless-stopped"),
+        ("start", "old-id"),
+    ]
+    assert (h.agent_dir / "workspace" / "memory.md").read_text(encoding="utf-8") == "before"
+    assert (h.stored_agent.status, h.stored_agent.container_id, h.stored_agent.openclaw_image_id) == (
+        "running",
+        "old-id",
+        OLD_IMAGE,
+    )
+
+
+@pytest.mark.parametrize("admission", ["backoff", "queued"])
+@pytest.mark.parametrize("fail_start", [False, True], ids=["cutover", "rollback"])
+async def test_a_healthy_guest_keeps_its_readiness_budget_behind_a_busy_lane(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, admission: str, fail_start: bool
+) -> None:
+    lane = BusyLane(monkeypatch, executor_module)
+    _ = record_backoff(monkeypatch, h.docker)
+    h.manager.fail_start = fail_start
+    h.executor.ready_timeout = executor_module.READY_TIMEOUT_SECONDS
+    refusals = executor_module.BUSY_RETRY_ATTEMPTS - 1 if admission == "backoff" else 0
+    left = refusals
+
+    def busy(operation: str) -> bool:
+        nonlocal left
+        if operation != "ready":
+            return False
+        if left:
+            left -= 1
+            return True
+        left = refusals
+        if admission == "queued":
+            # Admission takes a whole readiness window, but each admitted probe passes in a second.
+            h.docker.probe_clock += h.executor.ready_timeout
+        return False
+
+    lane.refusing = busy
+    await h.executor.process(h.run.id)
+
+    if fail_start:
+        assert (h.stored_run.state, h.stored_run.failure_code) == ("failed", "start_failed")
+        assert h.running_names() == {guest_container_name(h.agent.id): "old-id"}
+        assert (h.stored_agent.status, h.stored_agent.openclaw_image_id) == ("running", OLD_IMAGE)
+    else:
+        assert h.stored_run.state == "succeeded"
+        assert h.stored_agent.openclaw_image_id == NEW_IMAGE
+    assert lane.refused == ["ready"] * (READY_PASSES * refusals)
+    assert [operation for operation, _priority in lane.admitted].count("ready") == READY_PASSES
+
+
+@pytest.mark.parametrize("phase", ["before_new_writer", "after_new_writer"])
+async def test_a_lane_that_outlasts_every_retry_leaves_the_run_in_cutover_for_the_next_pass_to_roll_back(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    # Given a lane that refuses every call of the journaled run, from its first step or once the new writer exists.
+    lane = BusyLane(monkeypatch, executor_module)
+    delays = record_backoff(monkeypatch, h.docker)
+    after_writer = phase == "after_new_writer"
+    lane.refusing = lambda _operation: h.stored_run.state == "cutover" and (bool(h.manager.starts) or not after_writer)
+    # When the pass runs.
+    with pytest.raises(DockerBusyError):
+        await h.executor.process(h.run.id)
+    # Then each of the cutover step and the rollback spent exactly its attempts, with capped doubling delays.
+    attempts = executor_module.BUSY_RETRY_ATTEMPTS
+    assert len(lane.refused) == 2 * attempts
+    assert [delay for delay in delays if delay > 0] == _backoff_steps(attempts) * 2
+    # And no terminal state was invented: the run is still journaled in cutover and the agent is as published.
+    assert h.stored_run.state == "cutover"
+    assert (h.stored_agent.status, h.stored_agent.container_id, h.stored_agent.openclaw_image_id) == (
+        "running",
+        "old-id",
+        None,
+    )
+    # When the lane frees and the next pass finds the interrupted run.
+    lane.lift()
+    await h.executor.process(h.run.id)
+    # Then the rollback completes: the original is canonical, running and pinned, the new writer and its state are gone.
+    assert (h.stored_run.state, h.stored_run.failure_code) == ("failed", "interrupted")
+    original = h.docker.containers["old-id"]
+    assert (original.name, original.running, original.restart) == (
+        guest_container_name(h.agent.id),
+        True,
+        "unless-stopped",
+    )
+    assert set(h.docker.containers) == {"old-id"}
+    assert (h.agent_dir / "workspace" / "memory.md").read_text(encoding="utf-8") == "before"
+    assert not (h.agent_dir / "workspace" / "written-by-new-writer.txt").exists()
+    assert h.stored_agent.openclaw_image_id == OLD_IMAGE
+
+
+@pytest.mark.parametrize("step", ["pull", "image_id", "inspect"])
+async def test_a_refusal_before_the_cutover_is_journaled_skips_the_pass_and_the_next_one_upgrades(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    # Given the lane refuses the pull, the inspection of its pin or the one that precedes the journal, once.
+    lane = BusyLane(monkeypatch, executor_module)
+    lane.refuse_first(1, step)
+    # When the pass runs.
+    with pytest.raises(DockerBusyError):
+        await h.executor.process(h.run.id)
+    # Then nothing was written or mutated, and the run is still pending.
+    assert lane.refused == [step]
+    assert h.stored_run == h.run
+    assert h.store.writes == h.docker.calls == h.manager.starts == []
+    # When the next pass runs.
+    await h.executor.process(h.run.id)
+    # Then it upgrades normally.
+    assert h.stored_run.state == "succeeded"
+
+
+async def test_a_refusal_after_publication_leaves_the_parked_guest_for_the_sweep(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given the lane refuses the cleanup calls once the run has succeeded.
+    lane = BusyLane(monkeypatch, executor_module)
+    lane.refusing = lambda operation: h.stored_run.state == "succeeded" and operation in ("inspect", "remove")
+    # When the run publishes and cleans up.
+    await h.executor.process(h.run.id)
+    # Then the success stands, the parked guest is left, and the file cleanup still ran.
+    assert h.stored_run.state == "succeeded"
+    assert lane.refused == ["inspect"]
+    assert "old-id" in h.docker.containers
+    assert not snapshot_path(h.agent_dir, h.run.id).exists()
+    # When the lane frees and the sweep revisits the run.
+    lane.lift()
+    await h.executor.reconcile_success_artifacts()
+    # Then the parked guest is removed.
+    assert "old-id" not in h.docker.containers
+
+
+async def test_a_start_the_lane_refuses_is_not_replayed_and_the_original_comes_back(h: Harness) -> None:
+    # Given the replacement start is refused by the lane after dirtying shared state.
+    h.manager.busy_start = True
+    # When the run executes.
+    await h.executor.process(h.run.id)
+    # Then the start ran once, the run rolled back, and the original is canonical and running with its state.
+    assert h.manager.starts == [(NEW_IMAGE, False)]
+    assert (h.stored_run.state, h.stored_run.failure_code) == ("failed", "cutover_failed")
+    original = h.docker.containers["old-id"]
+    assert (original.name, original.running) == (guest_container_name(h.agent.id), True)
+    assert (h.agent_dir / "workspace" / "memory.md").read_text(encoding="utf-8") == "before"
+    assert not (h.agent_dir / "workspace" / "written-by-new-writer.txt").exists()

@@ -1,7 +1,7 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -11,6 +11,7 @@ from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
 from app.records.llm import LLMModelRecord
 from app.services import openclaw_gateway_delivery as delivery, openclaw_native_claims as claims
+from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.llm.turn import ModelBundle
 from app.services.openclaw_guest_config import GuestConfigWriteError
 from app.services.openclaw_model_selection import ResolvedModel
@@ -101,7 +102,7 @@ async def test_ordinary_claim_uses_locked_scope_and_exact_model(
         lock_order.append("claim")
         return message
 
-    apply = Mock()
+    apply = AsyncMock()
     monkeypatch.setattr(claims, "load_agent_for_new_work", fresh)
     monkeypatch.setattr(claims.gateway_message_dao, "claim_ordinary_head", claim)
     resolve = AsyncMock(return_value=resolved)
@@ -111,7 +112,7 @@ async def test_ordinary_claim_uses_locked_scope_and_exact_model(
     assert await claims.claim_ordinary_turn(agent, message.id) is message
     assert lock_order == ["guest", "begin", "tenant", "owner", "agent", "fresh", "claim", "commit"]
     resolve.assert_awaited_once_with(agent, "openai/frozen")
-    apply.assert_called_once_with(agent, resolved.bundle, model)
+    apply.assert_awaited_once_with(agent, resolved.bundle, model)
 
 
 @pytest.mark.parametrize("failure", ["missing-model", "config-write"])
@@ -129,10 +130,25 @@ async def test_claim_preparation_failure_rolls_back_delivery(
             return_value=None if failure == "missing-model" else ResolvedModel(ModelBundle(primary=model), model)
         ),
     )
-    monkeypatch.setattr(claims, "apply_guest_model", Mock(side_effect=GuestConfigWriteError()))
+    monkeypatch.setattr(claims, "apply_guest_model", AsyncMock(side_effect=GuestConfigWriteError()))
     with pytest.raises(GuestConfigWriteError):
         await claims.claim_ordinary_turn(agent, message.id)
     assert lock_order[-1] == "rollback"
+
+
+async def test_ordinary_claim_refused_by_the_busy_guest_flock_opens_no_transaction_and_delivers_nothing(
+    agent: AgentRecord, lock_order: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    busy = MagicMock()
+    busy.__aenter__ = AsyncMock(side_effect=WorkspaceLockTimeoutError("busy"))
+    busy.__aexit__ = AsyncMock(return_value=False)
+    claim = AsyncMock()
+    monkeypatch.setattr(claims, "guest_write_section", lambda _agent: busy)
+    monkeypatch.setattr(claims.gateway_message_dao, "claim_ordinary_head", claim)
+    with pytest.raises(WorkspaceLockTimeoutError):
+        _ = await claims.claim_ordinary_turn(agent, uuid4())
+    assert lock_order == []
+    claim.assert_not_awaited()
 
 
 @pytest.mark.parametrize("changed", ["owner", "tenant"])

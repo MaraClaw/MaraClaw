@@ -27,8 +27,10 @@ from app.runtime.proxy import ShadowsocksProxy
 from app.runtime.readiness import Readiness
 from app.runtime.shutdown_budget import SETTLE_FRACTION, ShutdownBudget, abandoned, joins_until
 from app.runtime.tasks import OwnedTasks, RestartPolicy, loop_progress
+from app.runtime.thread_workers import close_thread_lanes, reopen_thread_workers
 from app.services.channels.outbound_http import shutdown_outbound_client
 from app.services.docker_capacity import shutdown_docker_capacity
+from app.services.document_parser.runtime import shutdown_document_parser
 from app.services.heartbeat import close_heartbeat_admission, drain_heartbeat_tasks, open_heartbeat_admission
 from app.services.llm.client_cache import shutdown_llm_clients
 from app.services.mcp_client import shutdown_mcp_sessions
@@ -68,6 +70,7 @@ class Runtime:
 
     async def start(self, roles: frozenset[str]) -> None:
         self.readiness.roles = roles
+        reopen_thread_workers()
         start_background_tasks()
         start_schedule_tasks()
         open_trigger_admission()
@@ -409,6 +412,23 @@ class Runtime:
         elif (error := step.exception()) is not None:
             logger.warning("[shutdown] Cleanup {} failed: {}", name, error)
 
+    @staticmethod
+    async def _stop_realtime(grace_seconds: float) -> None:
+        """Stop the subscriber and let the withdrawn sockets' presence removals and closes finish or hit
+        ``grace_seconds``, side by side, before the pools they use close.
+
+        Neither waits for the other: a subscriber whose close stalls, or a stop that raises, cannot keep the drain from
+        starting, and the drain's cancellation and join and the stop's end at the step's one deadline. The stop task
+        goes first and cancels the subscriber before its first await, so the drain admits no resubscribe hook's work.
+        """
+        from app.api.websocket import manager as ws_manager
+
+        stopping = asyncio.create_task(realtime_router.stop(), name="realtime-stop")
+        draining = asyncio.create_task(ws_manager.drain_evictions(grace_seconds), name="realtime-drain")
+        _ = await asyncio.wait((stopping, draining))
+        stopping.result()
+        draining.result()
+
     def begin_drain(self) -> None:
         """Fail readiness and close producer admission synchronously, before any cleanup awaits."""
         self.readiness.draining = True
@@ -444,8 +464,10 @@ class Runtime:
         shutdown_docker_capacity()
         await cleanup("ss-local", self.proxy.stop)
         if self.realtime_attempted:
-            await cleanup("realtime", realtime_router.stop)
+            await drain("realtime", self._stop_realtime)
         await drain("incident alerts", self.incidents.stop)
+        await cleanup("thread lanes", close_thread_lanes)
+        await cleanup("document parser", shutdown_document_parser)
         if self.pool_attempted:
             await cleanup("database", close_pool)
             await cleanup("redis", close_redis)

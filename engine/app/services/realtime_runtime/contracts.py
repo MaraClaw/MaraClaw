@@ -66,16 +66,18 @@ class RoutingOutcome:
 
     ``local_targets`` matched the session/user filter; sockets authorization refused or revoked count nowhere else.
     ``failed`` sends raised or timed out (including the timeout that evicted a socket); ``evicted`` sockets were
-    evicted by this delivery or found already evicted in its snapshot. ``skipped`` sockets got no canonical-session
-    decision within their wait, or a decision that failed transiently, so only this event passed them by.
-    ``remote_publish_errors`` counts instance channels whose ``redis.publish`` raised, and ``publication_failed`` a
-    publication that raised before routing finished.
+    evicted by this delivery or found already evicted in its snapshot, and ``evicted_before_send`` is the part of
+    ``evicted`` that was found evicted before this delivery tried to send, so no send was attempted. ``skipped``
+    sockets got no canonical-session decision within their wait, or a decision that failed transiently, so only this
+    event passed them by. ``remote_publish_errors`` counts instance channels whose ``redis.publish`` raised, and
+    ``publication_failed`` a publication that raised before routing finished.
     """
 
     local_targets: int = 0
     delivered: int = 0
     failed: int = 0
     evicted: int = 0
+    evicted_before_send: int = 0
     skipped: int = 0
     remote_instances: int = 0
     remote_publish_errors: int = 0
@@ -86,6 +88,23 @@ class RoutingOutcome:
         """Some recipient the event was meant for never got it. An event nobody could receive is not dropped."""
         return bool(
             self.failed or self.evicted or self.skipped or self.remote_publish_errors or self.publication_failed
+        )
+
+    @property
+    def retryable_drop(self) -> bool:
+        """Some recipient the event was meant for may get it from a later attempt.
+
+        A socket that was withdrawn is gone: its client reconnects and reads history, so a withdrawn socket is not a
+        reason to deliver again. A send that failed on a socket this delivery did not withdraw may succeed next time.
+        Every timeout eviction is also a ``failed`` send and every pre-send stale snapshot is only ``evicted``, so the
+        sends that failed for another reason are ``failed + evicted_before_send - evicted``; a stale snapshot on one
+        socket never hides a live socket's failure.
+        """
+        return bool(
+            self.failed + self.evicted_before_send > self.evicted
+            or self.skipped
+            or self.remote_publish_errors
+            or self.publication_failed
         )
 
 

@@ -534,12 +534,16 @@ def handler_env(monkeypatch: pytest.MonkeyPatch) -> HandlerEnv:
     async def record_unregister(**_kwargs: object) -> None:
         events.append("unregister")
 
+    async def record_register(*, websocket: WebSocket, **_kwargs: object) -> str:
+        websocket.state.realtime_connection_id = "connection"
+        websocket.state.realtime_presence = {"agent_id": str(binding.agent_id)}
+        return "connection"
+
     refresh = AsyncMock(side_effect=record_refresh)
-    stub = SimpleNamespace(
-        register_connection=AsyncMock(return_value="connection"),
-        unregister_connection=AsyncMock(side_effect=record_unregister),
-        refresh_connection=refresh,
-    )
+    stub = router.RealtimeRouter()
+    monkeypatch.setattr(stub, "register_connection", record_register)
+    monkeypatch.setattr(stub, "unregister_connection_id", record_unregister)
+    monkeypatch.setattr(stub, "refresh_connection", refresh)
     monkeypatch.setattr(websocket, "manager", websocket.ConnectionManager())
     monkeypatch.setattr(websocket, "realtime_router", stub)
     monkeypatch.setattr(chat_tickets, "redeem", AsyncMock(return_value=binding))
@@ -651,7 +655,8 @@ async def test_resubscribe_close_ends_the_handler_with_a_reconnectable_code_and_
 
     assert closes == [websocket.RESUBSCRIBE_CLOSE_CODE]
     assert closes[0] not in (4001, 4003)
-    assert handler_env.events == ["refresh", "refresh-cancelled", "unregister"]
+    # The withdrawal removed the presence, once, before the close; the handler's own disconnect found none left.
+    assert handler_env.events == ["refresh", "unregister", "refresh-cancelled"]
     assert websocket.manager.active_connections[str(binding.agent_id)] == []
 
 

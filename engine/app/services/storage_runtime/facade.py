@@ -6,21 +6,29 @@ import mimetypes
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import Lock
 
 from app.config import get_settings
+from app.core.thread_lanes import ThreadLane
 from app.services.storage_runtime.base import StorageBackend
 from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.storage_runtime.quota_s3 import ManagedS3StorageBackend
 
 _storage_backend: StorageBackend | None = None
+_backend_lock = Lock()
+_storage_lane_open = True
 
 
 def get_storage_backend() -> StorageBackend:
     global _storage_backend
-    if _storage_backend is not None:
+    with _backend_lock:
+        if _storage_backend is None:
+            _storage_backend = _new_storage_backend()
         return _storage_backend
 
+
+def _new_storage_backend() -> StorageBackend:
     settings = get_settings()
     backend = (settings.STORAGE_BACKEND or "local").strip().lower()
     if backend == "s3":
@@ -35,16 +43,38 @@ def get_storage_backend() -> StorageBackend:
             max_pool_connections=settings.S3_MAX_POOL_CONNECTIONS,
             thread_lane_size=settings.S3_THREAD_LANE_SIZE,
         )
+        if not _storage_lane_open:
+            primary.lane.close()
         if settings.STORAGE_LOCAL_FALLBACK_ENABLED:
             fallback = LocalStorageBackend(settings.STORAGE_LOCAL_ROOT or settings.AGENT_DATA_DIR)
-            _storage_backend = FallbackStorageBackend(
+            return FallbackStorageBackend(
                 primary=primary, fallback=fallback, promote=not settings.WORKSPACE_MIRROR_ENABLED
             )
-        else:
-            _storage_backend = primary
-    else:
-        _storage_backend = LocalStorageBackend(settings.STORAGE_LOCAL_ROOT or settings.AGENT_DATA_DIR)
-    return _storage_backend
+        return primary
+    return LocalStorageBackend(settings.STORAGE_LOCAL_ROOT or settings.AGENT_DATA_DIR)
+
+
+def _existing_storage_lane() -> ThreadLane | None:
+    backend = _storage_backend
+    if isinstance(backend, FallbackStorageBackend):
+        backend = backend.primary
+    return backend.lane if isinstance(backend, ManagedS3StorageBackend) else None
+
+
+def reopen_storage_lane() -> None:
+    global _storage_lane_open
+    with _backend_lock:
+        _storage_lane_open = True
+        if (lane := _existing_storage_lane()) is not None:
+            lane.reopen()
+
+
+def close_storage_lane() -> None:
+    global _storage_lane_open
+    with _backend_lock:
+        _storage_lane_open = False
+        if (lane := _existing_storage_lane()) is not None:
+            lane.close()
 
 
 @asynccontextmanager

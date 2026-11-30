@@ -1,4 +1,4 @@
-"""Interruption evidence reader over a real live-WAL SQLite file shaped like OpenClaw 2026.11.10."""
+"""Interruption evidence reader over a real live-WAL SQLite file shaped like OpenClaw 2026.11.12."""
 
 import json
 import sqlite3
@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from app.services.openclaw_interrupted_inputs import interrupted_before_consumption
+from app.services.openclaw_guest_reads import GuestReadError, Turn, read_turns
 
 MESSAGE = uuid4()
 RUN = str(MESSAGE)
@@ -18,20 +18,20 @@ Entry = dict[str, object]
 Row = dict[str, object]
 
 
-def tombstone() -> Entry:
+def tombstone(run: str = RUN) -> Entry:
     return {
         "status": "done",
-        "restartRecoveryTerminalRunIds": [RUN, "recovery-run"],
+        "restartRecoveryTerminalRunIds": [run, "recovery-run"],
         "restartRecoveryTerminalDeliveryEvidence": [
-            {"runId": RUN, "captured": True, "payloads": [{"visible": True}], "transcriptRunId": "recovery-run"}
+            {"runId": run, "captured": True, "payloads": [{"visible": True}], "transcriptRunId": "recovery-run"}
         ],
         "restartRecoveryDeliverySourceRunId": None,
         "restartRecoveryDeliveryRunId": None,
     }
 
 
-def pending() -> Row:
-    return {"session_id": "window", "idempotency_key": f"{RUN}:user", "run_id": RUN, "state": "interrupted"}
+def pending(run: str = RUN) -> Row:
+    return {"session_id": "window", "idempotency_key": f"{run}:user", "run_id": run, "state": "interrupted"}
 
 
 def open_guest(root: Path, *, tables: bool = True) -> sqlite3.Connection:
@@ -64,8 +64,8 @@ def seed(db: sqlite3.Connection, entry: Entry | str, rows: list[Row], key: str =
     db.commit()
 
 
-def read(root: Path, key: str = KEY, message: UUID = MESSAGE) -> bool:
-    return interrupted_before_consumption(root, key, message)
+def read(root: Path, key: str = KEY, message: UUID = MESSAGE) -> bool | GuestReadError:
+    return read_turns(root, [Turn(key, message)])[message].interrupted
 
 
 def test_exact_tombstone_and_interrupted_unconsumed_input_is_evidence_over_a_live_wal(tmp_path: Path) -> None:
@@ -213,14 +213,13 @@ def test_missing_schema_or_database_is_refused(tmp_path: Path) -> None:
         db.close()
 
 
-def test_unexpected_column_layout_raises_instead_of_claiming_evidence(tmp_path: Path) -> None:
+def test_unexpected_column_layout_is_unreadable_instead_of_claiming_evidence(tmp_path: Path) -> None:
     db = open_guest(tmp_path, tables=False)
     try:
         _ = db.execute("CREATE TABLE session_nodes (session_key TEXT, entry_json TEXT)")
         _ = db.execute("CREATE TABLE session_pending_inputs (run_id TEXT)")
         _ = db.execute("INSERT INTO session_nodes VALUES (?, ?)", (KEY, json.dumps(tombstone())))
         db.commit()
-        with pytest.raises(sqlite3.OperationalError):
-            _ = read(tmp_path)
+        assert isinstance(read(tmp_path), GuestReadError)
     finally:
         db.close()

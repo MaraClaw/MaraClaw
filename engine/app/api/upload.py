@@ -8,6 +8,7 @@ from typing import ClassVar
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, ConfigDict
 
+from app.api.multipart_body import MULTIPART_OVERHEAD_BYTES, MultipartBodyRoute
 from app.core.permissions import check_agent_access
 from app.core.security import get_current_user
 from app.db.session import optional_connection_ctx
@@ -30,7 +31,7 @@ from app.services.document_parser.errors import DocumentParseError, DocumentTooL
 from app.services.openclaw_update_exclusion import guest_write_section
 from app.services.storage import get_storage_backend, guess_content_type, normalize_storage_key
 
-router = APIRouter(prefix="/chat", tags=["chat"])
+router = APIRouter(prefix="/chat", tags=["chat"], route_class=MultipartBodyRoute)
 
 EXTRACTABLE = TEXT_EXTENSIONS | OFFICE_EXTENSIONS
 
@@ -112,7 +113,7 @@ def _upload_extract_failure(extension: str, exc: DocumentParseError | None) -> s
     return f"[Unsupported file format: {extension}]"
 
 
-@router.post("/upload", response_model=dict[str, object])
+@router.post("/upload", response_model=dict[str, object], max_body_size=MAX_INPUT_BYTES + MULTIPART_OVERHEAD_BYTES)
 async def upload_file(
     file: UploadFile = File(...),
     agent_id: str = Form(""),

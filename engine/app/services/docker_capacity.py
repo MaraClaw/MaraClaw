@@ -21,11 +21,14 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar, copy_context
 from enum import IntEnum
 from typing import ClassVar
-from weakref import WeakKeyDictionary
+from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from anyio import CancelScope
 
 from app.config import get_settings
+from app.core.lane_metrics import Refusals, live_loop_values
+from app.core.logging import logger
+from app.core.metrics import Family, Labels, counter_family, gauge_family
 
 
 class DockerPriority(IntEnum):
@@ -45,6 +48,7 @@ class DockerBusyError(Exception):
 
 
 docker_priority: ContextVar[DockerPriority] = ContextVar("docker_priority", default=DockerPriority.INTERACTIVE)
+_refused: Refusals[DockerPriority] = Refusals()
 
 
 @contextmanager
@@ -75,40 +79,52 @@ class DockerCapacity:
         self.limit: int = settings.DOCKER_LANE_THREADS if limit is None else limit
         self.queue_limit: int = settings.DOCKER_LANE_QUEUE_LIMIT if queue_limit is None else queue_limit
         self.executor: ThreadPoolExecutor | None = None
-        self._running: int = 0
-        self._queues: dict[DockerPriority, deque[asyncio.Future[None]]] = {
+        self._closed: bool = False
+        self._running: dict[DockerPriority, int] = dict.fromkeys(DockerPriority, 0)
+        # A parked caller owns its grant; the registry's capacity must not strongly reference the loop via a Future.
+        self._queues: dict[DockerPriority, deque[ReferenceType[asyncio.Future[None]]]] = {
             priority: deque() for priority in DockerPriority
         }
 
     async def _admit(self, priority: DockerPriority) -> None:
         """Take a slot now, or wait in this priority's queue; raise ``DockerBusyError`` when that queue is full."""
-        if self._running < self.limit:
-            self._running += 1
+        if self._closed:
+            raise RuntimeError("Docker capacity is closed")
+        if sum(self._running.values()) < self.limit:
+            self._running[priority] += 1
             return
         queue = self._queues[priority]
         if len(queue) >= self.queue_limit:
+            _refused.record(priority)
             raise DockerBusyError
         grant = asyncio.get_running_loop().create_future()
-        queue.append(grant)
+        waiting = ref(grant)
+        queue.append(waiting)
         try:
             await grant
         except asyncio.CancelledError:
             if grant.cancelled():
-                queue.remove(grant)
+                # A release or shutdown may have dequeued the cancelled future before this task resumed.
+                with suppress(ValueError):
+                    queue.remove(waiting)
             else:
                 # The slot was handed over in the same loop iteration as the cancellation; pass it on.
-                self._release()
+                self._release(priority)
             raise
 
-    def _release(self) -> None:
-        self._running -= 1
+    def _release(self, completed: DockerPriority) -> None:
+        self._running[completed] -= 1
+        available = self.limit - sum(self._running.values())
         for priority in DockerPriority:
             queue = self._queues[priority]
-            while queue and self._running < self.limit:
-                grant = queue.popleft()
-                if not grant.done():
-                    self._running += 1
+            while queue and available > 0:
+                if (grant := queue.popleft()()) is not None and not grant.done():
+                    self._running[priority] += 1
+                    available -= 1
                     grant.set_result(None)
+
+    def occupancy(self, priority: DockerPriority) -> tuple[int, int]:
+        return self._running[priority], len(self._queues[priority])
 
     async def run[*Ts, R](
         self,
@@ -124,17 +140,20 @@ class DockerCapacity:
         running keeps its slot until its thread returns: the caller waits for it, shielded, unless
         ``abandon_on_cancel`` lets the caller return at once.
         """
-        await self._admit(docker_priority.get() if priority is None else priority)
+        priority = docker_priority.get() if priority is None else priority
+        await self._admit(priority)
         try:
+            if self._closed:
+                raise RuntimeError("Docker capacity is closed")
             if self.executor is None:
                 self.executor = ThreadPoolExecutor(max_workers=self.limit, thread_name_prefix="docker-lane")
             context = copy_context()
             future = self.executor.submit(lambda: context.run(function, *args))
         except BaseException:
-            self._release()
+            self._release(priority)
             raise
         waiter = asyncio.wrap_future(future)
-        waiter.add_done_callback(lambda _: self._release())
+        waiter.add_done_callback(lambda _: self._release(priority))
         try:
             return await asyncio.shield(waiter)
         except asyncio.CancelledError:
@@ -148,15 +167,43 @@ class DockerCapacity:
 
     def shutdown(self) -> None:
         """Drop queued calls and return without joining running ones; their CLI deadlines bound them."""
+        self._closed = True
         for queue in self._queues.values():
-            for grant in queue:
-                _ = grant.cancel()
+            while queue:
+                if (grant := queue.popleft()()) is not None:
+                    _ = grant.cancel()
         if self.executor is not None:
             self.executor.shutdown(wait=False, cancel_futures=True)
             self.executor = None
+        if running := sum(self._running.values()):
+            logger.warning("[shutdown] Docker capacity closed with {} jobs in flight", running)
 
 
 _capacities: WeakKeyDictionary[asyncio.AbstractEventLoop, DockerCapacity] = WeakKeyDictionary()
+
+
+def metric_families() -> tuple[Family, ...]:
+    capacities = tuple(live_loop_values(_capacities))
+    running: list[tuple[Labels, int]] = []
+    waiting: list[tuple[Labels, int]] = []
+    refused: list[tuple[Labels, int]] = []
+    for priority in DockerPriority:
+        active = queued = 0
+        for capacity in capacities:
+            admitted, waiters = capacity.occupancy(priority)
+            active += admitted
+            queued += waiters
+        label: Labels = (("priority", priority.name.lower()),)
+        running.append((label, active))
+        waiting.append((label, queued))
+        refused.append((label, _refused.get(priority)))
+    return (
+        gauge_family("maraclaw_docker_lane_running", "Admitted guest Docker calls holding a lane slot.", running),
+        gauge_family("maraclaw_docker_lane_waiting", "Guest Docker calls waiting for a lane slot.", waiting),
+        counter_family(
+            "maraclaw_docker_lane_refused", "Guest Docker calls refused because their queue was full.", refused
+        ),
+    )
 
 
 def docker_capacity() -> DockerCapacity:

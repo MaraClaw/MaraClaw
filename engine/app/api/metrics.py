@@ -6,11 +6,11 @@ from collections.abc import Callable, Iterable
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
-from app.core import rate_limit, redis_cache
+from app.core import events, rate_limit, redis_cache, thread_slots
 from app.core.metrics import CONTENT_TYPE, Family, Labels, counter_family, gauge_family, render_metrics
 from app.runtime.readiness import readiness_of
 from app.runtime.tasks import LoopSnapshot
-from app.services import cache_invalidation_worker
+from app.services import cache_invalidation_worker, docker_capacity, openclaw_native_capacity
 from app.services.channels.wecom_kf import budget_stop_count
 
 
@@ -81,6 +81,10 @@ def build_metrics_router(token: str) -> APIRouter:
                     *redis_cache.metric_families(),
                     *rate_limit.metric_families(),
                     *cache_invalidation_worker.metric_families(),
+                    *docker_capacity.metric_families(),
+                    *openclaw_native_capacity.metric_families(),
+                    *thread_slots.metric_families(),
+                    *events.metric_families(),
                 )
             ),
             media_type=CONTENT_TYPE,

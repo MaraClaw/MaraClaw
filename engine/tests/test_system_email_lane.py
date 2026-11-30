@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable
 import pytest
 
 from app.core.thread_lanes import ThreadLane
+from app.core.thread_slots import SlotsClosedError
 from app.services import email_service, system_email_service as email
 from test_email_service_lanes import CONFIG
 from test_storage_thread_lanes import Probe
@@ -122,3 +123,32 @@ async def test_a_cancelled_attempt_leaves_at_once_but_keeps_its_thread_slot_and_
     await asyncio.wait_for(restart_wait, 5)
     await asyncio.wait_for(follower, 5)
     assert (probe.started, probe.peak) == (2, 1)
+
+
+async def test_lane_close_does_not_forget_an_abandoned_send(monkeypatch: pytest.MonkeyPatch, configured) -> None:
+    lane, probe = ThreadLane(1, name=LANE), Probe()
+    monkeypatch.setattr(email, "SYSTEM_EMAIL_LANE", lane)
+    monkeypatch.setattr(email, "send_smtp_email", lambda **_kwargs: probe.work())
+    sending = asyncio.create_task(attempt(configured))
+    try:
+        await probe.wait_entered(1)
+        sending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sending
+        lane.close()
+        with pytest.raises(SlotsClosedError, match="system-email-lane is closed"):
+            await email.send_with_config(configured, "to@example.com", "subject", "body")
+        entered = asyncio.Event()
+
+        async def before_restart() -> None:
+            entered.set()
+            await email.wait_for_abandoned_sends()
+
+        restart = asyncio.create_task(before_restart())
+        await entered.wait()
+        assert not restart.done()
+    finally:
+        probe.gate.set()
+        await email.wait_for_abandoned_sends()
+    await restart
+    assert probe.started == 1

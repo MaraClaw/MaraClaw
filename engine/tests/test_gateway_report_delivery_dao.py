@@ -14,6 +14,7 @@ from app.dao import gateway_report_delivery_dao as dao
 from app.db import session as session_module
 from app.db.connection import Params, Row
 from app.records.gateway_report_delivery import GatewayReportDeliveryRecord
+from app.services.channels import types as channel_types
 
 NOW = datetime(2026, 10, 15, 12, tzinfo=UTC)
 
@@ -112,6 +113,13 @@ def test_record_parses_uuid_and_nullable_columns(row: Row) -> None:
     )
     assert record.available_at == NOW
     assert record.attempts == 2
+
+
+def test_record_reads_the_claim_bucket_only_when_the_row_carries_one(row: Row) -> None:
+    # Given / When / Then
+    assert GatewayReportDeliveryRecord.from_row(row).provider_key is None
+    assert GatewayReportDeliveryRecord.from_row({**row, "provider_key": "slack"}).provider_key == "slack"
+    assert GatewayReportDeliveryRecord.from_row({**row, "provider_key": None}).provider_key is None
 
 
 @pytest.mark.parametrize("kind", ["im", "agent"])
@@ -213,9 +221,12 @@ async def test_claim_sql_bounds_due_rows_excludes_active_leases_and_rotates_toke
     assert claims == [GatewayReportDeliveryRecord.from_row(row)]
     assert len(raw.executed) == 1
     sql, params = raw.executed[0]
-    assert "WITH ranked AS ( SELECT id, available_at," in sql
-    assert "row_number() OVER (PARTITION BY tenant_id ORDER BY available_at, id) AS tenant_rank" in sql
-    assert "gateway_report_deliveries.delivered_at IS NULL AND gateway_report_deliveries.terminal_at IS NULL" in sql
+    assert (
+        "row_number() OVER (PARTITION BY slotted.tenant_id ORDER BY slotted.available_at, slotted.id) AS tenant_rank"
+        in sql
+    )
+    assert "pending.delivered_at IS NULL AND pending.terminal_at IS NULL AND pending.available_at <= %(now)s" in sql
+    assert "message.id = pending.message_id AND message.status = 'completed'" in sql
     assert "WHERE ranked.tenant_rank <= %(per_tenant_limit)s AND candidate.delivered_at IS NULL" in sql
     assert sql.count("lease_expires_at IS NULL OR") == 2
     assert "ORDER BY ranked.tenant_rank, ranked.available_at, ranked.id LIMIT %(limit)s" in sql
@@ -223,12 +234,10 @@ async def test_claim_sql_bounds_due_rows_excludes_active_leases_and_rotates_toke
     assert "claim_token = gen_random_uuid()" in sql
     assert "attempts = delivery.attempts + 1" in sql
     assert "FROM due WHERE delivery.id = due.id RETURNING delivery.id" in sql
-    assert params == {
-        "limit": 7,
-        "per_tenant_limit": 3,
-        "now": NOW,
-        "lease_expires_at": NOW + timedelta(seconds=12.5),
-    }
+    assert params["limit"] == 7
+    assert params["per_tenant_limit"] == 3
+    assert params["now"] == NOW
+    assert params["lease_expires_at"] == NOW + timedelta(seconds=12.5)
 
 
 async def test_claim_without_a_tenant_cap_ranks_no_tighter_than_the_batch_limit(
@@ -239,6 +248,68 @@ async def test_claim_without_a_tenant_cap_ranks_no_tighter_than_the_batch_limit(
     await dao.claim_batch(limit=7, lease_seconds=12.5, now=NOW)
     # Then
     assert raw.executed[0][1]["per_tenant_limit"] == 7
+
+
+async def test_claim_filters_by_provider_in_the_leasing_statement_and_returns_the_bucket(
+    raw: _FakeRawConnection, row: Row
+) -> None:
+    # Given a claim with one provider at its ceiling and one with room.
+    raw.rows = [{**row, "provider_key": "slack"}]
+    # When
+    claims = await dao.claim_batch(limit=7, lease_seconds=12.5, now=NOW, provider_free={"slack": 0, "telegram": 2})
+    # Then the bucket the statement charged comes back on the lease, from the same RETURNING.
+    assert [claim.provider_key for claim in claims] == ["slack"]
+    assert len(raw.executed) == 1
+    sql, params = raw.executed[0]
+    assert "LEFT JOIN chat_sessions AS destination ON pending.destination_kind = 'im'" in sql
+    assert "AND destination.id = pending.destination_id" in sql
+    assert params["blank"] == channel_types.BLANK_CHARS
+    assert "WHERE slotted.free IS NULL OR slotted.provider_rank <= slotted.free" in sql
+    assert "PARTITION BY pending.tenant_id, route.provider" in sql
+    assert "RETURNING delivery.id" in sql
+    assert sql.endswith("due.provider AS provider_key")
+    assert (params["limited"], params["free"]) == (["slack", "telegram"], [0, 2])
+
+
+async def test_claim_without_provider_allowances_limits_no_provider(raw: _FakeRawConnection, row: Row) -> None:
+    # Given / When
+    raw.rows = [row]
+    claims = await dao.claim_batch(limit=7, lease_seconds=12.5, now=NOW)
+    # Then
+    assert [claim.provider_key for claim in claims] == [None]
+    assert (raw.executed[0][1]["limited"], raw.executed[0][1]["free"]) == ([], [])
+
+
+async def test_claim_ships_the_provider_each_channel_name_is_planned_for(raw: _FakeRawConnection, row: Row) -> None:
+    # Given a claim.
+    raw.rows = [row]
+    # When it ships its routing table.
+    await dao.claim_batch(limit=1, lease_seconds=1, now=NOW)
+    _, params = raw.executed[0]
+    aliases, providers = params["aliases"], params["providers"]
+    assert isinstance(aliases, list)
+    assert isinstance(providers, list)
+    # Then each IM-capable name, aliases included, maps to the provider its outbound plan targets, and nothing else does.
+    assert dict(zip(aliases, providers, strict=True)) == {
+        "feishu": "feishu",
+        "wecom": "wecom",
+        "wechat": "wechat",
+        "whatsapp": "whatsapp",
+        "dingtalk": "dingtalk",
+        "slack": "slack",
+        "discord": "discord",
+        "telegram": "telegram",
+        "microsoft_teams": "microsoft_teams",
+        "teams": "microsoft_teams",
+        "ms_teams": "microsoft_teams",
+        "msteams": "microsoft_teams",
+        "google_chat": "google_chat",
+        "googlechat": "google_chat",
+        "google-chat": "google_chat",
+        "gchat": "google_chat",
+        "zalo": "zalo_personal",
+        "zalo_personal": "zalo_personal",
+    }
 
 
 @pytest.mark.parametrize("operation", ["lock", "acknowledge", "retry", "terminal"])

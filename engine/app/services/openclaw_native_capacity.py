@@ -12,15 +12,20 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
+from threading import Lock
 from typing import assert_never
 from uuid import UUID
 from weakref import WeakKeyDictionary
 
 from app.config import get_settings
+from app.core.lane_metrics import Refusals, live_loop_values
+from app.core.logging import logger
+from app.core.metrics import Family, counter_family, gauge_family
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
 
 WAITING_LANES_PER_AGENT = 64
+_refused: Refusals[None] = Refusals()
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,14 +55,18 @@ class NativeCapacity:
         self.limit: int = get_settings().OPENCLAW_PROCESS_MAX_PARALLEL_TURNS
         self.active: dict[UUID, int] = {}
         self.waiting: dict[UUID, dict[LaneKey, None]] = {}
+        self.active_turns: int = 0
+        self.waiting_lanes: int = 0
         self.agents: dict[UUID, AgentRecord] = {}
         self.dirty: set[UUID] = set()
         self.rotation: deque[UUID] = deque()
         self.executor: ThreadPoolExecutor | None = None
+        self._job_lock: Lock = Lock()
+        self._running_jobs: int = 0
 
     @property
     def free(self) -> int:
-        return self.limit - sum(self.active.values())
+        return self.limit - self.active_turns
 
     def saturated(self, agent_id: UUID) -> bool:
         return self.free <= 0 or self.active.get(agent_id, 0) >= get_settings().OPENCLAW_AGENT_MAX_PARALLEL_TURNS
@@ -78,12 +87,15 @@ class NativeCapacity:
             return True
         if len(lanes) >= WAITING_LANES_PER_AGENT:
             self.dirty.add(agent.id)
+            _refused.record(None)
             return False
         lanes[key] = None
+        self.waiting_lanes += 1
         return True
 
     def reserve(self, agent_id: UUID) -> None:
         self.active[agent_id] = self.active.get(agent_id, 0) + 1
+        self.active_turns += 1
 
     def release(self, agent_id: UUID) -> None:
         remaining = self.active[agent_id] - 1
@@ -91,6 +103,7 @@ class NativeCapacity:
             self.active[agent_id] = remaining
         else:
             del self.active[agent_id]
+        self.active_turns -= 1
 
     def next(self, *, scans_allowed: bool) -> tuple[AgentRecord, LaneKey | None] | None:
         """Rotate agents after one turn; a dirty agent gets discovery in the same ring."""
@@ -110,6 +123,7 @@ class NativeCapacity:
             if lanes:
                 key = next(iter(lanes))
                 del lanes[key]
+                self.waiting_lanes -= 1
                 self.reserve(agent_id)
                 return self.agents[agent_id], key
             if scans_allowed:
@@ -122,6 +136,7 @@ class NativeCapacity:
 
     def discard_waiting(self) -> None:
         self.waiting.clear()
+        self.waiting_lanes = 0
         self.dirty.clear()
         self.rotation.clear()
         self.agents.clear()
@@ -131,20 +146,48 @@ class NativeCapacity:
         if self.executor is None:
             self.executor = ThreadPoolExecutor(max_workers=self.limit, thread_name_prefix="openclaw-native")
         context = copy_context()
-        return await asyncio.get_running_loop().run_in_executor(
-            self.executor, lambda: context.run(function, *args, **kwargs)
-        )
+
+        def work() -> R:
+            with self._job_lock:
+                self._running_jobs += 1
+            try:
+                return context.run(function, *args, **kwargs)
+            finally:
+                with self._job_lock:
+                    self._running_jobs -= 1
+
+        return await asyncio.get_running_loop().run_in_executor(self.executor, work)
 
     def shutdown(self) -> None:
-        """Called only after owned turns have joined, including CLI reaping."""
+        """Discard waiting lanes and cancel queued calls without joining any running turn threads."""
         self.discard_waiting()
         if self.executor is not None:
-            self.executor.shutdown(wait=True)
+            self.executor.shutdown(wait=False, cancel_futures=True)
             self.executor = None
+        with self._job_lock:
+            running = self._running_jobs
+        if running:
+            logger.warning("[shutdown] Native capacity closed with {} jobs in flight", running)
 
 
 _capacities: WeakKeyDictionary[asyncio.AbstractEventLoop, NativeCapacity] = WeakKeyDictionary()
 turn_release: ContextVar[Callable[[], None] | None] = ContextVar("native_turn_release", default=None)
+
+
+def metric_families() -> tuple[Family, ...]:
+    active = waiting = 0
+    for capacity in live_loop_values(_capacities):
+        active += capacity.active_turns
+        waiting += capacity.waiting_lanes
+    return (
+        gauge_family("maraclaw_native_turns_active", "Native turns holding a capacity slot.", (((), active),)),
+        gauge_family("maraclaw_native_lanes_waiting", "Native lanes waiting for admission.", (((), waiting),)),
+        counter_family(
+            "maraclaw_native_lanes_refused",
+            "Native lane enqueues deferred to durable discovery because the agent queue was full.",
+            (((), _refused.get(None)),),
+        ),
+    )
 
 
 def native_capacity() -> NativeCapacity:

@@ -10,18 +10,24 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import anyio
+import anyio.lowlevel
 import pytest
 from pywhales.exceptions import DockerException
 
+from app.config import get_settings
 from app.dao.openclaw_update_dao import SUCCEEDED_SWEEP_LIMIT
 from app.records.agent import AgentRecord
 from app.records.openclaw_update import OpenClawUpdateRunRecord, RunJournal
 from app.services import openclaw_update_executor
 from app.services.agent_manager import guest_container_name
+from app.services.docker_capacity import DockerBusyError, DockerPriority, docker_priority
+from app.services.guest_image import image_repository
 from app.services.openclaw_update_docker import ContainerInfo
 
 NEW_IMAGE = "sha256:new-image"
 OLD_IMAGE = "sha256:old-image"
+PULLED_DIGEST = "sha256:" + "d" * 64
+REGISTRY_IMAGE = "registry.example/ns/openclaw:2026.11.12"
 
 
 @dataclass(slots=True)
@@ -39,6 +45,7 @@ class FakeDocker:
     containers: dict[str, FakeContainer] = field(default_factory=dict[str, FakeContainer])
     pull_error: bool = False
     pulled: list[str] = field(default_factory=list[str])
+    resolved: list[str] = field(default_factory=list[str])
     inspected: list[str] = field(default_factory=list[str])
     ready_results: dict[str, list[bool]] = field(default_factory=dict[str, list[bool]])
     on_ready: Callable[[str], None] | None = None
@@ -47,7 +54,7 @@ class FakeDocker:
     probe_clock: float = 0.0
 
     def clock(self) -> float:
-        """Virtual time that advances only by ``probe_seconds`` per readiness probe, whatever the machine's load."""
+        """Virtual time driven by the probes and any waits scripted by the test."""
         return self.probe_clock
 
     def _find(self, ref: str) -> FakeContainer | None:
@@ -60,6 +67,10 @@ class FakeDocker:
         self.pulled.append(reference)
         if self.pull_error:
             raise DockerException(["docker", "pull", reference], 1)
+        return f"{image_repository(reference)}@{PULLED_DIGEST}"
+
+    def image_id(self, reference: str) -> str:
+        self.resolved.append(reference)
         return NEW_IMAGE
 
     def inspect(self, reference: str) -> ContainerInfo | None:
@@ -113,11 +124,28 @@ class FakeDocker:
         return found is not None and found.running
 
 
+def use_target_image(monkeypatch: pytest.MonkeyPatch, image: str = REGISTRY_IMAGE) -> None:
+    """Configure the upgrade target; a registry reference is pulled first, a bare local one is only inspected."""
+    monkeypatch.setattr(get_settings(), "MARACLAW_OPENCLAW_IMAGE", image)
+
+
 def use_probe_clock(monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> None:
     """Measure the executor's readiness budget on ``docker.clock`` instead of the event loop's wall clock."""
-    monkeypatch.setattr(
-        openclaw_update_executor, "anyio", SimpleNamespace(current_time=docker.clock, sleep=anyio.sleep)
-    )
+    monkeypatch.setattr(openclaw_update_executor, "monotonic", docker.clock)
+
+
+def record_backoff(monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> list[float]:
+    """Like ``use_probe_clock``, and the executor's sleeps are recorded instead of waited out."""
+    delays: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        delays.append(seconds)
+        docker.probe_clock += seconds
+        await anyio.lowlevel.checkpoint()
+
+    use_probe_clock(monkeypatch, docker)
+    monkeypatch.setattr(openclaw_update_executor, "anyio", SimpleNamespace(sleep=sleep))
+    return delays
 
 
 class FakeManager:
@@ -128,6 +156,8 @@ class FakeManager:
         self.docker_client: FakeDocker = docker
         self.root: Path = root
         self.starts: list[tuple[str, bool]] = []
+        self.priorities: list[DockerPriority] = []
+        self.busy_start: bool = False
         self.fail_start: bool = False
         self.on_start_failure: Callable[[], None] | None = None
         self.after_start: Callable[[], Awaitable[None]] | None = None
@@ -139,8 +169,11 @@ class FakeManager:
         self, agent: AgentRecord, *, image: str | None = None, rehydrate: bool = True
     ) -> str | None:
         self.starts.append((image or "", rehydrate))
+        self.priorities.append(docker_priority.get())
         agent_dir = self._agent_dir(agent.id)
         (agent_dir / "workspace" / "written-by-new-writer.txt").write_text("new", encoding="utf-8")
+        if self.busy_start:
+            raise DockerBusyError
         if self.fail_start:
             if self.on_start_failure is not None:
                 self.on_start_failure()

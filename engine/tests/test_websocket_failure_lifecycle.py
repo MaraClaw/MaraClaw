@@ -7,6 +7,7 @@ import uuid
 from collections.abc import AsyncIterator, Generator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from itertools import permutations
 from typing import Literal, assert_never
 from unittest.mock import AsyncMock, Mock
 
@@ -29,7 +30,9 @@ from app.services import chat_tickets
 from app.services.chat_submissions import AcceptedSubmission
 from app.services.realtime_runtime import chat_authorization, router as realtime
 from app.services.realtime_runtime.chat_authorization import DeliveryVerdict
+from app.services.realtime_runtime.fanout import LOCAL_FANOUT_CONCURRENCY
 from app.services.realtime_runtime.router import PRESENCE_TTL_SECONDS
+from loop_clock_fixtures import SETTLE_TURNS, freeze_loop_clock
 from test_chunk_live_delivery import TRANSIENT_FAILURES, Gate, HeldDecisionTime, decisions
 from test_realtime_presence_refresh import Clock, FakeRedis, closable_socket
 
@@ -777,6 +780,239 @@ async def test_disconnect_and_eviction_are_idempotent_in_either_order(
     assert redis.sets.get(f"realtime:ws:agent:{agent_id}", set()) == set()
     assert not redis.hashes
     assert not await manager.is_user_viewing_session(agent_id, session_id, user_id)
+
+
+type Step = Literal["resubscribe", "eviction", "disconnect"]
+STEPS: tuple[Step, ...] = ("resubscribe", "eviction", "disconnect")
+FIRST_CLOSE: dict[Step, list[int]] = {
+    "resubscribe": [websocket.RESUBSCRIBE_CLOSE_CODE],
+    "eviction": [websocket.EVICTION_CLOSE_CODE],
+    "disconnect": [],
+}
+
+
+async def take(step: Step, manager: websocket.ConnectionManager, agent_id: str, socket: WebSocket) -> None:
+    match step:
+        case "resubscribe":
+            await manager.close_local_connections()
+        case "eviction":
+            _ = evict(manager, agent_id, socket)
+        case "disconnect":
+            await manager.disconnect(agent_id, socket)
+        case unreachable:
+            assert_never(unreachable)
+
+
+@pytest.mark.parametrize("order", list(permutations(STEPS)), ids="-".join)
+async def test_presence_is_removed_once_whichever_of_resubscribe_eviction_and_disconnect_comes_first(
+    lifecycle: Lifecycle, monkeypatch: pytest.MonkeyPatch, order: tuple[Step, ...]
+) -> None:
+    # Given a registered socket with Redis presence, whose removals are counted.
+    binding, manager, _execute = lifecycle
+    redis = FakeRedis(Clock())
+    monkeypatch.setattr(realtime, "get_redis", AsyncMock(return_value=redis))
+    removals = AsyncMock(wraps=websocket.realtime_router.unregister_connection_id)
+    monkeypatch.setattr(websocket.realtime_router, "unregister_connection_id", removals)
+    closes: list[int] = []
+    socket = closable_socket(closes)
+    await socket.accept()
+    agent_id, session_id, user_id = str(binding.agent_id), str(binding.session_id), str(binding.user_id)
+    await manager.connect(agent_id, socket, session_id, user_id)
+
+    # When the subscription gap, a stalled-send eviction and the handler's own disconnect all reach the socket.
+    for step in order:
+        await take(step, manager, agent_id, socket)
+    await manager.drain_evictions()
+
+    # Then its presence was removed exactly once and it was closed once, by whichever came first.
+    assert removals.await_count == 1
+    assert closes == FIRST_CLOSE[order[0]]
+    assert manager.active_connections[agent_id] == []
+    assert not redis.hashes
+    assert redis.sets.get(f"realtime:ws:agent:{agent_id}", set()) == set()
+    assert not await manager.is_user_viewing_session(agent_id, session_id, user_id)
+
+
+async def test_a_subscriber_gap_hides_presence_at_once_and_caps_the_removals_in_flight(
+    lifecycle: Lifecycle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given more sockets than one batch holds, each with its own user and Redis presence, whose removals are held.
+    binding, manager, _execute = lifecycle
+    redis = FakeRedis(Clock())
+    monkeypatch.setattr(realtime, "get_redis", AsyncMock(return_value=redis))
+    instance = websocket.realtime_router
+    remove = instance.unregister_connection_id
+    gate, capped = asyncio.Event(), asyncio.Event()
+    in_flight = peak = 0
+
+    async def held_removal(*, agent_id: str, connection_id: str, presence: realtime.RealtimePresence) -> None:
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        if in_flight == LOCAL_FANOUT_CONCURRENCY:
+            capped.set()
+        try:
+            await gate.wait()
+            await remove(agent_id=agent_id, connection_id=connection_id, presence=presence)
+        finally:
+            in_flight -= 1
+
+    monkeypatch.setattr(instance, "unregister_connection_id", held_removal)
+    closes: list[int] = []
+    agent_id, session_id = str(binding.agent_id), str(binding.session_id)
+    count = 2 * LOCAL_FANOUT_CONCURRENCY + 3
+    for index in range(count):
+        socket = closable_socket(closes)
+        await socket.accept()
+        await manager.connect(agent_id, socket, session_id, f"user-{index}")
+    assert await manager.is_user_viewing_session(agent_id, session_id, "user-0")
+
+    # When the subscription is re-established.
+    await manager.close_local_connections()
+
+    # Then, with every record still in Redis, no socket is reported viewing, and only one batch removes at a time.
+    assert len(redis.hashes) == count
+    assert await manager.get_active_session_ids(agent_id) == []
+    assert not any([await manager.is_user_viewing_session(agent_id, session_id, f"user-{n}") for n in range(count)])
+    await asyncio.wait_for(capped.wait(), 5)
+    assert in_flight == LOCAL_FANOUT_CONCURRENCY
+    gate.set()
+    await asyncio.wait_for(manager.drain_evictions(), 5)
+    assert peak == LOCAL_FANOUT_CONCURRENCY
+    assert not redis.hashes
+    assert closes == [websocket.RESUBSCRIBE_CLOSE_CODE] * count
+
+
+async def test_removals_queued_behind_a_full_wave_get_their_own_bound_and_no_close_waits_for_them(
+    lifecycle: Lifecycle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given more sockets than two batches hold, each with its own user and Redis presence, whose first wave of removals
+    # never answers, on a loop clock the test moves.
+    binding, manager, _execute = lifecycle
+    clock = freeze_loop_clock(monkeypatch)
+    redis = FakeRedis(Clock())
+    monkeypatch.setattr(realtime, "get_redis", AsyncMock(return_value=redis))
+    instance = websocket.realtime_router
+    remove = instance.unregister_connection_id
+    attempted: list[str] = []
+
+    async def removal(*, agent_id: str, connection_id: str, presence: realtime.RealtimePresence) -> None:
+        attempted.append(connection_id)
+        if len(attempted) <= LOCAL_FANOUT_CONCURRENCY:
+            await asyncio.Event().wait()
+        await remove(agent_id=agent_id, connection_id=connection_id, presence=presence)
+
+    monkeypatch.setattr(instance, "unregister_connection_id", removal)
+    report = Mock()
+    monkeypatch.setattr(websocket, "report_exception", report)
+    closes: list[int] = []
+    agent_id, session_id = str(binding.agent_id), str(binding.session_id)
+    count = 2 * LOCAL_FANOUT_CONCURRENCY + 1
+    for index in range(count):
+        socket = closable_socket(closes)
+        await socket.accept()
+        await manager.connect(agent_id, socket, session_id, f"user-{index}")
+
+    # When the subscription is re-established.
+    await manager.close_local_connections()
+    for _ in range(SETTLE_TURNS):
+        await asyncio.sleep(0)
+
+    # Then every socket was closed at once, behind no removal, while only the first wave is in its removal.
+    assert closes == [websocket.RESUBSCRIBE_CLOSE_CODE] * count
+    assert len(attempted) == LOCAL_FANOUT_CONCURRENCY
+
+    # When that wave's bound passes.
+    await clock.advance(websocket.EVICTION_CLOSE_TIMEOUT_SECONDS)
+
+    # Then each other removal made its own attempt instead of expiring in the queue, and only the first wave timed out,
+    # leaving its records to expire and hidden until then.
+    assert len(set(attempted)) == count
+    assert [type(call.args[0]) for call in report.call_args_list] == [TimeoutError] * LOCAL_FANOUT_CONCURRENCY
+    assert len(redis.hashes) == LOCAL_FANOUT_CONCURRENCY
+    assert await manager.get_active_session_ids(agent_id) == []
+    await asyncio.wait_for(manager.drain_evictions(), 5)
+    assert not manager._eviction_tasks
+
+
+async def test_a_failed_presence_removal_keeps_the_withdrawn_socket_hidden_until_its_record_would_expire(
+    lifecycle: Lifecycle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a registered socket whose presence removal fails, on a loop clock the test moves.
+    binding, manager, _execute = lifecycle
+    clock = freeze_loop_clock(monkeypatch)
+    redis = FakeRedis(Clock())
+    monkeypatch.setattr(realtime, "get_redis", AsyncMock(return_value=redis))
+    monkeypatch.setattr(
+        websocket.realtime_router, "unregister_connection_id", AsyncMock(side_effect=RedisTimeoutError("down"))
+    )
+    report = Mock()
+    monkeypatch.setattr(websocket, "report_exception", report)
+    closes: list[int] = []
+    socket = closable_socket(closes)
+    await socket.accept()
+    agent_id, session_id, user_id = str(binding.agent_id), str(binding.session_id), str(binding.user_id)
+    await manager.connect(agent_id, socket, session_id, user_id)
+
+    # When the subscription gap withdraws it and the removal fails.
+    await manager.close_local_connections()
+    await manager.drain_evictions()
+
+    # Then the failure was reported and the socket was still closed, and Redis keeps the record, which this instance
+    # does not report for as long as the record can live.
+    assert closes == [websocket.RESUBSCRIBE_CLOSE_CODE]
+    report.assert_called_once()
+    assert report.call_args.kwargs == {"source": "websocket", "operation": "eviction-presence"}
+    assert redis.hashes
+    assert await manager.get_active_session_ids(agent_id) == []
+    await clock.advance(PRESENCE_TTL_SECONDS - 1)
+    assert not await manager.is_user_viewing_session(agent_id, session_id, user_id)
+    # And only that long: the fake Redis keeps the record past its TTL, so the hold alone decides here.
+    await clock.advance(2)
+    assert await manager.get_active_session_ids(agent_id) == [session_id]
+
+
+async def test_a_presence_refresh_in_flight_at_withdrawal_cannot_bring_back_the_removed_presence(
+    lifecycle: Lifecycle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a registered socket whose presence refresh has read its presence and waits on Redis.
+    binding, manager, _execute = lifecycle
+    redis = FakeRedis(Clock())
+    monkeypatch.setattr(realtime, "get_redis", AsyncMock(return_value=redis))
+    closes: list[int] = []
+    socket = closable_socket(closes)
+    await socket.accept()
+    agent_id, session_id, user_id = str(binding.agent_id), str(binding.session_id), str(binding.user_id)
+    await manager.connect(agent_id, socket, session_id, user_id)
+    entered, release = asyncio.Event(), asyncio.Event()
+    holding = True
+
+    async def get_redis() -> FakeRedis:
+        nonlocal holding
+        if holding:
+            holding = False
+            entered.set()
+            await release.wait()
+        return redis
+
+    monkeypatch.setattr(realtime, "get_redis", get_redis)
+    refreshing = asyncio.create_task(manager.refresh_presence(agent_id, socket))
+    await asyncio.wait_for(entered.wait(), 5)
+
+    # When the socket is withdrawn, and the refresh finishes only after the removal had every chance to run.
+    await manager.close_local_connections()
+    assert not await manager.is_user_viewing_session(agent_id, session_id, user_id)
+    for _ in range(SETTLE_TURNS):
+        await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(refreshing, 5)
+    await asyncio.wait_for(manager.drain_evictions(), 5)
+
+    # Then nothing the refresh wrote outlived the removal.
+    assert closes == [websocket.RESUBSCRIBE_CLOSE_CODE]
+    assert not redis.hashes
+    assert redis.sets.get(f"realtime:ws:agent:{agent_id}", set()) == set()
+    assert not any(redis.zsets.values())
 
 
 @dataclass

@@ -10,6 +10,7 @@ from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import BackgroundTasks, HTTPException, UploadFile
 from starlette.datastructures import Headers
@@ -27,6 +28,7 @@ from app.api import (
 from app.core.domain.users import UserRole
 from app.core.json_types import JsonObject
 from app.dao.tenant_dao import TenantUsageStats
+from app.main import app as http_app
 from app.records.audit import AdminAuditLogRecord
 from app.records.company_admission import AdmissionMethod, AdmissionStatus
 from app.records.identity import IdentityRecord
@@ -1449,14 +1451,18 @@ async def test_upload_tenant_logo_happy_path(monkeypatch):
     image = Image.new("RGB", (32, 32), color="red")
     buf = BytesIO()
     image.save(buf, format="PNG")
-    upload = _upload(buf.getvalue())
     write_bytes = AsyncMock()
     storage = SimpleNamespace(write_bytes=write_bytes)
     monkeypatch.setattr(tenants_api.tenant_dao, "get", AsyncMock(return_value=tenant))
     monkeypatch.setattr(tenants_api, "get_storage_backend", lambda: storage)
     monkeypatch.setattr(tenants_api.tenant_dao, "update", AsyncMock(return_value=tenant))
-    out = await tenants_api.upload_tenant_logo(tenant.id, upload, org)
-    assert out.id == tenant.id
+    monkeypatch.setitem(http_app.dependency_overrides, tenants_api.get_current_user, lambda: org)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=http_app), base_url="http://test") as client:
+        response = await client.post(
+            f"/api/tenants/{tenant.id}/logo", files={"file": ("logo.png", buf.getvalue(), "image/png")}
+        )
+    assert response.status_code == 200
+    assert response.json()["id"] == str(tenant.id)
     write_bytes.assert_awaited_once()
 
 
@@ -1546,9 +1552,13 @@ async def test_logo_and_repair_error_branches(monkeypatch):
     assert exc.value.status_code == 400
 
     huge = _upload(b"x" * (1024 * 1024 + 1))
+    read = AsyncMock(wraps=huge.read)
+    monkeypatch.setattr(huge, "read", read)
     with pytest.raises(HTTPException) as exc:
         await tenants_api.upload_tenant_logo(tenant.id, huge, org)
     assert exc.value.status_code == 400
+    assert exc.value.detail == "Logo image must be 1 MB or smaller"
+    read.assert_awaited_once_with(1024 * 1024 + 1)
 
     invalid = _upload(b"not-an-image")
     with pytest.raises(HTTPException) as exc:

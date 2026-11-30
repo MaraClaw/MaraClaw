@@ -6,6 +6,7 @@ from uuid import UUID
 import pytest
 from fastapi import HTTPException
 
+from app.api import capacity_evidence as capacity_evidence_api
 from app.services.capacity_evidence import (
     ADMISSION_STORAGE_PREFIX,
     EVIDENCE_WRITE_ATTEMPTS,
@@ -28,6 +29,7 @@ from app.services.capacity_evidence import (
     store_evidence,
 )
 from app.services.storage_runtime.local import LocalStorageBackend
+from upload_body_fixtures import assert_multipart_ceiling_refuses
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 16
@@ -177,3 +179,17 @@ def test_a_download_is_sandboxed_uncached_and_typed_by_the_sniffed_kind():
     assert response.headers["content-security-policy"] == "sandbox"
     assert response.headers["cache-control"] == "private, no-store"
     assert response.headers["content-disposition"] == content_disposition("slip.pdf")
+
+
+@pytest.mark.parametrize("declared_length", [True, False], ids=["declared", "chunked"])
+async def test_evidence_ceiling_refuses_before_parsing_or_authorizing(
+    monkeypatch: pytest.MonkeyPatch, declared_length: bool
+) -> None:
+    await assert_multipart_ceiling_refuses(
+        monkeypatch,
+        "/api/capacity/orders/00000000-0000-0000-0000-000000000001/evidence",
+        MAX_EVIDENCE_BYTES,
+        capacity_evidence_api,
+        "read_bytes_limited",
+        declared_length,
+    )

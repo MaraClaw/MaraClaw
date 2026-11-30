@@ -63,7 +63,7 @@ async def push_company_models_to_guests(tenant_id: UUID) -> None:
                     if agent is None or agent.tenant_id != tenant_id or agent.setup_pending:
                         continue
                     bundle = await load_agent_model_bundle(agent)
-                apply_guest_model(agent, bundle, None)
+                await apply_guest_model(agent, bundle, None)
                 pushed += 1
         except (
             OpenClawUpdateGateError,

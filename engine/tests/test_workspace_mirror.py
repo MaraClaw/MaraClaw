@@ -1,6 +1,7 @@
 """Offline parts of the workspace mirror: the per-path decision table, freezes, conflict names, marker and lock."""
 
 import hashlib
+import itertools
 import os
 import stat
 import tempfile
@@ -24,7 +25,7 @@ from app.services.storage_runtime.base import (
 )
 from app.services.workspace_mirror import MirrorBusyError, mirror_lock
 from app.services.workspace_mirror_local import MARKER, complete_generation, read_or_create_generation
-from app.services.workspace_mirror_ops import Done, Outcome, PathWork, run
+from app.services.workspace_mirror_ops import Done, Outcome, PathWork, refusal, run
 from app.services.workspace_mirror_plan import (
     SETTLE_NS,
     Action,
@@ -108,12 +109,102 @@ def test_a_too_large_file_is_offered_again_only_when_it_changed_or_an_hour_passe
     entry = replace(
         BASE, skip_reason="too_large", remote_etag=None, remote_size=None, remote_token=None, synced_at=NOW - synced_ago
     )
-    assert decide(REL, entry, local, None, now=NOW, retry_too_large=retry) is expected
+    assert decide(REL, entry, local, None, now=NOW, ignore_skips=retry) is expected
 
 
 def test_a_stored_edit_over_an_unsynced_too_large_file_goes_through_the_conflict_rule():
     entry = replace(BASE, skip_reason="too_large", content_sha256=None)
     assert decide(REL, entry, LOCAL, REMOTE_EDITED, now=NOW) is Action.COMPARE
+
+
+def _refused_row(
+    recorded: LocalFile | None, synced_ago: timedelta = timedelta(minutes=5)
+) -> WorkspaceMirrorEntryRecord:
+    """The row a permanent refusal leaves, as it stands `synced_ago` after the attempt."""
+    work = PathWork(BASE.agent_id, Path(), _VersionedStore(), BASE.generation, REL, BASE, recorded, REMOTE, BASE)
+    entry = refusal(work).entry
+    assert entry is not None
+    return replace(entry, synced_at=NOW - synced_ago)
+
+
+@pytest.mark.parametrize(
+    ("recorded", "local", "remote", "synced_ago", "ignore", "expected"),
+    [
+        pytest.param(None, None, REMOTE, timedelta(minutes=5), False, Action.HELD, id="refused-pull-waits"),
+        pytest.param(None, None, REMOTE, timedelta(hours=2), False, Action.PULL, id="pull-retried-after-an-hour"),
+        pytest.param(None, None, REMOTE, timedelta(minutes=5), True, Action.PULL, id="share-retries-now"),
+        pytest.param(LOCAL, LOCAL, REMOTE, timedelta(minutes=5), False, Action.HELD, id="refused-compare-waits"),
+        pytest.param(
+            LOCAL, EDITED, REMOTE, timedelta(minutes=5), False, Action.COMPARE, id="compare-retried-once-changed"
+        ),
+        pytest.param(None, LOCAL, REMOTE, timedelta(minutes=5), False, Action.COMPARE, id="a-new-guest-file-retries"),
+        pytest.param(LOCAL, LOCAL, None, timedelta(minutes=5), False, Action.HELD, id="refused-push-waits"),
+        pytest.param(
+            LOCAL, LOCAL, None, timedelta(hours=2), False, Action.PUSH_CREATE, id="push-retried-after-an-hour"
+        ),
+        pytest.param(None, None, None, timedelta(minutes=5), False, Action.DROP, id="gone-from-both-sides"),
+    ],
+)
+def test_a_refused_path_waits_until_it_changed_or_an_hour_passed(
+    recorded: LocalFile | None,
+    local: LocalFile | None,
+    remote: Remote | None,
+    synced_ago: timedelta,
+    ignore: bool,
+    expected: Action,
+):
+    entry = _refused_row(recorded, synced_ago)
+
+    assert decide(REL, entry, local, remote, now=NOW, ignore_skips=ignore) is expected
+
+
+def test_a_refused_row_never_plans_a_delete_on_either_side():
+    # Given every mix of what the guest and storage hold, whether the refusal saw a guest file, and whether the wait is over.
+    sides = (None, LOCAL, EDITED)
+    stored = (None, REMOTE, REMOTE_EDITED)
+    for recorded, local, remote, ignore in itertools.product((None, LOCAL), sides, stored, (False, True)):
+        # When the next pass decides the path.
+        action = decide(REL, _refused_row(recorded), local, remote, now=NOW, ignore_skips=ignore)
+        # Then storage's object and the guest's file are both left in place.
+        assert action not in {Action.DELETE_REMOTE, Action.DELETE_LOCAL}, (recorded, local, remote, ignore)
+
+
+async def test_a_failed_pull_replaces_the_base_with_a_row_that_names_no_stored_object():
+    store, stored = await _store_holding(b"stored")
+    entry = replace(BASE, remote_etag=stored.etag, remote_size=stored.size, remote_token=stored.token)
+    work = PathWork(BASE.agent_id, Path(), store, BASE.generation, REL, entry, None, Remote("etag-2", 9, ""), entry)
+
+    done = refusal(work)
+
+    assert done.outcome is Outcome.REFUSED
+    assert done.entry is not None
+    assert (done.entry.skip_reason, done.entry.generation, done.entry.path) == ("refused", BASE.generation, REL)
+    assert (done.entry.remote_etag, done.entry.remote_size, done.entry.remote_token, done.entry.content_sha256) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    assert (done.entry.local_ino, done.entry.local_size, done.entry.local_mode) == (0, 0, None)
+
+
+def test_a_refusal_of_a_guest_file_keeps_its_stamp_so_a_change_is_noticed():
+    done = refusal(PathWork(BASE.agent_id, Path(), _VersionedStore(), BASE.generation, REL, None, LOCAL, None, None))
+
+    assert done.entry is not None
+    assert (done.entry.skip_reason, local_matches(done.entry, LOCAL), local_matches(done.entry, EDITED)) == (
+        "refused",
+        True,
+        False,
+    )
+
+
+async def test_a_held_path_moves_nothing_and_leaves_its_row_alone():
+    work = PathWork(BASE.agent_id, Path(), _VersionedStore(), BASE.generation, REL, None, None, REMOTE, None)
+
+    done = await run(Action.HELD, work, NOW)
+
+    assert (done.outcome, done.entry, done.changed) == (Outcome.REFUSED, None, ())
 
 
 @pytest.mark.parametrize(

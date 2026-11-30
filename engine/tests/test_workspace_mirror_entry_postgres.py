@@ -10,7 +10,7 @@ from app.dao.agent_dao import agent_dao
 from app.dao.tenant_dao import tenant_dao
 from app.dao.workspace_mirror_entry_dao import workspace_mirror_entry_dao
 from app.db.errors import CheckViolationError, ForeignKeyViolationError, UniqueViolationError
-from app.records.workspace_mirror_entry import WorkspaceMirrorEntryRecord
+from app.records.workspace_mirror_entry import MirrorSkipReason, WorkspaceMirrorEntryRecord
 
 __all__ = ["deletion_scenario"]
 
@@ -57,7 +57,10 @@ async def test_upsert_inserts_a_row_that_list_for_agent_returns_keyed_by_path(de
     assert replace(stored[entry.path], synced_at=None) == entry
 
 
-async def test_a_row_without_hash_or_stored_object_round_trips_its_nulls(deletion_scenario: DeletionScenario):
+@pytest.mark.parametrize("skip_reason", ["too_large", "refused"])
+async def test_a_row_without_hash_or_stored_object_round_trips_its_nulls(
+    deletion_scenario: DeletionScenario, skip_reason: MirrorSkipReason
+):
     scenario = deletion_scenario
     agent_id = await scenario.agent("owner")
     entry = replace(
@@ -67,7 +70,7 @@ async def test_a_row_without_hash_or_stored_object_round_trips_its_nulls(deletio
         remote_etag=None,
         remote_size=None,
         remote_token=None,
-        skip_reason="too_large",
+        skip_reason=skip_reason,
     )
 
     await workspace_mirror_entry_dao.upsert(entry)

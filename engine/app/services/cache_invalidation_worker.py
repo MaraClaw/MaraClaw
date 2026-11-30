@@ -13,7 +13,7 @@ from anyio import fail_after, sleep
 from psycopg import Error as PsycopgError
 from redis.exceptions import RedisError
 
-from app.core.events import get_cache_redis
+from app.core.events import get_redis
 from app.core.logging import logger, new_trace_id
 from app.core.metrics import Family, counter_family, gauge_family
 from app.dao.cache_invalidation_dao import cache_invalidation_dao as outbox
@@ -83,10 +83,12 @@ async def publish_batch(claims: Sequence[CacheInvalidationClaim]) -> list[bool] 
 
     A new opaque token on EVERY SET prevents replay from resurrecting an old snapshot. A command error fails only its
     own claim; ``None`` means the pipeline itself failed, so nothing was acknowledged. The write never goes through
-    the cache breaker: an invalidation is owed whether or not cache reads are being refused.
+    the cache breaker: an invalidation is owed whether or not cache reads are being refused. It uses the durable
+    command client, not the cache pool: that pool's 0.2 s connect and read budgets protect request-path reads, and
+    on a link slower than that (a TLS connect to a remote Valkey) every replay would time out and retry forever.
     """
     try:
-        client = await get_cache_redis()
+        client = await get_redis()
         async with client.pipeline(transaction=False) as pipe:
             for claim in claims:
                 match claim.kind:

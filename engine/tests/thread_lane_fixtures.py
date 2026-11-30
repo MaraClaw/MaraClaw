@@ -4,10 +4,30 @@ import asyncio
 from collections.abc import Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
+from threading import Event, current_thread
 from typing import override
 
 import anyio
 import pytest
+
+
+class ParkedThread:
+    """An event-loop observable blocker for dedicated threads; always release it in a test's finally."""
+
+    def __init__(self) -> None:
+        self.loop = asyncio.get_running_loop()
+        self.entered = asyncio.Event()
+        self.finished = asyncio.Event()
+        self.release = Event()
+        self.daemon: bool | None = None
+
+    def run(self) -> None:
+        self.daemon = current_thread().daemon
+        self.loop.call_soon_threadsafe(self.entered.set)
+        try:
+            assert self.release.wait(10), "test did not release its worker thread"
+        finally:
+            self.loop.call_soon_threadsafe(self.finished.set)
 
 
 class _ForbiddenExecutor(ThreadPoolExecutor):

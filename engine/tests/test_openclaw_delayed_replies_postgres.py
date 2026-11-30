@@ -1,9 +1,10 @@
+from collections import Counter
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from sqlite3 import Connection
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 
 import anyio
 import pytest
@@ -11,12 +12,13 @@ import pytest
 import test_shared_gateway_postgres as shared_fixtures
 from app.dao.chat_dao import chat_message_dao
 from app.dao.gateway_message_dao import gateway_message_dao
-from app.dao.openclaw_reply_dao import openclaw_reply_dao
+from app.dao.openclaw_reply_dao import RECEIPT_PAGE, openclaw_reply_dao
 from app.db.session import transaction
 from app.records.gateway_message import GatewayMessageRecord
 from app.services import openclaw_routing
-from app.services.openclaw_delayed_replies import DelayedReplyRecovery
+from app.services.openclaw_delayed_replies import MAX_PUBLISH_ATTEMPTS, DelayedReplyRecovery
 from app.services.openclaw_turns import runtime_session_key
+from app.services.realtime_runtime.contracts import RoutingOutcome
 from test_chat_submission_postgres import ReceiptDatabase
 from test_openclaw_delayed_replies import append, transcript
 
@@ -31,6 +33,7 @@ class RecoveryCase:
     root: Path
     sqlite: Connection
     events: list[dict[str, object]]
+    outcomes: list[RoutingOutcome | Exception]
 
 
 @pytest.fixture
@@ -64,20 +67,25 @@ async def recovery_case(
     append(sqlite, "physical", 1, run=str(native.id))
     append(sqlite, "physical", 2)
     events: list[dict[str, object]] = []
+    outcomes: list[RoutingOutcome | Exception] = []
 
-    async def publish(_agent: str, _session: str, event: dict[str, object], **_kwargs: object) -> None:
+    async def publish(_agent: str, _session: str, event: dict[str, object], **_kwargs: object) -> RoutingOutcome:
         assert _agent == str(db.agent.id)
         assert _session == str(db.session_id)
         assert _kwargs["user_id"] == str(db.user.id)
         assert event["turn_id"] == event["message_id"]
         assert event["turn_id"] != str(native.id)
         events.append(event)
+        step = outcomes.pop(0) if outcomes else RoutingOutcome(local_targets=1, delivered=1)
+        if isinstance(step, Exception):
+            raise step
+        return step
 
     from app.api.websocket import manager
 
     monkeypatch.setattr(manager, "send_to_session", publish)
     try:
-        yield RecoveryCase(db, native, root, sqlite, events)
+        yield RecoveryCase(db, native, root, sqlite, events, outcomes)
     finally:
         sqlite.close()
 
@@ -137,11 +145,7 @@ async def test_missing_media_enriches_same_message_after_cursor_advanced(recover
     assert case.events[1]["attachments"] == [{"path": "media/result.jpg", "name": "result.jpg"}]
 
 
-@pytest.mark.parametrize(
-    "change", ["empty_clear", "clear", "owner_roundtrip", "tenant_roundtrip", "session_roundtrip", "delete_session"]
-)
-async def test_revoked_epoch_never_resurrects_history(recovery_case: RecoveryCase, change: str) -> None:
-    case, db = recovery_case, recovery_case.db
+async def revoke_epoch(db: ReceiptDatabase, change: str) -> None:
     async with transaction(db.first):
         match change:
             case "empty_clear":
@@ -184,6 +188,14 @@ async def test_revoked_epoch_never_resurrects_history(recovery_case: RecoveryCas
                     )
             case "delete_session":
                 await db.first.execute("DELETE FROM chat_sessions WHERE id = %(id)s", {"id": db.session_id})
+
+
+@pytest.mark.parametrize(
+    "change", ["empty_clear", "clear", "owner_roundtrip", "tenant_roundtrip", "session_roundtrip", "delete_session"]
+)
+async def test_revoked_epoch_never_resurrects_history(recovery_case: RecoveryCase, change: str) -> None:
+    case, db = recovery_case, recovery_case.db
+    await revoke_epoch(db, change)
     assert await DelayedReplyRecovery().scan_once() == 0
     assert case.events == []
     async with transaction(db.first):
@@ -295,15 +307,112 @@ async def test_clear_between_chat_commit_and_publication_fences_send(
     case = recovery_case
     publish = recovery._publish
 
-    async def clear_then_publish(binding, message) -> None:
+    async def clear_then_publish(binding, message_id) -> None:
         async with transaction(case.db.first):
             await chat_message_dao.delete_for_conversation(str(case.db.session_id))
-        await publish(binding, message)
+        await publish(binding, message_id)
 
     monkeypatch.setattr(recovery, "_publish", clear_then_publish)
     assert await DelayedReplyRecovery().scan_once() == 1
     assert case.events == []
     assert await DelayedReplyRecovery().scan_once() == 0
+
+
+async def pending_count(case: RecoveryCase) -> int:
+    assert case.native.reply_binding_id is not None
+    async with transaction(case.db.first):
+        return len(await openclaw_reply_dao.pending_publications(case.native.reply_binding_id))
+
+
+@pytest.mark.parametrize(
+    "dropped", [RoutingOutcome(local_targets=1, skipped=1), RuntimeError("redis down")], ids=["skipped", "raised"]
+)
+async def test_retryable_drop_stays_pending_and_the_retry_reuses_the_message_id(
+    recovery_case: RecoveryCase, dropped: RoutingOutcome | RuntimeError
+) -> None:
+    case = recovery_case
+    case.outcomes.append(dropped)
+    scanner = DelayedReplyRecovery()
+    assert await scanner.scan_once() == 1
+    assert await pending_count(case) == 1
+    assert await scanner.scan_once() == 0
+    assert await pending_count(case) == 0
+    assert len(case.events) == 2
+    assert case.events[0]["message_id"] == case.events[1]["message_id"]
+
+
+async def test_publication_stays_pending_after_the_attempt_cap_until_a_fresh_worker_retries_it(
+    recovery_case: RecoveryCase,
+) -> None:
+    case = recovery_case
+    case.outcomes.extend([RoutingOutcome(local_targets=1, skipped=1)] * MAX_PUBLISH_ATTEMPTS)
+    scanner = DelayedReplyRecovery()
+    for _ in range(MAX_PUBLISH_ATTEMPTS + 2):
+        await scanner.scan_once()
+    assert len(case.events) == MAX_PUBLISH_ATTEMPTS
+    assert await pending_count(case) == 1
+
+    await DelayedReplyRecovery().scan_once()
+
+    assert len(case.events) == MAX_PUBLISH_ATTEMPTS + 1
+    assert {event["message_id"] for event in case.events} == {case.events[0]["message_id"]}
+    assert await pending_count(case) == 0
+
+
+async def exhaust_a_page(case: RecoveryCase) -> DelayedReplyRecovery:
+    """``RECEIPT_PAGE`` receipts on one binding, every send dropped until the instance has given up on all of them."""
+    for seq in range(3, RECEIPT_PAGE + 2):
+        append(case.sqlite, "physical", seq, text=f"Reply {seq}")
+    case.outcomes.extend([RoutingOutcome(local_targets=1, skipped=1)] * (RECEIPT_PAGE * MAX_PUBLISH_ATTEMPTS))
+    scanner = DelayedReplyRecovery()
+    for _ in range(MAX_PUBLISH_ATTEMPTS):
+        await scanner.scan_once()
+    assert len(case.events) == RECEIPT_PAGE * MAX_PUBLISH_ATTEMPTS
+    return scanner
+
+
+async def test_exhausted_receipts_never_hide_a_newer_reply_on_the_same_binding(recovery_case: RecoveryCase) -> None:
+    case = recovery_case
+    binding = case.native.reply_binding_id
+    assert binding is not None
+    scanner = await exhaust_a_page(case)
+    newest = uuid5(binding, f"event-physical-{RECEIPT_PAGE + 2}")
+    append(case.sqlite, "physical", RECEIPT_PAGE + 2, text="Newest")
+
+    for _ in range(3):
+        await scanner.scan_once()
+
+    sent = Counter(str(event["message_id"]) for event in case.events)
+    assert sent.pop(str(newest)) == 1
+    assert len(sent) == RECEIPT_PAGE
+    assert set(sent.values()) == {MAX_PUBLISH_ATTEMPTS}
+    old = {UUID(key) for key in sent}
+    async with transaction(case.db.first):
+        assert await openclaw_reply_dao.pending_message_ids({binding}, old | {newest}) == old
+    await revoke_epoch(case.db, "clear")
+    async with transaction(case.db.first):
+        assert await openclaw_reply_dao.pending_message_ids({binding}, old) == frozenset()
+
+
+@pytest.mark.parametrize("change", ["clear", "owner_roundtrip"])
+async def test_binding_revoked_between_attempts_is_never_published(
+    recovery_case: RecoveryCase, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    from app.services import openclaw_delayed_replies as recovery
+
+    case = recovery_case
+    case.outcomes.append(RoutingOutcome(local_targets=1, skipped=1))
+    scanner = DelayedReplyRecovery()
+    assert await scanner.scan_once() == 1
+    publish = recovery._publish
+
+    async def revoke_then_publish(binding, message_id) -> bool:
+        await revoke_epoch(case.db, change)
+        return await publish(binding, message_id)
+
+    monkeypatch.setattr(recovery, "_publish", revoke_then_publish)
+    assert await scanner.scan_once() == 0
+    assert len(case.events) == 1
 
 
 async def test_page_never_splits_an_agent_with_more_than_twenty_bindings(recovery_case: RecoveryCase) -> None:

@@ -4,10 +4,12 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
+from app.core.domain.channels import ChannelType
 from app.core.json_types import json_object_from
 from app.records.channel_config import ChannelConfigRecord
 from app.records.outbound_plan import OutboundPlan, OutboundProvider
 from app.services.channels import outbound_plan
+from app.services.channels.types import IM_PROVIDER_KEYS, normalize_channel_type
 from gateway_report_relay_fakes import RelayStore
 
 
@@ -136,3 +138,59 @@ async def test_google_private_key_rotation_preserves_same_account_target(monkeyp
     assert current.target == original.target
     assert current.target.thread == "spaces/one/threads/thread"
     assert json_object_from(current.config.extra_config["service_account_json"])["private_key"] == "new-key"
+
+
+class _ConfigLookupError(Exception):
+    """Stops ``configured_outbound`` at the stored channel it asked the configuration of."""
+
+
+@pytest.mark.parametrize("name", sorted(IM_PROVIDER_KEYS))
+async def test_every_reply_channel_name_is_planned_for_the_stored_channel_it_names(monkeypatch, name):
+    store = RelayStore()
+    store.session.source_channel = name
+    looked_up: list[ChannelType] = []
+
+    async def config(*_args, channel_type):
+        looked_up.append(channel_type)
+        raise _ConfigLookupError
+
+    monkeypatch.setattr(outbound_plan.channel_config_dao, "get_configured_for_agent", config)
+
+    with pytest.raises(_ConfigLookupError):
+        await outbound_plan.configured_outbound(store.source, store.session)
+
+    assert looked_up == [ChannelType(normalize_channel_type(name))]
+
+
+@pytest.mark.parametrize("name", ["web", "agent", "atlassian", "agentbay", "irc", ""])
+async def test_a_channel_without_a_reply_provider_is_not_planned(monkeypatch, name):
+    store = RelayStore()
+    store.session.source_channel = name
+
+    async def config(*_args, **_kwargs):
+        pytest.fail("configuration was read for a channel with no outbound provider")
+
+    monkeypatch.setattr(outbound_plan.channel_config_dao, "get_configured_for_agent", config)
+
+    with pytest.raises(ValueError, match="IM provider is unavailable"):
+        await outbound_plan.configured_outbound(store.source, store.session)
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["teams", "ms_teams", "msteams", "microsoft_teams", " Teams\n", "MS_TEAMS", "\u00a0Microsoft_Teams\u3000"],
+)
+async def test_every_teams_spelling_is_planned_for_microsoft_teams(monkeypatch, spelling):
+    store = RelayStore()
+    store.session.source_channel = spelling
+    store.config.extra_config = {"service_url": "https://smba.trafficmanager.net/amer"}
+
+    async def config(*_args, **_kwargs):
+        return store.config
+
+    monkeypatch.setattr(outbound_plan.channel_config_dao, "get_configured_for_agent", config)
+
+    configured = await outbound_plan.configured_outbound(store.source, store.session)
+
+    assert configured.target.provider is OutboundProvider.MICROSOFT_TEAMS
+    assert configured.target.endpoint == "https://smba.trafficmanager.net/amer"

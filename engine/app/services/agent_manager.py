@@ -25,6 +25,7 @@ from app.core.domain.agents import AgentStatus
 from app.core.json_types import JsonObject, is_str_dict, json_loads_value, json_object_from, object_call
 from app.core.logging import logger
 from app.core.security import decrypt_data
+from app.core.thread_slots import SlotsBusyError
 from app.dao import llm_model_dao
 from app.records.agent import AgentRecord
 from app.records.llm import LLMModelRecord
@@ -35,10 +36,16 @@ from app.services.chatgpt_subscription import (
 )
 from app.services.docker_capacity import DockerBusyError, run_docker
 from app.services.gogcli_persistence import restore_gogcli_state
-from app.services.gogcli_runtime import gogcli_docker_extras
 from app.services.grok_oauth import XAI_OAUTH_CLIENT_ID
 from app.services.grok_subscription import AUTH_KIND_GROK_SUBSCRIPTION, ensure_fresh_access_token as ensure_grok_token
 from app.services.guest_admission import GuestStartPreflightError, assert_start_active, guest_admission
+from app.services.guest_config_lane import GUEST_CONFIG_LANE, GUEST_CONFIG_SCOPES
+from app.services.guest_environment import (
+    GATEWAY_AUTH_ENV,
+    GUEST_STATE_PATH,
+    guest_environment,
+    tavily_proxy_environment,
+)
 from app.services.guest_identity import (
     GUEST_STOP_TIMEOUT_SECONDS,
     GuestOwnershipError,
@@ -61,7 +68,7 @@ from app.services.openclaw_gateway_config import (
     prepare_native_gateway_files,
 )
 from app.services.storage import get_storage_backend, normalize_storage_key
-from app.services.tavily_runtime import TAVILY_SEARCH_SKILL_FOLDER, tavily_default_skill_folder_names
+from app.services.tavily_runtime import tavily_default_skill_folder_names
 
 __all__ = [
     "AgentManager",
@@ -113,14 +120,6 @@ def guest_provider_env_key(provider: str) -> str:
         return "XAI_API_KEY"
     name = (provider or "").strip()
     return f"{name.upper()}_API_KEY" if name else ""
-
-
-def _read_gateway_key_file(agent_dir: Path) -> str | None:
-    path = agent_dir / ".maraclaw-gateway-key"
-    if not path.is_file():
-        return None
-    value = path.read_text(encoding="utf-8").strip()
-    return value or None
 
 
 def guest_model_ref(model: LLMModelRecord | None) -> str | None:
@@ -229,7 +228,9 @@ def _preparation_failure_code(exc: Exception) -> Literal["runtime_failed", "conf
     from app.services.agent_state_snapshot_restore import AgentStateRestoreError
 
     return (
-        "runtime_failed" if isinstance(exc, AgentStateRestoreError | WorkspaceRestoreError) else "configuration_failed"
+        "runtime_failed"
+        if isinstance(exc, AgentStateRestoreError | WorkspaceRestoreError | SlotsBusyError)
+        else "configuration_failed"
     )
 
 
@@ -279,11 +280,11 @@ class AgentManager:
         from app.services.agent_materialize import materialize_agent_files
 
         agent_dir = self._agent_dir(agent_id)
-        agent_dir.mkdir(parents=True, exist_ok=True)
+        await GUEST_CONFIG_LANE.run(partial(agent_dir.mkdir, parents=True, exist_ok=True))
         if await materialize_agent_files(
             get_storage_backend(), self._agent_storage_prefix(agent_id), agent_dir, restored=restored
         ):
-            self._ensure_openclaw_workspace_layout(agent_dir)
+            await GUEST_CONFIG_LANE.run(partial(self._ensure_openclaw_workspace_layout, agent_dir))
         return agent_dir
 
     def _ensure_openclaw_workspace_layout(self, agent_dir: Path) -> None:
@@ -481,23 +482,36 @@ class AgentManager:
             return None
         fingerprint = self._guest_config_fingerprint(primary=primary, fallback=fallback)
         path = agent_dir / "openclaw.json"
-        if path.is_file() and _guest_config_fingerprints.get(str(agent.id)) == fingerprint:
-            logger.info(
-                "[OpenClaw] keeping existing guest config for {}; turn model {} travels in the RPC",
-                agent.id,
-                guest_model_ref(selected),
-            )
-            return path
-        config = self._generate_openclaw_config(agent, primary, fallback=fallback)
-        wrote = self._atomic_write_json(path, preserve_guest_resources(path, config))
-        if not wrote:
-            _guest_config_fingerprints[str(agent.id)] = fingerprint
+        with GUEST_CONFIG_SCOPES.hold(agent.id):
+            if path.is_file() and _guest_config_fingerprints.get(str(agent.id)) == fingerprint:
+                logger.info(
+                    "[OpenClaw] keeping existing guest config for {}; turn model {} travels in the RPC",
+                    agent.id,
+                    guest_model_ref(selected),
+                )
+                return path
+            config = self._generate_openclaw_config(agent, primary, fallback=fallback)
+            # A JSON replacement can land before OAuth sync fails. Never let the previous fingerprint hide it.
+            _ = _guest_config_fingerprints.pop(str(agent.id), None)
+            wrote = self._atomic_write_json(path, preserve_guest_resources(path, config))
             self._sync_guest_oauth(agent_dir, primary, fallback)
-            logger.info("[OpenClaw] skip guest config write; file already current for {}", agent.id)
+            _guest_config_fingerprints[str(agent.id)] = fingerprint
+            if not wrote:
+                logger.info("[OpenClaw] skip guest config write; file already current for {}", agent.id)
             return path
-        self._sync_guest_oauth(agent_dir, primary, fallback)
-        _guest_config_fingerprints[str(agent.id)] = fingerprint
-        return path
+
+    async def write_guest_config_async(
+        self,
+        agent: AgentRecord,
+        *,
+        primary: LLMModelRecord | None,
+        fallback: LLMModelRecord | None = None,
+        selected: LLMModelRecord | None = None,
+    ) -> Path | None:
+        """`write_guest_config` on the guest-config lane: its file writes, OAuth read and rehearsal leave the loop."""
+        return await GUEST_CONFIG_LANE.run(
+            partial(self.write_guest_config, agent, primary=primary, fallback=fallback, selected=selected)
+        )
 
     def _generate_openclaw_config(
         self,
@@ -551,14 +565,7 @@ class AgentManager:
         if auth_profiles:
             config["auth"] = {"profiles": auth_profiles, "order": auth_order}
 
-        tavily_skill_env: JsonObject = {}
-        if settings.TAVILY_PROXY_ENABLED:
-            from app.services.tavily.tokens import _proxy_token
-
-            tavily_skill_env["TAVILY_API_BASE"] = (
-                settings.TAVILY_PROXY_BASE_URL.strip().rstrip("/") or f"{guest_engine_base_url()}/api/tavily"
-            )
-            tavily_skill_env["TAVILY_API_KEY"] = _proxy_token(agent.id)
+        tavily_skill_env: JsonObject = {**tavily_proxy_environment(agent.id, settings)}
         config["skills"] = {
             "load": {"extraDirs": ["/home/node/.openclaw/skills"]},
             "entries": {
@@ -618,6 +625,7 @@ class AgentManager:
         *,
         image: str | None = None,
         rehydrate: bool = True,
+        reconcile_mcp: bool = False,
         create_only: bool = False,
         operation_id: uuid.UUID | None = None,
     ) -> str | None:
@@ -626,6 +634,7 @@ class AgentManager:
         ``image`` overrides the agent's pinned image, which overrides the configured one.
         ``rehydrate=False`` reuses the on-disk state as-is (no storage materialization or
         gogcli restore); the OpenClaw upgrade executor needs that to keep its snapshot exact.
+        An environment-only restart reconciles saved MCP config even without rehydration.
         Returns container_id or None if Docker not available. The new guest is only ``creating``: its caller
         publishes ``running`` once the current boot's bootstrap event and readiness are proven.
         """
@@ -662,12 +671,14 @@ class AgentManager:
                 fallback = await ensure_fresh_access_token(fallback)
 
             models = _GuestModels(primary, fallback)
-            self._rehearse_guest_state(agent, models)
+            await GUEST_CONFIG_LANE.run(partial(self._rehearse_guest_state, agent, models))
             client = self.docker_client
             guest_image = image or getattr(agent, "openclaw_image_id", None) or settings.MARACLAW_OPENCLAW_IMAGE
             ports = guest_port_candidates(getattr(original, "container_port", None))
         except (OSError, ValueError, HTTPError, HTTPException) as exc:
-            raise GuestStartPreflightError("Guest start preparation failed") from exc
+            raise GuestStartPreflightError(
+                "Guest start preparation failed", code=_preparation_failure_code(exc)
+            ) from exc
 
         # A stopped start does not begin a pull, which is not preemptible once it runs.
         await assert_start_active(operation_id)
@@ -694,9 +705,14 @@ class AgentManager:
                 agent.container_id = None
                 try:
                     agent_dir, container_envs, gogcli_volumes = await self._apply_guest_state(
-                        agent, models, rehydrate=rehydrate, client=client, guest_image=guest_image
+                        agent,
+                        models,
+                        rehydrate=rehydrate,
+                        reconcile_mcp=reconcile_mcp,
+                        client=client,
+                        guest_image=guest_image,
                     )
-                    guest_state_volume = (str(agent_dir), "/home/node/custom-state", "rw")
+                    guest_state_volume = (str(agent_dir), GUEST_STATE_PATH, "rw")
                     # A stop seen before Docker creates a container creates nothing.
                     await assert_start_active(operation_id)
                     if (agent_dir / _LEGACY_AUTH_PROFILES_PATH).exists() or (agent_dir / _LEGACY_OAUTH_PATH).exists():
@@ -813,7 +829,14 @@ class AgentManager:
             _ = prepare_native_gateway_files(stage)
 
     async def _apply_guest_state(
-        self, agent: AgentRecord, models: _GuestModels, *, rehydrate: bool, client: DockerClient, guest_image: str
+        self,
+        agent: AgentRecord,
+        models: _GuestModels,
+        *,
+        rehydrate: bool,
+        client: DockerClient,
+        guest_image: str,
+        reconcile_mcp: bool = False,
     ) -> tuple[Path, dict[str, str], list[tuple[str, str, str]]]:
         """Write the guest's mounted state; every old owned writer must already be stopped.
 
@@ -831,42 +854,38 @@ class AgentManager:
                 _ = await restore_gogcli_state(agent.id, agent_dir)
         else:
             agent_dir = self._agent_dir(agent.id)
-        gogcli_envs, gogcli_volumes = gogcli_docker_extras(agent, agent_dir)
-        config = self._generate_openclaw_config(agent, models.primary, fallback=models.fallback)
-        config_dir = agent_dir / ".openclaw"
-        config_dir.mkdir(parents=True, exist_ok=True)
-        self._atomic_write_json(
-            agent_dir / "openclaw.json", preserve_guest_resources(agent_dir / "openclaw.json", config)
-        )
-        if rehydrate:
+        # Each blocking step is its own lane call: none holds a thread or the agent scope across the database await.
+        await GUEST_CONFIG_LANE.run(partial(self._install_guest_config, agent, models, agent_dir))
+        if rehydrate or reconcile_mcp:
             from app.services.agent_mcp_sync import sync_mcp_config
 
             _ = await sync_mcp_config(agent.id, agent_dir / "openclaw.json")
-        self._sync_guest_oauth(agent_dir, models.primary, models.fallback)
-        _guest_config_fingerprints[str(agent.id)] = self._guest_config_fingerprint(
-            primary=models.primary,
-            fallback=models.fallback,
-        )
+        return await GUEST_CONFIG_LANE.run(partial(self._prepare_guest_state, agent, models, agent_dir))
+
+    def _install_guest_config(self, agent: AgentRecord, models: _GuestModels, agent_dir: Path) -> None:
+        with GUEST_CONFIG_SCOPES.hold(agent.id):
+            config = self._generate_openclaw_config(agent, models.primary, fallback=models.fallback)
+            (agent_dir / ".openclaw").mkdir(parents=True, exist_ok=True)
+            _ = _guest_config_fingerprints.pop(str(agent.id), None)
+            self._atomic_write_json(
+                agent_dir / "openclaw.json", preserve_guest_resources(agent_dir / "openclaw.json", config)
+            )
+
+    def _prepare_guest_state(
+        self, agent: AgentRecord, models: _GuestModels, agent_dir: Path
+    ) -> tuple[Path, dict[str, str], list[tuple[str, str, str]]]:
+        with GUEST_CONFIG_SCOPES.hold(agent.id):
+            self._sync_guest_oauth(agent_dir, models.primary, models.fallback)
+            _guest_config_fingerprints[str(agent.id)] = self._guest_config_fingerprint(
+                primary=models.primary,
+                fallback=models.fallback,
+            )
         self._ensure_openclaw_workspace_layout(agent_dir)
         gateway_token = ensure_gateway_token(agent_dir)
         forget_native_retirement(agent_dir)
         prepare_native_gateway_files(agent_dir)
-        container_envs: dict[str, str] = {
-            "OPENCLAW_GATEWAY_TOKEN": gateway_token,
-            "HOME": "/home/node",
-            "OPENCLAW_HOME": "/home/node",
-            "OPENCLAW_STATE_DIR": "/home/node/custom-state",
-            "OPENCLAW_CONFIG_PATH": "/home/node/custom-state/openclaw.json",
-            "MARACLAW_API_BASE": guest_engine_base_url(),
-            **gogcli_envs,
-        }
-        skill_entries = json_object_from(json_object_from(config["skills"])["entries"])
-        tavily_skill = json_object_from(skill_entries[TAVILY_SEARCH_SKILL_FOLDER])
-        tavily_env = json_object_from(tavily_skill["env"])
-        container_envs.update({key: value for key, value in tavily_env.items() if isinstance(value, str)})
-        gateway_key = _read_gateway_key_file(agent_dir)
-        if gateway_key not in (None, ""):
-            container_envs["MARACLAW_GATEWAY_API_KEY"] = gateway_key
+        container_envs, gogcli_volumes = guest_environment(agent, agent_dir, settings)
+        container_envs[GATEWAY_AUTH_ENV] = gateway_token
         return agent_dir, container_envs, gogcli_volumes
 
     def _replace_existing_guest_container(self, agent: AgentRecord) -> None:

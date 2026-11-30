@@ -14,11 +14,12 @@ from app.db.session import get_connection
 from app.records.agent import AgentRecord
 from app.records.chat import ChatSessionRecord
 from app.records.gateway_message import GatewayMessageRecord
-from app.records.openclaw_dispatch import SharedDispatchRequest
+from app.records.openclaw_dispatch import SharedClaimResult, SharedDispatchRequest
 from app.services import (
     openclaw_gateway_delivery as delivery,
     openclaw_gateway_rpc as rpc,
     openclaw_routing as routing,
+    openclaw_wake_claim as wake_claim,
     turn_timing,
 )
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
@@ -67,10 +68,11 @@ class NativeQueue:
         self.lanes.append("ordinary")
         return self._claim()
 
-    async def shared_claim(self, request: SharedDispatchRequest) -> GatewayMessageRecord | None:
+    async def shared_claim(self, request: SharedDispatchRequest) -> SharedClaimResult:
         assert (request.agent_id, request.session_id) == (self.agent.id, self.session.id)
         self.lanes.append("human")
-        return self._claim()
+        claimed = self._claim()
+        return SharedClaimResult(claimed, None if claimed is not None else "lost")
 
     async def release(self, claimed: GatewayMessageRecord) -> GatewayMessageRecord | None:
         self.releases.append(claimed)
@@ -91,8 +93,8 @@ def queue(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Na
     monkeypatch.setattr(routing.gateway_message_dao, "get_for_agent", value.get_for_agent)
     monkeypatch.setattr(chat_session_dao, "get_for_agent", value.get_session)
     monkeypatch.setattr(routing.gateway_message_dao, "release_delivery", value.release)
-    monkeypatch.setattr(routing, "claim_ordinary_turn", value.ordinary_claim)
-    monkeypatch.setattr(routing, "claim_ready_shared", value.shared_claim)
+    monkeypatch.setattr(wake_claim, "claim_ordinary_turn", value.ordinary_claim)
+    monkeypatch.setattr(wake_claim, "claim_shared_turn", value.shared_claim)
     monkeypatch.setattr(delivery, "settle_native_report", AsyncMock(return_value=None))
     return value
 

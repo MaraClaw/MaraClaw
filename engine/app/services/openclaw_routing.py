@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
 from typing import assert_never
 from uuid import UUID
 
@@ -14,7 +13,7 @@ from app.dao.gateway_message_dao import gateway_message_dao
 from app.db.session import connection_ctx, get_connection
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
-from app.records.openclaw_dispatch import PreparedOpenClawMessage, SharedDispatchRequest
+from app.records.openclaw_dispatch import PreparedOpenClawMessage
 from app.services.agent_manager import guest_model_ref
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError, drain_on_cancel
 from app.services.agent_work_eligibility import load_agent_for_new_work
@@ -28,7 +27,6 @@ from app.services.openclaw_hot_cache import (
     recently_ensured,
     set_cached_bundle,
 )
-from app.services.openclaw_human_lane import human_lane_session
 from app.services.openclaw_model_selection import (
     NoCompanyModelError,
     bundle_usable,
@@ -39,11 +37,10 @@ from app.services.openclaw_native_capacity import (
     release_turn,
     shutdown_native_capacity,
 )
-from app.services.openclaw_native_claims import claim_ordinary_turn
 from app.services.openclaw_native_dispatch import NativeDispatcher
 from app.services.openclaw_release_backoff import release_backoff
-from app.services.openclaw_shared_dispatch import claim_ready_shared
 from app.services.openclaw_update_gate import OpenClawUpdateGateError, assert_work_allowed
+from app.services.openclaw_wake_claim import claim_wake as _claim_wake
 from app.services.quota_guard import AgentExpired
 from app.services.turn_timing import TurnOutcomeKind, TurnTimeline
 
@@ -123,17 +120,6 @@ async def enqueue_openclaw_message(
         )
     _schedule_inbox_wake(prepared.agent, content, created.id)
     return created
-
-
-async def _claim_wake(agent: AgentRecord, message_id: UUID) -> GatewayMessageRecord | None:
-    """Ordinary claims name a row; a canonical session always claims the actual ready FIFO head of its human lane."""
-    requested = await gateway_message_dao.get_for_agent(message_id, agent.id)
-    if requested is None:
-        return None
-    lane = await human_lane_session(agent.id, requested.conversation_id)
-    if lane is None:
-        return await claim_ordinary_turn(agent, message_id)
-    return await claim_ready_shared(SharedDispatchRequest(agent.id, datetime.now(UTC), lane.id))
 
 
 async def _run_inbox_wake(agent: AgentRecord, _content: str, message_id: UUID | None = None) -> None:
@@ -246,7 +232,7 @@ def close_wake_admission() -> None:
 
 
 async def drain_wake_tasks(grace_seconds: float = 20.0) -> None:
-    """Join owned turns, including repeated-cancel cleanup, before runtime resources close."""
+    """Drain owned turns within the shutdown step's budget, then release their pool without joining threads."""
     close_wake_admission()
     try:
         await drain_on_cancel(_wake_admission.drain(grace_seconds))

@@ -9,6 +9,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
 
+from app.api.multipart_body import MULTIPART_OVERHEAD_BYTES, MultipartBodyRoute
 from app.core.client_address import get_client_ip
 from app.core.security import get_current_user
 from app.records.user import UserRecord
@@ -18,10 +19,14 @@ from app.services.capacity_orders import read_evidence, submit_evidence
 from app.services.document_parser.errors import DocumentTooLargeError
 from app.services.document_parser.service import read_bytes_limited
 
-router = APIRouter(prefix="/capacity", tags=["capacity"])
+router = APIRouter(prefix="/capacity", tags=["capacity"], route_class=MultipartBodyRoute)
 
 
-@router.post("/orders/{order_id}/evidence", response_model=CapacityOrderOut)
+@router.post(
+    "/orders/{order_id}/evidence",
+    response_model=CapacityOrderOut,
+    max_body_size=MAX_EVIDENCE_BYTES + MULTIPART_OVERHEAD_BYTES,
+)
 async def upload_capacity_evidence(
     order_id: UUID, request: Request, file: UploadFile = File(...), user: UserRecord = Depends(get_current_user)
 ) -> CapacityOrderOut:

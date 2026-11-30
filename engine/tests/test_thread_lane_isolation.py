@@ -8,10 +8,13 @@ from threading import Event, Semaphore
 
 import pytest
 
+from app.core import metrics, thread_slots
+from app.core.thread_lanes import ThreadLane
+from app.core.thread_slots import SlotsBusyError, SlotsClosedError
 from app.services.document_parser import runtime
 from app.services.storage_runtime.s3 import S3StorageBackend
 from s3_wire_server import Gate, S3Server
-from thread_lane_fixtures import forbid_shared_threads
+from thread_lane_fixtures import ParkedThread, forbid_shared_threads
 
 
 @pytest.fixture
@@ -138,3 +141,67 @@ async def test_parser_never_reaches_the_default_executor(monkeypatch: pytest.Mon
     use_fake_parser(monkeypatch)
     with forbid_shared_threads(monkeypatch):
         assert await asyncio.wait_for(convert(), 10) == "parsed"
+
+
+async def test_thread_slot_metrics_count_waiters_and_refusals_until_the_lane_drains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lane, held = ThreadLane(1, "s3-lane", max_waiters=1), ParkedThread()
+    queued, ran = asyncio.Event(), Event()
+
+    def sample(metric: str) -> int:
+        prefix = f'maraclaw_thread_slots_{metric}{{lane="s3-lane"}} '
+        return next(
+            int(line.removeprefix(prefix))
+            for line in metrics.render(thread_slots.metric_families()).splitlines()
+            if line.startswith(prefix)
+        )
+
+    async def run_later() -> None:
+        queued.set()
+        await lane.run(ran.set)
+
+    before = sample("refused_total")
+    with forbid_shared_threads(monkeypatch):
+        running = asyncio.create_task(lane.run(held.run))
+        waiting = asyncio.create_task(run_later())
+        try:
+            await asyncio.wait_for(held.entered.wait(), 5)
+            await asyncio.wait_for(queued.wait(), 5)
+            with pytest.raises(SlotsBusyError):
+                await lane.run(lambda: pytest.fail("a refused job ran"))
+            assert (sample("running"), sample("waiting"), sample("refused_total")) == (1, 1, before + 1)
+        finally:
+            held.release.set()
+            await asyncio.gather(running, waiting)
+            lane.close()
+    assert ran.is_set()
+    assert (sample("running"), sample("waiting"), sample("refused_total")) == (0, 0, before + 1)
+
+
+async def test_lane_close_cancels_queued_work_without_joining_the_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    lane, held = ThreadLane(1), ParkedThread()
+    queued, ran = asyncio.Event(), Event()
+
+    async def run_later() -> None:
+        queued.set()
+        await lane.run(ran.set)
+
+    with forbid_shared_threads(monkeypatch):
+        running = asyncio.create_task(lane.run(held.run))
+        try:
+            await asyncio.wait_for(held.entered.wait(), 5)
+            waiting = asyncio.create_task(run_later())
+            await asyncio.wait_for(queued.wait(), 5)
+            lane.close()
+            assert not held.finished.is_set()
+            assert held.daemon is False
+            with pytest.raises(SlotsClosedError, match="thread-lane is closed"):
+                await asyncio.wait_for(waiting, 5)
+            with pytest.raises(SlotsClosedError, match="thread-lane is closed"):
+                await lane.run(ran.set)
+            assert not ran.is_set()
+        finally:
+            held.release.set()
+            await running
+            lane.close()

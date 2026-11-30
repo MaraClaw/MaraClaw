@@ -1,0 +1,27 @@
+"""Lifespan ownership of the process-wide blocking I/O lanes."""
+
+from app.core.thread_lanes import ThreadLane
+from app.services.document_parser.runtime import reopen_document_parser
+from app.services.storage_runtime.facade import close_storage_lane, reopen_storage_lane
+
+
+def _thread_lanes() -> tuple[ThreadLane, ...]:
+    from app.services.document_conversion.conversion_lane import CONVERSION_LANE
+    from app.services.email_service import AGENT_EMAIL_LANE
+    from app.services.guest_config_lane import GUEST_CONFIG_LANE
+    from app.services.system_email_service import SYSTEM_EMAIL_LANE
+
+    return AGENT_EMAIL_LANE, SYSTEM_EMAIL_LANE, CONVERSION_LANE, GUEST_CONFIG_LANE
+
+
+def reopen_thread_workers() -> None:
+    for lane in _thread_lanes():
+        lane.reopen()
+    reopen_storage_lane()
+    reopen_document_parser()
+
+
+async def close_thread_lanes() -> None:
+    for lane in _thread_lanes():
+        lane.close()
+    close_storage_lane()

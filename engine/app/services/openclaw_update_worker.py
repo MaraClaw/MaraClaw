@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Final
 
 import anyio
-from anyio import to_thread
 from psycopg import Error as PsycopgError
 from pywhales import DockerClient
 
@@ -14,6 +13,7 @@ from app.core.row_memo import clear_row_memo
 from app.db.errors import DbError
 from app.runtime.tasks import LoopProgress, capped_backoff, loop_progress
 from app.services.agent_manager import agent_manager
+from app.services.docker_capacity import DockerBusyError, DockerPriority, run_docker
 from app.services.openclaw_update_docker import UpgradeDocker
 from app.services.openclaw_update_executor import UpgradeExecutor
 from app.services.openclaw_update_store import PostgresUpgradeStore, UpgradeStore
@@ -35,6 +35,10 @@ async def drive_active_runs(store: UpgradeStore, executor: UpgradeExecutor, prog
             # A cutover has its own contract and is never wrapped in a deadline or cancelled for staleness.
             with progress.exempt():
                 await executor.process(run.id)
+        except DockerBusyError:
+            logger.info(
+                "[OpenClawUpdate] Docker lane busy; run resumes next pass run={} agent={}", run.id, run.agent_id
+            )
         except Exception:
             logger.exception("[OpenClawUpdate] run crashed run={} agent={}", run.id, run.agent_id)
     return len(runs)
@@ -48,7 +52,12 @@ async def _acquire_docker(store: UpgradeStore, progress: LoopProgress) -> Docker
     """
     failures = 0
     while (client := agent_manager.docker_client) is None:
-        client = await to_thread.run_sync(agent_manager.reacquire_docker_client)
+        try:
+            client = await run_docker(
+                agent_manager.reacquire_docker_client, priority=DockerPriority.BACKGROUND, abandon_on_cancel=True
+            )
+        except DockerBusyError:
+            client = None
         if client is not None:
             break
         try:

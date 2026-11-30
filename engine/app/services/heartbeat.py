@@ -5,14 +5,22 @@ etc.) and take autonomous actions. Inspired by OpenClaw's heartbeat
 mechanism.
 
 Runs as a background task inside the FastAPI process.
+
+A tick selects at most ``HEARTBEAT_CONCURRENCY`` agents whose interval has elapsed, earliest due first (it used to be
+longest since the last heartbeat, which differs once agents have different intervals), and starts one heartbeat per free
+slot. While agents stay due, the next tick runs as soon as a slot frees rather than after the cadence; an idle fleet is
+polled once per ``HEARTBEAT_INTERVAL_SECONDS``.
 """
 
 import asyncio
 import json
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from functools import partial
-from typing import Final
+from time import monotonic
+from typing import Final, assert_never
 
 from app.config import get_settings
 from app.core.domain.activity import ActivityAction
@@ -31,10 +39,12 @@ from app.services.storage import agent_storage_key, get_storage_backend
 from app.services.storage_runtime.text_head import read_text_capped
 
 HEARTBEAT_INTERVAL_SECONDS = 60.0
+"""The idle polling cadence and the longest wait for a free slot, far inside ``PROGRESS_BUDGET_SECONDS``: slots can stay
+full for as long as a heartbeat runs (``HEARTBEAT_RUN_BUDGET_SECONDS``), and the loop still ticks and beats."""
 HEARTBEAT_MD_MAX_CHARS: Final = 16_000
 """Characters of HEARTBEAT.md that go into the heartbeat instruction; a longer file is cut and ends in a marker."""
 PROGRESS_BUDGET_SECONDS: Final = 300.0
-HEARTBEAT_CONCURRENCY: Final = 10
+HEARTBEAT_CONCURRENCY: Final = get_settings().HEARTBEAT_CONCURRENCY
 """Heartbeats one worker runs at once, and the most agents a tick selects as due."""
 _HEARTBEAT_SEMAPHORE = asyncio.Semaphore(HEARTBEAT_CONCURRENCY)
 _HEARTBEAT_TASKS: set[asyncio.Task[None]] = set()
@@ -610,8 +620,19 @@ async def _reconcile_stopped_containers() -> None:
         await _report_tick_error(e)
 
 
-async def _heartbeat_tick() -> bool:
-    """One heartbeat tick: find agents due for heartbeat; True once candidate selection and claims completed."""
+class TickOutcome(StrEnum):
+    """How a tick ended, which is all the loop needs to pace the next one."""
+
+    FAILED = "failed"
+    """Candidate selection or a claim failed: nothing beats."""
+    IDLE = "idle"
+    """Selection and claims completed and nothing more can start before the next cadence."""
+    MORE_DUE = "more_due"
+    """Selection and claims completed and more agents are due: tick again once a slot is free."""
+
+
+async def _heartbeat_tick() -> TickOutcome:
+    """One heartbeat tick: find agents due for heartbeat, claim and start them, and say whether more are waiting."""
     from app.dao.agent_dao import agent_dao
     from app.services.audit_logger import write_audit_log
 
@@ -624,10 +645,12 @@ async def _heartbeat_tick() -> bool:
         agents = list(await agent_dao.list_heartbeat_candidates(now, HEARTBEAT_CONCURRENCY))
 
         claims: list[asyncio.Task[int]] = []
+        expired = 0
         for agent in agents:
             # Persist agents whose expiry has passed
             if agent.expires_at and now >= agent.expires_at:
                 _ = await agent_dao.mark_expired_stopped(agent)
+                expired += 1
                 continue
             interval = timedelta(minutes=agent.heartbeat_interval_minutes or 240)
             claim = asyncio.create_task(_admission.run(partial(_claim_and_start_heartbeat, agent, now, interval)))
@@ -636,9 +659,11 @@ async def _heartbeat_tick() -> bool:
         # Shielded: a claim that advanced ``last_heartbeat_at`` must still start its heartbeat if the tick is cancelled.
         outcomes = await asyncio.shield(asyncio.gather(*claims, return_exceptions=True))
         triggered = 0
+        draining = False
         for outcome in outcomes:
             if isinstance(outcome, AdmissionClosedError):
                 logger.info("Heartbeat tick stopped: shutdown drain in progress")
+                draining = True
                 break
             if isinstance(outcome, BaseException):
                 raise outcome
@@ -652,30 +677,76 @@ async def _heartbeat_tick() -> bool:
 
     except Exception as e:
         await _report_tick_error(e)
-        return False
-    return True
+        return TickOutcome.FAILED
+    # A full page, or a claim that did not start, means more agents are due. Another tick pays off once a slot frees,
+    # or at once when this one moved an agent on; contention alone (a lost claim, an in-flight agent) waits a cadence.
+    more_due = not draining and (len(agents) >= HEARTBEAT_CONCURRENCY or len(claims) > triggered)
+    if more_due and (triggered + expired > 0 or _HEARTBEAT_SEMAPHORE.locked()):
+        return TickOutcome.MORE_DUE
+    return TickOutcome.IDLE
 
 
-async def start_heartbeat():
-    """Run the heartbeat loop, one tick per cadence, as a required worker loop; a failing tick never ends it.
+async def _wait_for_free_slot() -> None:
+    """Return once a heartbeat slot is free, without keeping it."""
+    _ = await _HEARTBEAT_SEMAPHORE.acquire()
+    _HEARTBEAT_SEMAPHORE.release()
 
-    The loop beats only after a tick's candidate selection and claims complete. Stopped-container
-    reconciliation (Docker) runs as this loop's single-flight child: started at a tick when none is in
-    flight, never awaited by a tick, never beating, cancelled and awaited when the loop ends.
+
+async def _wait_for_slot_or_cadence() -> None:
+    """Pause until a heartbeat slot is free or one cadence has passed, whichever comes first.
+
+    The cadence bound keeps the loop ticking, and so beating, while every slot is held by a heartbeat that may run for
+    far longer than the progress budget.
     """
-    logger.info("💓 Agent heartbeat service started ({:.0f}s tick)", HEARTBEAT_INTERVAL_SECONDS)
+    if not _HEARTBEAT_SEMAPHORE.locked():
+        return
+    waits = (
+        asyncio.create_task(_wait_for_free_slot()),
+        asyncio.create_task(asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)),
+    )
+    try:
+        _ = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        await cancel_tasks(waits)
+
+
+async def start_heartbeat(*, clock: Callable[[], float] = monotonic) -> None:
+    """Run the heartbeat loop as a required worker loop; a failing tick never ends it.
+
+    A tick runs once per cadence, and again as soon as a slot frees while agents stay due. The loop beats only after
+    a tick's candidate selection and claims complete. Stopped-container reconciliation (Docker) runs as this loop's
+    single-flight child: started once a cadence on ``clock`` has passed and none is in flight, never awaited by a tick,
+    never beating, cancelled and awaited when the loop ends.
+    """
+    logger.info(
+        "💓 Agent heartbeat service started ({:.0f}s cadence, {} slots)",
+        HEARTBEAT_INTERVAL_SECONDS,
+        HEARTBEAT_CONCURRENCY,
+    )
     progress = loop_progress()
     reconciliation: asyncio.Task[None] | None = None
+    reconcile_at = clock()
     try:
         while True:
-            if reconciliation is None or reconciliation.done():
+            if clock() >= reconcile_at and (reconciliation is None or reconciliation.done()):
                 reconciliation = asyncio.create_task(_reconcile_stopped_containers())
+                reconcile_at = clock() + HEARTBEAT_INTERVAL_SECONDS
             try:
-                if await _heartbeat_tick():
-                    progress.beat()
+                outcome = await _heartbeat_tick()
             except Exception as error:
                 logger.exception("Heartbeat loop tick failed: {}", error)
-            await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
+                outcome = TickOutcome.FAILED
+            match outcome:
+                case TickOutcome.FAILED:
+                    await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
+                case TickOutcome.IDLE:
+                    progress.beat()
+                    await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
+                case TickOutcome.MORE_DUE:
+                    progress.beat()
+                    await _wait_for_slot_or_cadence()
+                case _:
+                    assert_never(outcome)
     finally:
         if reconciliation is not None:
             await cancel_tasks((reconciliation,))

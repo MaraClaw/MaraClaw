@@ -25,6 +25,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ValidationError, field_validator
 from starlette.datastructures import Headers
 
+from app.api.multipart_body import MULTIPART_OVERHEAD_BYTES, MultipartBodyRoute
 from app.config import get_settings
 from app.core.logging import logger
 from app.core.permissions import check_agent_access
@@ -1259,7 +1260,7 @@ async def import_skill_to_agent(
 
 
 # Separate router for file uploads (binary) since we need UploadFile
-upload_router = APIRouter(prefix="/agents/{agent_id}/files", tags=["files"])
+upload_router = APIRouter(prefix="/agents/{agent_id}/files", tags=["files"], route_class=MultipartBodyRoute)
 DEFAULT_UPLOAD_DIR = "workspace/uploads"
 
 
@@ -1271,7 +1272,12 @@ def _upload_filename(raw: str | None) -> str:
     return filename
 
 
-@upload_router.post("/upload", response_model=dict[str, object], dependencies=[Depends(guest_write_exclusion)])
+@upload_router.post(
+    "/upload",
+    response_model=dict[str, object],
+    dependencies=[Depends(guest_write_exclusion)],
+    max_body_size=MAX_INPUT_BYTES + MULTIPART_OVERHEAD_BYTES,
+)
 async def upload_file_to_workspace(
     agent_id: uuid.UUID,
     file: UploadFileType = FastFile(...),
@@ -1338,7 +1344,9 @@ async def upload_file_to_workspace(
 
 # ─── Enterprise Knowledge Base ─────────────────────────────────
 
-enterprise_kb_router = APIRouter(prefix="/enterprise/knowledge-base", tags=["enterprise"])
+enterprise_kb_router = APIRouter(
+    prefix="/enterprise/knowledge-base", tags=["enterprise"], route_class=MultipartBodyRoute
+)
 
 
 async def _recheck_enterprise_admin(current_user: UserRecord, denied: str) -> None:
@@ -1392,7 +1400,9 @@ async def list_enterprise_kb_files(
     return items
 
 
-@enterprise_kb_router.post("/upload", response_model=dict[str, object])
+@enterprise_kb_router.post(
+    "/upload", response_model=dict[str, object], max_body_size=MAX_INPUT_BYTES + MULTIPART_OVERHEAD_BYTES
+)
 async def upload_enterprise_kb_file(
     file: UploadFileType = FastFile(...),
     sub_path: str = "",

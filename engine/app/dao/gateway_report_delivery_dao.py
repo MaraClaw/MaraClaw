@@ -1,5 +1,6 @@
 """Durable report intents and fenced delivery leases."""
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import ClassVar, final
 from uuid import UUID, uuid4
@@ -7,12 +8,14 @@ from uuid import UUID, uuid4
 from psycopg.types.json import Jsonb
 
 from app.dao.base import BaseDAO
+from app.dao.gateway_report_claim_sql import claim_sql
 from app.records.gateway_report_delivery import (
     DestinationKind,
     GatewayReportDeliveryRecord,
     TerminalReason,
 )
 from app.records.outbound_plan import OutboundPlan
+from app.services.channels.types import BLANK_CHARS, IM_PROVIDER_KEYS
 
 _COLUMNS = (
     "id",
@@ -38,11 +41,6 @@ _FENCE = """
     AND delivered_at IS NULL AND terminal_at IS NULL AND lease_expires_at > %(now)s
     AND lease_expires_at > clock_timestamp()
 """
-
-
-def _due(alias: str) -> str:
-    return f"""{alias}.delivered_at IS NULL AND {alias}.terminal_at IS NULL AND {alias}.available_at <= %(now)s
-        AND ({alias}.lease_expires_at IS NULL OR {alias}.lease_expires_at <= %(now)s)"""
 
 
 @final
@@ -92,42 +90,35 @@ class GatewayReportDeliveryDAO(BaseDAO[GatewayReportDeliveryRecord]):
         lease_seconds: float,
         now: datetime,
         per_tenant_limit: int | None = None,
+        provider_free: Mapping[str, int] | None = None,
     ) -> list[GatewayReportDeliveryRecord]:
         """Lease up to ``limit`` due deliveries, at most ``per_tenant_limit`` per tenant (default: no cap beyond ``limit``).
 
-        Rows are taken round-robin across tenants (each tenant's oldest first, then each one's next), so a tenant with a
-        backlog cannot crowd out one with a few due rows. The ranking is read without locks; the locking select re-checks
-        the due predicates on the row itself, and ``SKIP LOCKED`` keeps two relays from claiming one row or waiting on
-        each other. A row another relay holds still counts toward its tenant's rank in this batch.
+        ``provider_free`` maps an outbound provider key to the rows still leasable for it in this batch; a provider left
+        out, and every row that reaches no IM provider, is unlimited. An IM row's provider comes from its session's
+        ``source_channel`` through ``IM_PROVIDER_KEYS`` and is returned as the lease's ``provider_key``, which a session
+        changed after the claim does not alter. Rows past an allowance are filtered out before tenant ranking or
+        locking: never leased, ``attempts`` and ``available_at`` untouched, no share of their tenant's rank. A provider's
+        allowance goes to its tenants one row at a time.
+
+        Rows are then taken round-robin across tenants (each tenant's oldest first, then each one's next), so a tenant
+        with a backlog cannot crowd out one with a few due rows. The ranking is read without locks; the locking select
+        re-checks the due predicates on the row itself, and ``SKIP LOCKED`` keeps two relays from claiming one row or
+        waiting on each other. A row another relay holds still counts toward its tenant's rank and provider's allowance.
         """
         async with self.session() as db:
             rows = await db.fetchall(
-                f"""WITH ranked AS (
-                    SELECT id, available_at,
-                           row_number() OVER (PARTITION BY tenant_id ORDER BY available_at, id) AS tenant_rank
-                    FROM {self.table}
-                    WHERE {_due(self.table)}
-                      AND EXISTS (SELECT 1 FROM gateway_messages AS message
-                                  WHERE message.id = gateway_report_deliveries.message_id
-                                    AND message.status = 'completed')
-                ), due AS (
-                    SELECT candidate.id FROM {self.table} AS candidate
-                    JOIN ranked ON ranked.id = candidate.id
-                    WHERE ranked.tenant_rank <= %(per_tenant_limit)s AND {_due("candidate")}
-                    ORDER BY ranked.tenant_rank, ranked.available_at, ranked.id
-                    LIMIT %(limit)s FOR UPDATE OF candidate SKIP LOCKED
-                )
-                UPDATE {self.table} AS delivery
-                SET claim_token = gen_random_uuid(),
-                    lease_expires_at = %(lease_expires_at)s,
-                    attempts = delivery.attempts + 1
-                FROM due WHERE delivery.id = due.id
-                RETURNING {self._select_list("delivery")}""",
+                claim_sql(self.table, self._select_list("delivery")),
                 {
                     "limit": limit,
                     "per_tenant_limit": limit if per_tenant_limit is None else per_tenant_limit,
                     "now": now,
                     "lease_expires_at": now + timedelta(seconds=lease_seconds),
+                    "blank": BLANK_CHARS,
+                    "aliases": list(IM_PROVIDER_KEYS),
+                    "providers": list(IM_PROVIDER_KEYS.values()),
+                    "limited": list(provider_free or {}),
+                    "free": list((provider_free or {}).values()),
                 },
             )
         return [self.record_factory(row) for row in rows]

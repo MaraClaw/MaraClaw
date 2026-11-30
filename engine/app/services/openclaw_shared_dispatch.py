@@ -1,4 +1,4 @@
-"""The human-lane claim: native dispatch and pending recovery use ``claim_ready_shared`` for each canonical session.
+"""The human-lane claim: native dispatch and pending recovery use ``claim_shared_turn`` for each canonical session.
 
 Every canonical (agent, user) session is its own FIFO lane; lanes of one agent run in parallel up to the agent limit.
 Order, never reversed: guest-write flock -> one short database transaction { tenant/owner/agent shared locks ->
@@ -222,7 +222,7 @@ async def _deliver(
     """Apply the guest model (lock held), then body/routing/delivered + batch claimed in this one transaction."""
     if resolved is not None:
         try:
-            apply_guest_model(agent, resolved.bundle, resolved.model)
+            await apply_guest_model(agent, resolved.bundle, resolved.model)
         except GuestConfigWriteError:
             logger.warning(
                 "[OpenClaw] human lane turn {} left pending for {}: guest config unwritten", claim.message_id, agent.id

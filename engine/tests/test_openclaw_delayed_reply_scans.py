@@ -1,7 +1,7 @@
 """Idle-tick cost and forced rereads of the delayed-reply sweep, over real transcript files and counting fakes."""
 
 import asyncio
-from collections.abc import AsyncGenerator, Iterator, Sequence
+from collections.abc import AsyncGenerator, Collection, Iterator, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -26,6 +26,7 @@ from app.services.openclaw_transcript import (
     open_transcript,
 )
 from app.services.quota_guard import AgentExpired
+from app.services.realtime_runtime.contracts import RoutingOutcome
 from app.services.response_identity import ResponseGuard
 from test_openclaw_delayed_replies import append, transcript
 from worker_progress_fixtures import WorkerHTTP, worker_http
@@ -54,6 +55,7 @@ class FakeReplies:
         self.counters = counters
         self.bindings = {binding.id: binding for binding in bindings}
         self.media: dict[UUID, tuple[TranscriptReply, ...]] = {}
+        self.publications: dict[UUID, tuple[ChatMessageRecord, ...]] = {}
 
     async def page(self, after: UUID | None) -> tuple[OpenClawReplyBinding, ...]:
         self.counters.pages += 1
@@ -65,14 +67,36 @@ class FakeReplies:
     async def pending_media_many(self, ids: list[UUID]) -> dict[UUID, tuple[TranscriptReply, ...]]:
         return {key: self.media[key] for key in ids if key in self.media}
 
-    async def pending_publications_many(self, _ids: list[UUID]) -> dict[UUID, tuple[()]]:
-        return {}
+    async def pending_publications_many(
+        self, ids: list[UUID], skip: Collection[UUID] = ()
+    ) -> dict[UUID, tuple[ChatMessageRecord, ...]]:
+        rows = {key: tuple(row for row in self.publications.get(key, ()) if row.id not in skip) for key in ids}
+        return {key: left for key, left in rows.items() if left}
 
     async def pending_media(self, binding_id: UUID) -> tuple[TranscriptReply, ...]:
         return self.media.get(binding_id, ())
 
-    async def pending_publications(self, _binding_id: UUID) -> tuple[()]:
-        return ()
+    async def pending_publications(
+        self, binding_id: UUID, skip: Collection[UUID] = ()
+    ) -> tuple[ChatMessageRecord, ...]:
+        return (await self.pending_publications_many([binding_id], skip)).get(binding_id, ())
+
+    async def pending_publication(self, binding_id: UUID, message_id: UUID) -> ChatMessageRecord | None:
+        return next((row for row in self.publications.get(binding_id, ()) if row.id == message_id), None)
+
+    async def pending_message_ids(
+        self, binding_ids: Collection[UUID], message_ids: Collection[UUID]
+    ) -> frozenset[UUID]:
+        return frozenset(
+            row.id for key in binding_ids for row in self.publications.get(key, ()) if row.id in message_ids
+        )
+
+    def clear_publication(self, binding_id: UUID, message_id: UUID) -> None:
+        left = tuple(row for row in self.publications.get(binding_id, ()) if row.id != message_id)
+        if left:
+            self.publications[binding_id] = left
+        else:
+            self.publications.pop(binding_id, None)
 
     async def lock(self, binding: OpenClawReplyBinding) -> OpenClawReplyBinding | None:
         self.counters.locks += 1
@@ -90,6 +114,16 @@ class FakeReplies:
 
     async def persist(self, _binding: OpenClawReplyBinding, reply: TranscriptReply, _media: object) -> None:
         self.counters.persisted.append(reply.id)
+
+
+class FakeDb:
+    """The one write ``_publish`` makes on its connection: clearing a receipt's publication flag."""
+
+    def __init__(self, replies: FakeReplies) -> None:
+        self.replies = replies
+
+    async def execute(self, _sql: str, params: dict[str, UUID]) -> None:
+        self.replies.clear_publication(params["binding"], params["message"])
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,8 +171,8 @@ def sweep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Sweep]:
         return ResponseGuard.build([])
 
     @asynccontextmanager
-    async def connection() -> AsyncGenerator[None]:
-        yield
+    async def connection() -> AsyncGenerator[FakeDb]:
+        yield FakeDb(replies)
 
     def counted_open(root: Path) -> AbstractContextManager[TranscriptSource]:
         counters.opens += 1
@@ -454,6 +488,246 @@ async def test_guest_and_delivery_failures_still_beat(
         await worker_http.ready(expected=True)
     assert broken.call_count == 5
     assert not task.done()
+
+
+DELIVERED = RoutingOutcome(local_targets=1, delivered=1)
+RETRYABLE = {
+    "skipped_socket": RoutingOutcome(local_targets=1, skipped=1),
+    "failed_send_without_eviction": RoutingOutcome(local_targets=1, failed=1),
+    "remote_publish_error": RoutingOutcome(remote_instances=1, remote_publish_errors=1),
+    "failed_publication": RoutingOutcome(publication_failed=True),
+}
+SETTLED = {
+    "evicted_by_the_send": RoutingOutcome(local_targets=1, failed=1, evicted=1),
+    "found_evicted": RoutingOutcome(local_targets=1, evicted=1, evicted_before_send=1),
+    "nobody_watching": RoutingOutcome(),
+}
+
+
+@dataclass(slots=True)
+class Wire:
+    """Scripted ``manager.send_to_session``: each call takes the next step, then falls back to ``default``."""
+
+    script: list[RoutingOutcome | BaseException] = field(default_factory=list)
+    default: RoutingOutcome | BaseException = DELIVERED
+    events: list[dict[str, object]] = field(default_factory=list)
+    users: list[str] = field(default_factory=list)
+
+    async def send(
+        self, _agent: str, _session: str, event: dict[str, object], *, user_id: str, send_timeout: float
+    ) -> RoutingOutcome:
+        assert send_timeout == 1.0
+        self.events.append(event)
+        self.users.append(user_id)
+        step = self.script.pop(0) if self.script else self.default
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+
+@dataclass(frozen=True, slots=True)
+class Receipt:
+    """One binding with one pending publication, whose sends go through ``wire``."""
+
+    replies: FakeReplies
+    binding: OpenClawReplyBinding
+    message: ChatMessageRecord
+    wire: Wire
+
+    def pending(self) -> bool:
+        return any(row.id == self.message.id for row in self.replies.publications.get(self.binding.id, ()))
+
+
+@pytest.fixture
+def receipt(sweep: Sweep, monkeypatch: pytest.MonkeyPatch) -> Receipt:
+    from app.api.websocket import manager
+
+    binding = sweep.add_binding()
+    sweep.db.commit()
+    message = ChatMessageRecord(uuid4(), sweep.agent, USER, "assistant", "reply")
+    sweep.replies.publications[binding.id] = (message,)
+    wire = Wire()
+    monkeypatch.setattr(manager, "send_to_session", wire.send)
+    return Receipt(sweep.replies, binding, message, wire)
+
+
+async def scan_times(scanner: recovery.DelayedReplyRecovery, scans: int) -> None:
+    for _ in range(scans):
+        await scanner.scan_once()
+
+
+@pytest.mark.parametrize("dropped", list(RETRYABLE.values()), ids=list(RETRYABLE))
+async def test_retryable_drop_keeps_the_receipt_pending_until_a_later_scan_delivers_it(
+    receipt: Receipt, dropped: RoutingOutcome
+) -> None:
+    receipt.wire.script = [dropped]
+    scanner = recovery.DelayedReplyRecovery()
+
+    await scanner.scan_once()
+    assert receipt.pending()
+    await scanner.scan_once()
+
+    assert not receipt.pending()
+    assert [event["message_id"] for event in receipt.wire.events] == [str(receipt.message.id)] * 2
+    assert receipt.wire.users == [str(USER)] * 2
+
+
+@pytest.mark.parametrize("outcome", list(SETTLED.values()), ids=list(SETTLED))
+async def test_eviction_only_and_unwatched_replies_are_cleared_at_once(
+    receipt: Receipt, outcome: RoutingOutcome
+) -> None:
+    receipt.wire.default = outcome
+    scanner = recovery.DelayedReplyRecovery()
+
+    await scanner.scan_once()
+    assert not receipt.pending()
+    await scanner.scan_once()
+
+    assert len(receipt.wire.events) == 1
+
+
+@pytest.mark.parametrize(
+    ("failure", "warnings"),
+    [(RETRYABLE["skipped_socket"], 1), (RuntimeError("redis down"), recovery.MAX_PUBLISH_ATTEMPTS + 1)],
+    ids=["outcome", "raised"],
+)
+async def test_attempt_cap_keeps_the_flag_but_stops_sending_reading_and_authorizing(
+    sweep: Sweep,
+    receipt: Receipt,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: RoutingOutcome | RuntimeError,
+    warnings: int,
+) -> None:
+    warning = Mock()
+    monkeypatch.setattr(recovery.logger, "warning", warning)
+    receipt.wire.default = failure
+    scanner = recovery.DelayedReplyRecovery(clock=lambda: 0.0)
+
+    await scan_times(scanner, recovery.MAX_PUBLISH_ATTEMPTS)
+    assert len(receipt.wire.events) == recovery.MAX_PUBLISH_ATTEMPTS
+    reset(sweep.counters)
+    await scan_times(scanner, 2)
+
+    assert receipt.pending()
+    assert len(receipt.wire.events) == recovery.MAX_PUBLISH_ATTEMPTS
+    assert (sweep.counters.locks, sweep.counters.access, sweep.counters.reads) == (0, 0, [])
+    assert warning.call_count == warnings
+
+
+async def test_fresh_worker_retries_an_exhausted_receipt_with_the_same_message_id(receipt: Receipt) -> None:
+    receipt.wire.default = RETRYABLE["skipped_socket"]
+    await scan_times(recovery.DelayedReplyRecovery(), recovery.MAX_PUBLISH_ATTEMPTS)
+    receipt.wire.default = DELIVERED
+
+    await recovery.DelayedReplyRecovery().scan_once()
+
+    assert not receipt.pending()
+    assert {event["message_id"] for event in receipt.wire.events} == {str(receipt.message.id)}
+    assert len(receipt.wire.events) == recovery.MAX_PUBLISH_ATTEMPTS + 1
+
+
+@pytest.mark.parametrize(
+    "failure", [DbError("database unavailable"), asyncio.CancelledError()], ids=["db", "cancelled"]
+)
+async def test_database_errors_and_cancellation_pass_through_without_spending_attempts(
+    receipt: Receipt, failure: BaseException
+) -> None:
+    receipt.wire.script = [failure] * recovery.MAX_PUBLISH_ATTEMPTS
+    receipt.wire.default = RETRYABLE["skipped_socket"]
+    scanner = recovery.DelayedReplyRecovery()
+
+    for _ in range(recovery.MAX_PUBLISH_ATTEMPTS):
+        if isinstance(failure, asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError):
+                await scanner.scan_once()
+        else:
+            await scanner.scan_once()
+            assert scanner.database_failed
+        assert receipt.pending()
+    await scan_times(scanner, recovery.MAX_PUBLISH_ATTEMPTS + 1)
+
+    assert receipt.pending()
+    assert len(receipt.wire.events) == 2 * recovery.MAX_PUBLISH_ATTEMPTS
+
+
+async def test_dropped_receipt_does_not_hold_back_the_next_one(receipt: Receipt) -> None:
+    later = ChatMessageRecord(uuid4(), receipt.message.agent_id, USER, "assistant", "later")
+    receipt.replies.publications[receipt.binding.id] = (receipt.message, later)
+    receipt.wire.script = [RETRYABLE["skipped_socket"]]
+
+    await recovery.DelayedReplyRecovery().scan_once()
+
+    assert [row.id for row in receipt.replies.publications[receipt.binding.id]] == [receipt.message.id]
+    assert [event["message_id"] for event in receipt.wire.events] == [str(receipt.message.id), str(later.id)]
+
+
+async def test_exhausted_receipt_is_skipped_while_an_independent_receipt_publishes(receipt: Receipt) -> None:
+    receipt.wire.default = RETRYABLE["skipped_socket"]
+    scanner = recovery.DelayedReplyRecovery()
+    await scan_times(scanner, recovery.MAX_PUBLISH_ATTEMPTS)
+    later = ChatMessageRecord(uuid4(), receipt.message.agent_id, USER, "assistant", "later")
+    receipt.replies.publications[receipt.binding.id] = (receipt.message, later)
+    receipt.wire.default = DELIVERED
+
+    await scanner.scan_once()
+
+    sent = [event["message_id"] for event in receipt.wire.events]
+    assert sent.count(str(receipt.message.id)) == recovery.MAX_PUBLISH_ATTEMPTS
+    assert sent.count(str(later.id)) == 1
+    assert [row.id for row in receipt.replies.publications[receipt.binding.id]] == [receipt.message.id]
+
+
+async def test_attempt_count_ends_with_the_receipt(receipt: Receipt) -> None:
+    receipt.wire.default = RETRYABLE["skipped_socket"]
+    scanner = recovery.DelayedReplyRecovery()
+    await scan_times(scanner, recovery.MAX_PUBLISH_ATTEMPTS - 1)
+    # When the receipt leaves the queue for a lap and is flagged again, as a media enrichment does.
+    queued = receipt.replies.publications.pop(receipt.binding.id)
+    await scanner.scan_once()
+    receipt.replies.publications[receipt.binding.id] = queued
+
+    # Then it gets a whole budget again.
+    await scan_times(scanner, recovery.MAX_PUBLISH_ATTEMPTS + 1)
+    assert len(receipt.wire.events) == 2 * recovery.MAX_PUBLISH_ATTEMPTS - 1
+
+
+@pytest.mark.parametrize("fault", ["transcript_unreadable", "unauthorized"])
+async def test_attempt_count_survives_a_lap_that_cannot_reach_the_receipt(
+    sweep: Sweep, receipt: Receipt, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    receipt.wire.default = RETRYABLE["skipped_socket"]
+    scanner = recovery.DelayedReplyRecovery()
+    await scan_times(scanner, recovery.MAX_PUBLISH_ATTEMPTS - 1)
+
+    with monkeypatch.context() as broken:
+        if fault == "transcript_unreadable":
+            broken.setattr(recovery, "open_transcript", Mock(side_effect=OSError("transcript unreadable")))
+        else:
+            sweep.counters.active = False
+        await scanner.scan_once()
+    sweep.counters.active = True
+    await scan_times(scanner, 2)
+
+    assert receipt.pending()
+    assert len(receipt.wire.events) == recovery.MAX_PUBLISH_ATTEMPTS
+
+
+async def test_enrichment_of_an_exhausted_receipt_is_sent_with_a_fresh_budget(
+    receipt: Receipt, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receipt.wire.default = RETRYABLE["skipped_socket"]
+    scanner = recovery.DelayedReplyRecovery()
+    await scan_times(scanner, recovery.MAX_PUBLISH_ATTEMPTS)
+
+    async def enrich(binding: OpenClawReplyBinding, _page: tuple[TranscriptRow, ...], _root: Path):
+        del receipt.replies.media[binding.id]
+        return (receipt.message,)
+
+    monkeypatch.setattr(recovery, "_record_page", enrich)
+    receipt.replies.media[receipt.binding.id] = (TranscriptReply("event-media", "", "Waiting"),)
+    await scanner.scan_once()
+
+    assert len(receipt.wire.events) == recovery.MAX_PUBLISH_ATTEMPTS + 1
 
 
 @pytest.mark.parametrize(("channel", "authorized"), [("web", True), ("shared", False), ("agent", False)])

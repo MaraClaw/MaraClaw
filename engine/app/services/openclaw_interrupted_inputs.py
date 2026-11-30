@@ -2,14 +2,10 @@
 
 import sqlite3
 import time
-from contextlib import closing
-from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, Json, StrictBool, TypeAdapter, ValidationError
-
-from app.services.openclaw_transcript import open_transcript
 
 MAX_ENTRY_CHARS = 1024 * 1024
 READ_SECONDS = 2.0
@@ -82,25 +78,25 @@ def _unconsumed_interruption(db: sqlite3.Connection, session_key: str, run_id: s
     return len(rows) == 1 and rows[0][0] == "interrupted" and rows[0][1] is None
 
 
-def interrupted_before_consumption(root: Path, session_key: str, message_id: UUID) -> bool:
+def interrupted_before_consumption(db: sqlite3.Connection, session_key: str, message_id: UUID) -> bool:
     """True only for a terminal restart recovery of this exact run plus its one interrupted, unconsumed input row.
 
-    Anything missing, ambiguous, malformed or unreadable by schema is ``False``; I/O and SQLite failures propagate.
+    ``db`` is a read-only connection inside the caller's read transaction (``openclaw_guest_reads``); this call bounds
+    its own queries by ``READ_SECONDS``. Anything missing, ambiguous, malformed or unreadable by schema is ``False``;
+    SQLite failures propagate.
     """
     run_id = str(message_id)
     try:
-        with open_transcript(root) as source, closing(sqlite3.connect(source.uri, uri=True, timeout=1)) as db:
-            db.execute("PRAGMA query_only=ON")
-            deadline = time.monotonic() + READ_SECONDS
-            db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-            tables = _rows.validate_python(
-                db.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table' "
-                    "AND name IN ('session_nodes', 'session_pending_inputs')"
-                ).fetchall()
-            )
-            if len(tables) != 2:
-                return False
-            return _terminal_recovery(db, session_key, run_id) and _unconsumed_interruption(db, session_key, run_id)
-    except FileNotFoundError, ValidationError:
+        deadline = time.monotonic() + READ_SECONDS
+        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        tables = _rows.validate_python(
+            db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name IN ('session_nodes', 'session_pending_inputs')"
+            ).fetchall()
+        )
+        if len(tables) != 2:
+            return False
+        return _terminal_recovery(db, session_key, run_id) and _unconsumed_interruption(db, session_key, run_id)
+    except ValidationError:
         return False

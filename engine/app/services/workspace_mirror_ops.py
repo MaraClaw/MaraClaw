@@ -59,6 +59,7 @@ class Outcome(StrEnum):
     TOO_LARGE = "too_large"
     DROPPED = "dropped"
     RACED = "raced"
+    REFUSED = "refused"
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +234,21 @@ def _too_large(work: PathWork, local: GuestStamp | LocalFile, refusal: StorageFi
             remote_token=work.entry.remote_token,
         )
     return Done(Outcome.TOO_LARGE, entry=entry, refusal=refusal)
+
+
+def refusal(work: PathWork) -> Done:
+    """The row of a path storage refuses for good: the guest side as it is and nothing about a stored object.
+
+    The row names no ETag, size or token, so it never reads as a deletion base. A missing guest file beside a stored
+    object plans a pull, whatever row the failed attempt replaced.
+    """
+    local = work.local
+    entry = (
+        WorkspaceMirrorEntryRecord(work.agent_id, work.rel, work.generation, 0, 0, 0, 0)
+        if local is None
+        else work.record(local, None, None)
+    )
+    return Done(Outcome.REFUSED, entry=replace(entry, skip_reason="refused"))
 
 
 async def _if_match(
@@ -428,6 +444,8 @@ async def run(action: Action, work: PathWork, now: datetime) -> Done:
             return Done(Outcome.UNCHANGED, size_bytes=size)
         case Action.DROP, _, _:
             return Done(Outcome.DROPPED)
+        case Action.HELD, _, _:
+            return Done(Outcome.REFUSED)
         case Action.PULL, _, _:
             return await pull(work)
         case Action.PUSH_CREATE, LocalFile() as local, _:

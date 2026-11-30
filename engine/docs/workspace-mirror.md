@@ -4,7 +4,7 @@ In S3 storage mode a guest's files live in two places: the host directory bind-m
 
 With local storage the agent directory is the storage root, so there is nothing to copy and the mirror is idle. It is also idle in S3 mode when `WORKSPACE_MIRROR_ENABLED=false`: `durable_store()` returns `None`, the worker loop only sleeps, and share links are served from the guest file.
 
-Code: `app/services/workspace_mirror.py` (the pass, the locks, the worker and share-link entry points), `workspace_mirror_plan.py` (pure decisions), `workspace_mirror_ops.py` (one operation per path), `workspace_mirror_local.py` (generation marker, contained probes), `workspace_mirror_scope.py` (scope and the contained walk), `workspace_mirror_worker.py` (the loop) and `agent_materialize.py` (the pull before a start). The manifest is table `agent_workspace_mirror_entries`, read and written through `dao/workspace_mirror_entry_dao.py`. The table is part of the fresh baseline, `local_mode` included; no existing-database upgrade is supplied.
+Code: `app/services/workspace_mirror.py` (the pass, the locks, the worker and share-link entry points), `workspace_mirror_plan.py` (pure decisions), `workspace_mirror_ops.py` (one operation per path), `workspace_mirror_local.py` (generation marker, contained probes), `workspace_mirror_scope.py` (scope and the contained walk), `workspace_mirror_worker.py` (the loop) and `agent_materialize.py` (the pull before a start). The manifest is table `agent_workspace_mirror_entries`, read and written through `dao/workspace_mirror_entry_dao.py`. The table is part of the fresh baseline, `local_mode` included. The one existing-database upgrade is the guarded replacement of a `skip_reason` check that does not yet accept `refused` (found in the catalog first, so a rerun takes no lock; rows are kept; [app/scripts/AGENTS.md](../app/scripts/AGENTS.md)).
 
 ## When it runs
 
@@ -36,7 +36,7 @@ The walk lists only regular files and skips symlinks, FIFOs, sockets and devices
 
 ## Decision rules
 
-The manifest has one row per agent and path: the guest file's inode, size, mtime, ctime and permission bits (`local_mode`) as last seen, the SHA-256 of its bytes, the stored object's etag, size and version token, `skip_reason` (only `too_large`) and `synced_at`. A row is the base for a path only when its generation equals the directory's current generation (see [Marker and generation](#marker-and-generation)). Without a base, nothing counts as deleted.
+The manifest has one row per agent and path: the guest file's inode, size, mtime, ctime and permission bits (`local_mode`) as last seen, the SHA-256 of its bytes, the stored object's etag, size and version token, `skip_reason` (`too_large` or `refused`) and `synced_at`. A row is the base for a path only when its generation equals the directory's current generation (see [Marker and generation](#marker-and-generation)). Without a base, nothing counts as deleted.
 
 A guest file counts as changed when it is gone, when its inode, size, mtime or ctime differ from the row, or when the row carries a `skip_reason`. The stored object counts as changed when its etag or size differ from the row, or when it appeared or vanished.
 
@@ -71,7 +71,7 @@ A frozen path is left untouched for the pass and decided again in the next one. 
 - a scope directory (`workspace`, `memory`, `daily_reports`, `skills`, `media`, `media/outbound`) exists as something other than a real directory, which freezes everything below it;
 - the walk did not list it but something that is not a regular file, such as a symlink or a blocked parent, sits on the path;
 - a guest-side operation on it fails with a path-specific error, such as permission denied on a file or directory the guest locked down, or a conflict name that is too long. Host-wide errors (no space left, disk quota, I/O error, read-only file system, out of memory or file descriptors) stop the pass instead;
-- the guest changes it while the mirror works on it (moved, replaced, grown past the cap), the stored object vanishes or grows past the cap, no free conflict name is left, a delete has no recorded version token, or the key has an unresolved storage accounting claim (`StorageKeyPendingError`).
+- the guest changes it while the mirror works on it (moved, replaced, grown past the cap), the stored object vanishes or grows past the cap, no free conflict name is left, a delete has no recorded version token, the key has an unresolved storage accounting claim (`StorageKeyPendingError`), or a conditional write to it kept racing (see [Failures of one object](#failures-of-one-object)).
 
 ## Mass-delete guard
 
@@ -100,7 +100,18 @@ Pushes go through the managed S3 backend, so every mirrored file is charged agai
 - **507 `storage_quota_exceeded`**: the rest of the pass's uploads are skipped and a warning is logged. Nothing is recorded, so every later pass tries again. Pulls and deletes continue.
 - An unresolved accounting claim on the key freezes that path.
 - **503 `storage_accounting_unavailable`** (the quota ledger's lock or database did not answer): never a refusal. The pass skips the rest of its uploads and deletes of stored objects, records nothing for them and tries them again next pass; pulls continue.
-- Any other error, such as a provider error or a database error, stops the pass. Paths already finished keep their rows. The worker logs it and retries the agent next round.
+- Any other error, such as a denied or throttled provider call, a 5xx, a transport error or a database error, stops the pass, except the failures of one object described next. Paths already finished keep their rows. The worker logs it and retries the agent next round.
+
+## Failures of one object
+
+`storage_runtime/object_failures.py` classifies, at the storage boundary, the failures that spoil one object and say nothing about the bucket, the credentials or the host. The pass counts and logs such a path (with the agent and the path) and goes on, so paths sorted after it still push, pull and delete in the same pass.
+
+- **Transient** (`StorageConditionalRaceError`; a `StorageDeleteFailedError` whose provider codes are absent or only `InvalidObjectState`): the path freezes for this pass, counts in `failed`, and is tried again by the next pass. Nothing new is recorded for it, except after a failed download (a pull or a compare): the path's current row is dropped at once, before the next path runs, so an older row can never plan a delete of the stored object that failed to download (for example once the object later equals the old row again and the guest file is gone). A failed upload or delete keeps its row. A database error while dropping the row stops the pass.
+- **Permanent** (`InvalidObjectState` on a download, an archived object, raised as `StorageObjectRefusedError`, which is still a `ClientError`; `ManagedKeyError`): the path gets a row with `skip_reason` `refused`, counts in `refused`, and is held: nothing moves while its guest file is unchanged and an hour has not passed since the attempt, and each held pass still counts it in `refused`. After the hour, or once the guest file changed, it is tried again; success replaces the row, and a path gone from both sides loses it.
+- **The row is no deletion base.** It records the guest file's stamp (zeros when the guest has none) and never the stored object's ETag, size, token or hash, whatever row the failed attempt replaced. A missing guest file beside a stored object plans a pull, never a delete of the object, and the stored object is neither deleted nor overwritten while it stays unreadable.
+- **The generation does not finish.** A pass with a `failed` or `refused` path leaves `finished` false, so the generation marker stays pending. A refused path counts in every pass its row stands, also when that pass freezes it (a hard-linked or still settling guest file, a case collision) and plans nothing for it. A pull-only restore of such a directory still fails with `WorkspaceRestoreError` after it pulled everything else (those rows are kept), until the object can be read (restored from the archive) or is deleted.
+- **Not per-object:** `AccessDenied` (also in a `DeleteObjects` answer, so a `StorageDeleteFailedError` that carries any other code, alone or mixed with `InvalidObjectState`, is not classified), credentials, throttling, 5xx, transport, accounting and database errors and host errnos stop the pass as before.
+- A share-link sync (`sync_path`) offers a held path again at once and lets every one of these errors reach the caller.
 
 Transfers stream. A push hashes the guest file in chunks and then sends it from the same open descriptor; if the file changed while it was sent, the row keeps the stamp that was read and no content hash, so the next pass pushes the file again rather than calling the two sides a conflict. A pull and a conflict write land in a temporary file renamed into place. Neither direction holds a whole file in memory.
 

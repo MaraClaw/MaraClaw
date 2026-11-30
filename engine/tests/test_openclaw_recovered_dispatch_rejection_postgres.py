@@ -49,8 +49,12 @@ async def test_unproven_or_revoked_receipt_preserves_delivered_head(
                 await db.first.execute("UPDATE openclaw_reply_receipts SET message_id = %(id)s", {"id": uuid4()})
             case "chat_agent":
                 await db.first.execute(
-                    "INSERT INTO agents SELECT (jsonb_populate_record(NULL::agents, to_jsonb(a) || "
-                    "jsonb_build_object('id', %(other)s::text))).* FROM agents a WHERE id = %(id)s",
+                    "INSERT INTO agents (id, name, role_description, creator_id, tenant_id, status, "
+                    "max_triggers, min_poll_interval_min, webhook_rate_limit, access_mode, company_access_level, "
+                    "heartbeat_interval_minutes) "
+                    "SELECT %(other)s, name, role_description, creator_id, tenant_id, status, "
+                    "max_triggers, min_poll_interval_min, webhook_rate_limit, access_mode, company_access_level, "
+                    "heartbeat_interval_minutes FROM agents WHERE id = %(id)s",
                     {"other": uuid4(), "id": db.agent.id},
                 )
                 await db.first.execute(

@@ -1,6 +1,8 @@
 import asyncio
 import json
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from types import SimpleNamespace
 from typing import NoReturn
 from uuid import uuid4
@@ -8,6 +10,7 @@ from uuid import uuid4
 import anyio
 import pytest
 
+from app.config import get_settings
 from app.db.errors import DbError
 from app.records.agent import AgentRecord
 from app.records.chat import ChatSessionRecord
@@ -297,14 +300,26 @@ class ClaimGate:
         monkeypatch.setattr(store, "claim_batch", self.claim_batch)
 
     async def claim_batch(
-        self, *, limit: int, lease_seconds: float, now: datetime, per_tenant_limit: int | None = None
+        self,
+        *,
+        limit: int,
+        lease_seconds: float,
+        now: datetime,
+        per_tenant_limit: int | None = None,
+        provider_free: Mapping[str, int] | None = None,
     ) -> list[GatewayReportDeliveryRecord]:
         self.calls += 1
         if self.calls == self.hold_call:
             _ = await self.hold.wait()
         if self.error is not None:
             raise self.error
-        return await self._claim(limit=limit, lease_seconds=lease_seconds, now=now, per_tenant_limit=per_tenant_limit)
+        return await self._claim(
+            limit=limit,
+            lease_seconds=lease_seconds,
+            now=now,
+            per_tenant_limit=per_tenant_limit,
+            provider_free=provider_free,
+        )
 
 
 @pytest.fixture
@@ -420,3 +435,56 @@ async def test_deliveries_do_not_beat_for_a_loop_body_that_is_blocked(
     gate.hold.set()
     await parked()
     await worker_http.ready(expected=True)
+
+
+STALLED_ROWS = 25
+HEALTHY_ROWS = 5
+PROVIDER_CEILING = 2
+
+
+@pytest.mark.usefixtures("offline_wakes")
+async def test_stalled_provider_holds_only_its_ceiling_while_other_providers_use_the_free_slots(
+    store: RelayStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given slack sends that hang, 25 slack rows due ahead of telegram and discord rows, and a ceiling of two.
+    monkeypatch.setattr(get_settings(), "GATEWAY_REPORT_PROVIDER_CLAIM_LIMIT", PROVIDER_CEILING)
+    store.stalled = {"slack"}
+    slack, telegram, discord = store.session_on("slack"), store.session_on("telegram"), store.session_on("discord")
+    stalled = [store.intent("im", session=slack) for _ in range(STALLED_ROWS)]
+    for session in (telegram, discord):
+        for _ in range(HEALTHY_ROWS):
+            _ = store.intent("im", session=session)
+    due_at = {row.id: row.available_at for row in stalled}
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(partial(relay.start_gateway_report_relay, idle_timeout=30.0, clock=store.clock))
+        # When the relay runs until nothing else can move.
+        await parked()
+        # Then every healthy row went out while slack holds exactly its ceiling of the 20 slots.
+        assert store.sent_by == {"telegram": HEALTHY_ROWS, "discord": HEALTHY_ROWS}
+        assert store.active["slack"] == store.peak["slack"] == PROVIDER_CEILING
+        # And the slack rows it never started were not leased: no attempt charged, no retry time moved.
+        waiting = [store.rows[row.id] for row in stalled if store.rows[row.id].claim_token is None]
+        assert len(waiting) == STALLED_ROWS - PROVIDER_CEILING
+        assert all((r.attempts, r.available_at, r.lease_expires_at) == (0, due_at[r.id], None) for r in waiting)
+        # When the provider answers again, its due rows are claimed as its slots free up and never above the ceiling.
+        store.unstall.set()
+        await parked()
+        assert store.sent_by["slack"] == STALLED_ROWS
+        assert store.peak["slack"] == PROVIDER_CEILING
+        assert {(store.rows[i].attempts, store.rows[i].delivered_at) for i in due_at} == {(1, store.now)}
+        tasks.cancel_scope.cancel()
+
+
+async def test_every_claim_states_the_free_allowance_of_each_provider(
+    store: RelayStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a ceiling of three and nothing in flight.
+    monkeypatch.setattr(get_settings(), "GATEWAY_REPORT_PROVIDER_CLAIM_LIMIT", 3)
+    # When the relay claims.
+    await relay.relay_batch(store.clock)
+    # Then the claim gives every IM provider the whole ceiling, and no other key.
+    (allowance,) = store.provider_free_calls
+    assert allowance is not None
+    assert set(allowance.values()) == {3}
+    assert {"slack", "microsoft_teams", "zalo_personal", "google_chat", "telegram"} <= set(allowance)
+    assert not {"web", "agent", "atlassian", "agentbay"} & set(allowance)

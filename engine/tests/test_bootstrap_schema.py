@@ -93,7 +93,8 @@ def test_hot_path_indexes_are_declared() -> None:
         "ix_agents_tenant_id",
         "ix_agents_creator_id",
         "ix_agents_api_key_hash",
-        "ix_agents_heartbeat",
+        "ix_agents_heartbeat_due",
+        "ix_agents_heartbeat_expiry",
         "ix_agent_tools_agent_id",
         "ix_agent_permissions_agent_id",
         "ix_agent_permissions_user_scope",
@@ -208,11 +209,12 @@ def test_workspace_mirror_entries_are_keyed_by_agent_path_and_leave_with_their_a
         for body in _statement_bodies(sql)
         if body.startswith("CREATE TABLE IF NOT EXISTS agent_workspace_mirror_entries")
     )
-    # Then one row exists per agent path, rows leave with their agent, and only the known skip reason is accepted.
+    # Then one row exists per agent path, rows leave with their agent, and only the known skip reasons are accepted.
     assert "PRIMARY KEY (agent_id, path)" in statement
     assert "agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE" in statement
-    assert "skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('too_large'))" in statement
-    assert "ALTER TABLE agent_workspace_mirror_entries" not in sql
+    assert "skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('too_large', 'refused'))" in statement
+    # And the only change an existing table gets is the guarded replacement of a legacy skip_reason check.
+    assert sql.count("ADD CONSTRAINT agent_workspace_mirror_entries_skip_reason_check") == 1
 
 
 def test_workspace_mirror_entries_keep_the_guest_file_mode_in_a_nullable_column() -> None:
@@ -226,4 +228,4 @@ def test_workspace_mirror_entries_keep_the_guest_file_mode_in_a_nullable_column(
     # Then the mode lives in the CREATE TABLE itself, may be NULL, and no upgrade patch adds it.
     assert "local_mode INTEGER," in statement
     assert "local_mode INTEGER NOT NULL" not in statement
-    assert "ALTER TABLE agent_workspace_mirror_entries" not in sql
+    assert "ADD COLUMN local_mode" not in sql
