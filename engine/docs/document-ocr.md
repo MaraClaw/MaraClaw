@@ -1,6 +1,6 @@
 # Document OCR sidecars
 
-A scanned PDF has no text layer, so the inbound parse cannot read it. Instead of making the upload wait for the OCR
+The inbound parse reads a PDF with RapidOCR, so an image-only PDF with legible print is parsed in the request. When the parse still finds no text (a blank page, or a scan RapidOCR cannot read) it raises `ScannedDocumentError`, and the granite-docling OCR runs as a job. Instead of making the upload wait for it
 (minutes to an hour per document on CPU), the request stores the original, queues one job, and the `worker` role writes the markdown
 `{stem}.md` sidecar later, next to the original. Until it exists, `read_document` reports the job's state.
 
