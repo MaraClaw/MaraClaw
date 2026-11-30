@@ -21,7 +21,7 @@ dependencies = [
     "croniter>=7.0.0",
     "pyyaml>=6.0.4",
     "trafilatura>=2.4.0",
-    "lxml>=6.2.0",
+    "lxml>=6.2.1",
     "lxml-html-clean>=0.4.7",
     "PyNaCl>=1.6.2",
     "firecrawl-anydoc==0.2.5",
@@ -41,7 +41,7 @@ dependencies = [
     "weasyprint>=70.0",
     "markdown>=3.11.4",
     "beautifulsoup4>=4.15.0",
-    "boto3>=1.44.13",
+    "boto3>=1.44.14",
     "s3transfer>=0.19.3",
     "uvloop>=0.23.0",
     "httptools>=0.9.0",
@@ -74,7 +74,7 @@ dev = [
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
-    "ty>=0.0.113",
+    "ty>=0.0.114",
     "basedpyright>=1.40.2",
 ]
 
