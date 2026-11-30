@@ -177,7 +177,7 @@ async def test_chat_upload_when_plain_text_then_decodes_locally() -> None:
 
 
 async def test_chat_upload_when_scanned_pdf_without_agent_then_says_ocr_needs_an_agent(ocr_jobs: OcrJobs) -> None:
-    upload: Any = MemoryUpload("scan.pdf", _fixture("scanned_text.pdf"))
+    upload: Any = MemoryUpload("scan.pdf", _fixture("scanned.pdf"))
     result = await upload_api.upload_file(
         file=upload,
         agent_id="",
@@ -195,7 +195,7 @@ async def test_chat_upload_when_scanned_pdf_with_agent_then_queues_ocr_for_the_s
 ) -> None:
     storage = LocalStorageBackend(str(tmp_path))
     agent_id = uuid.uuid4()
-    data = _fixture("scanned_text.pdf")
+    data = _fixture("scanned.pdf")
     _bind_storage(monkeypatch, storage, tmp_path)
     monkeypatch.setattr(upload_api, "check_agent_access", _allow_access)
     await storage.write_bytes(f"{agent_id}/workspace/uploads/scan.pdf", b"an earlier attachment")
@@ -219,7 +219,7 @@ async def test_chat_upload_when_scanned_pdf_cannot_be_queued_then_keeps_original
 ) -> None:
     storage = LocalStorageBackend(str(tmp_path))
     agent_id = uuid.uuid4()
-    data = _fixture("scanned_text.pdf")
+    data = _fixture("scanned.pdf")
     _bind_storage(monkeypatch, storage, tmp_path)
     monkeypatch.setattr(upload_api, "check_agent_access", _allow_access)
     ocr_jobs.enqueue_error = ConnectionError("database unavailable")
@@ -381,7 +381,7 @@ async def test_agent_upload_when_scanned_pdf_then_queues_ocr_and_writes_no_sidec
     user = make_user()
     agent = make_agent(user.id, tenant_id=user.tenant_id)
     storage = LocalStorageBackend(str(tmp_path))
-    data = _fixture("scanned_text.pdf")
+    data = _fixture("scanned.pdf")
 
     async def fake_check_agent_access(_current_user: object, _agent_id: uuid.UUID) -> object:
         return agent, "manage"
@@ -408,7 +408,7 @@ async def test_enterprise_upload_when_scanned_pdf_then_queues_ocr_for_the_tenant
 ) -> None:
     user = make_user(role="org_admin")
     storage = LocalStorageBackend(str(tmp_path))
-    data = _fixture("scanned_text.pdf")
+    data = _fixture("scanned.pdf")
     _bind_storage(monkeypatch, storage, tmp_path)
 
     upload: Any = MemoryUpload("scan.pdf", data)
@@ -777,7 +777,7 @@ async def _scan_in_storage(
 ) -> tuple[LocalStorageBackend, uuid.UUID, bytes]:
     agent_id = uuid.uuid4()
     storage = LocalStorageBackend(str(tmp_path))
-    data = _fixture("scanned_text.pdf")
+    data = _fixture("scanned.pdf")
     await storage.write_bytes(f"{agent_id}/workspace/scan.pdf", data)
     monkeypatch.setattr("app.services.storage.get_storage_backend", lambda: storage)
     return storage, agent_id, data
@@ -891,7 +891,7 @@ async def test_read_document_when_enterprise_pdf_is_scanned_then_queues_ocr_for_
     tenant_id = uuid.uuid4()
     agent_id = uuid.uuid4()
     storage = LocalStorageBackend(str(tmp_path))
-    data = _fixture("scanned_text.pdf")
+    data = _fixture("scanned.pdf")
     stored = f"enterprise_info_{tenant_id}/knowledge_base/scan.pdf"
     await storage.write_bytes(stored, data)
     monkeypatch.setattr("app.services.storage.get_storage_backend", lambda: storage)

@@ -427,7 +427,12 @@ async def test_the_worker_settles_a_scan_through_real_sql(
         "SELECT state, claim_token, lease_expires_at, last_error, settled_at FROM document_ocr_jobs"
     )
     assert row is not None
-    assert (row["state"], row["claim_token"], row["lease_expires_at"], row["last_error"]) == (DocumentOcrState.DONE, None, None, None)
+    assert (row["state"], row["claim_token"], row["lease_expires_at"], row["last_error"]) == (
+        DocumentOcrState.DONE,
+        None,
+        None,
+        None,
+    )
     assert row["settled_at"] is not None
 
 

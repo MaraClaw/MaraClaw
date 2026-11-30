@@ -175,7 +175,7 @@ def _format_option(kind: DocumentType, options: ParseOptions) -> FormatOption | 
         MsWordBackendOptions,
         OdsBackendOptions,
     )
-    from docling.datamodel.pipeline_options import PdfPipelineOptions
+    from docling.datamodel.pipeline_options import PdfPipelineOptions, RapidOcrOptions
     from docling.document_converter import (
         EpubFormatOption,
         ExcelFormatOption,
@@ -187,10 +187,14 @@ def _format_option(kind: DocumentType, options: ParseOptions) -> FormatOption | 
 
     match kind:
         case DocumentType.PDF:
+            # RapidOCR reads the pictures of a page (a full page of a scan) and TableFormer rebuilds table cells. The torch
+            # backend is explicit: onnxruntime is not installed, so the automatic choice would name an engine that is missing.
+            # Both read their weights from the artifacts path, so a missing set fails the parse as unavailable.
             pipeline_options = PdfPipelineOptions(
                 artifacts_path=_require_artifacts(options.artifacts_path),
-                do_ocr=False,
-                do_table_structure=False,
+                do_ocr=True,
+                ocr_options=RapidOcrOptions(backend="torch"),
+                do_table_structure=True,
                 accelerator_options=_accelerator(options.cpus),
                 document_timeout=options.document_timeout_seconds,
             )

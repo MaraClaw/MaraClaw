@@ -92,19 +92,19 @@ class FakeJobs:
 
     async def mark_done(self, claim: DocumentOcrJobRecord, *, now: datetime) -> bool:
         self._fail("mark_done")
-        self.settlements.append(("done", None, None))
+        self.settlements.append((DocumentOcrState.DONE, None, None))
         return True
 
     async def mark_empty(self, claim: DocumentOcrJobRecord, *, now: datetime) -> bool:
-        self.settlements.append(("empty", None, None))
+        self.settlements.append((DocumentOcrState.EMPTY, None, None))
         return True
 
     async def mark_superseded(self, claim: DocumentOcrJobRecord, *, now: datetime) -> bool:
-        self.settlements.append(("superseded", None, None))
+        self.settlements.append((DocumentOcrState.SUPERSEDED, None, None))
         return True
 
     async def mark_failed(self, claim: DocumentOcrJobRecord, *, error: str, now: datetime) -> bool:
-        self.settlements.append(("failed", error, None))
+        self.settlements.append((DocumentOcrState.FAILED, error, None))
         return True
 
     async def retry(
@@ -157,7 +157,7 @@ async def test_an_agent_scan_is_written_under_the_guest_fence_and_the_first_name
     assert world.storage.writes == [(SIDECARS[0], b"# Scanned text", "text/plain; charset=utf-8")]
     assert world.section.entered == [claim.agent_id]
     assert world.ocr.calls == [(ORIGINAL, "scan.pdf")]
-    assert world.jobs.settlements == [("done", None, None)]
+    assert world.jobs.settlements == [(DocumentOcrState.DONE, None, None)]
 
 
 async def test_an_enterprise_scan_needs_no_guest_fence(world: World) -> None:
@@ -167,7 +167,7 @@ async def test_an_enterprise_scan_needs_no_guest_fence(world: World) -> None:
     await worker._run(job(DocumentScope.ENTERPRISE))
     # Then the sidecar is written without entering the fence.
     assert [key for key, _, _ in world.storage.writes] == [SIDECARS[0]]
-    assert world.jobs.settlements == [("done", None, None)]
+    assert world.jobs.settlements == [(DocumentOcrState.DONE, None, None)]
 
 
 async def test_a_taken_first_name_falls_through_to_the_next_candidate(world: World) -> None:
@@ -187,7 +187,7 @@ async def test_when_every_name_is_taken_nothing_is_overwritten_and_the_job_is_do
     await worker._run(job())
     # Then no write happens and the job still settles done.
     assert world.storage.writes == []
-    assert world.jobs.settlements == [("done", None, None)]
+    assert world.jobs.settlements == [(DocumentOcrState.DONE, None, None)]
 
 
 async def test_replaced_bytes_supersede_the_job_before_any_ocr(world: World) -> None:
@@ -198,7 +198,7 @@ async def test_replaced_bytes_supersede_the_job_before_any_ocr(world: World) -> 
     # Then no OCR runs, nothing is written and the job is superseded.
     assert world.ocr.calls == []
     assert world.storage.writes == []
-    assert world.jobs.settlements == [("superseded", None, None)]
+    assert world.jobs.settlements == [(DocumentOcrState.SUPERSEDED, None, None)]
 
 
 async def test_a_deleted_original_supersedes_the_job(world: World) -> None:
@@ -208,7 +208,7 @@ async def test_a_deleted_original_supersedes_the_job(world: World) -> None:
     await worker._run(job())
     # Then the job is superseded without OCR.
     assert world.ocr.calls == []
-    assert world.jobs.settlements == [("superseded", None, None)]
+    assert world.jobs.settlements == [(DocumentOcrState.SUPERSEDED, None, None)]
 
 
 async def test_an_original_replaced_during_the_ocr_gets_no_sidecar(world: World) -> None:
@@ -221,7 +221,7 @@ async def test_an_original_replaced_during_the_ocr_gets_no_sidecar(world: World)
     await worker._run(job())
     # Then the stale text is not written, so the new original's job can claim the name.
     assert world.storage.writes == []
-    assert world.jobs.settlements == [("superseded", None, None)]
+    assert world.jobs.settlements == [(DocumentOcrState.SUPERSEDED, None, None)]
 
 
 @pytest.mark.parametrize("result", [UnsupportedDocumentError("no text"), "  \n"], ids=["no_text", "blank_markdown"])
@@ -232,7 +232,7 @@ async def test_a_scan_with_no_text_settles_empty_and_writes_nothing(world: World
     await worker._run(job())
     # Then the job is empty and no sidecar exists.
     assert world.storage.writes == []
-    assert world.jobs.settlements == [("empty", None, None)]
+    assert world.jobs.settlements == [(DocumentOcrState.EMPTY, None, None)]
 
 
 @pytest.mark.parametrize(
@@ -251,7 +251,7 @@ async def test_a_permanent_parse_error_fails_the_job_without_retry(world: World,
     # When the worker runs the job.
     await worker._run(job())
     # Then the job is failed with the short code, not retried.
-    assert world.jobs.settlements == [("failed", code, None)]
+    assert world.jobs.settlements == [(DocumentOcrState.FAILED, code, None)]
 
 
 @pytest.mark.parametrize(("attempts", "delay"), [(1, 60), (2, 240), (3, 960), (4, 3600), (5, 3600)])
@@ -300,11 +300,11 @@ async def test_a_closed_gate_retries_after_the_ocr_without_writing(world: World)
         (HTTPException(423, {"code": "transfer_cleanup_pending"}), "retry", "http_423"),
         (WorkspaceLockTimeoutError("busy"), "retry", "timeout"),
         (StorageQuotaExceededError(10, 10, 1), "retry", "storage_quota_exceeded"),
-        (StorageFileTooLargeError(10, 11), "failed", "storage_file_too_large"),
+        (StorageFileTooLargeError(10, 11), DocumentOcrState.FAILED, "storage_file_too_large"),
         (OSError("disk"), "retry", "OSError"),
         (DbError("down"), "retry", "DbError"),
-        (HTTPException(403), "failed", "unexpected"),
-        (RuntimeError("bug"), "failed", "unexpected"),
+        (HTTPException(403), DocumentOcrState.FAILED, "unexpected"),
+        (RuntimeError("bug"), DocumentOcrState.FAILED, "unexpected"),
     ],
 )
 async def test_failures_are_classified_as_retryable_or_final(
@@ -326,7 +326,7 @@ async def test_an_oversized_original_fails_without_ocr(world: World, monkeypatch
     await worker._run(job())
     # Then the job fails as too large and no OCR starts.
     assert world.ocr.calls == []
-    assert world.jobs.settlements == [("failed", "too_large", None)]
+    assert world.jobs.settlements == [(DocumentOcrState.FAILED, "too_large", None)]
 
 
 async def test_a_job_whose_lease_was_taken_before_the_write_writes_nothing(world: World) -> None:
@@ -363,7 +363,7 @@ async def test_the_lease_is_renewed_every_interval_while_the_ocr_runs(
     assert pacer.waits == [worker.RENEW_SECONDS] * 3
     release.set()
     await running
-    assert world.jobs.settlements == [("done", None, None)]
+    assert world.jobs.settlements == [(DocumentOcrState.DONE, None, None)]
 
 
 async def test_a_failed_renewal_is_retried_on_the_next_interval(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -386,7 +386,7 @@ async def test_a_failed_renewal_is_retried_on_the_next_interval(world: World, mo
     assert not world.ocr.cancelled
     release.set()
     await running
-    assert world.jobs.settlements == [("done", None, None)]
+    assert world.jobs.settlements == [(DocumentOcrState.DONE, None, None)]
 
 
 async def test_a_lease_lost_mid_ocr_cancels_the_ocr_and_settles_nothing(
@@ -420,7 +420,7 @@ async def test_a_settlement_database_error_is_retried_after_a_short_backoff(worl
     await worker._run(job())
     # Then it waited the base backoff once and the second write settled the job.
     assert world.sleeps == [worker.DB_RETRY_BASE_SECONDS]
-    assert world.jobs.settlements == [("done", None, None)]
+    assert world.jobs.settlements == [(DocumentOcrState.DONE, None, None)]
 
 
 async def test_a_settlement_that_keeps_failing_is_left_to_lease_recovery(world: World) -> None:
@@ -527,7 +527,7 @@ async def test_a_running_job_is_exempt_from_the_progress_budget(world: World, oc
     finish.set()
     await idle(ocr_loop)
     assert ocr_loop.tasks.ready()
-    assert world.jobs.settlements == [("done", None, None)]
+    assert world.jobs.settlements == [(DocumentOcrState.DONE, None, None)]
 
 
 async def test_a_finished_job_is_followed_by_an_immediate_claim(world: World, ocr_loop: Loop) -> None:
@@ -537,7 +537,7 @@ async def test_a_finished_job_is_followed_by_an_immediate_claim(world: World, oc
     # When the loop drains them.
     await idle(ocr_loop)
     # Then both settled before the first poll sleep.
-    assert [state for state, _, _ in world.jobs.settlements] == ["done", "done"]
+    assert [state for state, _, _ in world.jobs.settlements] == [DocumentOcrState.DONE, DocumentOcrState.DONE]
     assert len(world.jobs.claims) == 3
 
 

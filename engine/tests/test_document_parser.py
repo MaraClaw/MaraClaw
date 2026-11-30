@@ -6,12 +6,14 @@ import json
 import multiprocessing as mp
 import os
 import resource
+import socket
 import subprocess
 import sys
 import tomllib
 import zipfile
 from dataclasses import replace
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -67,6 +69,16 @@ def docling_weights(monkeypatch: pytest.MonkeyPatch) -> None:
     assert configured, "DOCLING_ARTIFACTS_PATH must point at the docling model weights"
     assert weights.is_dir(), "DOCLING_ARTIFACTS_PATH is not a directory"
     monkeypatch.setattr(get_settings(), "DOCLING_ARTIFACTS_PATH", configured)
+
+
+def _table_rows(markdown: str) -> list[list[str]]:
+    """The cells of every Markdown pipe-table row, without the separator row."""
+    rows = [
+        [cell.strip() for cell in line.strip().strip("|").split("|")]
+        for line in markdown.splitlines()
+        if line.startswith("|")
+    ]
+    return [row for row in rows if not all(set(cell) <= {"-", ":"} for cell in row)]
 
 
 def _text_pdf(pages: list[str]) -> bytes:
@@ -244,6 +256,26 @@ def test_convert_document_when_pdf_is_misnamed_then_parses_as_pdf() -> None:
 
 
 @pytest.mark.usefixtures("docling_weights")
+def test_convert_document_when_pdf_has_a_table_and_a_picture_then_rebuilds_the_rows_and_reads_the_picture() -> None:
+    markdown = convert_document(_fixture("table_image.pdf"), "table_image.pdf")
+    assert _table_rows(markdown) == [
+        ["Item", "Qty", "Price"],
+        ["Widget", "4", "12.50"],
+        ["Gadget", "10", "3.75"],
+        ["Gizmo", "1", "99.00"],
+    ]
+    assert "RECEIPT 7305" in markdown
+    assert "Paid: 42 EUR by Grace Hopper" in markdown
+
+
+@pytest.mark.usefixtures("docling_weights")
+def test_convert_document_when_pdf_is_only_an_image_then_ocr_reads_it_in_the_parse() -> None:
+    markdown = convert_document(_fixture("scanned_text.pdf"), "scanned_text.pdf")
+    assert "INVOICE 4821" in markdown
+    assert "Total due: 150 USD" in markdown
+
+
+@pytest.mark.usefixtures("docling_weights")
 def test_convert_document_when_over_page_cap_then_reads_the_first_pages_and_says_so() -> None:
     pdf = _text_pdf(["Page one", "Page two"])
     assert "Page two" in convert_document(pdf, "two.pdf")
@@ -292,10 +324,9 @@ def test_convert_document_when_archive_declares_too_many_members_then_raises_res
 
 
 @pytest.mark.usefixtures("docling_weights")
-@pytest.mark.parametrize("name", ["scanned.pdf", "scanned_text.pdf"])
-def test_convert_document_when_scanned_pdf_then_raises_scanned_not_unsupported(name: str) -> None:
+def test_convert_document_when_pdf_is_a_blank_scan_then_raises_scanned_not_unsupported() -> None:
     with pytest.raises(ScannedDocumentError) as exc:
-        convert_document(_fixture(name), name)
+        convert_document(_fixture("scanned.pdf"), "scanned.pdf")
     assert not isinstance(exc.value, UnsupportedDocumentError)
     assert format_parse_failure(exc.value) != format_parse_failure(UnsupportedDocumentError("x"))
 
@@ -315,6 +346,36 @@ def test_convert_document_when_pdf_weights_are_missing_then_fails_closed(
     monkeypatch.setattr(get_settings(), "DOCLING_ARTIFACTS_PATH", str(tmp_path / weights_dir))
     with pytest.raises(DocumentParseUnavailableError):
         convert_document(_fixture("supported.pdf"), "supported.pdf")
+
+
+@pytest.mark.usefixtures("docling_weights")
+@pytest.mark.parametrize(
+    "missing", ["docling-project--docling-layout-heron", "docling-project--docling-models", "RapidOcr"]
+)
+def test_convert_document_when_one_weight_set_is_missing_then_fails_closed_without_a_download(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing: str
+) -> None:
+    # The layout model, TableFormer and RapidOCR each live in their own directory: link every one but the missing set.
+    real = Path(get_settings().DOCLING_ARTIFACTS_PATH)
+    assert (real / missing).is_dir()
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    for entry in real.iterdir():
+        if entry.name != missing:
+            (weights / entry.name).symlink_to(entry.resolve())
+    monkeypatch.setattr(get_settings(), "DOCLING_ARTIFACTS_PATH", str(weights))
+    # A download attempt would also surface as an unavailable parse, so the network itself is watched.
+    attempts: list[object] = []
+
+    def refuse(*args: object, **kwargs: object) -> NoReturn:
+        attempts.append(args)
+        raise ConnectionError("the network is closed")
+
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    with pytest.raises(DocumentParseUnavailableError):
+        convert_document(_fixture("table_image.pdf"), "table_image.pdf")
+    assert attempts == []
 
 
 def test_extract_and_sidecar_when_supported_then_write_same_stem_utf8(tmp_path: Path) -> None:
@@ -354,6 +415,13 @@ def test_convert_document_isolated_when_supported_then_matches_in_process() -> N
 @pytest.mark.usefixtures("docling_weights")
 def test_convert_document_isolated_when_text_pdf_then_returns_its_text() -> None:
     assert "Hello from PDF" in convert_document_isolated(_fixture("supported.pdf"), "supported.pdf")
+
+
+@pytest.mark.usefixtures("docling_weights")
+def test_convert_document_isolated_when_pdf_has_a_table_and_a_picture_then_returns_both_within_the_budget() -> None:
+    markdown = convert_document_isolated(_fixture("table_image.pdf"), "table_image.pdf")
+    assert _table_rows(markdown)[-1] == ["Gizmo", "1", "99.00"]
+    assert "RECEIPT 7305" in markdown
 
 
 @pytest.mark.usefixtures("docling_weights")

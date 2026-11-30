@@ -6,13 +6,14 @@ import pytest
 from fastapi import FastAPI
 
 from app.api import upload as upload_api
+from app.core.domain.documents import DocumentOcrState
 from app.core.security import get_current_user
 from app.services.storage_runtime.local import LocalStorageBackend
 from broadcast_email_persistence_fixtures import PersistenceDB
 from broadcast_job_fixtures import admin, agent
 from openclaw_update_gate_fixtures import open_guest_write_gate
 
-SCAN = Path(__file__).resolve().parent / "fixtures" / "documents" / "scanned_text.pdf"
+SCAN = Path(__file__).resolve().parent / "fixtures" / "documents" / "scanned.pdf"
 
 
 async def test_scanned_pdf_chat_upload_queues_one_ocr_job_for_the_saved_original(
@@ -46,7 +47,12 @@ async def test_scanned_pdf_chat_upload_queues_one_ocr_job_for_the_saved_original
     assert len(rows) == 1
     prefix = f"{agent_id}/workspace/uploads"
     row = rows[0]
-    assert (row["scope"], row["agent_id"], row["tenant_id"], row["state"]) == ("agent", agent_id, None, "pending")
+    assert (row["scope"], row["agent_id"], row["tenant_id"], row["state"]) == (
+        "agent",
+        agent_id,
+        None,
+        DocumentOcrState.PENDING,
+    )
     assert row["storage_key"] == f"{prefix}/scan.pdf"
     assert row["sidecar_keys"] == [f"{prefix}/scan.md", f"{prefix}/scan.pdf.md"]
     assert (row["filename"], row["size_bytes"]) == ("scan.pdf", len(data))
