@@ -28,6 +28,8 @@
 #   MARACLAW_PIP_INDEX_URL, MARACLAW_PIP_TRUSTED_HOST      (build-time pip mirror)
 #   MARACLAW_TORCH_INDEX_URL                               (build-time CPU PyTorch index; default download.pytorch.org/whl/cpu)
 #   HF_ENDPOINT                                            (build-time Hugging Face mirror for the docling weights)
+#   HF_TOKEN             Hugging Face token: a build secret for the weight download and, as any .env variable, passed
+#                        to the container at run time
 #   ENV_FILE             path to env file to source      (default: .env)
 #   SHUTDOWN_HTTP_GRACE_SECONDS, SHUTDOWN_CLEANUP_BUDGET_SECONDS (or UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN)
 #                        their sum plus 10 s is the container's --stop-timeout (default: 115)
@@ -150,6 +152,8 @@ if [ "$DO_BUILD" = "1" ]; then
     [ -n "${MARACLAW_PIP_TRUSTED_HOST:-}" ]  && BUILD_ARGS+=(--build-arg "MARACLAW_PIP_TRUSTED_HOST=$MARACLAW_PIP_TRUSTED_HOST")
     [ -n "${MARACLAW_TORCH_INDEX_URL:-}" ]   && BUILD_ARGS+=(--build-arg "MARACLAW_TORCH_INDEX_URL=$MARACLAW_TORCH_INDEX_URL")
     [ -n "${HF_ENDPOINT:-}" ]               && BUILD_ARGS+=(--build-arg "HF_ENDPOINT=$HF_ENDPOINT")
+    # A build secret, not a --build-arg: the token must not land in the image history.
+    [ -n "${HF_TOKEN:-}" ]                 && BUILD_ARGS+=(--secret "id=hf_token,env=HF_TOKEN")
     [ "${PULL:-0}" = "1" ]                  && BUILD_ARGS+=(--pull)
 
     echo "[docker-run] Building image: $IMAGE_NAME"

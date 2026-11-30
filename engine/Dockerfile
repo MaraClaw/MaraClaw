@@ -58,11 +58,13 @@ RUN set -eu; set --; \
 
 # ─── Model weights ──────────────────────────────────────
 # The docling weights at pinned revisions (scripts/fetch_docling_models.py, also run by CI). Baked in, so the parser never
-# downloads at runtime. HF_ENDPOINT points the download at a mirror.
+# downloads at runtime. HF_ENDPOINT points the download at a mirror. The optional hf_token build secret becomes HF_TOKEN
+# for this one step (higher Hugging Face rate limits); a secret mount never reaches an image layer.
 FROM deps AS models
 ARG HF_ENDPOINT
 COPY scripts/fetch_docling_models.py /tmp/fetch_docling_models.py
-RUN set -eu; \
+RUN --mount=type=secret,id=hf_token,env=HF_TOKEN \
+    set -eu; \
     if [ -z "${HF_ENDPOINT:-}" ]; then unset HF_ENDPOINT; fi; \
     python /tmp/fetch_docling_models.py /opt/docling-models && \
     rm -f /tmp/fetch_docling_models.py
