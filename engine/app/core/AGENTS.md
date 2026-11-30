@@ -61,7 +61,7 @@
 
 - Use `publish_event(channel, data)` for Redis Pub/Sub events.
 - Three pools, three clients, sized by settings so one process stays under the hosted Valkey connection limit (the sum of `REDIS_MAX_CONNECTIONS`, `REDIS_CACHE_MAX_CONNECTIONS` and `REDIS_PUBSUB_MAX_CONNECTIONS` times the process count): `get_redis()` (durable commands, waits up to `REDIS_COMMAND_WAIT_SECONDS`, below the socket timeout, for a free connection), `get_cache_redis()` (fail-open caches, never waits; connects within `REDIS_CACHE_CONNECT_TIMEOUT`, at most `REDIS_CACHE_SOCKET_TIMEOUT`, so a dead cache host costs one read budget) and `get_pubsub_redis()` (long-lived subscribers only: the realtime subscriber and the gateway report wake, never commands). A pool with no free connection raises `RedisPoolOverloadError`, a `RedisError` that is neither a `ConnectionError` nor a `TimeoutError`: callers that already survive a failed call survive it, but `ping_redis` reports reachable, the cache circuit (`redis_cache`) stays closed and subscribers do not treat it as an outage. Never raise `REDIS_MAX_CONNECTIONS` alone to absorb a burst.
-- Do not create ad hoc Redis clients for shared app events. Caches use `get_cache_redis()`; durable paths use `get_redis()`.
+- Do not create ad hoc Redis clients for shared app events. Caches use `get_cache_redis()`; durable paths use `get_redis()`, the cache invalidation replay (`services/cache_invalidation_worker.py`) among them: an invalidation the outbox owes must not be bound by the cache pool's read budget.
 - `close_redis()` closes all three pools during app shutdown; event users should not close the process-global clients themselves.
 
 ## Existing Exceptions
