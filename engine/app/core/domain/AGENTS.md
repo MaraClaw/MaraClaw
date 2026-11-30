@@ -19,6 +19,7 @@ Domain modules import only the standard library; `__init__.py` contains only a d
 | `focus.py` | `FocusStatus`, `FocusKind` | `agent_focus_items.status` / `kind` |
 | `okr.py` | `PeriodFrequency`, `KeyResultStatus` | OKR period and key-result rows |
 | `control.py` | `ControlEnvironment`, `ControlStatus` | Take Control wire results in `api/agentbay_control.py`; not stored |
+| `documents.py` | `DocumentScope`, `DocumentType`, `DocumentOcrState` | `document_ocr_jobs.scope` and `state` checks in `scripts/schema_baseline.sql`; `DocumentType` is also the `kind` of the document previews returned by `api/files.py`; not registered in the API contract |
 | `agent_sections.py` | `AGENT_SECTION_IDS`, `DEFAULT_HIDDEN_AGENT_SECTIONS` (used until a company saves a choice), `canonical_agent_sections` | Member agent page sections a platform admin can hide per company; stored in `tenants.im_config["hidden_agent_sections"]`, not an enum |
 
 ## Shared and easy to confuse
@@ -34,7 +35,7 @@ Domain modules import only the standard library; `__init__.py` contains only a d
 ## Changing a value
 
 - A new or renamed member mirrors into every place in the table: the Postgres `CREATE TYPE` (or `CHECK`/default) in the fresh-only `scripts/schema_baseline.sql`, every `Enum(str_from_row(...))` decode in `records/`, and the routes and schemas that type it. Editing the baseline does not alter an existing database, and no upgrade patch is provided.
-- `scripts/api_contract_registry.py` `ENUM_TYPES` registers every enum here except `PeriodFrequency`. Adding a member changes `contracts/api-contract.json` and the generated frontend validators; refresh and check them as described in `contracts/README.md`.
+- `scripts/api_contract_registry.py` `ENUM_TYPES` registers every enum here except `PeriodFrequency`, `DocumentScope`, `DocumentType` and `DocumentOcrState`. Adding a member changes `contracts/api-contract.json` and the generated frontend validators; refresh and check them as described in `contracts/README.md`.
 - Decoding records with `Enum(value)` raises `ValueError` on an unknown stored value. Treat a rejected row as a schema/baseline mismatch, not something to coerce.
 - A new channel: add `ChannelType` and `channel_type_enum` together, then follow the registry steps in `services/channels/AGENTS.md`.
 

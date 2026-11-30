@@ -4,7 +4,7 @@ Root-level `test_*.py`, no shared `conftest.py`. Helpers include `agent_tools_ca
 
 Run from `engine/`, not the monorepo root. Pytest has no `testpaths`; package-root `test_sandbox_config.py` is a print script, not a pytest module. OpenClaw node-pin tests need host Node `v26.13.1`; CI has no Node service. Guest: `node:26.13.1-bookworm-slim`; sandbox: `node:26.13.1-slim`; the guest image project's OfficeCLI smoke probe asserts container `v26.13.1`.
 
-Inbound office parse: `test_document_parser.py`, `test_document_parser_routes.py`, binary `fixtures/anydoc/` (supported/malformed/encrypted/resource-limited/scanned). Do not mock anydoc for these cases. Route tests exercise storage-backed `read_document` for enterprise files and 10-50 MiB inputs.
+Inbound office parse: `test_document_parser.py`, `test_document_parser_routes.py`, binary `fixtures/documents/` (`supported.docx/.xlsx/.pptx/.pdf`, `malformed.docx`, `encrypted.docx/.pdf/.odt`, `resource_limited.ods`, `scanned.pdf` a blank gray page, `scanned_text.pdf` an image-only page that reads `INVOICE 4821`). Run the real parser: do not mock docling for these cases. PDF parse and OCR tests need the model weights: `DOCLING_ARTIFACTS_PATH` must point at the directory `scripts/fetch_docling_models.py` fills (CI also sets `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`); the `docling_weights` fixture fails, never skips, without it, and `engine-ci.yml` caches the directory. One test runs real granite OCR and takes minutes. Route tests exercise storage-backed `read_document` for enterprise files and 10-50 MiB inputs. OCR job tests: `test_document_ocr_worker.py` (fakes, no sleeps) and the opt-in PostgreSQL `test_document_ocr_postgres.py`.
 
 ## Commands
 
