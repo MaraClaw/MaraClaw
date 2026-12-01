@@ -42,7 +42,7 @@ Personal QR WhatsApp bridge: private Node 26 ESM package `@maraclaw/whatsapp-bri
 ## Commands
 
 ```bash
-npm ci          # Node >=26; CI and Docker use 26.13.1
+npm ci          # Node >=26; CI and Docker use 26.14.0
 npm test        # builds, then node --test on the files listed in package.json (`test/oom-bridge.ts` and `oom-worker.ts` are the fixtures of its out-of-memory case)
 npm run build   # tsc -p tsconfig.json
 ```

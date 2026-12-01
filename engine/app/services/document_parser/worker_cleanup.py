@@ -8,7 +8,8 @@ from typing import Protocol
 
 
 class ProcessLike(Protocol):
-    pid: int | None
+    @property
+    def pid(self) -> int | None: ...
 
     def start(self) -> None: ...
 
