@@ -9,7 +9,7 @@ import pytest
 from scripts.fetch_docling_models import MODELS, RAPIDOCR_DIRECTORY, RAPIDOCR_FILES, WEIGHT_DIRECTORIES
 
 from app.core.domain.documents import DocumentType
-from app.services.document_parser.docling_adapter import ParseOptions, _format_option
+from app.services.document_parser.docling_adapter import ParseOptions, _format_option, _ocr_options
 
 DOCKERFILE: Final = Path(__file__).resolve().parents[1] / "Dockerfile"
 PRODUCTION_STAGE: Final = "FROM python:3.15.2-slim-trixie AS production"
@@ -110,6 +110,14 @@ EXCLUDED_INPUTS: Final = (
     "__pycache__/app.pyc",
     "maraclaw.egg-info/PKG-INFO",
 )
+# Each bridge stage runs its own locked npm ci and then copies the context on top of it, so the host's node_modules (with
+# platform-specific binaries such as sharp's) and dist must stay out of the context. These are anchored at the context root.
+EXCLUDED_BRIDGE_OUTPUTS: Final = (
+    "connectors/whatsapp/node_modules",
+    "connectors/whatsapp/dist",
+    "connectors/zalo/node_modules",
+    "connectors/zalo/dist",
+)
 REQUIRED_INPUTS: Final = (
     "app/main.py",
     "VERSION",
@@ -124,6 +132,9 @@ REQUIRED_INPUTS: Final = (
     "tests/fixtures/documents/supported.docx",
     "tests/fixtures/documents/supported.pdf",
     "docker/openclaw/entrypoint.sh",
+    "connectors/zalo/package.json",
+    "connectors/zalo/package-lock.json",
+    "connectors/zalo/src/bridge.ts",
 )
 
 
@@ -244,6 +255,8 @@ def _assert_context_policy(source: str) -> None:
     for prefix in ("", "nested/deeper/"):
         for filename in EXCLUDED_INPUTS:
             assert _ignored(source, prefix + filename), prefix + filename
+    for directory in EXCLUDED_BRIDGE_OUTPUTS:
+        assert _ignored(source, directory), directory
     for filename in REQUIRED_INPUTS:
         assert not _ignored(source, filename), filename
 
@@ -294,6 +307,34 @@ def _stage(source: str, header: str) -> str:
     return source.partition(header)[2].partition("\nFROM ")[0]
 
 
+def _production_environment(production: str) -> dict[str, str]:
+    return {
+        name: value
+        for line in production.replace("\\\n", " ").splitlines()
+        if line.startswith("ENV ")
+        for name, _, value in (token.partition("=") for token in shlex.split(line.removeprefix("ENV ")))
+    }
+
+
+def _assert_unbuffered_logs(source: str) -> None:
+    assert _production_environment(_stage(source, PRODUCTION_STAGE)).get("PYTHONUNBUFFERED") == "1"
+
+
+def test_production_image_does_not_buffer_the_log_stream() -> None:
+    # Given / When / Then
+    _assert_unbuffered_logs(DOCKERFILE.read_text(encoding="utf-8"))
+
+
+def test_unbuffered_logs_reject_policy_mutation() -> None:
+    # Given
+    source = DOCKERFILE.read_text(encoding="utf-8")
+    candidate = source.replace("ENV PYTHONUNBUFFERED=1\n", "", 1)
+    assert candidate != source
+    # When / Then
+    with pytest.raises(AssertionError):
+        _assert_unbuffered_logs(candidate)
+
+
 def _assert_model_weights(source: str) -> None:
     models = _stage(source, MODELS_STAGE)
     production = _stage(source, PRODUCTION_STAGE)
@@ -301,14 +342,8 @@ def _assert_model_weights(source: str) -> None:
     assert f"COPY scripts/fetch_docling_models.py {FETCH_SCRIPT}" in models
     weights_copy = f"COPY --from=models --chown=maraclaw:maraclaw {MODEL_WEIGHTS} {MODEL_WEIGHTS}"
     assert weights_copy in production
-    environment = {
-        name: value
-        for line in production.replace("\\\n", " ").splitlines()
-        if line.startswith("ENV ")
-        for name, _, value in (token.partition("=") for token in shlex.split(line.removeprefix("ENV ")))
-    }
     assert {"DOCLING_ARTIFACTS_PATH": MODEL_WEIGHTS, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}.items() <= (
-        environment.items()
+        _production_environment(production).items()
     )
     # The build-time proof runs with the weights and the offline switches already in place.
     verify = production.index("RUN python /app/scripts/verify_docling.py")
@@ -367,7 +402,6 @@ def test_model_weights_reject_policy_mutations(needle: str, replacement: str) ->
 
 def test_fetched_models_are_the_ones_docling_loads_at_pinned_commits(tmp_path: Path) -> None:
     # Given the options of the standard PDF pipeline as the adapter builds them, and the model of the OCR pipeline
-    from docling.datamodel import vlm_model_specs
     from docling.datamodel.pipeline_options import (
         LayoutObjectDetectionOptions,
         PdfPipelineOptions,
@@ -393,10 +427,11 @@ def test_fetched_models_are_the_ones_docling_loads_at_pinned_commits(tmp_path: P
     assert pipeline.table_structure_options.mode == TableFormerMode.ACCURATE
     # Then the fetch script downloads exactly those repositories, each at a full commit SHA, never a moving ref.
     table_directory = TableStructureModel._model_repo_folder
+    vlm = _ocr_options()
     assert {model.directory for model in MODELS} == {
         layout.model_spec.repo_id.replace("/", "--"),
         table_directory,
-        vlm_model_specs.GRANITEDOCLING_TRANSFORMERS.repo_id.replace("/", "--"),
+        vlm.model_spec.get_repo_id(vlm.engine_options.engine_type).replace("/", "--"),
     }
     assert all(re.fullmatch(r"[0-9a-f]{40}", model.revision) for model in MODELS)
     # And the TableFormer files are the accurate set docling reads, each with a sha256.
@@ -455,6 +490,17 @@ def test_context_rejects_missing_exclusions(pattern: str) -> None:
     # Given
     source = DOCKERFILE.with_name(".dockerignore").read_text(encoding="utf-8")
     candidate = source.replace(f"**/{pattern}\n", "", 1)
+    assert candidate != source
+    # When / Then
+    with pytest.raises(AssertionError):
+        _assert_context_policy(candidate)
+
+
+@pytest.mark.parametrize("pattern", EXCLUDED_BRIDGE_OUTPUTS)
+def test_context_rejects_missing_bridge_exclusions(pattern: str) -> None:
+    # Given
+    source = DOCKERFILE.with_name(".dockerignore").read_text(encoding="utf-8")
+    candidate = source.replace(f"{pattern}\n", "", 1)
     assert candidate != source
     # When / Then
     with pytest.raises(AssertionError):

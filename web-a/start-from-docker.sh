@@ -11,7 +11,7 @@
 #   IMAGE_NAME          image tag             (default: maraclaw-web-a:local)
 #   CONTAINER_NAME      container name        (default: maraclaw-web-a)
 #   PORT                host port -> 8080     (default: 5174)
-#   DOCKER_NETWORK      shared engine network (default: maraclaw_network)
+#   DOCKER_NETWORK      engine network (default: maraclaw_network); Caddy joins only DOCKER_NETWORK_edge
 #   VITE_API_BASE_URL   public build-time URL (default: empty, same-origin)
 #   DETACH=1            run with -d --restart unless-stopped (default: --rm)
 #   PULL=1              build with --pull
@@ -19,10 +19,12 @@
 #                       json-file/local log rotation (default: 10m, 3). Added only when the effective driver (an
 #                       explicit --log-driver in the extra args, else the daemon default) is json-file or local.
 #
-# API upstream: the engine runs with alias maraclaw-engine on the same
-# DOCKER_NETWORK (default maraclaw_network). Caddy proxies /api/ to it and
-# resolves the name per connection, so start order does not matter. This
-# launcher supplies --network (manual runs need --network maraclaw_network).
+# API upstream: Caddy joins only "${DOCKER_NETWORK}_edge" (default maraclaw_network_edge), a bridge network
+# this launcher creates when missing and that agent guests never join. The engine launcher attaches the engine there
+# with alias maraclaw-engine and trusts X-Forwarded-For only from that network's addresses, so the engine sees each
+# browser's address. Caddy proxies /api/ there, even with a custom API URL, and resolves the
+# name per connection: start the engine launcher first; until it runs, requests answer 502. Attach nothing but
+# Caddy to the edge network (anything on it is trusted). Manual runs need --network maraclaw_network_edge.
 # Only the public API URL is passed to the build; no runtime env is forwarded.
 
 set -euo pipefail
@@ -79,9 +81,16 @@ if [ "$DO_RUN" = "0" ]; then
     exit 0
 fi
 
-if ! "$ENGINE" network inspect "$DOCKER_NETWORK" >/dev/null 2>&1; then
-    echo "[docker-run] Creating Docker network: $DOCKER_NETWORK"
-    "$ENGINE" network create "$DOCKER_NETWORK" >/dev/null
+# Caddy reaches the engine over "${DOCKER_NETWORK}_edge", which agent guests never join (see the header).
+EDGE_NETWORK="${DOCKER_NETWORK}_edge"
+if ! "$ENGINE" network inspect "$EDGE_NETWORK" >/dev/null 2>&1; then
+    echo "[docker-run] Creating Docker network: $EDGE_NETWORK"
+    # Another launcher may create it at the same moment; only a network that still does not exist is an error.
+    if ! "$ENGINE" network create --driver bridge --ipv6=false "$EDGE_NETWORK" >/dev/null \
+        && ! "$ENGINE" network inspect "$EDGE_NETWORK" >/dev/null 2>&1; then
+        echo "[docker-run] ERROR: could not create the Docker network '$EDGE_NETWORK'" >&2
+        exit 1
+    fi
 fi
 
 # Match the full name, not a substring or Docker's name-filter regex.
@@ -92,7 +101,7 @@ fi
 
 RUN_ARGS=(
     --name "$CONTAINER_NAME"
-    --network "$DOCKER_NETWORK"
+    --network "$EDGE_NETWORK"
     -p "${PORT}:8080"
 )
 

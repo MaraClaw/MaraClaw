@@ -1,8 +1,11 @@
 import re
 import subprocess
+from ipaddress import IPv4Address, IPv4Network
+from itertools import combinations
 from pathlib import Path
 
 import pytest
+from pydantic import TypeAdapter
 
 from app.config import SHUTDOWN_KILL_MARGIN_SECONDS, Settings
 
@@ -58,13 +61,26 @@ RECORDING_DOCKER = (
     '    create) for image; do :; done; printf "%s" "$image" > "$QA_OUTPUT/created" ;;\n'
     '    cp) cp "$QA_OUTPUT/created" "$3" ;;\n'
     '    info) [ -z "${QA_INFO_FAILS-}" ] || exit 1; printf "%s\\n" "${QA_LOG_DRIVER-}" ;;\n'
+    '    version) printf "%s\\n" "${FAKE_DOCKER_API_VERSION:-1.47}" ;;\n'
+    "    network)\n"
+    '        name="${!#}"\n'
+    '        if [ "$2" = create ]; then [ -z "${FAKE_DOCKER_STATE_DIR-}" ] || : > "$FAKE_DOCKER_STATE_DIR/$name"; exit 0; fi\n'
+    '        [ -z "${FAKE_DOCKER_STATE_DIR-}" ] || [ -e "$FAKE_DOCKER_STATE_DIR/$name" ] || exit 1\n'
+    "        printf '%s\\n' \"${FAKE_DOCKER_IPAM-}\" | tr ';' '\\n' | while IFS='=' read -r network ipam; do\n"
+    '            if [ "$network" = "$name" ]; then printf "%s\\n" "$ipam"; fi\n'
+    "        done ;;\n"
     "esac\n"
 )
 
 
 @pytest.fixture
 def run_launcher(tmp_path: Path) -> Path:
-    """A launcher whose fake engine records every call and ``cp``s out a file naming the image given to ``create``."""
+    """A launcher whose fake engine records every call and ``cp``s out a file naming the image given to ``create``.
+
+    The engine reports API ``FAKE_DOCKER_API_VERSION`` (default 1.47). ``network inspect NAME`` prints the "subnet gateway"
+    part of each ``NAME=subnet gateway`` entry in ``FAKE_DOCKER_IPAM`` (entries separated by ";") and, with
+    ``FAKE_DOCKER_STATE_DIR`` set, fails for every network that ``network create`` has not made yet.
+    """
     return _launcher_with(tmp_path, RECORDING_DOCKER)
 
 
@@ -373,3 +389,237 @@ def test_run_refuses_an_unusable_log_bound_before_touching_any_container(
     assert result.returncode != 0
     assert "CONTAINER_LOG_MAX_SIZE" in result.stderr
     assert _calls(log_launcher) == []
+
+
+IPAM = "n=172.20.0.0/16 172.20.0.1;n_edge=172.21.0.0/16 172.21.0.1;bridge=172.17.0.0/16 172.17.0.1"
+NETWORK_FLAGS = {
+    "engine": [
+        ("--network", "n"),
+        ("--network-alias", "maraclaw-engine"),
+        ("--network", "name=n_edge,alias=maraclaw-engine"),
+    ],
+    "web-e": [("--network", "n_edge")],
+    "web-a": [("--network", "n_edge")],
+}
+
+
+def _network_flags(run: list[str]) -> list[tuple[str, str]]:
+    return [(arg, run[index + 1]) for index, arg in enumerate(run) if arg.startswith("--network")]
+
+
+def _trusted_proxies(run: list[str]) -> list[str]:
+    values = [arg for arg in run if arg.startswith("TRUSTED_PROXIES")]
+    assert len(values) == 1, values
+    return TypeAdapter(list[str]).validate_json(values[0].removeprefix("TRUSTED_PROXIES="))
+
+
+def _containers_touched(launcher: Path) -> list[list[str]]:
+    return [call for call in _calls(launcher) if call[0] in {"ps", "rm", "run"}]
+
+
+def _system_tools_without_docker(tmp_path: Path) -> str:
+    """/usr/bin and /bin as symlinks without docker or podman, so a host Docker cannot stand in for the fake engine."""
+    tools = tmp_path / "system tools"
+    tools.mkdir()
+    for directory in (Path("/usr/bin"), Path("/bin")):
+        for tool in directory.iterdir():
+            link = tools / tool.name
+            if tool.name not in {"docker", "podman"} and not link.exists(follow_symlinks=False):
+                link.symlink_to(tool)
+    return str(tools)
+
+
+@ALL_LAUNCHERS
+def test_run_wires_caddy_to_the_engine_only_over_the_edge_network(log_launcher: Path, app: str) -> None:
+    # Given the engine network n, whose edge network is n_edge.
+    # When the launcher starts its container.
+    run = _docker_run(log_launcher, DOCKER_NETWORK="n", FAKE_DOCKER_IPAM=IPAM)
+
+    # Then the engine keeps n first with its legacy alias and gets the same alias on n_edge; Caddy joins n_edge alone.
+    assert _network_flags(run) == NETWORK_FLAGS[app]
+
+
+@ALL_LAUNCHERS
+def test_run_creates_a_missing_edge_network_as_an_ipv4_bridge(log_launcher: Path, app: str, tmp_path: Path) -> None:
+    # Given a daemon without any network yet.
+    state = tmp_path / "networks"
+    state.mkdir()
+
+    # When the launcher starts its container.
+    _ = _docker_run(log_launcher, DOCKER_NETWORK="n", FAKE_DOCKER_STATE_DIR=str(state))
+
+    # Then it creates the edge network as a plain IPv4 bridge before docker run; only the engine still creates n.
+    calls = _calls(log_launcher)
+    edge = ["network", "create", "--driver", "bridge", "--ipv6=false", "n_edge"]
+    engine = [["network", "create", "n"]] if app == "engine" else []
+    assert [call for call in calls if call[:2] == ["network", "create"]] == [*engine, edge]
+    assert calls.index(edge) < next(index for index, call in enumerate(calls) if call[0] == "run")
+
+
+def test_run_trusts_every_edge_address_but_the_gateway_and_nothing_guests_can_hold(run_launcher: Path) -> None:
+    # Given the guests' network n, the edge network and the default bridge, each with its gateway at .1.
+    # When the engine starts.
+    trusted = _trusted_proxies(_docker_run(run_launcher, DOCKER_NETWORK="n", FAKE_DOCKER_IPAM=IPAM))
+
+    # Then the trusted networks are disjoint, strictly inside the edge subnet, and cover all of it but the gateway.
+    edge = IPv4Network("172.21.0.0/16")
+    networks = [IPv4Network(entry) for entry in trusted]
+    assert all(network.subnet_of(edge) and network != edge for network in networks)
+    assert not any(first.overlaps(second) for first, second in combinations(networks, 2))
+    assert sum(network.num_addresses for network in networks) == edge.num_addresses - 1 == 65535
+    assert not any(IPv4Address("172.21.0.1") in network for network in networks)
+    # And nothing of n or the bridge is trusted, and the engine's TRUSTED_PROXIES validator accepts every entry.
+    untrusted = [IPv4Network("172.20.0.0/16"), IPv4Network("172.17.0.0/16")]
+    assert not any(network.overlaps(other) for network in networks for other in untrusted)
+    assert trusted == Settings.model_validate({"TRUSTED_PROXIES": trusted}).TRUSTED_PROXIES
+
+
+@pytest.mark.parametrize(
+    ("shell", "env_file"),
+    [
+        ({"TRUSTED_LOAD_BALANCERS": "10.0.0.0/16,10.1.2.3"}, ""),
+        ({}, "TRUSTED_LOAD_BALANCERS='10.0.0.0/16 10.1.2.3'\n"),
+        ({"TRUSTED_LOAD_BALANCERS": "10.0.0.0/16, 10.1.2.3"}, "TRUSTED_LOAD_BALANCERS=10.9.0.0/16\n"),
+    ],
+    ids=["shell", "env file", "shell over env file"],
+)
+def test_run_appends_the_operator_load_balancers_after_the_edge_network(
+    run_launcher: Path, shell: dict[str, str], env_file: str
+) -> None:
+    # Given load balancers listed in the shell, in the env file, or in both.
+    _ = (run_launcher.parent / "engine.env").write_text(env_file, encoding="utf-8")
+
+    # When the engine starts.
+    run = _docker_run(run_launcher, DOCKER_NETWORK="n", FAKE_DOCKER_IPAM=IPAM, ENV_FILE="engine.env", **shell)
+
+    # Then the shell's list (else the env file's) follows the 16 edge networks, each entry as a canonical CIDR.
+    trusted = _trusted_proxies(run)
+    assert len(trusted) == 18
+    assert trusted[-2:] == ["10.0.0.0/16", "10.1.2.3/32"]
+
+
+@pytest.mark.parametrize("entry", ["172.16.0.0/12", "172.17.5.0/24", "10.0.0.1/24", "10.0.0.300", "fd00::/8"])
+def test_run_refuses_a_load_balancer_inside_a_docker_network_or_not_canonical_ipv4(
+    run_launcher: Path, entry: str
+) -> None:
+    # Given a load balancer entry that overlaps n or the bridge, has host bits, is no address, or is IPv6.
+    # When the engine starts.
+    result = _launch(
+        run_launcher, "--no-build", DOCKER_NETWORK="n", FAKE_DOCKER_IPAM=IPAM, TRUSTED_LOAD_BALANCERS=entry
+    )
+
+    # Then it fails naming the entry, before any container is listed, removed or started.
+    assert result.returncode != 0
+    assert f"TRUSTED_LOAD_BALANCERS entry '{entry}'" in result.stderr
+    assert _containers_touched(run_launcher) == []
+
+
+@pytest.mark.parametrize(
+    ("shell", "env_file"),
+    [
+        ({}, 'TRUSTED_PROXIES=["10.0.0.0/8"]\n'),
+        ({"TRUSTED_PROXIES": '["10.0.0.0/8"]'}, ""),
+        ({"TRUSTED_PROXIES": "10.0.0.0/8"}, "TRUSTED_PROXIES='[]'\n"),
+    ],
+    ids=["env file", "shell", "shell under an empty env file value"],
+)
+def test_run_refuses_a_configured_trusted_proxies_list(
+    run_launcher: Path, shell: dict[str, str], env_file: str
+) -> None:
+    # Given a TRUSTED_PROXIES list the launcher would otherwise have to merge with the derived one.
+    _ = (run_launcher.parent / "engine.env").write_text(env_file, encoding="utf-8")
+
+    # When the engine starts.
+    result = _launch(run_launcher, "--no-build", ENV_FILE="engine.env", **shell)
+
+    # Then it fails before calling the container engine at all.
+    assert result.returncode != 0
+    assert "TRUSTED_PROXIES is derived by start-from-docker.sh" in result.stderr
+    assert _calls(run_launcher) == []
+
+
+@pytest.mark.parametrize("value", ["[]", "'[]'", ""])
+def test_run_replaces_an_empty_trusted_proxies_list_from_the_env_file(run_launcher: Path, value: str) -> None:
+    # Given the env file's empty TRUSTED_PROXIES (as in .env.example).
+    _ = (run_launcher.parent / "engine.env").write_text(f"TRUSTED_PROXIES={value}\n", encoding="utf-8")
+
+    # When the engine starts.
+    run = _docker_run(run_launcher, DOCKER_NETWORK="n", FAKE_DOCKER_IPAM=IPAM, ENV_FILE="engine.env")
+
+    # Then exactly one TRUSTED_PROXIES reaches docker run: the derived list, not the forwarded env file key.
+    assert len(_trusted_proxies(run)) == 16
+
+
+@pytest.mark.parametrize("value", ["abc", "30", "64"])
+def test_run_refuses_a_keep_alive_that_caddy_could_outlast(run_launcher: Path, value: str) -> None:
+    # Given a uvicorn keep-alive that is not seconds, or not above Caddy's 60 s keepalive with a 5 s margin.
+    _ = (run_launcher.parent / "engine.env").write_text(f"UVICORN_TIMEOUT_KEEP_ALIVE={value}\n", encoding="utf-8")
+
+    # When the engine starts.
+    result = _launch(run_launcher, "--no-build", ENV_FILE="engine.env")
+
+    # Then it fails before calling the container engine at all.
+    assert result.returncode != 0
+    assert "UVICORN_TIMEOUT_KEEP_ALIVE must be whole seconds >= 65" in result.stderr
+    assert _calls(run_launcher) == []
+
+
+def test_run_forwards_a_longer_keep_alive_to_the_engine(run_launcher: Path) -> None:
+    # Given an env file keep-alive above the minimum.
+    _ = (run_launcher.parent / "engine.env").write_text("UVICORN_TIMEOUT_KEEP_ALIVE=90\n", encoding="utf-8")
+
+    # When the engine starts.
+    run = _docker_run(run_launcher, ENV_FILE="engine.env")
+
+    # Then docker run forwards it like every other env file key.
+    assert run[run.index("UVICORN_TIMEOUT_KEEP_ALIVE") - 1] == "-e"
+
+
+def test_run_refuses_a_docker_engine_older_than_25_before_touching_any_container(run_launcher: Path) -> None:
+    # Given a daemon on API 1.43, which cannot attach a new container to two networks.
+    # When the engine starts.
+    result = _launch(
+        run_launcher, "--no-build", DOCKER_NETWORK="n", FAKE_DOCKER_IPAM=IPAM, FAKE_DOCKER_API_VERSION="1.43"
+    )
+
+    # Then it fails before any container is listed, removed or started.
+    assert result.returncode != 0
+    assert "Docker Engine 25+ (API 1.44) is required" in result.stderr
+    assert _containers_touched(run_launcher) == []
+
+
+@pytest.mark.parametrize(
+    ("ipam", "warning"),
+    [
+        ("", "could not read IPv4 subnets of 'n_edge'"),
+        ("n_edge=fd00:1::/64 fd00:1::1", "IPv6 subnet fd00:1::/64 on 'n_edge' is not trusted"),
+    ],
+    ids=["unreadable", "ipv6 only"],
+)
+def test_run_trusts_no_proxy_when_the_edge_network_has_no_ipv4_subnet(
+    run_launcher: Path, ipam: str, warning: str
+) -> None:
+    # Given an edge network whose IPv4 subnet cannot be read.
+    # When the engine starts.
+    result = _launch(run_launcher, "--no-build", DOCKER_NETWORK="n", FAKE_DOCKER_IPAM=ipam)
+
+    # Then it still starts, trusting nobody's forwarded address, and says why.
+    assert result.returncode == 0, result.stdout + result.stderr
+    runs = [call for call in _calls(run_launcher) if call[0] == "run"]
+    assert len(runs) == 1
+    assert _trusted_proxies(runs[0]) == []
+    assert warning in result.stderr
+
+
+def test_run_refuses_podman_before_touching_any_container(run_launcher: Path, tmp_path: Path) -> None:
+    # Given podman as the only container engine on PATH.
+    bin_dir = run_launcher.parent / "bin"
+    _ = (bin_dir / "docker").rename(bin_dir / "podman")
+
+    # When the engine starts.
+    result = _launch(run_launcher, "--no-build", PATH=f"{bin_dir}:{_system_tools_without_docker(tmp_path)}")
+
+    # Then it refuses podman before calling it at all.
+    assert result.returncode != 0
+    assert "podman cannot run the engine" in result.stderr
+    assert _calls(run_launcher) == []

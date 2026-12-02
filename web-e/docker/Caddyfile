@@ -5,8 +5,10 @@
 # - Basic security headers + compression
 # - Access log without request targets, queries or headers
 #
-# Engine traffic: same-origin /api/, /ws/ (WebSocket), /p/ and /f/ proxy to maraclaw-engine:8000. The name is resolved
-# per connection, so the engine may start before or after this container; requests answer 502 until it is reachable.
+# Engine traffic: same-origin /api/, /ws/ (WebSocket), /p/ and /f/ proxy to maraclaw-engine:8000 on the edge network
+# (DOCKER_NETWORK_edge, default maraclaw_network_edge) that only Caddy and the engine join; the engine trusts
+# X-Forwarded-For from that network only. The name is resolved per connection: start the engine launcher first; requests
+# answer 502 until the engine is reachable there.
 {
 	admin off
 	persist_config off
@@ -46,6 +48,9 @@
 	reverse_proxy maraclaw-engine:8000 {
 		transport http {
 			read_timeout {args[1]}
+			# Drop an idle engine connection before uvicorn does (UVICORN_TIMEOUT_KEEP_ALIVE, 75 s in engine/entrypoint.sh):
+			# keep this at least 5 s below it, or a request reusing a connection uvicorn just closed fails with 502.
+			keepalive 60s
 		}
 	}
 	log_append upstream_status {rp.status_code}

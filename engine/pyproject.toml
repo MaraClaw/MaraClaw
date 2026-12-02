@@ -1,6 +1,6 @@
 [project]
 name = "maraclaw"
-version = "1.1.26"
+version = "1.1.30"
 description = "Backend workspace for the MaraClaw enterprise digital employee platform."
 requires-python = ">=3.14.10"
 dependencies = [
@@ -40,7 +40,7 @@ dependencies = [
     "weasyprint>=70.0",
     "markdown>=3.11.4",
     "beautifulsoup4>=4.15.0",
-    "boto3>=1.44.15",
+    "boto3>=1.44.18",
     "s3transfer>=0.19.3",
     "uvloop>=0.23.0",
     "httptools>=0.9.0",
@@ -62,25 +62,25 @@ dependencies = [
     "orjson>=3.13.0",
     "tenacity>=9.2.1",
     "phonenumbers>=9.0.44",
-    "docling>=2.155.0",
+    "docling>=2.156.0",
     "doclang>=0.10.1",
-    "docling-core>=2.108.0",
+    "docling-core>=2.109.0",
     "docling-parse>=7.28.0",
-    "docling-slim[format-opendocument]>=2.155.0",
+    "docling-slim[format-opendocument]>=2.156.0",
     "torch>=2.15.0",
     "torchvision>=0.29.2",
 ]
 
 [project.optional-dependencies]
 teams = [
-    "azure-identity>=1.27.0",
+    "azure-identity>=1.27.1",
 ]
 dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
-    "ty>=0.0.115",
+    "ty>=1.0.0",
     "basedpyright>=1.40.2",
 ]
 

@@ -1,6 +1,6 @@
 {
   "name": "@maraclaw/zalo-bridge",
-  "version": "1.1.8",
+  "version": "1.1.30",
   "private": true,
   "type": "module",
   "engines": {
@@ -12,13 +12,13 @@
     "start": "node dist/src/bridge.js"
   },
   "dependencies": {
-    "sharp": "0.35.5",
-    "zca-js": "2.3.0",
+    "sharp": "0.35.6",
+    "zca-js": "2.4.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@tsconfig/node26": "26.0.2",
-    "@types/node": "26.6.6",
+    "@types/node": "26.6.11",
     "typescript": "npm:@typescript/typescript6@6.0.2"
   }
 }

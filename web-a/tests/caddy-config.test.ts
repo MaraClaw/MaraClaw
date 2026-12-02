@@ -18,6 +18,14 @@ function block(header: string): string[] {
   return body
 }
 
+/** Seconds uvicorn keeps an idle connection open by default: the UVICORN_TIMEOUT_KEEP_ALIVE engine/entrypoint.sh exports. */
+function engineKeepAliveSeconds(): number {
+  const entrypoint = readFileSync(new URL('../../engine/entrypoint.sh', import.meta.url), 'utf8')
+  const seconds = /UVICORN_TIMEOUT_KEEP_ALIVE:=(\d+)/.exec(entrypoint)?.[1]
+  assert.ok(seconds, 'engine/entrypoint.sh exports no UVICORN_TIMEOUT_KEEP_ALIVE default')
+  return Number(seconds)
+}
+
 /** The SPA catch-all's Content-Security-Policy as directive name -> source list. */
 function contentSecurityPolicy(): Map<string, string> {
   const header = block('handle').find((line) => line.startsWith('Content-Security-Policy '))
@@ -83,4 +91,12 @@ test('production first paint needs nothing the CSP blocks: scripts, styles and f
   const storageKey = /const STORAGE_KEY = '([^']+)'/.exec(readFileSync(new URL('../src/hooks/use-theme.tsx', import.meta.url), 'utf8'))?.[1]
   assert.equal(storageKey, 'maraclaw-admin-theme')
   assert.ok(readFileSync(new URL('../public/theme-init.js', import.meta.url), 'utf8').includes(`var key = '${storageKey}'`))
+})
+
+test('Caddy drops an idle engine connection at least 5 s before uvicorn does', () => {
+  const proxy = block('(engine_proxy)')
+  const keepalive = proxy.map((line) => /^keepalive (\d+)s$/.exec(line)?.[1]).find((seconds) => seconds !== undefined)
+  assert.ok(keepalive, 'the engine_proxy transport sets no keepalive')
+  assert.ok(Number(keepalive) + 5 <= engineKeepAliveSeconds(), `keepalive ${keepalive}s is not 5 s below the engine's`)
+  assert.ok(block('timeouts').includes('idle 65s'))
 })

@@ -11,8 +11,8 @@
 #   docker build -t maraclaw-web-a --build-arg VITE_API_BASE_URL=https://api.example.com .
 #
 # Run:
-#   Join the network where the engine runs with alias maraclaw-engine (start order does not matter).
-#   docker run --rm --network maraclaw_network -p 8080:8080 maraclaw-web-a
+#   Join the edge network where the engine launcher attached the engine with alias maraclaw-engine (start it first).
+#   docker run --rm --network maraclaw_network_edge -p 8080:8080 maraclaw-web-a
 #
 # Prefer leaving VITE_API_BASE_URL empty: Caddy proxies same-origin /api/
 # to http://maraclaw-engine:8000 without stripping /api from the request URI.
@@ -24,7 +24,7 @@ WORKDIR /app
 
 # Install by lockfile only - reproducible builds, maximizes layer cache.
 COPY package.json package-lock.json ./
-RUN npm install -g npm@12.2.2 && npm ci --no-audit --no-fund \
+RUN npm install -g npm@12.2.3 && npm ci --no-audit --no-fund \
   && npm cache clean --force
 
 # ─── Build ──────────────────────────────────────────────────────────────────

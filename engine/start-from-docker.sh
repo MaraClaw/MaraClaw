@@ -39,6 +39,21 @@
 #                        json-file/local log rotation for this container (default: 10m, 3). Added only when the
 #                        effective driver (an explicit --log-driver in the extra args, else the daemon default) is
 #                        json-file or local; other drivers such as journald or awslogs get no size options.
+#   UVICORN_TIMEOUT_KEEP_ALIVE
+#                        seconds uvicorn keeps an idle connection open (default: 75, set by entrypoint.sh); whole
+#                        seconds >= 65, because Caddy reuses an idle engine connection for up to 60 s
+#   TRUSTED_LOAD_BALANCERS
+#                        comma or space separated private IPv4 addresses or CIDRs of the load balancers in front of
+#                        Caddy (or of the Caddy host when the engine runs elsewhere); a shell value wins over ENV_FILE
+#
+# Client addresses (TRUSTED_PROXIES is derived here and refused from ENV_FILE):
+#   The engine joins DOCKER_NETWORK (agent guests and sandboxes reach it there) and "${DOCKER_NETWORK}_edge", a bridge
+#   network that only the web launchers' Caddy containers join; it has the alias maraclaw-engine on both. TRUSTED_PROXIES
+#   is every address of the edge subnet except its gateway, then TRUSTED_LOAD_BALANCERS (refused when it overlaps a
+#   subnet of DOCKER_NETWORK, bridge or the edge network). Guests, the bridge network and every gateway stay untrusted,
+#   so an X-Forwarded-For they send is ignored. Anything attached to the edge network is trusted: attach only Caddy.
+#   Start this launcher before the web launchers, and relaunch it after the edge network is recreated (the list is
+#   fixed at start). Needs Docker Engine 25+ (API 1.44); podman can build the image but not run it.
 
 set -euo pipefail
 
@@ -55,6 +70,10 @@ case "$ENV_FILE" in
     /*) ;;
     *) ENV_FILE="./$ENV_FILE" ;;
 esac
+# A shell TRUSTED_LOAD_BALANCERS wins over ENV_FILE; a shell TRUSTED_PROXIES is refused like one in ENV_FILE (below).
+SHELL_TRUSTED_LOAD_BALANCERS="${TRUSTED_LOAD_BALANCERS-}"
+SHELL_TRUSTED_LOAD_BALANCERS_SET="${TRUSTED_LOAD_BALANCERS+set}"
+SHELL_TRUSTED_PROXIES="${TRUSTED_PROXIES-}"
 ENV_KEYS=""
 if [ -f "$ENV_FILE" ]; then
     echo "[docker-run] Sourcing $ENV_FILE into host shell"
@@ -87,6 +106,65 @@ for key in UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN SHUTDOWN_HTTP_GRACE_SECONDS SHUTDOW
 done
 HTTP_GRACE_SECONDS="${UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN:-${SHUTDOWN_HTTP_GRACE_SECONDS:-30}}"
 STOP_TIMEOUT=$((10#$HTTP_GRACE_SECONDS + 10#${SHUTDOWN_CLEANUP_BUDGET_SECONDS:-75} + 10))
+
+# Caddy reuses an idle engine connection for up to 60 s (keepalive in both Caddyfiles), so uvicorn must keep it longer.
+if [ -n "${UVICORN_TIMEOUT_KEEP_ALIVE:-}" ] \
+    && { ! [[ "$UVICORN_TIMEOUT_KEEP_ALIVE" =~ ^[0-9]+$ ]] || [ "$((10#$UVICORN_TIMEOUT_KEEP_ALIVE))" -lt 65 ]; }; then
+    echo "[docker-run] ERROR: UVICORN_TIMEOUT_KEEP_ALIVE must be whole seconds >= 65 (Caddy keeps idle engine connections 60s)" >&2
+    exit 1
+fi
+
+# IPv4 helpers in Bash 64-bit arithmetic. ip2int sets IP_INT from a dotted address without leading zeros; int2ip sets
+# IP_TEXT; parse_cidr sets CIDR_START, CIDR_END and CIDR_TEXT from an address (as /32) or a CIDR without host bits.
+IPV4_OCTET='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+IPV4_RE="^${IPV4_OCTET}\.${IPV4_OCTET}\.${IPV4_OCTET}\.${IPV4_OCTET}\$"
+CIDR_LENGTH_RE='^(3[0-2]|[12]?[0-9])$'
+ip2int() {
+    [[ "$1" =~ $IPV4_RE ]] || return 1
+    IP_INT=$(( (BASH_REMATCH[1] << 24) | (BASH_REMATCH[2] << 16) | (BASH_REMATCH[3] << 8) | BASH_REMATCH[4] ))
+}
+int2ip() {
+    printf -v IP_TEXT '%d.%d.%d.%d' $(( ($1 >> 24) & 255 )) $(( ($1 >> 16) & 255 )) $(( ($1 >> 8) & 255 )) $(( $1 & 255 ))
+}
+parse_cidr() {
+    local address="${1%/*}" length=32 host_bits
+    case "$1" in */*) length="${1##*/}" ;; esac
+    [[ "$length" =~ $CIDR_LENGTH_RE ]] && ip2int "$address" || return 1
+    host_bits=$(( (1 << (32 - length)) - 1 ))
+    [ "$(( IP_INT & host_bits ))" -eq 0 ] || return 1
+    CIDR_START=$IP_INT
+    CIDR_END=$(( IP_INT | host_bits ))
+    CIDR_TEXT="$address/$length"
+}
+# "subnet gateway" lines of a Docker network's IPAM config; nothing when it cannot be inspected.
+ipam_lines() {
+    "$ENGINE" network inspect --format '{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{println}}{{end}}' "$1" 2>/dev/null || true
+}
+
+# TRUSTED_PROXIES is derived at run time from the network only Caddy shares with the engine (see the header).
+EMPTY_LIST_RE='^[[:space:]]*(\[[[:space:]]*\])?[[:space:]]*$'
+if ! [[ "$SHELL_TRUSTED_PROXIES" =~ $EMPTY_LIST_RE ]]; then
+    echo "[docker-run] ERROR: TRUSTED_PROXIES is derived by start-from-docker.sh; remove it from the shell environment and list load balancers in TRUSTED_LOAD_BALANCERS" >&2
+    exit 1
+fi
+if ! [[ "${TRUSTED_PROXIES-}" =~ $EMPTY_LIST_RE ]]; then
+    echo "[docker-run] ERROR: TRUSTED_PROXIES is derived by start-from-docker.sh; remove it from $ENV_FILE and list load balancers in TRUSTED_LOAD_BALANCERS" >&2
+    exit 1
+fi
+if [ -n "$SHELL_TRUSTED_LOAD_BALANCERS_SET" ]; then
+    TRUSTED_LOAD_BALANCERS="$SHELL_TRUSTED_LOAD_BALANCERS"
+fi
+# "start:end:cidr" per load balancer; checked against the Docker networks once they exist.
+LOAD_BALANCERS=""
+IFS=$', \t\n' read -r -d '' -a lb_entries <<< "${TRUSTED_LOAD_BALANCERS-}" || true
+for entry in ${lb_entries[@]+"${lb_entries[@]}"}; do
+    [ -n "$entry" ] || continue
+    if ! parse_cidr "$entry"; then
+        echo "[docker-run] ERROR: TRUSTED_LOAD_BALANCERS entry '$entry' is not an IPv4 address or canonical CIDR (IPv6 is not supported)" >&2
+        exit 1
+    fi
+    LOAD_BALANCERS="$LOAD_BALANCERS $CIDR_START:$CIDR_END:$CIDR_TEXT"
+done
 
 CONTAINER_LOG_MAX_SIZE="${CONTAINER_LOG_MAX_SIZE:-10m}"
 CONTAINER_LOG_MAX_FILE="${CONTAINER_LOG_MAX_FILE:-3}"
@@ -129,19 +207,11 @@ if [ "$(uname -s)" = "Darwin" ]; then
     fi
 fi
 
-# Podman on macOS runs inside a Linux VM that does not share /Volumes/ paths
-# by default.  If DATA_DIR is under /Volumes/ and is still the script default,
-# redirect it to $HOME/.maraclaw-data which the VM always shares.  If the user
-# explicitly set a /Volumes/ path we warn and exit with remediation steps.
-if [ "$ENGINE" = "podman" ] && [[ "$DATA_DIR" == /Volumes/* ]]; then
-    if [ "$DATA_DIR" = "$SCRIPT_DIR/.docker-data" ]; then
-        DATA_DIR="$HOME/.maraclaw-data"
-        echo "[docker-run] podman: /Volumes/ not shared with VM; redirecting DATA_DIR to $DATA_DIR"
-    else
-        echo "[docker-run] ERROR: DATA_DIR=$DATA_DIR is under /Volumes/ which is not shared with the podman VM." >&2
-        echo "[docker-run] Fix: podman machine stop && podman machine set --volume \"$DATA_DIR:$DATA_DIR\" && podman machine start" >&2
-        exit 1
-    fi
+# The engine joins two networks with Docker's --network name=...,alias=... syntax (Docker Engine 25+), so podman can
+# build the image but not run it. Refuse before the build and before any container is touched.
+if [ "$ENGINE" = "podman" ] && [ "$DO_RUN" = "1" ]; then
+    echo "[docker-run] ERROR: podman cannot run the engine (it joins two networks with Docker's --network name=...,alias=... syntax); use Docker Engine 25+ (API 1.44), or podman with --build-only" >&2
+    exit 1
 fi
 
 # ---- Build -----------------------------------------------------------------
@@ -181,6 +251,76 @@ if ! "$ENGINE" network inspect "$DOCKER_NETWORK" >/dev/null 2>&1; then
     "$ENGINE" network create "$DOCKER_NETWORK" >/dev/null
 fi
 
+# Caddy reaches the engine over "${DOCKER_NETWORK}_edge", which agent guests never join (see the header).
+EDGE_NETWORK="${DOCKER_NETWORK}_edge"
+API_VERSION="$("$ENGINE" version --format '{{.Server.APIVersion}}' 2>/dev/null || true)"
+if ! [[ "$API_VERSION" =~ ^([0-9]+)\.([0-9]+)$ ]] || [ "$(( 10#${BASH_REMATCH[1]} * 1000 + 10#${BASH_REMATCH[2]} ))" -lt 1044 ]; then
+    echo "[docker-run] ERROR: Docker Engine 25+ (API 1.44) is required to attach the engine to '$DOCKER_NETWORK' and '$EDGE_NETWORK' (daemon API: ${API_VERSION:-unknown})" >&2
+    exit 1
+fi
+if ! "$ENGINE" network inspect "$EDGE_NETWORK" >/dev/null 2>&1; then
+    echo "[docker-run] Creating Docker network: $EDGE_NETWORK"
+    # Another launcher may create it at the same moment; only a network that still does not exist is an error.
+    if ! "$ENGINE" network create --driver bridge --ipv6=false "$EDGE_NETWORK" >/dev/null \
+        && ! "$ENGINE" network inspect "$EDGE_NETWORK" >/dev/null 2>&1; then
+        echo "[docker-run] ERROR: could not create the Docker network '$EDGE_NETWORK'" >&2
+        exit 1
+    fi
+fi
+
+# TRUSTED_PROXIES: each edge IPv4 subnet minus its gateway (the host and Docker's port proxy connect from the gateway),
+# as the CIDRs one bit away from the gateway's prefix at every length below the subnet's; then TRUSTED_LOAD_BALANCERS.
+TRUSTED=""
+while read -r subnet gateway; do
+    case "$subnet" in
+        "") continue ;;
+        *:*)
+            echo "[docker-run] WARNING: IPv6 subnet $subnet on '$EDGE_NETWORK' is not trusted; recreate the network with --ipv6=false" >&2
+            continue
+            ;;
+    esac
+    if ! parse_cidr "$subnet"; then
+        echo "[docker-run] WARNING: subnet '$subnet' on '$EDGE_NETWORK' is not a canonical IPv4 CIDR; it is not trusted" >&2
+        continue
+    fi
+    if [ -z "$gateway" ]; then
+        gateway_int=$((CIDR_START + 1))
+    elif ip2int "$gateway" && [ "$IP_INT" -ge "$CIDR_START" ] && [ "$IP_INT" -le "$CIDR_END" ]; then
+        gateway_int=$IP_INT
+    else
+        echo "[docker-run] WARNING: gateway '$gateway' is outside $subnet on '$EDGE_NETWORK'; that subnet is not trusted" >&2
+        continue
+    fi
+    length=$(( ${CIDR_TEXT##*/} + 1 ))
+    while [ "$length" -le 32 ]; do
+        int2ip $(( ((gateway_int >> (32 - length)) ^ 1) << (32 - length) ))
+        TRUSTED="${TRUSTED:+$TRUSTED,}\"$IP_TEXT/$length\""
+        length=$((length + 1))
+    done
+done <<< "$(ipam_lines "$EDGE_NETWORK")"
+if [ -z "$TRUSTED" ]; then
+    echo "[docker-run] WARNING: could not read IPv4 subnets of '$EDGE_NETWORK'; client addresses will collapse onto Caddy's address" >&2
+fi
+for balancer in $LOAD_BALANCERS; do
+    balancer_start="${balancer%%:*}"
+    balancer_cidr="${balancer#*:}"
+    balancer_end="${balancer_cidr%%:*}"
+    balancer_cidr="${balancer_cidr#*:}"
+    for network in "$DOCKER_NETWORK" bridge "$EDGE_NETWORK"; do
+        while read -r subnet _; do
+            case "$subnet" in ""|*:*) continue ;; esac
+            parse_cidr "$subnet" || continue
+            if [ "$balancer_start" -le "$CIDR_END" ] && [ "$CIDR_START" -le "$balancer_end" ]; then
+                echo "[docker-run] ERROR: TRUSTED_LOAD_BALANCERS entry '$balancer_cidr' overlaps $subnet of Docker network '$network'; agent guests, sandboxes and gateways must never be trusted" >&2
+                exit 1
+            fi
+        done <<< "$(ipam_lines "$network")"
+    done
+    TRUSTED="${TRUSTED:+$TRUSTED,}\"$balancer_cidr\""
+done
+TRUSTED_PROXIES_JSON="[$TRUSTED]"
+echo "[docker-run] TRUSTED_PROXIES=$TRUSTED_PROXIES_JSON"
+
 # Host docker socket so pywhales can start OpenClaw agent containers.
 # Docker Desktop exposes a symlink at /var/run/docker.sock; mount the target.
 DOCKER_SOCK=""
@@ -205,6 +345,8 @@ RUN_ARGS=(
     --stop-timeout "$STOP_TIMEOUT"
     --network "$DOCKER_NETWORK"
     --network-alias maraclaw-engine
+    # The legacy alias above applies to the first network only; Caddy resolves the same name on the edge network.
+    --network "name=${EDGE_NETWORK},alias=maraclaw-engine"
     -p "${PORT}:8000"
     -v "${DATA_DIR}:/data"
     # Same-path mount: agent_manager passes host paths to `docker run -v`.
@@ -224,6 +366,7 @@ RUN_ARGS=(
     -e "AGENT_DATA_DIR=${AGENT_DATA_DIR}"
     -e "STORAGE_LOCAL_ROOT=${AGENT_DATA_DIR}"
     -e "DOCKER_NETWORK=${DOCKER_NETWORK}"
+    -e "TRUSTED_PROXIES=${TRUSTED_PROXIES_JSON}"
     # Detached/non-TTY runs fully buffer CPython stdout; without this, uvicorn
     # and the app logger appear silent in `docker logs` until the buffer fills.
     -e "PYTHONUNBUFFERED=1"
@@ -269,6 +412,8 @@ if [ -n "$ENV_KEYS" ]; then
         [ "$key" = "AGENT_DATA_DIR" ] && continue
         [ "$key" = "STORAGE_LOCAL_ROOT" ] && continue
         [ "$key" = "DOCKER_NETWORK" ] && continue
+        # Derived above; an empty or [] value in ENV_FILE is accepted and replaced.
+        [ "$key" = "TRUSTED_PROXIES" ] && continue
         RUN_ARGS+=(-e "$key")
         forwarded_count=$((forwarded_count + 1))
     done <<< "$ENV_KEYS"

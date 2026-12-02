@@ -75,6 +75,9 @@ FROM python:3.15.2-slim-trixie AS production
 ARG APT_MIRROR=deb.debian.org
 ARG TINI_VERSION=0.19.0-3+b8
 WORKDIR /app
+# The log sink writes to stdout without flushing: on a pipe it is block-buffered, so lines wait for a full buffer and a
+# killed process loses its last ones.
+ENV PYTHONUNBUFFERED=1
 RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
     sed -i "s/deb.debian.org/${APT_MIRROR}/g" /etc/apt/sources.list.d/debian.sources; \
     else \
