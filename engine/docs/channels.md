@@ -393,11 +393,16 @@ npm ci --prefix connectors/zalo
 npm test --prefix connectors/zalo
 ```
 
-The bridge pins the unofficial personal-account SDK `zca-js` to 2.3.0. It is separate
+The bridge pins the unofficial personal-account SDK `zca-js` to 2.4.0. It is separate
 from the Zalo Official Account API. Its listener has no offline replay guarantee, and
 another Zalo Web session may interrupt it. Provider acknowledgment is not proof of
 recipient delivery; ambiguous sends are not automatically retried. See
 [`connectors/zalo/README.md`](../connectors/zalo/README.md) for the subprocess protocol.
+
+Every login, whether a new QR link or a reconnect with the stored session, loads Zalo
+Web to detect the current API type and version, so the connector role needs outbound
+HTTPS to `chat.zalo.me` and the `zalo-chat-static.*` host that serves its scripts. If
+detection fails the SDK uses its built-in values and login continues.
 
 ### Zalo session maintenance and files
 

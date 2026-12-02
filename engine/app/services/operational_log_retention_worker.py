@@ -1,6 +1,7 @@
 """Bounded, periodic deletion of old operational rows: agent activity and audit logs, finished trigger executions,
-notifications, done tasks with their logs, channel event receipts, finished gateway report deliveries and superseded
-workspace file revisions. Old completed gateway messages lose their content and result but keep the row.
+notifications, done tasks with their logs, channel event receipts, finished gateway report deliveries, superseded
+workspace file revisions and the finished rows of the personal WhatsApp send journal and the personal Zalo text and
+media send journals. Old completed gateway messages lose their content and result but keep the row.
 
 Every table is opt-in through its own retention setting; 0 keeps its rows forever and issues no SQL for it."""
 
@@ -22,7 +23,12 @@ from app.dao.gateway_report_delivery_dao import gateway_report_delivery_dao
 from app.dao.notification_dao import notification_dao
 from app.dao.task_dao import task_dao
 from app.dao.trigger_dao import trigger_execution_dao
+from app.dao.whatsapp_personal_dao import purge_finished_sends as purge_whatsapp_sends
 from app.dao.workspace_dao import workspace_file_revision_dao
+from app.dao.zalo_personal_dao import (
+    purge_finished_media_sends as purge_zalo_media_sends,
+    purge_finished_sends as purge_zalo_sends,
+)
 from app.db.errors import DbError
 from app.runtime.tasks import capped_backoff, loop_progress
 
@@ -91,6 +97,21 @@ _TABLES: Final = (
         "audit log",
         lambda settings: settings.AUDIT_LOG_RETENTION_DAYS,
         lambda cutoff, limit: audit_log_dao.purge_older_than(older_than=cutoff, limit=limit),
+    ),
+    _Table(
+        "whatsapp personal send",
+        lambda settings: settings.WHATSAPP_PERSONAL_SEND_RETENTION_DAYS,
+        lambda cutoff, limit: purge_whatsapp_sends(finished_before=cutoff, limit=limit),
+    ),
+    _Table(
+        "zalo personal send",
+        lambda settings: settings.ZALO_PERSONAL_SEND_RETENTION_DAYS,
+        lambda cutoff, limit: purge_zalo_sends(finished_before=cutoff, limit=limit),
+    ),
+    _Table(
+        "zalo personal media send",
+        lambda settings: settings.ZALO_PERSONAL_MEDIA_SEND_RETENTION_DAYS,
+        lambda cutoff, limit: purge_zalo_media_sends(finished_before=cutoff, limit=limit),
     ),
 )
 

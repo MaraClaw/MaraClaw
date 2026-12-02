@@ -3,7 +3,8 @@
 Agent activity logs, trigger executions, notifications, done tasks with their logs, channel event receipts (with the
 media descriptors and burst outcomes that cascade from them), delivered or terminal gateway report deliveries and
 superseded workspace file revisions are deleted; completed gateway messages keep their row and lose only their
-content and result, so delayed-reply classification and pending relays still find them.
+content and result, so delayed-reply classification and pending relays still find them. The personal WhatsApp and Zalo
+send journals lose only rows with a finished_at stamp; a pending or dispatch_started send stays however old.
 
 Opt in with MARACLAW_TEST_POSTGRES_DSN; each test gets a unique schema built from the baseline, dropped afterwards.
 Lock tests never sleep: a purge that waited on a locked row would hit the transaction's lock_timeout (or the
@@ -34,7 +35,12 @@ from app.dao.notification_dao import notification_dao
 from app.dao.openclaw_reply_dao import openclaw_reply_dao
 from app.dao.task_dao import task_dao
 from app.dao.trigger_dao import trigger_execution_dao
+from app.dao.whatsapp_personal_dao import purge_finished_sends as purge_finished_whatsapp_sends
 from app.dao.workspace_dao import workspace_file_revision_dao
+from app.dao.zalo_personal_dao import (
+    purge_finished_media_sends as purge_finished_zalo_media_sends,
+    purge_finished_sends as purge_finished_zalo_sends,
+)
 from app.db.connection import DbConnection, Params, Row
 from app.db.session import transaction
 from app.scripts import bootstrap_db
@@ -203,6 +209,54 @@ async def add_delivery(
     return delivery_id
 
 
+# One insert per send journal: the columns they share plus the ones each needs of its own.
+JOURNAL_INSERTS = {
+    "whatsapp_personal_sends": (
+        "INSERT INTO whatsapp_personal_sends (command_id, config_id, auth_epoch, generation, state, created_at, "
+        "dispatched_at, finished_at, account_id, self_jid, text, message_id) VALUES (%(id)s, %(config)s, %(epoch)s, "
+        "%(generation)s, %(state)s, %(at)s, %(dispatched_at)s, %(finished_at)s, '15550001@s.whatsapp.net', "
+        "'15550001@s.whatsapp.net', 'hello', %(message)s)"
+    ),
+    "zalo_personal_sends": (
+        "INSERT INTO zalo_personal_sends (command_id, config_id, auth_epoch, generation, state, created_at, "
+        "dispatched_at, finished_at, account_id, peer_id, text) VALUES (%(id)s, %(config)s, %(epoch)s, "
+        "%(generation)s, %(state)s, %(at)s, %(dispatched_at)s, %(finished_at)s, '123456789', '987654321', 'hello')"
+    ),
+    "zalo_personal_media_sends": (
+        "INSERT INTO zalo_personal_media_sends (command_id, config_id, auth_epoch, generation, state, created_at, "
+        "dispatched_at, finished_at, account_id, peer_id, file) VALUES (%(id)s, %(config)s, %(epoch)s, "
+        "%(generation)s, %(state)s, %(at)s, %(dispatched_at)s, %(finished_at)s, '123456789', '987654321', "
+        "'{}'::jsonb)"
+    ),
+}
+
+
+async def add_send(
+    h: RetentionDatabase,
+    table: str,
+    *,
+    state: str,
+    finished_at: datetime | None,
+    created_at: datetime = OLD,
+) -> UUID:
+    command_id = uuid4()
+    await h.first.execute(
+        JOURNAL_INSERTS[table],
+        {
+            "id": command_id,
+            "config": h.config_id,
+            "epoch": uuid4(),
+            "generation": uuid4(),
+            "state": state,
+            "at": created_at,
+            "dispatched_at": None if state == "pending" else created_at,
+            "finished_at": finished_at,
+            "message": uuid4().hex.upper(),
+        },
+    )
+    return command_id
+
+
 async def add_notification(h: RetentionDatabase, created_at: datetime, *, is_read: bool = False) -> UUID:
     notification_id = uuid4()
     await h.first.execute(
@@ -309,6 +363,18 @@ async def purge_revisions(db: DbConnection, limit: int) -> int:
     return await workspace_file_revision_dao.purge_superseded_before(created_before=CUTOFF, limit=limit)
 
 
+async def purge_whatsapp_sends(db: DbConnection, limit: int) -> int:
+    return await purge_finished_whatsapp_sends(finished_before=CUTOFF, limit=limit)
+
+
+async def purge_zalo_sends(db: DbConnection, limit: int) -> int:
+    return await purge_finished_zalo_sends(finished_before=CUTOFF, limit=limit)
+
+
+async def purge_zalo_media_sends(db: DbConnection, limit: int) -> int:
+    return await purge_finished_zalo_media_sends(finished_before=CUTOFF, limit=limit)
+
+
 async def purge_activity(db: DbConnection, limit: int) -> int:
     return await agent_activity_log_dao.purge_older_than(older_than=CUTOFF, limit=limit)
 
@@ -364,6 +430,24 @@ async def seed_expired_revision(h: RetentionDatabase, offset_minutes: int) -> UU
     revision_id = await add_revision(h, path, OLD + timedelta(minutes=offset_minutes))
     _ = await add_revision(h, path, RECENT)
     return revision_id
+
+
+async def seed_expired_whatsapp_send(h: RetentionDatabase, offset_minutes: int) -> UUID:
+    return await add_send(
+        h, "whatsapp_personal_sends", state="accepted", finished_at=OLD + timedelta(minutes=offset_minutes)
+    )
+
+
+async def seed_expired_zalo_send(h: RetentionDatabase, offset_minutes: int) -> UUID:
+    return await add_send(
+        h, "zalo_personal_sends", state="accepted", finished_at=OLD + timedelta(minutes=offset_minutes)
+    )
+
+
+async def seed_expired_zalo_media_send(h: RetentionDatabase, offset_minutes: int) -> UUID:
+    return await add_send(
+        h, "zalo_personal_media_sends", state="accepted", finished_at=OLD + timedelta(minutes=offset_minutes)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -435,13 +519,36 @@ TABLES = {
         "SELECT id FROM workspace_file_revisions WHERE created_at < '2026-11-01T00:00:00+00'",
         "ix_workspace_file_revisions_file_created",
     ),
+    "whatsapp_personal_sends": Table(
+        "whatsapp_personal_sends",
+        purge_whatsapp_sends,
+        seed_expired_whatsapp_send,
+        "SELECT command_id AS id FROM whatsapp_personal_sends",
+        "ix_whatsapp_personal_sends_finished_at",
+    ),
+    "zalo_personal_sends": Table(
+        "zalo_personal_sends",
+        purge_zalo_sends,
+        seed_expired_zalo_send,
+        "SELECT command_id AS id FROM zalo_personal_sends",
+        "ix_zalo_personal_sends_finished_at",
+    ),
+    "zalo_personal_media_sends": Table(
+        "zalo_personal_media_sends",
+        purge_zalo_media_sends,
+        seed_expired_zalo_media_send,
+        "SELECT command_id AS id FROM zalo_personal_media_sends",
+        "ix_zalo_personal_media_sends_finished_at",
+    ),
 }
+JOURNALS = ["whatsapp_personal_sends", "zalo_personal_sends", "zalo_personal_media_sends"]
 NEW_TABLES = [
     "notifications",
     "tasks",
     "channel_event_receipts",
     "gateway_report_deliveries",
     "workspace_file_revisions",
+    *JOURNALS,
 ]
 
 
@@ -861,6 +968,33 @@ async def test_purge_statement_can_use_the_cutoff_index(
                 "'hash', %(at)s + g * interval '1 minute', %(at)s + g * interval '1 minute' FROM generate_series(1, 3000) g",
                 {"agent": h.agent_id, "at": OLD},
             )
+        elif name == "whatsapp_personal_sends":
+            await h.first.execute(
+                "INSERT INTO whatsapp_personal_sends (command_id, config_id, auth_epoch, generation, account_id, "
+                "self_jid, text, message_id, state, created_at, finished_at) SELECT gen_random_uuid(), %(config)s, "
+                "gen_random_uuid(), gen_random_uuid(), '15550001@s.whatsapp.net', '15550001@s.whatsapp.net', 'hello', "
+                "'M' || g, CASE WHEN g %% 3 = 0 THEN 'pending' ELSE 'accepted' END, %(at)s, "
+                "CASE WHEN g %% 3 = 0 THEN NULL ELSE %(at)s + g * interval '1 minute' END FROM generate_series(1, 3000) g",
+                {"config": h.config_id, "at": OLD},
+            )
+        elif name == "zalo_personal_sends":
+            await h.first.execute(
+                "INSERT INTO zalo_personal_sends (command_id, config_id, auth_epoch, generation, account_id, peer_id, "
+                "text, state, created_at, finished_at) SELECT gen_random_uuid(), %(config)s, gen_random_uuid(), "
+                "gen_random_uuid(), '123456789', '987654321', 'hello', "
+                "CASE WHEN g %% 3 = 0 THEN 'pending' ELSE 'accepted' END, %(at)s, "
+                "CASE WHEN g %% 3 = 0 THEN NULL ELSE %(at)s + g * interval '1 minute' END FROM generate_series(1, 3000) g",
+                {"config": h.config_id, "at": OLD},
+            )
+        elif name == "zalo_personal_media_sends":
+            await h.first.execute(
+                "INSERT INTO zalo_personal_media_sends (command_id, config_id, auth_epoch, generation, account_id, "
+                "peer_id, file, state, created_at, finished_at) SELECT gen_random_uuid(), %(config)s, "
+                "gen_random_uuid(), gen_random_uuid(), '123456789', '987654321', '{}'::jsonb, "
+                "CASE WHEN g %% 3 = 0 THEN 'pending' ELSE 'accepted' END, %(at)s, "
+                "CASE WHEN g %% 3 = 0 THEN NULL ELSE %(at)s + g * interval '1 minute' END FROM generate_series(1, 3000) g",
+                {"config": h.config_id, "at": OLD},
+            )
         elif name == "audit_logs":
             await h.first.execute(
                 "INSERT INTO audit_logs (id, agent_id, action, details, created_at) "
@@ -921,6 +1055,10 @@ async def test_baseline_creates_the_append_only_cutoff_indexes_idempotently(rete
     assert "status = 'done'" in definitions["ix_tasks_done_finished_at"]
     assert "COALESCE(delivered_at, terminal_at)" in definitions["ix_gateway_report_deliveries_finished_at"]
     assert "delivered_at IS NOT NULL" in definitions["ix_gateway_report_deliveries_finished_at"]
+    for journal in JOURNALS:
+        index = definitions[TABLES[journal].index]
+        assert f".{journal} USING btree (finished_at)" in index
+        assert "WHERE (finished_at IS NOT NULL)" in index
     assert "(agent_id, path, created_at DESC, id DESC)" in definitions["ix_workspace_file_revisions_file_created"]
 
 
@@ -1061,6 +1199,33 @@ async def test_delivery_purge_deletes_only_finished_deliveries_and_keeps_pending
     assert messages == 6
 
 
+@pytest.mark.parametrize("journal", JOURNALS)
+async def test_send_journal_purge_deletes_only_finished_rows_and_keeps_unfinished_ones_however_old(
+    retention_db: RetentionDatabase, journal: str
+) -> None:
+    # Given finished sends in every terminal state before the cutoff, and sends that must stay: finished at or after
+    # the cutoff, and pending or dispatch_started ones created far earlier, which have no finished_at.
+    h = retention_db
+    ancient = OLD - timedelta(days=400)
+    async with transaction(h.first):
+        purged = {
+            await add_send(h, journal, state=state, finished_at=OLD)
+            for state in ("accepted", "rejected", "uncertain", "cancelled")
+        }
+        kept = {
+            await add_send(h, journal, state="accepted", finished_at=RECENT),
+            await add_send(h, journal, state="uncertain", finished_at=CUTOFF),
+            await add_send(h, journal, state="pending", finished_at=None, created_at=ancient),
+            await add_send(h, journal, state="dispatch_started", finished_at=None, created_at=ancient),
+        }
+    # When one batch runs, then another.
+    first = await purge_once(TABLES[journal], h.first, 100)
+    second = await purge_once(TABLES[journal], h.first, 100)
+    # Then exactly the finished rows before the cutoff went.
+    assert (first, second) == (len(purged), 0)
+    assert await remaining(h, TABLES[journal]) == kept
+
+
 async def test_revision_purge_never_deletes_the_newest_revision_of_a_file(retention_db: RetentionDatabase) -> None:
     # Given three old revisions of one file, an old file with a single revision, the same path under another agent,
     # two old revisions that share a timestamp, and a superseded revision still inside the window.
@@ -1130,6 +1295,7 @@ async def test_worker_pass_purges_every_append_only_table_only_when_its_retentio
                 h, await add_gateway(h, status="completed", completed_at=OLD), delivered=True, terminal=False
             ),
             "workspace_file_revisions": await add_revision(h, "worker.md", OLD),
+            **{journal: await add_send(h, journal, state="accepted", finished_at=OLD) for journal in JOURNALS},
         }
         protected = {
             "notifications": await add_notification(h, RECENT),
@@ -1139,6 +1305,10 @@ async def test_worker_pass_purges_every_append_only_table_only_when_its_retentio
                 h, await add_gateway(h, status="completed", completed_at=OLD), delivered=False, terminal=False
             ),
             "workspace_file_revisions": await add_revision(h, "worker.md", OLD + timedelta(days=1)),
+            **{
+                journal: await add_send(h, journal, state="dispatch_started", finished_at=None, created_at=OLD)
+                for journal in JOURNALS
+            },
         }
 
     class Clock:
@@ -1157,6 +1327,9 @@ async def test_worker_pass_purges_every_append_only_table_only_when_its_retentio
         "CHANNEL_EVENT_RECEIPT_RETENTION_DAYS",
         "GATEWAY_REPORT_DELIVERY_RETENTION_DAYS",
         "WORKSPACE_REVISION_RETENTION_DAYS",
+        "WHATSAPP_PERSONAL_SEND_RETENTION_DAYS",
+        "ZALO_PERSONAL_SEND_RETENTION_DAYS",
+        "ZALO_PERSONAL_MEDIA_SEND_RETENTION_DAYS",
     ):
         monkeypatch.setattr(get_settings(), setting, days if enabled else 0)
     for setting in (

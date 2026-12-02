@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
@@ -222,3 +223,38 @@ async def fail(connection: ZaloConnection, code: ZaloError) -> None:
             "UPDATE zalo_personal_connections SET error_code=%(code)s WHERE config_id=%(id)s",
             {"id": connection.config_id, "code": code},
         )
+
+
+async def _purge_finished(
+    table: Literal["zalo_personal_sends", "zalo_personal_media_sends"], finished_before: datetime, limit: int
+) -> int:
+    async with connection_ctx() as db:
+        rows = await db.fetchall(
+            f"""
+            WITH expired AS (
+                SELECT ctid FROM {table}
+                WHERE finished_at IS NOT NULL AND finished_at < %(cutoff)s
+                ORDER BY finished_at LIMIT %(limit)s FOR UPDATE SKIP LOCKED
+            ) DELETE FROM {table} WHERE ctid = ANY(ARRAY(SELECT ctid FROM expired))
+              RETURNING command_id
+            """,
+            {"cutoff": finished_before, "limit": limit},
+        )
+        return len(rows)
+
+
+async def purge_finished_sends(*, finished_before: datetime, limit: int) -> int:
+    """Delete up to ``limit`` text sends that finished before ``finished_before``, oldest first, and return how many.
+
+    Only a row with ``finished_at`` (accepted, rejected, uncertain or cancelled) is eligible; a pending or
+    dispatch_started send is never deleted however old. ``finished_at IS NOT NULL`` is the predicate of
+    ``ix_zalo_personal_sends_finished_at`` verbatim so the planner can use the index. Rows another transaction
+    holds are skipped, never waited on, and the picked rows are deleted by ``ctid``, which the statement's own row
+    locks keep in place.
+    """
+    return await _purge_finished("zalo_personal_sends", finished_before, limit)
+
+
+async def purge_finished_media_sends(*, finished_before: datetime, limit: int) -> int:
+    """``purge_finished_sends`` for the media journal, whose index is ``ix_zalo_personal_media_sends_finished_at``."""
+    return await _purge_finished("zalo_personal_media_sends", finished_before, limit)

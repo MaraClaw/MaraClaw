@@ -89,8 +89,8 @@ async def revoke(agent_id: UUID, *, purge: bool) -> None:
             {"id": agent_id, "generation": uuid4(), "purge": purge},
         )
         await db.execute(
-            "UPDATE whatsapp_personal_sends SET state='cancelled' WHERE state='pending' AND config_id IN "
-            "(SELECT config_id FROM whatsapp_personal_connections WHERE agent_id=%(id)s)",
+            "UPDATE whatsapp_personal_sends SET state='cancelled',finished_at=now() WHERE state='pending' "
+            "AND config_id IN (SELECT config_id FROM whatsapp_personal_connections WHERE agent_id=%(id)s)",
             {"id": agent_id},
         )
         _ = await cancel_open_for_agent(agent_id, "disconnected")
@@ -124,8 +124,32 @@ async def reaped(connection: PersonalConnection) -> bool:
                 "UPDATE channel_configs SET is_connected=FALSE WHERE id=%(id)s", {"id": connection.config_id}
             )
             await db.execute(
-                "UPDATE whatsapp_personal_sends SET state='uncertain' WHERE config_id=%(id)s "
+                "UPDATE whatsapp_personal_sends SET state='uncertain',finished_at=now() WHERE config_id=%(id)s "
                 "AND claim_token=%(claim)s AND state='dispatch_started'",
                 {"id": connection.config_id, "claim": connection.claim_token},
             )
         return bool(changed)
+
+
+async def purge_finished_sends(*, finished_before: datetime, limit: int) -> int:
+    """Delete up to ``limit`` sends that finished before ``finished_before``, oldest first, and return how many.
+
+    Only a row with ``finished_at`` (accepted, rejected, uncertain or cancelled) is eligible; a pending or
+    dispatch_started send is never deleted however old. ``finished_at IS NOT NULL`` is the predicate of
+    ``ix_whatsapp_personal_sends_finished_at`` verbatim so the planner can use the index. Rows another transaction
+    holds are skipped, never waited on, and the picked rows are deleted by ``ctid``, which the statement's own row
+    locks keep in place.
+    """
+    async with connection_ctx() as db:
+        rows = await db.fetchall(
+            """
+            WITH expired AS (
+                SELECT ctid FROM whatsapp_personal_sends
+                WHERE finished_at IS NOT NULL AND finished_at < %(cutoff)s
+                ORDER BY finished_at LIMIT %(limit)s FOR UPDATE SKIP LOCKED
+            ) DELETE FROM whatsapp_personal_sends WHERE ctid = ANY(ARRAY(SELECT ctid FROM expired))
+              RETURNING command_id
+            """,
+            {"cutoff": finished_before, "limit": limit},
+        )
+        return len(rows)

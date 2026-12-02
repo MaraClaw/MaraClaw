@@ -1,7 +1,7 @@
 # Zalo personal subprocess bridge
 
-Node 26 ESM bridge pinned to `zca-js` **2.3.0**, upstream commit
-`d7c12fd0bc3a6296b38979d2791d3dde663771a4`. This uses personal Zalo QR login, not an OA API.
+Node 26 ESM bridge pinned to `zca-js` **2.4.0**, upstream commit
+`602ff32d8b1f352631aa99f53a9fa206d896c3e1`. This uses personal Zalo QR login, not an OA API.
 One subprocess owns one account and one live listener. Python owns durable credentials,
 the exclusive account lease, sender authorization, inbox deduplication and retry policy.
 
@@ -123,6 +123,15 @@ Clear the displayed QR on `closed`, `identity`, or the advertised expiry, whiche
 first. SDK expiry/decline events abort and close the run; a local timer also enforces
 expiry when the callback does not arrive. There is no automatic regeneration.
 
+On both login paths the pinned SDK detects Zalo Web's current API type and version before
+its login request; the bridge sets neither `apiType` nor `apiVersion`. The SDK loads
+`https://chat.zalo.me/` with the session cookies and reads both values from the
+`zalo-chat-static.*` scripts that page references, so the worker needs outbound HTTPS to
+those hosts. A QR login does this after the scan. If detection fails, the SDK falls back
+to its built-in values and login continues. The SDK sets no timeout on these requests: a
+QR login runs them under its still-armed 100-second QR timer, and every login under the
+120-second deadline below.
+
 Only after `loginQR`/`login` resolves does the bridge serialize the resolved API context's
 `cookie.toJSON().cookies`, `imei` and `userAgent`. `GotLoginInfo` does not persist anything.
 The `creds_set.creds` string is at most 768000 code units and must fit the byte frame cap.
@@ -241,8 +250,9 @@ The file-send deadline is 120 seconds; text sends retain their 15-second deadlin
 
 ## Pinned source evidence
 
-- [QR callback, PNG and 100-second timer](https://github.com/RFS-ADRENO/zca-js/blob/d7c12fd0bc3a6296b38979d2791d3dde663771a4/src/apis/loginQR.ts)
-- [QR/credential login](https://github.com/RFS-ADRENO/zca-js/blob/d7c12fd0bc3a6296b38979d2791d3dde663771a4/src/zalo.ts)
-- [Authoritative identity](https://github.com/RFS-ADRENO/zca-js/blob/d7c12fd0bc3a6296b38979d2791d3dde663771a4/src/apis/getOwnId.ts)
-- [Listener lifecycle and live message dispatch](https://github.com/RFS-ADRENO/zca-js/blob/d7c12fd0bc3a6296b38979d2791d3dde663771a4/src/apis/listen.ts)
-- [Send acknowledgment shape](https://github.com/RFS-ADRENO/zca-js/blob/d7c12fd0bc3a6296b38979d2791d3dde663771a4/src/apis/sendMessage.ts)
+- [QR callback, PNG and 100-second timer](https://github.com/RFS-ADRENO/zca-js/blob/602ff32d8b1f352631aa99f53a9fa206d896c3e1/src/apis/loginQR.ts)
+- [QR/credential login](https://github.com/RFS-ADRENO/zca-js/blob/602ff32d8b1f352631aa99f53a9fa206d896c3e1/src/zalo.ts)
+- [API type and version detection](https://github.com/RFS-ADRENO/zca-js/blob/602ff32d8b1f352631aa99f53a9fa206d896c3e1/src/apiVersion.ts)
+- [Authoritative identity](https://github.com/RFS-ADRENO/zca-js/blob/602ff32d8b1f352631aa99f53a9fa206d896c3e1/src/apis/getOwnId.ts)
+- [Listener lifecycle and live message dispatch](https://github.com/RFS-ADRENO/zca-js/blob/602ff32d8b1f352631aa99f53a9fa206d896c3e1/src/apis/listen.ts)
+- [Send acknowledgment shape](https://github.com/RFS-ADRENO/zca-js/blob/602ff32d8b1f352631aa99f53a9fa206d896c3e1/src/apis/sendMessage.ts)

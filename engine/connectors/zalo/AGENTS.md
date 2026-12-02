@@ -1,6 +1,6 @@
 # connectors/zalo
 
-Private Node 26 ESM package `@maraclaw/zalo-bridge`, with its own lockfile and pinned `zca-js` 2.3.0. One subprocess owns one personal Zalo account and live listener. Python owns durable credentials, the exclusive account lease, sender authorization, inbox deduplication and retry policy. Operational setup: `../../docs/channels.md`; detailed wire contract: `README.md`.
+Private Node 26 ESM package `@maraclaw/zalo-bridge`, with its own lockfile and pinned `zca-js` 2.4.0. One subprocess owns one personal Zalo account and live listener. Python owns durable credentials, the exclusive account lease, sender authorization, inbox deduplication and retry policy. Operational setup: `../../docs/channels.md`; detailed wire contract: `README.md`.
 
 ## Where to look
 

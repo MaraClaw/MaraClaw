@@ -10,6 +10,7 @@ from app.config import (
     MAX_RETENTION_DAYS,
     MIN_CHANNEL_EVENT_RECEIPT_RETENTION_DAYS,
     MIN_GATEWAY_MESSAGE_RETENTION_DAYS,
+    MIN_PERSONAL_SEND_RETENTION_DAYS,
     MIN_TRIGGER_EXECUTION_RETENTION_DAYS,
     Settings,
     get_settings,
@@ -21,7 +22,8 @@ from worker_progress_fixtures import WorkerHTTP, worker_http
 __all__ = ["worker_http"]
 
 NOW = datetime(2026, 11, 12, tzinfo=UTC)
-# Each retained table: its setting, a distinct window, and the module attribute holding its DAO.
+# Each retained table: its setting, a distinct window, and the module attribute the worker calls to purge it (its
+# DAO, or for a personal send journal its purge function).
 WINDOWS: Final = {
     "ACTIVITY_LOG_RETENTION_DAYS": 30,
     "TRIGGER_EXECUTION_RETENTION_DAYS": 14,
@@ -32,6 +34,9 @@ WINDOWS: Final = {
     "GATEWAY_REPORT_DELIVERY_RETENTION_DAYS": 10,
     "WORKSPACE_REVISION_RETENTION_DAYS": 180,
     "AUDIT_LOG_RETENTION_DAYS": 120,
+    "WHATSAPP_PERSONAL_SEND_RETENTION_DAYS": 28,
+    "ZALO_PERSONAL_SEND_RETENTION_DAYS": 35,
+    "ZALO_PERSONAL_MEDIA_SEND_RETENTION_DAYS": 42,
 }
 DAO_ATTRIBUTES: Final = {
     "ACTIVITY_LOG_RETENTION_DAYS": "agent_activity_log_dao",
@@ -43,6 +48,9 @@ DAO_ATTRIBUTES: Final = {
     "GATEWAY_REPORT_DELIVERY_RETENTION_DAYS": "gateway_report_delivery_dao",
     "WORKSPACE_REVISION_RETENTION_DAYS": "workspace_file_revision_dao",
     "AUDIT_LOG_RETENTION_DAYS": "audit_log_dao",
+    "WHATSAPP_PERSONAL_SEND_RETENTION_DAYS": "purge_whatsapp_sends",
+    "ZALO_PERSONAL_SEND_RETENTION_DAYS": "purge_zalo_sends",
+    "ZALO_PERSONAL_MEDIA_SEND_RETENTION_DAYS": "purge_zalo_media_sends",
 }
 # Retention windows that accept any positive number of days, unlike the three with a floor.
 UNBOUNDED_BELOW: Final = (
@@ -116,6 +124,13 @@ class RevisionDAO(ScriptedPurge):
         return self.next_outcome(created_before, limit)
 
 
+class SendJournalPurge(ScriptedPurge):
+    """Stands in for a personal send journal's purge function, which the worker calls directly."""
+
+    async def __call__(self, *, finished_before: datetime, limit: int) -> int:
+        return self.next_outcome(finished_before, limit)
+
+
 FAKES: Final[dict[str, type[ScriptedPurge]]] = {
     "ACTIVITY_LOG_RETENTION_DAYS": ActivityDAO,
     "TRIGGER_EXECUTION_RETENTION_DAYS": ExecutionDAO,
@@ -126,6 +141,9 @@ FAKES: Final[dict[str, type[ScriptedPurge]]] = {
     "GATEWAY_REPORT_DELIVERY_RETENTION_DAYS": DeliveryDAO,
     "WORKSPACE_REVISION_RETENTION_DAYS": RevisionDAO,
     "AUDIT_LOG_RETENTION_DAYS": ActivityDAO,
+    "WHATSAPP_PERSONAL_SEND_RETENTION_DAYS": SendJournalPurge,
+    "ZALO_PERSONAL_SEND_RETENTION_DAYS": SendJournalPurge,
+    "ZALO_PERSONAL_MEDIA_SEND_RETENTION_DAYS": SendJournalPurge,
 }
 
 
@@ -402,6 +420,66 @@ def test_gateway_message_retention_is_validated_when_settings_load_from_the_envi
 ) -> None:
     # Given an environment that asks for a one day window.
     monkeypatch.setenv("GATEWAY_MESSAGE_RETENTION_DAYS", "1")
+    # Then loading settings fails.
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+PERSONAL_SEND_SETTINGS: Final = (
+    "WHATSAPP_PERSONAL_SEND_RETENTION_DAYS",
+    "ZALO_PERSONAL_SEND_RETENTION_DAYS",
+    "ZALO_PERSONAL_MEDIA_SEND_RETENTION_DAYS",
+)
+
+
+@pytest.mark.parametrize("setting", PERSONAL_SEND_SETTINGS)
+@pytest.mark.parametrize("days", [0, MIN_PERSONAL_SEND_RETENTION_DAYS, 30, MAX_RETENTION_DAYS])
+def test_personal_send_retention_accepts_zero_and_a_window_past_the_minimum(setting: str, days: int) -> None:
+    loaded = Settings.model_validate({setting: days})
+    assert getattr(loaded, setting) == days
+
+
+@pytest.mark.parametrize("setting", PERSONAL_SEND_SETTINGS)
+@pytest.mark.parametrize("days", [1, 3, MIN_PERSONAL_SEND_RETENTION_DAYS - 1])
+def test_personal_send_retention_rejects_a_window_below_the_minimum(setting: str, days: int) -> None:
+    with pytest.raises(ValidationError, match=setting):
+        Settings.model_validate({setting: days})
+
+
+@pytest.mark.parametrize("setting", PERSONAL_SEND_SETTINGS)
+@pytest.mark.parametrize("days", [-1, MAX_RETENTION_DAYS + 1])
+def test_personal_send_retention_rejects_negative_and_oversized_days(setting: str, days: int) -> None:
+    with pytest.raises(ValidationError) as raised:
+        Settings.model_validate({setting: days})
+    assert [error["loc"] for error in raised.value.errors()] == [(setting,)]
+
+
+@pytest.mark.parametrize("setting", PERSONAL_SEND_SETTINGS)
+def test_personal_send_retention_must_be_longer_than_the_gateway_report_lifetime(setting: str) -> None:
+    # Given a report lifetime of exactly thirty days.
+    lifetime = {"GATEWAY_REPORT_MAX_AGE_HOURS": 30 * 24}
+    # Then a thirty day window ends with the last retry and is rejected, naming both settings.
+    with pytest.raises(ValidationError, match=f"{setting}.*GATEWAY_REPORT_MAX_AGE_HOURS"):
+        Settings.model_validate({**lifetime, setting: 30})
+    # And a window longer by a day, or the same window with a report lifetime an hour shorter, loads.
+    assert getattr(Settings.model_validate({**lifetime, setting: 31}), setting) == 31
+    shorter = {"GATEWAY_REPORT_MAX_AGE_HOURS": 30 * 24 - 1}
+    assert getattr(Settings.model_validate({**shorter, setting: 30}), setting) == 30
+
+
+def test_personal_send_retention_zero_never_conflicts_with_a_long_gateway_report_lifetime() -> None:
+    # Given a report lifetime of a year and the journals kept forever.
+    loaded = Settings.model_validate({"GATEWAY_REPORT_MAX_AGE_HOURS": 365 * 24})
+    # Then every journal window is 0.
+    assert [getattr(loaded, setting) for setting in PERSONAL_SEND_SETTINGS] == [0, 0, 0]
+
+
+@pytest.mark.parametrize("setting", PERSONAL_SEND_SETTINGS)
+def test_personal_send_retention_is_validated_when_settings_load_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    # Given an environment that asks for a one day window.
+    monkeypatch.setenv(setting, "1")
     # Then loading settings fails.
     with pytest.raises(ValidationError):
         Settings()
