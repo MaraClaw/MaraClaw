@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import sys
 import threading
 import uuid
@@ -11,21 +10,23 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.core.json_types import json_as_str, json_loads_object
+from app.core.json_types import JsonObject, json_as_str, json_loads_object, json_object_from
 from app.core.thread_lanes import ThreadLane
 from app.core.thread_slots import ThreadSlots
 from app.services.agent_tool_exec import document_convert
 from app.services.document_conversion import chrome_runtime, conversion_lane
 from app.services.document_conversion.chrome_renderer import collect_browser_layout
 from app.services.document_conversion.chrome_runtime import chrome_arguments, chrome_slot
-from app.services.document_conversion.html_to_pdf import convert_html_to_pdf
+from app.services.document_conversion.html_to_pdf import PDF_STREAM_CHUNK_BYTES, convert_html_to_pdf
 from app.services.document_conversion.markdown import _convert_markdown_to_pdf
 from app.services.document_conversion.resource_policy import ResourcePolicy
 from html_containment_fixtures import (
+    PDF_STREAM,
     ContainmentWorkspace,
     FakeDevToolsPage,
     build_containment_workspace,
     install_fake_chrome,
+    pdf_chunk,
     real_weasyprint_urls,
 )
 from thread_lane_fixtures import forbid_shared_threads
@@ -134,10 +135,8 @@ async def test_chrome_pdf_polices_the_first_load_and_every_vector(tmp_path: Path
     blocked = [case.page_url(reference) for reference in case.blocked_references]
     page = FakeDevToolsPage(
         [*allowed, *blocked],
-        results={
-            "Runtime.evaluate": {"result": {"value": {"w": 1280, "h": 720}}},
-            "Page.printToPDF": {"data": base64.b64encode(b"%PDF-contained").decode()},
-        },
+        results={"Runtime.evaluate": {"result": {"value": {"w": 1280, "h": 720}}}},
+        pdf=b"%PDF-contained",
     )
     chrome = install_fake_chrome(monkeypatch, HTML_TO_PDF, page)
     target = case.workspace / "out.pdf"
@@ -238,7 +237,7 @@ class HeldPage(FakeDevToolsPage):
     """A page that keeps its first `Page.enable` unanswered, which holds a render inside its Chrome slot."""
 
     def __init__(self) -> None:
-        super().__init__([], results={"Page.printToPDF": {"data": base64.b64encode(b"%PDF-held").decode()}})
+        super().__init__([], pdf=b"%PDF-held")
         self.held: asyncio.Event = asyncio.Event()
         self.release: asyncio.Event = asyncio.Event()
 
@@ -255,7 +254,7 @@ async def test_chrome_pdf_and_weasyprint_fallback_never_reach_the_default_execut
 ):
     # Given: a Chrome render and, after Chrome is gone, a WeasyPrint render of the same page
     case = build_containment_workspace(tmp_path)
-    page = FakeDevToolsPage([], results={"Page.printToPDF": {"data": base64.b64encode(b"%PDF-chrome").decode()}})
+    page = FakeDevToolsPage([], pdf=b"%PDF-chrome")
     _ = install_fake_chrome(monkeypatch, HTML_TO_PDF, page)
     monkeypatch.setattr(weasyprint, "references", ["../pic.png"])
     chrome_target = case.workspace / "chrome.pdf"
@@ -435,5 +434,224 @@ async def test_cancelled_weasyprint_fallback_leaves_the_target_alone_and_removes
     # And: what the thread writes once released is removed as it returns
     gate.set()
     assert await asyncio.wait_for(conversion_lane.run_conversion(lambda: "idle"), 10) == "idle"
+    assert target.read_bytes() == b"old"
+    assert _names(case.workspace) == before
+
+
+class RecordedLog:
+    """Stands in for the converter's logger and keeps what it was told."""
+
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    def info(self, message: str) -> None:
+        self.messages.append(message)
+
+    def warning(self, message: str) -> None:
+        self.messages.append(message)
+
+    def exception(self, message: str) -> None:
+        self.messages.append(message)
+
+
+def _commands(page: FakeDevToolsPage, method: str) -> list[JsonObject]:
+    """The parameters of every `method` command the page received."""
+    return [json_object_from(command.get("params")) for command in page.commands if command.get("method") == method]
+
+
+def _streaming_page(replies: list[JsonObject]) -> FakeDevToolsPage:
+    return FakeDevToolsPage([], results={"Page.printToPDF": {"stream": PDF_STREAM}}, streams={PDF_STREAM: replies})
+
+
+async def test_chrome_pdf_is_streamed_in_bounded_chunks_whatever_their_size_or_encoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Given: a stream with a short chunk, an empty read before the end, a text chunk and an empty last read
+    case = build_containment_workspace(tmp_path)
+    page = _streaming_page(
+        [
+            pdf_chunk(b"%PDF-"),
+            pdf_chunk(b""),
+            {"result": {"data": "1.7\n"}},
+            pdf_chunk(b"%%EOF"),
+            pdf_chunk(b"", eof=True),
+        ]
+    )
+    _ = install_fake_chrome(monkeypatch, HTML_TO_PDF, page)
+    target = case.workspace / "out.pdf"
+
+    # When: the HTML is converted
+    result = await convert_html_to_pdf(case.page, target, "out.pdf", case.workspace, {})
+
+    # Then: every chunk reached the file in order, each decoded by its own encoding flag
+    assert result == "✅ Successfully converted HTML to PDF with Chrome: out.pdf"
+    assert target.read_bytes() == b"%PDF-1.7\n%%EOF"
+    # And: the PDF was requested as a stream, read until its end in bounded chunks, then closed
+    assert _commands(page, "Page.printToPDF")[0]["transferMode"] == "ReturnAsStream"
+    assert _commands(page, "IO.read") == [{"handle": PDF_STREAM, "size": PDF_STREAM_CHUNK_BYTES}] * 5
+    assert page.methods()[-2:] == ["IO.read", "IO.close"]
+    assert page.closed_streams == [PDF_STREAM]
+
+
+async def test_stream_is_closed_and_the_fallback_logged_with_its_cause_after_a_read_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, weasyprint: type[RecordingWeasyHtml]
+):
+    # Given: a stream whose second read fails, and a WeasyPrint that can render the page
+    case = build_containment_workspace(tmp_path)
+    page = _streaming_page([pdf_chunk(b"%PDF-partial"), {"error": {"code": -32000, "message": "stream was reset"}}])
+    _ = install_fake_chrome(monkeypatch, HTML_TO_PDF, page)
+    monkeypatch.setattr(weasyprint, "references", ["../pic.png"])
+    log = RecordedLog()
+    monkeypatch.setattr(f"{HTML_TO_PDF}.logger", log)
+    target = case.workspace / "out.pdf"
+
+    # When: the HTML is converted
+    result = await convert_html_to_pdf(case.page, target, "out.pdf", case.workspace, {})
+
+    # Then: Chrome's stream was still closed and WeasyPrint's PDF is the result, with Chrome's reason
+    assert page.closed_streams == [PDF_STREAM]
+    assert result == (
+        "✅ Successfully converted HTML to PDF with WeasyPrint: out.pdf. "
+        "Chrome fallback reason: IO.read failed: stream was reset"
+    )
+    assert target.read_bytes() == case.inside_png
+    # And: the fallback shows up in the log with that cause
+    assert [message for message in log.messages if "falling back to WeasyPrint" in message] == [
+        "Chrome HTML to PDF failed, falling back to WeasyPrint: RuntimeError('IO.read failed: stream was reset')"
+    ]
+
+
+async def test_weasyprint_fallback_after_a_partial_stream_overwrites_the_staged_file_from_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, weasyprint: type[RecordingWeasyHtml]
+):
+    # Given: a Chrome stream that staged part of a PDF before failing, over an existing PDF
+    case = build_containment_workspace(tmp_path)
+    target = case.workspace / "out.pdf"
+    _ = target.write_bytes(b"old")
+    before = _names(case.workspace)
+    page = _streaming_page(
+        [pdf_chunk(b"%PDF-1.7 a longer start than the fallback writes"), {"error": {"message": "stream was reset"}}]
+    )
+    _ = install_fake_chrome(monkeypatch, HTML_TO_PDF, page)
+    seen: list[bytes] = []
+
+    class InPlaceWeasyHtml(RecordingWeasyHtml):
+        """A renderer that writes into the file as it finds it instead of truncating it."""
+
+        @override
+        def write_pdf(self, target: str) -> None:
+            with Path(target).open("r+b") as staged:
+                seen.append(staged.read())
+                _ = staged.seek(0)
+                _ = staged.write(b"%PDF-weasy")
+
+    monkeypatch.setattr(sys.modules["weasyprint"], "HTML", InPlaceWeasyHtml, raising=False)
+
+    # When: the tool converts it
+    result = await _convert_pdf(case)
+
+    # Then: the fallback started from an empty staged file, so none of Chrome's bytes survive in the published PDF
+    assert result.startswith("✅ Successfully converted HTML to PDF with WeasyPrint: out.pdf.")
+    assert seen == [b""]
+    assert target.read_bytes() == b"%PDF-weasy"
+    assert _names(case.workspace) == before
+
+
+async def test_a_failed_stream_close_does_not_hide_why_chrome_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, weasyprint: type[RecordingWeasyHtml]
+):
+    # Given: a DevTools connection that drops on the first read, so closing the stream fails too
+    case = build_containment_workspace(tmp_path)
+    page = FakeDevToolsPage([], drop_on="IO.read", pdf=b"%PDF-never")
+    _ = install_fake_chrome(monkeypatch, HTML_TO_PDF, page)
+    monkeypatch.setattr(weasyprint, "references", ["../pic.png"])
+    log = RecordedLog()
+    monkeypatch.setattr(f"{HTML_TO_PDF}.logger", log)
+
+    # When: the HTML is converted
+    result = await convert_html_to_pdf(case.page, case.workspace / "out.pdf", "out.pdf", case.workspace, {})
+
+    # Then: the fallback reason is the read failure, and the close failure is only logged
+    assert result.endswith("Chrome fallback reason: DevTools page closed")
+    assert page.closed_streams == []
+    assert [message for message in log.messages if "was not closed" in message] == [
+        f"Chrome PDF stream {PDF_STREAM} was not closed: ConnectionError('DevTools connection is closed')"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("printed", "streams", "reason"),
+    [
+        ({"stream": PDF_STREAM}, {PDF_STREAM: [pdf_chunk(b"", eof=True)]}, "Chrome streamed an empty PDF"),
+        ({}, {}, "Page.printToPDF returned no stream"),
+    ],
+)
+async def test_chrome_that_streams_no_pdf_falls_back_with_that_reason(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    weasyprint: type[RecordingWeasyHtml],
+    printed: JsonObject,
+    streams: dict[str, list[JsonObject]],
+    reason: str,
+):
+    # Given: a Chrome that prints no PDF bytes
+    case = build_containment_workspace(tmp_path)
+    page = FakeDevToolsPage([], results={"Page.printToPDF": printed}, streams=streams)
+    _ = install_fake_chrome(monkeypatch, HTML_TO_PDF, page)
+    monkeypatch.setattr(weasyprint, "references", ["../pic.png"])
+
+    # When: the HTML is converted
+    result = await convert_html_to_pdf(case.page, case.workspace / "out.pdf", "out.pdf", case.workspace, {})
+
+    # Then: WeasyPrint rendered it, naming why, and any stream Chrome opened was closed
+    assert result == f"✅ Successfully converted HTML to PDF with WeasyPrint: out.pdf. Chrome fallback reason: {reason}"
+    assert page.closed_streams == list(streams)
+
+
+class HeldStreamPage(FakeDevToolsPage):
+    """A page that keeps its second `IO.read` unanswered, which leaves a render halfway through its PDF stream."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            [],
+            results={"Page.printToPDF": {"stream": PDF_STREAM}},
+            streams={PDF_STREAM: [pdf_chunk(b"%PDF-"), pdf_chunk(b"rest", eof=True)]},
+        )
+        self.held: asyncio.Event = asyncio.Event()
+        self._reads: int = 0
+
+    @override
+    async def send(self, message: str, /) -> None:
+        if json_as_str(json_loads_object(message).get("method")) == "IO.read":
+            self._reads += 1
+            if self._reads == 2:
+                self.held.set()
+                _ = await asyncio.Event().wait()
+        await super().send(message)
+
+
+async def test_cancelled_chrome_pdf_stream_is_closed_and_leaves_the_target_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Given: an existing PDF and a render that staged the first chunk of its stream, then waits for the second
+    case = build_containment_workspace(tmp_path)
+    target = case.workspace / "out.pdf"
+    _ = target.write_bytes(b"old")
+    before = _names(case.workspace)
+    page = HeldStreamPage()
+    chrome = install_fake_chrome(monkeypatch, HTML_TO_PDF, page)
+    render = asyncio.create_task(_convert_pdf(case))
+    _ = await asyncio.wait_for(page.held.wait(), 10)
+    staged = [case.workspace / name for name in _names(case.workspace) if name.startswith(".conversion-")]
+    assert [path.read_bytes() for path in staged] == [b"%PDF-"]
+
+    # When: the render is cancelled, as when its deadline passes
+    _ = render.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await render
+
+    # Then: the stream was closed, Chrome terminated, the old PDF is intact and the partial file is gone
+    assert page.closed_streams == [PDF_STREAM]
+    assert len(chrome.terminated) == 1
     assert target.read_bytes() == b"old"
     assert _names(case.workspace) == before

@@ -9,6 +9,7 @@ from app.config import get_settings
 from app.core.logging import logger
 from app.services.agent_tool_exec.registry import ToolArguments
 from app.services.document_conversion import markdown as markdown_conversion
+from app.services.document_conversion.bounded_input import source_too_large_message
 from app.services.document_conversion.conversion_lane import run_conversion, staged_output
 from app.services.document_conversion.csv import _convert_csv_to_xlsx as _csv_to_xlsx
 
@@ -23,6 +24,17 @@ def _resolve_paths(ws: Path, source_path: str, target_path: str) -> tuple[Path, 
         )
     except ValueError as exc:
         return str(exc)
+
+
+def _oversized_source(src_file: Path) -> str | None:
+    """The refusal for a source over `DOCUMENT_CONVERSION_MAX_INPUT_BYTES`, decided from `stat` before a lane slot.
+
+    A file can still grow after this check; the CSV, Markdown and PPTX readers bound their own reads.
+    """
+    limit = get_settings().DOCUMENT_CONVERSION_MAX_INPUT_BYTES
+    if src_file.stat().st_size <= limit:
+        return None
+    return f"❌ Conversion failed: {source_too_large_message(src_file.name, limit)}"
 
 
 async def _within_deadline(conversion: Awaitable[str]) -> str:
@@ -71,6 +83,8 @@ async def _convert_csv_to_xlsx(agent_id: uuid.UUID, ws: Path, arguments: ToolArg
     src_file, tgt_file = paths
     if not src_file.exists():
         return f"❌ Source file not found: {source_path}"
+    if (refusal := _oversized_source(src_file)) is not None:
+        return refusal
     try:
         return await _converted_into(
             tgt_file, lambda staged: run_conversion(_csv_to_xlsx, src_file, staged, target_path)
@@ -94,6 +108,8 @@ async def _convert_html_to_pdf(agent_id: uuid.UUID, ws: Path, arguments: ToolArg
     src_file, tgt_file = paths
     if not src_file.exists():
         return f"❌ Source file not found: {source_path}"
+    if (refusal := _oversized_source(src_file)) is not None:
+        return refusal
     from app.services.document_conversion import convert_html_to_pdf
 
     return await _converted_into(
@@ -115,6 +131,8 @@ async def _convert_html_to_pptx(agent_id: uuid.UUID, ws: Path, arguments: ToolAr
     src_file, tgt_file = paths
     if not src_file.exists():
         return "❌ Source file not found."
+    if (refusal := _oversized_source(src_file)) is not None:
+        return refusal
     from app.services.document_conversion import convert_html_to_pptx
 
     return await _converted_into(
@@ -136,6 +154,8 @@ async def _convert_markdown_to_docx(agent_id: uuid.UUID, ws: Path, arguments: To
     src_file, tgt_file = paths
     if not src_file.exists():
         return "❌ Source file not found."
+    if (refusal := _oversized_source(src_file)) is not None:
+        return refusal
     try:
         return await _converted_into(
             tgt_file,
@@ -160,6 +180,8 @@ async def _convert_markdown_to_pdf(agent_id: uuid.UUID, ws: Path, arguments: Too
     src_file, tgt_file = paths
     if not src_file.exists():
         return "❌ Source file not found."
+    if (refusal := _oversized_source(src_file)) is not None:
+        return refusal
     try:
         return await _converted_into(
             tgt_file,

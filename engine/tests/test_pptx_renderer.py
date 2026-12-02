@@ -13,6 +13,7 @@ from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.presentation import Presentation as PresentationPart
 from pptx.shapes.picture import Picture
 
+from app.config import get_settings
 from app.core.json_types import JsonObject, JsonValue, json_as_str, json_loads_object
 from app.core.thread_lanes import ThreadLane
 from app.core.thread_slots import ThreadSlots
@@ -313,3 +314,30 @@ async def test_failed_slide_render_falls_back_to_the_dom_and_removes_its_screens
     assert result.startswith("✅ Successfully converted HTML to editable PPTX: deck.pptx\n")
     assert len(Presentation(str(target)).slides) == 2
     assert list(scratch.iterdir()) == []
+
+
+async def test_html_larger_than_the_input_limit_is_refused_by_the_read_before_chrome_or_a_deck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Given: an HTML file one byte over the limit, as when it grew after the handler's size check, and a Chrome fake
+    case = build_containment_workspace(tmp_path)
+    html = b'<div class="slide"><h1>Deck</h1></div>'
+    _ = case.page.write_bytes(html)
+    monkeypatch.setattr(get_settings(), "DOCUMENT_CONVERSION_MAX_INPUT_BYTES", len(html) - 1)
+    chrome = install_fake_chrome(monkeypatch, CHROME_RENDERER, FakeDevToolsPage([]))
+    target = case.workspace / "deck.pptx"
+
+    # When: the deck is converted where work that reaches the default executor or anyio's threads raises
+    with forbid_shared_threads(monkeypatch):
+        refused = await render_html_to_pptx(case.page, target, "deck.pptx", case.workspace, {})
+
+    # Then: the read refused it, so no Chrome was started and no deck written
+    assert refused.startswith("❌ Conversion failed:")
+    assert chrome.launches == []
+    assert not target.exists()
+
+    # And: the same file at the limit converts through the DOM fallback
+    monkeypatch.setattr(get_settings(), "DOCUMENT_CONVERSION_MAX_INPUT_BYTES", len(html))
+    monkeypatch.setattr(f"{CHROME_RENDERER}.chrome_executable", lambda: None)
+    accepted = await render_html_to_pptx(case.page, target, "deck.pptx", case.workspace, {})
+    assert accepted.startswith("✅ Successfully converted HTML to editable PPTX: deck.pptx\n")
