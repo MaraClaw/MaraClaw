@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import os
 import re
@@ -21,6 +22,9 @@ CLAWHUB_BASE = os.getenv("CLAWHUB_BASE", "https://clawhub.ai/api").rstrip("/")
 CLAWHUB_MIRROR_BASE = os.getenv("CLAWHUB_MIRROR_BASE", "https://cn.clawhub-mirror.com/api").rstrip("/")
 GITHUB_API = "https://api.github.com"
 MAX_SKILL_SIZE = 512_000
+# One budget for every upstream attempt of a ClawHub call (primary, then mirror), and the most results one search keeps.
+CLAWHUB_DEADLINE_SECONDS = 20.0
+MAX_CLAWHUB_RESULTS = 25
 
 
 class SkillFilePayload(TypedDict):
@@ -129,7 +133,9 @@ def _parse_clawhub_payload(value: JsonValue) -> ClawHubPayload | None:
         return None
     payload: ClawHubPayload = {}
     if isinstance(results := value.get("results"), list):
-        payload["results"] = [result for item in results if (result := _parse_search_result(item)) is not None]
+        payload["results"] = [
+            result for item in results[:MAX_CLAWHUB_RESULTS] if (result := _parse_search_result(item)) is not None
+        ]
     skill = value.get("skill")
     if isinstance(skill, dict):
         parsed_skill: ClawHubSkillInfo = {}
@@ -162,6 +168,20 @@ async def fetch_clawhub_json(
     api_key: str = "",
     preferred_base: str | None = None,
     params: dict[str, str] | None = None,
+) -> tuple[ClawHubPayload, str]:
+    """Ask the primary, then the mirror, for one answer; the attempts together never outlast the deadline."""
+    try:
+        async with asyncio.timeout(CLAWHUB_DEADLINE_SECONDS):
+            return await _fetch_clawhub_json_from_bases(path_builder, api_key, preferred_base, params)
+    except TimeoutError:
+        raise HTTPException(504, "ClawHub did not answer in time. Please try again.") from None
+
+
+async def _fetch_clawhub_json_from_bases(
+    path_builder: Callable[[str], str],
+    api_key: str,
+    preferred_base: str | None,
+    params: dict[str, str] | None,
 ) -> tuple[ClawHubPayload, str]:
     last_error = ""
     for base_url in candidate_clawhub_bases(preferred_base):

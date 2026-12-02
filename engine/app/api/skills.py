@@ -2,10 +2,10 @@
 
 import asyncio
 import uuid as _uuid
-from typing import TypedDict
+from typing import Annotated, TypedDict
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from app.core.json_types import JsonObject, json_as_str, mapping_from_row
 from app.core.logging import logger
@@ -29,6 +29,7 @@ from app.schemas.content_response_catalog import (
     SkillTokenStatus,
     UrlSkillInstallResponse,
 )
+from app.services.clawhub_search_throttle import throttle_clawhub_search
 from app.services.skill_access import (
     ensure_skill_write_access as _ensure_skill_write_access,
     fresh_import_actor as _fresh_import_actor,
@@ -201,9 +202,20 @@ async def _save_skill_to_db(
 # ─── ClawHub Integration ─────────────────────────────
 
 
+CLAWHUB_QUERY_MIN_LENGTH = 2
+CLAWHUB_QUERY_MAX_LENGTH = 100
+ClawhubSearchQuery = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=CLAWHUB_QUERY_MIN_LENGTH, max_length=CLAWHUB_QUERY_MAX_LENGTH),
+]
+
+
 @router.get("/clawhub/search", response_model=list[dict[str, object]])
-async def search_clawhub(q: str, current_user: UserRecord = Depends(get_current_user)) -> list[ClawhubSearchProjection]:
+async def search_clawhub(
+    q: ClawhubSearchQuery, current_user: UserRecord = Depends(get_current_user)
+) -> list[ClawhubSearchProjection]:
     """Proxy search requests to the ClawHub API."""
+    await throttle_clawhub_search(current_user.id)
     tenant_id = str(current_user.tenant_id) if current_user.tenant_id else None
     api_key = await _get_clawhub_key(tenant_id)
     data, _ = await _fetch_clawhub_json(

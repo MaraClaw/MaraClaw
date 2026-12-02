@@ -1,13 +1,18 @@
+import asyncio
 import builtins
 import importlib
 import sys
 import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Self
 
+import httpx
 import pytest
 
 from app.core.json_types import JsonObject
+from app.services import skill_provider
 from app.services.agent_tools import ToolParameters
 
 
@@ -153,6 +158,73 @@ async def test_search_reports_no_matching_skills(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(skills, "_fetch_clawhub_json", fetch)
 
     assert await target._search_clawhub(uuid.uuid4(), {"query": "missing"}) == "No skills found matching 'missing'."
+
+
+class _UpstreamResponse:
+    def __init__(self, payload: JsonObject) -> None:
+        self._payload = payload
+        self.status_code = 200
+        self.headers = {"content-type": "application/json"}
+
+    def json(self) -> JsonObject:
+        return self._payload
+
+
+class _UpstreamClient:
+    def __init__(self, answer: Callable[[], Awaitable[_UpstreamResponse]]) -> None:
+        self._answer = answer
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> bool:
+        return False
+
+    async def get(self, _url: str, **_kwargs: object) -> _UpstreamResponse:
+        return await self._answer()
+
+
+async def _search_through_the_real_fetch(
+    monkeypatch: pytest.MonkeyPatch, answer: Callable[[], Awaitable[_UpstreamResponse]]
+):
+    skills = _skills()
+    _patch_tenant(monkeypatch)
+
+    async def get_key(_tenant_id: str) -> str:
+        return "key"
+
+    monkeypatch.setattr(skills, "_get_clawhub_key", get_key)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *_args, **_kwargs: _UpstreamClient(answer))
+    return await _target()._search_clawhub(uuid.uuid4(), {"query": "topic"})
+
+
+async def test_search_lists_at_most_the_capped_number_of_results_from_the_shared_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    total = skill_provider.MAX_CLAWHUB_RESULTS + 5
+
+    async def answer() -> _UpstreamResponse:
+        return _UpstreamResponse({"results": [{"slug": f"skill-{index}"} for index in range(total)]})
+
+    result = await _search_through_the_real_fetch(monkeypatch, answer)
+
+    assert result.startswith(f"Found {skill_provider.MAX_CLAWHUB_RESULTS} skill(s) matching 'topic':")
+    assert f"(`skill-{skill_provider.MAX_CLAWHUB_RESULTS - 1}`)" in result
+    assert f"(`skill-{skill_provider.MAX_CLAWHUB_RESULTS}`)" not in result
+
+
+async def test_search_reports_a_stalled_upstream_when_the_shared_deadline_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(skill_provider, "CLAWHUB_DEADLINE_SECONDS", 0.0)
+
+    async def stall() -> _UpstreamResponse:
+        await asyncio.Event().wait()
+        raise AssertionError("the deadline must end the wait")
+
+    result = await _search_through_the_real_fetch(monkeypatch, stall)
+
+    assert result == "❌ ClawHub search error: 504: ClawHub did not answer in time. Please try again."
 
 
 @pytest.mark.parametrize("source", ["../../ws-escape", ".", "..", "nested/skill", r"nested\skill"])
