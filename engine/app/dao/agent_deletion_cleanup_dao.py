@@ -1,7 +1,8 @@
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
-from app.core.json_types import uuid_from_row
+from app.core.json_types import str_from_row, uuid_from_row
 from app.db.session import connection_ctx, get_connection
 from app.records.agent_deletion_cleanup import AgentDeletionCleanupRecord
 
@@ -65,6 +66,34 @@ class AgentDeletionCleanupDAO:
                 "ELSE phase END, completed_at=CASE WHEN %(completed)s THEN now() ELSE NULL END "
                 "WHERE agent_id=%(id)s AND phase <> 'completed'",
                 {"id": agent_id, "completed": completed, "error": error},
+            )
+
+    async def expired(self, *, completed_before: datetime, limit: int) -> list[tuple[UUID, Path, Path]]:
+        """Up to `limit` completed jobs whose `completed_at` is before `completed_before`, oldest first.
+
+        Each is `(agent_id, workspace_path, archive_path)`. Jobs that are not completed are never returned. The scan
+        walks `ix_agent_deletion_cleanup_completed`, whose predicate the statement repeats.
+        """
+        async with connection_ctx() as db:
+            rows = await db.fetchall(
+                "SELECT agent_id, workspace_path, archive_path FROM agent_deletion_cleanup "
+                "WHERE phase = 'completed' AND completed_at < %(cutoff)s ORDER BY completed_at, agent_id LIMIT %(limit)s",
+                {"cutoff": completed_before, "limit": limit},
+            )
+        return [
+            (
+                uuid_from_row(row["agent_id"]),
+                Path(str_from_row(row["workspace_path"])),
+                Path(str_from_row(row["archive_path"])),
+            )
+            for row in rows
+        ]
+
+    async def forget(self, agent_id: UUID) -> None:
+        """Delete a completed job once its archive is gone; a job that is not completed stays."""
+        async with connection_ctx() as db:
+            await db.execute(
+                "DELETE FROM agent_deletion_cleanup WHERE agent_id=%(id)s AND phase = 'completed'", {"id": agent_id}
             )
 
 

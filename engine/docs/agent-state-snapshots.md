@@ -61,12 +61,14 @@ A start that rehydrates (`rehydrate=True`) restores in `AgentManager._apply_gues
 
 `host_disk_headroom.require_headroom` is the one check in front of every engine path that stages a large copy on the guest data volume. It reads the free bytes of the volume that holds the path (its nearest existing ancestor when the path is not created yet) and raises `OSError` with `ENOSPC` when they are fewer than `HOST_DISK_HEADROOM_BYTES` plus the write the caller already knows it is about to make. A floor of 0 turns it off. The disk-usage read is a replaceable function, so tests fake the disk.
 
+The two paths that copy a directory tree size it first with `host_disk_headroom.tree_bytes`: the sizes of its regular files, the bytes `copytree(..., symlinks=True)` writes. Symlinks are never followed or counted, a hard-linked file counts once per link (the copy writes each link as a file), and the walk gives up with `TimeoutError` (an `OSError`) after 120 seconds instead of returning a partial total, so a tree that cannot be measured is refused like one that does not fit.
+
 | Path | Checked | A short disk |
 | --- | --- | --- |
 | State snapshot worker | Under both locks, before the scratch directory exists (floor only: the archive's size is not known before the backup) | The pass is `FAILED` and backs off: no container runs, no directory is created, the previous snapshot stays current. |
 | Restore | After the listing, before the work directory is created and the archive downloaded (floor plus the archive's size); again before writing any held marker | `AgentStateRestoreError`, transient: nothing is placed, no `.held` marker is written and the start retries. |
-| `openclaw_update_snapshot.commit_snapshot` (the OpenClaw upgrade cutover and the container recovery snapshot) | Before the agent directory is copied (floor only), after a crashed attempt's partial copy is removed | `OSError` before anything is written, handled as any copy failure is: the cutover rolls back with `cutover_failed` and brings the original guest back, recovery answers 502 `guest_start_failed` before the pin changes. |
-| `agent_deletion_archive.publish_deletion_archive` | Before the workspace is copied into the archive's staging directory (floor only) | `OSError` before anything is written; the cleanup job stays pending with the error recorded and the source workspace is untouched. |
+| `openclaw_update_snapshot.commit_snapshot` (the OpenClaw upgrade cutover and the container recovery snapshot) | Before the agent directory is copied (floor plus the directory's measured size), after a crashed attempt's partial copy is removed | `OSError` before anything is written, handled as any copy failure is: the cutover rolls back with `cutover_failed` and brings the original guest back, recovery answers 502 `guest_start_failed` before the pin changes. |
+| `agent_deletion_archive.publish_deletion_archive` | Only when the workspace cannot be renamed into the archive because they sit on different filesystems (`EXDEV`): before it is copied into the archive's staging directory (floor plus the workspace's measured size and the frozen task history). The rename itself needs no check. | `OSError` before anything is written; the cleanup job stays pending with the error recorded and the source workspace is untouched. |
 
 The restore container extracts onto the same disk. Reported disk-full errors stay transient even with the preflight check disabled or if free space has recovered by the time the container exits. A headroom shortage also delays any refusal until the host has room again.
 
@@ -94,7 +96,7 @@ Archives contain secrets: auth profiles, client credentials, the gateway token a
 | `AGENT_STATE_SNAPSHOT_ENABLED` | `true` | Turns the worker loop and the restore on. They also need S3 storage and `WORKSPACE_MIRROR_ENABLED`. Deletion and transfer delete the prefix regardless. |
 | `AGENT_STATE_SNAPSHOT_INTERVAL_SECONDS` | `600` | Seconds to pause between scans, 60 to 86400. Does not set how often each tier backs up. |
 | `AGENT_STATE_SNAPSHOT_MAX_BYTES` | `1073741824` (1 GiB) | Largest archive published or restored, 1 MiB to 16 GiB. |
-| `HOST_DISK_HEADROOM_BYTES` | `1073741824` (1 GiB) | Free bytes to keep on the host volume before a snapshot, restore, upgrade or recovery snapshot, or deletion archive copy; the expected write is added where it is known. 0 turns the check off. |
+| `HOST_DISK_HEADROOM_BYTES` | `1073741824` (1 GiB) | Free bytes to keep on the host volume before a snapshot, restore, upgrade or recovery snapshot, or a deletion archive copy across filesystems; the expected write is added where it is known. 0 turns the check off. |
 
 ## Known limits
 

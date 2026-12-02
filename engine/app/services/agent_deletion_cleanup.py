@@ -1,16 +1,19 @@
 import shutil
+from datetime import UTC, datetime, timedelta
+from typing import Final
 from uuid import UUID
 
 from anyio import to_thread
 from pywhales import ClientNotFoundError, DockerClient
 from pywhales.exceptions import DockerException, NoSuchContainer
 
+from app.config import get_settings
 from app.core.logging import logger
 from app.dao.agent_deletion_cleanup_dao import agent_deletion_cleanup_dao as cleanup
 from app.db.errors import DbError
-from app.services.agent_deletion_archive import publish_deletion_archive
+from app.services.agent_deletion_archive import expire_deletion_archive, publish_deletion_archive
 from app.services.agent_manager import agent_manager
-from app.services.agent_setup_lock import drain_on_cancel, setup_workspace_lock
+from app.services.agent_setup_lock import WorkspaceLockTimeoutError, drain_on_cancel, setup_workspace_lock
 from app.services.agent_state_snapshot import delete_agent_snapshots
 from app.services.docker_capacity import DockerBusyError, DockerPriority, background_docker, run_docker
 from app.services.guest_identity import (
@@ -20,6 +23,9 @@ from app.services.guest_identity import (
     guest_resolutions,
     require_guest_owner,
 )
+
+# Archives one expiry pass removes at most; each removal is a whole directory tree, so a backlog drains over passes.
+ARCHIVE_EXPIRY_BATCH: Final = 20
 
 
 def _remove_remaining_writers(client: DockerClient, agent_id: UUID) -> None:
@@ -79,3 +85,37 @@ async def reconcile_deletion_cleanup() -> None:
         return
     for agent_id in pending:
         await complete_deletion_cleanup(agent_id)
+    await expire_deletion_archives()
+
+
+async def expire_deletion_archives() -> None:
+    """Remove the archives of up to `ARCHIVE_EXPIRY_BATCH` jobs completed longer ago than the retention window.
+
+    Age is the job's `completed_at`, never the archive's mtime: a renamed workspace keeps its old one. A window of 0
+    keeps every archive and reads nothing. Each archive is removed under its agent's setup lock, taken without waiting,
+    and its job is forgotten afterwards, so an interrupted removal is finished by a later pass.
+    """
+    days = get_settings().AGENT_DELETION_ARCHIVE_RETENTION_DAYS
+    if days == 0:
+        return
+    try:
+        expired = await cleanup.expired(
+            completed_before=datetime.now(UTC) - timedelta(days=days), limit=ARCHIVE_EXPIRY_BATCH
+        )
+    except (DbError, RuntimeError, OSError) as exc:
+        logger.opt(exception=exc).warning("Deleted-agent archive expiry unavailable")
+        return
+    for agent_id, workspace, archive in expired:
+        try:
+            async with setup_workspace_lock(workspace, timeout_seconds=0):
+                if not await to_thread.run_sync(expire_deletion_archive, agent_id, archive):
+                    logger.warning(
+                        "Deleted-agent archive expiry left a directory it does not own agent_id={} path={}",
+                        agent_id,
+                        archive,
+                    )
+                await cleanup.forget(agent_id)
+        except WorkspaceLockTimeoutError:
+            logger.info("Deleted-agent archive expiry skipped, the workspace lock is busy agent_id={}", agent_id)
+        except (DbError, RuntimeError, OSError) as exc:
+            logger.opt(exception=exc).warning("Deleted-agent archive expiry failed agent_id={}", agent_id)
