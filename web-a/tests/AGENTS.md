@@ -28,6 +28,7 @@ npm test
   - `admin-audit-fixtures.ts`: `ownAuditSession` with owned synthetic-window/session teardown; audit records.
   - `admission-fixtures.ts`, `agent-lifecycle-fixtures.ts`, `transfer-review-fixtures.ts`: records parsed with the production schemas.
   - `capacity-fixtures.ts`: capacity orders and overviews parsed with the production schemas; `capacity-api.test.ts` stubs `window.localStorage` to sign in for the multipart and binary paths (they use the default admin session).
+  - `poll-fixture.ts` (port of web-e's: `pageVisibility`, `pollInterval`, `focusRefetch`, `throttled`, `assertBackedOff`; `queryFn` also accepts `skipToken`) and `poll-expectations.ts` (`assertFixedPoll`: one option factory's cadence, back-off, Retry-After, hidden pause and focus resume on a stubbed API and the mocked `Date`). `grok-subscription-poll.test.ts` loads TanStack after defining `window`, because only a browser schedules refetch intervals; it drives a real observer with mock timers.
   - `roster-export-fixtures.ts`: owned session and download-document doubles for roster export.
   - `company-deletion-authorization-fixture.tsx`: browser-only React mounting fixture.
 - Ownership tests (`http-ownership`, `mutation-ownership`, `query-ownership`, `session-*`, `*-session`) pin the session contracts: a retired owner's success, failure or 401 has no effect; a current 401 clears credentials and notifies auth. Extend them when touching `src/lib/session-policy.ts`, `http.ts` or `src/hooks/session-*`.

@@ -17,6 +17,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { PasswordField } from '@/components/ui/password-field'
 import { Select } from '@/components/ui/select'
+import { grokSubscriptionStatusOptions } from '@/hooks/grok-subscription-options'
 import { useAuth, useSessionCurrent } from '@/hooks/use-auth'
 import { useSessionMutation as useMutation } from '@/hooks/use-session-mutation'
 import { useTranslation } from '@/hooks/use-translation'
@@ -24,7 +25,6 @@ import { ApiError, formatApiDetail } from '@/lib/http'
 import {
   createLlmModel,
   deleteLlmModel,
-  getGrokSubscriptionStatus,
   listLlmModels,
   listLlmProviders,
   REASONING_EFFORTS,
@@ -456,18 +456,7 @@ function GrokSubscriptionCard({
     },
   })
 
-  const status = useQuery({
-    queryKey: ['admin-grok-subscription', session?.session_id],
-    queryFn: ({ signal }) => getGrokSubscriptionStatus(session?.session_id ?? '', signal),
-    enabled: Boolean(session?.session_id),
-    refetchInterval: (query) => {
-      const current = query.state.data?.status
-      if (!current || current === 'pending') {
-        return Math.max((session?.interval ?? 5) * 1000, 2000)
-      }
-      return false
-    },
-  })
+  const status = useQuery(grokSubscriptionStatusOptions(session))
 
   useEffect(() => {
     if (!isCurrent() || status.data?.status !== 'authorized') return
@@ -476,8 +465,8 @@ function GrokSubscriptionCard({
     setSession(null)
   }, [status.data?.status, queryClient, isCurrent, t])
 
-  const pending = session && (status.data?.status ?? 'pending') === 'pending'
-  const failed = status.data && status.data.status !== 'pending' && status.data.status !== 'authorized'
+  const pending = session && !status.isError && (status.data?.status ?? 'pending') === 'pending'
+  const failed = status.isError || (status.data && status.data.status !== 'pending' && status.data.status !== 'authorized')
 
   return (
     <Card>

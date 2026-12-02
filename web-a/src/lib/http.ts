@@ -19,15 +19,27 @@ export class RequestTimeoutError extends Error {
 export class ApiError extends Error {
   readonly status: number
   readonly detail: unknown
+  /** How long a 429 or 503 asked clients to stay away, from its Retry-After header; null when it did not say. */
+  readonly retryAfterMs: number | null
 
-  constructor(status: number, detail: unknown, message?: string) {
+  constructor(status: number, detail: unknown, message?: string, retryAfterMs: number | null = null) {
     super(formatApiDetail(message) ?? formatApiDetail(detail) ?? (status >= 500
       ? 'The server is temporarily unavailable. Please try again shortly.'
       : `Request failed (${status})`))
     this.name = 'ApiError'
     this.status = status
     this.detail = detail
+    this.retryAfterMs = retryAfterMs
   }
+}
+
+// Retry-After is a count of seconds or an HTTP-date (RFC 9110); anything else is ignored.
+export function parseRetryAfter(value: string | null, now: number): number | null {
+  const text = value?.trim()
+  if (!text) return null
+  if (/^\d+$/.test(text)) return Number(text) * 1000
+  const date = /^[A-Za-z]{3}/.test(text) ? Date.parse(text) : Number.NaN
+  return Number.isNaN(date) ? null : Math.max(0, date - now)
 }
 
 export function formatApiDetail(detail: unknown): string | null {
@@ -79,6 +91,8 @@ type Transport = {
   readonly url: (path: string) => string
   /** The deadline signal for one request (default `AbortSignal.timeout`); tests inject one they abort themselves. */
   readonly deadline?: (timeoutMs: number) => AbortSignal
+  /** The clock a Retry-After date is measured against (default `Date.now`); tests inject one. */
+  readonly now?: () => number
 }
 
 export const MAX_PREVIEW_BYTES = 20 * 1024 * 1024
@@ -213,7 +227,11 @@ async function execute(
     if (!response.ok) {
       const detail = data && typeof data === 'object' && 'detail' in data ? data.detail : data
       if (response.status === 401 && owner) policy.expire(owner)
-      throw new ApiError(response.status, detail)
+      const throttled = response.status === 429 || response.status === 503
+      throw new ApiError(
+        response.status, detail, undefined,
+        throttled ? parseRetryAfter(response.headers.get('Retry-After'), (transport.now ?? Date.now)()) : null,
+      )
     }
     return data
   } catch (error) {

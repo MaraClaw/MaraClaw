@@ -139,7 +139,7 @@ export async function runBroadcastEmailCases(harness) {
     await capture(page, `email-zero-${sendEmail}`)
   })
 
-  await scenario({ name: 'status errors do not retry automatically, manual refresh recovers and stale counts disable cancellation' }, async (page, state) => {
+  await scenario({ name: 'status errors back off and keep polling, manual refresh recovers and stale counts disable cancellation' }, async (page, state) => {
     // Given
     await page.clock.install()
     state.emailHttpStatus = 503
@@ -148,7 +148,8 @@ export async function runBroadcastEmailCases(harness) {
     await capture(page, 'email-status-error')
     const requests = state.emailRequests.length
     await page.clock.fastForward(60_000)
-    assert.equal(state.emailRequests.length, requests)
+    // The retry delay is jittered and at most the 60 s ceiling, so a bound proves polling resumed
+    await expect.poll(() => state.emailRequests.length).toBeGreaterThan(requests)
     state.emailHttpStatus = 200
     // When
     await progress.getByRole('button', { name: 'Refresh email progress', exact: true }).click()
@@ -159,8 +160,9 @@ export async function runBroadcastEmailCases(harness) {
     await expect(progress.getByRole('alert')).toBeVisible()
     await metric(progress, 'Queued', 5)
     await expect(progress.getByRole('button', { name: 'Cancel queued email', exact: true })).toBeDisabled()
+    const stale = state.emailRequests.length
     await page.clock.fastForward(60_000)
-    assert.equal(state.emailRequests.length, requests + 2)
+    await expect.poll(() => state.emailRequests.length).toBeGreaterThan(stale)
     assert.equal(state.exchanges.length, 1)
     await capture(page, 'email-stale-status')
   })

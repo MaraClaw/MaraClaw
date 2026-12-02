@@ -3,11 +3,10 @@ import { useEffect, useId, useLayoutEffect, useRef } from 'react'
 
 import { ErrorToast } from '@/components/error-toast'
 import { RefreshButton } from '@/components/ui/refresh-button'
+import { broadcastJobStatusOptions } from '@/hooks/broadcast-options'
 import { useAuth, useSessionCurrent } from '@/hooks/use-auth'
 import { useTranslation } from '@/hooks/use-translation'
-import { adminSession } from '@/lib/admin-session'
-import { fetchBroadcastJobStatus, type BroadcastAcceptance, type BroadcastResult } from '@/lib/broadcast-api'
-import { runOwned } from '@/lib/session-policy'
+import type { BroadcastAcceptance, BroadcastResult } from '@/lib/broadcast-api'
 
 export function BroadcastJobProgress({ receipt, onCompleted }: {
   readonly receipt: BroadcastAcceptance
@@ -20,15 +19,7 @@ export function BroadcastJobProgress({ receipt, onCompleted }: {
   const reported = useRef(false)
   const heading = useRef<HTMLHeadingElement>(null)
   useLayoutEffect(() => { heading.current?.focus() }, [])
-  const status = useQuery({
-    queryKey: ['admin-broadcast-job', receipt.broadcast_id, owner.generation],
-    queryFn: ({ signal }) => runOwned(adminSession, owner, () => fetchBroadcastJobStatus(receipt.broadcast_id, signal)),
-    gcTime: 0,
-    retry: false,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
-    refetchInterval: (query) => query.state.status !== 'error' && query.state.data?.status !== 'completed' ? 2_000 : false,
-  })
+  const status = useQuery(broadcastJobStatusOptions(owner, receipt.broadcast_id))
   const data = status.data
 
   useEffect(() => {

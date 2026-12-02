@@ -10,6 +10,8 @@ import { admissionDetailSchema } from '../src/lib/admissions-api.ts'
 import { StaleSessionError } from '../src/lib/session-policy.ts'
 import { approvedAdmission, pendingAdmission } from './admission-fixtures.ts'
 import { createFixture } from './helpers.ts'
+import { assertFixedPoll } from './poll-expectations.ts'
+import { pollInterval } from './poll-fixture.ts'
 
 test('disabled admission list and detail observers make no requests', (t) => {
   // Given
@@ -48,10 +50,16 @@ test('review polling refetches the same cursor with query cancellation signals',
   await client.fetchQuery(options)
   await client.fetchQuery(options)
   // Then
-  assert.equal(options.refetchInterval, 30_000)
+  assert.equal(pollInterval(client, options), 30_000)
   assert.deepEqual(fetch.mock.calls.map((call) => call.arguments[0]), Array(2).fill('/api/company-admissions/review/page?status=withdrawn&limit=50&cursor=current'))
   assert.ok(fetch.mock.calls.every((call) => call.arguments[1]?.signal instanceof AbortSignal))
 })
+
+test('the review list polls every 30 s through the poll policy', (t) =>
+  assertFixedPoll(t, admissionReviewsOptions('pending', null, true), { cadence: 30_000, body: { items: [], next_cursor: null } }))
+
+test('the admission detail polls every 30 s through the poll policy', (t) =>
+  assertFixedPoll(t, admissionDetailOptions(pendingAdmission.id, true), { cadence: 30_000, body: pendingAdmission }))
 
 test('invalid admission links do not issue a detail request', (t) => {
   // Given

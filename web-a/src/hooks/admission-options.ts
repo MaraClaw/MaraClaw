@@ -5,6 +5,7 @@ import {
   type AdmissionDecision, type AdmissionDetail, type AdmissionId, type AdmissionReviewPage, type AdmissionStatus,
 } from '../lib/admissions-api.ts'
 import { ApiError } from '../lib/http.ts'
+import { polledQuery } from '../lib/poll-resume.ts'
 import { notificationKeys } from './notification-options.ts'
 
 export const admissionKeys = {
@@ -19,7 +20,7 @@ export function admissionReviewsOptions(status: AdmissionStatus, cursor: string 
     queryKey: admissionKeys.list(status, cursor),
     queryFn: ({ signal }) => fetchAdmissionReviews(status, cursor, signal),
     enabled,
-    refetchInterval: 30_000,
+    ...polledQuery(30_000),
   })
 }
 
@@ -28,7 +29,7 @@ export function admissionDetailOptions(id: AdmissionId | null, enabled: boolean)
     queryKey: admissionKeys.detail(id),
     queryFn: id ? ({ signal }) => fetchAdmissionDetail(id, signal) : skipToken,
     enabled: enabled && id !== null,
-    refetchInterval: 30_000,
+    ...polledQuery(30_000),
   })
 }
 

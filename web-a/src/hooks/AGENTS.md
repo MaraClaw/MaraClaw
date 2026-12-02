@@ -14,7 +14,8 @@ Scope: query-option factories, context providers, session ownership and consumer
 - `transfer-review-options.ts`: payment queue/detail reads and the decision mutation.
 - `capacity-options.ts`: `['admin-capacity', ...]` reads (overview, orders, order, review queue/detail, settings) and the create, evidence, cancel, decision and settings mutations.
 - `invitation-options.ts`: tenant-keyed invitation history, send and revoke.
-- `broadcast-options.ts`: broadcast email-status polling.
+- `broadcast-options.ts`: broadcast email-status and job-status polling (`broadcastJobStatusOptions(owner, id)` runs the read through `runOwned`).
+- `grok-subscription-options.ts`: the Grok sign-in status poll (`grokSubscriptionStatusOptions(session)`).
 - `resource-pressure-options.ts`: parsed-filter summary and cursor-page episode reads (`['admin-resource-pressure', ...]`, `retry: false`).
 - `organization-plan-options.ts`: the public plan catalog read (`['organization-plans']`, `retry: false`) behind the create-company form's plan summaries.
 - `clawbook-options.ts`: Clawbook post pages and per-post comment pages (infinite, cursor `null` first, no retry).
@@ -44,7 +45,7 @@ Scope: query-option factories, context providers, session ownership and consumer
 
 1. `SessionQueryProvider` (inside the lazy `SessionShell`, below `ProtectedRoute`) memoizes query scope by the auth `owner`, keys `QueryClientProvider` by `owner.generation` and runs `ownQueryClient` in an effect. Only the shell and the routes under it may use Query hooks; login, the password pages, `ProtectedRoute` and `App` stay Query-free.
    `useSessionCurrent` captures that owner for later current-session checks; retain both boundaries.
-2. Session query defaults: `staleTime: 30_000`, `retry: 1`, no window-focus refetch. Retirement cancels and clears; effect cleanup only cancels.
+2. Session query defaults: `staleTime: 30_000`, `retry: 1`, no window-focus refetch (`session-query-client.ts` stays that way; a poll resumes through `polledQuery`, invariant 15). Retirement cancels and clears; effect cleanup only cancels.
 3. `ownMutationOptions` wraps execution with `runOwned`, guards `onMutate` through `assertCurrent`, and fences success/error/settled with `isCurrent`.
 4. `adminAuditOptions` parses scope before keying `['admin-audit', parsed]`; `adminAuditPageOptions`
    strips `cursor` and keys `['admin-audit-page', scope, cursor, refresh]`. Both forward the signal and set `retry: false`.
@@ -78,6 +79,9 @@ Scope: query-option factories, context providers, session ownership and consumer
 14. `TranslationProvider` persists `en|vi` in `maraclaw-admin-language` (invalid/missing becomes `en`) and updates document `lang`.
     Vietnamese strings are a lazy chunk (`../lib/translations.ts`, imported only by `loadVietnamese()` in `../lib/i18n.ts`; other files use type-only imports). The provider renders nothing while a stored `vi` locale loads, falls back to English on a failed load (stored choice kept), and `setLocale('vi')` loads before switching. Non-React callers and tests `await loadVietnamese()` before relying on `vi` lookups.
     Typed messages and the client-owned translation boundary live in `../lib/i18n.ts`; API detail and user content stay outside that boundary.
+15. Every poll goes through `polledQuery(cadence)` (`../lib/poll-resume.ts`) spread into the options, never a bare `refetchInterval`: the cadence while healthy (a number, or `(data, error) => number | false` to stop), the 60 s jittered back-off after consecutive failures, at least the failed response's `Retry-After`, and no polling while the page is hidden (`../lib/poll-policy.ts`). The session client never refetches on focus, so `polledQuery` also supplies `refetchOnWindowFocus`: `'always'` only for a poll that was stopped while hidden or came due while hidden, `false` otherwise. A page that overrides `refetchInterval` with `false` overrides `refetchOnWindowFocus` too.
+    Cadences: notifications, admissions, organization admissions, transfer reviews and the capacity order, review queue and review detail 30 s; capacity orders 60 s; capacity overview 5 min; broadcast email status 5 s while anything is queued or claimed (or no counts yet) and broadcast job status 2 s until `completed`; both back off after an error and stop when the data says so.
+    The Grok sign-in poll (`grokSubscriptionStatusOptions`) checks at the provider's `interval` (at least 2 s, 5 s without one) while `pending`; a terminal status ends it, a 404 is not retried and ends it, and three failed checks in a row (retries wait by the policy) end it with the query in error, which the card answers with a fresh-sign-in prompt.
 
 ## Gotchas
 

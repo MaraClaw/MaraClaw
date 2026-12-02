@@ -9,6 +9,7 @@ import { ApiError } from '../src/lib/http.ts'
 import { StaleSessionError } from '../src/lib/session-policy.ts'
 import { createFixture } from './helpers.ts'
 import { approvedOrganizationAdmission, organizationAdmission } from './organization-admission-fixtures.ts'
+import { assertFixedPoll } from './poll-expectations.ts'
 
 test('disabled organization queue observers do not send requests', (t) => {
   const client = new QueryClient()
@@ -18,6 +19,9 @@ test('disabled organization queue observers do not send requests', (t) => {
   t.after(observer.subscribe(() => undefined))
   assert.equal(fetch.mock.callCount(), 0)
 })
+
+test('the organization queue polls every 30 s through the poll policy', (t) =>
+  assertFixedPoll(t, organizationAdmissionsOptions('pending', 0, true), { cadence: 30_000, body: { items: [organizationAdmission], has_more: false } }))
 
 test('organization queue caches isolate status and offset', async (t) => {
   const client = new QueryClient()

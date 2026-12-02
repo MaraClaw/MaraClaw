@@ -10,6 +10,7 @@ import { ownMutationOptions } from '../src/hooks/session-mutation.ts'
 import { notificationSchema, type AdminNotification, type NotificationPage } from '../src/lib/notifications-api.ts'
 import { StaleSessionError } from '../src/lib/session-policy.ts'
 import { createFixture } from './helpers.ts'
+import { assertFixedPoll } from './poll-expectations.ts'
 
 const first = notificationSchema.parse({
   id: '2c7ef86c-ec7e-4fe2-a9b1-3eb2c4359cf5', type: 'broadcast', title: 'First', body: '',
@@ -33,6 +34,12 @@ test('disabled notification queries make no requests behind the password-change 
   assert.equal(list.getCurrentResult().fetchStatus, 'idle')
   assert.equal(count.getCurrentResult().fetchStatus, 'idle')
 })
+
+test('the notification list polls every 30 s through the poll policy', (t) =>
+  assertFixedPoll(t, notificationsOptions(null, true), { cadence: 30_000, body: page([first]) }))
+
+test('the unread count polls every 30 s through the poll policy', (t) =>
+  assertFixedPoll(t, notificationUnreadOptions(true), { cadence: 30_000, body: { unread_count: 3 } }))
 
 test('cursor and view pages cache independently and advance only with the returned cursor', async (t) => {
   // Given

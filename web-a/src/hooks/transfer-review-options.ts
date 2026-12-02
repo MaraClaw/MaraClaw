@@ -1,6 +1,7 @@
 import { queryOptions, skipToken, type QueryClient } from '@tanstack/react-query'
 
 import { ApiError } from '../lib/http.ts'
+import { polledQuery } from '../lib/poll-resume.ts'
 import {
   decideTransferPayment, fetchTransferDetail, fetchTransferReviews,
   type TransferDecision, type TransferId, type TransferReviewPage, type TransferReviewView, type TransferSummary,
@@ -18,7 +19,7 @@ export function transferReviewsOptions(view: TransferReviewView, cursor: string 
   return queryOptions({
     queryKey: transferReviewKeys.list(view, cursor),
     queryFn: ({ signal }) => fetchTransferReviews(view, cursor, signal),
-    enabled, refetchInterval: 30_000, retry: false,
+    enabled, ...polledQuery(30_000), retry: false,
   })
 }
 
@@ -26,7 +27,7 @@ export function transferDetailOptions(id: TransferId | null, enabled: boolean) {
   return queryOptions({
     queryKey: transferReviewKeys.detail(id),
     queryFn: id ? ({ signal }) => fetchTransferDetail(id, signal) : skipToken,
-    enabled: enabled && id !== null, refetchInterval: 30_000, retry: false,
+    enabled: enabled && id !== null, ...polledQuery(30_000), retry: false,
   })
 }
 
