@@ -17,9 +17,11 @@ from app.services.sandbox.config import SandboxConfig, SandboxType
 
 # Retention settings stop at 100 years, which keeps ``now - timedelta(days=...)`` far from datetime overflow.
 MAX_RETENTION_DAYS: Final = 36500
+MIN_AGENT_DELETION_ARCHIVE_RETENTION_DAYS: Final = 7
 MIN_TRIGGER_EXECUTION_RETENTION_DAYS: Final = 7
 MIN_GATEWAY_MESSAGE_RETENTION_DAYS: Final = 7
 MIN_CHANNEL_EVENT_RECEIPT_RETENTION_DAYS: Final = 7
+MIN_PERSONAL_SEND_RETENTION_DAYS: Final = 7
 # A container stop sends SIGTERM, waits its stop timeout, then SIGKILLs. Fargate allows a stopTimeout of at most 120 s,
 # and the stop timeout must cover the uvicorn window, the cleanup budget and this margin for interpreter exit.
 FARGATE_MAX_STOP_TIMEOUT_SECONDS: Final = 120
@@ -213,6 +215,40 @@ class Settings(BaseSettings):
     # Days to keep superseded workspace_file_revisions, counted from created_at; 0 keeps them forever. The newest
     # revision of each file is never deleted.
     WORKSPACE_REVISION_RETENTION_DAYS: int = Field(default=0, ge=0, le=MAX_RETENTION_DAYS)
+    # Days to keep finished rows of the personal WhatsApp send journal (whatsapp_personal_sends), of the personal Zalo
+    # text journal (zalo_personal_sends) and of the personal Zalo media journal (zalo_personal_media_sends), each
+    # counted from finished_at; 0 keeps them forever. A pending or dispatch_started row is never deleted.
+    WHATSAPP_PERSONAL_SEND_RETENTION_DAYS: int = Field(default=0, ge=0, le=MAX_RETENTION_DAYS)
+    ZALO_PERSONAL_SEND_RETENTION_DAYS: int = Field(default=0, ge=0, le=MAX_RETENTION_DAYS)
+    ZALO_PERSONAL_MEDIA_SEND_RETENTION_DAYS: int = Field(default=0, ge=0, le=MAX_RETENTION_DAYS)
+
+    @model_validator(mode="after")
+    def validate_personal_send_retention(self) -> Settings:
+        # A journal row is what answers a replayed command id and, by message id, an assistant echo. A report delivery
+        # keeps retrying until GATEWAY_REPORT_MAX_AGE_HOURS after it was created, and the row is stamped after that,
+        # so a window longer than the report lifetime outlasts every replay; a shorter one purges the row and the
+        # retried command is sent a second time.
+        windows = {
+            "WHATSAPP_PERSONAL_SEND_RETENTION_DAYS": self.WHATSAPP_PERSONAL_SEND_RETENTION_DAYS,
+            "ZALO_PERSONAL_SEND_RETENTION_DAYS": self.ZALO_PERSONAL_SEND_RETENTION_DAYS,
+            "ZALO_PERSONAL_MEDIA_SEND_RETENTION_DAYS": self.ZALO_PERSONAL_MEDIA_SEND_RETENTION_DAYS,
+        }
+        for name, days in windows.items():
+            if days == 0:
+                continue
+            if days < MIN_PERSONAL_SEND_RETENTION_DAYS:
+                raise ValueError(
+                    f"{name} must be 0 (keep everything) or at least {MIN_PERSONAL_SEND_RETENTION_DAYS}: a shorter "
+                    "window purges a send a gateway report can still replay, which would be sent a second time, "
+                    "and the message id its echo is matched by"
+                )
+            if days * 24 <= self.GATEWAY_REPORT_MAX_AGE_HOURS:
+                raise ValueError(
+                    f"{name} must be 0 (keep everything) or longer than GATEWAY_REPORT_MAX_AGE_HOURS "
+                    f"({self.GATEWAY_REPORT_MAX_AGE_HOURS} hours): a window that ends while a gateway report can "
+                    "still retry purges a send that would be sent a second time"
+                )
+        return self
 
     # Redis
     REDIS_URL: str = "redis://localhost:6379/0"
@@ -343,22 +379,34 @@ class Settings(BaseSettings):
     # Seconds one convert_* call may take, waiting for a lane thread included. A call that outlives it returns an error;
     # its thread cannot be interrupted, so it keeps its lane slot until it ends.
     DOCUMENT_CONVERSION_TIMEOUT_SECONDS: float = Field(default=120.0, gt=0, le=3600, allow_inf_nan=False)
+    # Largest source file, in bytes, a convert_* call accepts. A larger file is refused before the call takes a lane
+    # thread, and the CSV, Markdown and HTML-to-PPTX readers stop one byte past it, so a file that grew after the check
+    # fails the same way. It limits what the engine reads; it is not a bound on the memory Chrome uses to render a page.
+    DOCUMENT_CONVERSION_MAX_INPUT_BYTES: int = Field(default=33_554_432, ge=1, le=268_435_456)
     # Chrome processes HTML-to-PDF and slide rendering may run at once, shared by both. A render that cannot get one
     # within 30 s falls back to WeasyPrint (PDF) or the DOM conversion (PPTX).
     DOCUMENT_CHROME_MAX_CONCURRENCY: int = Field(default=2, ge=1, le=16)
     # Inbound document parsing (docling). CPUs one parser child may use, parse and OCR alike: its torch/BLAS threads, its
     # scheduler affinity where the platform has one, and its CPU-time limit (cpus x the child's wall-clock budget).
     DOCUMENT_PARSER_CPUS: int = Field(default=4, ge=1, le=32)
+    # Memory the document parse workers of one engine process may hold together. One warm worker is budgeted 2 GiB (it
+    # levels off at 1.6-1.7 GiB resident, 2.2 GiB at its peak), so this divided by 2 GiB is how many documents are parsed
+    # at once: 6 gives 3. Jobs past that wait in arrival order with no time limit. The OCR child is outside this budget.
+    DOCUMENT_PARSER_MEMORY_GIB: int = Field(default=6, ge=1, le=256)
     # A PDF of at least this many pages whose every page holds text objects and nothing else (no image, rule, shading or
-    # form object) is read straight from pdfium in milliseconds, without docling's layout model: that costs about 1.3 s a
-    # page on 4 CPUs, so 20 pages already outrun the 30 s parse limit. It loses headings, columns and tables; every other
-    # PDF keeps the full docling parse. 0 turns the fast path off.
-    DOCUMENT_PARSER_PLAIN_TEXT_PDF_MIN_PAGES: int = Field(default=20, ge=0, le=10000)
-    # Directory holding the docling model weights (layout model, granite-docling). A parser child never downloads
+    # form object) is read straight from pdfium in milliseconds, without docling's layout model: that costs about 2 s a
+    # page of dense text on 4 CPUs, so 15 pages already take 34 to 48 s and 20 are cut off or killed by the 45 s budget.
+    # It loses headings, columns and tables; every other PDF keeps the full docling parse. 0 turns the fast path off.
+    DOCUMENT_PARSER_PLAIN_TEXT_PDF_MIN_PAGES: int = Field(default=10, ge=0, le=10000)
+    # Documents one warm parse worker reads before it is replaced by a new one. A worker keeps docling and its models
+    # loaded between documents, so only its first parse pays the start-up (a few seconds); it exits after 5 idle minutes.
+    # 0 starts a fresh child for every document, as before warm workers.
+    DOCUMENT_PARSER_WORKER_MAX_JOBS: int = Field(default=50, ge=0, le=10000)
+    # Directory holding the docling model weights (layout model, granite-docling v2). A parser child never downloads
     # weights: a PDF parse or an OCR run without them fails closed as unavailable. Empty means not configured.
     DOCLING_ARTIFACTS_PATH: str = ""
-    # Seconds the OCR child of one scanned PDF may run before it is killed. granite-docling takes about 15 minutes a page
-    # on 4 Linux CPUs, a blank page included.
+    # Seconds the OCR child of one scanned PDF may run before it is killed. granite-docling v2 takes about 40 seconds for a
+    # page of a few lines and 2 minutes for a dense one on 4 Linux CPUs, about 8 at its reply cap.
     DOCUMENT_OCR_TIMEOUT_SECONDS: float = Field(default=3600.0, gt=0, le=7200, allow_inf_nan=False)
 
     # Process role
@@ -472,6 +520,10 @@ class Settings(BaseSettings):
     # How many agents the workspace mirror worker mirrors at once, never two of the same organization. Each in-flight
     # agent holds one transfer buffer, so this also bounds the mirror's memory.
     WORKSPACE_MIRROR_CONCURRENCY: int = Field(default=4, ge=1, le=32)
+    # Longest time the workspace mirror worker reuses an agent's storage listing while no managed storage write moved
+    # the agent's change stamp. Writes that bypass managed storage (operator syncs, bucket restores, replication) reach
+    # the guest only once a listing is this old. 0 lists every pass.
+    WORKSPACE_MIRROR_LISTING_BACKSTOP_SECONDS: float = Field(default=3600.0, ge=0, le=86400, allow_inf_nan=False)
     # The worker that OCRs scanned PDFs one job at a time and writes the markdown sidecar later: seconds between polls of
     # an empty queue, the lease on a claimed job (renewed every 30 seconds while it runs), the claims one job gets before
     # it is marked failed (a run takes minutes to an hour on CPU and a timeout counts, so 2 means one retry), and the days
@@ -489,6 +541,23 @@ class Settings(BaseSettings):
     AGENT_STATE_SNAPSHOT_MAX_BYTES: int = Field(default=1024**3, ge=1024**2, le=16 * 1024**3)
     # Free bytes to leave on the guest data volume after staging a large copy; 0 disables the guard.
     HOST_DISK_HEADROOM_BYTES: int = Field(default=1024**3, ge=0)
+    # Days to keep a deleted agent's archive under _archived/, counted from its cleanup job's completed_at; 0 keeps them
+    # forever. Archives of cleanup jobs that are still pending are never removed.
+    AGENT_DELETION_ARCHIVE_RETENTION_DAYS: int = Field(default=0, ge=0, le=MAX_RETENTION_DAYS)
+
+    @field_validator("AGENT_DELETION_ARCHIVE_RETENTION_DAYS")
+    @classmethod
+    def validate_agent_deletion_archive_retention(cls, value: int) -> int:
+        # The archive is the only copy of a deleted agent's workspace and history; a shorter window removes it before
+        # an accidental deletion is likely to be noticed.
+        if 0 < value < MIN_AGENT_DELETION_ARCHIVE_RETENTION_DAYS:
+            raise ValueError(
+                f"AGENT_DELETION_ARCHIVE_RETENTION_DAYS must be 0 (keep forever) or at least "
+                f"{MIN_AGENT_DELETION_ARCHIVE_RETENTION_DAYS}: a shorter window removes a deleted agent's only copy "
+                f"before an accidental deletion can be restored"
+            )
+        return value
+
     # Lifetime of a guest-minted share link for one workspace file (POST /api/gateway/file-links).
     FILE_SHARE_LINK_TTL_SECONDS: int = Field(default=900, ge=60, le=86400)
     # Seconds between passes of the worker that samples each tier-governed agent's guest memory, CPU and managed

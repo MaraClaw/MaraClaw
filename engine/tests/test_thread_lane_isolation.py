@@ -8,6 +8,7 @@ from threading import Event, Semaphore
 
 import pytest
 
+from app.config import get_settings
 from app.core import metrics, thread_slots
 from app.core.thread_lanes import ThreadLane
 from app.core.thread_slots import SlotsBusyError, SlotsClosedError
@@ -71,13 +72,13 @@ def use_fake_parser(monkeypatch: pytest.MonkeyPatch, release: Event | None = Non
 
     monkeypatch.setattr(runtime, "convert_worker", echo_worker)
     monkeypatch.setattr(runtime.mp, "get_context", lambda _: Context())
+    # This fake stands in for a one-shot child; warm workers have real-process tests of their own.
+    monkeypatch.setattr(get_settings(), "DOCUMENT_PARSER_WORKER_MAX_JOBS", 0)
     return started
 
 
 def convert() -> asyncio.Task[str]:
-    return asyncio.create_task(
-        runtime.convert_document_isolated_async(b"document", "report.docx", slot_wait_seconds=30, timeout_seconds=30)
-    )
+    return asyncio.create_task(runtime.convert_document_isolated_async(b"document", "report.docx", timeout_seconds=30))
 
 
 async def test_saturated_storage_lane_leaves_parser_and_default_executor_free(
@@ -118,7 +119,7 @@ async def test_saturated_parser_leaves_storage_lane_and_default_executor_free(
     server.state.objects["doc"] = b"stored"
     release = Event()
     started = use_fake_parser(monkeypatch, release)
-    running = [convert() for _ in range(runtime.MAX_CONCURRENCY)]
+    running = [convert() for _ in range(runtime.PARSE_SLOTS)]
     try:
         for _ in running:
             assert await asyncio.to_thread(started.acquire, True, 10)
@@ -134,7 +135,7 @@ async def test_saturated_parser_leaves_storage_lane_and_default_executor_free(
         assert not waiting.done()
     finally:
         release.set()
-    assert await asyncio.wait_for(asyncio.gather(*running, waiting), 10) == ["parsed"] * (runtime.MAX_CONCURRENCY + 1)
+    assert await asyncio.wait_for(asyncio.gather(*running, waiting), 10) == ["parsed"] * (runtime.PARSE_SLOTS + 1)
 
 
 async def test_parser_never_reaches_the_default_executor(monkeypatch: pytest.MonkeyPatch):

@@ -157,6 +157,7 @@ async def test_fresh_init_and_rerun_preserve_current_schema(schema_db: DbConnect
     expected = {
         ("agents", "agent_type"): "'openclaw'::character varying",
         ("agents", "max_llm_calls_per_day"): "1000",
+        ("agent_storage_usage", "change_stamp"): "0",
         ("tools", "source"): "'builtin'::character varying",
         ("agent_tools", "source"): "'system'::character varying",
         ("chat_sessions", "source_channel"): "'web'::character varying",

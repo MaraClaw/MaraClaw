@@ -9,6 +9,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from pydantic import TypeAdapter, ValidationError
+from tests.rate_limit_fakes import install_limiter_redis
 from tests.transaction_pool_fakes import CountingPool
 from typing_extensions import TypeForm
 
@@ -422,13 +423,14 @@ async def test_clawhub_transport_projects_search_but_keeps_raw_detail(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, detail: bool
 ) -> None:
     raw = {"skill": {"displayName": "A", "provider_metadata": {"flags": [True, None]}}, "future": {"data": [1, 2]}}
+    install_limiter_redis(monkeypatch)
     monkeypatch.setattr(skills, "_get_clawhub_key", AsyncMock(return_value="secret"))
     monkeypatch.setattr(skills, "_fetch_clawhub_skill_meta", AsyncMock(return_value=(raw, "https://example.org")))
     monkeypatch.setattr(
         skills, "_fetch_clawhub_json", AsyncMock(return_value=({"results": [{"slug": "a", "extra": 1}]}, ""))
     )
 
-    response = await client.get("/api/skills/clawhub/detail/a" if detail else "/api/skills/clawhub/search?q=a")
+    response = await client.get("/api/skills/clawhub/detail/a" if detail else "/api/skills/clawhub/search?q=ab")
 
     assert response.status_code == 200
     assert response.json() == (

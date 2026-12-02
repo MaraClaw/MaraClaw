@@ -1120,13 +1120,19 @@ CREATE TABLE IF NOT EXISTS agent_deletion_cleanup (
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_deletion_cleanup_pending
 ON agent_deletion_cleanup(attempts,created_at,agent_id) WHERE phase <> 'completed'$ddl$);
+-- Serves the archive retention scan of completed jobs (AGENT_DELETION_ARCHIVE_RETENTION_DAYS); a pending job is outside it.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_deletion_cleanup_completed
+ON agent_deletion_cleanup(completed_at,agent_id) WHERE phase = 'completed'$ddl$);
 
 -- Managed S3 byte accounting (storage_runtime/AGENTS.md). No foreign keys: object accounting must survive agent,
 -- user and tenant deletion until the objects themselves are removed. The usage row is the per-agent serialization
 -- point; charged_bytes always equals the sum of GREATEST(committed_bytes, reserved_bytes) over the agent's objects.
+-- change_stamp advances in every transaction that locks the row, so it moves with every managed mutation; the workspace
+-- mirror reuses an agent's storage listing while it holds (docs/workspace-mirror.md).
 CREATE TABLE IF NOT EXISTS agent_storage_usage (
     agent_id UUID PRIMARY KEY,
     charged_bytes BIGINT NOT NULL DEFAULT 0 CHECK (charged_bytes >= 0),
+    change_stamp BIGINT NOT NULL DEFAULT 0 CHECK (change_stamp >= 0),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -1676,6 +1682,9 @@ CREATE TABLE IF NOT EXISTS whatsapp_personal_sends (
 );
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_whatsapp_personal_pending ON whatsapp_personal_sends(config_id, created_at)
     WHERE state='pending'$ddl$);
+-- Serves the retention purge of finished sends; a pending or dispatch_started row has no finished_at and is outside it.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_whatsapp_personal_sends_finished_at
+    ON whatsapp_personal_sends (finished_at) WHERE finished_at IS NOT NULL$ddl$);
 
 -- Personal Zalo reservations intentionally survive agent/config deletion until physical child reap.
 CREATE TABLE IF NOT EXISTS zalo_personal_connections (
@@ -1737,6 +1746,9 @@ CREATE TABLE IF NOT EXISTS zalo_personal_sends (
 );
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_personal_pending ON zalo_personal_sends(config_id,created_at,command_id)
     WHERE state='pending'$ddl$);
+-- Serves the retention purge of finished sends; a pending or dispatch_started row has no finished_at and is outside it.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_personal_sends_finished_at
+    ON zalo_personal_sends (finished_at) WHERE finished_at IS NOT NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_zalo_personal_sent_message ON zalo_personal_sends(account_id,message_id)
     WHERE message_id IS NOT NULL$ddl$);
 
@@ -3075,6 +3087,9 @@ CREATE TABLE IF NOT EXISTS zalo_personal_media_sends (
 );
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_personal_media_sends_pending
     ON zalo_personal_media_sends(config_id,created_at,command_id) WHERE state='pending'$ddl$);
+-- Serves the retention purge of finished sends; a pending or dispatch_started row has no finished_at and is outside it.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_personal_media_sends_finished_at
+    ON zalo_personal_media_sends (finished_at) WHERE finished_at IS NOT NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_zalo_personal_media_sends_message
     ON zalo_personal_media_sends(account_id,message_id) WHERE message_id IS NOT NULL$ddl$);
 

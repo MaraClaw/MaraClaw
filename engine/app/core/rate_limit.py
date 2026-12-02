@@ -29,6 +29,7 @@ REGISTERED_SCOPES: Final = frozenset(
         "auth:resend-verification:account",
         "auth:ticket:user",
         "organization_admission:submit",
+        "clawhub:search:user",
     }
 )
 _OTHER_SCOPE: Final = "other"

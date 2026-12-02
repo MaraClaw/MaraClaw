@@ -21741,7 +21741,7 @@
   },
   "info": {
     "title": "MaraClaw",
-    "version": "1.1.26"
+    "version": "1.1.30"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -45283,6 +45283,8 @@
             "name": "q",
             "required": true,
             "schema": {
+              "maxLength": 100,
+              "minLength": 2,
               "title": "Q",
               "type": "string"
             }
