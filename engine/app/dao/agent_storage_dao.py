@@ -1,7 +1,7 @@
 from collections.abc import Mapping, Sequence
 from uuid import UUID
 
-from app.core.json_types import int_from_row, str_from_row, uuid_from_row, uuid_from_row_opt
+from app.core.json_types import int_from_row, json_as_bool, str_from_row, uuid_from_row, uuid_from_row_opt
 from app.db.connection import DbConnection
 from app.records.agent_storage import StorageObjectRecord, StorageUsageRecord
 
@@ -17,17 +17,34 @@ class AgentStorageDAO:
         )
 
     async def lock_usage(self, db: DbConnection, agent_id: UUID) -> int:
-        """Serialize on the agent's usage row (creating it first) and return its charged bytes."""
+        """Serialize on the agent's usage row (creating it first), advance its change stamp, return its charged bytes.
+
+        Every managed storage transaction starts here, so the stamp moves in the same transaction as each mutation,
+        one that changes no byte count and a reservation that never settles included (``listing_stamp``).
+        """
         await db.execute(
             "INSERT INTO agent_storage_usage (agent_id) VALUES (%(agent)s) ON CONFLICT (agent_id) DO NOTHING",
             {"agent": agent_id},
         )
         return int_from_row(
             await db.fetchval(
-                "SELECT charged_bytes FROM agent_storage_usage WHERE agent_id = %(agent)s FOR UPDATE",
+                "UPDATE agent_storage_usage SET change_stamp = change_stamp + 1 WHERE agent_id = %(agent)s "
+                "RETURNING charged_bytes",
                 {"agent": agent_id},
             )
         )
+
+    async def listing_stamp(self, db: DbConnection, agent_id: UUID) -> int | None:
+        """The agent's change stamp (0 before its first managed write), or ``None`` while one of its managed operations
+        is unresolved: that provider request may still land after any listing, so no listing can stand for a stamp."""
+        row = await db.fetchone(
+            "SELECT COALESCE((SELECT change_stamp FROM agent_storage_usage WHERE agent_id = %(agent)s), 0) AS stamp, "
+            "EXISTS (SELECT 1 FROM agent_storage_objects WHERE agent_id = %(agent)s AND operation_id IS NOT NULL) "
+            "AS pending",
+            {"agent": agent_id},
+        )
+        values = row or {}
+        return None if json_as_bool(values.get("pending")) else int_from_row(values.get("stamp"))
 
     async def adjust_usage(self, db: DbConnection, agent_id: UUID, delta: int) -> None:
         if delta:

@@ -1,8 +1,10 @@
 """Live PostgreSQL + loopback S3 world for the workspace mirror tests (``MARACLAW_TEST_POSTGRES_DSN``)."""
 
+import asyncio
 import hashlib
 import os
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,17 +12,26 @@ from uuid import UUID
 
 import pytest
 
+from app.api import background_tasks
+from app.core import events
 from app.dao.agent_dao import agent_dao
 from app.dao.workspace_mirror_entry_dao import workspace_mirror_entry_dao
 from app.records.agent import AgentRecord
 from app.records.workspace_mirror_entry import WorkspaceMirrorEntryRecord
 from app.services import workspace_mirror
+from app.services.storage_runtime import facade
+from app.services.storage_runtime.fallback import FallbackStorageBackend
+from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.workspace_mirror import MirrorMode, ReconcileReport, reconcile_agent
+from app.services.workspace_mirror_scope import ROOT_FILES, scope_storage_prefixes
+from app.services.workspace_mirror_sides import RemoteListings
 from managed_storage_fixtures import StorageWorld
 
 SECOND_NS = 1_000_000_000
 AGED_NS = 60 * SECOND_NS
 HOUR_NS = 3600 * SECOND_NS
+FULL_LISTING = (len(scope_storage_prefixes()), len(ROOT_FILES))
+REUSED = (0, 0)
 
 
 @dataclass
@@ -63,11 +74,25 @@ class Mirror:
         await self.world.backend.write_bytes(self.key(rel), data)
 
     async def run(
-        self, mode: MirrorMode = MirrorMode.FULL, *, budget_seconds: float = workspace_mirror.PASS_BUDGET_SECONDS
+        self,
+        mode: MirrorMode = MirrorMode.FULL,
+        *,
+        budget_seconds: float = workspace_mirror.PASS_BUDGET_SECONDS,
+        listings: RemoteListings | None = None,
     ) -> ReconcileReport:
         return await reconcile_agent(
-            self.agent_id, self.agent_dir, self.world.backend, mode=mode, budget_seconds=budget_seconds
+            self.agent_id,
+            self.agent_dir,
+            self.world.backend,
+            mode=mode,
+            budget_seconds=budget_seconds,
+            listings=listings,
         )
+
+    def listing_requests(self) -> tuple[int, int]:
+        """The requests a storage listing makes, so far: LISTs under the agent's prefix and HEADs of its root files."""
+        state = self.world.s3.state
+        return state.count("LIST", self.key("")), sum(state.count("HEAD", self.key(name)) for name in ROOT_FILES)
 
     async def entries(self) -> dict[str, WorkspaceMirrorEntryRecord]:
         return await workspace_mirror_entry_dao.list_for_agent(self.agent_id)
@@ -107,3 +132,32 @@ async def mirror(quota_world: StorageWorld, tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setattr(workspace_mirror, "durable_store", lambda: quota_world.backend)
     monkeypatch.setattr(workspace_mirror, "agent_state_dir", lambda agent: tmp_path / str(agent))
     return Mirror(quota_world, agent_id, agent_dir, clock)
+
+
+@pytest.fixture
+async def member_redis(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
+    """Each test runs on its own event loop, so the route's workspace locks get a Redis client made on this one."""
+    for name in ("_redis_client", "_cache_redis_client", "_redis_lock"):
+        monkeypatch.setattr(events, name, None)
+    yield
+    await asyncio.gather(*tuple(background_tasks._tasks))
+    await events.close_redis()
+
+
+@pytest.fixture
+async def member_storage(
+    member_redis: None, mirror: Mirror, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> FallbackStorageBackend:
+    """What the member routes get from the facade in S3 mode with the mirror on: the managed primary over a local
+    fallback rooted at the agents directory (each guest directory is <root>/<agent id>), which never promotes."""
+    scenario = mirror.world.scenario
+    # The member belongs to the scenario's company, so the agent does too.
+    await scenario.db.execute(
+        "UPDATE agents SET tenant_id = %(tenant)s WHERE id = %(agent)s",
+        {"tenant": scenario.tenant_id, "agent": mirror.agent_id},
+    )
+    storage = FallbackStorageBackend(
+        primary=mirror.world.backend, fallback=LocalStorageBackend(str(tmp_path)), promote=False
+    )
+    monkeypatch.setattr(facade, "_storage_backend", storage)
+    return storage

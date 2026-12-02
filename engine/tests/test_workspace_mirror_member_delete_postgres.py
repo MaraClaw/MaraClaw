@@ -1,57 +1,21 @@
 """A member's bulk delete in S3 mode is not undone by the workspace mirror (``MARACLAW_TEST_POSTGRES_DSN``)."""
 
-import asyncio
-from collections.abc import AsyncIterator
-from pathlib import Path
-
 import pytest
 
 from agent_deletion_fixtures import deletion_scenario
-from app.api import background_tasks, files
-from app.core import events
-from app.services.storage_runtime import facade
+from app.api import files
 from app.services.storage_runtime.fallback import FallbackStorageBackend
-from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.workspace_mirror import ReconcileReport
 from app.services.workspace_mirror_plan import MASS_DELETE_MIN
 from app.services.workspace_mirror_scope import in_scope
 from managed_storage_fixtures import quota_world
-from workspace_mirror_fixtures import Mirror, mirror
+from workspace_mirror_fixtures import Mirror, member_redis, member_storage, mirror
 
-__all__ = ["deletion_scenario", "mirror", "quota_world"]
+__all__ = ["deletion_scenario", "member_redis", "member_storage", "mirror", "quota_world"]
 
 BULK = [f"workspace/bulk/b{index:02}.txt" for index in range(24)]
 SINGLES = ["workspace/single/one.txt", "workspace/single/two.txt"]
 KEPT = ["workspace/keep.txt", "memory/notes.md", "skills/s/SKILL.md"]
-
-
-@pytest.fixture
-async def member_redis(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
-    """Each test runs on its own event loop, so the route's workspace locks get a Redis client made on this one."""
-    for name in ("_redis_client", "_cache_redis_client", "_redis_lock"):
-        monkeypatch.setattr(events, name, None)
-    yield
-    await asyncio.gather(*tuple(background_tasks._tasks))
-    await events.close_redis()
-
-
-@pytest.fixture
-async def member_storage(
-    member_redis: None, mirror: Mirror, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> FallbackStorageBackend:
-    """What the member routes get from the facade in S3 mode with the mirror on: the managed primary over a local
-    fallback rooted at the agents directory (each guest directory is <root>/<agent id>), which never promotes."""
-    scenario = mirror.world.scenario
-    # The member belongs to the scenario's company, so the agent does too.
-    await scenario.db.execute(
-        "UPDATE agents SET tenant_id = %(tenant)s WHERE id = %(agent)s",
-        {"tenant": scenario.tenant_id, "agent": mirror.agent_id},
-    )
-    storage = FallbackStorageBackend(
-        primary=mirror.world.backend, fallback=LocalStorageBackend(str(tmp_path)), promote=False
-    )
-    monkeypatch.setattr(facade, "_storage_backend", storage)
-    return storage
 
 
 async def member_delete(mirror: Mirror, storage: FallbackStorageBackend, path: str, *, versioned: bool) -> None:

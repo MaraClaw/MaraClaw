@@ -13,9 +13,10 @@ from app.db.errors import DbError
 from app.records.agent import AgentRecord
 from app.services import workspace_mirror, workspace_mirror_worker as worker
 from app.services.workspace_mirror import PASS_BUDGET_SECONDS, MirrorReconcileError, ReconcileReport
+from app.services.workspace_mirror_sides import Listing, RemoteListings
 from managed_storage_fixtures import quota_world
 from worker_progress_fixtures import WorkerHTTP, worker_http
-from workspace_mirror_fixtures import HOUR_NS, Mirror, mirror
+from workspace_mirror_fixtures import FULL_LISTING, HOUR_NS, Mirror, mirror
 
 __all__ = ["deletion_scenario", "mirror", "quota_world", "worker_http"]
 
@@ -69,11 +70,11 @@ def start(
     store: object | None = object(),
     failures: dict[UUID, Exception] | None = None,
     missing: set[UUID] | None = None,
-    mirror_with: Callable[[AgentRecord], Awaitable[ReconcileReport | None]] | None = None,
+    mirror_with: Callable[[AgentRecord, RemoteListings], Awaitable[ReconcileReport | None]] | None = None,
 ) -> asyncio.Task[object]:
     """Start the worker against a scripted directory, a fake store and per-agent state directories under tmp_path."""
 
-    async def mirror(agent: AgentRecord) -> ReconcileReport | None:
+    async def mirror(agent: AgentRecord, listings: RemoteListings) -> ReconcileReport | None:
         mirrored.append(agent.id)
         if failures is not None and agent.id in failures:
             raise failures[agent.id]
@@ -175,6 +176,35 @@ async def test_a_worker_pass_beats_and_retries_a_refused_object_after_its_backof
     assert not task.done()
 
 
+async def test_worker_rounds_reuse_an_idle_agents_listing_until_a_storage_write_moves_its_stamp(
+    mirror: Mirror, monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP, sleeps: list[float], tmp_path: Path
+) -> None:
+    await mirror.put("memory/notes.md", b"notes")
+    task = start(
+        monkeypatch,
+        worker_http,
+        tmp_path,
+        Directory([await mirror.agent()]),
+        [],
+        mirror_with=workspace_mirror.mirror_agent,
+    )
+    rounds: list[tuple[int, int]] = []
+
+    for edit in (None, b"edited", None):
+        await asyncio.wait_for(worker_http.pacing.entered.get(), 10)
+        rounds.append(mirror.listing_requests())
+        if edit is not None:
+            await mirror.put("memory/notes.md", edit)
+        worker_http.pacing.release()
+    await asyncio.wait_for(worker_http.pacing.entered.get(), 10)
+    rounds.append(mirror.listing_requests())
+
+    twice = (FULL_LISTING[0] * 2, FULL_LISTING[1] * 2)
+    assert rounds == [FULL_LISTING, FULL_LISTING, twice, twice]
+    assert mirror.read("memory/notes.md") == b"edited"
+    assert not task.done()
+
+
 async def test_an_agent_without_a_local_directory_is_skipped(
     monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP, sleeps: list[float], tmp_path: Path
 ):
@@ -185,6 +215,41 @@ async def test_an_agent_without_a_local_directory_is_skipped(
     await worker_http.pacing.paused()
 
     assert mirrored == [agents[0].id, agents[2].id]
+
+
+async def test_the_loop_keeps_listings_across_rounds_and_a_round_drops_the_agents_it_did_not_page(
+    monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP, sleeps: list[float], tmp_path: Path
+):
+    # Given three agents over two pages, mirrored one at a time, each pass keeping a listing of its agent.
+    monkeypatch.setattr(get_settings(), "WORKSPACE_MIRROR_CONCURRENCY", 1)
+    agents = _agents(3)
+    first, middle, last = (agent.id for agent in agents)
+    directory = Directory(agents)
+    seen: list[tuple[UUID, set[UUID]]] = []
+    handed: list[RemoteListings] = []
+
+    async def keeping(agent: AgentRecord, listings: RemoteListings) -> ReconcileReport:
+        handed.append(listings)
+        seen.append((agent.id, set(listings.kept)))
+        listings.keep(agent.id, Listing(0, 0.0, {}))
+        return ReconcileReport()
+
+    _ = start(monkeypatch, worker_http, tmp_path, directory, [], mirror_with=keeping)
+    await worker_http.pacing.paused()
+    # When the middle agent leaves the mirrored set before the next round.
+    directory.agents = [agents[0], agents[2]]
+    await worker_http.pacing.step()
+    # Then the loop started with nothing kept and handed every pass its one map, which kept the middle agent's
+    # listing until the round that no longer paged it ended.
+    assert seen == [
+        (first, set()),
+        (middle, {first}),
+        (last, {first, middle}),
+        (first, {first, middle, last}),
+        (last, {first, middle, last}),
+    ]
+    assert all(listings is handed[0] for listings in handed)
+    assert set(handed[0].kept) == {first, last}
 
 
 @pytest.mark.parametrize(
@@ -272,7 +337,7 @@ class Held:
         self.running: int = 0
         self.peak: int = 0
 
-    async def __call__(self, agent: AgentRecord) -> ReconcileReport:
+    async def __call__(self, agent: AgentRecord, listings: RemoteListings) -> ReconcileReport:
         self.running += 1
         self.peak = max(self.peak, self.running)
         self.entered[agent.id].set()
