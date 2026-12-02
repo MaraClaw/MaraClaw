@@ -17,7 +17,7 @@ WORKDIR /app
 
 # Install by lockfile only - reproducible builds, maximizes layer cache.
 COPY package.json package-lock.json ./
-RUN npm install -g npm@12.2.2 && npm ci --no-audit --no-fund \
+RUN npm install -g npm@12.2.3 && npm ci --no-audit --no-fund \
   && npm cache clean --force
 
 # ─── Build ──────────────────────────────────────────────────────────────────
