@@ -67,17 +67,17 @@ npm test
 npm run test:e2e
 npm run build
 docker build -t maraclaw-web-a .
-docker run --rm --network maraclaw_network -p 8080:8080 maraclaw-web-a
+docker run --rm --network maraclaw_network_edge -p 8080:8080 maraclaw-web-a
 ```
 
 `contracts:generate` / `contracts:check` run `../engine/scripts/contract_codegen/generate.mjs` against `../engine/contracts/api-contract.json` into `src/lib/engine-contracts.generated.ts` (`--check` never writes).
 `npm test` = `tsc -p tsconfig.tests.json && node --test tests/*.test.ts`: Node runner over `*.test.ts` only. `npm run test:e2e` typechecks and runs the selected portable Playwright specs in `e2e/` for company validation/submission, payment alias navigation, admin access and the company runtime workspace measurement status, across phone/desktop and light/dark. It requires an already installed Chromium (optional `CHROMIUM_EXECUTABLE`); it never installs one. No npm script runs `tests/*.browser.mjs` (standalone browser QA, harnesses, fixtures); see `tests/AGENTS.md` and README browser usage.
-`../.github/workflows/frontend-ci.yml` (web-a + web-e matrix): contract check, lint, `tsc -b`, tests, build, Docker build.
+`../.github/workflows/frontend-ci.yml` (web-a + web-e matrix): contract check, lint, `tsc -b`, tests, build, Docker build, then `../.github/scripts/smoke-caddy-image.sh` boots the image and checks `/healthz` and the cache headers.
 Its separate `admin-browser` job installs Playwright Chromium/system dependencies and runs the selected admin gate, uploading failure traces/screenshots/HTML reports. The existing four-shard web-e browser job is independent.
 
 ## DEVELOPMENT AND PRODUCTION
 
 - `vite.config.ts`: dev `:5174`; `/api` proxies to `VITE_DEV_API_PROXY` or `http://127.0.0.1:8000`. This is dev-only.
-- `Dockerfile` + `docker/Caddyfile`: Node 26.14.0 build, Caddy 2.11.9 (alpine) SPA as uid 101 on `:8080`, CSP (scripts, styles and fonts from the app origin only) and `/healthz`; `/theme-init.js` and `/fonts/fonts.css` (`@early`) are served `no-cache` so browsers revalidate them; `/api/` proxies to `http://maraclaw-engine:8000` preserving `/api`. The server-wide request body limit is 2MiB with a 10s body idle timeout (`read_body_idle`); only `POST /api/capacity/orders/{uuid}/evidence` (matcher `@evidence`, same `engine_proxy` snippet) gets `request_body max_size 11MiB` and `timeouts { read_timeout 60s }` for the 10 MiB payment evidence upload. Run this container with `--network maraclaw_network`, where the engine has alias `maraclaw-engine`; start order does not matter because Caddy resolves `maraclaw-engine` per connection.
+- `Dockerfile` + `docker/Caddyfile`: Node 26.14.0 build, Caddy 2.11.9 (alpine) SPA as uid 101 on `:8080`, CSP (scripts, styles and fonts from the app origin only) and `/healthz`; `/theme-init.js` and `/fonts/fonts.css` (`@early`) are served `no-cache` so browsers revalidate them; `/api/` proxies to `http://maraclaw-engine:8000` preserving `/api`. The server-wide request body limit is 2MiB with a 10s body idle timeout (`read_body_idle`); only `POST /api/capacity/orders/{uuid}/evidence` (matcher `@evidence`, same `engine_proxy` snippet) gets `request_body max_size 11MiB` and `timeouts { read_timeout 60s }` for the 10 MiB payment evidence upload. Run this container with `--network maraclaw_network_edge` only (the network `start-from-docker.sh` creates for Caddy and the engine; guests never join it, and the engine trusts `X-Forwarded-For` only from it), where the engine has alias `maraclaw-engine`; Caddy resolves the name per connection, so it answers 502 until the engine launcher has run. The `engine_proxy` transport sets `keepalive 60s`, at least 5 s below the engine's `UVICORN_TIMEOUT_KEEP_ALIVE` (75, `engine/entrypoint.sh`).
 - `.env.example`: empty `VITE_API_BASE_URL` = same-origin; image override is `--build-arg VITE_API_BASE_URL=...`.
 - Reset emails: engine `public_base_url` must point at this admin app.

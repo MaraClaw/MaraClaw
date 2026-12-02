@@ -54,8 +54,8 @@ docker build -t maraclaw-web-a \
   --build-arg VITE_API_BASE_URL=https://api.example.com \
   .
 
-# Join the engine network (alias maraclaw-engine); start order does not matter.
-docker run --rm --network maraclaw_network -p 8080:8080 maraclaw-web-a
+# Join the edge network the engine launcher created (alias maraclaw-engine there); start the engine first.
+docker run --rm --network maraclaw_network_edge -p 8080:8080 maraclaw-web-a
 # open http://localhost:8080
 # health: http://localhost:8080/healthz
 ```
@@ -64,7 +64,7 @@ Notes:
 
 - Image runs as non-root (`caddy` user, uid 101), SPA fallback for React Router.
 - `VITE_AUTH_BYPASS` is ignored in production builds (`import.meta.env.DEV` only).
-- Caddy proxies same-origin `/api/` → `http://maraclaw-engine:8000` without stripping `/api`. Run this container on the engine's network (`--network maraclaw_network`), where the engine has alias `maraclaw-engine`. Start order no longer matters: Caddy resolves `maraclaw-engine` per connection, so requests get 502 until the engine is reachable.
+- Caddy proxies same-origin `/api/` → `http://maraclaw-engine:8000` without stripping `/api`. Run this container on the edge network only (`--network maraclaw_network_edge`, created by either launcher), where the engine has alias `maraclaw-engine`; agent guests never join it, and the engine trusts `X-Forwarded-For` only from its addresses. Caddy resolves `maraclaw-engine` per connection, so requests get 502 until the engine launcher has attached the engine there: start the engine first.
 
 ## Structure
 
