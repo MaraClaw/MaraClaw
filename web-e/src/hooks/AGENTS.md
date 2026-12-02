@@ -15,7 +15,7 @@ Scope: auth/theme/translation context lifetimes, session-fenced query adapters, 
 - `notification-options.ts`: `notificationKeys`, `notificationListOptions`, `notificationUnreadOptions` and mutation options for read, read-all, archive and restore, plus selected read/unread/archive/restore variants.
 - `openclaw-update-options.ts`: `agentUpdateKey`, `upgradeMutationKey`, `updateDetailKey`, `agentUpdateOptions`, `updateDetailOptions`, `upgradeOpenClawOptions`; per-agent and notice-detail update polling, upgrade mutation and related invalidation.
 - `agent-lifecycle-options.ts`, `agent-setup-options.ts`: lifecycle and setup keys, polling query options, optional-MCP and setup retry mutations.
-- `agent-skills-options.ts`: `installedAgentSkillsOptions`; installed skills for chat mentions.
+- `agent-skills-options.ts`: `installedAgentSkillsOptions`; installed skills for chat mentions. `clawhubSearchOptions` keys the ClawHub search on the trimmed term (two characters minimum, matching the engine's 422), forwards TanStack's `signal` so a superseded search is cancelled, and `retryClawhubSearch` keeps the shared one retry except after a 429, which surfaces at once and is never retried.
 - `onboarding-options.ts`: `assistantOnboardingOptions`; `startOnboarding`, `createAgent` (`POST /api/agents/`) and `completeOnboarding` as one scoped mutation taking the `AgentCreate` body; no synchronous start outcome.
 
 ### Workspace scope utilities and hooks
@@ -30,6 +30,7 @@ Scope: auth/theme/translation context lifetimes, session-fenced query adapters, 
 - `use-invitation-link.ts`, `use-invitation-preview.ts`, `use-joined-workspace.ts`, `use-transfer-funnel.ts`: invitation code intake, preview, joined-workspace entry and transfer quote/choice/payment state.
 - `use-chat-history.ts`, `use-chat-scroll.ts`: cursor-paged chat history, measured transcript windowing, pinned rows and scroll anchoring.
 - `use-agent-expiry.ts`, `use-agent-lifecycle.ts`, `use-agent-setup.ts`: expiry timer, lifecycle status/MCP retry and setup status/retry.
+- `use-debounced-value.ts`: `useDebouncedValue(value)` and `SEARCH_DEBOUNCE_MS` (300 ms); a string once it has held still, an empty string at once. The ClawHub search (`pages/app/agent-skills.tsx`) and the People search (`pages/app/directory.tsx`) both use it; the input always shows what was typed.
 - `use-notification-selection.ts`: selected loaded notification rows per owner/view/category.
 - `use-openclaw-update.ts`: `useOpenClawUpdate`; update query, scoped upgrade-mutation count and work gate.
 - `use-theme.ts`: `Theme`, `ResolvedTheme`, `ThemeContext`, `useTheme`; theme contract and required-provider access.

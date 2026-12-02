@@ -7,7 +7,9 @@ import { ProtectedRoute } from '@/routes/protected'
 import { openclawUpdateRoute } from '@/lib/openclaw-update-policy'
 import { retryingLazy } from '@/lib/retrying-import'
 
-const AppShell = retryingLazy(() => import('@/components/layout/app-shell').then((module) => module.AppShell))
+const AppShell = retryingLazy(() => import('@/components/layout/app-shell').then((module) => function RoutedAppShell() {
+  return <module.AppShell preloadChatRoutes={preloadAgentChatRoutes} />
+}))
 const OnboardingGate = retryingLazy(() => import('@/components/layout/onboarding-gate').then((module) => module.OnboardingGate))
 const AgentLayout = retryingLazy(() => import('@/components/layout/agent-layout').then((module) => module.AgentLayout))
 const AgentChannelsPage = retryingLazy(() => import('@/pages/app/agent-channels').then((module) => module.AgentChannelsPage))
@@ -47,6 +49,12 @@ const ResetPasswordPage = retryingLazy(() => import('@/pages/reset-password').th
 const SsoCallbackPage = retryingLazy(() => import('@/pages/sso-callback').then((module) => module.SsoCallbackPage))
 const TransferPage = retryingLazy(() => import('@/pages/transfer').then((module) => module.TransferPage))
 const VerifyEmailPage = retryingLazy(() => import('@/pages/verify-email').then((module) => module.VerifyEmailPage))
+
+// AppShell starts these on a cold link into agent chat; the routes below then render from the same pending imports.
+function preloadAgentChatRoutes() {
+  AgentLayout.preload()
+  AgentChatPage.preload()
+}
 
 export function AppRouter() {
   const { t: translate } = useTranslation()

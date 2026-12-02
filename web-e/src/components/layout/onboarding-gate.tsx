@@ -5,7 +5,7 @@ import type { ReactNode } from 'react'
 import { Navigate, Outlet, useLocation } from 'react-router-dom'
 
 import { RequestErrorToast } from '@/components/request-error-toast'
-import { getOnboardingStatus, wasOnboardingSkipped } from '@/lib/workspace-api'
+import { onboardingStatusOptions, wasOnboardingSkipped } from '@/lib/onboarding-api'
 import { agentExistenceOptions } from '@/lib/agents-query'
 import { Button } from '@/components/ui/button'
 
@@ -14,7 +14,7 @@ export function OnboardingGate({ children }: { readonly children?: ReactNode }) 
   const scope = useWorkspaceSession()
   const location = useLocation()
   const agents = useQuery(agentExistenceOptions())
-  const onboarding = useQuery({ queryKey: ['onboarding'], queryFn: getOnboardingStatus })
+  const onboarding = useQuery(onboardingStatusOptions())
 
   if (agents.isLoading || onboarding.isLoading) {
     return (

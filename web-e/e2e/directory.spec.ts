@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 
 import { dana, peoplePageRoute, prepareDirectory } from './directory-fixture'
 import { registerPeoplePaginationTests } from './directory-pagination-cases'
@@ -89,6 +89,77 @@ test('People does not render or search retired account usernames', async ({ page
   // Then
   await expect(page.getByText('Dana Woods', { exact: true })).toHaveCount(0)
   await expect(page.getByText('No people match', { exact: false })).toBeVisible()
+})
+
+const searchBox = (page: Page) => page.getByRole('searchbox', { name: 'Search directory' })
+const urlSearch = (page: Page) => page.evaluate(() => location.search)
+
+// Starts at a fixed fake time, lets the first page load on its own, then freezes time so only `runFor` fires timers.
+async function openFrozenDirectory(page: Page, path: string) {
+  await page.clock.install({ time: new Date('2030-01-01T05:00:00Z') })
+  await page.goto(path)
+  await expect(page.getByText('Dana Woods', { exact: true })).toBeVisible()
+  await page.clock.pauseAt(new Date('2030-01-01T05:00:30Z'))
+}
+
+test('typing a word waits for a pause, then asks for one People page and writes the URL once', async ({ page }) => {
+  // Given
+  const { requests, retiredRequests } = await prepareDirectory(page)
+  await openFrozenDirectory(page, '/app/directory')
+  // When the word is typed with a pause shorter than the delay in the middle
+  await searchBox(page).pressSequentially('da')
+  await page.clock.runFor(200)
+  await searchBox(page).pressSequentially('na')
+  // Then the box answers every key while the URL and the query wait
+  await expect(searchBox(page)).toHaveValue('dana')
+  await page.clock.runFor(299)
+  expect(await urlSearch(page)).toBe('')
+  expect(requests).toHaveLength(1)
+  // When the delay since the last key elapses
+  await page.clock.runFor(1)
+  await page.clock.resume()
+  // Then one page is asked for
+  await expect.poll(() => urlSearch(page)).toBe('?q=dana')
+  await expect(page.getByText('Rowan Chen', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('Dana Woods', { exact: true })).toBeVisible()
+  expect(requests.map((url) => url.searchParams.get('search'))).toEqual(['', 'dana'])
+  expect(retiredRequests).toEqual([])
+})
+
+test('clearing the box applies at once', async ({ page }) => {
+  // Given
+  const { requests } = await prepareDirectory(page)
+  await openFrozenDirectory(page, '/app/directory?q=dana')
+  await expect(page.getByText('Rowan Chen', { exact: true })).toHaveCount(0)
+  // When no timer is allowed to fire
+  await searchBox(page).clear()
+  // Then the URL already dropped the search
+  await expect.poll(() => urlSearch(page)).toBe('')
+  await page.clock.resume()
+  await expect(page.getByText('Rowan Chen', { exact: true })).toBeVisible()
+  expect(requests.map((url) => url.searchParams.get('search'))).toEqual(['dana', ''])
+})
+
+test('the box follows a URL change it did not make', async ({ page }) => {
+  // Given a search typed in the box and settled into the URL
+  const { requests } = await prepareDirectory(page)
+  await openFrozenDirectory(page, '/app/directory')
+  await searchBox(page).pressSequentially('dana')
+  await page.clock.runFor(300)
+  await page.clock.resume()
+  await expect.poll(() => urlSearch(page)).toBe('?q=dana')
+  await expect(page.getByText('Rowan Chen', { exact: true })).toHaveCount(0)
+  // When the member opens Directory again from the rail
+  await page.getByRole('link', { name: 'Directory', exact: true }).click()
+  // Then the box and the People list drop the search
+  await expect(searchBox(page)).toHaveValue('')
+  await expect(page.getByText('Rowan Chen', { exact: true })).toBeVisible()
+  // When the member goes back
+  await page.goBack()
+  // Then the earlier search returns to the box and the list
+  await expect(searchBox(page)).toHaveValue('dana')
+  await expect(page.getByText('Rowan Chen', { exact: true })).toHaveCount(0)
+  expect(new Set(requests.map((url) => url.searchParams.get('search')))).toEqual(new Set(['', 'dana']))
 })
 
 for (const width of [390, 1440]) {

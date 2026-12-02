@@ -1,5 +1,7 @@
 import { useTranslation } from '@/hooks/use-translation'
+import { useDebouncedValue } from '@/hooks/use-debounced-value'
 import { useInfiniteQuery, useWorkspaceSession } from '@/hooks/session-workspace'
+import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 
 import { RequestErrorToast } from '@/components/request-error-toast'
@@ -29,6 +31,10 @@ export function DirectoryPage() {
   const requestedTab = searchParams.get('tab')
   const tab: DirectoryTab = isDirectoryTab(requestedTab) ? requestedTab : 'people'
   const search = searchParams.get('q') ?? ''
+  // The URL stays the source of the search, so reloads and shared links keep it; the box answers every keystroke and
+  // the URL (and with it the query) follows once typing pauses. `draft` is null while the box shows the URL's value.
+  const [draft, setDraft] = useState<string | null>(null)
+  const settledDraft = useDebouncedValue(draft ?? search)
 
   function setTab(next: DirectoryTab) {
     if (!scope.isCurrent()) return
@@ -38,13 +44,14 @@ export function DirectoryPage() {
     setSearchParams(copy, { replace: true })
   }
 
-  function setSearch(value: string) {
-    if (!scope.isCurrent()) return
+  useEffect(() => {
+    if (draft === null || draft === search || settledDraft !== draft || !scope.isCurrent()) return
     const copy = new URLSearchParams(searchParams)
-    if (value) copy.set('q', value)
+    if (draft) copy.set('q', draft)
     else copy.delete('q')
     setSearchParams(copy, { replace: true })
-  }
+  }, [draft, settledDraft, search, searchParams, setSearchParams, scope])
+  if (draft !== null && draft === search) setDraft(null)
   const query = search.trim()
   const normalizedSearch = query.toLowerCase()
   const users = useInfiniteQuery<Awaited<ReturnType<typeof listOrgUsersPage>>, Error, string | null>({
@@ -74,8 +81,8 @@ export function DirectoryPage() {
               className="h-9 max-w-xs"
               placeholder={translate("Search")}
               aria-label={translate("Search directory")}
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
+              value={draft ?? search}
+              onChange={scope.effect((event) => setDraft(event.target.value))}
             />
           ) : null}
         </div>
