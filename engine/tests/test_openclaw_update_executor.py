@@ -32,7 +32,7 @@ from app.services.openclaw_update_docker import ContainerInfo
 from app.services.openclaw_update_executor import READY_PASSES, UpgradeExecutor
 from app.services.openclaw_update_snapshot import commit_snapshot, drop_snapshot, restore_snapshot, snapshot_path
 from docker_lane_fakes import BusyLane
-from host_disk_fakes import full_disk
+from host_disk_fakes import FLOOR, fake_disk
 from openclaw_update_fakes import (
     NEW_IMAGE,
     OLD_IMAGE,
@@ -201,11 +201,12 @@ async def test_new_container_start_failure_rolls_back_state_and_restarts_the_ori
     assert h.stored_agent.container_id == "old-id"
 
 
+@pytest.mark.parametrize("short_of", ["the floor", "the floor and the agent directory"])
 async def test_a_short_host_disk_fails_the_cutover_before_the_snapshot_and_brings_the_original_back(
-    h: Harness, monkeypatch: pytest.MonkeyPatch
+    h: Harness, monkeypatch: pytest.MonkeyPatch, short_of: str
 ) -> None:
-    # Given a host disk one byte short of its headroom.
-    disk = full_disk(monkeypatch)
+    # Given a host disk one byte short of its headroom, or of its headroom plus the agent directory the snapshot copies.
+    disk = fake_disk(monkeypatch, free=FLOOR - 1 if short_of == "the floor" else FLOOR + len("before") - 1)
     # When the run executes.
     await h.executor.process(h.run.id)
     # Then the snapshot failed like any copy failure: nothing was copied, the new image never started.
