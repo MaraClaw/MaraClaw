@@ -48,13 +48,12 @@ def _read(data: bytes, options: ParseOptions) -> str | None:
         if total < options.plain_text_pdf_min_pages:
             return None
         pages: list[str] = []
-        for index in range(total):
+        for index in range(min(total, options.max_pages)):
             page = document[index]
             if any(page_object.type != _PDFIUM_TEXT_OBJECT for page_object in page.get_objects(max_depth=1)):
                 return None
             text = "\n".join(page.get_textpage().get_text_range().splitlines()).strip()
             if len(text) < MIN_PAGE_CHARS:
                 return None
-            if index < options.max_pages:
-                pages.append(text)
+            pages.append(text)
     return _finish_pdf("\n\n".join(pages), False, total, options)

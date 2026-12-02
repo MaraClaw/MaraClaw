@@ -7,6 +7,7 @@ from typing import override
 
 import pytest
 
+from app.config import get_settings
 from app.core.thread_slots import ThreadSlots
 from app.services.document_parser import DocumentParseError, runtime
 from thread_lane_fixtures import forbid_shared_threads
@@ -65,6 +66,8 @@ def bind_process(monkeypatch: pytest.MonkeyPatch, process: ControlledProcess) ->
 
     monkeypatch.setattr(runtime, "_CONVERT_PERMITS", permits)
     monkeypatch.setattr(runtime.mp, "get_context", lambda _: Context())
+    # These fakes stand in for a one-shot child; warm workers have real-process tests of their own.
+    monkeypatch.setattr(get_settings(), "DOCUMENT_PARSER_WORKER_MAX_JOBS", 0)
     return permits
 
 
@@ -82,17 +85,19 @@ async def test_cancel_when_waiting_for_admission_never_starts_late_worker(
     permits = bind_process(monkeypatch, process)
     assert permits.acquire(blocking=False)
     convert = runtime.extract_xlsx_sheets_isolated_async if sheets else runtime.convert_document_isolated_async
-    task = asyncio.create_task(convert(b"document", "report.xlsx", slot_wait_seconds=0.2, timeout_seconds=0.1))
+    task = asyncio.create_task(convert(b"document", "report.xlsx", timeout_seconds=0.1))
     await asyncio.sleep(0)
+    assert permits.snapshot() == (1, 1)
     # When
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    # Then: the waiter left the queue, so the slot that frees up is nobody's
+    assert permits.snapshot() == (1, 0)
     permits.release()
-    # Then: drain the old implementation's abandoned thread before checking.
-    await asyncio.to_thread(process.started.wait, 0.3)
+    assert permits.snapshot() == (0, 0)
     assert not process.started.is_set()
-    assert permits.acquire(timeout=1)
+    assert permits.acquire(blocking=False)
     permits.release()
 
 

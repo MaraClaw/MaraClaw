@@ -1,7 +1,7 @@
 # Document OCR sidecars
 
 The inbound parse reads a PDF with RapidOCR, so an image-only PDF with legible print is parsed in the request. When the parse still finds no text (a blank page, or a scan RapidOCR cannot read) it raises `ScannedDocumentError`, and the granite-docling OCR runs as a job. Instead of making the upload wait for it
-(minutes to an hour per document on CPU), the request stores the original, queues one job, and the `worker` role writes the markdown
+(minutes per document on CPU), the request stores the original, queues one job, and the `worker` role writes the markdown
 `{stem}.md` sidecar later, next to the original. Until it exists, `read_document` reports the job's state.
 
 ## Who enqueues
@@ -52,7 +52,7 @@ Only `pending` and `running` rows have no `settled_at`. A running row holds a cl
 
 `app/services/document_ocr_worker.py` runs as the required, supervised `document_ocr` loop of the `worker` role. All of its
 state is in the row, so a restart or a crash loses nothing. One pass claims one job (`FOR UPDATE SKIP LOCKED`) and runs it;
-a pass that claimed nothing sleeps `DOCUMENT_OCR_POLL_SECONDS`. A job takes minutes to an hour on CPU (bounded by the
+a pass that claimed nothing sleeps `DOCUMENT_OCR_POLL_SECONDS`. A job takes minutes on CPU (bounded by the
 parser's `DOCUMENT_OCR_TIMEOUT_SECONDS`) and a worker process runs one job at a time, so the queue drains serially per
 process. A pass beats after it finishes, an idle one included; a job runs inside
 `loop_progress().exempt(restart_on_error=False)`, because the OCR outlives the progress budget. Database errors from the claim and the purge are retried in place with capped backoff
@@ -73,7 +73,13 @@ process. A pass beats after it finishes, an idle one included; a job runs inside
    An enterprise job takes its own organization's tier, an agent job its agent's, a system agent's included (a system
    organization has a tier too). A job with no organization to read a tier from, an agent whose row is gone or an agent
    with none, reads the Pro cap.
-   `UnsupportedDocumentError` or blank text settles `empty`.
+   `UnsupportedDocumentError` or blank text settles `empty`; so does a page of shapes and no words: granite labels each
+   shape a picture of class `other`, and the Markdown export leaves a picture's class out because it is the model's guess,
+   not text read from the page.
+   A page that reaches the model's token cap (2048) has no closing tag, so docling reads it as nothing. When no page was
+   read, the parse raises `ResourceLimitedDocumentError` (`limit="ocr_page_tokens"`), which settles `failed` as
+   `resource_limited` on the first attempt, because a retry reads the same page the same way. When other pages were read, their
+   text is written with a final note that says how many pages the OCR could not read.
 5. **Re-check.** The original is read and hashed again before the write: minutes to an hour may have passed, and a sidecar of replaced
    bytes would occupy the name the new original's job needs. A change settles `superseded`.
 6. **Write.** The markdown is written as UTF-8 `text/plain; charset=utf-8` with `create_bytes_if_absent`, trying each
@@ -89,7 +95,7 @@ process. A pass beats after it finishes, an idle one included; a job runs inside
 |---|---|---|
 | `MalformedDocumentError`, `MissingDocumentPartError` | `failed` | `malformed` |
 | `EncryptedDocumentError` | `failed` | `encrypted` |
-| `ResourceLimitedDocumentError` | `failed` | `resource_limited` |
+| `ResourceLimitedDocumentError` (a page over the OCR's token cap included) | `failed` | `resource_limited` |
 | `DocumentTooLargeError`, an original past `MAX_INPUT_BYTES` | `failed` | `too_large` |
 | other `DocumentParseError` | `failed` | `parse_failed` |
 | `DocumentParseTimeoutError`, any `TimeoutError` (the guest lock wait included) | retry | `timeout` |

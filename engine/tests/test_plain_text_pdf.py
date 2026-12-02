@@ -16,8 +16,9 @@ from app.services.document_parser import (
     MalformedDocumentError,
     convert_document,
     convert_document_isolated,
+    plain_text_pdf,
 )
-from app.services.document_parser.blank_pages import load_pdfium
+from app.services.document_parser.blank_pages import Pdfium, load_pdfium
 from app.services.document_parser.docling_adapter import _PAGES_TRUNCATED_NOTE, ParseOptions
 from app.services.document_parser.plain_text_pdf import MIN_PAGE_CHARS, plain_text_markdown
 from app.services.document_parser.service import parse_options
@@ -43,22 +44,39 @@ def _options(*, min_pages: int, max_pages: int = 200) -> ParseOptions:
     )
 
 
-def _text_pdf(pages: list[str], *, ruled: frozenset[int] = frozenset()) -> bytes:
-    """A text PDF with one line per page; a page listed in `ruled` also draws a filled rule, which is a path object."""
+def _text_pdf(pages: list[str], *, ruled: frozenset[int] = frozenset(), formed: frozenset[int] = frozenset()) -> bytes:
+    """A text PDF with one line per page. A page in `ruled` also draws a filled rule, which is a path object; a page in
+    `formed` also places a form XObject that holds nothing but a picture.
+    """
     font_id = 3 + 2 * len(pages)
+    form_id = font_id + 1
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         f"<< /Type /Pages /Kids [{' '.join(f'{3 + 2 * i} 0 R' for i in range(len(pages)))}] /Count {len(pages)} >>".encode(),
     ]
     for index, text in enumerate(pages):
         rule = " 72 650 400 2 re f" if index in ruled else ""
-        stream = f"BT /F1 24 Tf 72 700 Td ({text}) Tj ET{rule}".encode()
+        placed = " /Fm0 Do" if index in formed else ""
+        xobject = f" /XObject << /Fm0 {form_id} 0 R >>" if index in formed else ""
+        stream = f"BT /F1 24 Tf 72 700 Td ({text}) Tj ET{rule}{placed}".encode()
         objects.append(
             f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {4 + 2 * index} 0 R "
-            f"/Resources << /Font << /F1 {font_id} 0 R >> >> >>".encode()
+            f"/Resources << /Font << /F1 {font_id} 0 R >>{xobject} >> >>".encode()
         )
         objects.append(b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream")
     objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    if formed:
+        picture = b"q 20 0 0 20 0 0 cm /Im0 Do Q"
+        objects.append(
+            f"<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Resources << /XObject << /Im0 {form_id + 1} 0 R >> >> "
+            f"/Length {len(picture)} >>\nstream\n".encode()
+            + picture
+            + b"\nendstream"
+        )
+        objects.append(
+            b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+            b"/Length 1 >>\nstream\n\x00\nendstream"
+        )
     document = bytearray(b"%PDF-1.4\n")
     offsets: list[int] = []
     for number, body in enumerate(objects, 1):
@@ -128,7 +146,11 @@ def _convert_in_fresh_interpreter(pdf: bytes, tmp_path: Path, *, min_pages: int)
     )
     assert done.returncode == 0, done.stderr[-800:]
     report = json.loads(done.stdout.strip().splitlines()[-1])
-    return report["markdown"], report["loaded"]
+    assert isinstance(report, dict)
+    markdown, loaded = report["markdown"], report["loaded"]
+    assert isinstance(markdown, str)
+    assert isinstance(loaded, list)
+    return markdown, [str(module) for module in loaded]
 
 
 def test_plain_text_markdown_when_every_page_is_text_then_returns_each_page_in_order() -> None:
@@ -162,10 +184,20 @@ def test_plain_text_markdown_when_over_page_cap_then_reads_the_cap_and_ends_in_t
     assert _PAGES_TRUNCATED_NOTE.format(pages=PAGES) not in whole
 
 
+def test_plain_text_markdown_when_only_a_page_past_the_cap_is_not_text_then_the_pages_read_decide() -> None:
+    pdf = _text_pdf(MARKERS, ruled=frozenset({PAGES - 1}))
+    capped = plain_text_markdown(pdf, _options(min_pages=20, max_pages=20))
+    assert capped is not None
+    assert MARKERS[19] in capped
+    assert capped.endswith(_PAGES_TRUNCATED_NOTE.format(pages=20))
+    assert plain_text_markdown(pdf, _options(min_pages=20, max_pages=PAGES)) is None
+
+
 @pytest.mark.parametrize(
     "pdf",
     [
         pytest.param(_text_pdf(MARKERS, ruled=frozenset({13})), id="a-rule-on-one-page"),
+        pytest.param(_text_pdf(MARKERS, formed=frozenset({13})), id="a-form-holding-a-picture"),
         pytest.param(_text_pdf([*MARKERS[:-1], "x" * (MIN_PAGE_CHARS - 1)]), id="a-page-with-too-few-characters"),
         pytest.param(
             _merge((_text_pdf(MARKERS[:-1]), list(range(PAGES - 1))), (_fixture("scanned_text.pdf"), [0])),
@@ -191,6 +223,18 @@ def test_plain_text_markdown_when_a_page_is_not_only_text_then_docling_keeps_the
 )
 def test_plain_text_markdown_when_pdfium_cannot_read_the_document_then_none(data: bytes) -> None:
     assert plain_text_markdown(data, _options(min_pages=1)) is None
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_plain_text_markdown_when_the_process_is_interrupted_then_the_interrupt_is_not_swallowed(
+    monkeypatch: pytest.MonkeyPatch, interrupt: type[BaseException]
+) -> None:
+    def load_interrupted() -> Pdfium:
+        raise interrupt
+
+    monkeypatch.setattr(plain_text_pdf, "load_pdfium", load_interrupted)
+    with pytest.raises(interrupt):
+        _ = plain_text_markdown(_text_pdf(MARKERS), _options(min_pages=1))
 
 
 def test_parse_options_fills_the_fast_path_threshold_from_the_settings(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -236,11 +280,20 @@ def test_convert_to_markdown_when_the_fast_path_does_not_apply_then_docling_read
 
 
 @pytest.mark.usefixtures("docling_weights")
-def test_convert_to_markdown_when_a_page_is_a_scan_then_docling_reads_it(tmp_path: Path) -> None:
-    pdf = _merge((_text_pdf(MARKERS[:1]), [0]), (_fixture("scanned_text.pdf"), [0]))
+@pytest.mark.parametrize(
+    ("fixture", "expected"),
+    [
+        pytest.param("scanned_text.pdf", "INVOICE 4821", id="a-scan"),
+        pytest.param("table_image.pdf", "Gizmo", id="a-table-and-a-picture"),
+    ],
+)
+def test_convert_to_markdown_when_a_page_is_not_only_text_then_docling_reads_the_document(
+    tmp_path: Path, fixture: str, expected: str
+) -> None:
+    pdf = _merge((_text_pdf(MARKERS[:1]), [0]), (_fixture(fixture), [0]))
     markdown, loaded = _convert_in_fresh_interpreter(pdf, tmp_path, min_pages=2)
     assert "docling" in loaded
-    assert "INVOICE 4821" in markdown
+    assert expected in markdown
 
 
 @pytest.mark.usefixtures("docling_weights")

@@ -13,8 +13,6 @@ from app.services.document_parser.errors import (
     UnsupportedDocumentError,
 )
 from app.services.document_parser.runtime import (
-    MAX_CONCURRENCY,
-    SLOT_WAIT_SECONDS,
     TIMEOUT_SECONDS,
     convert_document_isolated,
     convert_document_isolated_async,
@@ -50,12 +48,10 @@ from app.services.document_parser.service import (
 __all__ = [
     "IMAGE_EXTENSIONS",
     "IMAGE_UPLOAD_MAX_BYTES",
-    "MAX_CONCURRENCY",
     "MAX_INPUT_BYTES",
     "MAX_OUTPUT_CHARS",
     "OFFICE_EXTENSIONS",
     "PREVIEW_MAX_CHARS",
-    "SLOT_WAIT_SECONDS",
     "TEXT_EXTENSIONS",
     "TIMEOUT_SECONDS",
     "DocumentParseError",

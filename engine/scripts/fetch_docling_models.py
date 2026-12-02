@@ -58,7 +58,7 @@ class PinnedModel:
 _TABLEFORMER_ACCURATE: Final = "model_artifacts/tableformer/accurate"
 
 # The layout model of the standard PDF pipeline, the accurate TableFormer weights it rebuilds tables with (tag v2.3.0, the
-# revision docling downloads), then granite-docling, which the OCR job worker runs.
+# revision docling downloads), then granite-docling v2 (500M), which the OCR job worker runs.
 MODELS: Final = (
     PinnedModel("docling-project/docling-layout-heron", "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8"),
     PinnedModel(
@@ -75,7 +75,7 @@ MODELS: Final = (
             ),
         ),
     ),
-    PinnedModel("ibm-granite/granite-docling-258M", "982fe3b40f2fa73c365bdb1bcacf6c81b7184bfe"),
+    PinnedModel("ibm-granite/granite-docling-v2-500m", "54ee27705cf09546fe711a6641a30fc65db52bf9"),
 )
 
 # The checkpoints `RapidOcrModel` resolves for the torch backend and the `en` language (`ch` resolves to the same four) at

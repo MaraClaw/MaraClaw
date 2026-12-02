@@ -13,7 +13,7 @@ import tomllib
 import zipfile
 from dataclasses import replace
 from pathlib import Path
-from typing import NoReturn
+from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 
@@ -41,7 +41,8 @@ from app.services.document_parser import (
     save_extracted_markdown,
 )
 from app.services.document_parser.blank_pages import BLANK_PAGE_STDDEV, page_contrasts, select_ocr_pages
-from app.services.document_parser.child_workers import WorkerRequest
+from app.services.document_parser.child_workers import WorkerRequest, _write_worker_error
+from app.services.document_parser.docling_adapter import _OCR_TIME_NOTE, _OCR_UNREAD_NOTE, _finish_ocr, _ocr_markdown
 from app.services.document_parser.errors import DocumentParseError, DocumentParseTimeoutError, DocumentTooLargeError
 from app.services.document_parser.runtime import (
     _CONVERT_PERMITS,
@@ -49,7 +50,10 @@ from app.services.document_parser.runtime import (
     _error_from_payload,
     convert_worker,
 )
-from app.services.document_parser.service import TIMEOUT_SECONDS, parse_options
+from app.services.document_parser.service import TIMEOUT_SECONDS, ocr_document, parse_options
+
+if TYPE_CHECKING:
+    from docling.datamodel.document import ConversionResult
 
 ENGINE = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "documents"
@@ -348,14 +352,9 @@ def test_convert_document_when_pdf_weights_are_missing_then_fails_closed(
         convert_document(_fixture("supported.pdf"), "supported.pdf")
 
 
-@pytest.mark.usefixtures("docling_weights")
-@pytest.mark.parametrize(
-    "missing", ["docling-project--docling-layout-heron", "docling-project--docling-models", "RapidOcr"]
-)
-def test_convert_document_when_one_weight_set_is_missing_then_fails_closed_without_a_download(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing: str
-) -> None:
-    # The layout model, TableFormer and RapidOCR each live in their own directory: link every one but the missing set.
+def _weights_without(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing: str) -> list[object]:
+    """Point the parser at the real weights minus one set and close the network; the list records connection attempts."""
+    # Each model lives in its own directory: link every one but the missing set.
     real = Path(get_settings().DOCLING_ARTIFACTS_PATH)
     assert (real / missing).is_dir()
     weights = tmp_path / "weights"
@@ -373,8 +372,30 @@ def test_convert_document_when_one_weight_set_is_missing_then_fails_closed_witho
 
     monkeypatch.setattr(socket, "getaddrinfo", refuse)
     monkeypatch.setattr(socket.socket, "connect", refuse)
+    return attempts
+
+
+@pytest.mark.usefixtures("docling_weights")
+@pytest.mark.parametrize(
+    "missing", ["docling-project--docling-layout-heron", "docling-project--docling-models", "RapidOcr"]
+)
+def test_convert_document_when_one_weight_set_is_missing_then_fails_closed_without_a_download(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing: str
+) -> None:
+    attempts = _weights_without(monkeypatch, tmp_path, missing)
     with pytest.raises(DocumentParseUnavailableError):
         convert_document(_fixture("table_image.pdf"), "table_image.pdf")
+    assert attempts == []
+
+
+@pytest.mark.usefixtures("docling_weights")
+def test_ocr_document_when_the_granite_weights_are_missing_then_fails_closed_without_a_download(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The page has text, so the run gets past the blank-page skip and as far as the model.
+    attempts = _weights_without(monkeypatch, tmp_path, "ibm-granite--granite-docling-v2-500m")
+    with pytest.raises(DocumentParseUnavailableError):
+        ocr_document(_fixture("scanned_text.pdf"), options=parse_options(max_pages=1))
     assert attempts == []
 
 
@@ -462,20 +483,10 @@ def test_convert_document_isolated_when_worker_hangs_then_times_out(monkeypatch:
         def Process(self, **_: object) -> HangingProcess:  # noqa: N802
             return HangingProcess()
 
+    monkeypatch.setattr(get_settings(), "DOCUMENT_PARSER_WORKER_MAX_JOBS", 0)
     monkeypatch.setattr("app.services.document_parser.runtime.mp.get_context", lambda _: FakeContext())
     with pytest.raises(DocumentParseTimeoutError):
         convert_document_isolated(_fixture("supported.pdf"), "supported.pdf", timeout_seconds=0.2)
-
-
-def test_convert_document_isolated_when_slots_busy_then_times_out_waiting() -> None:
-    assert _CONVERT_PERMITS.acquire(timeout=0)
-    assert _CONVERT_PERMITS.acquire(timeout=0)
-    try:
-        with pytest.raises(DocumentParseTimeoutError, match="parser slot"):
-            convert_document_isolated(b"%PDF-1.4", "a.pdf", slot_wait_seconds=0.05)
-    finally:
-        _CONVERT_PERMITS.release()
-        _CONVERT_PERMITS.release()
 
 
 def test_convert_document_isolated_when_ocr_lane_is_busy_then_the_parse_still_completes() -> None:
@@ -483,17 +494,6 @@ def test_convert_document_isolated_when_ocr_lane_is_busy_then_the_parse_still_co
     assert _OCR_PERMITS.acquire(timeout=0)
     try:
         assert "Quarterly Report" in convert_document_isolated(_fixture("supported.docx"), "supported.docx")
-    finally:
-        _OCR_PERMITS.release()
-
-
-async def test_ocr_document_isolated_async_when_ocr_lane_is_busy_then_times_out_waiting() -> None:
-    assert _OCR_PERMITS.acquire(timeout=0)
-    try:
-        with pytest.raises(DocumentParseTimeoutError, match="parser slot"):
-            await ocr_document_isolated_async(
-                _fixture("scanned_text.pdf"), "scanned_text.pdf", slot_wait_seconds=0.05, max_pages=2
-            )
     finally:
         _OCR_PERMITS.release()
 
@@ -546,6 +546,130 @@ async def test_ocr_document_isolated_async_when_encrypted_then_raises_encrypted_
         )
 
 
+@pytest.mark.usefixtures("docling_weights")
+def test_ocr_document_when_a_page_reaches_the_token_cap_then_raises_the_page_token_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The scanned page needs 37 tokens, so a cap of 8 stops real granite before the closing tag and the page comes back empty.
+    monkeypatch.setattr("app.services.document_parser.docling_adapter._OCR_MAX_NEW_TOKENS", 8)
+    with pytest.raises(ResourceLimitedDocumentError) as raised:
+        ocr_document(_fixture("scanned_text.pdf"), options=parse_options(max_pages=1))
+    assert raised.value.limit == "ocr_page_tokens"
+
+
+def _ocr_result(
+    text: str, *, failed_pages: tuple[int, ...] = (), capped_pages: tuple[int, ...] = (), timed_out: bool = False
+) -> ConversionResult:
+    """The facts docling gave for each case in a real granite run: error items, stop reasons and the document text."""
+    from docling.datamodel.base_models import (
+        ConversionStatus,
+        DoclingComponentType,
+        ErrorItem,
+        FailureCategory,
+        Page,
+        PagePredictions,
+        VlmPrediction,
+        VlmStopReason,
+    )
+    from docling.datamodel.document import ConversionResult
+    from docling_core.types.doc.document import DoclingDocument
+    from docling_core.types.doc.labels import DocItemLabel
+
+    def error(category: FailureCategory, page_no: int | None) -> ErrorItem:
+        return ErrorItem(
+            component_type=DoclingComponentType.PIPELINE,
+            module_name="VlmPipeline",
+            error_message="docling's own wording",
+            category=category,
+            page_no=page_no,
+        )
+
+    def page(page_no: int, stop_reason: VlmStopReason) -> Page:
+        return Page(page_no=page_no, predictions=PagePredictions(vlm_response=VlmPrediction(stop_reason=stop_reason)))
+
+    document = DoclingDocument(name="pages")
+    if text:
+        document.add_text(label=DocItemLabel.PARAGRAPH, text=text)
+    errors = [error(FailureCategory.INFERENCE_FAILURE, page_no) for page_no in (*failed_pages, *capped_pages)]
+    if timed_out:
+        errors.append(error(FailureCategory.TIMEOUT, None))
+    pages = [page(page_no, VlmStopReason.INFERENCE_ERROR) for page_no in failed_pages]
+    pages += [page(page_no, VlmStopReason.LENGTH) for page_no in capped_pages]
+    return ConversionResult.model_construct(
+        status=ConversionStatus.PARTIAL_SUCCESS if errors else ConversionStatus.SUCCESS,
+        errors=errors,
+        pages=pages,
+        document=document,
+    )
+
+
+@pytest.mark.parametrize(
+    ("failed", "capped", "timed_out", "error", "limit"),
+    [
+        ((), (1,), False, ResourceLimitedDocumentError, "ocr_page_tokens"),
+        ((), (1,), True, ResourceLimitedDocumentError, "ocr_page_tokens"),
+        ((), (), True, DocumentParseTimeoutError, None),
+        ((1,), (), False, MalformedDocumentError, None),
+        ((), (), False, UnsupportedDocumentError, None),
+    ],
+    ids=["token_cap", "token_cap_then_time_limit", "time_limit", "page_failure", "nothing_recognized"],
+)
+def test_finish_ocr_when_no_page_was_read_then_doclings_typed_cause_picks_the_error(
+    failed: tuple[int, ...],
+    capped: tuple[int, ...],
+    timed_out: bool,
+    error: type[DocumentParseError],
+    limit: str | None,
+) -> None:
+    result = _ocr_result("", failed_pages=failed, capped_pages=capped, timed_out=timed_out)
+    with pytest.raises(error) as raised:
+        _finish_ocr(result, 1, parse_options(max_pages=2))
+    assert getattr(raised.value, "limit", None) == limit
+
+
+@pytest.mark.parametrize(
+    ("capped", "timed_out", "notes"),
+    [
+        ((), False, []),
+        ((2, 3), False, [_OCR_UNREAD_NOTE.format(pages=2)]),
+        ((), True, [_OCR_TIME_NOTE]),
+        ((2,), True, [_OCR_UNREAD_NOTE.format(pages=1), _OCR_TIME_NOTE]),
+    ],
+    ids=["all_read", "pages_at_the_token_cap", "time_limit", "both"],
+)
+def test_finish_ocr_when_some_pages_were_read_then_the_text_stays_and_each_gap_is_noted(
+    capped: tuple[int, ...], timed_out: bool, notes: list[str]
+) -> None:
+    result = _ocr_result("INVOICE 4821", capped_pages=capped, timed_out=timed_out)
+    assert _finish_ocr(result, 1, parse_options(max_pages=3)) == "\n\n".join(["INVOICE 4821", *notes])
+
+
+def test_ocr_markdown_when_a_picture_is_classified_other_then_only_the_real_paragraph_comes_through() -> None:
+    from docling_core.types.doc.document import DoclingDocument
+    from docling_core.types.doc.items.picture.meta import (
+        PictureClassificationMetaField,
+        PictureClassificationPrediction,
+        PictureMeta,
+    )
+    from docling_core.types.doc.labels import DocItemLabel
+
+    def shape_page() -> DoclingDocument:
+        """What granite returns for a rectangle and an ellipse: pictures labeled `other`, no text item at all."""
+        document = DoclingDocument(name="shapes")
+        for _ in range(2):
+            document.add_picture().meta = PictureMeta(
+                classification=PictureClassificationMetaField(
+                    predictions=[PictureClassificationPrediction(class_name="other", confidence=1.0)]
+                )
+            )
+        return document
+
+    assert _ocr_markdown(shape_page()) == ""
+    page = shape_page()
+    page.add_text(label=DocItemLabel.PARAGRAPH, text="Other")
+    assert _ocr_markdown(page) == "Other"
+
+
 def test_page_contrasts_when_blank_and_text_pages_then_only_the_blank_one_is_under_the_threshold() -> None:
     assert page_contrasts(_fixture("scanned.pdf"), 3) == [pytest.approx(0.0)]
     assert page_contrasts(_fixture("scanned_text.pdf"), 3)[0] >= BLANK_PAGE_STDDEV
@@ -595,6 +719,14 @@ def test_error_from_payload_when_invalid_json_then_typed_parse_error() -> None:
 def test_error_from_payload_when_scanned_then_rebuilds_the_scanned_error() -> None:
     payload = json.dumps({"type": "ScannedDocumentError", "message": "needs OCR"})
     assert isinstance(_error_from_payload(payload), ScannedDocumentError)
+
+
+def test_error_from_payload_when_resource_limited_then_the_limit_survives_the_worker_boundary(tmp_path: Path) -> None:
+    err = tmp_path / "err.json"
+    _write_worker_error(str(err), ResourceLimitedDocumentError("too much text", limit="ocr_page_tokens"))
+    rebuilt = _error_from_payload(err.read_text(encoding="utf-8"))
+    assert isinstance(rebuilt, ResourceLimitedDocumentError)
+    assert rebuilt.limit == "ocr_page_tokens"
 
 
 def test_convert_worker_when_parse_fails_then_writes_typed_payload(tmp_path: Path) -> None:

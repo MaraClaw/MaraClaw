@@ -321,7 +321,7 @@ async def test_a_scan_with_no_text_settles_empty_and_writes_nothing(world: World
     [
         (MalformedDocumentError("bad"), "malformed"),
         (EncryptedDocumentError("locked"), "encrypted"),
-        (ResourceLimitedDocumentError("big", limit="pages"), "resource_limited"),
+        (ResourceLimitedDocumentError("a page holds too much text", limit="ocr_page_tokens"), "resource_limited"),
         (DocumentTooLargeError("big", size_bytes=1), "too_large"),
         (DocumentParseError("other"), "parse_failed"),
     ],
