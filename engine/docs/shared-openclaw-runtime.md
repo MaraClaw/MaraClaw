@@ -206,7 +206,8 @@ its authorization scope changes or history is cleared.
 The generated guest config sets `tools.sessions.visibility` to `"self"`, so session
 tools see only the caller's own conversation. Memory is OpenClaw's bundled Knowledge
 plugin, which the guest image selects in `plugins.slots.memory` at every gateway start;
-the engine writes no `plugins` or `memory` keys and drops the retired embedding-backed
+the engine writes no `memory` keys and no slot or Knowledge keys under `plugins` (its one `plugins` entry pins
+Skill Workshop off, see `guest-containers.md`), and drops the retired embedding-backed
 `memory.search` and `agents.defaults.memorySearch` from existing configs. Knowledge grants
 memory only to a session with a durable chat type: every MaraClaw session is a direct,
 owner-private session, so all users of one agent share that agent's single Knowledge vault.

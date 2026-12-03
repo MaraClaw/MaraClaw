@@ -8,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.config import get_settings
+from app.core.json_types import JsonObject, json_loads_value, json_object_from
 from app.core.stored_credentials import seal_credential
 from app.dao.credential_contexts import model_key_context
 from app.records.agent import AgentRecord
@@ -16,6 +17,8 @@ from app.services import agent_manager as manager_module
 from app.services.agent_manager import AgentManager, guest_model_ref
 from app.services.llm.turn import ModelBundle
 from app.services.openclaw_guest_config import GuestConfigWriteError, apply_guest_model
+from app.services.openclaw_update_floor import STATE_DB
+from openclaw_update_fakes import write_state_db
 
 
 def model(name: str, provider: str = "anthropic", key: str = "sk-test") -> LLMModelRecord:
@@ -125,6 +128,7 @@ def test_explicit_experiment_overrides_existing_guest_default(
         ("OPENCLAW_ANTHROPIC_CACHE_RETENTION", "short"),
         ("OPENCLAW_BOOTSTRAP_MAX_CHARS", 0),
         ("OPENCLAW_BOOTSTRAP_TOTAL_MAX_CHARS", -1),
+        ("OPENCLAW_GUEST_RESOURCE_PROFILE", "turbo"),
     ],
 )
 def test_experiment_settings_reject_invalid_values(setting, value):
@@ -146,12 +150,14 @@ def test_unset_experiments_keep_original_generated_json_bytes(monkeypatch):
                 "modelPolicy": {"allow": ["openai/gpt-6.2-sol"]},
             }
         },
+        "plugins": {"entries": {"skill-workshop": {"config": {"autonomous": {"mode": "off"}}}}},
+        "meta": {"migrations": {"skillWorkshopPlugin": True}},
         "gateway": {
             "mode": "local",
             "bind": "lan",
             "port": 18789,
             "auth": {"mode": "token", "token": "test-token"},
-            "controlUi": {"allowedOrigins": ["http://localhost:18789", "http://127.0.0.1:18789"]},
+            "controlUi": {"enabled": False, "allowedOrigins": ["http://localhost:18789", "http://127.0.0.1:18789"]},
         },
         "env": {"vars": {"MARACLAW_API_BASE": "http://maraclaw-engine:8000"}},
         "skills": {
@@ -162,7 +168,7 @@ def test_unset_experiments_keep_original_generated_json_bytes(monkeypatch):
             },
         },
         "tools": {
-            "deny": ["web_search", "web_fetch"],
+            "deny": ["web_search", "web_fetch", "skill_workshop"],
             "web": {"search": {"enabled": False}, "fetch": {"enabled": False}},
             "sessions": {"visibility": "self"},
             "toolSearch": {
@@ -173,6 +179,7 @@ def test_unset_experiments_keep_original_generated_json_bytes(monkeypatch):
                     {"source": "openclaw", "name": "knowledge_record"},
                 ]
             },
+            "codeMode": False,
         },
     }
     assert json.dumps(actual, indent=2).encode() == json.dumps(expected, indent=2).encode()
@@ -238,6 +245,81 @@ def test_alternating_selected_slots_write_the_config_once(
     openclaw_writes = [call for call in writes.call_args_list if call.args[0] == path]
     assert len(openclaw_writes) == 1
     assert '"primary": "anthropic/opus"' in path.read_text(encoding="utf-8")
+
+
+RESOURCE_PROFILE = "OPENCLAW_GUEST_RESOURCE_PROFILE"
+
+
+def generated_gateway(manager: AgentManager) -> JsonObject:
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    gateway = manager._generate_openclaw_config(agent, None, gateway_token="test-token")["gateway"]
+    assert isinstance(gateway, dict)
+    return gateway
+
+
+def written_gateway(path: Path) -> JsonObject:
+    return json_object_from(json_object_from(json_loads_value(path.read_text(encoding="utf-8")))["gateway"])
+
+
+def test_an_unset_resource_profile_writes_no_key_even_for_current_state(manager: AgentManager, tmp_path: Path) -> None:
+    write_state_db(tmp_path, "2026.12.1")
+    assert "resources" not in generated_gateway(manager)
+
+
+@pytest.mark.parametrize(
+    ("written_by", "resources"),
+    [("2026.12.1", {"profile": "lean"}), ("2026.12.2", {"profile": "lean"}), ("2026.11.13", None), (None, None)],
+    ids=["the floor itself", "newer", "older", "no state database"],
+)
+def test_the_resource_profile_is_written_only_for_state_last_opened_by_12_1_or_newer(
+    manager: AgentManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    written_by: str | None,
+    resources: JsonObject | None,
+) -> None:
+    monkeypatch.setattr(manager_module.settings, RESOURCE_PROFILE, "lean")
+    if written_by is not None:
+        write_state_db(tmp_path, written_by)
+    assert generated_gateway(manager).get("resources") == resources
+
+
+def test_the_resource_profile_is_omitted_when_the_state_database_is_unreadable(
+    manager: AgentManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, RESOURCE_PROFILE, "lean")
+    (tmp_path / STATE_DB).parent.mkdir(parents=True)
+    (tmp_path / STATE_DB).write_bytes(b"not a sqlite database" * 100)
+    assert "resources" not in generated_gateway(manager)
+
+
+def test_changing_the_resource_profile_setting_rewrites_the_written_config(
+    manager: AgentManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    write_state_db(tmp_path, "2026.12.1")
+    path = manager.write_guest_config(agent, primary=None)
+    assert path is not None
+    assert "resources" not in written_gateway(path)
+    for profile in ("standard", "lean"):
+        monkeypatch.setattr(manager_module.settings, RESOURCE_PROFILE, profile)
+        assert manager.write_guest_config(agent, primary=None) == path
+        assert written_gateway(path)["resources"] == {"profile": profile}
+
+
+def test_state_that_reaches_12_1_gets_the_profile_at_the_next_write(
+    manager: AgentManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, RESOURCE_PROFILE, "lean")
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    write_state_db(tmp_path, "2026.11.13")
+    path = manager.write_guest_config(agent, primary=None)
+    assert path is not None
+    assert "resources" not in written_gateway(path)
+    (tmp_path / STATE_DB).unlink()
+    write_state_db(tmp_path, "2026.12.1")
+    assert manager.write_guest_config(agent, primary=None) == path
+    assert written_gateway(path)["resources"] == {"profile": "lean"}
 
 
 @pytest.mark.parametrize(

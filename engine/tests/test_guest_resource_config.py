@@ -18,7 +18,7 @@ from app.services import agent_manager as module
 from app.services.agent_manager import AgentManager, guest_container_name
 from app.services.guest_admission import GuestStartPreflightError
 from app.services.guest_resource_config import preserve_guest_resources
-from test_agent_manager_openclaw_config import RecordingDockerClient
+from test_agent_manager_openclaw_config import SKILL_WORKSHOP_PINNED, RecordingDockerClient
 
 type Writer = Literal["refresh", "recreate"]
 
@@ -171,7 +171,7 @@ async def test_platform_config_wins_over_stale_guest_settings(guest: Guest, writ
     assert stored["skills"] == generated["skills"]
     assert stored["plugins"] == {
         "slots": {"memory": "knowledge"},
-        "entries": {"custom": {"enabled": True}},
+        "entries": {"custom": {"enabled": True}, "skill-workshop": SKILL_WORKSHOP_PINNED},
     }
 
 
@@ -387,8 +387,67 @@ async def test_knowledge_memory_and_custom_data_survive_config_rewrites(
     # Then
     stored = json_loads_object(guest.path.read_text(encoding="utf-8"))
     assert "memory" not in stored
-    assert stored.get("plugins") == (previous_plugins if config_exists else None)
+    pinned: JsonObject = {"skill-workshop": SKILL_WORKSHOP_PINNED}
+    expected_plugins: JsonObject = (
+        {**previous_plugins, "entries": {**json_object_from(previous_plugins["entries"]), **pinned}}
+        if config_exists
+        else {"entries": pinned}
+    )
+    assert stored.get("plugins") == expected_plugins
     assert {relative: (guest.path.parent / relative).read_bytes() for relative in saved} == saved
+
+
+# Plugin keys of a real 2026.12.1 guest's openclaw.json after the guest image selected Knowledge. The allow and deny
+# membership follows the selection rules in the guest image's docker/openclaw/AGENTS.md; the capture has neither.
+KNOWLEDGE_SELECTION: JsonObject = {
+    "slots": {"memory": "knowledge"},
+    "allow": ["custom", "knowledge", "knowledge-guard"],
+    "deny": ["blocked"],
+    "load": {"paths": ["/opt/openclaw/plugins/knowledge-guard.mjs"]},
+}
+KNOWLEDGE_ENTRIES: JsonObject = {
+    "knowledge": {
+        "enabled": True,
+        "config": {
+            "operatorRead": True,
+            "writesEnabled": True,
+            "stores": {"personal": {"label": "Personal", "agents": ["main", "research"]}},
+            "maintenance": {"enabled": True, "schedule": "30 3 * * *"},
+        },
+    },
+    "knowledge-guard": {"enabled": True, "hooks": {"allowConversationAccess": True}},
+}
+GUEST_LEARNING_ON: JsonObject = {"enabled": True, "config": {"autonomous": {"mode": "auto"}, "maxSkillBytes": 1024}}
+
+
+@pytest.mark.parametrize("writer", ["refresh", "recreate"])
+@pytest.mark.parametrize(
+    "guest_workshop", [pytest.param(None, id="absent"), pytest.param(GUEST_LEARNING_ON, id="guest-auto")]
+)
+async def test_skill_workshop_is_pinned_off_beside_the_knowledge_selection(
+    guest: Guest, writer: Writer, guest_workshop: JsonObject | None
+) -> None:
+    # Given
+    entries = dict(KNOWLEDGE_ENTRIES)
+    if guest_workshop is not None:
+        entries["skill-workshop"] = guest_workshop
+    guest.path.write_text(
+        json.dumps(
+            {"plugins": {**KNOWLEDGE_SELECTION, "entries": entries}, "meta": {"lastTouchedVersion": "2026.12.1"}}
+        ),
+        encoding="utf-8",
+    )
+
+    # When
+    await rewrite(guest, writer)
+
+    # Then
+    stored = json_loads_object(guest.path.read_text(encoding="utf-8"))
+    assert stored["plugins"] == {
+        **KNOWLEDGE_SELECTION,
+        "entries": {**KNOWLEDGE_ENTRIES, "skill-workshop": SKILL_WORKSHOP_PINNED},
+    }
+    assert stored["meta"] == {"lastTouchedVersion": "2026.12.1", "migrations": {"skillWorkshopPlugin": True}}
 
 
 @pytest.mark.parametrize("writer", ["refresh", "recreate"])

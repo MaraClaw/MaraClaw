@@ -67,6 +67,7 @@ from app.services.openclaw_gateway_config import (
     guest_engine_base_url,
     prepare_native_gateway_files,
 )
+from app.services.service_contracts import GatewayResourceProfile
 from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.tavily_runtime import tavily_default_skill_folder_names
 
@@ -96,6 +97,9 @@ OPENAI_OAUTH_PROFILE_ID = "openai:default"
 _LEGACY_AUTH_PROFILES_PATH = Path("agents/main/agent/auth-profiles.json")
 _LEGACY_OAUTH_PATH = Path("credentials/oauth.json")
 _guest_config_fingerprints: dict[str, str] = {}
+# OpenClaw 2026.11.x rejects `gateway.resources`, and a rollback start rewrites the generated config from the state it
+# restored, so the key is written only while the state was last opened by this version or a newer one.
+_RESOURCES_PROFILE_MIN_STATE_VERSION = (2026, 12, 1)
 
 
 def guest_provider_id(provider: str) -> str:
@@ -377,6 +381,8 @@ class AgentManager:
         db_uri = (agent_dir / "state" / "openclaw.sqlite").absolute().as_uri()
         try:
             with closing(sqlite3.connect(f"{db_uri}?mode=ro", uri=True)) as conn:
+                _ = conn.execute("PRAGMA query_only=ON")
+                _ = conn.execute("PRAGMA trusted_schema=OFF")
                 cursor = conn.execute(
                     "SELECT value_json FROM config_machine_state WHERE state_key = 'authProfiles.store'"
                 )
@@ -436,11 +442,23 @@ class AgentManager:
         if wrote_legacy or wrote_store:
             logger.info("[OpenClaw] wrote OAuth profiles for guest {}", agent_dir.name)
 
+    def _resources_profile(self, agent_id: uuid.UUID) -> GatewayResourceProfile | None:
+        """The configured gateway resource profile when OpenClaw 2026.12.1 or newer last opened the agent's state."""
+        profile = settings.OPENCLAW_GUEST_RESOURCE_PROFILE
+        if profile is None:
+            return None
+        # openclaw_update_floor imports this module through its snapshot imports, so it loads at call time.
+        from app.services.openclaw_update_floor import state_version
+
+        written_by = state_version(self._agent_dir(agent_id))
+        return profile if written_by is not None and written_by >= _RESOURCES_PROFILE_MIN_STATE_VERSION else None
+
     def _guest_config_fingerprint(
         self,
         *,
         primary: LLMModelRecord | None,
         fallback: LLMModelRecord | None,
+        resources_profile: GatewayResourceProfile | None = None,
     ) -> str:
         parts: list[str] = ["native-gateway-rpc-v3"]
         for row in (primary, fallback):
@@ -459,6 +477,7 @@ class AgentManager:
                 settings.OPENCLAW_ANTHROPIC_CACHE_RETENTION,
                 settings.OPENCLAW_BOOTSTRAP_MAX_CHARS,
                 settings.OPENCLAW_BOOTSTRAP_TOTAL_MAX_CHARS,
+                resources_profile,
             )
         )
         return "|".join(parts)
@@ -480,7 +499,9 @@ class AgentManager:
         if not agent_dir.exists():
             logger.info("[OpenClaw] skip guest config write; dir missing for {}", agent.id)
             return None
-        fingerprint = self._guest_config_fingerprint(primary=primary, fallback=fallback)
+        fingerprint = self._guest_config_fingerprint(
+            primary=primary, fallback=fallback, resources_profile=self._resources_profile(agent.id)
+        )
         path = agent_dir / "openclaw.json"
         with GUEST_CONFIG_SCOPES.hold(agent.id):
             if path.is_file() and _guest_config_fingerprints.get(str(agent.id)) == fingerprint:
@@ -544,12 +565,20 @@ class AgentManager:
             defaults["bootstrapTotalMaxChars"] = settings.OPENCLAW_BOOTSTRAP_TOTAL_MAX_CHARS
         if aliases:
             defaults["models"] = aliases
-        # The guest image selects and enables the Knowledge memory plugin; the engine leaves `plugins` and `memory` alone.
-        config: JsonObject = {"agents": {"defaults": defaults}}
+        # The guest image selects and enables the Knowledge memory plugin, so the engine leaves `memory` and the rest of
+        # `plugins` alone. It pins one entry: Skill Workshop learns skills from conversation iterations and a learned
+        # skill belongs to the agent, so on a shared agent a skill learned from one user's private conversation would be
+        # visible to every user. OpenClaw ignores the entry unless the config carries the `skillWorkshopPlugin`
+        # migration marker, so the two keys go together.
+        config: JsonObject = {
+            "agents": {"defaults": defaults},
+            "plugins": {"entries": {"skill-workshop": {"config": {"autonomous": {"mode": "off"}}}}},
+            "meta": {"migrations": {"skillWorkshopPlugin": True}},
+        }
         if gateway_token is None:
             agent_dir = self._agent_dir(agent.id)
             gateway_token = ensure_gateway_token(agent_dir) if agent_dir.exists() else secrets.token_urlsafe(24)
-        config.update(gateway_config_block(gateway_token))
+        config.update(gateway_config_block(gateway_token, self._resources_profile(agent.id)))
 
         env = self._collect_provider_env(model, fallback)
         env["MARACLAW_API_BASE"] = guest_engine_base_url()
@@ -578,8 +607,10 @@ class AgentManager:
         }
         # OpenClaw enables native web_search and web_fetch unless they are explicitly denied. Agents reach the web
         # through the Tavily skills, which call the engine's Tavily proxy, and hand deep_research the pages as documents.
+        # skill_workshop is denied for the reason given with the plugin pin above: autonomous mode `off` still leaves its
+        # in-turn tool callable, and the skill it writes is loaded by every user of the agent.
         config["tools"] = {
-            "deny": ["web_search", "web_fetch"],
+            "deny": ["web_search", "web_fetch", "skill_workshop"],
             "web": {
                 "search": {
                     "enabled": False,
@@ -598,6 +629,9 @@ class AgentManager:
                     for name in ("knowledge_remember", "knowledge_grep", "knowledge_lookup", "knowledge_record")
                 ]
             },
+            # Code Mode defaults to auto for models whose catalog entry prefers it and ignores `toolSearch.exclude`, which
+            # would hide those Knowledge tools again; the Tavily skills also assume Tool Search plus `exec`.
+            "codeMode": False,
         }
 
         return config
@@ -879,6 +913,7 @@ class AgentManager:
             _guest_config_fingerprints[str(agent.id)] = self._guest_config_fingerprint(
                 primary=models.primary,
                 fallback=models.fallback,
+                resources_profile=self._resources_profile(agent.id),
             )
         self._ensure_openclaw_workspace_layout(agent_dir)
         gateway_token = ensure_gateway_token(agent_dir)

@@ -46,6 +46,7 @@ _PLATFORM_PATHS: Final[tuple[tuple[str, ...], ...]] = (
     ("tools",),
     ("hooks",),
     ("memory", "search"),
+    ("meta", "migrations", "skillWorkshopPlugin"),
     ("plugins", "enabled"),
     ("agents", "defaults", "workspace"),
     ("agents", "defaults", "model"),

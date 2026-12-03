@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from app.config import get_settings
 from app.core.json_types import JsonObject
-from app.services.service_contracts import OpenClawGateway
+from app.services.service_contracts import GatewayResourceProfile, OpenClawGateway
 
 _ADAPTER = Path(__file__).resolve().parents[2] / "connectors" / "openclaw-dispatcher" / "gateway-rpc.mjs"
 _LEGACY_BOOTSTRAP = b"""# Bootstrap
@@ -91,23 +91,32 @@ def ensure_gateway_token(agent_dir: Path) -> str:
         os.close(directory)
 
 
-def gateway_config_block(gateway_token: str) -> JsonObject:
+def gateway_config_block(gateway_token: str, resources_profile: GatewayResourceProfile | None = None) -> JsonObject:
+    # The Control UI is off: nothing in the platform uses the dashboard (readiness is /readyz, turns use the WebSocket)
+    # and `enabled` hot-applies. The origins stay: without them OpenClaw seeds them at every startup, UI on or off.
     gateway: OpenClawGateway = {
         "mode": "local",
         "bind": "lan",
         "port": 18789,
         "auth": {"mode": "token", "token": gateway_token},
-        "controlUi": {"allowedOrigins": ["http://localhost:18789", "http://127.0.0.1:18789"]},
+        "controlUi": {"enabled": False, "allowedOrigins": ["http://localhost:18789", "http://127.0.0.1:18789"]},
     }
-    return {
-        "gateway": {
-            "mode": gateway["mode"],
-            "bind": gateway["bind"],
-            "port": gateway["port"],
-            "auth": {**gateway["auth"]},
-            "controlUi": {"allowedOrigins": [*gateway["controlUi"]["allowedOrigins"]]},
-        }
+    if resources_profile is not None:
+        gateway["resources"] = {"profile": resources_profile}
+    block: JsonObject = {
+        "mode": gateway["mode"],
+        "bind": gateway["bind"],
+        "port": gateway["port"],
+        "auth": {**gateway["auth"]},
+        "controlUi": {
+            "enabled": gateway["controlUi"]["enabled"],
+            "allowedOrigins": [*gateway["controlUi"]["allowedOrigins"]],
+        },
     }
+    resources = gateway.get("resources")
+    if resources is not None:
+        block["resources"] = {"profile": resources["profile"]}
+    return {"gateway": block}
 
 
 def _retire_workspace(directory: int) -> None:

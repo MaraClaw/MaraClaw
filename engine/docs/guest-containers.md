@@ -308,6 +308,27 @@ replacement. Docker's `unless-stopped` restarts do not pass through the engine, 
 they neither reapply limits nor run admission. Compare the inspected and target limits
 with `expected_limits` and `limits_drift` in the [metrics](#reconciliation-and-safe-observations).
 
+### Gateway Resource Profile
+
+OpenClaw 2026.12.1 sizes its Gateway from the smallest memory limit it can see: `gateway.resources.profile`
+defaults to `auto`, which means `lean` below 8 GiB and `standard` above. Every guest limit above (2, 3 and 5 GiB) is
+below that line, so guests already run the lean profile with a memory budget of 85% of their limit (1740.8, 2611.2 and
+4352.0 MiB). In disposable 2 GiB guests lean started Knowledge storage on first use (the first `knowledge_*` call was
+about 0.4 s slower than under `standard`), shared one worker host, and held about 140 to 200 MiB less total process
+memory after the same four turns. The Photon image sets `MALLOC_ARENA_MAX=2`, as OpenClaw's own image does.
+
+The engine writes no `gateway.resources` key by default. `OPENCLAW_GUEST_RESOURCE_PROFILE` (`auto`, `standard` or
+`lean`, unset by default) writes `gateway.resources.profile`, but only for an agent whose state OpenClaw 2026.12.1 or
+newer last opened ([`state_version`](../app/services/openclaw_update_floor.py)). OpenClaw 2026.11.x refuses the key
+(`gateway: Unrecognized key: "resources"`, exit 78, restart loop) and a cutover rollback rewrites the generated config
+for the old image, so an older or unreadable state gets no key. Set `lean` to pin today's behaviour or `standard` to opt
+a fleet out; leave it unset to accept `auto`. The engine does not set `memoryBudgetMiB`.
+
+A running guest does not pick the value up. Existing guests receive the key at their next config write, as with the
+other generated keys, but the Gateway then logs `config change requires gateway restart`, waits for in-flight turns,
+fails its restart preflight (`gateway restart preparation failed`) and keeps its current profile while staying up. The
+value applies at the next guest start or replacement.
+
 ### Docker CLI And Image Pull Deadlines
 
 The [settings](../app/config.py) define two deadlines:
@@ -596,26 +617,61 @@ Platform admins read them through the three
 
 New and replacement guests publish their gateway port on host `127.0.0.1`
 only. Inside the Docker network, the gateway retains `bind: lan` and token
-authentication; native turns connect to loopback from inside the owned guest. The generated
-`openclaw.json` declares `gateway.controlUi.allowedOrigins` as exactly
-`http://localhost:18789` and `http://127.0.0.1:18789` (no wildcard), so OpenClaw
-no longer seeds them at startup for the non-loopback bind. The engine rewrites
+authentication; native turns connect to loopback from inside the owned guest. The Control UI is
+off (`gateway.controlUi.enabled: false`): nothing in the platform uses the dashboard, readiness is
+the in-guest `/readyz` and native turns use the Gateway WebSocket. The key hot-applies, so a running
+guest stops serving the dashboard pages (`/` answers 404) without a restart, and the 2026.11.13
+rollback image accepts it. The generated
+`openclaw.json` still declares `gateway.controlUi.allowedOrigins` as exactly
+`http://localhost:18789` and `http://127.0.0.1:18789` (no wildcard): without them OpenClaw
+seeds the same two origins in memory at every startup for the non-loopback bind, with the UI on or
+off, and logs the seeding. The engine rewrites
 `gateway` wholesale on each config write, so extra origins added by hand to a guest's
-`openclaw.json` are not retained. OpenClaw's generic non-loopback warning still
+`openclaw.json`, or a re-enabled UI, are not retained. OpenClaw's generic non-loopback warning still
 appears because it checks the in-container bind address, not authentication,
 origins or Docker's host binding; it is expected. Existing guests retain
 their original published binding until explicitly recreated. Their config gains
-the origins when the engine next rewrites it, such as on the next gated work
-turn or replacement/upgrade; the origins hot-reload without a gateway restart.
+`enabled: false` when the engine next rewrites it, such as on the next gated work
+turn or replacement/upgrade; the key hot-reloads without a gateway restart.
 The seeding notice is absent on the next gateway startup with that config.
 This change does not proactively migrate or restart existing guests.
 
 Config writes retain guest-owned fields, including agent identity and model policy,
 alongside MCP/skill/plugin entries, the plugin slots and custom skill roots. The guest image
-selects the memory plugin (Knowledge) in `plugins.slots`, so the engine writes no `plugins` or `memory`
-keys. Platform model selections, aliases, provider credentials, gateway and tool settings remain
+selects the memory plugin (Knowledge) in `plugins.slots`, so the engine writes no `plugins.slots`, Knowledge
+entry or `memory` keys. Platform model selections, aliases, provider credentials, gateway and tool settings remain
 authoritative; retired managed values, such as the former embedding-backed `memory.search`, are removed
 rather than merged back in.
+
+Generated keys pin three OpenClaw 2026.12.1 defaults. `tools.codeMode` is `false` because Code Mode defaults to
+`auto` for models whose catalog entry prefers it and ignores `tools.toolSearch.exclude`, which would hide
+`knowledge_remember`, `knowledge_grep`, `knowledge_lookup` and `knowledge_record` from the model (knowledge
+saves would regress to `MEMORY.md`, and the Tavily and `deep_research` guidance assumes Tool Search plus `exec`).
+Skill Workshop is bundled and on: a skill it learns belongs to the agent, so on a shared agent a skill written from
+one user's private conversation would be loaded by every user. `plugins.entries.skill-workshop.config.autonomous.mode`
+is `"off"` (no background review, and per the plugin docs no cleanup of learned skills) and `skill_workshop` is in
+`tools.deny`. Both are needed: in a guest lab the background review never ran for the engine's `hook` session keys,
+even in mode `auto`, but mode `off` leaves the model's in-turn `skill_workshop` tool callable (and `/learn` reaches the
+model only as text for that same tool), so the deny entry is what closes it. `enabled: false` would close every path
+but also hides the skills already learned, so it is not used. The generated entry replaces any `skill-workshop`
+entry a guest wrote, and `meta.migrations.skillWorkshopPlugin: true` travels with it because OpenClaw ignores the
+entry without that marker. Skills a guest already learned stay untouched and visible: the engine never deletes or
+hides them. No setting stops an agent with `exec` from writing a `SKILL.md` into the agent's `workshop-skills`
+directory, which every later session of that agent loads.
+
+On a running guest these keys, like `gateway.controlUi.enabled`, hot-apply when the engine replaces
+`openclaw.json`: no gateway restart (lab: same process, `RestartCount` 0). While a turn is in flight OpenClaw
+defers the whole batch (the plugin entry waits for retained work) and applies it by itself once the guest is idle,
+so a busy guest takes the new keys after its turn. The 2026.11.13 rollback image starts with the same generated
+config and passes its config validation.
+
+MCP servers added or removed on a running guest (`agent_mcp_sync`, an atomic replace of `openclaw.json`) also
+hot-apply without a restart. OpenClaw freezes each session's tool definitions at its first request, but MCP tools
+sit behind Tool Search (`tools.toolSearch.exclude` names only the four Knowledge tools), so a session that already
+had a turn receives the new catalog as an appended `System prompt update.` item and calls the tool through
+`dispatch_action`; a removed server's tool id then answers "Unknown tool id". Every conversation that uses an MCP
+tool starts its own stdio process for the server, so memory use grows with the number of concurrent conversations
+on a 2 GiB guest.
 
 ### Optional latency experiments
 
