@@ -189,8 +189,14 @@ const result = early ?? await new Promise((resolve) => {
     timer = setTimeout(() => fail(code), ms);
   }
 
+  // The gateway trims the text, then runs /new and /reset as a session reset for an operator.admin caller, which this
+  // adapter is. U+200B is not whitespace to that trim, so one in front keeps the text an ordinary turn.
+  function neutralizeResetCommand(text) {
+    return /^\s*\/(?:new|reset)(?:\s|$)/i.test(text) ? `\u200b${text}` : text;
+  }
+
   function submitAgent() {
-    const params = { message: request.message, sessionKey: request.sessionKey,
+    const params = { message: neutralizeResetCommand(request.message), sessionKey: request.sessionKey,
       idempotencyKey: request.messageId, deliver: false, timeout: request.timeoutSeconds };
     if (request.extraSystemPrompt !== undefined) params.extraSystemPrompt = request.extraSystemPrompt;
     if (request.modelRef !== null) {

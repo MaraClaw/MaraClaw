@@ -115,6 +115,10 @@ class FakeSocket {
         send({runId:process.env.MESSAGE_ID,status:"ok",result:{payloads:[{text:frame.params.extraSystemPrompt ?? "<absent>"}]}});
         return;
       }
+      if (process.env.SCENARIO === "message") {
+        send({runId:process.env.MESSAGE_ID,status:"ok",result:{payloads:[{text:frame.params.message}]}});
+        return;
+      }
       if (process.env.SCENARIO !== "cached") send({runId:process.env.MESSAGE_ID,status:"accepted"});
       if (process.env.SCENARIO.startsWith("abort_")) return;
       if (process.env.SCENARIO === "accepted_disconnect") { this.listeners.close(); return; }
@@ -287,6 +291,22 @@ test("an optional system prompt addendum is forwarded verbatim and must be a non
     const child = spawnAdapter("prompt", {extraSystemPrompt:invalid});
     assertNotSubmitted(child, "invalid_request");
     assert.match(child.stderr, /invalid request/);
+  }
+});
+
+// The gateway trims the text and then runs /new and /reset as a session reset, so only those two get the U+200B prefix.
+test("text the gateway would run as /new or /reset is sent behind U+200B and any other text untouched", () => {
+  const sentText = (message) => {
+    const child = spawnAdapter("message", {message});
+    assert.equal(child.status, 0, `${JSON.stringify(message)}: ${child.error ?? ""}${child.stderr}`);
+    return JSON.parse(child.stdout).text;
+  };
+  for (const message of ["/new", "/NEW", "/Reset", " /reset please", "/new\nplease continue", "\n \t/reset"]) {
+    assert.equal(sentText(message), `\u200b${message}`, JSON.stringify(message));
+  }
+  for (const message of ["hello", "/newsletter", "/resetfoo", "/tmp/foo is missing", "/status", "/model openai/gpt", "please /new",
+    "line\n/new", "\u200b/new"]) {
+    assert.equal(sentText(message), message, JSON.stringify(message));
   }
 });
 
