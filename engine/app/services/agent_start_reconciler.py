@@ -1,4 +1,5 @@
 from contextlib import suppress
+from functools import partial
 from uuid import UUID
 
 from anyio import sleep
@@ -27,10 +28,11 @@ from app.services.guest_admission import (
 )
 from app.services.guest_identity import (
     AGENT_LABEL,
+    GUEST_STOP_TIMEOUT_SECONDS,
     GuestOwnershipError,
     guest_container_name,
     guest_resolutions,
-    inspect_guest_container,
+    read_inspected_guest,
 )
 from app.services.guest_image import GuestImageUnavailableError
 from app.services.guest_start import start_operation_id
@@ -158,7 +160,7 @@ async def cleanup_cancelled_start(operation: AgentStartOperation) -> None:
     )
     for reference in references:
         try:
-            guest = await run_docker(inspect_guest_container, client, reference, priority=DockerPriority.BACKGROUND)
+            guest = await run_docker(read_inspected_guest, client, reference, priority=DockerPriority.BACKGROUND)
             break
         except NoSuchContainer:
             continue
@@ -169,7 +171,10 @@ async def cleanup_cancelled_start(operation: AgentStartOperation) -> None:
             return
         if guest.id == candidate or labels.get("maraclaw.start_operation") == str(operation.operation_id):
             guest_resolutions.drop(operation.agent_id)
-            await run_docker(client.container.stop, guest.id, priority=DockerPriority.BACKGROUND)
+            await run_docker(
+                partial(client.container.stop, guest.id, time=GUEST_STOP_TIMEOUT_SECONDS),
+                priority=DockerPriority.BACKGROUND,
+            )
     async with committed_start_connection() as db:
         await db.execute(
             "UPDATE agent_start_operations SET cleanup_complete=true WHERE operation_id=%(op)s AND state='cancelled'",

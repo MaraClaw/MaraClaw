@@ -9,7 +9,7 @@ from typing import ClassVar, Final, Protocol
 
 from pydantic import BaseModel, ConfigDict
 from pywhales import ClientNotFoundError
-from pywhales.exceptions import DockerException, NoSuchContainer
+from pywhales.exceptions import DockerException, DockerTimeout, NoSuchContainer
 
 from app.services.docker_capacity import DockerPriority, run_docker
 from app.services.gogcli_runtime import GogcliAuthStatus, extract_gogcli_auth_url, parse_gogcli_auth_status
@@ -29,6 +29,7 @@ fi
 exec "$@"
 """.strip()
 _GOGCLI_EXEC_LABEL: Final = "gogcli-secret-env"
+_DAEMON_REFUSAL_PREFIX: Final = "Error response from daemon:"
 
 
 class GogcliDockerClient(Protocol):
@@ -78,6 +79,11 @@ def _docker_exception_result_parts(error: DockerException) -> tuple[str, str, in
     return error.stdout or "", error.stderr or "", error.return_code
 
 
+def _is_daemon_refusal(error: DockerException) -> bool:
+    """Whether the Docker daemon refused the exec (a stopped or paused container), so gogcli never ran."""
+    return (error.stderr or "").startswith(_DAEMON_REFUSAL_PREFIX)
+
+
 def _gogcli_secret_env_command(command: Sequence[str]) -> list[str]:
     return ["sh", "-c", _GOGCLI_SECRET_ENV_SCRIPT, _GOGCLI_EXEC_LABEL, *command]
 
@@ -94,7 +100,11 @@ async def _execute_gogcli_command(
 
     try:
         return _docker_execute_result_parts(await run_docker(execute, priority=DockerPriority.INTERACTIVE))
+    except NoSuchContainer, DockerTimeout:
+        raise
     except DockerException as error:
+        if _is_daemon_refusal(error):
+            raise
         return _docker_exception_result_parts(error)
 
 
@@ -124,8 +134,10 @@ async def start_gogcli_auth(
     ]
     try:
         stdout, _, exit_code = await _execute_gogcli_command(docker_client, agent.container_id, command)
-    except NoSuchContainer, ClientNotFoundError:
+    except NoSuchContainer, ClientNotFoundError, DockerTimeout:
         return GogcliAuthStartResult(started=False, auth_url=None, detail="Agent container is not available")
+    except DockerException:
+        return GogcliAuthStartResult(started=False, auth_url=None, detail="Agent container is not running")
 
     auth_url = extract_gogcli_auth_url(stdout)
     if exit_code == 0 and auth_url is not None:
@@ -146,6 +158,8 @@ async def get_gogcli_auth_status(
     command = ["gog", "auth", "list", "--check", "--json", "--no-input"]
     try:
         stdout, stderr, exit_code = await _execute_gogcli_command(docker_client, agent.container_id, command)
-    except NoSuchContainer, ClientNotFoundError:
+    except NoSuchContainer, ClientNotFoundError, DockerTimeout:
         return GogcliAuthStatus(authenticated=False, account_hint=None, detail="Agent container is not available")
+    except DockerException:
+        return GogcliAuthStatus(authenticated=False, account_hint=None, detail="Agent container is not running")
     return parse_gogcli_auth_status(stdout, stderr, exit_code)

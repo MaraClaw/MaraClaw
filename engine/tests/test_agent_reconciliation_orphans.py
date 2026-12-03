@@ -1,6 +1,7 @@
 import builtins
 import json
 import sys
+import threading
 from collections.abc import AsyncGenerator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -8,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Unpack
+from typing import Unpack, override
 from uuid import UUID, uuid4
 
 import anyio
@@ -45,8 +46,25 @@ class Guest:
     created: datetime = NOW - timedelta(minutes=10)
 
 
+@dataclass
+class WatchedGuest(Guest):
+    """A guest that records the thread of every attribute read, as a pywhales handle would re-inspect there."""
+
+    reads: list[tuple[str, int]] = field(default_factory=list)
+
+    @override
+    def __getattribute__(self, name: str) -> object:
+        if name in ("id", "config", "network_settings", "created"):
+            object.__getattribute__(self, "reads").append((name, threading.get_ident()))
+        return object.__getattribute__(self, name)
+
+
 def guest(agent_id: UUID, container_id: str) -> Guest:
     return Guest(container_id, Config({"maraclaw.agent_id": str(agent_id)}), NetworkSettings({NETWORK: {}}))
+
+
+def watched(inspected: Guest) -> WatchedGuest:
+    return WatchedGuest(inspected.id, inspected.config, inspected.network_settings, inspected.created)
 
 
 class Containers:
@@ -207,6 +225,22 @@ async def test_older_owned_duplicate_is_removed_when_the_current_guest_is_known(
     await agent_orphans.sweep_orphan_containers(NOW)
     # Then only the proven obsolete duplicate is stopped and removed.
     assert sweep.containers.calls == [("stop", "duplicate"), ("remove", "duplicate")]
+
+
+async def test_sweep_reads_inspected_guests_inside_the_docker_lane_thread(sweep: Sweep) -> None:
+    # Given a candidate and a different recorded guest that record the thread of every attribute read.
+    candidate = watched(sweep.containers.inspected["duplicate"])
+    recorded = watched(sweep.containers.inspected["current"])
+    sweep.containers.inspected["duplicate"] = candidate
+    sweep.containers.inspected["current"] = recorded
+    # When the sweep inspects both under the agent's lock.
+    await agent_orphans.sweep_orphan_containers(NOW)
+    # Then the duplicate was removed and neither inspect result was read on the event loop.
+    loop_thread = threading.get_ident()
+    assert sweep.containers.calls == [("stop", "duplicate"), ("remove", "duplicate")]
+    for inspected in (candidate, recorded):
+        assert inspected.reads
+        assert [name for name, thread in inspected.reads if thread == loop_thread] == []
 
 
 @pytest.mark.parametrize("reference", ["duplicate", "short-recorded-id"])

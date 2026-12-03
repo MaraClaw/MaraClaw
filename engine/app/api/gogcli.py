@@ -23,7 +23,7 @@ from app.services.gogcli_persistence import (
     mark_gogcli_needs_reauth_if_snapshot_exists,
     upsert_gogcli_keyring_password,
 )
-from app.services.gogcli_runtime import write_gogcli_keyring_secret
+from app.services.gogcli_runtime import NOT_AUTHENTICATED_DETAIL, write_gogcli_keyring_secret
 
 router = APIRouter(prefix="/agents/{agent_id}/gogcli", tags=["gogcli"])
 GOGCLI_ADMIN_ROLES: Final = frozenset({"platform_admin", "org_admin"})
@@ -131,7 +131,7 @@ async def get_gogcli_auth_status(
     detail = result.detail
     if result.authenticated:
         _ = await capture_authenticated_gogcli_state(agent.id, agent_manager._agent_dir(agent.id), result)
-    elif await mark_gogcli_needs_reauth_if_snapshot_exists(agent.id):
+    elif result.detail == NOT_AUTHENTICATED_DETAIL and await mark_gogcli_needs_reauth_if_snapshot_exists(agent.id):
         detail = "Needs re-authentication"
     return GogcliAuthStatusResponse(
         authenticated=result.authenticated,

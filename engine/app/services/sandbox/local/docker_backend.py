@@ -5,7 +5,8 @@ import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing
 from functools import partial
-from typing import Protocol, TypeIs, override
+from typing import Final, Protocol, TypeIs, override
+from uuid import uuid4
 
 from anyio import fail_after
 from anyio.to_thread import run_sync
@@ -55,6 +56,7 @@ class DockerClientLike(Protocol):
         command: list[str],
         *,
         detach: bool,
+        name: str,
         memory: str,
         cpu_period: int,
         cpu_quota: int,
@@ -104,6 +106,10 @@ _DOCKER_COMMANDS = {
     "bash": ["bash", "-c"],
     "node": ["node", "-e"],
 }
+
+# Every sandbox container is created under this prefix plus a random suffix, so it can be removed by name even when
+# ``run`` raises and never hands back a handle.
+_CONTAINER_NAME_PREFIX: Final = "maraclaw-sandbox-"
 
 # Removals outlive the caller that started them, so the loop must not collect them mid-flight.
 _removals: set[asyncio.Task[None]] = set()
@@ -248,6 +254,7 @@ class DockerBackend(BaseSandboxBackend):
         # Network config
         networks = ["bridge"] if self.config.allow_network else ["none"]
         slot = _ContainerSlot()
+        name = f"{_CONTAINER_NAME_PREFIX}{uuid4().hex}"
 
         try:
             # One deadline covers client load, image check, pull, creation, wait and log collection
@@ -267,12 +274,14 @@ class DockerBackend(BaseSandboxBackend):
                         image,
                         cmd,
                         detach=True,
+                        name=name,
                         memory=memory_limit,
                         cpu_period=100000,  # Docker default
                         cpu_quota=int(float(cpu_limit) * 100000),
                         networks=networks,
                         envs=env,
                     ),
+                    name,
                     abandon_on_cancel=True,
                 )
 
@@ -312,8 +321,15 @@ class DockerBackend(BaseSandboxBackend):
         finally:
             await self._remove(slot, deadline)
 
-    def _create(self, slot: _ContainerSlot, create: Callable[[], object]) -> object:
-        container = create()
+    def _create(self, slot: _ContainerSlot, create: Callable[[], object], name: str) -> object:
+        try:
+            container = create()
+        except Exception:
+            # Docker may have created the container before the CLI failed (its deadline, a kill, a start error), and the
+            # slot never gets a handle for it. Best effort: a CLI killed before the daemon finished creating it leaves
+            # nothing this removal can see.
+            self._remove_container(name)
+            raise
         if not slot.publish(container):
             self._remove_container(container)
         return container

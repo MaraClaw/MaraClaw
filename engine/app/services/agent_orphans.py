@@ -2,7 +2,7 @@ from datetime import datetime, timedelta
 from functools import partial
 from uuid import UUID
 
-from pywhales import ClientNotFoundError, Container, DockerClient
+from pywhales import ClientNotFoundError, DockerClient
 from pywhales.client_config import ParsingError
 from pywhales.components.container.cli_wrapper import ContainerListFilter
 from pywhales.exceptions import DockerException, NoSuchContainer
@@ -18,14 +18,16 @@ from app.services.agent_setup_lock import (
     setup_workspace_lock,
 )
 from app.services.docker_capacity import DockerBusyError, run_docker
-from app.services.guest_identity import AGENT_LABEL, GUEST_STOP_TIMEOUT_SECONDS, guest_resolutions, require_guest_owner
+from app.services.guest_identity import (
+    AGENT_LABEL,
+    GUEST_STOP_TIMEOUT_SECONDS,
+    guest_resolutions,
+    read_inspected_guest,
+    require_guest_owner,
+)
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError, assert_no_active_run
 
 ORPHAN_GRACE = timedelta(minutes=2)
-
-
-def _inspect_container(client: DockerClient, reference: str) -> Container:
-    return client.container.inspect(reference)
 
 
 async def _remove_orphan(client: DockerClient, container_id: str, agent_id: UUID) -> None:
@@ -87,7 +89,7 @@ async def sweep_orphan_containers(now: datetime) -> None:
                     if recorded_id in (None, "", container_id):
                         continue
                     await assert_no_active_run(agent_id)
-                candidate = await run_docker(_inspect_container, client, container_id, abandon_on_cancel=True)
+                candidate = await run_docker(read_inspected_guest, client, container_id, abandon_on_cancel=True)
                 config = candidate.config
                 network_settings = candidate.network_settings
                 created = candidate.created
@@ -101,7 +103,7 @@ async def sweep_orphan_containers(now: datetime) -> None:
                 ):
                     continue
                 if recorded_id is not None:
-                    recorded = await run_docker(_inspect_container, client, recorded_id, abandon_on_cancel=True)
+                    recorded = await run_docker(read_inspected_guest, client, recorded_id, abandon_on_cancel=True)
                     config = recorded.config
                     require_guest_owner(
                         agent_id, recorded_id, (config.labels or {}).get(AGENT_LABEL) if config else None

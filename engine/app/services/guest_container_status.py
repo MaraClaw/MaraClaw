@@ -3,6 +3,7 @@
 from typing import NotRequired, TypedDict
 
 from pywhales import ClientNotFoundError
+from pywhales.client_config import ParsingError
 from pywhales.exceptions import DockerException, NoSuchContainer
 
 from app.config import get_settings
@@ -145,5 +146,5 @@ def get_guest_container_status(
         return result
     except NoSuchContainer:
         return {"running": False, "status": "not_found"}
-    except ClientNotFoundError, DockerException:
+    except ClientNotFoundError, DockerException, ParsingError:
         return {"running": False, "status": "error"}

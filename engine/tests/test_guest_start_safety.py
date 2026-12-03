@@ -54,6 +54,7 @@ class Docker:
         self.pulls: list[tuple[str, dict[str, object]]] = []
         self.events: list[str] = []
         self.updates: list[tuple[str, dict[str, object]]] = []
+        self.stops: list[tuple[str, dict[str, object]]] = []
         self.update_failure: DockerException | None = None
         self.system = self
         self.logging_driver: str | None = "json-file"
@@ -94,6 +95,9 @@ class Docker:
             state=SimpleNamespace(status=status, restarting=False),
             restart_count=0,
             mounts=[SimpleNamespace(destination="/home/node/custom-state")],
+            image=None,
+            network_settings=None,
+            created=None,
         )
         self.guests[guest.id] = guest
         return guest
@@ -104,7 +108,8 @@ class Docker:
                 return guest
         raise NoSuchContainer(["docker", "inspect", reference], 1)
 
-    def stop(self, reference: str, **_kwargs: object) -> None:
+    def stop(self, reference: str, **kwargs: object) -> None:
+        self.stops.append((reference, kwargs))
         self.inspect(reference).state.status = "exited"
 
     def update(self, reference: str, **kwargs: object) -> None:

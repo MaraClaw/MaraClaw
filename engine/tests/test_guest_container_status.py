@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import TypeAdapter
 from pywhales import ClientNotFoundError, DockerClient
+from pywhales.client_config import ParsingError
 from pywhales.components.container import cli_wrapper
 from pywhales.exceptions import DockerException, NoSuchContainer
 
@@ -292,6 +293,20 @@ def test_compatible_status_when_inspect_fails(
     result = get_guest_container_status(manager, agent)
     # Then the existing two-field error contract is unchanged.
     assert result == {"running": False, "status": status}
+
+
+def test_compatible_status_when_inspect_output_cannot_be_parsed(
+    agent: AgentRecord, manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given inspect output the SDK cannot parse.
+    def truncated_inspect(_command: list[str]) -> str:
+        raise ParsingError("truncated inspect")
+
+    monkeypatch.setattr(cli_wrapper, "run", truncated_inspect)
+    # When diagnostics inspect the guest.
+    result = get_guest_container_status(manager, agent)
+    # Then the diagnostics report the same two-field error as any other inspect failure.
+    assert result == {"running": False, "status": "error"}
 
 
 @pytest.mark.parametrize("container_id", [None, ""])

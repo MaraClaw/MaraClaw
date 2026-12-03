@@ -105,8 +105,26 @@ builds, then runs a separate `--print` query. That query isn't a build-time
 snapshot. `return_config=False` skips it and returns `None`; `print=True` only
 queries configuration and conflicts with streaming, report calls, and
 `return_config=False`. Bake reports return `str`, and Bake streams yield decoded
-`str`; neither performs the follow-up query. `variables={...}` overlays the
-Bake subprocess environment on each invocation.
+`str`; neither performs the follow-up query. Malformed JSON from `print=True` or
+the follow-up query raises `ParsingError`, not `json.JSONDecodeError`.
+`variables={...}` overlays the Bake subprocess environment on each invocation.
+Every `bake()` path rejects dynamic-loader names (`LD_*`, `DYLD_*`, any case) in
+`variables` with a value-free `ValueError` before executable lookup. With
+`DockerClient(strict_interpolation_environment=True)` it rejects every name that
+container `envs` transport reserves; see
+[Guard stack and bake interpolation environments](client-and-errors.md#guard-stack-and-bake-interpolation-environments).
+`variables_set` (`--var`) isn't checked.
+
+## CSV-Structured Options
+
+Several options reach Buildx as comma-separated `key=value` fields: `output`,
+`cache_from`, `cache_to`, `attest`, `provenance`, `sbom`, and `driver_opt` (replay builds share the same formatter). PyWhales wraps a
+field in double quotes, doubling embedded quotes, only when its value contains a
+comma, double quote, CR or LF, the way Docker's CSV readers expect. A value such
+as `dest=a,b` therefore stays one field instead of injecting a second option.
+Ordinary values keep their argv unchanged. A key that can't be represented, such as
+one containing `=` or one of those characters, raises `ValueError` before the
+executable is looked up; the message names neither key nor value.
 
 ## Stream Decoded Build Logs
 
@@ -184,9 +202,15 @@ Space-based pruning uses the keyword-only `max_used_space`, `min_free_space`, an
 Bake subprocess environment overlay.
 
 `create(config=...)` now emits `--buildkitd-config`, and `create` also takes
-`leave`, `node`, and `status_timeout`. `remove` makes its builder optional and
-adds `all_inactive`, `force`, `keep_daemon`, and `keep_state`. Removing builders
-deletes them, so require explicit authorization as for prune.
+`leave`, `node`, and `status_timeout`. It returns a `Builder` keyed by the name
+Buildx printed, without running a builder listing, and `None` with
+`leave=True`, because Buildx then prints no name. Reading any other property or
+calling `reload()` lists the builders; `repr()` never does. See
+[Create commands return lazy handles](client-and-errors.md#create-commands-return-lazy-handles).
+
+`remove` makes its builder optional and adds `all_inactive`, `force`,
+`keep_daemon`, and `keep_state`. Removing builders deletes them, so require
+explicit authorization as for prune.
 
 Docker's own builder `--timeout` is `status_timeout` (an `int` or `timedelta`) on
 `list`, `inspect`, `create`, `prune`, `remove`, and `disk_usage`. `timeout`

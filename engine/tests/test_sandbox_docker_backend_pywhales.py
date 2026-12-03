@@ -1,4 +1,5 @@
 import asyncio
+import re
 import sys
 import threading
 import tracemalloc
@@ -60,7 +61,7 @@ class FakeContainerApi:
         self.logs_calls.append((container, stream))
         yield from [("stdout", b"stdout text"), ("stderr", b"stderr text")]
 
-    def remove(self, container: FakeContainer, force: bool = True) -> None:
+    def remove(self, container: FakeContainer | str, force: bool = True) -> None:
         self.remove_calls.append((container, force))
         if self.remove_error is not None:
             raise self.remove_error
@@ -82,6 +83,7 @@ class FakeDockerClient:
         self.info_error = info_error
         self.run_args = None
         self.run_kwargs: dict[str, Any] | None = None
+        self.created_names: list[str] = []
         self.created_container = FakeContainer()
 
     def info(self):
@@ -92,6 +94,7 @@ class FakeDockerClient:
     def run(self, *args, **kwargs) -> FakeContainer:
         self.run_args = args
         self.run_kwargs = kwargs
+        self.created_names.append(kwargs["name"])
         if self.run_error is not None:
             raise self.run_error
         return self.created_container
@@ -126,7 +129,10 @@ async def test_execute_runs_python_container_with_pywhales_kwargs():
     assert client.image.exists_calls == ["python:3.14.10-slim-trixie"]
     assert client.image.pull_calls == []
     assert client.run_args == ("python:3.14.10-slim-trixie", ["python3", "-c", "print('hello')"])
-    assert client.run_kwargs == {
+    assert client.run_kwargs is not None
+    run_kwargs = dict(client.run_kwargs)
+    assert re.fullmatch(r"maraclaw-sandbox-[0-9a-f]{32}", run_kwargs.pop("name")) is not None
+    assert run_kwargs == {
         "detach": True,
         "memory": "256m",
         "cpu_period": 100000,
@@ -281,6 +287,44 @@ async def test_execute_non_timeout_error_preserves_docker_error_prefix():
     assert result.error == "Docker execution error: daemon refused request"
 
 
+@pytest.mark.parametrize(
+    ("error", "exit_code", "message"),
+    [
+        (RuntimeError("daemon refused request"), 1, "Docker execution error: daemon refused request"),
+        (RuntimeError("docker run timeout"), 124, "Code execution timed out after 3s"),
+        (TimeoutError(), 124, "Code execution timed out after 3s"),
+    ],
+)
+async def test_container_created_before_run_raises_is_removed_by_name(
+    error: Exception, exit_code: int, message: str
+) -> None:
+    # Given: Docker created the container, then the call failed, so the backend never received a handle.
+    client = FakeDockerClient(run_error=error)
+    backend = make_backend(client)
+
+    # When
+    result = await backend.execute("print('hello')", "python", exec_timeout=3)
+
+    # Then: the failure maps exactly as before, and the one container the daemon knows is removed by its name.
+    assert (result.success, result.exit_code, result.error) == (False, exit_code, message)
+    assert len(client.created_names) == 1
+    assert client.container.remove_calls == [(client.created_names[0], True)]
+
+
+async def test_each_execution_gets_its_own_container_name() -> None:
+    # Given
+    client = FakeDockerClient()
+    backend = make_backend(client)
+
+    # When
+    _ = await backend.execute("pass", "python", exec_timeout=5)
+    _ = await backend.execute("pass", "python", exec_timeout=5)
+
+    # Then
+    assert len(client.created_names) == 2
+    assert len(set(client.created_names)) == 2
+
+
 async def test_health_check_uses_info_and_returns_true_for_healthy_client():
     # Given
     backend = make_backend(FakeDockerClient())
@@ -339,7 +383,7 @@ class StreamingContainerApi(FakeContainerApi):
             self.worker_finished.set()
 
     @override
-    def remove(self, container: FakeContainer, force: bool = True) -> None:
+    def remove(self, container: FakeContainer | str, force: bool = True) -> None:
         super().remove(container, force)
         self.release.set()
 
@@ -480,7 +524,7 @@ class GatedContainerApi(FakeContainerApi):
         return super().logs(container, stream)
 
     @override
-    def remove(self, container: FakeContainer, force: bool = True) -> None:
+    def remove(self, container: FakeContainer | str, force: bool = True) -> None:
         self.client.reach("remove")
         super().remove(container, force)
         self.client.removed.set()
@@ -615,6 +659,26 @@ async def test_container_returned_after_the_deadline_is_removed(monkeypatch: pyt
         # Then: whoever receives it removes it
         assert await asyncio.to_thread(client.removed.wait, 5)
         assert client.container.remove_calls == [(client.created_container, True)]
+    finally:
+        await settle(client, task)
+
+
+async def test_container_created_before_a_late_run_failure_is_removed_by_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given: the deadline expired and the caller already has its timeout result while run is still blocked.
+    client, backend = make_gated(monkeypatch, "run")
+    client.run_error = RuntimeError("daemon refused request")
+    scopes = expire_deadline_scopes(monkeypatch)
+    task = asyncio.create_task(backend.execute("pass", "python", exec_timeout=30))
+    try:
+        assert await asyncio.to_thread(client.gate.entered.wait, 5)
+        scopes[0].deadline = current_time() - 1
+        assert (await asyncio.wait_for(task, 5)).exit_code == 124
+        assert client.container.remove_calls == []
+        # When: the blocked run finally fails, after Docker created the container
+        client.gate.release.set()
+        # Then: the worker that ran it removes the container by name
+        assert await asyncio.to_thread(client.removed.wait, 5)
+        assert client.container.remove_calls == [(client.created_names[0], True)]
     finally:
         await settle(client, task)
 

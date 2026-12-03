@@ -24,7 +24,7 @@ from pydantic import (
     ValidatorFunctionWrapHandler,
     field_validator,
 )
-from pywhales import ClientNotFoundError, observation
+from pywhales import CancelToken, ClientNotFoundError, observation
 from pywhales.client_config import ParsingError
 from pywhales.exceptions import DockerException, ObservationCancelled, ObservationLimitError, ObservationTimeout
 
@@ -292,7 +292,7 @@ async def execute_gateway_turn(
             except OSError:
                 return NotAdmittedOutcome(message_id, "not_submitted", "filesystem_error")
             await assert_work_allowed(agent.id)
-            cancel = Event()
+            cancel = CancelToken()
             if timing is not None:
                 timing.mark("exec_started")
             relay = DeltaRelay(message, timing, guard) if stream_reply else None

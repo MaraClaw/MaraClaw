@@ -238,6 +238,8 @@ If the backend already has a stored gogcli snapshot for the agent and gogcli now
 }
 ```
 
+A missing, stopped or paused container, or an exec that times out, is not an unauthenticated account: the status reports it with its own detail (`Agent container is not available` or `Agent container is not running`) and leaves the stored state unchanged.
+
 ## Current Limitation
 
 The current backend has `auth/start` and `auth/status`. It does not have an `auth/complete` endpoint that accepts a redirected OAuth URL or auth code.
