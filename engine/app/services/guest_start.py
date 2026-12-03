@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -31,7 +32,8 @@ from app.services.guest_limits import GuestLimits, limits_differ, resolve_guest_
 from app.services.guest_readiness import guest_ready
 
 if TYPE_CHECKING:
-    from pywhales import Container, DockerClient
+    from pywhales import DockerClient
+    from pywhales.components.container.models import ContainerConfig, ContainerHostConfig, ContainerState, Mount
 
     from app.services.agent_manager import AgentManager
 
@@ -39,7 +41,27 @@ start_operation_id: ContextVar[UUID | None] = ContextVar("start_operation_id", d
 settings = get_settings()
 
 
-def _restart_image(inspected: Container, agent: AgentRecord, agent_dir: Path, *, layer_blocked: bool) -> str | None:
+@dataclass(frozen=True, slots=True)
+class _StartInspection:
+    mounts: list[Mount] | None
+    state: ContainerState | None
+    host_config: ContainerHostConfig | None
+    config: ContainerConfig | None
+    image: str | None
+
+
+def _inspect_for_start(client: DockerClient, reference: str) -> _StartInspection:
+    """Read what a start needs inside the Docker lane thread.
+
+    A scalar-inspect handle is unpinned: pywhales re-inspects on any property read more than 10 ms after the fetch.
+    """
+    container = inspect_guest_container(client, reference)
+    return _StartInspection(container.mounts, container.state, container.host_config, container.config, container.image)
+
+
+def _restart_image(
+    inspected: _StartInspection, agent: AgentRecord, agent_dir: Path, *, layer_blocked: bool
+) -> str | None:
     if not layer_blocked:
         # Automatic env replacement must keep the exact state mount. An unverified mount is resumed as before.
         if not any(
@@ -131,7 +153,7 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
         created = not guests
         if guests:
             guest = guests[0]
-            inspected = await run_docker(inspect_guest_container, client, guest.id, abandon_on_cancel=True)
+            inspected = await run_docker(_inspect_for_start, client, guest.id, abandon_on_cancel=True)
             if any(mount.destination == "/home/node/.openclaw" for mount in inspected.mounts or []):
                 raise GuestStartPreflightError(
                     "Guest state mount masks image skills; recreate the guest through the OpenClaw update workflow",

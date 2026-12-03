@@ -1,4 +1,4 @@
-"""A cancelled-start cleanup reads what it inspects inside the Docker lane thread."""
+"""A guest start and a cancelled-start cleanup read what they inspect inside the Docker lane thread."""
 
 import threading
 from collections.abc import AsyncGenerator
@@ -53,6 +53,22 @@ def cancelled(env, monkeypatch):
     monkeypatch.setattr(reconciler, "committed_start_connection", committed)
     monkeypatch.setattr(reconciler.agent_start_dao, "get", AsyncMock(return_value=operation))
     return operation, docker, guest
+
+
+async def test_start_reads_the_inspected_guest_inside_the_docker_lane_thread(env):
+    # Given a stopped guest that records the thread of every attribute read.
+    manager, docker, agent = env
+    docker.guests["old"].state.status = "exited"
+    agent.status = "stopped"
+    guest = ReadWatcher(docker.guests["old"])
+    docker.guests["old"] = guest
+    # When Start resumes it.
+    result = await manager.start_container(agent)
+    # Then the guest was inspected and none of it was read on the event loop, where a stale handle would re-run
+    # the Docker CLI.
+    assert result == "old"
+    assert guest.reads
+    assert loop_reads(guest) == []
 
 
 async def test_cancelled_cleanup_reads_the_inspected_guest_inside_the_docker_lane_thread(cancelled):

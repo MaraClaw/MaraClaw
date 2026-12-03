@@ -94,6 +94,7 @@ class Docker:
             state=SimpleNamespace(status=status, restarting=False),
             restart_count=0,
             mounts=[SimpleNamespace(destination="/home/node/custom-state")],
+            image=None,
             network_settings=None,
             created=None,
         )
