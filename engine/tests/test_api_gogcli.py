@@ -362,6 +362,37 @@ async def test_auth_status_endpoint_marks_snapshotted_state_needs_reauth(monkeyp
     }
 
 
+@pytest.mark.parametrize("detail", ["Agent container is not available", "Agent container is not running"])
+async def test_auth_status_endpoint_leaves_stored_state_alone_when_the_container_cannot_answer(
+    monkeypatch: pytest.MonkeyPatch, detail: str
+) -> None:
+    # Given an agent whose container cannot answer, so gogcli never reported anything
+    agent = _agent(enabled=True)
+    agent.container_id = "container-oauth"
+    mark_calls = []
+
+    async def check_access(_current_user, _agent_id):
+        return agent, "manage"
+
+    async def unanswered_status(_docker_client, _agent):
+        return SimpleNamespace(authenticated=False, account_hint=None, detail=detail)
+
+    async def mark_needs_reauth(agent_id):
+        mark_calls.append(agent_id)
+        return True
+
+    monkeypatch.setattr(gogcli_api, "check_agent_access", check_access)
+    monkeypatch.setattr(gogcli_api, "read_gogcli_auth_status", unanswered_status)
+    monkeypatch.setattr(gogcli_api, "mark_gogcli_needs_reauth_if_snapshot_exists", mark_needs_reauth)
+
+    # When
+    response = await gogcli_api.get_gogcli_auth_status(agent.id, _user())
+
+    # Then the member sees the true reason and the stored state is not marked
+    assert response.model_dump() == {"authenticated": False, "account_hint": None, "detail": detail}
+    assert mark_calls == []
+
+
 class _GogCli:
     """The gog exec seam: records each exec and answers with no output."""
 
