@@ -10,7 +10,12 @@ import pytest
 from app.config import get_settings
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
-from app.services import openclaw_gateway_delivery as delivery, openclaw_gateway_rpc as rpc, openclaw_routing as routing
+from app.services import (
+    openclaw_dispatch_reconciler as reconciler,
+    openclaw_gateway_delivery as delivery,
+    openclaw_gateway_rpc as rpc,
+    openclaw_routing as routing,
+)
 from app.services.openclaw_native_capacity import native_capacity
 from thread_lane_fixtures import ParkedThread
 
@@ -346,3 +351,79 @@ async def test_empty_claim_releases_capacity_to_the_next_lane(agent, monkeypatch
         await asyncio.wait_for(asyncio.wait(routing._wake_tasks), 1)
     assert [call.args[1] for call in claim.await_args_list] == [first.id, second.id]
     execute.assert_awaited_once()
+
+
+# Gateway answers of a real 2026.12.1 gateway (lab/results/B2-P3); only the structured fields decide the notice.
+def queued(stop_reason: str) -> rpc.GatewayAnswer:
+    return rpc.GatewayAnswer(status="timeout", stop_reason=stop_reason, timeout_phase="queue", provider_started=False)
+
+
+TIMED_OUT = "The agent timed out before completing this request."
+
+
+@pytest.mark.parametrize(
+    ("status", "gateway", "notice"),
+    [
+        pytest.param(
+            "timeout",
+            queued("timeout"),
+            routing.QUEUE_TIMEOUT_NOTICE,
+            id="own-queue-timeout",
+        ),
+        pytest.param(
+            "timeout",
+            queued("rpc"),
+            reconciler.INTERRUPTED_NOTICE,
+            id="queued-turn-aborted",
+        ),
+        pytest.param(
+            "timeout",
+            queued("restart"),
+            reconciler.INTERRUPTED_NOTICE,
+            id="queued-at-gateway-stop",
+        ),
+        pytest.param(
+            "timeout",
+            rpc.GatewayAnswer(True, status="timeout", timeout_phase="provider", provider_started=True),
+            TIMED_OUT,
+            id="run-timeout",
+        ),
+        pytest.param(
+            "timeout",
+            rpc.GatewayAnswer(True, status="timeout", stop_reason="rpc", replay_safe=True),
+            TIMED_OUT,
+            id="running-turn-aborted-at-the-deadline",
+        ),
+        pytest.param(
+            "timeout",
+            rpc.GatewayAnswer(status="timeout", timeout_phase="queue"),
+            TIMED_OUT,
+            id="provider-start-unknown",
+        ),
+        pytest.param("timeout", None, TIMED_OUT, id="adapter-without-gateway-answer"),
+        pytest.param(
+            "error",
+            rpc.GatewayAnswer(status="error", error_code="UNAVAILABLE"),
+            "The agent could not complete this request.",
+            id="error",
+        ),
+    ],
+)
+async def test_turn_ended_without_reply_settles_once_with_the_notice_its_gateway_answer_picks(
+    agent, monkeypatch, status, gateway, notice
+):
+    row = GatewayMessageRecord(uuid4(), agent.id, "queued", conversation_id="one")
+    outcome = rpc.TerminalOutcome(str(row.id), str(row.id), status, "", None, gateway=gateway)
+    settle = AsyncMock(return_value=None)
+    release = AsyncMock()
+    monkeypatch.setattr(routing, "_claim_wake", AsyncMock(return_value=row))
+    monkeypatch.setattr(rpc, "execute_gateway_turn", AsyncMock(return_value=outcome))
+    monkeypatch.setattr(routing.gateway_message_dao, "lane_head", AsyncMock(return_value=row))
+    monkeypatch.setattr(routing.gateway_message_dao, "release_delivery", release)
+    monkeypatch.setattr(delivery, "settle_native_report", settle)
+    routing._start_lane(agent, row)
+    while routing._wake_tasks:
+        await asyncio.wait_for(asyncio.wait(routing._wake_tasks), 1)
+    settle.assert_awaited_once_with(agent, row.id, notice)
+    # A turn that never started is settled, never handed back for an automatic resend.
+    release.assert_not_awaited()

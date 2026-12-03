@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import assert_never
+from typing import TYPE_CHECKING, Literal, assert_never
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -43,6 +43,13 @@ from app.services.openclaw_update_gate import OpenClawUpdateGateError, assert_wo
 from app.services.openclaw_wake_claim import claim_wake as _claim_wake
 from app.services.quota_guard import AgentExpired
 from app.services.turn_timing import TurnOutcomeKind, TurnTimeline
+
+if TYPE_CHECKING:
+    from app.services.openclaw_gateway_rpc import GatewayAnswer
+
+QUEUE_TIMEOUT_NOTICE = (
+    "The agent was busy with other work and could not start this request in time. Please send it again."
+)
 
 
 async def prepare_openclaw_message(
@@ -169,7 +176,7 @@ async def _run_inbox_wake(agent: AgentRecord, _content: str, message_id: UUID | 
         match outcome:
             case NotAdmittedOutcome():
                 _ = await drain_on_cancel(gateway_message_dao.release_delivery(claimed))
-            case TerminalOutcome(status=status, text=text):
+            case TerminalOutcome(status=status, text=text, gateway=gateway):
                 match status:
                     case "ok":
                         from app.services.openclaw_channel_media import native_completion_result
@@ -179,10 +186,8 @@ async def _run_inbox_wake(agent: AgentRecord, _content: str, message_id: UUID | 
                             result = await native_completion_result(agent, claimed, text)
                         except ReplyMediaError as error:
                             result = f"The agent could not return the generated file ({error.code})."
-                    case "error":
-                        result = "The agent could not complete this request."
-                    case "timeout":
-                        result = "The agent timed out before completing this request."
+                    case "error" | "timeout":
+                        result = _unanswered_notice(status, gateway)
                     case _:
                         assert_never(status)
                 report = await settle_native_report(agent, claimed.id, result)
@@ -205,6 +210,20 @@ async def _run_inbox_wake(agent: AgentRecord, _content: str, message_id: UUID | 
         release_turn()
         if timeline is not None:
             timeline.emit(outcome_kind)
+
+
+def _unanswered_notice(status: Literal["error", "timeout"], gateway: GatewayAnswer | None) -> str:
+    """Pick the settled text of a turn that ended without a reply from the gateway's structured fields alone."""
+    # The reconciler imports this module, so its notice is imported here.
+    from app.services.openclaw_dispatch_reconciler import INTERRUPTED_NOTICE
+
+    if gateway is not None and gateway.never_started:
+        # The input was withdrawn before delivery, so sending it again cannot repeat any work. Its own queue deadline
+        # means the session stayed busy; a restart or an abort interrupted the wait instead.
+        return QUEUE_TIMEOUT_NOTICE if gateway.stop_reason == "timeout" else INTERRUPTED_NOTICE
+    if status == "error":
+        return "The agent could not complete this request."
+    return "The agent timed out before completing this request."
 
 
 _dispatcher = NativeDispatcher(
