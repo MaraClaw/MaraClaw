@@ -1,4 +1,4 @@
-"""Typed inbound document-parse failures. Callers should not import `anydoc`."""
+"""Typed inbound document-parse failures. Callers should not import `docling`."""
 
 from __future__ import annotations
 
@@ -8,7 +8,11 @@ class DocumentParseError(Exception):
 
 
 class UnsupportedDocumentError(DocumentParseError):
-    """Unknown format, or one that cannot be converted (an image-only PDF)."""
+    """Unknown format, or one that cannot be converted."""
+
+
+class ScannedDocumentError(DocumentParseError):
+    """PDF has no extractable text layer; text needs OCR."""
 
 
 class MalformedDocumentError(DocumentParseError):
@@ -56,4 +60,4 @@ class DocumentParseTimeoutError(DocumentParseError):
 
 
 class DocumentParseUnavailableError(DocumentParseError):
-    """The local anydoc binding is not installed."""
+    """The local docling install or its model weights are not available."""

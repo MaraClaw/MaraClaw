@@ -20,13 +20,24 @@ export class ChunkLoadError extends Error {
   }
 }
 
+const speculativeFailures = new WeakSet<object>()
+
+/** True when a failed import reached only a route preload, so `main.tsx` must not reload the page for it. */
+export function isSpeculativeImportFailure(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && speculativeFailures.has(error)
+}
+
 /**
  * `React.lazy` replays a rejected import for the life of the page, so a failed load rejects with a ChunkLoadError
  * whose `retry` swaps in a new lazy component: the route then downloads again without a full reload.
+ * `preload` starts the same shared import early. Its failure is swallowed and forgotten, so the route still imports
+ * afresh when it renders, and a failure nothing rendered was waiting for is marked speculative.
  */
-export function retryingLazy(load: () => Promise<ComponentType>): ComponentType {
+export function retryingLazy(load: () => Promise<ComponentType>): ComponentType & { readonly preload: () => void } {
+  const shared = retryingImport(load)
+  let rendered: Promise<ComponentType> | null = null
   const attempt = (): LazyExoticComponent<ComponentType> => {
-    const current = lazy(() => load().then(
+    const current = lazy(() => (rendered = shared()).then(
       (component) => ({ default: component }),
       (error: unknown) => {
         throw new ChunkLoadError(() => { if (route === current) route = attempt() }, error)
@@ -35,7 +46,15 @@ export function retryingLazy(load: () => Promise<ComponentType>): ComponentType 
     return current
   }
   let route = attempt()
-  return function RetryingLazy() {
+  function RetryingLazy() {
     return createElement(route)
   }
+  return Object.assign(RetryingLazy, {
+    preload() {
+      const pending = shared()
+      void pending.catch((error: unknown) => {
+        if (pending !== rendered && typeof error === 'object' && error !== null) speculativeFailures.add(error)
+      })
+    },
+  })
 }

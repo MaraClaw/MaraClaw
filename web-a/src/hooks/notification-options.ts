@@ -5,6 +5,7 @@ import {
   archiveNotification, restoreNotification, markSelectedNotificationsRead, markSelectedNotificationsUnread, archiveSelectedNotifications, restoreSelectedNotifications,
   type NotificationPage, type NotificationId, type NotificationUnreadCount, type NotificationView,
 } from '../lib/notifications-api.ts'
+import { polledQuery } from '../lib/poll-resume.ts'
 
 export const notificationKeys = {
   all: ['admin-notifications'] as const,
@@ -19,7 +20,7 @@ export function notificationsOptions(cursor: string | null, enabled: boolean, vi
     queryKey: notificationKeys.list(cursor, view),
     queryFn: ({ signal }) => fetchNotifications(cursor, signal, view),
     enabled,
-    refetchInterval: 30_000,
+    ...polledQuery(30_000),
   })
 }
 
@@ -28,7 +29,7 @@ export function notificationUnreadOptions(enabled: boolean) {
     queryKey: notificationKeys.unread,
     queryFn: ({ signal }) => fetchNotificationUnreadCount(signal),
     enabled,
-    refetchInterval: 30_000,
+    ...polledQuery(30_000),
   })
 }
 

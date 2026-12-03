@@ -277,3 +277,7 @@ export async function fetchMyTenant(): Promise<{
 }> {
   return apiRequest('/api/tenants/me')
 }
+
+export function myTenantOptions() {
+  return { queryKey: ['tenant', 'me'] as const, queryFn: fetchMyTenant }
+}

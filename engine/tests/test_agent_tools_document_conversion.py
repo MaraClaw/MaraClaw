@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import io
 import pickle
 import sys
+import tempfile
 import threading
 import uuid
 import zipfile
@@ -14,7 +16,10 @@ from types import ModuleType, SimpleNamespace
 
 import anyio
 import pytest
+from openpyxl import Workbook as NormalWorkbook, load_workbook
+from openpyxl.utils.exceptions import IllegalCharacterError
 
+from app.config import get_settings
 from app.core.thread_lanes import ThreadLane
 from app.services import agent_tools, document_conversion
 from app.services.agent_tool_exec import (
@@ -27,7 +32,7 @@ from app.services.agent_tool_exec import (
 )
 from app.services.agent_tool_exec.registry import ToolArguments
 from app.services.agent_tools import ToolParameters
-from app.services.document_conversion import conversion_lane, csv as csv_conversion
+from app.services.document_conversion import bounded_input, conversion_lane, csv as csv_conversion
 from thread_lane_fixtures import forbid_shared_threads
 
 
@@ -172,15 +177,19 @@ def test_csv_core_when_delimited_rows_then_detects_delimiter_and_strips_blank_ce
     source.write_text("one;two;;\nthree;four; ;\n", encoding="utf-8")
     rows: list[list[str]] = []
     saved: list[str] = []
+    write_only_modes: list[bool] = []
 
     class Worksheet:
         def append(self, values: list[str]) -> None:
             rows.append(values)
 
     class Workbook:
-        def __init__(self) -> None:
-            self.active = Worksheet()
-            self.worksheets = [self.active]
+        def __init__(self, *, write_only: bool = False) -> None:
+            write_only_modes.append(write_only)
+            self.sheet = Worksheet()
+
+        def create_sheet(self) -> Worksheet:
+            return self.sheet
 
         def save(self, path: str) -> None:
             saved.append(path)
@@ -199,6 +208,7 @@ def test_csv_core_when_delimited_rows_then_detects_delimiter_and_strips_blank_ce
     assert result == "✅ Successfully converted CSV to Excel: target.xlsx"
     assert rows == [["one", "two"], ["three", "four"]]
     assert saved == [str(target)]
+    assert write_only_modes == [True]
 
 
 def _staged_beside(staged: Path, target: Path) -> Path:
@@ -923,3 +933,317 @@ async def test_real_cores_publish_their_documents_through_the_handlers(
     with zipfile.ZipFile(tmp_path / "notes.docx") as document:
         assert "word/document.xml" in document.namelist()
     assert _files(tmp_path) == ["notes.docx", "notes.md", "out.xlsx", "source.csv"]
+
+
+_HANDLERS = [
+    ("_convert_csv_to_xlsx", "source.csv", "out.xlsx"),
+    ("_convert_html_to_pdf", "source.html", "out.pdf"),
+    ("_convert_html_to_pptx", "source.html", "out.pptx"),
+    ("_convert_markdown_to_docx", "source.md", "out.docx"),
+    ("_convert_markdown_to_pdf", "source.md", "out.pdf"),
+]
+
+
+@pytest.mark.parametrize(("handler_name", "source_name", "target_name"), _HANDLERS)
+async def test_oversized_source_is_refused_before_a_lane_slot_is_taken(
+    tmp_path: Path,
+    deadline: ManualDeadline,
+    one_slot_lane: None,
+    monkeypatch: pytest.MonkeyPatch,
+    handler_name: str,
+    source_name: str,
+    target_name: str,
+):
+    # Given: a limit of 8 bytes, a 9-byte source, converters that must not start, and the lane's one thread held
+    monkeypatch.setattr(get_settings(), "DOCUMENT_CONVERSION_MAX_INPUT_BYTES", 8)
+    source = tmp_path / source_name
+    _ = source.write_bytes(b"x" * 9)
+    monkeypatch.setattr(agent_tools, "_resolve_tool_source_path", lambda *_args, **_kwargs: source)
+    monkeypatch.setattr(agent_tools, "_resolve_tool_target_path", lambda *_args, **_kwargs: tmp_path / target_name)
+    started: list[str] = []
+
+    def core(*_args: object) -> str:
+        started.append("core")
+        return "✅ converted"
+
+    async def html_renderer(*_args: object) -> str:
+        started.append("html")
+        return "✅ converted"
+
+    monkeypatch.setattr(document_convert, "_csv_to_xlsx", core)
+    monkeypatch.setattr(document_convert.markdown_conversion, "_convert_markdown_to_docx", core)
+    monkeypatch.setattr(document_convert.markdown_conversion, "_convert_markdown_to_pdf", core)
+    monkeypatch.setattr(document_conversion, "convert_html_to_pdf", html_renderer)
+    monkeypatch.setattr(document_conversion, "convert_html_to_pptx", html_renderer)
+    probe = Probe()
+    held = asyncio.create_task(conversion_lane.run_conversion(probe.work, tmp_path, tmp_path, "held"))
+    await probe.wait_entered(1)
+
+    # When: the oversized source is converted, with the lane full and shared threads forbidden
+    with forbid_shared_threads(monkeypatch):
+        result = await asyncio.wait_for(
+            getattr(document_convert, handler_name)(
+                uuid.uuid4(), tmp_path, {"source_path": source_name, "target_path": target_name}
+            ),
+            10,
+        )
+
+    # Then: the tool refused it at once with an error naming the file and the limit, and no conversion began
+    assert result.startswith("❌ Conversion failed:")
+    assert source_name in result
+    assert "8 bytes" in result
+    assert started == []
+    assert probe.log == ["start held"]
+    assert deadline.timers == []
+    assert _files(tmp_path) == [source_name]
+    probe.gate.set()
+    assert await asyncio.wait_for(held, 10) == "converted held"
+
+
+async def test_source_exactly_at_the_limit_converts_and_one_more_byte_is_refused(
+    tmp_path: Path, convert_csv: Callable[[str], Coroutine[object, object, str]], monkeypatch: pytest.MonkeyPatch
+):
+    # Given: a 4-byte CSV and a limit of 4 bytes
+    monkeypatch.setattr(get_settings(), "DOCUMENT_CONVERSION_MAX_INPUT_BYTES", 4)
+
+    # When / Then: it converts, and the same file one byte longer is refused
+    assert (await convert_csv("out.xlsx")).startswith("✅")
+    converted = (tmp_path / "out.xlsx").read_bytes()
+    _ = (tmp_path / "source.csv").write_bytes(b"a,b\n\n")
+    refused = await convert_csv("out.xlsx")
+    assert refused.startswith("❌ Conversion failed:")
+    assert (tmp_path / "out.xlsx").read_bytes() == converted
+
+
+@pytest.mark.parametrize(
+    ("handler_name", "source_name", "target_name", "content"),
+    [
+        ("_convert_csv_to_xlsx", "source.csv", "out.xlsx", b"a,b\n"),
+        ("_convert_markdown_to_docx", "source.md", "out.docx", b"# Title\n"),
+        ("_convert_html_to_pptx", "source.html", "out.pptx", b"<p>x</p>"),
+    ],
+)
+async def test_source_that_grows_after_the_size_check_is_refused_by_the_bounded_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    handler_name: str,
+    source_name: str,
+    target_name: str,
+    content: bytes,
+):
+    # Given: a source within a 16-byte limit that passes the check and then grows past the limit
+    limit = 16
+    monkeypatch.setattr(get_settings(), "DOCUMENT_CONVERSION_MAX_INPUT_BYTES", limit)
+    source = tmp_path / source_name
+    _ = source.write_bytes(content)
+    monkeypatch.setattr(agent_tools, "_resolve_tool_source_path", lambda *_args, **_kwargs: source)
+    monkeypatch.setattr(agent_tools, "_resolve_tool_target_path", lambda *_args, **_kwargs: tmp_path / target_name)
+    check = document_convert._oversized_source
+
+    def check_then_grow(src_file: Path) -> str | None:
+        refusal = check(src_file)
+        with src_file.open("ab") as grown:
+            _ = grown.write(b"\n" + b"x" * limit)
+        return refusal
+
+    monkeypatch.setattr(document_convert, "_oversized_source", check_then_grow)
+    arguments: ToolArguments = {"source_path": source_name, "target_path": target_name}
+
+    # When: the tool converts it
+    grown = await getattr(document_convert, handler_name)(uuid.uuid4(), tmp_path, arguments)
+
+    # Then: the read refused it, with the same result a file that was already too large gets
+    monkeypatch.setattr(document_convert, "_oversized_source", check)
+    _ = source.write_bytes(b"x" * (limit + 1))
+    assert grown.startswith("❌ Conversion failed:")
+    assert grown == await getattr(document_convert, handler_name)(uuid.uuid4(), tmp_path, arguments)
+    assert _files(tmp_path) == [source_name]
+
+
+def test_bounded_text_read_matches_read_text_up_to_the_limit_and_stops_one_byte_past_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Given: a file of mixed newlines and non-ASCII text, and a limit equal to its size
+    path = tmp_path / "doc.txt"
+    data = "h\u00e9llo\r\nw\u00f6rld \u4e2d\u6587\r\n".encode()
+    _ = path.write_bytes(data)
+    readers: list[bounded_input._BoundedReader] = []
+
+    class RecordingReader(bounded_input._BoundedReader):
+        def __init__(self, source: io.FileIO, name: str, limit: int) -> None:
+            super().__init__(source, name, limit)
+            readers.append(self)
+
+    monkeypatch.setattr(bounded_input, "_BoundedReader", RecordingReader)
+    monkeypatch.setattr(get_settings(), "DOCUMENT_CONVERSION_MAX_INPUT_BYTES", len(data))
+
+    # When / Then: it reads exactly like read_text
+    assert bounded_input.read_bounded_text(path, "utf-8") == path.read_text(encoding="utf-8")
+
+    # And: a file that grew refuses after one byte past the limit, however large it became
+    _ = path.write_bytes(data + b"x" * 100_000)
+    with pytest.raises(bounded_input.SourceTooLargeError):
+        _ = bounded_input.read_bounded_text(path, "utf-8")
+    assert readers[-1]._consumed == len(data) + 1
+
+    # And: bytes that are not valid text fail to decode as they did with read_text
+    _ = path.write_bytes(b"\xff")
+    with pytest.raises(UnicodeDecodeError):
+        _ = bounded_input.read_bounded_text(path, "utf-8")
+
+
+@pytest.mark.parametrize("core_name", ["_convert_markdown_to_docx", "_convert_markdown_to_pdf"])
+def test_markdown_cores_read_their_source_within_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, core_name: str
+):
+    # Given: a Markdown file one byte over the limit and a renderer that must not be reached
+    monkeypatch.setattr(get_settings(), "DOCUMENT_CONVERSION_MAX_INPUT_BYTES", 8)
+    monkeypatch.setitem(sys.modules, "weasyprint", SimpleNamespace(HTML=lambda **_kwargs: AssertionError))
+    source = tmp_path / "source.md"
+    _ = source.write_bytes(b"# 12345678")
+    core: Callable[..., str] = getattr(document_convert.markdown_conversion, core_name)
+    arguments = (
+        (source, tmp_path / "out", "out", tmp_path) if core_name.endswith("pdf") else (source, tmp_path / "out", "out")
+    )
+
+    # When / Then: the core refuses it before writing anything
+    with pytest.raises(bounded_input.SourceTooLargeError):
+        _ = core(*arguments)
+    assert _files(tmp_path) == ["source.md"]
+
+
+def _cells(path: Path) -> list[list[tuple[object, str, str, int]]]:
+    """Every cell of the first sheet as (value, data type, number format, style id)."""
+    sheet = load_workbook(path).worksheets[0]
+    return [
+        [(cell.value, cell.data_type, cell.number_format, cell.style_id) for cell in row] for row in sheet.iter_rows()
+    ]
+
+
+def _normal_mode_cells(rows: list[list[str]], path: Path) -> list[list[tuple[object, str, str, int]]]:
+    """The cells the converter used to produce: the same rows appended to a normal-mode workbook."""
+    workbook = NormalWorkbook()
+    for row in rows:
+        _ = workbook.worksheets[0].append(row)
+    workbook.save(str(path))
+    return _cells(path)
+
+
+@pytest.mark.parametrize("bom", [b"\xef\xbb\xbf", b""], ids=["bom", "no-bom"])
+def test_csv_write_only_workbook_keeps_the_cells_and_types_of_the_normal_mode_workbook(tmp_path: Path, bom: bytes):
+    # Given: a CSV with formulas, numbers, leading zeros, non-ASCII, blank cells and rows, optionally BOM-prefixed
+    text = (
+        "name,qty,note\n"
+        "abc,123,007\n"
+        "=SUM(A1:A2),2024-01-01, x \n"
+        "\u4e2d\u6587,,@mention\n"
+        "'quote,1e5,-3.5\n"
+        ",,\n"
+        "a,,\n"
+        "\n"
+        "end,\n"
+    )
+    source = tmp_path / "source.csv"
+    _ = source.write_bytes(bom + text.encode())
+    rows = [
+        ["name", "qty", "note"],
+        ["abc", "123", "007"],
+        ["=SUM(A1:A2)", "2024-01-01", " x "],
+        ["\u4e2d\u6587", "", "@mention"],
+        ["'quote", "1e5", "-3.5"],
+        ["a"],
+        ["end"],
+    ]
+
+    # When: the CSV is converted
+    _ = csv_conversion._convert_csv_to_xlsx(source, tmp_path / "out.xlsx", "out.xlsx")
+
+    # Then: the sheet is what a normal-mode workbook holds for those rows, and the BOM is not part of a cell
+    produced = _cells(tmp_path / "out.xlsx")
+    assert produced == _normal_mode_cells(rows, tmp_path / "oracle.xlsx")
+    assert produced[0][0][0] == "name"
+    assert produced[2][0][1:2] == ("f",)
+    assert {cell[1] for row in produced for cell in row if cell[0] == "123"} == {"s"}
+
+
+def test_csv_keeps_universal_newline_semantics_of_the_row_reader(tmp_path: Path):
+    # Given: CRLF rows and a quoted cell that holds a newline
+    source = tmp_path / "source.csv"
+    _ = source.write_bytes(b'a;"b\nc"\r\n1;2\r\n')
+
+    # When: the CSV is converted
+    _ = csv_conversion._convert_csv_to_xlsx(source, tmp_path / "out.xlsx", "out.xlsx")
+
+    # Then: the quoted cell keeps its newline and each CRLF ends one row
+    assert [[cell[0] for cell in row] for row in _cells(tmp_path / "out.xlsx")] == [["a", "b\nc"], ["1", "2"]]
+
+
+def test_csv_delimiter_is_sniffed_from_a_bounded_head_not_the_whole_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Given: a file whose first ten lines use ';', followed by far more than the head of lines that use ','
+    source = tmp_path / "big.csv"
+    _ = source.write_text("a;b;c\n" * 10 + "x,y,z,1,2,3,4,5,6,7\n" * 40_000, encoding="utf-8")
+    readers: list[bounded_input._BoundedReader] = []
+
+    class RecordingReader(bounded_input._BoundedReader):
+        def __init__(self, source: io.FileIO, name: str, limit: int) -> None:
+            super().__init__(source, name, limit)
+            readers.append(self)
+
+    monkeypatch.setattr(bounded_input, "_BoundedReader", RecordingReader)
+
+    # When: the delimiter is sniffed
+    delimiter = csv_conversion._sniff_delimiter(source)
+
+    # Then: the first lines decided it and no more than the head was read
+    assert delimiter == ";"
+    assert source.stat().st_size > 2 * csv_conversion._SNIFF_HEAD_BYTES
+    assert [reader._consumed for reader in readers] == [csv_conversion._SNIFF_HEAD_BYTES]
+
+
+def test_csv_that_grows_after_it_was_sniffed_is_refused_by_the_row_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Given: a CSV that passes its sniff within the limit and then grows past it
+    monkeypatch.setattr(get_settings(), "DOCUMENT_CONVERSION_MAX_INPUT_BYTES", 16)
+    source = tmp_path / "source.csv"
+    _ = source.write_bytes(b"a,b\n")
+    sniff = csv_conversion._sniff_delimiter
+
+    def sniff_then_grow(src_file: Path) -> str:
+        delimiter = sniff(src_file)
+        with src_file.open("ab") as grown:
+            _ = grown.write(b"c,d\n" * 100)
+        return delimiter
+
+    monkeypatch.setattr(csv_conversion, "_sniff_delimiter", sniff_then_grow)
+
+    # When / Then: the row read refuses it and no workbook is written
+    with pytest.raises(bounded_input.SourceTooLargeError):
+        _ = csv_conversion._convert_csv_to_xlsx(source, tmp_path / "out.xlsx", "out.xlsx")
+    assert not (tmp_path / "out.xlsx").exists()
+
+
+def test_csv_that_fails_midway_leaves_no_spooled_rows_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # Given: temporary files confined to a scratch directory, and a CSV whose second row cannot be a cell
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    source = tmp_path / "source.csv"
+    target = tmp_path / "out.xlsx"
+    _ = source.write_bytes(b"a,b\nc\x01,d\n")
+
+    # When: the CSV is converted
+    with pytest.raises(IllegalCharacterError):
+        _ = csv_conversion._convert_csv_to_xlsx(source, target, "out.xlsx")
+
+    # Then: the rows spooled before the failure are gone and no workbook was written
+    assert list(scratch.iterdir()) == []
+    assert not target.exists()
+
+    # And: a conversion that succeeds leaves none either
+    _ = source.write_bytes(b"a,b\n")
+    _ = csv_conversion._convert_csv_to_xlsx(source, target, "out.xlsx")
+    assert list(scratch.iterdir()) == []
+    assert target.exists()

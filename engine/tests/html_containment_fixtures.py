@@ -24,6 +24,7 @@ from PIL import Image
 from app.core.json_types import JsonObject, json_as_int, json_as_str, json_loads_object, json_object_from
 
 HTTP_PORT = 9
+PDF_STREAM = "pdf-stream"
 
 
 def png_bytes(color: tuple[int, int, int]) -> bytes:
@@ -91,6 +92,17 @@ def build_containment_workspace(tmp_path: Path) -> ContainmentWorkspace:
     )
 
 
+def pdf_chunk(data: bytes, *, eof: bool = False) -> JsonObject:
+    """The reply to one `IO.read` that returns `data` (possibly none) as base64, with or without the end of stream."""
+    return {"result": {"base64Encoded": True, "data": base64.b64encode(data).decode(), "eof": eof}}
+
+
+def pdf_stream_replies(pdf: bytes, size: int) -> list[JsonObject]:
+    """The replies of a stream that hands `pdf` out `size` bytes at a time, `eof` on the last one."""
+    chunks = [pdf[start : start + size] for start in range(0, len(pdf), size)] or [b""]
+    return [pdf_chunk(chunk, eof=index == len(chunks) - 1) for index, chunk in enumerate(chunks)]
+
+
 class FakeDevToolsPage:
     """Scripted DevTools page target.
 
@@ -99,6 +111,10 @@ class FakeDevToolsPage:
     answered, the way Chrome holds ``Page.navigate`` until its document request
     is decided. A session that only reads while waiting for its own reply would
     deadlock here instead of finishing.
+
+    ``pdf`` makes ``Page.printToPDF`` answer with a stream (``PDF_STREAM``) that hands those bytes out five at a
+    time; ``streams`` scripts the ``IO.read`` replies of other handles, in order. Closed handles are recorded.
+    The connection drops when ``drop_on`` is sent.
     """
 
     def __init__(
@@ -108,15 +124,24 @@ class FakeDevToolsPage:
         trigger_method: str = "Page.navigate",
         results: dict[str, JsonObject] | None = None,
         close_on_trigger: bool = False,
+        pdf: bytes | None = None,
+        streams: dict[str, list[JsonObject]] | None = None,
+        drop_on: str | None = None,
     ) -> None:
         self.commands: list[JsonObject] = []
+        self.closed_streams: list[str] = []
         self.decisions: dict[str, JsonObject] = {}
         self.load_event_sent: bool = False
         self._incoming: asyncio.Queue[str | None] = asyncio.Queue()
         self._request_urls: list[str] = request_urls
         self._trigger_method: str = trigger_method
         self._results: dict[str, JsonObject] = results or {}
+        self._streams: dict[str, list[JsonObject]] = {name: list(replies) for name, replies in (streams or {}).items()}
+        if pdf is not None:
+            self._results = {**self._results, "Page.printToPDF": {"stream": PDF_STREAM}}
+            self._streams[PDF_STREAM] = pdf_stream_replies(pdf, 5)
         self._close_on_trigger: bool = close_on_trigger
+        self._drop_on: str | None = drop_on
         self._paused: dict[str, str] = {}
         self._held_reply: int | None = None
 
@@ -129,6 +154,9 @@ class FakeDevToolsPage:
         method = json_as_str(command.get("method"))
         command_id = json_as_int(command.get("id"))
         params = json_object_from(command.get("params"))
+        if method == self._drop_on:
+            self._incoming.put_nowait(None)
+            return
         if method == self._trigger_method:
             if self._close_on_trigger:
                 self._incoming.put_nowait(None)
@@ -148,6 +176,11 @@ class FakeDevToolsPage:
             self._emit({"id": command_id, "result": {}})
             self._release_when_answered()
             return
+        if method == "IO.read":
+            self._emit({"id": command_id, **self._streams[json_as_str(params.get("handle")) or ""].pop(0)})
+            return
+        if method == "IO.close":
+            self.closed_streams.append(json_as_str(params.get("handle")) or "")
         self._emit({"id": command_id, "result": self._results.get(method or "", {})})
 
     async def recv(self) -> str:

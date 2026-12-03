@@ -40,7 +40,8 @@ export async function runBroadcastJobCases({ scenario, capture }) {
       await capture(page, `${prefix}-status-error`)
       const requests = state.jobRequests.length
       await page.clock.fastForward(60_000)
-      assert.equal(state.jobRequests.length, requests)
+      // The failed status backs off with jitter (2 s doubling, 60 s ceiling), so a bound proves polling resumed
+      await expect.poll(() => state.jobRequests.length).toBeGreaterThan(requests)
       assert.equal(state.exchanges.length, 1)
       assert.equal(state.emailRequests.length, 0)
       assert.equal(state.historyRequests.length, historyRequests)

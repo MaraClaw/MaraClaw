@@ -9,6 +9,7 @@ from app.services.document_parser import worker_cleanup
 
 class GroupProcess:
     pid: int | None = 123456789
+    exitcode: int | None = None
 
     def __init__(self, *, join_fails: bool = False) -> None:
         self.alive = True

@@ -14,6 +14,7 @@ from app.db.errors import DbError
 from app.records.agent import AgentRecord
 from app.runtime.tasks import capped_backoff, loop_progress
 from app.services.workspace_mirror import PASS_BUDGET_SECONDS, agent_state_dir, durable_store, mirror_agent
+from app.services.workspace_mirror_sides import RemoteListings
 
 PAGE_SIZE: Final = 50
 DB_RETRY_BASE_SECONDS: Final = 1.0
@@ -42,10 +43,15 @@ async def start_workspace_mirror_worker() -> None:
     still beats. A database error reading a page
     is retried in place with capped backoff, resumes from the same cursor and never beats. When there is no durable
     store to mirror into (local storage, or the mirror disabled) the loop keeps beating and sleeping without paging.
+
+    Each agent's last full storage listing stays in this loop's memory for its next pass; a round drops the listings of
+    agents it did not page, and a restarted loop starts with none.
     """
     progress = loop_progress()
     failures = 0
     cursor: UUID | None = None
+    listings = RemoteListings()
+    paged: set[UUID] = set()
     new_trace_id()
     while True:
         if durable_store() is None:
@@ -60,12 +66,15 @@ async def start_workspace_mirror_worker() -> None:
             failures += 1
             continue
         failures = 0
-        await _mirror_page(page, progress.beat)
+        paged.update(agent.id for agent in page)
+        await _mirror_page(page, progress.beat, listings)
         progress.beat()
         if len(page) == PAGE_SIZE:
             cursor = page[-1].id
             continue
         cursor = None
+        listings.retain(paged)
+        paged.clear()
         await sleep(get_settings().WORKSPACE_MIRROR_INTERVAL_SECONDS)
         new_trace_id()
 
@@ -80,7 +89,7 @@ def _claim(waiting: list[AgentRecord], busy: set[UUID | None]) -> AgentRecord | 
     return None
 
 
-async def _mirror_page(page: Sequence[AgentRecord], beat: Callable[[], None]) -> None:
+async def _mirror_page(page: Sequence[AgentRecord], beat: Callable[[], None], listings: RemoteListings) -> None:
     """Mirror `page` with a fixed number of lanes, each one agent at a time and no tenant in two lanes at once.
 
     Tenants never overlap so one company's pushes do not queue behind each other on the quota ledger's lock timeout,
@@ -100,7 +109,7 @@ async def _mirror_page(page: Sequence[AgentRecord], beat: Callable[[], None]) ->
                 if agent is None:
                     return
             try:
-                await _mirror(agent)
+                await _mirror(agent, listings)
             finally:
                 async with freed:
                     busy.discard(agent.tenant_id)
@@ -112,9 +121,9 @@ async def _mirror_page(page: Sequence[AgentRecord], beat: Callable[[], None]) ->
             group.start_soon(lane)
 
 
-async def _mirror(agent: AgentRecord) -> None:
+async def _mirror(agent: AgentRecord, listings: RemoteListings) -> None:
     try:
         if await AsyncPath(agent_state_dir(agent.id)).is_dir():
-            _ = await mirror_agent(agent)
+            _ = await mirror_agent(agent, listings)
     except Exception as exc:
         logger.bind(exception_type=type(exc).__name__).warning("[WorkspaceMirror] mirroring failed agent={}", agent.id)

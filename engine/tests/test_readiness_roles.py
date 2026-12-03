@@ -65,6 +65,7 @@ async def test_actual_start_registers_required_role_evidence(
         capacity_renewal_worker,
         chat_history_retention_worker,
         company_transfer_cleanup,
+        document_ocr_worker,
         gateway_report_relay,
         heartbeat,
         openclaw_delayed_replies,
@@ -140,6 +141,7 @@ async def test_actual_start_registers_required_role_evidence(
     monkeypatch.setattr(openclaw_delayed_replies, "openclaw_delayed_reply_loop", loop)
     monkeypatch.setattr(task_lease, "task_lease_recovery_loop", loop)
     monkeypatch.setattr(chat_history_retention_worker, "start_chat_history_retention_worker", loop)
+    monkeypatch.setattr(document_ocr_worker, "start_document_ocr_worker", loop)
     monkeypatch.setattr(agent_workspace_quota_worker, "start_agent_workspace_quota_worker", loop)
     monkeypatch.setattr(workspace_mirror_worker, "start_workspace_mirror_worker", loop)
     monkeypatch.setattr(agent_resource_pressure_worker, "start_agent_resource_pressure_worker", loop)
@@ -169,6 +171,7 @@ async def test_actual_start_registers_required_role_evidence(
         if role_enabled(roles, "worker"):
             assert required["openclaw_dispatch"][1] is False
         assert ("chat_history_retention" in required) == role_enabled(roles, "worker")
+        assert ("document_ocr" in required) == role_enabled(roles, "worker")
         assert ("agent_workspace_quota" in required) == role_enabled(roles, "worker")
         assert ("workspace_mirror" in required) == role_enabled(roles, "worker")
         assert ("agent_resource_pressure" in required) == role_enabled(roles, "worker")

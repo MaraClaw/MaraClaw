@@ -1,4 +1,4 @@
-"""Inbound office-document parsing through local anydoc (firecrawl-anydoc)."""
+"""Inbound office-document parsing through local docling."""
 
 from app.services.document_parser.errors import (
     DocumentParseError,
@@ -9,16 +9,16 @@ from app.services.document_parser.errors import (
     MalformedDocumentError,
     MissingDocumentPartError,
     ResourceLimitedDocumentError,
+    ScannedDocumentError,
     UnsupportedDocumentError,
 )
 from app.services.document_parser.runtime import (
-    MAX_CONCURRENCY,
-    SLOT_WAIT_SECONDS,
     TIMEOUT_SECONDS,
     convert_document_isolated,
     convert_document_isolated_async,
     extract_xlsx_sheets_isolated,
     extract_xlsx_sheets_isolated_async,
+    ocr_document_isolated_async,
 )
 from app.services.document_parser.service import (
     IMAGE_EXTENSIONS,
@@ -31,6 +31,7 @@ from app.services.document_parser.service import (
     convert_document,
     convert_document_path,
     decode_text_bytes,
+    document_type,
     extract_document_text,
     extract_xlsx_sheets,
     format_parse_failure,
@@ -47,12 +48,10 @@ from app.services.document_parser.service import (
 __all__ = [
     "IMAGE_EXTENSIONS",
     "IMAGE_UPLOAD_MAX_BYTES",
-    "MAX_CONCURRENCY",
     "MAX_INPUT_BYTES",
     "MAX_OUTPUT_CHARS",
     "OFFICE_EXTENSIONS",
     "PREVIEW_MAX_CHARS",
-    "SLOT_WAIT_SECONDS",
     "TEXT_EXTENSIONS",
     "TIMEOUT_SECONDS",
     "DocumentParseError",
@@ -63,12 +62,14 @@ __all__ = [
     "MalformedDocumentError",
     "MissingDocumentPartError",
     "ResourceLimitedDocumentError",
+    "ScannedDocumentError",
     "UnsupportedDocumentError",
     "convert_document",
     "convert_document_isolated",
     "convert_document_isolated_async",
     "convert_document_path",
     "decode_text_bytes",
+    "document_type",
     "extract_document_text",
     "extract_xlsx_sheets",
     "extract_xlsx_sheets_isolated",
@@ -77,6 +78,7 @@ __all__ = [
     "is_plain_text_document",
     "needs_extraction",
     "normalize_markdown",
+    "ocr_document_isolated_async",
     "preview_kind",
     "read_bytes_limited",
     "save_extracted_markdown",

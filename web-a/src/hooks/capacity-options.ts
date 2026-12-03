@@ -9,6 +9,7 @@ import {
 } from '../lib/capacity-api.ts'
 import { CapacityGuardError } from '../lib/capacity-errors.ts'
 import { ApiError } from '../lib/http.ts'
+import { polledQuery } from '../lib/poll-resume.ts'
 import type { PlainMessageKey } from '../lib/translations.ts'
 import { notificationKeys } from './notification-options.ts'
 
@@ -26,7 +27,7 @@ export function capacityOverviewOptions(tenantId: string | null, enabled: boolea
   return queryOptions({
     queryKey: capacityKeys.overview(tenantId),
     queryFn: ({ signal }) => fetchCapacityOverview(tenantId, signal),
-    enabled, retry: false, refetchInterval: 300_000,
+    enabled, retry: false, ...polledQuery(300_000),
   })
 }
 
@@ -34,7 +35,7 @@ export function capacityOrdersOptions(tenantId: string | null, limit: number, cu
   return queryOptions({
     queryKey: capacityKeys.orders(tenantId, limit, cursor),
     queryFn: ({ signal }) => fetchCapacityOrders({ tenantId, limit, cursor }, signal),
-    enabled, retry: false, refetchInterval: 60_000,
+    enabled, retry: false, ...polledQuery(60_000),
   })
 }
 
@@ -42,7 +43,7 @@ export function capacityOrderOptions(id: CapacityOrderId | null, enabled: boolea
   return queryOptions({
     queryKey: capacityKeys.order(id),
     queryFn: id ? ({ signal }) => fetchCapacityOrder(id, signal) : skipToken,
-    enabled: enabled && id !== null, retry: false, refetchInterval: 30_000,
+    enabled: enabled && id !== null, retry: false, ...polledQuery(30_000),
   })
 }
 
@@ -50,7 +51,7 @@ export function capacityReviewListOptions(status: CapacityOrderStatus, cursor: s
   return queryOptions({
     queryKey: capacityKeys.reviewList(status, cursor),
     queryFn: ({ signal }) => fetchCapacityReviewOrders(status, cursor, signal),
-    enabled, retry: false, refetchInterval: 30_000,
+    enabled, retry: false, ...polledQuery(30_000),
   })
 }
 
@@ -58,7 +59,7 @@ export function capacityReviewDetailOptions(id: CapacityOrderId | null, enabled:
   return queryOptions({
     queryKey: capacityKeys.reviewDetail(id),
     queryFn: id ? ({ signal }) => fetchCapacityReviewOrder(id, signal) : skipToken,
-    enabled: enabled && id !== null, retry: false, refetchInterval: 30_000,
+    enabled: enabled && id !== null, retry: false, ...polledQuery(30_000),
   })
 }
 

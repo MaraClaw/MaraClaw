@@ -14,11 +14,14 @@ from pathlib import Path
 import pytest
 from pydantic import TypeAdapter
 
+from app.config import get_settings
 from app.services.document_parser import runtime
 
 
 def descendant_worker(src: str, _filename: str, _out: str, _err: str, _extra: int | None) -> None:
-    os.setsid()
+    # A warm worker is a session leader already; a one-shot target becomes one here.
+    with contextlib.suppress(PermissionError):
+        os.setsid()
     child = subprocess.Popen(
         [
             sys.executable,
@@ -48,13 +51,17 @@ def wait_for_ready(ready: Path) -> None:
         time.sleep(0.01)
 
 
+@pytest.mark.parametrize("max_jobs", [0, 3], ids=["one-shot", "warm"])
 async def test_cancel_reaps_real_spawned_group_including_term_ignoring_descendant(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, max_jobs: int
 ) -> None:
     # Given
     ready = tmp_path / "ready.json"
+    while runtime._IDLE_WORKERS:
+        assert runtime._discard_parked(runtime._IDLE_WORKERS.pop())
     children_before = {child.pid for child in mp.active_children()}
-    monkeypatch.setattr(runtime, "convert_worker", descendant_worker)
+    monkeypatch.setattr(get_settings(), "DOCUMENT_PARSER_WORKER_MAX_JOBS", max_jobs)
+    monkeypatch.setattr(runtime, "convert_job" if max_jobs else "convert_worker", descendant_worker)
     task = asyncio.create_task(runtime.convert_document_isolated_async(str(ready).encode(), "report.docx"))
     try:
         await asyncio.to_thread(wait_for_ready, ready)
@@ -71,10 +78,10 @@ async def test_cancel_reaps_real_spawned_group_including_term_ignoring_descendan
                 os.kill(descendant, 0)
             assert {child.pid for child in mp.active_children()} == children_before
             assert not runtime._QUARANTINED_JOBS
-            assert runtime._CONVERT_PERMITS.acquire(blocking=False)
-            assert runtime._CONVERT_PERMITS.acquire(blocking=False)
-            runtime._CONVERT_PERMITS.release()
-            runtime._CONVERT_PERMITS.release()
+            for _ in range(runtime.PARSE_SLOTS):
+                assert runtime._CONVERT_PERMITS.acquire(blocking=False)
+            for _ in range(runtime.PARSE_SLOTS):
+                runtime._CONVERT_PERMITS.release()
         finally:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(leader, signal.SIGKILL)

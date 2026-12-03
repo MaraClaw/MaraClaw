@@ -99,6 +99,7 @@ async def test_submission_persists_normalized_snapshot_and_notifies_genesis_once
         "guest_cpu_shares": 1536,
         "guest_pids_limit": 768,
         "workspace_disk_bytes": 5368709120,
+        "ocr_max_pages": 3,
         "storage_addon_bytes": 10737418240,
         "storage_addon_monthly_usd": 5,
         "workspace_disk_addon_bytes": 5368709120,

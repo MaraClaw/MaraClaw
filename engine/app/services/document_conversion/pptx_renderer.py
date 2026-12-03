@@ -7,6 +7,7 @@ from typing import TypeIs, cast
 
 from app.core.json_types import is_any_list
 from app.core.logging import logger
+from app.services.document_conversion.bounded_input import read_bounded_text
 from app.services.document_conversion.chrome_renderer import collect_browser_layout
 from app.services.document_conversion.chrome_runtime import cleanup_temporary_paths
 from app.services.document_conversion.conversion_lane import run_conversion
@@ -72,7 +73,7 @@ async def render_html_to_pptx(
         from pptx.util import Inches, Pt
 
         policy = await run_conversion(ResourcePolicy.for_workspace, ws)
-        html_content = await run_conversion(src_file.read_text, encoding="utf-8")
+        html_content = await run_conversion(read_bounded_text, src_file, "utf-8")
         soup = await run_conversion(BeautifulSoup, html_content, "html.parser")
 
         design_w_px = _as_int(arguments.get("design_width"), 1280)

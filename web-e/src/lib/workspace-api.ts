@@ -140,8 +140,8 @@ export async function listSkills(): Promise<SkillRow[]> {
   return apiRequest('/api/skills/')
 }
 
-export async function searchClawhub(q: string): Promise<Array<{ slug: string; name?: string; description?: string }>> {
-  return apiRequest(`/api/skills/clawhub/search?q=${encodeURIComponent(q)}`)
+export async function searchClawhub(q: string, signal?: AbortSignal): Promise<Array<{ slug: string; name?: string; description?: string }>> {
+  return apiRequest(`/api/skills/clawhub/search?q=${encodeURIComponent(q)}`, { ...(signal === undefined ? {} : { signal }) })
 }
 
 export async function installClawhub(slug: string): Promise<unknown> {

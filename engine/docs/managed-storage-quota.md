@@ -13,7 +13,7 @@ Hard per-agent byte quota on files persisted through the managed S3 backend. The
 
 ## Ledger (`agent_storage_usage`, `agent_storage_objects`)
 
-No foreign keys, so accounting outlives the agent, user and tenant rows. The usage row is the per-agent serialization point (`SELECT … FOR UPDATE`, `lock_timeout` 5 s) and `charged_bytes` always equals the sum of each object's `GREATEST(committed_bytes, reserved_bytes)`. Reservations commit on a connection of the **durable pool** (`app/db/pool.py` `durable_pool`, `session.durable_transaction`), never on the request's connection: the request transaction is neither committed early nor needed to be durable, and a saturated request pool cannot starve a holder that is waiting for it.
+No foreign keys, so accounting outlives the agent, user and tenant rows. The usage row is the per-agent serialization point (`agent_storage_dao.lock_usage` locks it with an `UPDATE` that advances `change_stamp`, `lock_timeout` 5 s) and `charged_bytes` always equals the sum of each object's `GREATEST(committed_bytes, reserved_bytes)`. Every ledger transaction takes that lock first, so `change_stamp` moves with every managed mutation, a same-size overwrite and a reservation that never settles included; the workspace mirror reuses an agent's storage listing while it holds ([workspace-mirror.md](workspace-mirror.md#storage-listing-reuse)). Reservations commit on a connection of the **durable pool** (`app/db/pool.py` `durable_pool`, `session.durable_transaction`), never on the request's connection: the request transaction is neither committed early nor needed to be durable, and a saturated request pool cannot starve a holder that is waiting for it.
 
 ## Protocol (`quota_ledger.py`, `quota_s3.py`)
 

@@ -943,21 +943,6 @@ class AgentManager:
             logger.error(f"Failed to remove container: {e}")
             return False
 
-    async def archive_agent_files(self, agent_id: uuid.UUID) -> Path:
-        """Archive agent files to a backup location and return the archive directory."""
-        agent_dir = self._agent_dir(agent_id)
-        local_root = settings.STORAGE_LOCAL_ROOT or settings.AGENT_DATA_DIR
-        archive_dir = Path(local_root) / "_archived"
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-        dest = archive_dir / f"{agent_id}_{timestamp}"
-        if agent_dir.exists():
-            _ = shutil.move(str(agent_dir), str(dest))
-            logger.info(f"Archived agent files to {dest}")
-        else:
-            dest.mkdir(parents=True, exist_ok=True)
-        return dest
-
     def get_container_status(self, agent: AgentRecord) -> ContainerStatus | InspectedContainerStatus:
         """Get real-time container status."""
         if not self.docker_client or agent.container_id in (None, ""):

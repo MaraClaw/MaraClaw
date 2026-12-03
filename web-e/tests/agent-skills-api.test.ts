@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { QueryClient } from '@tanstack/react-query'
 
+import { clawhubSearchOptions, retryClawhubSearch } from '../src/hooks/agent-skills-options.ts'
 import { listInstalledAgentSkills } from '../src/lib/agent-skills-api.ts'
 import { authSession } from '../src/lib/auth-session.ts'
 import { ApiError, StaleSessionError } from '../src/lib/http.ts'
-import type { FileInfo } from '../src/lib/workspace-api.ts'
+import { searchClawhub, type FileInfo } from '../src/lib/workspace-api.ts'
+import { assertForwardsCancellation } from './cancellation-fixture.ts'
 import { DiscoveryBodyResponse } from './discovery-fixture.ts'
+import { throttled } from './poll-fixture.ts'
 
 const file = (path: string, is_dir = false): FileInfo => ({ path, name: path.split('/').at(-1) ?? '', is_dir, size: 0 })
 
@@ -182,4 +186,81 @@ test('owner replacement during a child body rejects discovery and stops pending 
   body.result.resolve('[]')
   await rejected
   assert.equal(paths.length, 5)
+})
+
+test('a ClawHub search sends its encoded term and its request follows the caller\'s cancellation', async (t) => {
+  // Given
+  const controller = new AbortController()
+  const signals: (AbortSignal | null | undefined)[] = []
+  const urls: URL[] = []
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    urls.push(new URL(String(input), 'http://fixture.test'))
+    signals.push(init?.signal)
+    return Response.json([{ slug: 'research' }])
+  })
+  // When
+  const rows = await searchClawhub('market & research', controller.signal)
+  // Then
+  assert.deepEqual(rows, [{ slug: 'research' }])
+  assert.deepEqual(urls.map((url) => [url.pathname, url.searchParams.get('q')]), [['/api/skills/clawhub/search', 'market & research']])
+  assertForwardsCancellation(signals, controller)
+})
+
+for (const [typed, term, enabled] of [
+  ['  market  ', 'market', true],
+  ['ab', 'ab', true],
+  [' a ', 'a', false],
+  ['   ', '', false],
+  ['', '', false],
+] as const) {
+  test(`the ClawHub query for ${JSON.stringify(typed)} is keyed on ${JSON.stringify(term)} and ${enabled ? 'runs' : 'waits for two characters'}`, () => {
+    // When
+    const options = clawhubSearchOptions(typed)
+    // Then
+    assert.deepEqual(options.queryKey, ['clawhub', term])
+    assert.equal(options.enabled, enabled)
+  })
+}
+
+test('a ClawHub search left behind by a newer term is cancelled in flight', async (t) => {
+  // Given
+  const client = new QueryClient()
+  t.after(() => client.clear())
+  const signals: (AbortSignal | null | undefined)[] = []
+  const started = Promise.withResolvers<void>()
+  t.mock.method(globalThis, 'fetch', (_input: string | URL | Request, init?: RequestInit) => {
+    signals.push(init?.signal)
+    started.resolve()
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+    })
+  })
+  const options = clawhubSearchOptions('market')
+  const search = assert.rejects(client.fetchQuery(options))
+  await started.promise
+  // When
+  await client.cancelQueries({ queryKey: options.queryKey })
+  // Then
+  await search
+  assert.equal(signals[0]?.aborted, true)
+})
+
+test('a throttled ClawHub search surfaces its 429 with the Retry-After and is never retried', async (t) => {
+  // Given
+  const client = new QueryClient()
+  t.after(() => client.clear())
+  const fetch = t.mock.method(globalThis, 'fetch', async () => throttled(429, '30'))
+  // When / Then
+  await assert.rejects(
+    client.fetchQuery(clawhubSearchOptions('market')),
+    (error: unknown) => error instanceof ApiError && error.status === 429 && error.retryAfterMs === 30_000,
+  )
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
+test('every other ClawHub failure keeps the one shared retry', () => {
+  assert.equal(retryClawhubSearch(0, new ApiError(502, 'ClawHub is down')), true)
+  assert.equal(retryClawhubSearch(0, new TypeError('network')), true)
+  assert.equal(retryClawhubSearch(1, new ApiError(502, 'ClawHub is down')), false)
+  assert.equal(retryClawhubSearch(0, new ApiError(429, 'Too many requests', undefined, 30_000)), false)
 })

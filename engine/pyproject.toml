@@ -1,6 +1,6 @@
 [project]
 name = "maraclaw"
-version = "1.1.26"
+version = "1.1.30"
 description = "Backend workspace for the MaraClaw enterprise digital employee platform."
 requires-python = ">=3.14.10"
 dependencies = [
@@ -24,14 +24,13 @@ dependencies = [
     "lxml>=6.2.1",
     "lxml-html-clean>=0.4.7",
     "PyNaCl>=1.6.2",
-    "firecrawl-anydoc==0.2.5",
     "python-docx>=1.2.0",
     "openpyxl>=3.1.5",
     "python-pptx>=1.0.2",
     "lark-oapi>=1.9.0",
     "dingtalk-stream>=0.24.3",
     "wecom-aibot-sdk-python>=0.1.7",
-    "pycryptodome>=4.6.0",
+    "pycryptodome>=4.7.0",
     "loguru>=0.7.3",
     "discord.py>=2.7.1",
     "wuying-agentbay-sdk>=0.22.3",
@@ -41,7 +40,7 @@ dependencies = [
     "weasyprint>=70.0",
     "markdown>=3.11.4",
     "beautifulsoup4>=4.15.0",
-    "boto3>=1.44.14",
+    "boto3>=1.44.18",
     "s3transfer>=0.19.3",
     "uvloop>=0.23.0",
     "httptools>=0.9.0",
@@ -63,18 +62,25 @@ dependencies = [
     "orjson>=3.13.0",
     "tenacity>=9.2.1",
     "phonenumbers>=9.0.44",
+    "docling>=2.156.0",
+    "doclang>=0.10.1",
+    "docling-core>=2.109.0",
+    "docling-parse>=7.28.0",
+    "docling-slim[format-opendocument]>=2.156.0",
+    "torch>=2.15.0",
+    "torchvision>=0.29.2",
 ]
 
 [project.optional-dependencies]
 teams = [
-    "azure-identity>=1.27.0",
+    "azure-identity>=1.27.1",
 ]
 dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
-    "ty>=0.0.114",
+    "ty>=1.0.0",
     "basedpyright>=1.40.2",
 ]
 
@@ -279,6 +285,16 @@ build-backend = "setuptools.build_meta"
 dev = [
     "pytest-asyncio>=1.4.1",
 ]
+
+# Linux (the production image) takes CPU-only torch wheels; macOS keeps the PyPI builds.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
 
 [tool.setuptools.packages.find]
 include = ["app*"]

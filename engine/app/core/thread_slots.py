@@ -25,6 +25,7 @@ _LANE_NAMES: Final = (
     "agent-email-lane",
     "conversion-lane",
     "document-chrome",
+    "document-ocr",
     "document-parser",
     "guest-config-lane",
     "s3-lane",

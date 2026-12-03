@@ -1,0 +1,47 @@
+"""Queue a scanned PDF for off-request OCR and read where its job stands."""
+
+from collections.abc import Sequence
+from uuid import UUID
+
+from app.core.domain.documents import DocumentOcrState, DocumentScope
+from app.core.logging import logger
+from app.dao.document_ocr_job_dao import document_ocr_job_dao
+from app.records.document_ocr_job import NewDocumentOcrJob
+
+
+async def enqueue_document_ocr(
+    *,
+    scope: DocumentScope,
+    agent_id: UUID | None,
+    tenant_id: UUID | None,
+    storage_key: str,
+    sidecar_keys: Sequence[str],
+    filename: str,
+    content_sha256: str,
+    size_bytes: int,
+) -> bool:
+    """Insert one job in the caller's transaction; False when the same bytes under that key are already queued or running.
+
+    ``sidecar_keys`` are the candidate storage keys in the order the worker tries them. ``content_sha256`` is the
+    lowercase hex digest of the stored original. Only the id the scope uses is stored (an agent job its agent, an
+    enterprise job its tenant). A handler only inserts: the worker role does the OCR.
+    """
+    created = await document_ocr_job_dao.enqueue(
+        NewDocumentOcrJob(
+            scope=scope,
+            agent_id=agent_id if scope == DocumentScope.AGENT else None,
+            tenant_id=tenant_id if scope == DocumentScope.ENTERPRISE else None,
+            storage_key=storage_key,
+            sidecar_keys=tuple(sidecar_keys),
+            filename=filename,
+            content_sha256=content_sha256,
+            size_bytes=size_bytes,
+        )
+    )
+    logger.info("[DocumentOcr] Queued scope={} size_bytes={} created={}", scope, size_bytes, created)
+    return created
+
+
+async def document_ocr_state(storage_key: str) -> DocumentOcrState | None:
+    """State of the newest job for ``storage_key``, or None when there is none (never queued, or purged)."""
+    return await document_ocr_job_dao.latest_state(storage_key)

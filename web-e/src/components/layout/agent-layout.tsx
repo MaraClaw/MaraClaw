@@ -10,7 +10,7 @@ import { BackLink } from '@/components/ui/back-button'
 import { useOpenClawUpdate } from '@/hooks/use-openclaw-update'
 import { hiddenSectionRedirect, visibleAgentTabs } from '@/lib/agent-section-visibility'
 import { agentOptions } from '@/lib/agents-query'
-import { fetchMyTenant } from '@/lib/auth-api'
+import { myTenantOptions } from '@/lib/auth-api'
 import { ApiError, userFacingRequestError } from '@/lib/http'
 import { canMountAgentOutlet } from '@/lib/openclaw-update-policy'
 import { cn } from '@/lib/utils'
@@ -47,7 +47,7 @@ export function AgentLayout() {
   const update = useOpenClawUpdate(agentId)
   const query = useQuery(agentOptions(agentId, chat))
   // Same key as AppShell, so this hits its cache. Loading or failed tenant data hides nothing (visibility only).
-  const tenantQuery = useQuery({ queryKey: ['tenant', 'me'], queryFn: fetchMyTenant })
+  const tenantQuery = useQuery(myTenantOptions())
   const hiddenSections = tenantQuery.data?.hidden_agent_sections ?? []
   const visibleTabs = visibleAgentTabs(tabs, hiddenSections, query.data?.access_level)
 

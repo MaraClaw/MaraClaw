@@ -27,7 +27,12 @@ export function BroadcastEmailProgress({ receipt }: { readonly receipt: Broadcas
   const [confirming, setConfirming] = useState(false)
   const [busy, setBusy] = useState(false)
   const options = broadcastEmailStatusOptions(receipt.broadcast_id)
-  const status = useQuery({ ...options, enabled: receipt.emails_sent > 0, refetchInterval: busy ? false : options.refetchInterval })
+  const status = useQuery({
+    ...options,
+    enabled: receipt.emails_sent > 0,
+    refetchInterval: busy ? false : options.refetchInterval,
+    refetchOnWindowFocus: busy ? false : options.refetchOnWindowFocus,
+  })
   const data = status.data
 
   useLayoutEffect(() => {

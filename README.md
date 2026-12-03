@@ -50,7 +50,7 @@ Chat and channel intake authorize incoming work and hand it to OpenClaw dispatch
 
 ### 5. Launcher deployment topology
 
-Each package has its own `start-from-docker.sh`. By default, the launchers share `maraclaw_network`, expose the member UI on port **5173**, the admin UI on **5174**, and the engine on **8000**. Member Caddy proxies `/api/`, `/ws/`, and `/p/`; admin Caddy proxies `/api/`.
+Each package has its own `start-from-docker.sh`. By default, the engine and its guests share `maraclaw_network`, while both Caddy servers reach the engine only over `maraclaw_network_edge`, which guests never join; the engine trusts `X-Forwarded-For` from that network alone, so each browser keeps its own address. Start the engine launcher first (Docker Engine 25+). The launchers expose the member UI on port **5173**, the admin UI on **5174**, and the engine on **8000**. Member Caddy proxies `/api/`, `/ws/`, `/p/`, and `/f/`; admin Caddy proxies `/api/`.
 
 The engine uses the container daemon to create sibling OpenClaw guests and bind their agent directories from the host. PostgreSQL and Redis must be supplied separately through reachable configured endpoints. This view describes launcher behavior, not proof of a running deployment; TLS termination and other production infrastructure are outside these launchers.
 

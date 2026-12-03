@@ -10,6 +10,7 @@ import {
 import { notificationKeys } from '../src/hooks/notification-options.ts'
 import { ApiError } from '../src/lib/http.ts'
 import { capacityOrderId, capacityTenantId, cappedOverview, purchaseOrder, submittedOrder } from './capacity-fixtures.ts'
+import { assertFixedPoll } from './poll-expectations.ts'
 
 function clientFor(t: TestContext) {
   const client = new QueryClient()
@@ -36,6 +37,23 @@ test('disabled gates and unusable ids send no capacity reads', (t) => {
   for (const observer of observers) t.after(observer.subscribe(() => undefined))
   assert.equal(fetch.mock.callCount(), 0)
 })
+
+const orderPage = { items: [], has_more: false, next_cursor: null }
+
+test('the overview polls every 5 minutes through the poll policy', (t) =>
+  assertFixedPoll(t, capacityOverviewOptions(null, true), { cadence: 300_000, body: cappedOverview }))
+
+test('the order list polls every minute through the poll policy', (t) =>
+  assertFixedPoll(t, capacityOrdersOptions(null, 10, null, true), { cadence: 60_000, body: orderPage }))
+
+test('an order polls every 30 s through the poll policy', (t) =>
+  assertFixedPoll(t, capacityOrderOptions(capacityOrderId, true), { cadence: 30_000, body: purchaseOrder }))
+
+test('the review queue polls every 30 s through the poll policy', (t) =>
+  assertFixedPoll(t, capacityReviewListOptions('submitted', null, true), { cadence: 30_000, body: orderPage }))
+
+test('a reviewed order polls every 30 s through the poll policy', (t) =>
+  assertFixedPoll(t, capacityReviewDetailOptions(capacityOrderId, true), { cadence: 30_000, body: purchaseOrder }))
 
 test('company, order, queue and settings reads are keyed apart', () => {
   const keys = [

@@ -2,7 +2,7 @@
 
 # ─── MaraClaw end-user UI (web-e) ───────────────────────────────────────────
 # Multi-stage production image:
-#   1) deps    - install lockfile deps on Node 26.13.1 (cache-friendly layer)
+#   1) deps    - install lockfile deps on Node 26.14.0 (cache-friendly layer)
 #   2) build   - typecheck + Vite production bundle
 #   3) runtime - unprivileged Caddy serves dist and proxies /api/, /ws/, /p/, /f/ to engine
 #
@@ -10,20 +10,18 @@
 #         docker build -t maraclaw-web-e --build-arg VITE_API_BASE_URL=https://api.example.com .
 # Run:    docker run --rm -p 8080:8080 maraclaw-web-e
 
-ARG NODE_VERSION=26.13.1
-
 # ─── Dependencies ───────────────────────────────────────────────────────────
-FROM node:${NODE_VERSION}-trixie-slim AS deps
+FROM node:26.14.0-trixie-slim AS deps
 
 WORKDIR /app
 
 # Install by lockfile only - reproducible builds, maximizes layer cache.
 COPY package.json package-lock.json ./
-RUN npm install -g npm@12.2.2 && npm ci --no-audit --no-fund \
+RUN npm install -g npm@12.2.3 && npm ci --no-audit --no-fund \
   && npm cache clean --force
 
 # ─── Build ──────────────────────────────────────────────────────────────────
-FROM node:${NODE_VERSION}-trixie-slim AS build
+FROM node:26.14.0-trixie-slim AS build
 
 WORKDIR /app
 

@@ -346,6 +346,7 @@ async def test_runtime_role_matrix(monkeypatch: pytest.MonkeyPatch, role: str, b
         cache_invalidation_worker,
         capacity_renewal_worker,
         chat_history_retention_worker,
+        document_ocr_worker,
         gateway_report_relay,
         heartbeat,
         openclaw_delayed_replies,
@@ -473,6 +474,7 @@ async def test_runtime_role_matrix(monkeypatch: pytest.MonkeyPatch, role: str, b
     monkeypatch.setattr(task_lease, "task_lease_recovery_loop", loop)
     monkeypatch.setattr(openclaw_delayed_replies, "openclaw_delayed_reply_loop", loop)
     monkeypatch.setattr(chat_history_retention_worker, "start_chat_history_retention_worker", loop)
+    monkeypatch.setattr(document_ocr_worker, "start_document_ocr_worker", loop)
     monkeypatch.setattr(agent_workspace_quota_worker, "start_agent_workspace_quota_worker", loop)
     monkeypatch.setattr(workspace_mirror_worker, "start_workspace_mirror_worker", loop)
     monkeypatch.setattr(agent_state_snapshot_worker, "start_agent_state_snapshot_worker", loop)
@@ -954,6 +956,7 @@ async def test_worker_start_registers_progress_budgets_through_the_injected_cloc
         cache_invalidation_worker,
         capacity_renewal_worker,
         chat_history_retention_worker,
+        document_ocr_worker,
         gateway_report_relay,
         heartbeat,
         openclaw_delayed_replies,
@@ -1001,6 +1004,7 @@ async def test_worker_start_registers_progress_budgets_through_the_injected_cloc
         (openclaw_delayed_replies, "openclaw_delayed_reply_loop", "openclaw_delayed_replies"),
         (task_lease, "task_lease_recovery_loop", "task_lease_recovery"),
         (chat_history_retention_worker, "start_chat_history_retention_worker", "chat_history_retention"),
+        (document_ocr_worker, "start_document_ocr_worker", "document_ocr"),
         (agent_workspace_quota_worker, "start_agent_workspace_quota_worker", "agent_workspace_quota"),
         (agent_resource_pressure_worker, "start_agent_resource_pressure_worker", "agent_resource_pressure"),
         (workspace_mirror_worker, "start_workspace_mirror_worker", "workspace_mirror"),
@@ -1414,6 +1418,7 @@ WORKER_LOOP_STARTS: Final = (
     ("app.services.cache_invalidation_worker", "start_cache_invalidation_worker"),
     ("app.services.capacity_renewal_worker", "start_capacity_renewal_worker"),
     ("app.services.chat_history_retention_worker", "start_chat_history_retention_worker"),
+    ("app.services.document_ocr_worker", "start_document_ocr_worker"),
     ("app.services.gateway_report_relay", "start_gateway_report_relay"),
     ("app.services.heartbeat", "start_heartbeat"),
     ("app.services.openclaw_delayed_replies", "openclaw_delayed_reply_loop"),

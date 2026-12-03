@@ -2,7 +2,7 @@
 
 # ─── MaraClaw admin console (web-a) ─────────────────────────────────────────
 # Multi-stage production image:
-#   1) deps    - install lockfile deps on Node 26.13.1 (cache-friendly layer)
+#   1) deps    - install lockfile deps on Node 26.14.0 (cache-friendly layer)
 #   2) build   - typecheck + Vite production bundle
 #   3) runtime - unprivileged Caddy serves dist and proxies /api/ to engine
 #
@@ -11,26 +11,24 @@
 #   docker build -t maraclaw-web-a --build-arg VITE_API_BASE_URL=https://api.example.com .
 #
 # Run:
-#   Join the network where the engine runs with alias maraclaw-engine (start order does not matter).
-#   docker run --rm --network maraclaw_network -p 8080:8080 maraclaw-web-a
+#   Join the edge network where the engine launcher attached the engine with alias maraclaw-engine (start it first).
+#   docker run --rm --network maraclaw_network_edge -p 8080:8080 maraclaw-web-a
 #
 # Prefer leaving VITE_API_BASE_URL empty: Caddy proxies same-origin /api/
 # to http://maraclaw-engine:8000 without stripping /api from the request URI.
 
-ARG NODE_VERSION=26.13.1
-
 # ─── Dependencies ───────────────────────────────────────────────────────────
-FROM node:${NODE_VERSION}-trixie-slim AS deps
+FROM node:26.14.0-trixie-slim AS deps
 
 WORKDIR /app
 
 # Install by lockfile only - reproducible builds, maximizes layer cache.
 COPY package.json package-lock.json ./
-RUN npm install -g npm@12.2.2 && npm ci --no-audit --no-fund \
+RUN npm install -g npm@12.2.3 && npm ci --no-audit --no-fund \
   && npm cache clean --force
 
 # ─── Build ──────────────────────────────────────────────────────────────────
-FROM node:${NODE_VERSION}-trixie-slim AS build
+FROM node:26.14.0-trixie-slim AS build
 
 WORKDIR /app
 

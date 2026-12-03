@@ -40,7 +40,7 @@ async def test_real_upload_roundtrips_attachment_submission_and_preview(
     # Given: real upload storage/extraction, with only authorization and the guest gate isolated.
     state, _raw = turn
     ctx = preview_context
-    content = (Path(__file__).parent / "fixtures" / "anydoc" / "supported.pdf").read_bytes()
+    content = (Path(__file__).parent / "fixtures" / "documents" / "supported.pdf").read_bytes()
     open_guest_write_gate(monkeypatch)
     monkeypatch.setattr(upload, "check_agent_access", AsyncMock(return_value=(state.agent, "use")))
     monkeypatch.setattr(upload, "get_storage_backend", lambda: ctx.storage)

@@ -3,18 +3,24 @@ import test from 'node:test'
 import { MutationObserver, QueryClient } from '@tanstack/react-query'
 import { z } from 'zod'
 
+import { broadcastJobStatusOptions } from '../src/hooks/broadcast-options.ts'
 import { ownMutationOptions } from '../src/hooks/session-mutation.ts'
+import { adminSession } from '../src/lib/admin-session.ts'
 import { acceptBroadcast, broadcastDraftSchema, broadcastIdSchema, fetchBroadcastJobStatus, sendBroadcast, type BroadcastSubmission } from '../src/lib/broadcast-api.ts'
 import { ApiError, apiRequest } from '../src/lib/http.ts'
 import { StaleSessionError } from '../src/lib/session-policy.ts'
 import { canSendBroadcast } from '../src/lib/types/auth-guards.ts'
 import { adminUser, createFixture } from './helpers.ts'
+import { assertFixedPoll } from './poll-expectations.ts'
+import { focusRefetch, pollInterval, throttled } from './poll-fixture.ts'
 
 const counts = { ok: true, broadcast_id: '0d75651c-8c6c-4404-9046-50e1b3ff6dd2', users_notified: 7, agents_notified: 3, emails_sent: 5 }
 const draft = { title: '  Maintenance  ', body: 'First line\nSecond line', send_email: false }
 const key = '5d2f6d54-7a4b-4f47-9d63-6c2b2f1f2a10'
 const acceptance = { broadcast_id: counts.broadcast_id, status: 'accepted', accepted_at: '2026-11-09T04:00:00Z', users_total: 7, agents_total: 3 }
 const progress = { ...acceptance, status: 'processing', completed_at: null, processed: 5, users_notified: 3, agents_notified: 1, skipped: 1, emails_queued: 2 }
+const completed = { ...progress, status: 'completed', completed_at: '2026-11-09T04:01:00Z', processed: 10, users_notified: 6, agents_notified: 3, skipped: 1 }
+const jobId = broadcastIdSchema.parse(counts.broadcast_id)
 
 test('acceptance posts the reviewed payload and retry key to the durable endpoint', async (t) => {
   const fetch = t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, _options?: RequestInit) => Response.json(acceptance, { status: 202 }))
@@ -26,6 +32,25 @@ test('acceptance posts the reviewed payload and retry key to the durable endpoin
   assert.equal(new Headers(options?.headers).get('Idempotency-Key'), key)
   assert.deepEqual(result, acceptance)
   assert.equal(Object.isFrozen(result), true)
+})
+
+test('the job status polls every 2 s through the poll policy while the job runs', (t) =>
+  assertFixedPoll(t, broadcastJobStatusOptions(adminSession.capture(), jobId), { cadence: 2_000, body: progress }))
+
+test('a completed job stops its poll for good, even when a later read fails', async (t) => {
+  // Given
+  const client = new QueryClient()
+  t.after(() => client.clear())
+  const replies = [() => Response.json(completed), () => throttled(503)]
+  t.mock.method(globalThis, 'fetch', async () => replies.shift()?.())
+  const options = broadcastJobStatusOptions(adminSession.capture(), jobId)
+  // When
+  await client.fetchQuery(options)
+  assert.equal(pollInterval(client, options), false)
+  await assert.rejects(client.fetchQuery(options), ApiError)
+  // Then
+  assert.equal(pollInterval(client, options), false)
+  assert.equal(focusRefetch(client, options), false)
 })
 
 test('job status reads the accepted ID with cancellation and distinct committed counters', async (t) => {

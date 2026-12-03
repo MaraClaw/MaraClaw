@@ -10,11 +10,13 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import override
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
+from app.config import get_settings
 from app.records.workspace_mirror_entry import WorkspaceMirrorEntryRecord
+from app.services import workspace_mirror_sides
 from app.services.storage_runtime.agent_files import agent_storage_key
 from app.services.storage_runtime.base import (
     MaterializedFile,
@@ -38,6 +40,7 @@ from app.services.workspace_mirror_plan import (
     scope_directories,
 )
 from app.services.workspace_mirror_scope import MAX_FILE_BYTES, LocalFile
+from app.services.workspace_mirror_sides import Listing, RemoteListings
 
 NOW = datetime(2026, 11, 19, 12, 30, 45, tzinfo=UTC)
 NOW_NS = int(NOW.timestamp()) * 1_000_000_000
@@ -597,3 +600,52 @@ async def test_a_held_mirror_lock_makes_another_pass_busy(tmp_path: Path):
                 pass
     async with mirror_lock(agent_dir, wait_seconds=0):
         pass
+
+
+@pytest.mark.parametrize(
+    ("backstop", "stamp", "age", "reused"),
+    [
+        (60.0, 7, 59.9, True),
+        (60.0, 8, 0.0, False),
+        (60.0, None, 0.0, False),
+        (60.0, 7, 60.0, False),
+        (0.0, 7, 0.0, False),
+    ],
+    ids=["same-stamp", "moved-stamp", "unresolved-operation", "backstop", "backstop-off"],
+)
+def test_a_kept_listing_stands_only_for_its_own_stamp_until_the_backstop_and_only_once(
+    monkeypatch: pytest.MonkeyPatch, backstop: float, stamp: int | None, age: float, reused: bool
+):
+    monkeypatch.setattr(get_settings(), "WORKSPACE_MIRROR_LISTING_BACKSTOP_SECONDS", backstop)
+    now = [1000.0]
+    listings = RemoteListings(clock=lambda: now[0])
+    agent_id = uuid4()
+    listing = Listing(7, now[0], {REL: REMOTE})
+    listings.keep(agent_id, listing)
+    now[0] += age
+
+    taken = listings.take(agent_id, stamp)
+
+    assert (taken is listing, listings.take(agent_id, 7)) == (reused, None)
+
+
+def test_a_listing_over_the_walk_limit_is_never_kept(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(workspace_mirror_sides, "MAX_ENTRIES", 2)
+    listings = RemoteListings()
+    at_limit, over_limit = uuid4(), uuid4()
+
+    listings.keep(at_limit, Listing(1, 0.0, {"workspace/a": REMOTE, "workspace/b": REMOTE}))
+    listings.keep(over_limit, Listing(1, 0.0, {"workspace/a": REMOTE, "workspace/b": REMOTE, "workspace/c": REMOTE}))
+
+    assert set(listings.kept) == {at_limit}
+
+
+def test_retain_drops_the_listings_of_every_other_agent():
+    listings = RemoteListings()
+    paged, gone = uuid4(), uuid4()
+    for agent_id in (paged, gone):
+        listings.keep(agent_id, Listing(1, 0.0, {}))
+
+    listings.retain({paged})
+
+    assert set(listings.kept) == {paged}

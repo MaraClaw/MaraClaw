@@ -1,4 +1,4 @@
-import { apiRequest } from '@/lib/http'
+import { apiRequest } from './http.ts'
 
 export {
   REASONING_EFFORTS,
@@ -6,7 +6,7 @@ export {
   reasoningEffortLabel,
   reasoningEffortsFor,
   type ReasoningEffort,
-} from '@/lib/reasoning-efforts'
+} from './reasoning-efforts.ts'
 
 export type LlmProvider = {
   provider: string

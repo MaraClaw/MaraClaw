@@ -13,12 +13,15 @@ from uuid import UUID
 import pytest
 
 from agent_deletion_fixtures import deletion_scenario
+from app.api import files
+from app.config import get_settings
 from app.db.errors import DbError
 from app.services import workspace_mirror
 from app.services.storage_runtime import quota_s3
 from app.services.storage_runtime.base import MaterializedFile, StorageConditionalRaceError
+from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.storage_runtime.object_failures import StorageObjectRefusedError
-from app.services.storage_runtime.quota_errors import StorageAccountingUnavailableError
+from app.services.storage_runtime.quota_errors import StorageAccountingUnavailableError, StorageKeyPendingError
 from app.services.workspace_mirror import (
     MirrorBusyError,
     MirrorConflictError,
@@ -31,11 +34,23 @@ from app.services.workspace_mirror import (
     sync_path,
 )
 from app.services.workspace_mirror_plan import conflict_path
+from app.services.workspace_mirror_sides import RemoteListings
 from managed_storage_fixtures import quota_world
 from s3_wire_server import Gate, PutFault, Throttle
-from workspace_mirror_fixtures import AGED_NS, HOUR_NS, SECOND_NS, Mirror, mirror, sha256_hex
+from workspace_mirror_fixtures import (
+    AGED_NS,
+    FULL_LISTING,
+    HOUR_NS,
+    REUSED,
+    SECOND_NS,
+    Mirror,
+    member_redis,
+    member_storage,
+    mirror,
+    sha256_hex,
+)
 
-__all__ = ["deletion_scenario", "mirror", "quota_world"]
+__all__ = ["deletion_scenario", "member_redis", "member_storage", "mirror", "quota_world"]
 
 
 async def test_a_new_guest_file_is_uploaded(mirror: Mirror):
@@ -798,3 +813,168 @@ async def test_an_unreachable_quota_ledger_is_a_retryable_outcome_never_a_quota_
     retried = await mirror.run()
 
     assert (retried.pushed, mirror.stored("workspace/a.txt")) == (1, b"alpha")
+
+
+async def listed_pass(
+    mirror: Mirror, listings: RemoteListings, *, budget_seconds: float = workspace_mirror.PASS_BUDGET_SECONDS
+) -> tuple[ReconcileReport, tuple[int, int]]:
+    """One worker pass keeping its listing in `listings`, and the LIST and HEAD requests it made."""
+    lists, heads = mirror.listing_requests()
+    report = await mirror.run(listings=listings, budget_seconds=budget_seconds)
+    after_lists, after_heads = mirror.listing_requests()
+    return report, (after_lists - lists, after_heads - heads)
+
+
+async def test_idle_passes_reuse_the_listing_and_the_pass_own_pushes_cost_one_more_listing(mirror: Mirror):
+    _ = mirror.write("workspace/a.txt", b"alpha")
+    _ = mirror.write("soul.md", b"soul")
+    listings = RemoteListings()
+
+    first = [await listed_pass(mirror, listings) for _ in range(4)]
+    _ = mirror.write("workspace/a.txt", b"alpha, edited", age_ns=AGED_NS // 2)
+    edited = [await listed_pass(mirror, listings) for _ in range(3)]
+
+    assert [(report.pushed, requests[0]) for report, requests in first + edited] == [
+        (2, FULL_LISTING[0]),
+        (0, FULL_LISTING[0]),
+        (0, 0),
+        (0, 0),
+        (1, 0),
+        (0, FULL_LISTING[0]),
+        (0, 0),
+    ]
+    assert [requests for report, requests in first + edited if not report.changed] == [
+        FULL_LISTING,
+        REUSED,
+        REUSED,
+        FULL_LISTING,
+        REUSED,
+    ]
+    assert mirror.stored("workspace/a.txt") == b"alpha, edited"
+
+
+async def test_a_same_size_files_api_write_between_passes_reaches_the_guest_on_the_next_pass(
+    mirror: Mirror, member_storage: FallbackStorageBackend
+):
+    rel = "workspace/a.txt"
+    _ = mirror.write(rel, b"alpha")
+    listings = RemoteListings()
+    idle = [await listed_pass(mirror, listings) for _ in range(3)]
+    assert idle[-1][1] == REUSED
+    charged = await mirror.world.usage(mirror.agent_id)
+
+    written = await files._write_workspace_file(
+        mirror.world.scenario["owner"], await mirror.agent(), rel, files.FileWrite(content="omega")
+    )
+    assert written.ok, written.message
+    assert (mirror.read(rel), mirror.stored(rel), await mirror.world.usage(mirror.agent_id)) == (
+        b"alpha",
+        b"omega",
+        charged,
+    )
+
+    report, requests = await listed_pass(mirror, listings)
+
+    assert (report.pulled, requests[0], mirror.read(rel)) == (1, FULL_LISTING[0], b"omega")
+    assert (await listed_pass(mirror, listings))[1] == REUSED
+
+
+async def test_a_storage_delete_between_passes_reaches_the_guest_on_the_next_pass(mirror: Mirror):
+    for rel in ("workspace/a.txt", "workspace/b.txt"):
+        _ = mirror.write(rel, rel.encode())
+    listings = RemoteListings()
+    idle = [await listed_pass(mirror, listings) for _ in range(3)]
+    assert idle[-1][1] == REUSED
+
+    await mirror.world.backend.delete(mirror.key("workspace/a.txt"))
+    report, requests = await listed_pass(mirror, listings)
+
+    assert (report.deleted_local, requests, mirror.read("workspace/a.txt")) == (1, FULL_LISTING, None)
+    assert mirror.read("workspace/b.txt") == b"workspace/b.txt"
+
+
+async def test_a_pass_its_budget_cut_short_keeps_no_listing(mirror: Mirror, monkeypatch: pytest.MonkeyPatch):
+    for rel in ("workspace/a.txt", "workspace/b.txt"):
+        await mirror.put(rel, rel.encode())
+    ticks = itertools.count(step=100)
+    # Every budget check moves the pass clock 100 seconds, so a 200-second pass pulls a single file.
+    monkeypatch.setattr(workspace_mirror, "_monotonic", lambda: float(next(ticks)))
+    listings = RemoteListings()
+
+    passes = [await listed_pass(mirror, listings, budget_seconds=200) for _ in range(3)]
+
+    assert [(report.budget_exhausted, report.pulled, requests) for report, requests in passes] == [
+        (True, 1, FULL_LISTING),
+        (False, 1, FULL_LISTING),
+        (False, 0, REUSED),
+    ]
+
+
+async def test_a_listing_an_error_interrupts_is_not_kept(mirror: Mirror):
+    await mirror.put("memory/notes.md", b"notes")
+    mirror.world.s3.state.throttles[("LIST", mirror.key("skills/"))] = Throttle(status=403, code="AccessDenied")
+    listings = RemoteListings()
+
+    with pytest.raises(MirrorReconcileError):
+        _ = await mirror.run(listings=listings)
+    interrupted = mirror.listing_requests()
+    passes = [await listed_pass(mirror, listings) for _ in range(2)]
+
+    assert interrupted == (4, 0)
+    assert [(report.pulled, requests) for report, requests in passes] == [(1, FULL_LISTING), (0, REUSED)]
+
+
+async def test_a_restarted_worker_lists_every_agent_in_full_again(mirror: Mirror):
+    await mirror.put("memory/notes.md", b"notes")
+    before_restart, after_restart = RemoteListings(), RemoteListings()
+
+    passes = [await listed_pass(mirror, listings) for listings in (before_restart, before_restart)]
+    passes += [await listed_pass(mirror, listings) for listings in (after_restart, after_restart)]
+
+    assert [requests for _, requests in passes] == [FULL_LISTING, REUSED, FULL_LISTING, REUSED]
+    assert mirror.read("memory/notes.md") == b"notes"
+
+
+async def test_a_write_that_bypasses_the_ledger_reaches_the_guest_only_at_the_backstop(
+    mirror: Mirror, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(get_settings(), "WORKSPACE_MIRROR_LISTING_BACKSTOP_SECONDS", 600.0)
+    now = [0.0]
+    listings = RemoteListings(clock=lambda: now[0])
+    await mirror.put("memory/notes.md", b"notes")
+    _ = await listed_pass(mirror, listings)
+    state = mirror.world.s3.state
+    with state.lock:
+        state.objects[mirror.key("memory/restored.md")] = b"restored"
+
+    now[0] = 599.0
+    held = await listed_pass(mirror, listings)
+    unseen = mirror.read("memory/restored.md")
+    now[0] = 600.0
+    backstop = await listed_pass(mirror, listings)
+
+    assert [(report.pulled, requests) for report, requests in (held, backstop)] == [(0, REUSED), (1, FULL_LISTING)]
+    assert (unseen, mirror.read("memory/restored.md")) == (None, b"restored")
+
+
+async def test_while_a_managed_write_is_unresolved_every_pass_lists_in_full_and_keeps_nothing(mirror: Mirror):
+    mirror.world.s3.state.put_faults[mirror.key("workspace/lost.txt")] = "reject_500"
+    with pytest.raises(StorageKeyPendingError):
+        await mirror.put("workspace/lost.txt", b"lost")
+    listings = RemoteListings()
+
+    passes = [await listed_pass(mirror, listings) for _ in range(2)]
+
+    assert ([requests for _, requests in passes], listings.kept) == ([FULL_LISTING, FULL_LISTING], {})
+
+
+async def test_mirror_agent_passes_the_worker_listings_to_its_pass(mirror: Mirror):
+    await mirror.put("memory/notes.md", b"notes")
+    listings = RemoteListings()
+
+    reports = [await mirror_agent(await mirror.agent(), listings) for _ in range(2)]
+    before = mirror.listing_requests()
+    third = await mirror_agent(await mirror.agent(), listings)
+
+    assert [report.pulled if report else None for report in [*reports, third]] == [1, 0, 0]
+    assert (mirror.listing_requests(), set(listings.kept)) == (before, {mirror.agent_id})

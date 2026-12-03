@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 from typing import Protocol, TypeIs
 
+from app.services.document_conversion.bounded_input import read_bounded_text
 from app.services.document_conversion.resource_policy import ResourcePolicy, weasyprint_url_fetcher
 
 
@@ -53,7 +54,7 @@ def _convert_markdown_to_docx(src_file: Path, tgt_file: Path, target_path: str) 
     if not _is_docx_module(document_module):
         raise TypeError("docx.Document is unavailable")
 
-    md_text = src_file.read_text(encoding="utf-8")
+    md_text = read_bounded_text(src_file, "utf-8")
     doc = document_module.Document()
 
     def flush_paragraph(lines: list[str]) -> None:
@@ -135,7 +136,7 @@ def _convert_markdown_to_pdf(src_file: Path, tgt_file: Path, target_path: str, w
     if not _is_weasyprint_module(weasyprint_mod):
         raise TypeError("weasyprint.HTML is unavailable")
 
-    md_text = src_file.read_text(encoding="utf-8")
+    md_text = read_bounded_text(src_file, "utf-8")
 
     def escape_html(text: str) -> str:
         return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")

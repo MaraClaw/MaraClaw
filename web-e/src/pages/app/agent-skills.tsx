@@ -1,3 +1,5 @@
+import { clawhubSearchOptions } from '@/hooks/agent-skills-options'
+import { useDebouncedValue } from '@/hooks/use-debounced-value'
 import { useTranslation } from '@/hooks/use-translation'
 import { useQueryClient } from '@tanstack/react-query'
 import { useMutation, useQuery, useWorkspaceSession } from '@/hooks/session-workspace'
@@ -17,7 +19,6 @@ import {
   importSkillToAgent,
   installClawhub,
   listSkills,
-  searchClawhub,
   type AgentOut,
 } from '@/lib/workspace-api'
 
@@ -32,11 +33,8 @@ export function AgentSkillsPage() {
   const [browseContent, setBrowseContent] = useState('')
   const catalog = useQuery({ queryKey: ['skills'], queryFn: listSkills })
   const browse = useQuery({ queryKey: ['skill-browse', browsePath], queryFn: () => browseSkills(browsePath) })
-  const clawhub = useQuery({
-    queryKey: ['clawhub', query],
-    queryFn: () => searchClawhub(query),
-    enabled: query.trim().length > 1,
-  })
+  const settledQuery = useDebouncedValue(query)
+  const clawhub = useQuery(clawhubSearchOptions(settledQuery))
 
   const importSkill = useMutation({
     onError(error) { showRequestError(userFacingRequestError(error, translate("Unable to install this skill. Try again.")), error) },
@@ -67,7 +65,7 @@ export function AgentSkillsPage() {
       </section>
       <section className="space-y-3">
         <h2 className="font-display text-lg font-semibold">ClawHub</h2>
-        {clawhub.isError ? <RequestErrorToast error={clawhub.error} message="Unable to search ClawHub. Try again." /> : null}
+        {clawhub.isError ? <RequestErrorToast error={clawhub.error} message={userFacingRequestError(clawhub.error, "Unable to search ClawHub. Try again.")} /> : null}
         <Input placeholder={translate("Search ClawHub")} value={query} onChange={scope.effect((event) => setQuery(event.target.value))} />
         <ul className="space-y-2">
           {(clawhub.data ?? []).map((row) => (

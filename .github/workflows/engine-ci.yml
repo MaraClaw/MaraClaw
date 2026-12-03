@@ -30,7 +30,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "26.13.1"
+          node-version: "26.14.0"
       - name: Test native gateway RPC
         run: node --test tests/openclaw_gateway_rpc.test.mjs
 
@@ -46,7 +46,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "26.13.1"
+          node-version: "26.14.0"
           cache: npm
           cache-dependency-path: engine/connectors/whatsapp/package-lock.json
       - name: Install locked bridge dependencies
@@ -68,13 +68,51 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "26.13.1"
+          node-version: "26.14.0"
           cache: npm
           cache-dependency-path: engine/connectors/zalo/package-lock.json
       - name: Install locked bridge dependencies
         run: npm ci
       - name: Test bridge contracts and image metadata
         run: npm test
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:18.6-alpine
+        env:
+          POSTGRES_USER: image_smoke
+          POSTGRES_PASSWORD: image_smoke
+          POSTGRES_DB: image_smoke
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U image_smoke -d image_smoke"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the engine image
+        run: docker build --tag maraclaw-engine:ci .
+      - name: Boot the image against PostgreSQL and Redis
+        env:
+          SMOKE_DATABASE_URL: postgresql://image_smoke:image_smoke@host.docker.internal:5432/image_smoke
+          SMOKE_REDIS_URL: redis://host.docker.internal:6379/0
+        run: bash ../.github/scripts/smoke-engine-image.sh maraclaw-engine:ci
 
   lint:
     runs-on: ubuntu-24.04
@@ -128,7 +166,7 @@ jobs:
 
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,9 +179,29 @@ jobs:
       - name: Sync dependencies
         id: sync
         run: uv sync --locked --extra dev
+      - name: Resolve the locked docling version
+        id: docling
+        run: echo "version=$(uv run --no-sync python -c 'import importlib.metadata; print(importlib.metadata.version("docling"))')" >> "$GITHUB_OUTPUT"
+      - name: Restore docling model weights
+        id: docling-weights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/docling-models
+          key: docling-models-${{ steps.docling.outputs.version }}-${{ hashFiles('engine/scripts/fetch_docling_models.py') }}
+      - name: Download docling model weights
+        if: ${{ steps.docling-weights.outputs.cache-hit != 'true' }}
+        timeout-minutes: 10
+        run: uv run --no-sync python scripts/fetch_docling_models.py "$RUNNER_TEMP/docling-models"
+      - name: Parse documents offline from the downloaded weights
+        run: |
+          {
+            echo "DOCLING_ARTIFACTS_PATH=$RUNNER_TEMP/docling-models"
+            echo "HF_HUB_OFFLINE=1"
+            echo "TRANSFORMERS_OFFLINE=1"
+          } >> "$GITHUB_ENV"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "26.13.1"
+          node-version: "26.14.0"
       - name: Build Python test bridge helpers
         run: |
           npm ci --prefix connectors/whatsapp
@@ -169,7 +227,7 @@ jobs:
 
   lifecycle-postgres:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -216,9 +274,29 @@ jobs:
           enable-cache: true
       - name: Sync dependencies
         run: uv sync --locked --extra dev
+      - name: Resolve the locked docling version
+        id: docling
+        run: echo "version=$(uv run --no-sync python -c 'import importlib.metadata; print(importlib.metadata.version("docling"))')" >> "$GITHUB_OUTPUT"
+      - name: Restore docling model weights
+        id: docling-weights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/docling-models
+          key: docling-models-${{ steps.docling.outputs.version }}-${{ hashFiles('engine/scripts/fetch_docling_models.py') }}
+      - name: Download docling model weights
+        if: ${{ steps.docling-weights.outputs.cache-hit != 'true' }}
+        timeout-minutes: 10
+        run: uv run --no-sync python scripts/fetch_docling_models.py "$RUNNER_TEMP/docling-models"
+      - name: Parse documents offline from the downloaded weights
+        run: |
+          {
+            echo "DOCLING_ARTIFACTS_PATH=$RUNNER_TEMP/docling-models"
+            echo "HF_HUB_OFFLINE=1"
+            echo "TRANSFORMERS_OFFLINE=1"
+          } >> "$GITHUB_ENV"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "26.13.1"
+          node-version: "26.14.0"
       - name: Build Python test bridge helpers
         run: |
           npm ci --prefix connectors/whatsapp

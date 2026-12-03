@@ -16,6 +16,7 @@ from app.services.auth_throttle import (
     throttle_ticket_address,
     throttle_ticket_user,
 )
+from app.services.clawhub_search_throttle import throttle_clawhub_search
 from app.services.organization_admission_rate_limit import (
     SUBMISSIONS_PER_WINDOW,
     WINDOW_SECONDS,
@@ -129,6 +130,7 @@ async def test_the_registered_scopes_are_exactly_the_ones_production_builds(redi
     await throttle_sign_in(request)
     await throttle_ticket_address(request)
     await throttle_ticket_user(uuid4())
+    await throttle_clawhub_search(uuid4())
     assert await allow_submission("203.0.113.1", now=NOW)
 
     assert {key.rsplit(":", 2)[0] for key in redis.counts} == rate_limit.REGISTERED_SCOPES

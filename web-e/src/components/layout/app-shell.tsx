@@ -2,7 +2,7 @@ import { useTranslation } from '@/hooks/use-translation'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { LogOut } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { Link, Navigate, useLocation } from 'react-router-dom'
+import { Link, matchPath, Navigate, useLocation } from 'react-router-dom'
 
 import { MaraClawLogo } from '@/components/brand/maraclaw-logo'
 import { AdmissionAccessGate } from '@/components/layout/admission-access-gate'
@@ -16,9 +16,10 @@ import { useQuery, useWorkspaceSession, WorkspaceSessionContext } from '@/hooks/
 import { createSessionQueryScope } from '@/hooks/session-query-scope'
 import { notificationUnreadOptions } from '@/hooks/notification-options'
 import { authSession, type SessionOwner } from '@/lib/auth-session'
-import { fetchMyTenant } from '@/lib/auth-api'
+import { myTenantOptions } from '@/lib/auth-api'
 import { isAdmissionAccessPath } from '@/lib/admission-access'
 import { cn } from '@/lib/utils'
+import { prefetchAgentChat } from '@/lib/workspace-prefetch'
 
 const nav: { to: string; label: string; icon: NavIconName }[] = [
   { to: '/app/agents', label: 'Agents', icon: 'agents' },
@@ -102,7 +103,7 @@ function AppShellFrame() {
   const mobileNav = useRef<HTMLElement>(null)
   const scope = useWorkspaceSession()
   const { user, logout } = useAuth()
-  const tenantQuery = useQuery({ queryKey: ['tenant', 'me'], queryFn: fetchMyTenant })
+  const tenantQuery = useQuery(myTenantOptions())
   const unreadQuery = useQuery(notificationUnreadOptions('all'))
   const unread = unreadQuery.data ?? 0
   const { workspaceAllowed } = useAdmissionAccess()
@@ -196,17 +197,17 @@ function AppShellFrame() {
   )
 }
 
-export function AppShell() {
+export function AppShell({ preloadChatRoutes }: { readonly preloadChatRoutes: () => void }) {
   const snapshot = useSyncExternalStore(authSession.subscribe, authSession.getSnapshot, authSession.getSnapshot)
   const [identity, setIdentity] = useState({ owner: snapshot.owner, key: 0 })
   if (identity.owner !== snapshot.owner) {
     setIdentity({ owner: snapshot.owner, key: identity.key + 1 })
     return null
   }
-  return <OwnerWorkspace key={identity.key} owner={snapshot.owner} />
+  return <OwnerWorkspace key={identity.key} owner={snapshot.owner} preloadChatRoutes={preloadChatRoutes} />
 }
 
-function OwnerWorkspace({ owner }: { owner: SessionOwner }) {
+function OwnerWorkspace({ owner, preloadChatRoutes }: { owner: SessionOwner; preloadChatRoutes: () => void }) {
   const [queryClient] = useState(
     () =>
       new QueryClient({
@@ -221,6 +222,15 @@ function OwnerWorkspace({ owner }: { owner: SessionOwner }) {
   )
   const [scope] = useState(() => createSessionQueryScope(authSession, owner, queryClient))
   useLayoutEffect(() => scope.subscribe(), [scope])
+  const { user, mustChangePassword } = useAuth()
+  const { pathname } = useLocation()
+  // Only the link this owner's workspace opened on is a cold load; later navigation finds its gates already mounted.
+  const [linkedAgentId] = useState(() => matchPath('/app/agents/:agentId/chat/*', pathname)?.params.agentId)
+  const tenantId = user?.tenant_id ?? null
+  useEffect(() => {
+    if (linkedAgentId === undefined || mustChangePassword) return
+    prefetchAgentChat(scope, { agentId: linkedAgentId, tenantId, preloadRoutes: preloadChatRoutes })
+  }, [scope, linkedAgentId, tenantId, mustChangePassword, preloadChatRoutes])
 
   return (
     <QueryClientProvider client={queryClient}>

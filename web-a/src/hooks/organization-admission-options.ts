@@ -6,6 +6,7 @@ import {
   type OrganizationAdmission, type OrganizationAdmissionDecision, type OrganizationAdmissionId,
   type OrganizationAdmissionPage, type OrganizationAdmissionStatus,
 } from '../lib/organization-admissions-api.ts'
+import { polledQuery } from '../lib/poll-resume.ts'
 import { notificationKeys } from './notification-options.ts'
 
 export const organizationAdmissionKeys = {
@@ -17,7 +18,7 @@ export function organizationAdmissionsOptions(status: OrganizationAdmissionStatu
   return queryOptions({
     queryKey: organizationAdmissionKeys.list(status, offset),
     queryFn: ({ signal }) => fetchOrganizationAdmissions(status, offset, signal),
-    enabled, refetchInterval: 30_000,
+    enabled, ...polledQuery(30_000),
   })
 }
 

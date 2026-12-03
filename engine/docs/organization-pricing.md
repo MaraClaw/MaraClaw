@@ -79,7 +79,7 @@ An organization request is a paid request. The public landing page collects the 
 
 The email and domain conflicts are checked at quote time and again at submission, because the account or claim can appear in between. Every refusal body is `{detail: {code, message}}` except the 413/415/503 `{detail: message}` strings shared with capacity evidence.
 
-Deployment notes. The per-IP limit reads the socket peer address (`request.client.host`). The engine starts uvicorn without proxy-header trust, so behind a reverse proxy every visitor shares the proxy's address unless uvicorn's `FORWARDED_ALLOW_IPS` is set to the proxy; set it before relying on the limit. The multipart body is spooled by the framework before the 10 MiB check, so a proxy body-size limit is the real bound on upload size.
+Deployment notes. The per-IP limit uses `get_client_ip` (`app/core/client_address.py`), which believes `X-Forwarded-For` only from peers in `TRUSTED_PROXIES`. `start-from-docker.sh` derives that list from `DOCKER_NETWORK_edge`, the network only the bundled Caddy shares with the engine (its gateway excluded), plus `TRUSTED_LOAD_BALANCERS`, so behind the bundled Caddy each visitor is counted by their own address while a guest on `DOCKER_NETWORK` cannot forge one; leave uvicorn's `FORWARDED_ALLOW_IPS` unset. A TLS terminator on the same host (host nginx or Caddy) reaches Caddy from a host-side address (the edge gateway, or Docker Desktop's VM address) and collapses every visitor onto one address: run it as a container on its own network listed in `TRUSTED_LOAD_BALANCERS`, or use a remote load balancer on private addresses. The multipart body is spooled by the framework before the 10 MiB check, so a proxy body-size limit is the real bound on upload size.
 
 Evidence is stored under `_organization_admissions/{request_id}/` through the storage backend, outside every agent prefix and so outside the managed storage quota; it is removed again when the request cannot be recorded. The wire models are `OrganizationAdmissionQuoteRequest`, `OrganizationAdmissionQuote` and `OrganizationAdmissionAcknowledgment` (exported to `contracts/api-contract.json`; the submit and evidence routes live in the unaudited `app/api/organization_admission_evidence.py` because a multipart body has no public schema name, so the acknowledgment is registered explicitly in `scripts/api_contract_registry.py`).
 
@@ -205,5 +205,15 @@ Each plan also carries per-agent guest limits and a workspace disk allowance, ow
 | Ultra | 5 GiB | 3.0 | 2048 | 1024 | 8 GiB |
 
 Like every other plan field, a stored snapshot without these five fields, or with a value outside the enum, is refused when read: deployments start from a blank database, so there is no fill-in or compatibility parser. The guest limits apply when a guest is created and when a stopped guest resumes; workspace disk is a measured soft quota (host workspace directory plus the guest's writable layer) that refuses new human work while exceeded. It is separate from `storage_limit_bytes`, which counts managed S3 objects only (the mirrored guest files among them). Enforcement details, the system-agent fallback and the resource-pressure records used for upgrade suggestions: [guest-containers.md](guest-containers.md).
+
+Each plan also caps the pages of one scanned PDF that the granite OCR reads, counted from page 1: `ocr_max_pages`, owned by `OrganizationOcrPageLimit` (`app/records/organization_plan.py`) and exported to the frontends as a numeric contract enum.
+
+| Tier | OCR pages |
+| --- | ---: |
+| Pro | 2 |
+| Max | 3 |
+| Ultra | 5 |
+
+The OCR worker resolves the cap per job from the organization of the job's agent (or, for a knowledge-base job, its own organization) and passes it to the parser; later pages are not read and the text says so. A system agent takes its system organization's tier (MaraClaw Ultra, KABERs Pro); a job with no organization, an agent that is gone or belongs to none, reads the Pro cap ([document-ocr.md](document-ocr.md)). Like every other plan field, a stored snapshot without `ocr_max_pages`, or with a value outside the enum, is refused when read.
 
 The repository initializes database objects from `engine/scripts/schema_baseline.sql`. An existing `organization_admission_requests` table created before named provisioning is upgraded in place on the next bootstrap (rows kept, organization name empty, never provisioned retroactively); no other existing-database migration is provided. The payment and evidence columns of `organization_admission_requests` (billing, amount, rate, recipient, payment reference and the evidence metadata, all `NOT NULL`) are fresh-baseline only: no upgrade block adds them, so a database whose `organization_admission_requests` table predates the paid flow must be recreated from the baseline before the new routes are used.

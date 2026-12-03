@@ -11,7 +11,7 @@ import shutil
 from pathlib import Path
 from uuid import UUID
 
-from app.services.host_disk_headroom import require_headroom
+from app.services.host_disk_headroom import require_headroom, tree_bytes
 
 
 def snapshot_path(agent_dir: Path, run_id: UUID) -> Path:
@@ -25,7 +25,8 @@ def _discard_path(agent_dir: Path, run_id: UUID) -> Path:
 def commit_snapshot(agent_dir: Path, run_id: UUID) -> Path:
     """Copy the whole agent directory, then publish it with one atomic rename.
 
-    `OSError` with `ENOSPC` before anything is written when the host disk is short of its headroom.
+    `OSError` with `ENOSPC` before anything is written when the host disk does not have its headroom free on top of the
+    agent directory's measured size (`TimeoutError` when the directory cannot be measured in time).
     """
     final = snapshot_path(agent_dir, run_id)
     if final.exists():
@@ -33,7 +34,7 @@ def commit_snapshot(agent_dir: Path, run_id: UUID) -> Path:
     staging = final.with_name(f"{final.name}.tmp")
     if staging.exists():
         shutil.rmtree(staging)
-    require_headroom(final.parent)
+    require_headroom(final.parent, tree_bytes(agent_dir))
     final.parent.mkdir(parents=True, exist_ok=True)
     try:
         _ = shutil.copytree(agent_dir, staging, symlinks=True)

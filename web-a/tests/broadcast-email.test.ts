@@ -13,6 +13,8 @@ import {
 import { ApiError } from '../src/lib/http.ts'
 import { StaleSessionError } from '../src/lib/session-policy.ts'
 import { createFixture, assertForwardsCancellation } from './helpers.ts'
+import { assertFixedPoll } from './poll-expectations.ts'
+import { assertBackedOff } from './poll-fixture.ts'
 
 const id = broadcastIdSchema.parse('0d75651c-8c6c-4404-9046-50e1b3ff6dd2')
 const status = { broadcast_id: id, available: true, queued: 11, claimed: 7, smtp_accepted: 5, failed: 3, cancelled: 2 }
@@ -98,9 +100,28 @@ for (const [changes, expected] of [
   query.setData({ ...status, ...changes })
   // When / Then
   assert.equal(interval(query), expected)
-  query.setState({ status: 'error' })
-  assert.equal(interval(query), false)
+  query.setState({ status: 'error', error: new ApiError(503, null), errorUpdateCount: query.state.errorUpdateCount + 1 })
+  if (expected === false) assert.equal(interval(query), false)
+  else assertBackedOff(interval(query), 2 * expected)
 })
+
+test('a failed read before any counts arrive backs the email poll off instead of ending it', (t) => {
+  // Given
+  const client = new QueryClient()
+  t.after(() => client.clear())
+  const options = broadcastEmailStatusOptions(id)
+  const query = client.getQueryCache().build<BroadcastEmailStatus, Error, BroadcastEmailStatus, readonly ['admin-broadcast-email', BroadcastId]>(client, options)
+  const interval = options.refetchInterval
+  assert.ok(typeof interval === 'function')
+  assert.equal(interval(query), 5_000)
+  // When
+  query.setState({ status: 'error', error: new ApiError(503, null), errorUpdateCount: 1 })
+  // Then
+  assertBackedOff(interval(query), 10_000)
+})
+
+test('email status polls every 5 s through the poll policy while work is queued', (t) =>
+  assertFixedPoll(t, broadcastEmailStatusOptions(id), { cadence: 5_000, body: status }))
 
 test('unmounting the status observer aborts a pending response and does not cache its late counts', async (t) => {
   // Given

@@ -965,16 +965,35 @@ retains the workspace and pending job for retry. Attempts and the last error are
 persisted; database deletion success does not imply runtime cleanup is complete.
 
 The archive is published at `<STORAGE_LOCAL_ROOT or AGENT_DATA_DIR>/_archived/<id>_deleted`
-using staging and rename, with frozen `task_history.json` and a deletion identity
-marker. Retry resumes across copy, publication, source-removal or completion
-interruption without creating a second archive. An existing conflicting archive
-fails rather than being overwritten. A host disk short of its
-[headroom](agent-state-snapshots.md#host-disk-headroom) refuses the copy before anything is
-written; the job stays pending and the source workspace untouched. Source workspace removal follows archive
-publication; the outbox completes only after cleanup succeeds. With an S3 primary,
+by moving the workspace, never before every owned guest is removed: a renamed directory
+keeps the inode a live guest could still write. The workspace is renamed into
+`.<id>_deleted.pending`, the frozen `task_history.json` and a deletion identity marker
+are written and fsynced inside it, staging is renamed to the archive and `_archived/`
+is fsynced, so deleting an agent needs no free space for a second copy of it. Only a
+rename that fails with `EXDEV` (the workspace and `_archived/` on different
+filesystems or mounts) copies: the workspace is measured without following symlinks,
+and a host disk without its [headroom](agent-state-snapshots.md#host-disk-headroom) on top
+of that size and the frozen history refuses the copy before anything is written; the job
+stays pending and the source workspace untouched. A copied source is removed only after
+the archive is published. Retry resumes from what it finds, without a second archive:
+staging without a source is the renamed workspace, the only copy, and is published, never
+deleted; staging beside the source can only be an interrupted copy and is discarded first;
+a published archive only has a source that still exists removed. An existing conflicting
+archive fails rather than being overwritten. The outbox completes only after cleanup succeeds. With an S3 primary,
 cleanup then deletes the agent's state snapshots; a busy snapshot flock or a storage
 error keeps the job pending
 ([agent-state-snapshots.md](agent-state-snapshots.md#deletion-and-company-transfer)).
+
+Archives are kept forever unless `AGENT_DELETION_ARCHIVE_RETENTION_DAYS` is set (default 0;
+1 to 6 are rejected at settings load, because the archive is the deleted agent's only
+copy). Each deletion-cleanup pass of the stopped-container worker then takes at most 20
+completed jobs whose `completed_at` is older than the window, oldest first, and for each,
+under its agent's setup lock taken without waiting, renames the archive to
+`.<id>_deleted.expiring`, removes it and deletes the job, so a removal cut short is
+finished by a later pass. Age is always the job's `completed_at`, never a modification
+time: a renamed workspace keeps the times it had. A job that is not completed, its
+workspace and anything it already published are never touched, and a directory at the
+archive path without this agent's identity marker is left in place with a warning.
 
 ## Reconciliation And Safe Observations
 

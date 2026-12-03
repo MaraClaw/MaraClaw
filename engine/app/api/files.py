@@ -27,6 +27,7 @@ from starlette.datastructures import Headers
 
 from app.api.multipart_body import MULTIPART_OVERHEAD_BYTES, MultipartBodyRoute
 from app.config import get_settings
+from app.core.domain.documents import DocumentScope, DocumentType
 from app.core.logging import logger
 from app.core.permissions import check_agent_access
 from app.core.security import decode_access_token, get_current_user, load_user_from_access_token, security
@@ -42,6 +43,7 @@ from app.schemas.content_response_files import (
     EnterpriseFileContent,
     EnterpriseFileEntry,
     FileLockAcknowledgement,
+    FileOcrStatus,
     FilePathAcknowledgement,
     FilePreview,
     FilePreviewKind,
@@ -66,7 +68,8 @@ from app.services.document_parser import (
     read_bytes_limited,
     sheets_preview_text,
 )
-from app.services.document_parser.errors import DocumentParseError, DocumentTooLargeError
+from app.services.document_parser.errors import DocumentParseError, DocumentTooLargeError, ScannedDocumentError
+from app.services.document_sidecar import queue_ocr_for_scanned, sidecar_rel_options as _sidecar_rel_options
 from app.services.file_storage_paths import (
     agent_storage_key as _agent_storage_key,
     enterprise_storage_key as _enterprise_storage_key,
@@ -596,7 +599,7 @@ def _file_kind(path: str) -> FilePreviewKind:
     if ext in {".html", ".htm"}:
         return "html"
     office_kind = preview_kind(file_path.name)
-    if office_kind in ("pdf", "xlsx", "docx", "pptx"):
+    if office_kind is not None:
         return office_kind
     if ext in {".txt", ".log", ".json"} or ext in TEXT_PREVIEW_EXTENSIONS or name in TEXT_PREVIEW_FILENAMES:
         return "text"
@@ -664,20 +667,6 @@ async def _binary_preview_parts(storage: StorageBackend, key: str) -> tuple[int,
         return exc.size_bytes, b""
 
 
-def _sidecar_rel_options(office_rel: str, filename: str) -> list[str]:
-    """Sidecar storage keys from the original filename, never a temp-file stem."""
-    parent = str(Path(office_rel).parent).replace("\\", "/")
-    if parent in {".", ""}:
-        parent = ""
-    names = (f"{Path(filename).stem}.md", f"{Path(filename).name}.md")
-    options: list[str] = []
-    for name in names:
-        rel = f"{parent}/{name}" if parent else name
-        if rel not in options:
-            options.append(rel)
-    return options
-
-
 def _companion_rel_candidates(path: str) -> list[str]:
     file_path = Path(path)
     return [
@@ -690,6 +679,8 @@ def _companion_rel_candidates(path: str) -> list[str]:
 async def _extract_office_markdown(content: bytes, filename: str) -> str | None:
     try:
         text = await convert_document_isolated_async(content, filename)
+    except ScannedDocumentError:
+        raise
     except DocumentParseError:
         return None
     return text or None
@@ -705,19 +696,54 @@ async def _persist_office_sidecar(
     """Parse in isolation and store `{stem}.md` under the real storage key.
 
     Names come from ``filename``, not from a materialized copy (S3 uses a
-    random temp-file stem).
+    random temp-file stem). An existing file is never replaced. A scanned PDF raises
+    ``ScannedDocumentError``: it has no text to store yet.
     """
     text = await _extract_office_markdown(content, filename)
     if text in (None, ""):
         return None
     for rel in _sidecar_rel_options(office_rel, filename):
         key = make_key(rel)
-        if key is None or await storage.is_file(key):
+        if key is None:
             continue
-        await storage.write_bytes(key, text.encode("utf-8"), content_type="text/plain; charset=utf-8")
-        return rel
+        written = await storage.create_bytes_if_absent(
+            key, text.encode("utf-8"), content_type="text/plain; charset=utf-8"
+        )
+        if written.ok:
+            return rel
     logger.info(f"[Files] Skip sidecar for {filename}: same-stem markdown already exists")
     return None
+
+
+async def _sidecar_or_queue_ocr(
+    storage: StorageBackend,
+    make_key: Callable[[str], str | None],
+    office_rel: str,
+    filename: str,
+    content: bytes,
+    *,
+    agent_id: uuid.UUID | None,
+    tenant_id: uuid.UUID | None,
+) -> tuple[str | None, FileOcrStatus | None]:
+    """The sidecar path of an uploaded document, or ``queued`` when a scanned PDF is left to the OCR job."""
+    try:
+        return await _persist_office_sidecar(storage, make_key, office_rel, filename, content), None
+    except ScannedDocumentError:
+        original_key = make_key(office_rel)
+        if original_key is None:
+            return None, None
+        queued = await queue_ocr_for_scanned(
+            scope=DocumentScope.AGENT if agent_id is not None else DocumentScope.ENTERPRISE,
+            agent_id=agent_id,
+            tenant_id=tenant_id,
+            storage_key=original_key,
+            sidecar_keys=[
+                key for rel in _sidecar_rel_options(office_rel, filename) if (key := make_key(rel)) is not None
+            ],
+            filename=filename,
+            content=content,
+        )
+        return None, "queued" if queued else None
 
 
 async def _read_storage_companion(
@@ -802,29 +828,7 @@ async def preview_file(
     mime_type = mimetypes.guess_type(Path(path).name)[0] or "application/octet-stream"
     download_url = f"/api/agents/{agent_id}/files/download?path={path}"
 
-    if kind in ("markdown", "html", "text"):
-        content = await _read_text_within_limit(storage, key)
-        return {
-            "path": path,
-            "kind": kind,
-            "mime_type": mime_type,
-            "content": content or "",
-            "content_hash": content_hash(content or ""),
-            "download_url": download_url,
-        }
-    if kind == "csv":
-        content = await _read_text_within_limit(storage, key)
-        rows = _parse_csv_rows(content)
-        return {
-            "path": path,
-            "kind": kind,
-            "mime_type": mime_type,
-            "content": content,
-            "content_hash": content_hash(content),
-            "rows": rows[:500],
-            "download_url": download_url,
-        }
-    if kind == "pdf":
+    if kind is DocumentType.PDF:
         return {
             "path": path,
             "kind": kind,
@@ -832,7 +836,7 @@ async def preview_file(
             "url": download_url,
             "download_url": download_url,
         }
-    if kind == "xlsx":
+    if kind is DocumentType.XLSX:
         try:
             oversize = await _oversize_preview_text(storage, key)
             if oversize is not None:
@@ -886,7 +890,7 @@ async def preview_file(
                 "text": f"Preview extraction failed: {str(exc)[:200]}",
                 "download_url": download_url,
             }
-    if kind in ("docx", "pptx"):
+    if kind is DocumentType.DOCX or kind is DocumentType.PPTX:
         companion_content, companion_rel = await _read_storage_companion(
             storage,
             lambda rel: _visible_storage_key(agent_id, rel, current_user.tenant_id)[0],
@@ -904,6 +908,28 @@ async def preview_file(
             "companion_path": companion_rel
             if companion_rel not in (None, "") and not path.startswith("enterprise_info")
             else None,
+            "download_url": download_url,
+        }
+    if kind in ("markdown", "html", "text"):
+        content = await _read_text_within_limit(storage, key)
+        return {
+            "path": path,
+            "kind": kind,
+            "mime_type": mime_type,
+            "content": content or "",
+            "content_hash": content_hash(content or ""),
+            "download_url": download_url,
+        }
+    if kind == "csv":
+        content = await _read_text_within_limit(storage, key)
+        rows = _parse_csv_rows(content)
+        return {
+            "path": path,
+            "kind": kind,
+            "mime_type": mime_type,
+            "content": content,
+            "content_hash": content_hash(content),
+            "rows": rows[:500],
             "download_url": download_url,
         }
 
@@ -1321,8 +1347,9 @@ async def upload_file_to_workspace(
     await storage.write_bytes(file_key, content, content_type=guess_content_type(filename))
 
     extracted_path = None
+    ocr_status = None
     if needs_extraction(filename):
-        extracted_path = await _persist_office_sidecar(
+        extracted_path, ocr_status = await _sidecar_or_queue_ocr(
             storage,
             lambda sidecar_rel: (
                 _agent_storage_key(agent_id, sidecar_rel) if is_member_reachable(agent_id, sidecar_rel) else None
@@ -1330,6 +1357,8 @@ async def upload_file_to_workspace(
             rel,
             filename,
             content,
+            agent_id=agent_id,
+            tenant_id=None,
         )
 
     return {
@@ -1339,6 +1368,7 @@ async def upload_file_to_workspace(
         "filename": filename,
         "size": len(content),
         "extracted_text_path": extracted_path,
+        "ocr_status": ocr_status,
     }
 
 
@@ -1428,13 +1458,16 @@ async def upload_enterprise_kb_file(
     await storage.write_bytes(storage_key, content, content_type=guess_content_type(filename))
 
     extracted_path = None
+    ocr_status = None
     if needs_extraction(filename):
-        extracted_path = await _persist_office_sidecar(
+        extracted_path, ocr_status = await _sidecar_or_queue_ocr(
             storage,
             lambda sidecar_rel: _enterprise_storage_key(str(current_user.tenant_id), sidecar_rel),
             rel_path,
             filename,
             content,
+            agent_id=None,
+            tenant_id=current_user.tenant_id,
         )
     return {
         "status": "ok",
@@ -1443,6 +1476,7 @@ async def upload_enterprise_kb_file(
         "filename": filename,
         "size": len(content),
         "extracted_text_path": extracted_path,
+        "ocr_status": ocr_status,
     }
 
 

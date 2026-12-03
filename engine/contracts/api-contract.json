@@ -14391,6 +14391,21 @@
           "ULTRA"
         ]
       },
+      "OrganizationOcrPageLimit": {
+        "description": "Pages of one scanned PDF the granite OCR reads, counted from the first, per tier; the only place the numbers live.",
+        "enum": [
+          2,
+          3,
+          5
+        ],
+        "title": "OrganizationOcrPageLimit",
+        "type": "integer",
+        "x-enum-varnames": [
+          "PRO",
+          "MAX",
+          "ULTRA"
+        ]
+      },
       "OrganizationPlan": {
         "additionalProperties": false,
         "description": "Whole-USD commercial terms. The human account count includes the org admin; model charges are separate.\n\n``included_accounts`` and ``included_agents`` are the company-wide caps before purchased extras (there is no\naccount ceiling: a company buys any number of extra accounts), and ``max_agents_per_account`` is the per-account\nagent cap. ``monthly_price_usd`` and ``annual_price_usd`` are what an admission request pays once, for its first\nmonth or year; the four ``*_addon_*`` fields are quoted terms only.",
@@ -14447,6 +14462,9 @@
           "name": {
             "$ref": "#/components/schemas/OrganizationPlanName"
           },
+          "ocr_max_pages": {
+            "$ref": "#/components/schemas/OrganizationOcrPageLimit"
+          },
           "storage_addon_bytes": {
             "minimum": 1.0,
             "title": "Storage Addon Bytes",
@@ -14493,6 +14511,7 @@
           "guest_cpu_shares",
           "guest_pids_limit",
           "workspace_disk_bytes",
+          "ocr_max_pages",
           "storage_addon_bytes",
           "storage_addon_monthly_usd",
           "workspace_disk_addon_bytes",
@@ -21722,7 +21741,7 @@
   },
   "info": {
     "title": "MaraClaw",
-    "version": "1.1.26"
+    "version": "1.1.30"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -45264,6 +45283,8 @@
             "name": "q",
             "required": true,
             "schema": {
+              "maxLength": 100,
+              "minLength": 2,
               "title": "Q",
               "type": "string"
             }
@@ -50441,6 +50462,7 @@
       "OrganizationGuestMillicpus",
       "OrganizationGuestPidsLimit",
       "OrganizationIncludedAgents",
+      "OrganizationOcrPageLimit",
       "OrganizationPlanId",
       "OrganizationPlanName",
       "OrganizationPlansResponse",
@@ -50838,6 +50860,7 @@
       "OrganizationGuestMillicpus",
       "OrganizationGuestPidsLimit",
       "OrganizationIncludedAgents",
+      "OrganizationOcrPageLimit",
       "OrganizationPlan",
       "OrganizationPlanId",
       "OrganizationPlanName",

@@ -57,6 +57,7 @@ from app.services.workspace_mirror_plan import (
 )
 from app.services.workspace_mirror_scope import MAX_FILE_BYTES, LocalFile, in_scope, is_shareable
 from app.services.workspace_mirror_sides import (
+    RemoteListings,
     Sides,
     frozen_paths,
     gather,
@@ -226,10 +227,11 @@ async def _reconcile(
     mode: MirrorMode,
     budget_seconds: float,
     report: ReconcileReport,
+    listings: RemoteListings | None,
 ) -> None:
     deadline = _monotonic() + budget_seconds
     generation, report.had_base = await anyio.to_thread.run_sync(read_or_create_generation, agent_dir)
-    sides = await gather(agent_id, agent_dir, store, generation, budget_seconds)
+    sides = await gather(agent_id, agent_dir, store, generation, budget_seconds, listings)
     recorded = recorded_count(sides.manifest, generation)
     if recorded > 0 and not sides.remote:
         report.remote_missing_guarded = True
@@ -274,6 +276,8 @@ async def _reconcile(
         await ledger.invalidate()
     if report.finished and not report.had_base:
         await anyio.to_thread.run_sync(complete_generation, agent_dir, generation)
+    if listings is not None and sides.listing is not None and not report.budget_exhausted:
+        listings.keep(agent_id, sides.listing)
 
 
 async def _execute(
@@ -346,6 +350,7 @@ async def reconcile_agent(
     *,
     mode: MirrorMode,
     budget_seconds: float = PASS_BUDGET_SECONDS,
+    listings: RemoteListings | None = None,
 ) -> ReconcileReport:
     """One pass over every in-scope path of one agent. Takes no locks: the caller holds them.
 
@@ -354,10 +359,13 @@ async def reconcile_agent(
 
     `budget_seconds` runs from this call, which the worker makes once the agent's slot is granted and its locks are held,
     so time spent queued behind other agents never counts against it.
+
+    With `listings` the pass reuses the agent's kept storage listing while its change stamp holds, and keeps its own
+    listing only when it reaches the end without its budget cutting it short.
     """
     report = ReconcileReport()
     try:
-        await _reconcile(agent_id, agent_dir, store, mode, budget_seconds, report)
+        await _reconcile(agent_id, agent_dir, store, mode, budget_seconds, report, listings)
     except Exception as exc:
         raise MirrorReconcileError(
             f"Workspace mirror pass stopped: {type(exc).__name__}: {exc}", had_base=report.had_base
@@ -373,7 +381,7 @@ def mirror_lock(agent_dir: Path, *, wait_seconds: float) -> AbstractAsyncContext
     return agent_flock(agent_dir, "mirror", wait_seconds=wait_seconds, busy=busy)
 
 
-async def mirror_agent(agent: AgentRecord) -> ReconcileReport | None:
+async def mirror_agent(agent: AgentRecord, listings: RemoteListings | None = None) -> ReconcileReport | None:
     """Worker entry: one FULL pass, or None when the agent is skipped this round."""
     store = durable_store()
     if store is None:
@@ -386,7 +394,7 @@ async def mirror_agent(agent: AgentRecord) -> ReconcileReport | None:
             memo_drop("agent", agent.id)
             if await agent_dao.get(agent.id) is None:
                 return None
-            report = await reconcile_agent(agent.id, agent_dir, store, mode=MirrorMode.FULL)
+            report = await reconcile_agent(agent.id, agent_dir, store, mode=MirrorMode.FULL, listings=listings)
     except (OpenClawUpdateInProgressError, WorkspaceLockTimeoutError, MirrorBusyError) as exc:
         logger.debug(f"Workspace mirror skipped agent {agent.id}: {type(exc).__name__}")
         return None

@@ -1,8 +1,9 @@
+import asyncio
 import base64
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, override
 from unittest.mock import AsyncMock
 
 import httpx
@@ -11,6 +12,7 @@ from fastapi import HTTPException
 
 from app.api import skills
 from app.core.json_types import JsonValue
+from app.services import skill_provider
 from app.services.skill_provider import parse_skill_md_frontmatter
 
 
@@ -43,6 +45,21 @@ def _client_factory(responses: list[FakeResponse]):
         return FakeAsyncClient(responses)
 
     return build_client
+
+
+class StallingAsyncClient(FakeAsyncClient):
+    """Answers the queued responses, then never answers again."""
+
+    def __init__(self, responses: list[FakeResponse], urls: list[str]) -> None:
+        super().__init__(responses)
+        self._urls = urls
+
+    @override
+    async def get(self, _url: str, **_kwargs) -> FakeResponse:
+        self._urls.append(_url)
+        if not self._responses:
+            await asyncio.Event().wait()
+        return await super().get(_url, **_kwargs)
 
 
 async def test_install_from_clawhub_defaults_null_moderation_to_empty(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -211,3 +228,45 @@ async def test_fetch_github_directory_rejects_malformed_file_payload(monkeypatch
         await skills._fetch_github_directory("acme", "skills", "", token="token")
 
     assert raised.value.status_code == 502
+
+
+async def test_fetch_clawhub_json_keeps_only_the_first_results_up_to_the_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    total = skill_provider.MAX_CLAWHUB_RESULTS + 15
+    responses = [FakeResponse({"results": [{"slug": f"skill-{index}"} for index in range(total)]})]
+    monkeypatch.setattr(httpx, "AsyncClient", _client_factory(responses))
+
+    payload, _ = await skills._fetch_clawhub_json(lambda base: f"{base}/search", preferred_base="https://clawhub.test")
+
+    assert [result.get("slug") for result in payload.get("results", [])] == [
+        f"skill-{index}" for index in range(skill_provider.MAX_CLAWHUB_RESULTS)
+    ]
+
+
+@pytest.mark.parametrize("answered_first", [0, 1])
+async def test_fetch_clawhub_json_stops_at_one_deadline_shared_by_the_primary_and_the_mirror(
+    monkeypatch: pytest.MonkeyPatch, answered_first: int
+) -> None:
+    # A deadline of zero expires at the first await that really suspends, so no clock is needed.
+    monkeypatch.setattr(skill_provider, "CLAWHUB_BASE", "https://primary.test/api")
+    monkeypatch.setattr(skill_provider, "CLAWHUB_MIRROR_BASE", "https://mirror.test/api")
+    monkeypatch.setattr(skill_provider, "CLAWHUB_DEADLINE_SECONDS", 0.0)
+    unavailable = FakeResponse({})
+    unavailable.status_code = 404
+    responses = [unavailable][:answered_first]
+    urls: list[str] = []
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *_args, **_kwargs: StallingAsyncClient(responses, urls))
+    deadlines: list[float] = []
+    real_timeout = asyncio.timeout
+
+    def recording_timeout(delay: float | None):
+        deadlines.append(delay or 0.0)
+        return real_timeout(delay)
+
+    monkeypatch.setattr(asyncio, "timeout", recording_timeout)
+
+    with pytest.raises(HTTPException) as raised:
+        await skills._fetch_clawhub_json(lambda base: f"{base}/search")
+
+    assert raised.value.status_code == 504
+    assert urls == ["https://primary.test/api/search", "https://mirror.test/api/search"][: answered_first + 1]
+    assert deadlines == [0.0]

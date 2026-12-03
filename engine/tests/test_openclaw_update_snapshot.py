@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from app.services.openclaw_update_snapshot import commit_snapshot, drop_snapshot, restore_snapshot, snapshot_path
-from host_disk_fakes import FLOOR, full_disk
+from host_disk_fakes import FLOOR, fake_disk, full_disk
 
 
 def _agent_dir(tmp_path):
@@ -53,9 +53,29 @@ def test_a_short_host_disk_refuses_the_copy_before_anything_is_written(tmp_path,
     assert refused.value.errno == errno.ENOSPC
     assert sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*")) == before
     assert disk.asked == [tmp_path]
-    # And the commit goes through once the disk has room.
-    disk.free = FLOOR
+    # And the commit goes through once the disk has room for the floor and the directory's 8 bytes of files.
+    disk.free = FLOOR + len("original")
     assert commit_snapshot(agent_dir, run_id) == snapshot_path(agent_dir, run_id)
+
+
+def test_a_disk_with_the_floor_but_not_the_agent_directorys_size_refuses_before_copying(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an agent directory holding 8 bytes of files (its symlink counts nothing) and a disk with the floor free but
+    # one byte short of the floor plus those bytes.
+    agent_dir, run_id = _agent_dir(tmp_path), uuid.uuid4()
+    before = sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*"))
+    disk = fake_disk(monkeypatch, free=FLOOR + len("original") - 1)
+    # When the snapshot is committed.
+    with pytest.raises(OSError) as refused:
+        _ = commit_snapshot(agent_dir, run_id)
+    # Then it failed as a full disk before copying: no staging, no snapshot, the agent directory as it was.
+    assert refused.value.errno == errno.ENOSPC
+    assert sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*")) == before
+    # And exactly the floor plus the directory's size is enough.
+    disk.free = FLOOR + len("original")
+    snapshot = commit_snapshot(agent_dir, run_id)
+    assert (snapshot / "workspace" / "notes.md").read_text(encoding="utf-8") == "original"
 
 
 def test_a_short_host_disk_still_clears_the_partial_copy_a_crashed_attempt_left(

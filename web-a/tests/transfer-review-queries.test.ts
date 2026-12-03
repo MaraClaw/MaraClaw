@@ -11,6 +11,7 @@ import { StaleSessionError } from '../src/lib/session-policy.ts'
 import { canReviewTransferPayments } from '../src/lib/transfer-review-access.ts'
 import { adminUser, createFixture } from './helpers.ts'
 import type { TransferReviewPage } from '../src/lib/transfer-reviews-api.ts'
+import { assertFixedPoll } from './poll-expectations.ts'
 import { admittedTransfer, pendingTransfer } from './transfer-review-fixtures.ts'
 
 function page(...items: TransferReviewPage['items']): TransferReviewPage {
@@ -23,6 +24,12 @@ test('review pages are keyed by view and cursor', () => {
   assert.notDeepEqual(transferReviewKeys.list('pending', null), transferReviewKeys.list('pending', 'next'))
   assert.deepEqual(transferReviewKeys.list('pending', 'next').slice(0, 2), transferReviewKeys.lists)
 })
+
+test('the review list polls every 30 s through the poll policy', (t) =>
+  assertFixedPoll(t, transferReviewsOptions('pending', null, true), { cadence: 30_000, body: page(pendingTransfer) }))
+
+test('the payment detail polls every 30 s through the poll policy', (t) =>
+  assertFixedPoll(t, transferDetailOptions(pendingTransfer.id, true), { cadence: 30_000, body: pendingTransfer }))
 
 test('denied reviewers and invalid details make no payment read requests', (t) => {
   // Given

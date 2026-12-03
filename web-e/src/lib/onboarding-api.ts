@@ -16,6 +16,10 @@ export async function getOnboardingStatus(): Promise<OnboardingStatus> {
   return apiRequest('/api/onboarding/status', { schema: onboardingStatusSchema })
 }
 
+export function onboardingStatusOptions() {
+  return { queryKey: ['onboarding'] as const, queryFn: getOnboardingStatus }
+}
+
 export async function startOnboarding(entryMode = 'join'): Promise<OnboardingStatus> {
   return apiRequest('/api/onboarding/start', { schema: onboardingStatusSchema, method: 'POST', body: { entry_mode: entryMode } })
 }

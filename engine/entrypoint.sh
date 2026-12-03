@@ -99,5 +99,9 @@ if [ -z "${START_COMMAND:-}" ]; then
 fi
 # uvicorn finishes in-flight HTTP within this window after SIGTERM, then runs the lifespan cleanup.
 export UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN="${UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN:-${SHUTDOWN_HTTP_GRACE_SECONDS:-30}}"
+# uvicorn closes an idle connection after this many seconds (its own default is 5). Caddy's engine_proxy reuses idle
+# connections for at most its keepalive (web-e and web-a docker/Caddyfile, at least 5 s less), so it never sends a
+# request on a connection uvicorn is closing. Read from the environment, so a custom START_COMMAND gets it too.
+: "${UVICORN_TIMEOUT_KEEP_ALIVE:=75}"; export UVICORN_TIMEOUT_KEEP_ALIVE
 # bash execs the last command of -c (Debian's dash forks it), so the server replaces this process and gets SIGTERM.
 exec bash -c "$START_COMMAND"

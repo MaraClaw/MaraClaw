@@ -30,7 +30,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "26.13.1"
+          node-version: "26.14.0"
           cache: npm
           cache-dependency-path: ${{ matrix.package }}/package-lock.json
       - name: Install locked dependencies
@@ -49,6 +49,8 @@ jobs:
         run: node ../.github/scripts/check-bundle-budget.mjs
       - name: Build final Caddy image
         run: docker build --tag maraclaw-${{ matrix.package }}:ci .
+      - name: Boot final Caddy image and check health and cache headers
+        run: bash ../.github/scripts/smoke-caddy-image.sh maraclaw-${{ matrix.package }}:ci
 
   browser:
     name: Browser tests (shard ${{ matrix.shard }}/4)
@@ -68,7 +70,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "26.13.1"
+          node-version: "26.14.0"
           cache: npm
           cache-dependency-path: web-e/package-lock.json
       - name: Install locked dependencies
@@ -104,7 +106,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "26.13.1"
+          node-version: "26.14.0"
           cache: npm
           cache-dependency-path: web-a/package-lock.json
       - name: Install locked dependencies

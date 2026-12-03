@@ -7,6 +7,7 @@ import anyio
 import httpx
 import pytest
 from fastapi import APIRouter
+from tests.rate_limit_fakes import install_limiter_redis
 from tests.route_dispatch import effective_routes
 from tests.transaction_pool_fakes import CountingPool
 
@@ -221,6 +222,7 @@ async def test_crud_progresses_while_remote_io_is_blocked(
     monkeypatch.setattr(enterprise, "create_llm_client", Mock(return_value=Mock(complete=complete)))
     monkeypatch.setattr(skills, "_get_clawhub_key", AsyncMock(return_value="test-key"))
     monkeypatch.setattr(skills, "_fetch_clawhub_json", fetch_clawhub)
+    install_limiter_redis(monkeypatch)
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
 

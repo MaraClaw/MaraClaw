@@ -1120,13 +1120,19 @@ CREATE TABLE IF NOT EXISTS agent_deletion_cleanup (
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_deletion_cleanup_pending
 ON agent_deletion_cleanup(attempts,created_at,agent_id) WHERE phase <> 'completed'$ddl$);
+-- Serves the archive retention scan of completed jobs (AGENT_DELETION_ARCHIVE_RETENTION_DAYS); a pending job is outside it.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_deletion_cleanup_completed
+ON agent_deletion_cleanup(completed_at,agent_id) WHERE phase = 'completed'$ddl$);
 
 -- Managed S3 byte accounting (storage_runtime/AGENTS.md). No foreign keys: object accounting must survive agent,
 -- user and tenant deletion until the objects themselves are removed. The usage row is the per-agent serialization
 -- point; charged_bytes always equals the sum of GREATEST(committed_bytes, reserved_bytes) over the agent's objects.
+-- change_stamp advances in every transaction that locks the row, so it moves with every managed mutation; the workspace
+-- mirror reuses an agent's storage listing while it holds (docs/workspace-mirror.md).
 CREATE TABLE IF NOT EXISTS agent_storage_usage (
     agent_id UUID PRIMARY KEY,
     charged_bytes BIGINT NOT NULL DEFAULT 0 CHECK (charged_bytes >= 0),
+    change_stamp BIGINT NOT NULL DEFAULT 0 CHECK (change_stamp >= 0),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -1676,6 +1682,9 @@ CREATE TABLE IF NOT EXISTS whatsapp_personal_sends (
 );
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_whatsapp_personal_pending ON whatsapp_personal_sends(config_id, created_at)
     WHERE state='pending'$ddl$);
+-- Serves the retention purge of finished sends; a pending or dispatch_started row has no finished_at and is outside it.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_whatsapp_personal_sends_finished_at
+    ON whatsapp_personal_sends (finished_at) WHERE finished_at IS NOT NULL$ddl$);
 
 -- Personal Zalo reservations intentionally survive agent/config deletion until physical child reap.
 CREATE TABLE IF NOT EXISTS zalo_personal_connections (
@@ -1737,6 +1746,9 @@ CREATE TABLE IF NOT EXISTS zalo_personal_sends (
 );
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_personal_pending ON zalo_personal_sends(config_id,created_at,command_id)
     WHERE state='pending'$ddl$);
+-- Serves the retention purge of finished sends; a pending or dispatch_started row has no finished_at and is outside it.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_personal_sends_finished_at
+    ON zalo_personal_sends (finished_at) WHERE finished_at IS NOT NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_zalo_personal_sent_message ON zalo_personal_sends(account_id,message_id)
     WHERE message_id IS NOT NULL$ddl$);
 
@@ -2479,6 +2491,49 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_broadcas
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_broadcast_emails_tenant ON broadcast_emails (tenant_id)$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_broadcast_emails_scope ON broadcast_emails (tenant_id, broadcast_id)$ddl$);
 
+-- Off-request OCR of scanned PDFs: the worker role claims one job under a lease, OCRs the stored original and writes
+-- the markdown sidecar beside it. storage_key and sidecar_keys are storage keys, never bytes; the enqueuer orders the
+-- candidate sidecar keys. An agent job carries agent_id only and an enterprise job tenant_id only.
+CREATE TABLE IF NOT EXISTS document_ocr_jobs (
+    id UUID PRIMARY KEY,
+    scope TEXT NOT NULL CHECK (scope IN ('agent', 'enterprise')),
+    agent_id UUID REFERENCES agents(id) ON DELETE CASCADE,
+    tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+    storage_key TEXT NOT NULL,
+    sidecar_keys TEXT[] NOT NULL CHECK (cardinality(sidecar_keys) >= 1),
+    filename TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
+    size_bytes BIGINT NOT NULL CHECK (size_bytes >= 0),
+    state TEXT NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'running', 'done', 'empty', 'superseded', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    available_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+    claim_token UUID,
+    lease_expires_at TIMESTAMP WITH TIME ZONE,
+    last_error TEXT,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+    settled_at TIMESTAMP WITH TIME ZONE,
+    CHECK ((scope = 'agent') = (agent_id IS NOT NULL)),
+    CHECK ((scope = 'enterprise') = (tenant_id IS NOT NULL)),
+    CHECK ((claim_token IS NULL) = (lease_expires_at IS NULL)),
+    CHECK ((state = 'running') = (claim_token IS NOT NULL)),
+    CHECK ((state IN ('pending', 'running')) = (settled_at IS NULL))
+);
+-- One active job per original: an enqueue of the same bytes under the same key is a no-op while it is pending or running.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_document_ocr_jobs_active
+    ON document_ocr_jobs (storage_key, content_sha256) WHERE state IN ('pending', 'running')$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_due
+    ON document_ocr_jobs (available_at, id) WHERE state = 'pending'$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_lease
+    ON document_ocr_jobs (lease_expires_at, id) WHERE state = 'running'$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_latest
+    ON document_ocr_jobs (storage_key, created_at DESC, id DESC)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_settled
+    ON document_ocr_jobs (settled_at, id) WHERE settled_at IS NOT NULL$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_agent ON document_ocr_jobs (agent_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_tenant ON document_ocr_jobs (tenant_id)$ddl$);
+
 CREATE TABLE IF NOT EXISTS broadcast_submissions (
     id UUID PRIMARY KEY,
     tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
@@ -3032,6 +3087,9 @@ CREATE TABLE IF NOT EXISTS zalo_personal_media_sends (
 );
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_personal_media_sends_pending
     ON zalo_personal_media_sends(config_id,created_at,command_id) WHERE state='pending'$ddl$);
+-- Serves the retention purge of finished sends; a pending or dispatch_started row has no finished_at and is outside it.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_personal_media_sends_finished_at
+    ON zalo_personal_media_sends (finished_at) WHERE finished_at IS NOT NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_zalo_personal_media_sends_message
     ON zalo_personal_media_sends(account_id,message_id) WHERE message_id IS NOT NULL$ddl$);
 
