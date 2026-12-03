@@ -119,9 +119,11 @@ def agent_database(
     *,
     entries: Sequence[Mapping[str, object]] = ({"status": "done"},),
     pending: int = 0,
+    cancelled: int = 0,
     inputs_table: bool = True,
 ) -> Path:
-    """The OpenClaw agent database's session tables: one `session_nodes` row per entry, `pending` queued inputs."""
+    """The OpenClaw agent database's session tables: one `session_nodes` row per entry, `pending` queued inputs and
+    `cancelled` finished ones."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path)) as db:
         _ = db.execute("CREATE TABLE session_nodes (session_key TEXT PRIMARY KEY, entry_json TEXT NOT NULL) STRICT")
@@ -131,7 +133,10 @@ def agent_database(
         )
         if inputs_table:
             _ = db.execute("CREATE TABLE session_pending_inputs (id INTEGER PRIMARY KEY, state TEXT NOT NULL)")
-            _ = db.executemany("INSERT INTO session_pending_inputs (state) VALUES (?)", [("queued",)] * pending)
+            _ = db.executemany(
+                "INSERT INTO session_pending_inputs (state) VALUES (?)",
+                [("queued",)] * pending + [("cancelled",)] * cancelled,
+            )
         db.commit()
     return path
 

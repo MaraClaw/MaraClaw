@@ -47,7 +47,22 @@ WALK_SECONDS: Final = 30.0
 STORAGE_ERRORS: Final = (BotoCoreError, ClientError, OSError, RuntimeError, ValueError)
 
 _WORK_DIR = "_state_snapshots"
-_SKIPPED_ROOTS = frozenset({"workspace", "logs", "tmp", "plugin-skills"})
+# The mirror's tree and the volatile roots, then the managed state roots `openclaw backup create` omits (2026.12.1).
+_SKIPPED_ROOTS = frozenset(
+    {
+        "workspace",
+        "logs",
+        "tmp",
+        "plugin-skills",
+        "dev",
+        "git",
+        "git-install",
+        "npm",
+        "npm-runtime",
+        "plugin-runtime-deps",
+        "tools",
+    }
+)
 _SIDECARS = ("-wal", "-shm", "-journal")
 _STAMP = "%Y%m%dT%H%M%S%f"
 _UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"

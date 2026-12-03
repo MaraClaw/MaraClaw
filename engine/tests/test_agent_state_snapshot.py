@@ -21,6 +21,7 @@ from app.services.agent_state_snapshot import (
     list_snapshots,
     new_snapshot_name,
     parse_name,
+    placeable,
     snapshot_lock,
     state_digest,
     tenant_token,
@@ -128,6 +129,24 @@ def test_any_change_to_covered_state_changes_the_digest(tmp_path: Path, change: 
             _ = write_file(agent_dir / ".openclaw-gateway-token", b"rotated-token", mode=0o600)
     # Then the digest changes.
     assert state_digest(agent_dir, "none") != base
+
+
+@pytest.mark.parametrize("root", ["dev", "git", "git-install", "npm", "npm-runtime", "plugin-runtime-deps", "tools"])
+def test_files_below_a_managed_state_root_leave_the_digest_unchanged_and_files_elsewhere_change_it(
+    tmp_path: Path, root: str
+) -> None:
+    # Given an agent directory and its digest.
+    agent_dir = openclaw_state(tmp_path / "agent")
+    base = state_digest(agent_dir, "none")
+    # When files appear below a root that OpenClaw backups omit.
+    _ = write_file(agent_dir / root / "pkg" / "index.js", b"managed")
+    # Then the digest is the same and a restore would not place them.
+    assert state_digest(agent_dir, "none") == base
+    assert not placeable(f"{root}/pkg/index.js")
+    # But a directory of the same name below a covered directory is state like any other.
+    _ = write_file(agent_dir / "knowledge" / root / "notes.md", b"durable")
+    assert state_digest(agent_dir, "none") != base
+    assert placeable(f"knowledge/{root}/notes.md")
 
 
 @pytest.mark.parametrize(("bound", "limit"), [("WALK_MAX_ENTRIES", 2), ("WALK_SECONDS", 0.0)])
