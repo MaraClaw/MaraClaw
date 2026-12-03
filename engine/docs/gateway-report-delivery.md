@@ -6,8 +6,8 @@ Native Gateway terminal responses are settled by the engine through
 completion transaction persists the authoritative result and chat history.
 The dispatch reconciler can also complete a delivered native source by adopting an
 independently persisted successful recovery receipt through `adopt_recovered_report`.
-The current reply binding, exact guest tombstone/transcript event, published receipt
-and existing deterministic assistant must agree; media or publication pending keeps
+The current reply binding, exact guest resume evidence (the restart-resume input and the
+resumed run's transcript reply), published receipt and existing deterministic assistant must agree; media or publication pending keeps
 the source delivered. Adoption fences the original claim's `delivered_at`, reuses
 the assistant content and ID, and runs the same burst/last-seen/intent/deferred-wake
 finalization without inserting a second assistant. Its completion notification uses

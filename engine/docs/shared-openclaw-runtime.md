@@ -75,18 +75,26 @@ bindings. On a large existing `gateway_messages`, build those two indexes,
 [`gateway-report-delivery.md`](gateway-report-delivery.md)) with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` and the
 baseline definitions before rerunning bootstrap: the baseline's plain `CREATE INDEX`
 blocks writes to the table while it builds. A second, independent delivered-page cursor completes a
-delivered turn with a fixed interruption notice (through `settle_native_report`, so
-the next queue head wakes) only on exact guest evidence read by
-`openclaw_interrupted_inputs`: the live `session_nodes` restart-recovery tombstone for
-that run (status `done`, captured evidence once, no active recovery run) plus exactly
-one `session_pending_inputs` row for the run and `<message UUID>:user` key in state
-`interrupted` with no consumed event, under the claim's reply binding, which must
-still be current at settlement. A second conclusive case, read by
-`openclaw_recovered_inputs`, links the current binding's exact session key and a
-`done` tombstone's unique captured clean source evidence to `transcriptRunId` and
-exactly one assistant `stop`/`end_turn` event. Source, delivery and recovery markers
-must be inactive. Tombstone and event share one contained, bounded, read-only live-WAL
-SQLite snapshot; event lookup ignores the advanced reply cursor and never rewinds it.
+delivered turn with an interruption notice (through `settle_native_report`, so the
+next queue head wakes) only on exact guest evidence, read by
+`openclaw_interrupted_inputs` for the session key of the claim's reply binding, which
+must still be current at settlement, that a guest restart ended the turn for good.
+A turn queued behind another run, whose one `session_pending_inputs` row for the run
+and `<message UUID>:user` key reads `cancelled` with end cause
+`restart-unrecoverable` and no consumed event (agent schema 43), never started and
+gets the "interrupted before it could start" notice. A run the restarted gateway did
+not resume, whose session entry reads `killed` with `abortedLastRun` and
+`lastRunId` equal to the message UUID, no in-flight `lifecycleRunId` and no resume
+marker, and whose transcript holds its input once and no completed reply of that run
+after it, may have done part of the work (tools included) and gets the "interrupted
+while working on this request" notice. A resumed run is read by
+`openclaw_recovered_inputs`: the entry reads `done` with a new `lastRunId` and no
+marker, that run's single clean assistant `stop`/`end_turn` reply answers, through
+its `parentId` chain, the restart-resume input whose `provenance` is
+`{kind: internal_system, sourceTool: restart, runId: <message UUID>}`, and every later
+event reads. Entry and events come from one contained, read-only live-WAL SQLite
+snapshot bounded in time, entry size and the newest 1000 events of the session's
+current window; event lookup ignores the advanced reply cursor and never rewinds it.
 Each delivered page opens one snapshot per agent for both kinds of evidence. A
 transcript or settlement failure is logged with that turn's IDs; the scan still
 checks later turns and advances the delivered cursor. A database error withholds
@@ -101,8 +109,8 @@ the existing assistant content/attachments without inserting another chat messag
 The completion notification closes the original turn using that existing assistant ID.
 The independent delayed-reply worker never settles native input;
 incomplete receipts wait for that worker and a later dispatch scan.
-Delivered input is never released or resubmitted;
-absent, ambiguous, malformed or unreadable evidence leaves it `delivered`. Ordinary conversations use
+Delivered input is never released or resubmitted, whatever the evidence;
+absent, ambiguous, malformed, unreadable or pre-restart evidence leaves it `delivered`. Ordinary conversations use
 `openclaw_native_claims.claim_ordinary_turn` under shared tenant/owner locks plus
 the exclusive agent lock and retain their own FIFO lanes; a delivered predecessor
 blocks its lane. Sharing tenant and owner lets claims and settlements of sibling
@@ -142,10 +150,21 @@ unchanged). A claim refused before any RPC also paces its requested lane on
 `reconnecting`; the input stays pending. An empty, active, not-yet-due, lost,
 missing-lane or cancelled claim leaves pacing untouched. Any terminal or uncertain
 outcome clears it; a restart or another instance starts again at one second.
-An uncertain head can block its lane until a conclusive
-completion arrives. Any operator recovery must first establish that no old guest
+An uncertain head blocks its lane until a conclusive completion or one of the exact
+restart shapes above settles it. Any operator recovery must first establish that no old guest
 execution remains; a detached Gateway run is not proven cancelled by stopping the
 local Docker CLI. This is not an exactly-once execution guarantee.
+
+Restart evidence comes from lab dumps of OpenClaw 2026.11.13 and 2026.12.1 guests
+(2026-12-03); no tested image writes the old `restartRecovery*` tombstone keys. Photon
+sets a fresh `OPENCLAW_GATEWAY_RESTART_RESUME_SCOPE` per container start, so after an
+engine-caused stop, crash, replacement or image swap the restarted gateway skips the
+old run (`scope-changed`) and leaves the killed shape. An in-process gateway restart,
+or an image without the per-start scope, resumes the run under a new run id; the
+2026.11.13 resume input names no source run, so those turns stay `delivered`. Until
+the restarted gateway finishes that startup step the entry still shows the
+pre-restart state, a `resumeAfterRestart` marker after a graceful stop or an
+in-flight `lifecycleRunId` after a kill, which neither rule accepts.
 
 ## Lock order
 

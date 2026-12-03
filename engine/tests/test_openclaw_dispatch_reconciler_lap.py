@@ -25,10 +25,18 @@ from app.services import (
 from app.services.agent_manager import agent_manager
 from app.services.openclaw_gateway_delivery import RecordedReport
 from app.services.openclaw_transcript import TranscriptSource, open_transcript
-from app.services.openclaw_turns import runtime_session_key
-from test_openclaw_delayed_replies import append
 from test_openclaw_dispatch_reconciler import Pacing, pacing
-from test_openclaw_interrupted_inputs import open_guest, pending, seed, tombstone
+from test_openclaw_interrupted_inputs import (
+    COMPLETED,
+    K_CRASHED,
+    K_KILLED,
+    K_STOPPED,
+    QUEUED_CANCELLED,
+    Session,
+    open_guest,
+    seed,
+)
+from test_openclaw_recovered_inputs import R_STOPPED
 
 __all__ = ["pacing"]
 CURSOR = (datetime(2026, 1, 1, tzinfo=UTC), uuid4())
@@ -65,15 +73,16 @@ class World:
         self.agents.append(agent)
         return agent
 
-    def deliver(self, agent: AgentRecord) -> GatewayMessageRecord:
+    def deliver(self, agent: AgentRecord, session: Session, index: int = 0) -> GatewayMessageRecord:
+        """The delivered engine row of ``session``'s turn ``index``, bound to the session the guest keeps for it."""
         row = GatewayMessageRecord(
-            uuid4(),
+            UUID(session.messages[index]),
             agent.id,
             "submitted",
             status="delivered",
             conversation_id=str(uuid4()),
             delivered_at=datetime(2026, 11, 1, tzinfo=UTC),
-            reply_binding_id=uuid4(),
+            reply_binding_id=session.binding,
         )
         self.delivered.append(row)
         return row
@@ -83,24 +92,14 @@ class World:
             self.guests[agent.id] = open_guest(self.root / str(agent.id))
         return self.guests[agent.id]
 
-    def interrupt(self, agent: AgentRecord, row: GatewayMessageRecord) -> None:
-        seed(self.guest(agent), tombstone(str(row.id)), [pending(str(row.id))], key=runtime_session_key(row))
+    def restarted(self, agent: AgentRecord, session: Session) -> None:
+        """Write the rows a guest restart left for ``session`` into ``agent``'s guest database."""
+        seed(self.guest(agent), session)
 
     def corrupt(self, agent: AgentRecord) -> None:
         database = self.root / str(agent.id) / "agents/main/agent/openclaw-agent.sqlite"
         database.parent.mkdir(parents=True)
         database.write_bytes(b"not a SQLite database" * 200)
-
-    def recover(self, agent: AgentRecord, row: GatewayMessageRecord) -> None:
-        db, key = self.guest(agent), runtime_session_key(row)
-        _ = db.execute("CREATE TABLE session_windows (session_id TEXT, session_key TEXT)")
-        _ = db.execute(
-            "CREATE TABLE transcript_events (session_id TEXT, seq INTEGER, event_json TEXT, event_zstd BLOB, "
-            "message_role TEXT, created_at INTEGER)"
-        )
-        _ = db.execute("INSERT INTO session_windows VALUES ('window', ?)", (key,))
-        seed(db, tombstone(str(row.id)), [], key=key)
-        append(db, "window", 20, run="recovery-run", text="Recovered answer", event_id="terminal-event")
 
 
 @pytest.fixture
@@ -134,17 +133,26 @@ def assert_delivered_input_untouched(world: World, *rows: GatewayMessageRecord) 
     assert [row.status for row in rows] == ["delivered"] * len(rows)
 
 
-async def test_a_corrupt_transcript_is_isolated_and_the_next_agents_row_settles(world: World) -> None:
+@pytest.mark.parametrize(
+    ("session", "index", "notice"),
+    [
+        pytest.param(K_KILLED, 0, module.INTERRUPTED_RUN_NOTICE, id="killed-while-running"),
+        pytest.param(QUEUED_CANCELLED, 1, module.INTERRUPTED_NOTICE, id="cancelled-before-start"),
+    ],
+)
+async def test_a_corrupt_transcript_is_isolated_and_the_next_agents_row_settles(
+    world: World, session: Session, index: int, notice: str
+) -> None:
     poisoned, healthy = world.agent(), world.agent()
-    bad, good = world.deliver(poisoned), world.deliver(healthy)
+    bad, good = world.deliver(poisoned, K_STOPPED), world.deliver(healthy, session, index)
     world.corrupt(poisoned)
-    world.interrupt(healthy, good)
+    world.restarted(healthy, session)
     world.cursor = CURSOR
     scanner = module.OpenClawDispatchReconciler()
 
     assert await scanner.scan_once() == 1
 
-    world.settle.assert_awaited_once_with(healthy, good.id, module.INTERRUPTED_NOTICE, binding_id=good.reply_binding_id)
+    world.settle.assert_awaited_once_with(healthy, good.id, notice, binding_id=good.reply_binding_id)
     world.publish.assert_awaited_once()
     assert_delivered_input_untouched(world, bad)
     assert await scanner.scan_once() == 0
@@ -156,13 +164,15 @@ async def test_unreadable_or_malformed_transcript_leaves_the_delivered_turn_and_
     world: World, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
     poisoned, healthy = world.agent(), world.agent()
-    bad, good = world.deliver(poisoned), world.deliver(healthy)
-    world.interrupt(healthy, good)
+    bad, good = world.deliver(poisoned, K_STOPPED), world.deliver(healthy, K_KILLED)
+    world.restarted(healthy, K_KILLED)
     match kind:
         case "corrupt_file":
             world.corrupt(poisoned)
         case "malformed_rows":
-            seed(world.guest(poisoned), "not json", [pending(str(bad.id))], key=runtime_session_key(bad))
+            world.restarted(poisoned, K_STOPPED)
+            _ = world.guest(poisoned).execute("UPDATE session_nodes SET entry_json = 'not json'")
+            world.guest(poisoned).commit()
         case _:
             real = guest_reads.open_transcript
 
@@ -181,14 +191,16 @@ async def test_unreadable_or_malformed_transcript_leaves_the_delivered_turn_and_
 
 async def test_each_agents_transcript_is_opened_once_per_lap_and_never_cached_across_laps(world: World) -> None:
     busy, other = world.agent(), world.agent()
-    first, second, alone = world.deliver(busy), world.deliver(busy), world.deliver(other)
+    first, second = world.deliver(busy, COMPLETED), world.deliver(busy, K_STOPPED)
+    alone = world.deliver(other, K_KILLED)
     _ = world.guest(busy), world.guest(other)
     scanner = module.OpenClawDispatchReconciler()
 
     assert await scanner.scan_once() == 0
     assert sorted(world.opens) == sorted([world.root / str(busy.id), world.root / str(other.id)])
-    world.interrupt(busy, second)
-    world.interrupt(other, alone)
+    world.restarted(busy, COMPLETED)
+    world.restarted(busy, K_STOPPED)
+    world.restarted(other, K_KILLED)
 
     assert await scanner.scan_once() == 2
 
@@ -210,9 +222,9 @@ async def test_a_failure_settling_one_turn_is_logged_and_the_lap_goes_on(
     database: bool,
 ) -> None:
     first, second = world.agent(), world.agent()
-    bad, good = world.deliver(first), world.deliver(second)
-    world.interrupt(first, bad)
-    world.interrupt(second, good)
+    bad, good = world.deliver(first, K_STOPPED), world.deliver(second, K_KILLED)
+    world.restarted(first, K_STOPPED)
+    world.restarted(second, K_KILLED)
     settled = world._settled
 
     async def settle(agent: AgentRecord, message_id: UUID, notice: str, *, binding_id: UUID) -> RecordedReport:
@@ -243,8 +255,8 @@ async def test_a_failure_settling_one_turn_is_logged_and_the_lap_goes_on(
 
 async def test_cancellation_inside_a_row_propagates_and_keeps_the_delivered_cursor(world: World) -> None:
     agent = world.agent()
-    row = world.deliver(agent)
-    world.interrupt(agent, row)
+    row = world.deliver(agent, K_CRASHED)
+    world.restarted(agent, K_CRASHED)
     world.cursor = CURSOR
     world.settle.side_effect = asyncio.CancelledError()
     scanner = module.OpenClawDispatchReconciler()
@@ -267,14 +279,14 @@ async def test_a_witness_without_a_published_reply_is_not_final_and_is_read_agai
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     agent = world.agent()
-    row = world.deliver(agent)
-    world.recover(agent, row)
+    row = world.deliver(agent, R_STOPPED)
+    world.restarted(agent, R_STOPPED)
     assert row.reply_binding_id is not None
     assert row.conversation_id is not None
     binding = OpenClawReplyBinding(
         row.reply_binding_id, agent.id, UUID(row.conversation_id), agent.creator_id, agent.tenant_id, uuid4(), {}
     )
-    assistant = SimpleNamespace(id=uuid4(), content="Recovered answer")
+    assistant = SimpleNamespace(id=uuid4(), content="mock-reply #3")
     published = AsyncMock(side_effect=[None, assistant])
     adopted = AsyncMock(return_value=RecordedReport(row, assistant.id))
     monkeypatch.setattr(
@@ -294,7 +306,7 @@ async def test_a_witness_without_a_published_reply_is_not_final_and_is_read_agai
     adopted.assert_not_awaited()
     assert await scanner.scan_once() == 1
 
-    assert [call.args[1] for call in published.await_args_list] == ["terminal-event", "terminal-event"]
+    assert [call.args[1] for call in published.await_args_list] == [R_STOPPED.event(13).id] * 2
     adopted.assert_awaited_once_with(agent, row, assistant)
     world.publish.assert_awaited_once()
     assert world.opens == [world.root / str(agent.id)] * 2

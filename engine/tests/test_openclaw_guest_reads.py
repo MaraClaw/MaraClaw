@@ -13,9 +13,19 @@ from app.records.gateway_message import GatewayMessageRecord
 from app.services import openclaw_guest_reads as guest_reads
 from app.services.agent_manager import agent_manager
 from app.services.openclaw_guest_reads import GuestReadError, GuestReads, Turn, TurnRead, read_turns
+from app.services.openclaw_interrupted_inputs import Interruption
+from app.services.openclaw_recovered_inputs import SuccessfulRecovery
 from app.services.openclaw_transcript import TranscriptSource, open_transcript
-from app.services.openclaw_turns import runtime_session_key
-from test_openclaw_interrupted_inputs import open_guest, pending, seed, tombstone
+from test_openclaw_interrupted_inputs import (
+    K_CRASHED,
+    K_KILLED,
+    K_STOPPED,
+    KILLED_BEFORE_RESUME_STEP,
+    Session,
+    open_guest,
+    seed,
+)
+from test_openclaw_recovered_inputs import R_STOPPED
 
 
 @pytest.fixture
@@ -36,32 +46,25 @@ def guests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def turn_of(agent: AgentRecord) -> GatewayMessageRecord:
-    return GatewayMessageRecord(uuid4(), agent.id, "turn", status="delivered", reply_binding_id=uuid4())
-
-
-def interrupt(db: sqlite3.Connection, message: GatewayMessageRecord) -> None:
-    seed(db, tombstone(str(message.id)), [pending(str(message.id))], key=runtime_session_key(message))
-
-
-def interrupted_turn(db: sqlite3.Connection, agent: AgentRecord) -> GatewayMessageRecord:
-    message = turn_of(agent)
-    interrupt(db, message)
-    return message
+def turn_of(agent: AgentRecord, session: Session) -> GatewayMessageRecord:
+    """The engine row of ``session``'s turn: its message id and the reply binding its session key is made of."""
+    return GatewayMessageRecord(session.message, agent.id, "turn", status="delivered", reply_binding_id=session.binding)
 
 
 def test_one_open_answers_every_turn_of_an_agent(tmp_path: Path, opens: list[Path]) -> None:
-    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
     db = open_guest(tmp_path)
     try:
-        interrupted, quiet = interrupted_turn(db, agent), turn_of(agent)
-        turns = [Turn(runtime_session_key(message), message.id) for message in (interrupted, quiet)]
+        seed(db, K_KILLED)
+        seed(db, R_STOPPED)
+        quiet = Turn(K_KILLED.key, uuid4())
 
-        answers = read_turns(tmp_path, turns)
+        answers = read_turns(tmp_path, [K_KILLED.turn(), R_STOPPED.turn(), quiet])
 
         assert opens == [tmp_path]
-        assert answers[interrupted.id].interrupted is True
-        assert answers[quiet.id] == TurnRead(None, False)
+        assert answers[K_KILLED.message] == TurnRead(None, Interruption.WHILE_RUNNING)
+        assert isinstance(answers[R_STOPPED.message].recovery, SuccessfulRecovery)
+        assert answers[R_STOPPED.message].interrupted is None
+        assert answers[quiet.message_id] == TurnRead(None, None)
     finally:
         db.close()
 
@@ -69,7 +72,7 @@ def test_one_open_answers_every_turn_of_an_agent(tmp_path: Path, opens: list[Pat
 def test_a_guest_without_a_database_has_no_evidence(tmp_path: Path) -> None:
     turn = Turn("agent:main:hook:maraclaw:any", uuid4())
 
-    assert read_turns(tmp_path / "absent", [turn]) == {turn.message_id: TurnRead(None, False)}
+    assert read_turns(tmp_path / "absent", [turn]) == {turn.message_id: TurnRead(None, None)}
 
 
 def test_an_unreadable_database_fails_every_turn_alike(tmp_path: Path) -> None:
@@ -90,23 +93,24 @@ def test_an_unreadable_database_fails_every_turn_alike(tmp_path: Path) -> None:
 def test_one_failing_answer_leaves_the_other_turns_and_answers_readable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    slow, fine = K_STOPPED, K_KILLED
     db = open_guest(tmp_path)
     try:
-        slow, fine = interrupted_turn(db, agent), interrupted_turn(db, agent)
-        real = guest_reads.interrupted_before_consumption
+        seed(db, slow)
+        seed(db, fine)
+        real = guest_reads.interruption
 
-        def question(conn: sqlite3.Connection, key: str, message_id: UUID) -> bool:
-            if message_id == slow.id:
+        def question(conn: sqlite3.Connection, key: str, message_id: UUID) -> Interruption | None:
+            if message_id == slow.message:
                 raise sqlite3.OperationalError("interrupted")
             return real(conn, key, message_id)
 
-        monkeypatch.setattr(guest_reads, "interrupted_before_consumption", question)
-        answers = read_turns(tmp_path, [Turn(runtime_session_key(message), message.id) for message in (slow, fine)])
+        monkeypatch.setattr(guest_reads, "interruption", question)
+        answers = read_turns(tmp_path, [slow.turn(), fine.turn()])
 
-        assert isinstance(answers[slow.id].interrupted, GuestReadError)
-        assert answers[slow.id].recovery is None
-        assert answers[fine.id] == TurnRead(None, True)
+        assert isinstance(answers[slow.message].interrupted, GuestReadError)
+        assert answers[slow.message].recovery is None
+        assert answers[fine.message] == TurnRead(None, Interruption.WHILE_RUNNING)
     finally:
         db.close()
 
@@ -115,8 +119,10 @@ async def test_a_lap_opens_each_agent_once_however_many_turns_and_questions(gues
     first, second = (AgentRecord(id=uuid4(), name=name, creator_id=uuid4()) for name in ("First", "Second"))
     dbs = {agent.id: open_guest(guests / str(agent.id)) for agent in (first, second)}
     try:
-        turns = [(first, interrupted_turn(dbs[first.id], first)), (first, turn_of(first))]
-        turns.append((second, interrupted_turn(dbs[second.id], second)))
+        seed(dbs[first.id], K_STOPPED)
+        seed(dbs[second.id], K_KILLED)
+        turns = [(first, turn_of(first, K_STOPPED)), (first, turn_of(first, K_CRASHED))]
+        turns.append((second, turn_of(second, K_KILLED)))
         reads = GuestReads(turns)
 
         for agent, message in turns:
@@ -134,7 +140,7 @@ async def test_a_failed_open_is_remembered_for_the_lap_and_raised_for_each_quest
     guests: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
-    turns = [(agent, turn_of(agent)), (agent, turn_of(agent))]
+    turns = [(agent, turn_of(agent, K_STOPPED)), (agent, turn_of(agent, K_KILLED))]
     refuse = Mock(side_effect=PermissionError("private path"))
     monkeypatch.setattr(guest_reads, "open_transcript", refuse)
     reads = GuestReads(turns)
@@ -150,13 +156,14 @@ async def test_a_failed_open_is_remembered_for_the_lap_and_raised_for_each_quest
 
 async def test_a_new_lap_reads_again_and_sees_evidence_that_arrived_since(guests: Path, opens: list[Path]) -> None:
     agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
-    message = turn_of(agent)
+    message = turn_of(agent, K_KILLED)
     db = open_guest(guests / str(agent.id))
     try:
-        assert await GuestReads([(agent, message)]).interrupted(agent, message) is False
-        interrupt(db, message)
+        seed(db, KILLED_BEFORE_RESUME_STEP)
+        assert await GuestReads([(agent, message)]).interrupted(agent, message) is None
+        seed(db, K_KILLED)
 
-        assert await GuestReads([(agent, message)]).interrupted(agent, message) is True
+        assert await GuestReads([(agent, message)]).interrupted(agent, message) is Interruption.WHILE_RUNNING
         assert len(opens) == 2
     finally:
         db.close()

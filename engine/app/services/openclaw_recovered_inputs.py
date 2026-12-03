@@ -1,20 +1,28 @@
+"""Exact guest evidence that OpenClaw resumed the interrupted run of a delivered native turn and finished it.
+
+A gateway restart that resumes work (an in-place restart, or an image without a per-start restart-resume scope)
+appends a user-role input whose ``provenance`` is ``{kind: internal_system, sourceTool: restart, runId: <interrupted
+run>}`` and answers it under a NEW run id. The engine's message id is the interrupted run id, so that ``runId`` is the
+only exact link from the new run back to the message; 2026.11.13 omits it, and its resumes stay unsettled.
+"""
+
 import sqlite3
-import time
+from compression import zstd
 from dataclasses import dataclass
-from typing import Annotated, ClassVar, Final, Literal
+from typing import Annotated, ClassVar, Final
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, TypeAdapter, ValidationError
 
 from app.core.json_types import JsonValue
-from app.services.openclaw_transcript import MAX_EVENT_BYTES, _decode
+from app.services.openclaw_transcript import MAX_EVENT_BYTES, _deadline_handler
 
 MAX_ENTRY_CHARS: Final = 1024 * 1024
 MAX_RECOVERY_EVENTS: Final = 1000
 READ_SECONDS: Final = 2.0
-_rows = TypeAdapter(list[tuple[str, int, str | None, bytes | None]])
-_entries = TypeAdapter(list[tuple[str]])
-type _RunId = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=512)]
+_nodes = TypeAdapter(list[tuple[str, str]])
+_rows = TypeAdapter(list[tuple[int, str | None, bytes | None]])
+type _Id = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=512)]
 
 
 class _Flags(BaseModel):
@@ -32,21 +40,100 @@ class _Flags(BaseModel):
         )
 
 
-class _Evidence(_Flags):
-    run_id: _RunId = Field(alias="runId")
-    captured: StrictBool
-    transcript_run_id: _RunId = Field(alias="transcriptRunId")
-    meta: _Flags | None = None
+class _Run(_Flags):
+    run_id: _Id | None = Field(default=None, alias="runId")
+    run_terminal: StrictBool = Field(default=False, alias="runTerminal")
 
 
-class _Recovery(BaseModel):
+class _Provenance(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
-    status: Literal["done"]
-    terminal: tuple[_RunId, ...] = Field(alias="restartRecoveryTerminalRunIds")
-    evidence: tuple[_Evidence, ...] = Field(alias="restartRecoveryTerminalDeliveryEvidence")
-    source: None = Field(default=None, alias="restartRecoveryDeliverySourceRunId")
-    delivery: None = Field(default=None, alias="restartRecoveryDeliveryRunId")
-    recovery: None = Field(default=None, alias="restartRecoveryRunId")
+    kind: str
+    source_tool: str | None = Field(default=None, alias="sourceTool")
+    run_id: str | None = Field(default=None, alias="runId")
+
+
+class _Message(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
+    role: str
+    stop_reason: str | None = Field(default=None, alias="stopReason")
+    idempotency_key: str | None = Field(default=None, alias="idempotencyKey")
+    provenance: _Provenance | None = None
+    run: _Run = Field(default_factory=_Run, alias="__openclaw")
+
+
+class SessionEvent(BaseModel):
+    """The fields of one transcript event that link runs, inputs and replies; message text is never read here."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
+    type: str
+    id: _Id
+    parent_id: str | None = Field(default=None, alias="parentId")
+    message: _Message | None = None
+
+    @property
+    def said(self) -> _Message | None:
+        return self.message if self.type == "message" else None
+
+    def input_of(self, run_id: str) -> bool:
+        """The engine's own input of ``run_id``: the adapter submits it with idempotency key ``<run id>:user``."""
+        said = self.said
+        return said is not None and said.role == "user" and said.idempotency_key == f"{run_id}:user"
+
+    def reply_of(self, run_id: str) -> bool:
+        """A completed assistant reply of ``run_id``, with the stop reasons the reply reader accepts."""
+        said = self.said
+        return (
+            said is not None
+            and said.role == "assistant"
+            and said.stop_reason in ("stop", "end_turn")
+            and said.run.run_id == run_id
+        )
+
+    def resumes(self, run_id: str) -> bool:
+        said = self.said
+        origin = None if said is None else said.provenance
+        return (
+            said is not None
+            and said.role == "user"
+            and origin is not None
+            and (origin.kind, origin.source_tool, origin.run_id) == ("internal_system", "restart", run_id)
+        )
+
+
+class SessionEntry(BaseModel):
+    """The run lifecycle fields of ``session_nodes.entry_json``."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
+    status: JsonValue = None
+    aborted_last_run: JsonValue = Field(default=None, alias="abortedLastRun")
+    last_run_id: JsonValue = Field(default=None, alias="lastRunId")
+    lifecycle_run_id: JsonValue = Field(default=None, alias="lifecycleRunId")
+    resume_after_restart: JsonValue = Field(default=None, alias="resumeAfterRestart")
+    main_restart_recovery: JsonValue = Field(default=None, alias="mainRestartRecovery")
+
+    @property
+    def at_rest(self) -> bool:
+        """No run in flight and no restart resume pending, so nothing OpenClaw still does can change the last run.
+
+        Before a restarted gateway finishes its startup resume step the entry still shows the pre-restart state: a
+        killed run keeps ``lifecycleRunId``, a stopped one keeps its ``resumeAfterRestart`` marker.
+        """
+        return (
+            self.lifecycle_run_id is None and self.resume_after_restart is None and self.main_restart_recovery is None
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class GuestSession:
+    entry: SessionEntry
+    events: tuple[SessionEvent | None, ...]
+    """The newest events of the current transcript, oldest first; ``None`` for one that could not be read."""
+
+    def after(self, anchor: int) -> tuple[SessionEvent, ...] | None:
+        """Every event after position ``anchor``, or ``None`` when one of them could not be read."""
+        later = self.events[anchor + 1 :]
+        readable = tuple(event for event in later if event is not None)
+        return readable if len(readable) == len(later) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,54 +144,116 @@ class SuccessfulRecovery:
     event_id: str
 
 
+def _event(plain: str | None, compressed: bytes | None) -> SessionEvent | None:
+    try:
+        payload = (
+            plain
+            if plain is not None
+            else (
+                zstd.ZstdDecompressor().decompress(compressed, max_length=MAX_EVENT_BYTES + 1)
+                if compressed is not None
+                else b""
+            )
+        )
+        return SessionEvent.model_validate_json(payload) if len(payload) <= MAX_EVENT_BYTES else None
+    except ValidationError, zstd.ZstdError:
+        return None
+
+
+def read_session(db: sqlite3.Connection, session_key: str) -> GuestSession | None:
+    """The one entry of ``session_key`` and the newest ``MAX_RECOVERY_EVENTS`` events of its current transcript.
+
+    ``None`` when a table is missing or the entry is absent, duplicated, oversized or malformed. Callers anchor every
+    rule on an event inside this window, so a run older than the window is never judged on a partial transcript.
+    """
+    tables = db.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_nodes', 'transcript_events')"
+    ).fetchall()
+    if len(tables) != 2:
+        return None
+    nodes = _nodes.validate_python(
+        db.execute(
+            "SELECT current_session_id, entry_json FROM session_nodes "
+            "WHERE session_key = ? AND length(entry_json) <= ? LIMIT 2",
+            (session_key, MAX_ENTRY_CHARS),
+        ).fetchall()
+    )
+    if len(nodes) != 1:
+        return None
+    session_id, entry = nodes[0]
+    try:
+        parsed = SessionEntry.model_validate_json(entry)
+    except ValidationError:
+        return None
+    rows = _rows.validate_python(
+        db.execute(
+            "SELECT seq, CASE WHEN length(event_json) <= ? THEN event_json END, "
+            "CASE WHEN length(event_zstd) <= ? THEN event_zstd END FROM transcript_events "
+            "WHERE session_id = ? ORDER BY seq DESC LIMIT ?",
+            (MAX_EVENT_BYTES, MAX_EVENT_BYTES, session_id, MAX_RECOVERY_EVENTS),
+        ).fetchall()
+    )
+    return GuestSession(parsed, tuple(_event(plain, compressed) for _, plain, compressed in reversed(rows)))
+
+
+def _final_reply(session: GuestSession, run_id: str) -> SessionEvent | None:
+    replies = [event for event in session.events if event is not None and event.reply_of(run_id)]
+    # Codex also records interim assistant messages with stopReason=stop; runTerminal marks the final one.
+    finals = [event for event in replies if event.said is not None and event.said.run.run_terminal] or replies
+    return finals[0] if len(finals) == 1 else None
+
+
+def _answered_input(session: GuestSession, reply: SessionEvent, run_id: str) -> int | None:
+    """Position of the user-role input ``reply`` answers: its ``parentId`` chain may pass only through other events
+    of ``run_id`` and non-message events (system prompt, runtime context) on the way there."""
+    positions = {event.id: position for position, event in enumerate(session.events) if event is not None}
+    if len(positions) != sum(event is not None for event in session.events):
+        return None
+    current = reply
+    for _ in session.events:
+        position = positions.get(current.parent_id or "")
+        parent = None if position is None else session.events[position]
+        if position is None or parent is None:
+            return None
+        said = parent.said
+        if said is not None and said.role == "user":
+            return position
+        if said is not None and said.run.run_id != run_id:
+            return None
+        current = parent
+    return None
+
+
 def successful_recovery(db: sqlite3.Connection, session_key: str, message_id: UUID) -> SuccessfulRecovery | None:
-    """Read tombstone and unique terminal event from ``db``, ignoring reply cursors.
+    """The finished resume of exactly this run: its single clean final reply, linked by ``provenance.runId``.
+
+    The entry must show the resuming run as the session's last run, done and at rest; its final reply must answer
+    the restart-resume input naming ``message_id``, and every event after that input must be readable.
 
     ``db`` is a read-only connection inside the caller's read transaction (``openclaw_guest_reads``); this call bounds
     its own queries by ``READ_SECONDS``. Anything missing, ambiguous or malformed is ``None``; SQLite failures propagate.
     """
+    db.set_progress_handler(_deadline_handler(READ_SECONDS), 1000)
     try:
-        deadline = time.monotonic() + READ_SECONDS
-        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-        tables = db.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' "
-            "AND name IN ('session_nodes', 'session_windows', 'transcript_events')"
-        ).fetchall()
-        if len(tables) != 3:
-            return None
-        entries = _entries.validate_python(
-            db.execute(
-                "SELECT entry_json FROM session_nodes WHERE session_key = ? AND length(entry_json) <= ? LIMIT 2",
-                (session_key, MAX_ENTRY_CHARS),
-            ).fetchall()
-        )
-        if len(entries) != 1:
-            return None
-        entry = _Recovery.model_validate_json(entries[0][0])
-        evidence = [item for item in entry.evidence if item.run_id == str(message_id)]
-        if str(message_id) not in entry.terminal or len(evidence) != 1:
-            return None
-        captured = evidence[0]
-        if not captured.captured or not captured.clean or (captured.meta is not None and not captured.meta.clean):
-            return None
-        rows = _rows.validate_python(
-            db.execute(
-                "SELECT e.session_id, e.seq, CASE WHEN length(e.event_json) <= ? THEN e.event_json END, "
-                "CASE WHEN length(e.event_zstd) <= ? THEN e.event_zstd END FROM transcript_events e "
-                "WHERE EXISTS (SELECT 1 FROM session_windows w "
-                "WHERE w.session_id = e.session_id AND w.session_key = ?) LIMIT ?",
-                (MAX_EVENT_BYTES, MAX_EVENT_BYTES, session_key, MAX_RECOVERY_EVENTS + 1),
-            ).fetchall()
-        )
-        if len(rows) > MAX_RECOVERY_EVENTS:
-            return None
-        matching = [
-            row.event
-            for row in _decode(rows)
-            if row.event is not None and row.event.run_id == captured.transcript_run_id
-        ]
-        if len(matching) != 1:
-            return None
-        return SuccessfulRecovery(message_id, session_key, captured.transcript_run_id, matching[0].id)
+        session = read_session(db, session_key)
     except ValidationError:
         return None
+    if session is None:
+        return None
+    entry = session.entry
+    resumed = entry.last_run_id
+    if (
+        entry.status != "done"
+        or entry.aborted_last_run is not False
+        or not entry.at_rest
+        or not isinstance(resumed, str)
+    ):
+        return None
+    final = _final_reply(session, resumed)
+    if final is None or final.said is None or not final.said.run.clean:
+        return None
+    position = _answered_input(session, final, resumed)
+    resume = None if position is None else session.events[position]
+    if position is None or resume is None or not resume.resumes(str(message_id)) or session.after(position) is None:
+        return None
+    return SuccessfulRecovery(message_id, session_key, resumed, final.id)
