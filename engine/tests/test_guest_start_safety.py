@@ -94,6 +94,8 @@ class Docker:
             state=SimpleNamespace(status=status, restarting=False),
             restart_count=0,
             mounts=[SimpleNamespace(destination="/home/node/custom-state")],
+            network_settings=None,
+            created=None,
         )
         self.guests[guest.id] = guest
         return guest

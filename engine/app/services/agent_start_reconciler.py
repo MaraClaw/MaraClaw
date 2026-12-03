@@ -30,7 +30,7 @@ from app.services.guest_identity import (
     GuestOwnershipError,
     guest_container_name,
     guest_resolutions,
-    inspect_guest_container,
+    read_inspected_guest,
 )
 from app.services.guest_image import GuestImageUnavailableError
 from app.services.guest_start import start_operation_id
@@ -158,7 +158,7 @@ async def cleanup_cancelled_start(operation: AgentStartOperation) -> None:
     )
     for reference in references:
         try:
-            guest = await run_docker(inspect_guest_container, client, reference, priority=DockerPriority.BACKGROUND)
+            guest = await run_docker(read_inspected_guest, client, reference, priority=DockerPriority.BACKGROUND)
             break
         except NoSuchContainer:
             continue

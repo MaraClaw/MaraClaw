@@ -1,10 +1,12 @@
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from time import monotonic
 from typing import Final, final, override
 from uuid import UUID
 
 from pywhales import Container, DockerClient
+from pywhales.components.container.models import ContainerConfig, NetworkSettings
 from pywhales.exceptions import NoSuchContainer
 
 from app.records.agent import AgentRecord
@@ -35,6 +37,14 @@ class GuestIdentity:
     port_bindings: tuple[tuple[str, str], ...]
 
 
+@dataclass(frozen=True, slots=True)
+class InspectedGuest:
+    id: str
+    config: ContainerConfig | None
+    network_settings: NetworkSettings | None
+    created: datetime | None
+
+
 def guest_container_name(agent_id: UUID) -> str:
     return f"maraclaw-agent-{agent_id}"
 
@@ -46,6 +56,16 @@ def require_guest_owner(agent_id: UUID, reference: str, actual_agent_id: str | N
 
 def inspect_guest_container(client: DockerClient, reference: str) -> Container:
     return client.container.inspect(reference)
+
+
+def read_inspected_guest(client: DockerClient, reference: str) -> InspectedGuest:
+    """Inspect a guest and read its fields in the calling (Docker lane) thread.
+
+    A scalar-inspect handle is unpinned: pywhales re-inspects on any property read more than 10 ms after the fetch,
+    which on the event loop would run the Docker CLI there. `NoSuchContainer` propagates to the caller.
+    """
+    container = inspect_guest_container(client, reference)
+    return InspectedGuest(container.id, container.config, container.network_settings, container.created)
 
 
 def _inspect(client: DockerClient, reference: str) -> GuestIdentity | None:
