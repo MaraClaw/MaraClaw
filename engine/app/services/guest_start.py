@@ -27,7 +27,12 @@ from app.services.guest_admission import (
     guest_admission,
 )
 from app.services.guest_environment import GUEST_STATE_PATH, guest_environment, guest_environment_missing
-from app.services.guest_identity import guest_resolutions, inspect_guest_container, owned_guest_containers
+from app.services.guest_identity import (
+    GUEST_STOP_TIMEOUT_SECONDS,
+    guest_resolutions,
+    inspect_guest_container,
+    owned_guest_containers,
+)
 from app.services.guest_limits import GuestLimits, limits_differ, resolve_guest_limits
 from app.services.guest_readiness import guest_ready
 
@@ -110,7 +115,7 @@ async def _quiesce(client: DockerClient, agent: AgentRecord, reference: str, *, 
     guest_resolutions.drop(agent.id)
     if created:
         # A new writer that will not be published is quiesced; its durable operation retains discovery ownership.
-        await run_docker(client.container.stop, reference)
+        await run_docker(partial(client.container.stop, reference, time=GUEST_STOP_TIMEOUT_SECONDS))
 
 
 async def _await_ready(client: DockerClient, agent: AgentRecord, *, created: bool) -> str:

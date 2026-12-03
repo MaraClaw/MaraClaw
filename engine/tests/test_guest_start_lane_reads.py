@@ -10,7 +10,9 @@ from uuid import uuid4
 import pytest
 
 from app.records.agent_start import AgentStartOperation
-from app.services import agent_start_reconciler as reconciler
+from app.services import agent_start_reconciler as reconciler, guest_start
+from app.services.guest_admission import GuestStartPreflightError
+from app.services.guest_identity import GUEST_STOP_TIMEOUT_SECONDS
 from test_guest_start_replay import env, ready_guest
 
 __all__ = ["env", "ready_guest"]
@@ -71,6 +73,23 @@ async def test_start_reads_the_inspected_guest_inside_the_docker_lane_thread(env
     assert loop_reads(guest) == []
 
 
+async def test_unready_new_guest_is_stopped_with_the_guest_stop_timeout(env, monkeypatch):
+    # Given a creating start whose new guest never becomes ready.
+    manager, docker, agent = env
+    docker.guests.clear()
+    agent.container_id = None
+
+    async def unready(_client, _reference, *, halted=None):
+        return False
+
+    monkeypatch.setattr(guest_start, "guest_ready", unready)
+    # When readiness fails.
+    with pytest.raises(GuestStartPreflightError):
+        await manager.start_container(agent)
+    # Then the new writer's stop carries the documented SIGTERM-to-SIGKILL window.
+    assert docker.stops == [("created-1", {"time": GUEST_STOP_TIMEOUT_SECONDS})]
+
+
 async def test_cancelled_cleanup_reads_the_inspected_guest_inside_the_docker_lane_thread(cancelled):
     # Given a cancelled start whose operation-labelled writer records the thread of every attribute read.
     operation, _docker, guest = cancelled
@@ -79,3 +98,12 @@ async def test_cancelled_cleanup_reads_the_inspected_guest_inside_the_docker_lan
     # Then none of the guest was read on the event loop.
     assert guest.reads
     assert loop_reads(guest) == []
+
+
+async def test_cancelled_cleanup_stops_the_writer_with_the_guest_stop_timeout(cancelled):
+    # Given a cancelled start whose operation-labelled writer is still running.
+    operation, docker, _guest = cancelled
+    # When the cleanup stops it.
+    await reconciler.cleanup_cancelled_start(operation)
+    # Then the stop carries the documented SIGTERM-to-SIGKILL window.
+    assert docker.stops == [("old", {"time": GUEST_STOP_TIMEOUT_SECONDS})]
