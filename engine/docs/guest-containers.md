@@ -1006,19 +1006,22 @@ stale retry cannot clear a newer runtime. This retries stop intent, not starts.
 [Orphan cleanup](../app/services/agent_orphans.py) requires an owner UUID label,
 deployment-network membership and an age of at least two minutes. Missing-agent
 orphans are eligible for removal. For an existing agent's duplicate, cleanup
-additionally locks and freshly reads the row, honors the active-upgrade guard,
-re-inspects ownership/network/age and verifies that the recorded owned guest is
-a distinct container before removing the duplicate by inspected ID. A blank or
-matching recorded reference is not enough to justify duplicate removal. Do not
-replace these checks with broad name-prefix pruning.
+additionally honors the active-upgrade guard and verifies that the recorded owned
+guest is a distinct container before removing the duplicate by inspected ID. A
+blank or matching recorded reference is not enough to justify duplicate removal.
+Do not replace these checks with broad name-prefix pruning.
 
 The sweep reads its listing with one `docker container list` plus one batch
 `docker container inspect` per 100 containers. A guest that disappears between the
 two is left out and is not a candidate. A malformed or mismatched batch answer makes
-the sweep log a warning and skip that pass. A candidate whose agent still exists is
-re-inspected under its per-agent lock, together with the recorded container, before
-anything is removed. A candidate whose agent no longer exists is stopped and removed
-by its listed container ID, with no second inspect.
+the sweep log a warning and skip that pass. Before anything is removed, each
+candidate is locked per agent, its agent row is freshly read and the candidate is
+re-inspected, whether or not its agent still exists: the ownership label, the
+deployment network and the age must still hold, and the inspected ID must equal
+the listed one. When the agent exists, its
+recorded container is inspected too and must carry the same ownership label;
+nothing is removed if it is the same container as the candidate. A candidate that
+passes is stopped and removed by its container ID.
 
 `GET /api/agents/{agent_id}/metrics`, subject to normal agent access checks, adds
 safe [container observations](../app/services/guest_container_status.py):
