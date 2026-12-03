@@ -167,8 +167,20 @@ deletion cleanup, upgrade) gives the guest `GUEST_STOP_TIMEOUT_SECONDS` (30 s,
 [guest identity](../app/services/guest_identity.py)) between SIGTERM and SIGKILL, and
 new guests are created with the same `stop_timeout`, so a daemon shutdown or a manual
 `docker stop` honours it too. The window stays above the image bootstrap's 20 s
-gateway grace: a gateway killed while it holds its ownership lease leaves the lease
-behind, and the next guest on the same state waits 95 s and then refuses to start.
+gateway grace: a gateway killed while it holds its ownership lock leaves the lock
+behind. OpenClaw 2026.12.1 does not refuse the next guest on the same state for it: a
+replacement takes the lock over once the old owner has missed more than 90 s of heartbeat
+renewal, about 95 s in all, and only an old owner that keeps renewing still fails the
+start after about 95 s. The image clears the lock a gateway killed in the same container
+left behind before it starts the next gateway. A lab measurement on 2026.12.1 (three
+runs, host load 6 to 30) put a replacement container that starts right after its old guest was
+SIGKILLed at 110, 115 and 192 s to readiness, at or past this 120 s readiness window and the
+bootstrap's 120 s startup budget (the bootstrap exits 124 and Docker restarts the container; the
+second start does not wait). Stops took 1 to 10 s, a replacement after a graceful stop was ready in
+35 to 68 s, and a gateway that crashed inside its own container restarted in place and was ready in
+23 to 35 s. `docker kill` does not trigger the restart policy. A start that meets the long wait ends
+as `readiness_failed` (the created guest is stopped and the agent shows an error); the next start
+finds the old heartbeat stale and is quick.
 Guests created before this change keep Docker's 10 s default for stops the engine
 does not send.
 
@@ -449,6 +461,12 @@ and not measured again in that pass.
   reads and keeps the stored sizes (one warning per pass), so a stalled daemon costs a
   pass one 60-second wait, not one per agent. A failed exit for a single container (for
   example one that no longer exists) skips only that agent's read.
+- Exec scratch counts. OpenClaw 2026.12.1 points `TMPDIR`, `TMP` and `TEMP` of agent commands at
+  `workspace/.openclaw/tmp` inside the agent directory, so temp files and caches from commands are measured here, are
+  not mirrored (the dot segment keeps them out of the mirror scope) and are not in state snapshots, and OpenClaw deletes
+  them 24 hours after their newest change (hourly maintenance, no setting). A burst of large temp files can hold an
+  agent over quota for up to about a day. Anything that must survive, such as outbound media, has to be written outside
+  `.openclaw/tmp`.
 - Each result is stored in `agent_workspace_usage` with the tier's limit. The agent is
   over quota while usage is greater than the limit. A tier change applies at the next
   measurement. An agent that no longer has an allowance (a system agent, or one without
@@ -1201,7 +1219,11 @@ from the Postgres reply binding), `openclaw.json` MCP servers, `state/openclaw.s
 (cron jobs, MCP OAuth, skill uploads, plugin state), `skills/`, `plugin-skills/`
 and gogcli credentials. The new container is created with the usual rehydration,
 so history, MCP, skills and cron jobs survive; only container-layer caches are
-lost. No history is injected.
+lost. No history is injected. A lab check from OpenClaw 2026.11.13 to 2026.12.1 kept
+every automation the agent had created (every-job and one-shot) firing after the swap
+with no doctor or edit step; the state databases migrated in place at the first start. A run that was
+executing when the old gateway died is recorded as an error ("job interrupted by
+gateway restart") and not retried.
 
 **Snapshot:** when the agent is pinned to a vanished image and the configured
 image differs, the new guest may migrate state one way. The endpoint first commits

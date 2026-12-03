@@ -296,6 +296,13 @@ before it can be merged into a pending snapshot. It holds back only a tail that 
 id (at most the longest alias plus one character), never emits a raw prefix, restarts on a `replace` snapshot and,
 after a sequence gap from a dropped delta, withholds appends until the next snapshot or the authoritative `done`.
 
+The adapter also sends the user's text unchanged as `message`, with the operator scopes of the shared token. OpenClaw
+therefore runs `/new` and `/reset` (any case, optional trailing text) itself: no model call happens and the model
+context of that conversation's own session key is dropped, while the engine's history, `openclaw.json` and the
+workspace stay. Every other slash text (`/status`, `/model` in any form, `/default`, `/help`) reaches the model as
+ordinary text and changes no guest configuration. No `commands.*` setting blocks the reset for a shared-token
+client; a text that starts with U+200B is not read as a command (guest lab).
+
 Socket `chunk` and `done` correlate through `turn_id` (the gateway message UUID).
 `chunk.seq` orders updates, and `replace` replaces the live text. `done.message_id`
 remains the persisted assistant message UUID. The frontend ignores stale sequence
