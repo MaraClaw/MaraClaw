@@ -3,10 +3,12 @@
 import os
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
 from botocore.exceptions import ClientError
+from pywhales import DockerClient
 
 from app.config import get_settings
 from app.services import agent_state_snapshot as snapshots, workspace_mirror
@@ -28,7 +30,7 @@ from app.services.agent_state_snapshot import (
 )
 from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.workspace_mirror_scope import WalkLimitError
-from state_snapshot_fakes import MemoryStore, openclaw_state, write_file
+from state_snapshot_fakes import MemoryStore, ScriptedDocker, openclaw_state, write_file
 
 TENANT = "5d0c1b8e-4f3a-4c55-9a51-1f0f4c1b2a3d"
 DIGEST = "0123456789abcdef"
@@ -257,3 +259,39 @@ async def test_local_storage_has_no_snapshots_to_delete(tmp_path: Path, monkeypa
     agent_id = uuid4()
     await delete_agent_snapshots(tmp_path / "agents" / str(agent_id), agent_id)
     assert not (tmp_path / "agents").exists()
+
+
+@pytest.mark.parametrize(
+    ("confined", "read_only", "cap_drop", "security_options", "mount_flags"),
+    [(False, False, [], [], []), (True, True, ["ALL"], ["no-new-privileges"], ["readonly=true"])],
+)
+def test_a_one_off_container_only_reads_when_it_is_confined(
+    tmp_path: Path,
+    confined: bool,
+    read_only: bool,
+    cap_drop: list[str],
+    security_options: list[str],
+    mount_flags: list[str],
+) -> None:
+    # Given a one-off container run with a mount, confined or not.
+    docker = ScriptedDocker(lambda _mounts: "")
+    _ = snapshots.run_one_off(
+        cast("DockerClient", docker),
+        "sha256:image",
+        "true",
+        name="one-off",
+        role="probe",
+        agent_id=uuid4(),
+        mounts={tmp_path: "/work"},
+        envs={},
+        confined=confined,
+    )
+    # Then only a confined one has a read-only root and mount and no capabilities; the rest of its shape is the same.
+    options = docker.runs[0].options
+    assert (options["read_only"], options["cap_drop"], options["security_options"]) == (
+        read_only,
+        cap_drop,
+        security_options,
+    )
+    assert options["mounts"] == [["type=bind", f"source={tmp_path}", "target=/work", *mount_flags]]
+    assert (options["networks"], options["remove"], options["pull"]) == (["none"], True, "never")

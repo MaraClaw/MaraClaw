@@ -264,12 +264,14 @@ def run_one_off(
     agent_id: UUID,
     mounts: Mapping[Path, str],
     envs: Mapping[str, str],
+    confined: bool = False,
 ) -> str:
     """Run `script` under sh in a removed, network-less one-off container of `image` and return its stdout.
 
     The image's entrypoint (its validators and the guest bootstrap) does not run. Every mount is a bind whose source
-    must exist: Docker refuses a missing one instead of creating it. A CLI timeout force-removes the container, which
-    the CLI itself leaves running.
+    must exist: Docker refuses a missing one instead of creating it. A `confined` container only reads: its root
+    filesystem and every mount are read-only, it holds no capabilities and cannot gain privileges. A CLI timeout
+    force-removes the container, which the CLI itself leaves running.
     """
     try:
         return client.run(
@@ -283,10 +285,16 @@ def run_one_off(
             memory_swap=ONE_OFF_MEMORY_BYTES,
             cpus=ONE_OFF_CPUS,
             pids_limit=ONE_OFF_PIDS,
-            mounts=[["type=bind", f"source={source}", f"target={target}"] for source, target in mounts.items()],
+            mounts=[
+                ["type=bind", f"source={source}", f"target={target}", *(["readonly=true"] if confined else [])]
+                for source, target in mounts.items()
+            ],
             name=name,
             networks=["none"],
             pull="never",
+            read_only=confined,
+            cap_drop=["ALL"] if confined else [],
+            security_options=["no-new-privileges"] if confined else [],
             remove=True,
             workdir=CONTAINER_TMP,
             timeout=ONE_OFF_TIMEOUT_SECONDS,

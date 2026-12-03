@@ -1,7 +1,8 @@
 """Full-state snapshot and idempotent restore for OpenClaw cutovers.
 
 Directory layout beside the agent directory: ``_upgrade_snapshots/<run>`` is the
-committed snapshot; ``<agent>.rollback-<run8>`` holds the discarded new state
+committed snapshot, ``_upgrade_snapshots/<run>.preflight`` the database copies the target image's preflight reads;
+``<agent>.rollback-<run8>`` holds the discarded new state
 between the two rename steps of a restore. Every function is safe to repeat.
 """
 
@@ -16,6 +17,10 @@ from app.services.host_disk_headroom import require_headroom, tree_bytes
 
 def snapshot_path(agent_dir: Path, run_id: UUID) -> Path:
     return agent_dir.parent / "_upgrade_snapshots" / str(run_id)
+
+
+def preflight_path(agent_dir: Path, run_id: UUID) -> Path:
+    return snapshot_path(agent_dir, run_id).with_name(f"{run_id}.preflight")
 
 
 def _discard_path(agent_dir: Path, run_id: UUID) -> Path:
@@ -60,8 +65,13 @@ def restore_snapshot(agent_dir: Path, run_id: UUID) -> bool:
 
 
 def drop_snapshot(agent_dir: Path, run_id: UUID) -> None:
-    """Remove the committed snapshot and any discarded new state."""
+    """Remove the committed snapshot, its preflight copies and any discarded new state."""
     final = snapshot_path(agent_dir, run_id)
-    for path in (final, final.with_name(f"{final.name}.tmp"), _discard_path(agent_dir, run_id)):
+    for path in (
+        final,
+        final.with_name(f"{final.name}.tmp"),
+        preflight_path(agent_dir, run_id),
+        _discard_path(agent_dir, run_id),
+    ):
         if path.exists():
             shutil.rmtree(path)
