@@ -36,6 +36,7 @@ from app.records.agent import AgentRecord
 from app.records.openclaw_update import OpenClawUpdateRunRecord, RunJournal
 from app.runtime.tasks import capped_backoff
 from app.services.agent_manager import guest_container_name
+from app.services.agent_resource_pressure_docker import GuestInspection
 from app.services.agent_setup_lock import (
     LIFECYCLE_LOCK_TIMEOUT_SECONDS,
     WorkspaceLockTimeoutError,
@@ -45,6 +46,7 @@ from app.services.docker_capacity import DockerBusyError, DockerPriority, backgr
 from app.services.guest_identity import GuestOwnershipError, require_guest_owner
 from app.services.guest_image import is_local_reference
 from app.services.openclaw_update_docker import ContainerInfo
+from app.services.openclaw_update_floor import Version, state_version, version_text
 from app.services.openclaw_update_snapshot import commit_snapshot, drop_snapshot, restore_snapshot
 from app.services.openclaw_update_store import UpgradeStore
 
@@ -61,10 +63,15 @@ NOT_RUNNING = "not_running"
 PULL_FAILED = "pull_failed"
 START_FAILED = "start_failed"
 NOT_READY = "not_ready"
+DOWNGRADE_REFUSED = "downgrade_refused"
+GATEWAY_REFUSED = "gateway_refused"
 PUBLISH_CONFLICT = "publish_conflict"
 INTERRUPTED = "interrupted"
 CUTOVER_FAILED = "cutover_failed"
 ROLLBACK_FAILED = "rollback_failed"
+# sysexits EX_CONFIG, the status a gateway exits with when it refuses to start, as one does on state a newer OpenClaw
+# migrated. The guest bootstrap passes it through and the restart policy turns it into a crash loop.
+GATEWAY_REFUSED_EXIT = 78
 
 
 class UpgradeDockerAdapter(Protocol):
@@ -79,6 +86,8 @@ class UpgradeDockerAdapter(Protocol):
     def remove(self, reference: str) -> None: ...
     def start(self, reference: str) -> None: ...
     def ready(self, reference: str, timeout: float) -> bool: ...
+    def openclaw_version(self, image: str, agent_id: UUID) -> Version: ...
+    def run_state(self, reference: str, timeout: float) -> GuestInspection | None: ...
 
 
 class UpgradeManager(Protocol):
@@ -94,6 +103,12 @@ class _CutoverError(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code: str = code
+
+
+@dataclass(frozen=True, slots=True)
+class _Target:
+    image: str
+    version: Version
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,7 +175,7 @@ class UpgradeExecutor:
             return
         agent_dir = self.manager._agent_dir(run.agent_id)
         lock_timeout = LIFECYCLE_LOCK_TIMEOUT_SECONDS
-        target_image: str | None = None
+        target: _Target | None = None
         pull_failed = False
         async with AsyncExitStack() as stack:
             try:
@@ -169,7 +184,7 @@ class UpgradeExecutor:
                     async with setup_workspace_lock(agent_dir, timeout_seconds=lock_timeout):
                         pass
                     try:
-                        target_image = await self._target_image(get_settings().MARACLAW_OPENCLAW_IMAGE)
+                        target = await self._target(run.agent_id, get_settings().MARACLAW_OPENCLAW_IMAGE)
                     except (ClientNotFoundError, DockerException, OSError) as exc:
                         logger.warning("[OpenClawUpdate] pull failed run={}: {}", run.id, exc)
                         pull_failed = True
@@ -186,10 +201,10 @@ class UpgradeExecutor:
                     _ = await self.store.fail_pending(run.id, PULL_FAILED)
             elif run.state == "cutover":
                 await self._rollback(run, agent_dir, INTERRUPTED)
-            elif run.state == "pending" and target_image is not None:
-                await self._cutover(run, agent_dir, target_image)
+            elif run.state == "pending" and target is not None:
+                await self._cutover(run, agent_dir, target)
 
-    async def _cutover(self, run: OpenClawUpdateRunRecord, agent_dir: Path, target_image: str) -> None:
+    async def _cutover(self, run: OpenClawUpdateRunRecord, agent_dir: Path, target: _Target) -> None:
         agent = await self.store.get_agent(run.agent_id)
         if agent is None:
             return
@@ -204,6 +219,18 @@ class UpgradeExecutor:
         if old is None:
             await self.store.finish_failed(run.id, NOT_RUNNING)
             return
+        written_by = await to_thread.run_sync(state_version, agent_dir)
+        if written_by is not None and target.version < written_by:
+            logger.warning(
+                "[OpenClawUpdate] refused downgrade run={} agent={}: {} runs OpenClaw {}, the state was written by {}",
+                run.id,
+                agent.id,
+                target.image,
+                version_text(target.version),
+                version_text(written_by),
+            )
+            await self.store.finish_failed(run.id, DOWNGRADE_REFUSED)
+            return
         canonical = guest_container_name(agent.id)
         require_guest_owner(agent.id, old.id, old.agent_id)
         for reference in (canonical, f"{canonical}-prev-{str(run.id)[:8]}"):
@@ -214,7 +241,7 @@ class UpgradeExecutor:
             old_image=old.image_id,
             canonical=canonical,
             parked=f"{canonical}-prev-{str(run.id)[:8]}",
-            target=target_image,
+            target=target.image,
             old_port=agent.container_port,
         )
         if not await self.store.begin_cutover(run.id, plan.journal()):
@@ -242,7 +269,7 @@ class UpgradeExecutor:
         if new_id is None:
             raise _CutoverError(START_FAILED)
         await self.store.set_journal(run.id, plan.journal(new_id))
-        if not await self._ready(new_id):
+        if not await self._ready(new_id, refusal=GATEWAY_REFUSED):
             raise _CutoverError(NOT_READY)
         keep_stopped = agent.status == "stopped"
         if keep_stopped:
@@ -292,6 +319,14 @@ class UpgradeExecutor:
         pinned = reference if is_local_reference(reference) else await self._docker(self.docker.pull, reference)
         return await self._docker(self.docker.image_id, pinned, abandon_on_cancel=True)
 
+    async def _target(self, agent_id: UUID, reference: str) -> _Target:
+        """The configured image and the OpenClaw version it runs: one more lane call after the image's id.
+
+        A refusal there, like one between the pull and the inspection, leaves nothing to undo before the journal.
+        """
+        image = await self._target_image(reference)
+        return _Target(image, await self._docker(self.docker.openclaw_version, image, agent_id, abandon_on_cancel=True))
+
     async def _owned_container(
         self, agent_id: UUID, reference: str, *, journaled: bool = False
     ) -> ContainerInfo | None:
@@ -325,8 +360,12 @@ class UpgradeExecutor:
             except (ClientNotFoundError, DockerBusyError, DockerException, GuestOwnershipError, OSError) as exc:
                 logger.warning("[OpenClawUpdate] post-success cleanup left an artifact run={}: {}", run.id, exc)
 
-    async def _ready(self, reference: str) -> bool:
-        """Two consecutive in-guest ``/readyz`` passes, excluding time spent waiting for Docker admission."""
+    async def _ready(self, reference: str, *, refusal: str | None = None) -> bool:
+        """Two consecutive in-guest ``/readyz`` passes, excluding time spent waiting for Docker admission.
+
+        With a ``refusal`` code, a guest Docker holds at the exit status of a gateway that refused to start ends the
+        wait at once with that code, instead of running out the window while the restart policy loops it.
+        """
 
         def ready(timeout: float) -> tuple[bool, float]:
             admitted_at = monotonic()
@@ -345,8 +384,22 @@ class UpgradeExecutor:
                 return False
             if passes >= READY_PASSES:
                 return True
+            if refusal is not None and not probed and await self._gateway_refused(reference, remaining):
+                raise _CutoverError(refusal)
             await anyio.sleep(min(self.ready_interval, remaining))
         return False
+
+    async def _gateway_refused(self, reference: str, seconds: float) -> bool:
+        guest = await self._docker(self.docker.run_state, reference, seconds, journaled=True, abandon_on_cancel=True)
+        if guest is None or guest.running or guest.exit_code != GATEWAY_REFUSED_EXIT:
+            return False
+        logger.warning(
+            "[OpenClawUpdate] gateway of {} refused to start: exit status {}, restarts {}",
+            reference,
+            guest.exit_code,
+            guest.restart_count,
+        )
+        return True
 
     async def _rollback(self, run: OpenClawUpdateRunRecord, agent_dir: Path, code: str) -> None:
         """Remove the new writer, restore state, bring the original back. Each step is repeatable."""

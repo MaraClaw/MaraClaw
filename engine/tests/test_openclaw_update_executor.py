@@ -29,7 +29,14 @@ from app.services.agent_setup_lock import setup_workspace_lock
 from app.services.docker_capacity import DockerBusyError, DockerPriority
 from app.services.guest_identity import GuestOwnershipError
 from app.services.openclaw_update_docker import ContainerInfo
-from app.services.openclaw_update_executor import READY_PASSES, UpgradeExecutor
+from app.services.openclaw_update_executor import (
+    DOWNGRADE_REFUSED,
+    GATEWAY_REFUSED,
+    NOT_READY,
+    READY_PASSES,
+    UpgradeExecutor,
+)
+from app.services.openclaw_update_floor import state_version
 from app.services.openclaw_update_snapshot import commit_snapshot, drop_snapshot, restore_snapshot, snapshot_path
 from docker_lane_fakes import BusyLane
 from host_disk_fakes import FLOOR, fake_disk
@@ -42,8 +49,10 @@ from openclaw_update_fakes import (
     FakeManager,
     FakeStore,
     record_backoff,
+    refused_gateway,
     use_probe_clock,
     use_target_image,
+    write_state_db,
 )
 from thread_lane_fixtures import forbid_shared_threads
 
@@ -250,6 +259,69 @@ async def test_readiness_needs_consecutive_passes_not_one_lucky_probe(h: Harness
     await h.executor.process(h.run.id)
     assert READY_PASSES == 2
     assert h.stored_run.state == "succeeded"
+
+
+async def test_a_target_older_than_the_state_is_refused_before_anything_is_stopped(h: Harness):
+    # Given state a 2026.12.1 gateway last wrote and a target image that runs 2026.11.13.
+    write_state_db(h.agent_dir, "2026.12.1")
+    h.docker.target_version = (2026, 11, 13)
+    # When the run executes.
+    await h.executor.process(h.run.id)
+    # Then it is refused with its own code and nothing was stopped, renamed, journaled, snapshotted or started.
+    assert (h.stored_run.state, h.stored_run.failure_code) == ("failed", DOWNGRADE_REFUSED)
+    assert h.docker.calls == []
+    assert h.manager.starts == []
+    assert h.stored_run.journal == h.run.journal
+    assert not snapshot_path(h.agent_dir, h.run.id).parent.exists()
+    # And the old guest keeps running on its own image.
+    assert h.docker.containers["old-id"].running
+    assert (h.stored_agent.container_id, h.stored_agent.openclaw_image_id) == ("old-id", None)
+
+
+@pytest.mark.parametrize(("written_by", "target"), [("2026.11.12", (2026, 12, 1)), ("2026.12.1", (2026, 12, 1))])
+async def test_a_target_at_or_above_the_state_upgrades(h: Harness, written_by: str, target: tuple[int, ...]):
+    # Given state written by an older or the same OpenClaw as the target runs.
+    write_state_db(h.agent_dir, written_by)
+    h.docker.target_version = target
+    # When the run executes.
+    await h.executor.process(h.run.id)
+    # Then the upgrade goes through, after one version read of the pinned target.
+    assert h.stored_run.state == "succeeded"
+    assert h.stored_agent.openclaw_image_id == NEW_IMAGE
+    assert h.docker.versions_read == [NEW_IMAGE]
+
+
+@pytest.mark.parametrize(
+    ("state", "code"),
+    [
+        ({}, GATEWAY_REFUSED),
+        ({"ExitCode": 137}, NOT_READY),
+        ({"Status": "running", "Restarting": False, "ExitCode": 0}, NOT_READY),
+    ],
+)
+async def test_a_replacement_whose_gateway_exited_78_fails_at_once_and_rolls_back(
+    h: Harness, state: dict[str, object], code: str
+):
+    # Given a replacement that never answers and whose container Docker reports like the 2026.11.13 crash loop of the lab.
+    probed: list[str] = []
+
+    def never_ready(reference: str) -> None:
+        if reference.startswith("new-"):
+            probed.append(reference)
+            h.docker.ready_results[reference] = [False] * 100
+            h.docker.run_states[reference] = refused_gateway(state)
+
+    h.docker.on_ready = never_ready
+    # When the run executes.
+    await h.executor.process(h.run.id)
+    # Then exit status 78 ends the wait with its own code after one probe; any other state waits out the window.
+    assert (h.stored_run.state, h.stored_run.failure_code) == ("failed", code)
+    assert (len(probed) == 1) == (code == GATEWAY_REFUSED)
+    # And the rollback is the usual one: the new writer is gone, the original runs again on its own state and image.
+    assert h.docker.calls.index(("remove", probed[0])) < h.docker.calls.index(("start", "old-id"))
+    assert h.running_names() == {guest_container_name(h.agent.id): "old-id"}
+    assert (h.agent_dir / "workspace" / "memory.md").read_text(encoding="utf-8") == "before"
+    assert h.stored_agent.openclaw_image_id == OLD_IMAGE
 
 
 async def test_run_in_cutover_rolls_back_instead_of_rolling_forward(h: Harness):
@@ -816,8 +888,8 @@ async def test_reconcile_rereads_after_waiting_for_another_workspace_owner(
 
 @contextmanager
 def file_work_only(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
-    """Only the snapshot copies may use anyio's worker threads (here the loop itself); a Docker call there fails."""
-    snapshots = {commit_snapshot, restore_snapshot, drop_snapshot}
+    """Only file work may use anyio's worker threads (here the loop itself); a Docker call there fails."""
+    snapshots = {commit_snapshot, restore_snapshot, drop_snapshot, state_version}
 
     async def run_sync(function: Callable[..., object], *args: object) -> object:
         assert function in snapshots, "a Docker call reached anyio's worker threads"
@@ -845,7 +917,11 @@ def _backoff_steps(attempts: int) -> list[float]:
 
 @pytest.mark.parametrize("fail_start", [False, True])
 @pytest.mark.parametrize(
-    ("image", "resolution"), [(REGISTRY_IMAGE, ["pull", "image_id"]), ("openclaw:2026.11.12", ["image_id"])]
+    ("image", "resolution"),
+    [
+        (REGISTRY_IMAGE, ["pull", "image_id", "openclaw_version"]),
+        ("openclaw:2026.12.1", ["image_id", "openclaw_version"]),
+    ],
 )
 async def test_every_docker_call_of_an_upgrade_takes_its_own_background_slot(
     h: Harness, monkeypatch: pytest.MonkeyPatch, fail_start: bool, image: str, resolution: list[str]
@@ -859,10 +935,11 @@ async def test_every_docker_call_of_an_upgrade_takes_its_own_background_slot(
         await h.executor.process(h.run.id)
     # Then each call the Docker adapter served was admitted on its own, at background priority.
     served = len(h.docker.pulled) + len(h.docker.resolved) + len(h.docker.inspected) + len(h.docker.calls)
+    served += len(h.docker.versions_read) + len(h.docker.states_read)
     served += int(h.docker.probe_clock / h.docker.probe_seconds)
     assert len(lane.admitted) == served
     assert {priority for _operation, priority in lane.admitted} == {DockerPriority.BACKGROUND}
-    # And a registry image is pulled and its pin inspected in two admissions, a local one inspected in one.
+    # And a registry image is pulled, its pin inspected and its OpenClaw version read in three admissions, a local one in two.
     assert [operation for operation, _priority in lane.admitted][: len(resolution)] == resolution
     # And the replacement's own lifecycle calls inherit that priority.
     assert h.manager.priorities == [DockerPriority.BACKGROUND]

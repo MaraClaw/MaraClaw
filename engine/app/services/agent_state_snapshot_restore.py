@@ -186,9 +186,15 @@ def _read_report(path: Path) -> str:
         return stream.read(REPORT_MAX_BYTES).decode(errors="replace")
 
 
-def _version(text: str) -> tuple[int, ...] | None:
+def parse_version(text: str) -> tuple[int, ...] | None:
     match = _VERSION.fullmatch(text)
     return None if match is None else tuple(int(part) for part in match.group(1).split("."))
+
+
+def banner_version(banner: str) -> tuple[int, ...] | None:
+    """The version in the output of `openclaw --version`, such as `OpenClaw 2026.12.1 (6a27c35)`."""
+    line = _IMAGE_VERSION.search(banner)
+    return None if line is None else parse_version(line.group(1))
 
 
 def restored_payload(work: Path) -> Path:
@@ -210,11 +216,10 @@ def restored_payload(work: Path) -> Path:
                     raise AgentStateRestoreError("The restore container ran out of host disk space")
         raise SnapshotRefusedError(f"openclaw backup restore rejected the archive (exit code {exit_code})")
     try:
-        image_line = _IMAGE_VERSION.search(_read_report(work / "version.txt"))
+        image_version = banner_version(_read_report(work / "version.txt"))
         result = json_loads_value(_read_report(work / "result.json"))
     except (FileNotFoundError, ValueError) as exc:
         raise SnapshotRefusedError(f"The restore reports are unreadable: {type(exc).__name__}") from exc
-    image_version = None if image_line is None else _version(image_line.group(1))
     if image_version is None:
         raise SnapshotRefusedError("The image's OpenClaw version is unparseable")
     if not is_str_dict(result) or result.get("ok") is not True:
@@ -229,7 +234,7 @@ def restored_payload(work: Path) -> Path:
     if not is_str_dict(manifest):
         raise SnapshotRefusedError("The archive manifest is not an object")
     runtime = manifest.get("runtimeVersion")
-    snapshot_version = _version(runtime) if isinstance(runtime, str) else None
+    snapshot_version = parse_version(runtime) if isinstance(runtime, str) else None
     if snapshot_version is None:
         raise SnapshotRefusedError("The snapshot's OpenClaw version is unparseable")
     if snapshot_version > image_version:

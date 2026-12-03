@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from anyio import to_thread
 from pywhales import ClientNotFoundError
 from pywhales.exceptions import DockerException
 
@@ -24,6 +25,7 @@ from app.services.guest_admission import (
     GuestAdmissionError,
     GuestStartPreflightError,
     GuestStartStoppedError,
+    assert_start_active,
     guest_admission,
 )
 from app.services.guest_environment import GUEST_STATE_PATH, guest_environment, guest_environment_missing
@@ -33,8 +35,10 @@ from app.services.guest_identity import (
     inspect_guest_container,
     owned_guest_containers,
 )
+from app.services.guest_image import ensure_guest_image
 from app.services.guest_limits import GuestLimits, limits_differ, resolve_guest_limits
 from app.services.guest_readiness import guest_ready
+from app.services.openclaw_update_floor import image_version, state_version, version_text
 
 if TYPE_CHECKING:
     from pywhales import DockerClient
@@ -90,6 +94,32 @@ def _restart_image(
     if image is None or image == "":
         raise GuestStartPreflightError("Guest image is missing from inspection", code="runtime_failed")
     return image
+
+
+async def _require_state_floor(client: DockerClient, agent: AgentRecord, agent_dir: Path, image: str) -> None:
+    """Refuse to create a guest from an image older than the OpenClaw that last wrote the agent's state.
+
+    Only a creation gets here, never the start of an existing container, and only an agent that has state pays for
+    the image's version probe, which runs once per image id.
+    """
+    written_by = await to_thread.run_sync(state_version, agent_dir)
+    if written_by is None:
+        return
+    operation = start_operation_id.get()
+    await assert_start_active(operation)
+    await ensure_guest_image(client, image)
+    runs = await run_docker(image_version, client, image, agent.id, abandon_on_cancel=True)
+    if runs < written_by:
+        logger.warning(
+            "Refused guest of agent {}: image {} runs OpenClaw {}, the state was written by {}",
+            agent.id,
+            image,
+            version_text(runs),
+            version_text(written_by),
+        )
+        raise GuestStartPreflightError(
+            "Guest image is older than the OpenClaw that wrote the agent's state", code="configuration_failed"
+        )
 
 
 async def _apply_limits(client: DockerClient, agent: AgentRecord, reference: str, limits: GuestLimits) -> None:
@@ -230,7 +260,11 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
                     guest_resolutions.drop(agent.id)
                     await run_docker(client.container.start, guest.id)
         else:
-            reference = await manager.replace_container(agent, create_only=True, operation_id=start_operation_id.get())
+            image = agent.openclaw_image_id or settings.MARACLAW_OPENCLAW_IMAGE
+            await _require_state_floor(client, agent, manager._agent_dir(agent.id), image)
+            reference = await manager.replace_container(
+                agent, image=image, create_only=True, operation_id=start_operation_id.get()
+            )
             if reference is None:
                 return None
         return await _await_ready(client, agent, created=created)
