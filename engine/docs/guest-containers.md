@@ -32,9 +32,13 @@ container layer alone blocks the [workspace disk quota](#workspace-disk-quota) o
 is missing an engine-managed [environment variable](#guest-environment). In those
 cases the engine can recreate it on the same image. These paths require application readiness before publishing `running`:
 two consecutive successful [bootstrap-aware probes](#bootstrap-handshake) within
-a 120-second bound. Conflicting ownership, multiple owned guests or an
+a 240-second bound. Conflicting ownership, multiple owned guests or an
 unresumable state fail rather than replacing a guest.
 If none exists, the engine prepares and creates one, then checks readiness.
+`POST /api/agents/{agent_id}/start` returns only after that check, so the call can wait up to 240 s for
+readiness on top of preparation. The web clients give up after 90 s and their Caddy proxy after 120 s
+(upstream read timeout); a client that gives up earlier does not stop the start, which keeps running on the
+server.
 
 New and replacement guests bind the existing host agent directory at
 `/home/node/custom-state`, with `OPENCLAW_STATE_DIR` pointing there and
@@ -141,7 +145,7 @@ deadline. Sleeps are capped to that remainder, and even a second successful prob
 or after the deadline is rejected.
 
 Readiness is decided only by the guest's own check: two consecutive successful
-probes inside the 120-second deadline. Docker state can only end the wait early; it
+probes inside the 240-second deadline. Docker state can only end the wait early; it
 never grants readiness. After each failed probe that leaves time before the
 deadline, the engine reads the container's Docker state
 ([readiness loop](../app/services/guest_readiness.py)). That normally
@@ -172,14 +176,19 @@ behind. OpenClaw 2026.12.1 does not refuse the next guest on the same state for 
 replacement takes the lock over once the old owner has missed more than 90 s of heartbeat
 renewal, about 95 s in all, and only an old owner that keeps renewing still fails the
 start after about 95 s. The image clears the lock a gateway killed in the same container
-left behind before it starts the next gateway. A lab measurement on 2026.12.1 (three
-runs, host load 6 to 30) put a replacement container that starts right after its old guest was
-SIGKILLed at 110, 115 and 192 s to readiness, at or past this 120 s readiness window and the
-bootstrap's 120 s startup budget (the bootstrap exits 124 and Docker restarts the container; the
-second start does not wait). Stops took 1 to 10 s, a replacement after a graceful stop was ready in
+left behind before it starts the next gateway. The image's bootstrap gives the gateway 180 s from
+spawn (`OPENCLAW_BOOTSTRAP_TIMEOUT_SECONDS=180` in the guest image project's `Dockerfile.openclaw`; the
+bootstrap default without the variable is 120 s) and exits 124 when the budget runs out, after which Docker
+restarts the container. The engine's 240 s readiness window stays 60 s above that budget, so one exit-124
+restart still fits. Measured on 2 GiB guests on Docker Desktop (macOS) with OpenClaw 2026.12.1: a replacement
+container that starts right after its old guest was SIGKILLed logs `gateway lease: skipped:foreign-holder`,
+then `waiting for the previous Gateway to stop`, and was ready after 93.1, 93.8 and 96.5 s under the 180 s
+budget (three of three, none exited 124). Under the former 120 s budget the same case was ready after 110,
+115 and 192 s, the last one only after an exit-124 restart (the second start does not wait). Cold starts
+took 14.5 to 16.8 s. Stops took 1 to 10 s, a replacement after a graceful stop was ready in
 35 to 68 s, and a gateway that crashed inside its own container restarted in place and was ready in
-23 to 35 s. `docker kill` does not trigger the restart policy. A start that meets the long wait ends
-as `readiness_failed` (the created guest is stopped and the agent shows an error); the next start
+23 to 35 s. `docker kill` does not trigger the restart policy. A start that outlasts the readiness
+window ends as `readiness_failed` (the created guest is stopped and the agent shows an error); the next start
 finds the old heartbeat stale and is quick.
 Guests created before this change keep Docker's 10 s default for stops the engine
 does not send.
