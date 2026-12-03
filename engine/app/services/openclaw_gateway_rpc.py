@@ -273,7 +273,7 @@ async def execute_gateway_turn(
                 "modelRef": message.guest_model_ref,
                 "extraSystemPrompt": f"{identity_prompt()}\n\n{identity_context}"
                 + (f"\n\n{media_instruction}" if media_instruction else ""),
-                "timeoutSeconds": 900,
+                "timeoutSeconds": 840,
             }
             if stream_reply:
                 payload["stream"] = True

@@ -39,6 +39,12 @@ if ((request.version !== 1 && request.version !== 2) || (request.version === 2 &
 const streaming = request.version === 2 && request.stream === true;
 const deltaIntervalMs = 50;
 const deltaByteCap = 1024 * 1024;
+// `timeoutSeconds` is the gateway's own run deadline, counted from acceptance. The terminal wait outlasts it by
+// `gatewayGraceMs` so the gateway answers first and the abort below stays the exception. The abort confirmation
+// window sits inside `totalMs`, which the caller's docker exec deadline (960 s) must outlast.
+const gatewayGraceMs = 30_000;
+const abortWaitMs = 10_000;
+const totalMs = 950_000;
 
 const result = early ?? await new Promise((resolve) => {
   const socket = new WebSocket("ws://127.0.0.1:18789");
@@ -58,7 +64,8 @@ const result = early ?? await new Promise((resolve) => {
   let deltaTimer = null;
   let capped = false;
   let blocked = false;
-  const totalTimer = setTimeout(() => fail("total_timeout"), 950_000);
+  let aborted = false;
+  const totalTimer = setTimeout(() => fail("total_timeout"), totalMs - abortWaitMs);
 
   function stamp(step) {
     timing[step] = Math.round(performance.now());
@@ -152,11 +159,29 @@ const result = early ?? await new Promise((resolve) => {
   }
 
   function fail(code) {
+    if (phase === "accepted" && !aborted && (code === "terminal_timeout" || code === "total_timeout")) {
+      abortRun(code);
+      return;
+    }
     if (phase === "challenge" || phase === "connect" || phase === "session") {
       finish({ kind: "not_admitted", admission: "not_submitted", code });
     } else {
       finish({ kind: "uncertain", admission: phase === "accepted" ? "accepted" : "unknown", runId, code });
     }
+  }
+
+  // Ending the wait does not stop an accepted run, so a deadline asks the gateway to abort exactly this run, once.
+  // Only the original agent response ends the turn as a terminal outcome; without it the turn stays uncertain.
+  function abortRun(code) {
+    aborted = true;
+    try {
+      socket.send(JSON.stringify({ type: "req", id: randomUUID(), method: "sessions.abort",
+        params: { key: request.sessionKey, runId } }));
+    } catch {
+      fail(code);
+      return;
+    }
+    deadline(abortWaitMs, code);
   }
 
   function deadline(ms, code) {
@@ -275,7 +300,7 @@ const result = early ?? await new Promise((resolve) => {
     if (payload.status === "accepted") {
       stamp("accepted");
       phase = "accepted";
-      deadline(request.timeoutSeconds * 1000, "terminal_timeout");
+      deadline(request.timeoutSeconds * 1000 + gatewayGraceMs, "terminal_timeout");
       return;
     }
     if (payload.status === "in_flight") {

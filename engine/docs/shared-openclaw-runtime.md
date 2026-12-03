@@ -247,8 +247,14 @@ envelope; a cached terminal can arrive without `accepted`. Bare `ok: true` and
 `in_flight` do not prove completion. Ordered terminal text payloads are joined with
 newlines. The engine settles success text or safe empty/error/timeout notices;
 raw adapter errors are not published. Deadlines are 10 seconds for connection,
-20 for the session step, 20 for admission, 900 for the turn, 950 total and 960 for
-Docker execution. A session step without an answer is `session_timeout`; like every failure
+20 for the session step, 20 for admission, 840 for the turn plus 30 of grace for the gateway's own
+terminal answer, 950 total and 960 for Docker execution. When that wait or the 940-second total timer ends
+after the gateway accepted the run, the adapter sends one `sessions.abort` for the run and waits up to 10
+seconds for the original agent response: that answer settles the turn with the status it carries (an abort
+answers `timeout`, a stalled lane `error`), otherwise the outcome stays uncertain, because closing the socket
+does not stop an accepted run. Nothing is aborted before acceptance or for an `in_flight` answer. A terminal `timeout` with empty text can also be a gateway
+restart's abort of a run that was waiting behind another one (guest lab), not a deadline; the engine settles it as a
+timeout notice either way. A session step without an answer is `session_timeout`; like every failure
 before the `agent` request is sent, it is `not_admitted`/`not_submitted` and the engine
 retries the turn.
 

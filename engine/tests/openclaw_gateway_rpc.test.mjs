@@ -11,9 +11,16 @@ const messageId = "72561c0a-7b00-4ea3-a89b-37f06f93c334";
 const fixturePath = join(dirname(fileURLToPath(import.meta.url)), "fixtures/openclaw_agent_events_2026_11_1.jsonl");
 const preload = `
 import { readFileSync } from "node:fs";
-if (process.env.SCENARIO === "session_timeout") {
+if (process.env.SCENARIO === "session_timeout" || process.env.SCENARIO === "admission_timeout") {
   const realSetTimeout = globalThis.setTimeout;
   globalThis.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms === 20000 ? 5 : ms, ...args);
+}
+// The terminal wait (900 s run timeout + 30 s grace) or the total deadline (950 s - 10 s) fires at once and the 10 s abort window shrinks.
+const abortScenario = /^abort_(terminal|total)_/.exec(process.env.SCENARIO);
+if (abortScenario) {
+  const realSetTimeout = globalThis.setTimeout;
+  const expiry = abortScenario[1] === "terminal" ? 930000 : 940000;
+  globalThis.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms === expiry ? 5 : ms === 10000 ? 50 : ms, ...args);
 }
 class FakeSocket {
   constructor(url) {
@@ -58,6 +65,16 @@ class FakeSocket {
         auth:{scopes:["operator.read","operator.write","operator.admin"]}}}));
       return;
     }
+    if (frame.method === "sessions.abort") {
+      process.stderr.write("ABORT " + JSON.stringify(frame.params) + "\\n");
+      if (!process.env.SCENARIO.startsWith("abort_")) return;
+      queueMicrotask(() => {
+        this.emit({type:"res",id:frame.id,ok:true,payload:{ok:true,abortedRunId:frame.params.runId,status:"aborted"}});
+        if (!process.env.SCENARIO.endsWith("_unconfirmed")) this.emit({type:"res",id:this.agentRequestId,ok:true,
+          payload:{runId:process.env.MESSAGE_ID,status:"timeout",summary:"aborted",stopReason:"rpc"}});
+      });
+      return;
+    }
     if (frame.method === "agent" && ["session_close", "session_timeout", "session_send_error"].includes(process.env.SCENARIO))
       process.stderr.write("agent sent");
     if (frame.method !== "agent" || JSON.stringify(this.methods) !== JSON.stringify(["connect", "sessions.create", "agent"]) ||
@@ -65,6 +82,7 @@ class FakeSocket {
         frame.params.sessionKey !== "agent:main:hook:maraclaw:session" || frame.params.deliver !== false ||
         frame.params.provider !== "provider" || frame.params.model !== "model/sub" || frame.params.timeout !== 900)
       throw Error("bad agent request");
+    this.agentRequestId = frame.id;
     if (process.env.SCENARIO === "send_failed") throw new DOMException("closed", "InvalidStateError");
     if (process.env.SCENARIO === "send_error") throw new TypeError("boom");
     const send = (payload) => this.emit({type:"res",id:frame.id,ok:true,payload});
@@ -75,6 +93,7 @@ class FakeSocket {
       if (process.env.SCENARIO === "malformed") { this.emit({type:"res",id:frame.id}); return; }
       if (process.env.SCENARIO === "bad_payload") { send({runId:process.env.MESSAGE_ID,status:"ok",result:{payloads:[null]}}); return; }
       if (process.env.SCENARIO === "inflight") { send({runId:process.env.MESSAGE_ID,status:"in_flight"}); return; }
+      if (process.env.SCENARIO === "admission_timeout") return;
       if (process.env.SCENARIO === "negative_mismatch") {
         this.emit({type:"res",id:frame.id,ok:false,payload:{runId:"wrong",status:"error"}}); return;
       }
@@ -97,6 +116,7 @@ class FakeSocket {
         return;
       }
       if (process.env.SCENARIO !== "cached") send({runId:process.env.MESSAGE_ID,status:"accepted"});
+      if (process.env.SCENARIO.startsWith("abort_")) return;
       if (process.env.SCENARIO === "accepted_disconnect") { this.listeners.close(); return; }
       if (process.env.SCENARIO === "handler_throws") { this.listeners.message({get data() { throw new RangeError("boom"); }}); return; }
       if (process.env.SCENARIO === "accepted_reject") { this.emit({type:"res",id:frame.id,ok:false}); return; }
@@ -302,6 +322,54 @@ test("unsafe or rejected admission is distinguished", () => {
     assert.equal(result.admission, admission);
     assert.equal(result.code, code);
   }
+});
+
+// The fake gateway logs each sessions.abort request to stderr as one "ABORT <params>" line.
+function abortRequests(child) {
+  return child.stderr.split("\n").filter((line) => line.startsWith("ABORT ")).map((line) => JSON.parse(line.slice(6)));
+}
+
+function runAbort(scenario) {
+  const child = spawnAdapter(scenario, {});
+  assert.equal(child.status, 0, `${scenario}: ${child.error ?? ""}${child.stderr}`);
+  const { timing, ...outcome } = JSON.parse(child.stdout);
+  return { outcome, timing, aborts: abortRequests(child) };
+}
+
+const abortScenarios = ["terminal", "total"].flatMap((deadline) => ["confirmed", "unconfirmed"].map((answer) => `abort_${deadline}_${answer}`));
+
+test("a deadline reached after acceptance aborts exactly that run once", () => {
+  for (const scenario of abortScenarios) {
+    assert.deepEqual(runAbort(scenario).aborts, [{key:"agent:main:hook:maraclaw:session", runId:messageId}], scenario);
+  }
+});
+
+test("an abort confirmed by the pending agent response is a terminal timeout", () => {
+  for (const scenario of ["abort_terminal_confirmed", "abort_total_confirmed"]) {
+    const { outcome, timing } = runAbort(scenario);
+    assert.deepEqual(outcome, {version:1, messageId, kind:"terminal", admission:"accepted", runId:messageId,
+      status:"timeout", text:"", code:null}, scenario);
+    assert.deepEqual(Object.keys(timing), ["helloOk", "accepted", "terminal"], scenario);
+  }
+});
+
+test("an abort without confirmation in its window stays uncertain under the deadline code", () => {
+  for (const [scenario, code] of [["abort_terminal_unconfirmed", "terminal_timeout"], ["abort_total_unconfirmed", "total_timeout"]]) {
+    const { outcome, timing } = runAbort(scenario);
+    assert.deepEqual(outcome, {version:1, messageId, kind:"uncertain", admission:"accepted", runId:messageId, code}, scenario);
+    assert.deepEqual(Object.keys(timing), ["helloOk", "accepted"], scenario);
+  }
+});
+
+test("a run that completes normally or was never accepted is not aborted", () => {
+  for (const scenario of ["accepted", "slow", "cached", "terminal_error_accepted", "inflight", "reject", "admission_timeout",
+    "accepted_disconnect"]) {
+    const child = spawnAdapter(scenario, {});
+    assert.equal(child.status, 0, `${scenario}: ${child.error ?? ""}${child.stderr}`);
+    assert.deepEqual(abortRequests(child), [], scenario);
+  }
+  assert.deepEqual(run("admission_timeout"), {version:1, messageId, kind:"uncertain", admission:"unknown", runId:null,
+    code:"admission_timeout"});
 });
 
 test("the final line reports non-decreasing adapter timing for the steps it reached", () => {
