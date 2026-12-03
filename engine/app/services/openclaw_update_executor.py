@@ -1,4 +1,4 @@
-"""Worker-side OpenClaw cutover: pull, park, snapshot, start, verify, publish or roll back.
+"""Worker-side OpenClaw cutover: pull, park, snapshot, preflight, start, verify, publish or roll back.
 
 Exclusion is the per-agent workspace flock shared with setup, deletion and the
 write gates; no leases or fencing. Whoever holds the lock owns the run, so a run
@@ -16,6 +16,7 @@ or rolled back.
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
@@ -26,7 +27,7 @@ from typing import Protocol
 from uuid import UUID
 
 import anyio
-from anyio import to_thread
+from anyio import CancelScope, to_thread
 from pywhales import ClientNotFoundError
 from pywhales.exceptions import DockerException
 
@@ -48,6 +49,7 @@ from app.services.guest_image import is_local_reference
 from app.services.guest_readiness import READY_TIMEOUT_SECONDS
 from app.services.openclaw_update_docker import ContainerInfo
 from app.services.openclaw_update_floor import Version, state_version, version_text
+from app.services.openclaw_update_preflight import Outcome, Staged, Verdict, decide, discard, read_output, stage
 from app.services.openclaw_update_snapshot import commit_snapshot, drop_snapshot, restore_snapshot
 from app.services.openclaw_update_store import UpgradeStore
 
@@ -65,6 +67,8 @@ START_FAILED = "start_failed"
 NOT_READY = "not_ready"
 DOWNGRADE_REFUSED = "downgrade_refused"
 GATEWAY_REFUSED = "gateway_refused"
+SCHEMA_REFUSED = "schema_refused"
+PREFLIGHT_FAILED = "preflight_failed"
 PUBLISH_CONFLICT = "publish_conflict"
 INTERRUPTED = "interrupted"
 CUTOVER_FAILED = "cutover_failed"
@@ -87,6 +91,7 @@ class UpgradeDockerAdapter(Protocol):
     def start(self, reference: str) -> None: ...
     def ready(self, reference: str, timeout: float) -> bool: ...
     def openclaw_version(self, image: str, agent_id: UUID) -> Version: ...
+    def preflight(self, image: str, agent_id: UUID, staged: Staged) -> str: ...
     def run_state(self, reference: str, timeout: float) -> GuestInspection | None: ...
 
 
@@ -263,6 +268,7 @@ class UpgradeExecutor:
         await self._docker(self.docker.stop, plan.old_id, journaled=True)
         await self._docker(self.docker.rename, plan.old_id, plan.parked, journaled=True)
         _ = await to_thread.run_sync(commit_snapshot, plan.agent_dir, run.id)
+        await self._preflight(run, plan)
         replacement = replace(agent, container_id=None)
         with background_docker():
             new_id = await self.manager.start_container(replacement, image=plan.target, rehydrate=False)
@@ -285,6 +291,40 @@ class UpgradeExecutor:
         )
         if not published:
             raise _CutoverError(PUBLISH_CONFLICT)
+
+    async def _preflight(self, run: OpenClawUpdateRunRecord, plan: _Plan) -> None:
+        """Ask the target image whether it can open the snapshot's databases, before any replacement guest exists.
+
+        The image's own ``database preflight`` and ``preflight-agent`` read consolidated copies of the committed
+        snapshot's databases in a confined one-off container. A database newer than the image refuses the run with
+        ``SCHEMA_REFUSED``; one the preflight cannot vouch for, or a preflight that failed to run, fails it with
+        ``PREFLIGHT_FAILED``. Both roll back like an unready guest, so the original comes back on its restored state.
+        An agent with neither database has nothing to ask. The copies never outlive this step; a lane refusal the step
+        cannot absorb propagates like any journaled call, and ``drop_snapshot`` removes what a crash left.
+        """
+        try:
+            staged = await to_thread.run_sync(stage, plan.agent_dir, run.id)
+            if staged is None:
+                return
+            verdict = await self._ask_target(run, plan, staged)
+        except (ClientNotFoundError, DockerException, OSError, sqlite3.Error) as exc:
+            logger.warning("[OpenClawUpdate] preflight failed run={} agent={}: {}", run.id, run.agent_id, exc)
+            raise _CutoverError(PREFLIGHT_FAILED) from exc
+        if verdict.outcome is Outcome.PROCEED:
+            logger.info("[OpenClawUpdate] preflight passed run={} agent={}: {}", run.id, run.agent_id, verdict.reason)
+            return
+        logger.warning(
+            "[OpenClawUpdate] preflight {} run={} agent={}: {}", verdict.outcome, run.id, run.agent_id, verdict.reason
+        )
+        raise _CutoverError(SCHEMA_REFUSED if verdict.outcome is Outcome.REFUSE else PREFLIGHT_FAILED)
+
+    async def _ask_target(self, run: OpenClawUpdateRunRecord, plan: _Plan, staged: Staged) -> Verdict:
+        try:
+            output = await self._docker(self.docker.preflight, plan.target, run.agent_id, staged, journaled=True)
+        finally:
+            with CancelScope(shield=True):
+                await to_thread.run_sync(discard, staged)
+        return decide(staged.databases, read_output(output))
 
     async def _docker[*Ts, R](
         self, function: Callable[[*Ts], R], *args: *Ts, journaled: bool = False, abandon_on_cancel: bool = False

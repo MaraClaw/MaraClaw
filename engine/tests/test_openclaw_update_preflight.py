@@ -6,7 +6,6 @@ printed and exited with (OpenClaw 2026.12.1 and 2026.11.13, Lab-5 B2-DB), so the
 """
 
 import hashlib
-import json
 import shutil
 import sqlite3
 from contextlib import closing
@@ -33,17 +32,10 @@ from app.services.openclaw_update_preflight import (
 )
 from app.services.openclaw_update_snapshot import drop_snapshot, preflight_path, snapshot_path
 from host_disk_fakes import fake_disk, full_disk
+from openclaw_update_fakes import printed
 from state_snapshot_fakes import ScriptedDocker, agent_database, sqlite_file
 
-CAPTURED = json.loads(
-    (Path(__file__).parent / "fixtures" / "openclaw_database_preflight.json").read_text(encoding="utf-8")
-)
 BOTH = (STATE, AGENT)
-
-
-def printed(case: str, *names: str) -> str:
-    """What the preflight script prints for the named commands of a captured case: the CLI's stdout, then its marker."""
-    return "".join(f"{CAPTURED[case][name]['stdout']}@@exit {name} {CAPTURED[case][name]['exit']}\n" for name in names)
 
 
 def judged(output: str, *names: str) -> Verdict:

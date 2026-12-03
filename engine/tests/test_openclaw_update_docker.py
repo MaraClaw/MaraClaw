@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast, override
 
@@ -17,7 +19,10 @@ from app.services.docker_capacity import DockerPriority
 from app.services.guest_image import image_repository
 from app.services.openclaw_update_docker import UpgradeDocker
 from app.services.openclaw_update_executor import UpgradeExecutor
+from app.services.openclaw_update_preflight import STATE, Staged
 from docker_lane_fakes import BusyLane
+from openclaw_update_fakes import printed
+from state_snapshot_fakes import ScriptedDocker
 
 DIGEST = "sha256:" + "a" * 64
 PULLED_ID = "sha256:" + "1" * 64
@@ -235,3 +240,15 @@ def test_inspect_carries_the_full_owner_label(monkeypatch: pytest.MonkeyPatch, o
     # Then the executor receives the complete label rather than inferring ownership from its name.
     assert info is not None
     assert info.agent_id == owner
+
+
+def test_preflight_is_one_confined_one_off_container_of_the_target_image(tmp_path: Path) -> None:
+    # Given the consolidated copy of a state database, and a target image that prints what its preflight prints.
+    staged = Staged(tmp_path, (STATE,))
+    daemon = ScriptedDocker(lambda _mounts: printed("exact", STATE))
+    # When the adapter runs the target image's preflight over it.
+    output = UpgradeDocker(cast("DockerClient", daemon)).preflight("sha256:target", uuid.uuid4(), staged)
+    # Then one container of that image read the directory and nothing else, and its output is what comes back.
+    (run,) = daemon.runs
+    assert (run.image, run.mounts, output) == ("sha256:target", {"/pf": tmp_path}, printed("exact", STATE))
+    assert (run.options["read_only"], run.options["cap_drop"]) == (True, ["ALL"])

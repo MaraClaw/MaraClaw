@@ -26,6 +26,7 @@ from app.runtime.tasks import capped_backoff
 from app.services import openclaw_update_executor as executor_module
 from app.services.agent_manager import guest_container_name
 from app.services.agent_setup_lock import setup_workspace_lock
+from app.services.agent_state_snapshot import AGENT_DB
 from app.services.docker_capacity import DockerBusyError, DockerPriority
 from app.services.guest_identity import GuestOwnershipError
 from app.services.openclaw_update_docker import ContainerInfo
@@ -33,11 +34,20 @@ from app.services.openclaw_update_executor import (
     DOWNGRADE_REFUSED,
     GATEWAY_REFUSED,
     NOT_READY,
+    PREFLIGHT_FAILED,
     READY_PASSES,
+    SCHEMA_REFUSED,
     UpgradeExecutor,
 )
 from app.services.openclaw_update_floor import state_version
-from app.services.openclaw_update_snapshot import commit_snapshot, drop_snapshot, restore_snapshot, snapshot_path
+from app.services.openclaw_update_preflight import AGENT, STATE, Staged, discard, stage
+from app.services.openclaw_update_snapshot import (
+    commit_snapshot,
+    drop_snapshot,
+    preflight_path,
+    restore_snapshot,
+    snapshot_path,
+)
 from docker_lane_fakes import BusyLane
 from host_disk_fakes import FLOOR, fake_disk
 from openclaw_update_fakes import (
@@ -48,12 +58,14 @@ from openclaw_update_fakes import (
     FakeDocker,
     FakeManager,
     FakeStore,
+    printed,
     record_backoff,
     refused_gateway,
     use_probe_clock,
     use_target_image,
     write_state_db,
 )
+from state_snapshot_fakes import agent_database
 from thread_lane_fixtures import forbid_shared_threads
 
 
@@ -101,6 +113,24 @@ def h(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Harness:
     use_probe_clock(monkeypatch, harness.docker)
     use_target_image(monkeypatch)
     return harness
+
+
+def write_databases(h: Harness) -> None:
+    """The state and agent databases of a guest that last ran the previous OpenClaw."""
+    write_state_db(h.agent_dir, "2026.11.13")
+    _ = agent_database(h.agent_dir / AGENT_DB)
+
+
+def assert_rolled_back(h: Harness) -> None:
+    """The replacement never started, and the original is canonical, running, pinned and on its own state."""
+    assert h.manager.starts == []
+    assert h.running_names() == {guest_container_name(h.agent.id): "old-id"}
+    original = h.docker.containers["old-id"]
+    assert (original.running, original.restart) == (True, "unless-stopped")
+    assert (h.stored_agent.container_id, h.stored_agent.openclaw_image_id) == ("old-id", OLD_IMAGE)
+    assert (h.agent_dir / "workspace" / "memory.md").read_text(encoding="utf-8") == "before"
+    assert not snapshot_path(h.agent_dir, h.run.id).exists()
+    assert not preflight_path(h.agent_dir, h.run.id).exists()
 
 
 @pytest.mark.parametrize("initial_status", ["running", "stopped"])
@@ -289,6 +319,85 @@ async def test_a_target_at_or_above_the_state_upgrades(h: Harness, written_by: s
     assert h.stored_run.state == "succeeded"
     assert h.stored_agent.openclaw_image_id == NEW_IMAGE
     assert h.docker.versions_read == [NEW_IMAGE]
+
+
+async def test_the_target_image_reads_the_snapshots_databases_before_the_replacement_starts(h: Harness) -> None:
+    # Given the databases of a guest on the previous OpenClaw.
+    write_databases(h)
+    seen: list[tuple[list[str], bool, list[tuple[str, bool]]]] = []
+
+    def read_copies(staged: Staged) -> None:
+        names = sorted(path.name for path in staged.directory.iterdir())
+        seen.append((names, snapshot_path(h.agent_dir, h.run.id).is_dir(), list(h.manager.starts)))
+
+    copies_at_start: list[bool] = []
+
+    async def started() -> None:
+        copies_at_start.append(preflight_path(h.agent_dir, h.run.id).exists())
+
+    h.docker.on_preflight = read_copies
+    h.manager.after_start = started
+    # When the run executes.
+    await h.executor.process(h.run.id)
+    # Then the immutable target image read copies of both databases after the snapshot was committed and before anything
+    # started, and the cutover went on.
+    assert seen == [(["openclaw-agent.sqlite", "openclaw.sqlite"], True, [])]
+    assert h.docker.preflighted == [NEW_IMAGE]
+    assert h.stored_run.state == "succeeded"
+    # And the copies did not outlive the preflight: the replacement started without them.
+    assert copies_at_start == [False]
+
+
+async def test_an_agent_with_no_databases_has_nothing_to_preflight(h: Harness) -> None:
+    await h.executor.process(h.run.id)
+    assert h.stored_run.state == "succeeded"
+    assert h.docker.preflighted == []
+    assert not preflight_path(h.agent_dir, h.run.id).exists()
+
+
+@pytest.mark.parametrize(
+    ("output", "failure", "code"),
+    [
+        pytest.param(
+            printed("newer-state-on-1113", STATE, AGENT), None, SCHEMA_REFUSED, id="a database newer than the target"
+        ),
+        pytest.param(
+            printed("random-bytes", STATE, AGENT), None, PREFLIGHT_FAILED, id="a database it cannot vouch for"
+        ),
+        pytest.param("", None, PREFLIGHT_FAILED, id="no output"),
+        pytest.param(None, DockerException(["docker", "run"], 125), PREFLIGHT_FAILED, id="a one-off that failed"),
+        pytest.param(None, OSError("docker is unreachable"), PREFLIGHT_FAILED, id="a one-off that never ran"),
+    ],
+)
+async def test_a_target_that_cannot_open_the_databases_rolls_the_cutover_back_before_it_starts(
+    h: Harness, output: str | None, failure: Exception | None, code: str
+) -> None:
+    # Given the target image refuses a database, cannot vouch for it, or its one-off container does not report.
+    write_databases(h)
+    h.docker.preflight_output, h.docker.preflight_error = output, failure
+    copies: list[Path] = []
+    h.docker.on_preflight = lambda staged: copies.append(staged.directory)
+    # When the run executes.
+    await h.executor.process(h.run.id)
+    # Then the run failed with the code that tells which, after the target image looked at the copies once.
+    assert (h.stored_run.state, h.stored_run.failure_code) == ("failed", code)
+    assert h.docker.preflighted == [NEW_IMAGE]
+    # And, like an unready replacement, nothing started and the original is back on its restored state; no copy is left.
+    assert_rolled_back(h)
+    assert [path.exists() for path in copies] == [False]
+
+
+async def test_a_database_that_cannot_be_consolidated_fails_the_cutover_before_the_one_off_runs(h: Harness) -> None:
+    # Given a state database a snapshot copy opens and an agent database SQLite cannot read.
+    write_state_db(h.agent_dir, "2026.11.13")
+    (h.agent_dir / AGENT_DB).parent.mkdir(parents=True)
+    (h.agent_dir / AGENT_DB).write_bytes(b"not a database " * 300)
+    # When the run executes.
+    await h.executor.process(h.run.id)
+    # Then no container was asked, the run failed as one whose preflight could not run, and the original is back.
+    assert (h.stored_run.state, h.stored_run.failure_code) == ("failed", PREFLIGHT_FAILED)
+    assert h.docker.preflighted == []
+    assert_rolled_back(h)
 
 
 @pytest.mark.parametrize(
@@ -889,10 +998,10 @@ async def test_reconcile_rereads_after_waiting_for_another_workspace_owner(
 @contextmanager
 def file_work_only(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Only file work may use anyio's worker threads (here the loop itself); a Docker call there fails."""
-    snapshots = {commit_snapshot, restore_snapshot, drop_snapshot, state_version}
+    file_work = {commit_snapshot, restore_snapshot, drop_snapshot, state_version, stage, discard}
 
     async def run_sync(function: Callable[..., object], *args: object) -> object:
-        assert function in snapshots, "a Docker call reached anyio's worker threads"
+        assert function in file_work, "a Docker call reached anyio's worker threads"
         return function(*args)
 
     with forbid_shared_threads(monkeypatch):
@@ -1141,3 +1250,42 @@ async def test_a_start_the_lane_refuses_is_not_replayed_and_the_original_comes_b
     assert (original.name, original.running) == (guest_container_name(h.agent.id), True)
     assert (h.agent_dir / "workspace" / "memory.md").read_text(encoding="utf-8") == "before"
     assert not (h.agent_dir / "workspace" / "written-by-new-writer.txt").exists()
+
+
+async def test_a_few_refusals_delay_the_preflight_without_replaying_it(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given databases to preflight and a lane that refuses the first three calls of the one-off container.
+    write_databases(h)
+    lane = BusyLane(monkeypatch, executor_module)
+    delays = record_backoff(monkeypatch, h.docker)
+    lane.refuse_first(3, "preflight")
+    # When the run executes, with only file work left on anyio's threads.
+    with file_work_only(monkeypatch):
+        await h.executor.process(h.run.id)
+    # Then the one-off waited with doubling delays and ran once, admitted at background priority.
+    assert lane.refused == ["preflight"] * 3
+    assert [delay for delay in delays if delay > 0] == [1.0, 2.0, 4.0]
+    assert h.docker.preflighted == [NEW_IMAGE]
+    assert ("preflight", DockerPriority.BACKGROUND) in lane.admitted
+    assert h.stored_run.state == "succeeded"
+
+
+async def test_a_lane_that_outlasts_the_preflights_retries_rolls_the_cutover_back(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a lane that refuses every call of the one-off container.
+    write_databases(h)
+    lane = BusyLane(monkeypatch, executor_module)
+    delays = record_backoff(monkeypatch, h.docker)
+    lane.refusing = lambda operation: operation == "preflight"
+    # When the run executes.
+    await h.executor.process(h.run.id)
+    # Then the step spent exactly its attempts and the cutover failed like any other journaled step that gave up.
+    attempts = executor_module.BUSY_RETRY_ATTEMPTS
+    assert lane.refused == ["preflight"] * attempts
+    assert [delay for delay in delays if delay > 0] == _backoff_steps(attempts)
+    assert (h.stored_run.state, h.stored_run.failure_code) == ("failed", "cutover_failed")
+    assert h.docker.preflighted == []
+    # And the original is back with its state, the copies gone.
+    assert_rolled_back(h)
