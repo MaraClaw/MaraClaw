@@ -60,6 +60,17 @@ class NonZeroDockerClient(RecordingDockerClient):
         raise DockerException(["docker", "exec"], 1, b"not logged in", b"raw-gog-stderr-should-not-leak")
 
 
+class VanishedContainerDockerClient(RecordingDockerClient):
+    @override
+    def execute(self, container_id, command, *, stream=False):
+        self.execute_calls.append((container_id, command, stream))
+        raise NoSuchContainer(["docker", "exec", container_id], 1)
+
+
+class VanishedContainerAgent:
+    container_id: str = "container-vanished"
+
+
 def assert_secret_wrapped_gog_command(execute_call, expected_container_id, expected_gog_args) -> None:
     container_id, command, stream = execute_call
     assert container_id == expected_container_id
@@ -300,6 +311,21 @@ async def test_start_gogcli_auth_fails_safely_without_container_id() -> None:
     assert docker_client.execute_calls == []
 
 
+async def test_start_gogcli_auth_reports_unavailable_when_container_vanished() -> None:
+    # Given a recorded container that Docker no longer knows
+    docker_client = VanishedContainerDockerClient()
+    agent = VanishedContainerAgent()
+
+    # When
+    result = await gogcli_oauth.start_gogcli_auth(docker_client, agent, "maraclaw@example.com")
+
+    # Then the exec failure is not parsed as a command result
+    assert len(docker_client.execute_calls) == 1
+    assert result == gogcli_oauth.GogcliAuthStartResult(
+        started=False, auth_url=None, detail="Agent container is not available"
+    )
+
+
 async def test_gogcli_auth_status_executes_status_with_argv_sequence() -> None:
     # Given
     docker_client = RecordingDockerClient()
@@ -335,3 +361,18 @@ async def test_gogcli_auth_status_parses_nonzero_exec_output_safely() -> None:
     assert status.account_hint is None
     assert status.detail == "Not authenticated"
     assert "raw-gog-stderr-should-not-leak" not in repr(status.model_dump())
+
+
+async def test_gogcli_auth_status_reports_unavailable_when_container_vanished() -> None:
+    # Given a recorded container that Docker no longer knows
+    docker_client = VanishedContainerDockerClient()
+    agent = VanishedContainerAgent()
+
+    # When
+    status = await gogcli_oauth.get_gogcli_auth_status(docker_client, agent)
+
+    # Then the exec failure is not parsed as a command result
+    assert len(docker_client.execute_calls) == 1
+    assert status == gogcli_runtime.GogcliAuthStatus(
+        authenticated=False, account_hint=None, detail="Agent container is not available"
+    )

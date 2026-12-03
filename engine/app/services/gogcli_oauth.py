@@ -94,6 +94,8 @@ async def _execute_gogcli_command(
 
     try:
         return _docker_execute_result_parts(await run_docker(execute, priority=DockerPriority.INTERACTIVE))
+    except NoSuchContainer:
+        raise
     except DockerException as error:
         return _docker_exception_result_parts(error)
 
