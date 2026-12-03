@@ -2433,7 +2433,7 @@ requires-dist = [
     { name = "python-jose", extras = ["cryptography"], specifier = ">=3.5.0" },
     { name = "python-multipart", specifier = ">=0.0.34" },
     { name = "python-pptx", specifier = ">=1.0.2" },
-    { name = "pywhales", specifier = ">=1.3.3" },
+    { name = "pywhales", specifier = ">=1.4.2" },
     { name = "pyyaml", specifier = ">=6.0.4" },
     { name = "redis", extras = ["hiredis"], specifier = ">=8.2.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.17.6" },
@@ -3802,16 +3802,16 @@ wheels = [
 
 [[package]]
 name = "pywhales"
-version = "1.4.1"
+version = "1.4.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "orjson" },
     { name = "pydantic" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/0f/8d/3730e69560aa4498f657a46def8dcfd4fecbf3f102c377f9fb067b97d662/pywhales-1.4.1.tar.gz", hash = "sha256:d7ec0c750d980b7bdd776095e911788e5b613d8e518c684a0bd3bfec2048379f", size = 344930, upload-time = "2026-12-02T16:45:55.122Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7a/33/5fe21d11cfa03e0cfb4ad53e76e8985b316da011b773c7dd1c26640f4e37/pywhales-1.4.2.tar.gz", hash = "sha256:3f1020b2ca93689a7e0eb16aad7140e611ce69514b1a96e489ff20ce7eec065f", size = 344953, upload-time = "2026-12-03T00:12:08.856Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/60/30/151c05040deae7415cc1083d9bb4953f8b6b0e4643dd9a2aac977eee779b/pywhales-1.4.1-py3-none-any.whl", hash = "sha256:b9529ace93d7f900914d5560fd86e3ea63d41362bd98b04a2c288491877ae38c", size = 410899, upload-time = "2026-12-02T16:45:54.085Z" },
+    { url = "https://files.pythonhosted.org/packages/a6/93/114b47bd2bd8df63ea32a9051dfd60de5e3291247ade267b04a9782c4b88/pywhales-1.4.2-py3-none-any.whl", hash = "sha256:cfbffd002c25ab91c2cd3bd02a6d8f301bcea29d6adaa17786c58bde9593338d", size = 410901, upload-time = "2026-12-03T00:12:07.64Z" },
 ]
 
 [[package]]
