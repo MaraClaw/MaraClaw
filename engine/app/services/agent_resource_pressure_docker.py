@@ -1,9 +1,10 @@
 """Batched, read-only Docker CLI readings of guest containers for resource-pressure sampling.
 
-pywhales has no ``stats`` or ``--format`` passthrough for these, so like ``guest_probe`` and
-``agent_workspace_quota.measure_layer_bytes`` this runs the local CLI itself: no shell, no stdin, one subprocess per
-batch, and the child is killed and reaped on timeout. Callers run these in a worker thread, never inside a database
-connection.
+These run the local CLI themselves instead of ``client.container.inspect`` and ``client.container.stats``. A batch is
+one subprocess under one timeout, and a container that vanished between listing and reading is only absent from the
+answer: pywhales raises ``NoSuchContainer`` for the whole batch and takes no per-call timeout for either command. Like
+``guest_probe`` and ``agent_workspace_quota.measure_layer_bytes`` there is no shell and no stdin, and the child is
+killed and reaped on timeout. Callers run these in a worker thread, never inside a database connection.
 """
 
 import re

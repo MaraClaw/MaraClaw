@@ -167,8 +167,9 @@ def measure_layer_bytes(client: DockerClient, container_id: str, timeout: float)
     within ``timeout``. A failed exit (for example a container that no longer exists) is only ``None``: it costs no wait
     and says nothing about the other containers.
 
-    pywhales never passes ``--size``, so this runs the local CLI itself like ``guest_probe`` does: no shell, no stdin,
-    and the child is killed and reaped on timeout.
+    This runs the local CLI itself rather than ``client.container.inspect(..., size=True)``, whose call takes no
+    per-call ``timeout`` (only the client-wide ``default_timeout`` or an ``observation`` deadline bounds it). There is
+    no shell and no stdin, and ``subprocess.run`` kills and reaps the child at ``timeout``.
     """
     if timeout <= 0:
         return None
