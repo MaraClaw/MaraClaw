@@ -15,6 +15,7 @@ GOGCLI_ENABLED = settings.GOGCLI_ENABLED
 GOG_HOME = "/home/node/custom-state/gogcli"
 GOG_KEYRING_BACKEND = "file"
 GOGCLI_SECRET_MOUNT_PATH = "/run/secrets/gogcli_keyring_password"  # noqa: S105 - path, not a password
+NOT_AUTHENTICATED_DETAIL: Final = "Not authenticated"
 _SECRET_ROOT_NAME = "_gogcli_secrets"  # noqa: S105 - directory name, not a secret value
 _SECRET_FILE_NAME = "keyring_password"  # noqa: S105 - file name, not a password
 _GOOGLE_OAUTH_URL_RE: Final[re.Pattern[str]] = re.compile(
@@ -67,7 +68,7 @@ def parse_gogcli_auth_status(stdout: str, stderr: str, exit_code: int) -> Gogcli
     account_match = _EMAIL_RE.search(stdout)
     if exit_code == 0 and account_match is not None:
         return GogcliAuthStatus(authenticated=True, account_hint=account_match.group(0), detail="Authenticated")
-    return GogcliAuthStatus(authenticated=False, account_hint=None, detail="Not authenticated")
+    return GogcliAuthStatus(authenticated=False, account_hint=None, detail=NOT_AUTHENTICATED_DETAIL)
 
 
 def write_gogcli_keyring_secret(agent_id: UUID | str, password: str) -> Path:
