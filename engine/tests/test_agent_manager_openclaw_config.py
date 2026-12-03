@@ -143,7 +143,7 @@ def test_generate_openclaw_config_confines_session_tools_to_the_current_conversa
 
     # Then
     assert config["tools"] == {
-        "deny": ["web_search", "web_fetch", "skill_workshop"],
+        "deny": ["web_search", "web_fetch", "skill_workshop", "automations"],
         "web": {"search": {"enabled": False}, "fetch": {"enabled": False}},
         "sessions": {"visibility": "self"},
         "toolSearch": {

@@ -97,6 +97,10 @@ OPENAI_OAUTH_PROFILE_ID = "openai:default"
 _LEGACY_AUTH_PROFILES_PATH = Path("agents/main/agent/auth-profiles.json")
 _LEGACY_OAUTH_PATH = Path("credentials/oauth.json")
 _guest_config_fingerprints: dict[str, str] = {}
+# Bundled OpenClaw skills that no guest can use, so they only cost catalog characters on every turn: the dashboard is
+# off (`gateway.controlUi`), and create-template needs a person in the Control UI to review its draft. 2026.11.13 and
+# 2026.12.1 both ship both.
+_DISABLED_BUNDLED_SKILLS = ("control-ui", "create-template")
 # OpenClaw 2026.11.x rejects `gateway.resources`, and a rollback start rewrites the generated config from the state it
 # restored, so the key is written only while the state was last opened by this version or a newer one.
 _RESOURCES_PROFILE_MIN_STATE_VERSION = (2026, 12, 1)
@@ -595,22 +599,28 @@ class AgentManager:
             config["auth"] = {"profiles": auth_profiles, "order": auth_order}
 
         tavily_skill_env: JsonObject = {**tavily_proxy_environment(agent.id, settings)}
+        skill_entries: JsonObject = {
+            folder_name: {
+                "enabled": settings.TAVILY_PROXY_ENABLED,
+                "env": tavily_skill_env,
+            }
+            for folder_name in tavily_default_skill_folder_names()
+        }
+        for skill in _DISABLED_BUNDLED_SKILLS:
+            skill_entries[skill] = {"enabled": False}
         config["skills"] = {
             "load": {"extraDirs": ["/home/node/.openclaw/skills"]},
-            "entries": {
-                folder_name: {
-                    "enabled": settings.TAVILY_PROXY_ENABLED,
-                    "env": tavily_skill_env,
-                }
-                for folder_name in tavily_default_skill_folder_names()
-            },
+            "entries": skill_entries,
         }
         # OpenClaw enables native web_search and web_fetch unless they are explicitly denied. Agents reach the web
         # through the Tavily skills, which call the engine's Tavily proxy, and hand deep_research the pages as documents.
         # skill_workshop is denied for the reason given with the plugin pin above: autonomous mode `off` still leaves its
         # in-turn tool callable, and the skill it writes is loaded by every user of the agent.
+        # automations is the guest's cron tool (2026.11.13 and 2026.12.1 both name it so): a job an agent creates
+        # keeps firing on its own schedule and its result never reaches engine delivery. This does not stop `exec`
+        # from running the openclaw CLI, and it leaves automations created earlier running.
         config["tools"] = {
-            "deny": ["web_search", "web_fetch", "skill_workshop"],
+            "deny": ["web_search", "web_fetch", "skill_workshop", "automations"],
             "web": {
                 "search": {
                     "enabled": False,

@@ -165,10 +165,12 @@ def test_unset_experiments_keep_original_generated_json_bytes(monkeypatch):
             "entries": {
                 "tavily-search": {"enabled": False, "env": {}},
                 "tavily-crawl": {"enabled": False, "env": {}},
+                "control-ui": {"enabled": False},
+                "create-template": {"enabled": False},
             },
         },
         "tools": {
-            "deny": ["web_search", "web_fetch", "skill_workshop"],
+            "deny": ["web_search", "web_fetch", "skill_workshop", "automations"],
             "web": {"search": {"enabled": False}, "fetch": {"enabled": False}},
             "sessions": {"visibility": "self"},
             "toolSearch": {
