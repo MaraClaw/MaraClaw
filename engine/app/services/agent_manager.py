@@ -29,6 +29,7 @@ from app.core.thread_slots import SlotsBusyError
 from app.dao import llm_model_dao
 from app.records.agent import AgentRecord
 from app.records.llm import LLMModelRecord
+from app.services import docker_cli_telemetry
 from app.services.chatgpt_oauth import account_id_from_jwt
 from app.services.chatgpt_subscription import (
     AUTH_KIND_CHATGPT_SUBSCRIPTION,
@@ -255,7 +256,10 @@ class AgentManager:
     @staticmethod
     def _connect_docker() -> DockerClient | None:
         try:
-            return DockerClient(default_timeout=settings.OPENCLAW_DOCKER_CLI_TIMEOUT_SECONDS or None)
+            return DockerClient(
+                default_timeout=settings.OPENCLAW_DOCKER_CLI_TIMEOUT_SECONDS or None,
+                telemetry_observer=docker_cli_telemetry.observe,
+            )
         except ClientNotFoundError, DockerException:
             return None
 
