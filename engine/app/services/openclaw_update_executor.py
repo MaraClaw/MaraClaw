@@ -45,12 +45,12 @@ from app.services.agent_setup_lock import (
 from app.services.docker_capacity import DockerBusyError, DockerPriority, background_docker, run_docker
 from app.services.guest_identity import GuestOwnershipError, require_guest_owner
 from app.services.guest_image import is_local_reference
+from app.services.guest_readiness import READY_TIMEOUT_SECONDS
 from app.services.openclaw_update_docker import ContainerInfo
 from app.services.openclaw_update_floor import Version, state_version, version_text
 from app.services.openclaw_update_snapshot import commit_snapshot, drop_snapshot, restore_snapshot
 from app.services.openclaw_update_store import UpgradeStore
 
-READY_TIMEOUT_SECONDS = 120.0
 READY_INTERVAL_SECONDS = 2.0
 READY_PASSES = 2
 ARTIFACT_LOOKBACK = timedelta(days=30)
