@@ -83,6 +83,25 @@ Successful-run reconciliation takes that agent's exclusive lock, re-reads the su
 
 Keep `SECRET_KEY` stable and shared across API/worker processes; it encrypts setup replay keys and other persisted credentials. It is distinct from JWT signing `JWT_SECRET_KEY`. After an accidental change, restore the original key before replay retry. Planned rotation requires an inventory and reviewed/tested re-encryption with the old key or affected-feature credential replacement/reauthentication; there is no automatic dual-key or recovery implementation. Workspace snapshots and upgrade rollback do not recover a lost encryption key. See [encryption keys and credential recovery](guest-containers.md#encryption-keys-and-credential-recovery).
 
+## Changing the default image
+
+`MARACLAW_OPENCLAW_IMAGE` is the image of every guest the engine creates for an agent with no pin (`agents.openclaw_image_id` NULL). It does not touch a guest that already exists: an ordinary start reuses a running guest, and resumes a stopped one or recreates it on that container's own image ([`guest_start._restart_image`](../app/services/guest_start.py)). The new default applies at the next start that has to create a guest: a container removed outside the engine, a Docker reset, a new host, [`POST /agents/{id}/start-new-container`](guest-containers.md#lost-guest-recovery). If the new default runs a newer OpenClaw, that first boot migrates the agent's state in place and one way (see [the schema floor](#one-way-schema-floor)), with no cutover snapshot and no rollback. If it runs an older OpenClaw than the one that last wrote the agent's state, the start is refused with `configuration_failed` before any container exists, so reverting the default never reaches an agent that has run on a newer image. A successful upgrade run pins the agent to the immutable id of the target image, so later default changes never reach it.
+
+Roll a new default out through the upgrade flow:
+
+1. Prepare the image on every worker's Docker daemon ([image preparation](#image-preparation-and-retry)); a missing local image fails the upgrade with `pull_failed` and leaves the old guest untouched.
+2. Set `MARACLAW_OPENCLAW_IMAGE` for the API and the worker and restart both. The engine and the image are a matched pair.
+3. Rehearse on one agent: `POST /admin/openclaw-updates`, then `POST /agents/{id}/openclaw-update` for that agent. Then let the remaining agents upgrade through the same notice.
+
+Until an agent's upgrade succeeds, an unpinned agent whose guest has to be created is exposed to the unguarded in-place migration above, because only a downgrade is refused. This read-only query lists the agents that have no pin:
+
+```sql
+SELECT id, name, tenant_id, status, container_id, created_at
+FROM agents
+WHERE agent_type = 'openclaw' AND openclaw_image_id IS NULL
+ORDER BY tenant_id NULLS FIRST, created_at;
+```
+
 ## Known limits
 
 Cleanup after success is best effort, with reconciliation retrying recent succeeded runs; artifacts outside the 30-day lookback need operator attention. Large workspaces make the snapshot copy slow. A turn that passed the gate just before a run may still rewrite `openclaw.json` (atomic replace of a regenerated file); rollback can revert it and the next turn regenerates it. Multiple workers serialize on the flock; one worker processes runs sequentially.

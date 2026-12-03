@@ -20,7 +20,7 @@ from app.services.storage_runtime.base import ConditionalWriteResult, StorageBac
 from app.services.storage_runtime.upload_source import UploadSource
 
 ARCHIVE_ROOT = "2026-11-27T14-44-39.138+00-00-openclaw-backup"
-IMAGE_VERSION = "2026.11.12"
+IMAGE_VERSION = "2026.12.1"
 STATE_ASSET = {"kind": "state", "sourcePath": GUEST_STATE_DIR, "archivePath": f"{ARCHIVE_ROOT}/{ASSET_PAYLOAD}"}
 
 

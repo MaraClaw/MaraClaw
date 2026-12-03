@@ -78,7 +78,7 @@ def _executor(monkeypatch: pytest.MonkeyPatch, docker: UpgradeDocker) -> tuple[U
     return UpgradeExecutor(cast("Any", None), docker, cast("Any", None)), lane
 
 
-@pytest.mark.parametrize("reference", ["openclaw:2026.11.12", "openclaw"])
+@pytest.mark.parametrize("reference", ["openclaw:2026.12.1", "openclaw"])
 async def test_local_image_is_one_inspection_admission_without_a_pull(
     monkeypatch: pytest.MonkeyPatch, reference: str
 ) -> None:
@@ -94,7 +94,7 @@ async def test_local_image_is_one_inspection_admission_without_a_pull(
     assert daemon.pulled == []
 
 
-@pytest.mark.parametrize("reference", ["openclaw:2026.11.12", "openclaw"])
+@pytest.mark.parametrize("reference", ["openclaw:2026.12.1", "openclaw"])
 async def test_missing_local_image_requires_build_without_pulling(
     monkeypatch: pytest.MonkeyPatch, reference: str
 ) -> None:

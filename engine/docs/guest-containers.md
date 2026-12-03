@@ -114,7 +114,7 @@ is handled by the form of its reference, the same rule
 
 | Missing reference | Outcome |
 |---|---|
-| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.11.12`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
+| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.12.1`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
 | Namespaced/registry or digest-pinned reference | Pulled once, bounded by `OPENCLAW_GUEST_IMAGE_PULL_TIMEOUT_SECONDS`. A failed or timed-out pull fails the start with `runtime_failed` |
 
 A refusal is logged as a warning with the image reference and its cause. A Docker
@@ -203,12 +203,17 @@ rollback path; a probe timeout alone is not a daemon rollback guarantee.
 ### Bootstrap Handshake
 
 The guest image must provide executable `/usr/local/bin/bootstrap-agent-container.py`
-and, once bootstrap finishes, write `/tmp/maraclaw-bootstrap/AgentBootstrapCompleted.json`:
-`{"version":1,"event":"AgentBootstrapCompleted","boot_id":<Linux boot id>,"pid1_start_ticks":"<field 22 of /proc/1/stat>"}`.
-The event belongs to one guest lifetime, so a stop/start of the same container makes
-the earlier event stale. The helper validates it before acting:
+and, once bootstrap finishes, write `/tmp/maraclaw-bootstrap/AgentBootstrapCompleted.json`, event version 3:
+`{"version":3,"event":"AgentBootstrapCompleted","boot_id":<Linux boot id>,"pid1_start_ticks":"<field 22 of /proc/1/stat>","gateway_port":<port>,"gateway_pid":<pid>,"gateway_start_ticks":"<field 22 of /proc/<gateway_pid>/stat>"}`.
+The event belongs to one guest lifetime and one live gateway run, so a stop/start of the
+same container, or a gateway process that is gone, makes the earlier event stale. A
+version 1 event, or any event without exactly these keys, is refused: the engine and the
+image are a matched pair and the helper has no fallback to the old shape. The helper
+validates the event before acting:
 
-- `check-ready`: current-boot event first, then `/readyz`; exit 0 only if both pass.
+- `check-ready`: current event first (it must name a live gateway run of this guest
+  lifetime), then `/readyz` on the recorded port, which must be answered by that run; exit 0
+  only if both pass.
 - `exec -- <argv>`: current-boot event immediately before `os.exec` of `argv`; the
   action's own exit status is unchanged.
 
