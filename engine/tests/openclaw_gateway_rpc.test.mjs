@@ -44,7 +44,7 @@ class FakeSocket {
       if (process.env.SCENARIO === "session_send_error") throw new TypeError("boom");
       queueMicrotask(() => {
         if (process.env.SCENARIO === "session_timeout") return;
-        if (process.env.SCENARIO === "session_close") { this.listeners.close(); return; }
+        if (process.env.SCENARIO === "session_close") { this.listeners.close({code:1006, reason:""}); return; }
         if (process.env.SCENARIO === "session_reject") {
           this.emit({type:"res",id:frame.id,ok:false,error:{code:"UNAVAILABLE",
             message:"Session is still active; retry workspace preparation after its work finishes."}});
@@ -61,7 +61,8 @@ class FakeSocket {
       if (frame.params.auth.token !== "secret" || frame.params.minProtocol !== 4 || frame.params.maxProtocol !== 4)
         throw Error("bad connect");
       const protocol = process.env.SCENARIO === "protocol" ? 3 : 4;
-      queueMicrotask(() => this.emit({type:"res",id:frame.id,ok:true,payload:{type:"hello-ok",protocol,
+      const server = JSON.parse(readFileSync(process.env.STREAM_FILE, "utf8"))?.server;
+      queueMicrotask(() => this.emit({type:"res",id:frame.id,ok:true,payload:{type:"hello-ok",protocol,server,
         auth:{scopes:["operator.read","operator.write","operator.admin"]}}}));
       return;
     }
@@ -87,7 +88,15 @@ class FakeSocket {
     if (process.env.SCENARIO === "send_error") throw new TypeError("boom");
     const send = (payload) => this.emit({type:"res",id:frame.id,ok:true,payload});
     queueMicrotask(() => {
-      if (process.env.SCENARIO === "disconnect") { this.listeners.close(); return; }
+      if (process.env.SCENARIO === "replay") {
+        for (const step of JSON.parse(readFileSync(process.env.STREAM_FILE, "utf8")).steps) {
+          if (step.close) this.listeners.close(step.close);
+          else if (step.type === "event") this.emit(step);
+          else this.emit({type:"res",id:frame.id,...step});
+        }
+        return;
+      }
+      if (process.env.SCENARIO === "disconnect") { this.listeners.close({code:1006, reason:""}); return; }
       if (process.env.SCENARIO === "reject") { this.emit({type:"res",id:frame.id,ok:false}); return; }
       if (process.env.SCENARIO === "mismatch") { send({runId:"wrong",status:"accepted"}); return; }
       if (process.env.SCENARIO === "malformed") { this.emit({type:"res",id:frame.id}); return; }
@@ -121,7 +130,7 @@ class FakeSocket {
       }
       if (process.env.SCENARIO !== "cached") send({runId:process.env.MESSAGE_ID,status:"accepted"});
       if (process.env.SCENARIO.startsWith("abort_")) return;
-      if (process.env.SCENARIO === "accepted_disconnect") { this.listeners.close(); return; }
+      if (process.env.SCENARIO === "accepted_disconnect") { this.listeners.close({code:1006, reason:""}); return; }
       if (process.env.SCENARIO === "handler_throws") { this.listeners.message({get data() { throw new RangeError("boom"); }}); return; }
       if (process.env.SCENARIO === "accepted_reject") { this.emit({type:"res",id:frame.id,ok:false}); return; }
       if (process.env.SCENARIO === "accepted_negative_mismatch") {
@@ -341,6 +350,100 @@ test("unsafe or rejected admission is distinguished", () => {
     assert.equal(result.kind, kind);
     assert.equal(result.admission, admission);
     assert.equal(result.code, code);
+  }
+});
+
+// Answers of a real 2026.12.1 gateway, copied from lab/results/B2-P3/<source>.frames.jsonl at the listed lines with
+// `result.meta` dropped. A recorded runId is that turn's idempotency key, so the replay retargets it to `messageId`.
+const bootId = "e4946645-975a-4933-8196-b480cf242c39";
+const recordedTurns = [
+  {source:"B2-P3-1-align/turn lines 11,12,24", recordedRunId:"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a", bootId, steps:[
+    {"ok":true,"payload":{"runId":"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a","sessionKey":"agent:main:hook:maraclaw:141f04ea-0eed-457e-9e8e-7a2c91061abf","agentId":"main","status":"accepted","acceptedAt":1796292911656}},
+    {"type":"event","event":"agent","payload":{"runId":"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a","sessionKey":"agent:main:hook:maraclaw:141f04ea-0eed-457e-9e8e-7a2c91061abf","sessionId":"afa4e73c-5702-48c6-8fd0-1c2a7fd9e8d1","agentId":"main","stream":"lifecycle","data":{"phase":"start","startedAt":1796292914405},"seq":1,"ts":1796292914406},"seq":1,"recipientProfileId":"gateway-owner"},
+    {"ok":true,"payload":{"runId":"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a","status":"ok","summary":"completed","result":{"payloads":[{"text":"lab4 E1 norm","mediaUrl":null}],"sourceReplyDeliveryState":"missing"}}},
+  ], outcome:{kind:"terminal", admission:"accepted", status:"ok", text:"lab4 E1 norm", code:null},
+  gateway:{startSeen:true, bootId, status:"ok", summary:"completed", acceptedAt:1796292911656}},
+  {source:"B2-P3-2-align/turn lines 11,12,19 (run timeout)", recordedRunId:"8cb6ae57-f3ad-4e67-9433-a2b208bd3c30", bootId, steps:[
+    {"ok":true,"payload":{"runId":"8cb6ae57-f3ad-4e67-9433-a2b208bd3c30","sessionKey":"agent:main:hook:maraclaw:26de2443-5513-4278-bf89-5fc36581c289","agentId":"main","status":"accepted","acceptedAt":1796292922992}},
+    {"type":"event","event":"agent","payload":{"runId":"8cb6ae57-f3ad-4e67-9433-a2b208bd3c30","sessionKey":"agent:main:hook:maraclaw:26de2443-5513-4278-bf89-5fc36581c289","sessionId":"085839d8-57ce-48f4-97c2-a58e9fac5d5b","agentId":"main","stream":"lifecycle","data":{"phase":"start","startedAt":1796292924144},"seq":1,"ts":1796292924144},"seq":1,"recipientProfileId":"gateway-owner"},
+    {"ok":true,"payload":{"runId":"8cb6ae57-f3ad-4e67-9433-a2b208bd3c30","status":"timeout","summary":"aborted","timeoutPhase":"provider","providerStarted":true,"result":{"payloads":[{"text":"Request timed out before a response was generated: the run reached its 10s limit. Please try again, or raise the limit with `--timeout <seconds>` for `openclaw agent`, or `agents.defaults.timeoutSeconds` in your config.","isError":true,"mediaUrl":null}],"sourceReplyDeliveryState":"missing"}}},
+  ], outcome:{kind:"terminal", admission:"accepted", status:"timeout", code:null,
+    text:"Request timed out before a response was generated: the run reached its 10s limit. Please try again, or raise the limit with `--timeout <seconds>` for `openclaw agent`, or `agents.defaults.timeoutSeconds` in your config."},
+  gateway:{startSeen:true, bootId, status:"timeout", summary:"aborted", timeoutPhase:"provider", providerStarted:true, acceptedAt:1796292922992}},
+  // The second step is the start of the turn holding the session (B2-P3-3-align/running line 12), which the gateway
+  // broadcasts to every operator connection: a start for another run must not count.
+  {source:"B2-P3-3-align/queued lines 11,14,15 (own queue timeout)", recordedRunId:"b314ff84-ce8b-4da8-9d47-57d6ca7c8b7d", bootId, steps:[
+    {"ok":true,"payload":{"runId":"b314ff84-ce8b-4da8-9d47-57d6ca7c8b7d","sessionKey":"agent:main:hook:maraclaw:9181bfc1-7ed5-4a46-9651-b0d707749f97","agentId":"main","status":"accepted","acceptedAt":1796292937116}},
+    {"type":"event","event":"agent","payload":{"runId":"697b2890-1283-4715-a7a9-5427c7f29aeb","sessionKey":"agent:main:hook:maraclaw:9181bfc1-7ed5-4a46-9651-b0d707749f97","sessionId":"fd12fa88-7e35-4fa1-8f08-1a114d29d303","agentId":"main","stream":"lifecycle","data":{"phase":"start","startedAt":1796292936514},"seq":1,"ts":1796292936514},"seq":1,"recipientProfileId":"gateway-owner"},
+    {"type":"event","event":"agent","payload":{"runId":"b314ff84-ce8b-4da8-9d47-57d6ca7c8b7d","sessionKey":"agent:main:hook:maraclaw:9181bfc1-7ed5-4a46-9651-b0d707749f97","sessionId":"fd12fa88-7e35-4fa1-8f08-1a114d29d303","agentId":"main","stream":"lifecycle","data":{"phase":"end","status":"cancelled","aborted":true,"stopReason":"timeout","executionStarted":false,"providerStarted":false,"timeoutPhase":"queue","endedAt":1796292942116},"seq":1,"ts":1796292942116},"seq":3,"recipientProfileId":"gateway-owner"},
+    {"ok":true,"payload":{"runId":"b314ff84-ce8b-4da8-9d47-57d6ca7c8b7d","agentId":"main","status":"timeout","summary":"Input 991efd03-8bd1-4400-b21d-a2e4d19d39c5 was withdrawn before its turn started and was not delivered. Raise --timeout and retry.","stopReason":"timeout","timeoutPhase":"queue","providerStarted":false,"reason":"input_withdrawn_before_turn","pendingInputId":"991efd03-8bd1-4400-b21d-a2e4d19d39c5"}},
+  ], outcome:{kind:"terminal", admission:"accepted", status:"timeout", text:"", code:null},
+  gateway:{startSeen:false, bootId, status:"timeout",
+    summary:"Input 991efd03-8bd1-4400-b21d-a2e4d19d39c5 was withdrawn before its turn started and was not delivered. Raise --timeout and retry.",
+    stopReason:"timeout", timeoutPhase:"queue", providerStarted:false, reason:"input_withdrawn_before_turn",
+    pendingInputId:"991efd03-8bd1-4400-b21d-a2e4d19d39c5", acceptedAt:1796292937116}},
+  {source:"B2-P3-7-align/queued-turn lines 11,13,14 (queued turn aborted)", recordedRunId:"09ee2835-a42e-45d8-b0c7-6ba6690ad69f", bootId, steps:[
+    {"ok":true,"payload":{"runId":"09ee2835-a42e-45d8-b0c7-6ba6690ad69f","sessionKey":"agent:main:hook:maraclaw:ffe81af2-d912-47c0-8a25-102deac330d1","agentId":"main","status":"accepted","acceptedAt":1796293146019}},
+    {"type":"event","event":"agent","payload":{"runId":"09ee2835-a42e-45d8-b0c7-6ba6690ad69f","sessionKey":"agent:main:hook:maraclaw:ffe81af2-d912-47c0-8a25-102deac330d1","sessionId":"e9b79ab6-5d44-4383-a552-93dd5b741459","agentId":"main","stream":"lifecycle","data":{"phase":"end","status":"cancelled","aborted":true,"stopReason":"rpc","executionStarted":false,"providerStarted":false,"endedAt":1796293146320},"seq":1,"ts":1796293146320},"seq":2,"recipientProfileId":"gateway-owner"},
+    {"ok":true,"payload":{"runId":"09ee2835-a42e-45d8-b0c7-6ba6690ad69f","agentId":"main","status":"timeout","summary":"Input 913bdf03-16e7-44fb-b2b0-13cf7768e18f was withdrawn before its turn started and was not delivered. Resend it when ready.","stopReason":"rpc","timeoutPhase":"queue","providerStarted":false,"reason":"input_withdrawn_before_turn","pendingInputId":"913bdf03-16e7-44fb-b2b0-13cf7768e18f"}},
+  ], outcome:{kind:"terminal", admission:"accepted", status:"timeout", text:"", code:null},
+  gateway:{startSeen:false, bootId, status:"timeout",
+    summary:"Input 913bdf03-16e7-44fb-b2b0-13cf7768e18f was withdrawn before its turn started and was not delivered. Resend it when ready.",
+    stopReason:"rpc", timeoutPhase:"queue", providerStarted:false, reason:"input_withdrawn_before_turn",
+    pendingInputId:"913bdf03-16e7-44fb-b2b0-13cf7768e18f", acceptedAt:1796293146019}},
+  // The close after the answer ends nothing, so it is not reported.
+  {source:"B2-P3-45-stop-align/queued lines 11,12,13,15 (queued turn at gateway stop)", recordedRunId:"176c824a-507b-4053-a96c-a98fa0d5ff4f", bootId, steps:[
+    {"ok":true,"payload":{"runId":"176c824a-507b-4053-a96c-a98fa0d5ff4f","sessionKey":"agent:main:hook:maraclaw:e925fff9-7230-4fe8-ba2d-c692b50fa491","agentId":"main","status":"accepted","acceptedAt":1796293246279}},
+    {"type":"event","event":"shutdown","payload":{"reason":"gateway stopping"},"seq":1,"recipientProfileId":"gateway-owner"},
+    {"ok":true,"payload":{"runId":"176c824a-507b-4053-a96c-a98fa0d5ff4f","agentId":"main","status":"timeout","summary":"aborted","stopReason":"restart","timeoutPhase":"queue","providerStarted":false}},
+    {"close":{"code":1012,"reason":"service restart"}},
+  ], outcome:{kind:"terminal", admission:"accepted", status:"timeout", text:"", code:null},
+  gateway:{startSeen:false, bootId, status:"timeout", summary:"aborted", stopReason:"restart", timeoutPhase:"queue",
+    providerStarted:false, acceptedAt:1796293246279}},
+  {source:"B2-P3-45-stop-align/running lines 11,12,14,15 (running turn at gateway stop)", recordedRunId:"fd89d9d2-99a2-4c4b-9407-367edca600e2", bootId, steps:[
+    {"ok":true,"payload":{"runId":"fd89d9d2-99a2-4c4b-9407-367edca600e2","sessionKey":"agent:main:hook:maraclaw:e925fff9-7230-4fe8-ba2d-c692b50fa491","agentId":"main","status":"accepted","acceptedAt":1796293242701}},
+    {"type":"event","event":"agent","payload":{"runId":"fd89d9d2-99a2-4c4b-9407-367edca600e2","sessionKey":"agent:main:hook:maraclaw:e925fff9-7230-4fe8-ba2d-c692b50fa491","sessionId":"f11d1e71-6b0f-4470-afa5-f28ed1d5623c","agentId":"main","stream":"lifecycle","data":{"phase":"start","startedAt":1796293245068},"seq":1,"ts":1796293245068},"seq":1,"recipientProfileId":"gateway-owner"},
+    {"type":"event","event":"shutdown","payload":{"reason":"gateway stopping"},"seq":3,"recipientProfileId":"gateway-owner"},
+    {"close":{"code":1012,"reason":"service restart"}},
+  ], outcome:{kind:"uncertain", admission:"accepted", code:"socket_closed"},
+  gateway:{startSeen:true, bootId, status:"accepted", acceptedAt:1796293242701, close:{code:1012, reason:"service restart"}}},
+  {source:"B2-P3-45-stop-align/resend-e1 lines 11,13,16 (completed key sent again after a restart)",
+    recordedRunId:"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a", bootId:"c5efb629-09c1-476f-a3e5-453991d23c23", steps:[
+    {"ok":true,"payload":{"runId":"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a","sessionKey":"agent:main:hook:maraclaw:141f04ea-0eed-457e-9e8e-7a2c91061abf","agentId":"main","status":"accepted","acceptedAt":1796293379285}},
+    {"type":"event","event":"agent","payload":{"runId":"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a","stream":"lifecycle","data":{"phase":"error","startedAt":1796293379466,"endedAt":1796293379954,"error":"Input completion retry conflicts with the committed input","executionStarted":false,"providerStarted":false,"executionSettled":true},"sessionKey":"agent:main:hook:maraclaw:141f04ea-0eed-457e-9e8e-7a2c91061abf","sessionId":"afa4e73c-5702-48c6-8fd0-1c2a7fd9e8d1","agentId":"main","seq":2,"ts":1796293379955},"seq":2,"recipientProfileId":"gateway-owner"},
+    {"ok":false,"payload":{"runId":"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a","status":"error","summary":"Input completion retry conflicts with the committed input"},"error":{"code":"UNAVAILABLE","message":"Input completion retry conflicts with the committed input"}},
+  ], outcome:{kind:"terminal", admission:"accepted", status:"error", text:"", code:null},
+  gateway:{startSeen:false, bootId:"c5efb629-09c1-476f-a3e5-453991d23c23", status:"error",
+    summary:"Input completion retry conflicts with the committed input", acceptedAt:1796293379285,
+    error:{code:"UNAVAILABLE", message:"Input completion retry conflicts with the committed input"}}},
+];
+
+function replayTurn({ recordedRunId, bootId, steps }, request) {
+  const retarget = (step) => JSON.parse(JSON.stringify(step).replaceAll(recordedRunId, messageId));
+  const child = spawnAdapter("replay", request, {server:{version:"2026.12.1", bootId}, steps:steps.map(retarget)});
+  assert.equal(child.status, 0, `${child.error ?? ""}${child.stderr}`);
+  const { timing, ...outcome } = JSON.parse(child.stdout);
+  return outcome;
+}
+
+test("reportGateway adds the recorded gateway answer verbatim and leaves the outcome itself unchanged", () => {
+  for (const turn of recordedTurns) {
+    const outcome = {version:1, messageId, runId:messageId, ...turn.outcome};
+    assert.deepEqual(replayTurn(turn, {reportGateway:true}), {...outcome, gateway:turn.gateway}, turn.source);
+    for (const request of [{}, {reportGateway:false}]) assert.deepEqual(replayTurn(turn, request), outcome, turn.source);
+  }
+});
+
+test("reportGateway must be a boolean and a turn that was not admitted carries no gateway answer", () => {
+  for (const invalid of ["yes", 1, null]) {
+    assertNotSubmitted(spawnAdapter("accepted", {reportGateway:invalid}), "invalid_request");
+  }
+  for (const scenario of ["protocol", "session_close", "reject"]) {
+    const child = spawnAdapter(scenario, {reportGateway:true});
+    assert.equal(child.status, 0, `${scenario}: ${child.error ?? ""}${child.stderr}`);
+    const outcome = JSON.parse(child.stdout);
+    assert.equal(outcome.kind, "not_admitted", scenario);
+    assert.ok(!("gateway" in outcome), scenario);
   }
 });
 

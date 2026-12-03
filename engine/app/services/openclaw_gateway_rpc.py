@@ -49,6 +49,32 @@ from app.services.turn_timing import AdapterTiming, TurnTimeline
 
 
 @dataclass(frozen=True, slots=True)
+class GatewayAnswer:
+    """The gateway's own answer to an accepted turn, as the adapter copied it; any field may be missing."""
+
+    start_seen: bool = False
+    boot_id: str | None = None
+    status: str | None = None
+    summary: str | None = None
+    stop_reason: str | None = None
+    timeout_phase: str | None = None
+    provider_started: bool | None = None
+    reason: str | None = None
+    pending_input_id: str | None = None
+    replay_safe: bool | None = None
+    accepted_at: int | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    close_code: int | None = None
+    close_reason: str | None = None
+
+    @property
+    def never_started(self) -> bool:
+        """The gateway gave the turn up while it waited in the queue, before any provider work, so nothing ran."""
+        return self.status == "timeout" and self.timeout_phase == "queue" and self.provider_started is False
+
+
+@dataclass(frozen=True, slots=True)
 class TerminalOutcome:
     message_id: str
     run_id: str
@@ -56,6 +82,7 @@ class TerminalOutcome:
     text: str
     code: str | None
     timing: AdapterTiming | None = None
+    gateway: GatewayAnswer | None = None
     kind: Literal["terminal"] = field(default="terminal", init=False)
     admission: Literal["accepted"] = field(default="accepted", init=False)
 
@@ -76,6 +103,7 @@ class UncertainOutcome:
     run_id: str | None
     code: str
     timing: AdapterTiming | None = None
+    gateway: GatewayAnswer | None = None
     kind: Literal["uncertain"] = field(default="uncertain", init=False)
 
 
@@ -105,7 +133,60 @@ class _WireBase(BaseModel):
             return None
 
 
-class _WireTerminal(_WireBase):
+class _WireAnswerPart(BaseModel):
+    """A newer adapter may add gateway fields, so unknown ones are ignored and a malformed one counts as missing."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="ignore", frozen=True, strict=True)
+
+    @field_validator("*", mode="wrap")
+    @classmethod
+    def _malformed_is_missing(cls, value: object, handler: ValidatorFunctionWrapHandler) -> object:
+        try:
+            return cast("object", handler(value))
+        except ValidationError:
+            return None
+
+
+class _WireGatewayError(_WireAnswerPart):
+    code: str | None = None
+    message: str | None = None
+
+
+class _WireGatewayClose(_WireAnswerPart):
+    code: int | None = None
+    reason: str | None = None
+
+
+class _WireGateway(_WireAnswerPart):
+    start_seen: bool | None = Field(default=None, alias="startSeen")
+    boot_id: str | None = Field(default=None, alias="bootId")
+    status: str | None = None
+    summary: str | None = None
+    stop_reason: str | None = Field(default=None, alias="stopReason")
+    timeout_phase: str | None = Field(default=None, alias="timeoutPhase")
+    provider_started: bool | None = Field(default=None, alias="providerStarted")
+    reason: str | None = None
+    pending_input_id: str | None = Field(default=None, alias="pendingInputId")
+    replay_safe: bool | None = Field(default=None, alias="replaySafe")
+    accepted_at: int | None = Field(default=None, alias="acceptedAt")
+    error: _WireGatewayError | None = None
+    close: _WireGatewayClose | None = None
+
+
+class _WireAnswered(_WireBase):
+    gateway: _WireGateway | None = None
+
+    @field_validator("gateway", mode="wrap")
+    @classmethod
+    def _gateway_is_evidence(cls, value: object, handler: ValidatorFunctionWrapHandler) -> _WireGateway | None:
+        """A malformed answer is dropped: the outcome then settles as it did before the adapter reported one."""
+        try:
+            return cast("_WireGateway | None", handler(value))
+        except ValidationError:
+            return None
+
+
+class _WireTerminal(_WireAnswered):
     kind: Literal["terminal"]
     admission: Literal["accepted"]
     run_id: str = Field(alias="runId")
@@ -120,7 +201,7 @@ class _WireNotAdmitted(_WireBase):
     code: str
 
 
-class _WireUncertain(_WireBase):
+class _WireUncertain(_WireAnswered):
     kind: Literal["uncertain"]
     admission: Literal["unknown", "accepted"]
     run_id: str | None = Field(alias="runId")
@@ -135,6 +216,30 @@ def _adapter_timing(wire: _WireTiming | None) -> AdapterTiming | None:
     return None if wire is None else AdapterTiming(wire.hello_ok, wire.accepted, wire.terminal)
 
 
+def _gateway_answer(wire: _WireGateway | None) -> GatewayAnswer | None:
+    if wire is None:
+        return None
+    error = wire.error or _WireGatewayError()
+    close = wire.close or _WireGatewayClose()
+    return GatewayAnswer(
+        wire.start_seen is True,
+        wire.boot_id,
+        wire.status,
+        wire.summary,
+        wire.stop_reason,
+        wire.timeout_phase,
+        wire.provider_started,
+        wire.reason,
+        wire.pending_input_id,
+        wire.replay_safe,
+        wire.accepted_at,
+        error.code,
+        error.message,
+        close.code,
+        close.reason,
+    )
+
+
 def _parse_outcome(output: str, message_id: str) -> NativeTurnOutcome:
     try:
         outcome = _wire.validate_json(output)
@@ -144,16 +249,16 @@ def _parse_outcome(output: str, message_id: str) -> NativeTurnOutcome:
         return UncertainOutcome(message_id, "unknown", None, "message_mismatch")
     timing = _adapter_timing(outcome.timing)
     match outcome:
-        case _WireTerminal(run_id=run_id, status=status, text=text, code=code):
+        case _WireTerminal(run_id=run_id, status=status, text=text, code=code, gateway=gateway):
             if run_id != message_id:
                 return UncertainOutcome(message_id, "unknown", None, "run_mismatch", timing)
-            return TerminalOutcome(message_id, run_id, status, text, code, timing)
+            return TerminalOutcome(message_id, run_id, status, text, code, timing, _gateway_answer(gateway))
         case _WireNotAdmitted(admission=admission, code=code):
             return NotAdmittedOutcome(message_id, admission, code, timing)
-        case _WireUncertain(admission=admission, run_id=run_id, code=code):
+        case _WireUncertain(admission=admission, run_id=run_id, code=code, gateway=gateway):
             if run_id is not None and run_id != message_id:
                 return UncertainOutcome(message_id, "unknown", None, "run_mismatch", timing)
-            return UncertainOutcome(message_id, admission, run_id, code, timing)
+            return UncertainOutcome(message_id, admission, run_id, code, timing, _gateway_answer(gateway))
         case _:
             assert_never(outcome)
 
@@ -274,6 +379,8 @@ async def execute_gateway_turn(
                 "extraSystemPrompt": f"{identity_prompt()}\n\n{identity_context}"
                 + (f"\n\n{media_instruction}" if media_instruction else ""),
                 "timeoutSeconds": 840,
+                # An adapter staged before this field existed ignores it and reports no gateway answer.
+                "reportGateway": True,
             }
             if stream_reply:
                 payload["stream"] = True

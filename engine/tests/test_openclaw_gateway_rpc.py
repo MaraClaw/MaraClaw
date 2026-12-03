@@ -130,6 +130,156 @@ def test_unknown_top_level_keys_stay_forbidden_next_to_timing():
     )
 
 
+# Gateway answers of a real 2026.12.1 gateway (lab/results/B2-P3/<source>.frames.jsonl), as the adapter reports them;
+# openclaw_gateway_rpc.test.mjs replays those frames through the adapter.
+WITHDRAWN = (
+    "Input 991efd03-8bd1-4400-b21d-a2e4d19d39c5 was withdrawn before its turn started and was not delivered. "
+    "Raise --timeout and retry."
+)
+QUEUE_WITHDRAWN = {
+    "startSeen": False,
+    "bootId": "e4946645-975a-4933-8196-b480cf242c39",
+    "status": "timeout",
+    "summary": WITHDRAWN,
+    "stopReason": "timeout",
+    "timeoutPhase": "queue",
+    "providerStarted": False,
+    "reason": "input_withdrawn_before_turn",
+    "pendingInputId": "991efd03-8bd1-4400-b21d-a2e4d19d39c5",
+    "acceptedAt": 1796292937116,
+}
+
+
+def test_gateway_answer_is_carried_on_terminal_and_uncertain_outcomes():
+    message_id = str(uuid4())
+    terminal = rpc._parse_outcome(
+        wire_terminal(message_id, status="timeout", text="", gateway=QUEUE_WITHDRAWN), message_id
+    )
+    assert terminal == rpc.TerminalOutcome(
+        message_id,
+        message_id,
+        "timeout",
+        "",
+        None,
+        gateway=rpc.GatewayAnswer(
+            start_seen=False,
+            boot_id="e4946645-975a-4933-8196-b480cf242c39",
+            status="timeout",
+            summary=WITHDRAWN,
+            stop_reason="timeout",
+            timeout_phase="queue",
+            provider_started=False,
+            reason="input_withdrawn_before_turn",
+            pending_input_id="991efd03-8bd1-4400-b21d-a2e4d19d39c5",
+            accepted_at=1796292937116,
+        ),
+    )
+    # B2-P3-45-stop-align/running: the gateway closed the socket of a running turn while stopping.
+    stopped = {"startSeen": True, "status": "accepted", "acceptedAt": 1796293242701}
+    uncertain = {
+        "version": 1,
+        "messageId": message_id,
+        "kind": "uncertain",
+        "admission": "accepted",
+        "runId": message_id,
+    }
+    outcome = rpc._parse_outcome(
+        json.dumps(
+            {
+                **uncertain,
+                "code": "socket_closed",
+                "gateway": {**stopped, "close": {"code": 1012, "reason": "service restart"}},
+            }
+        ),
+        message_id,
+    )
+    assert outcome == rpc.UncertainOutcome(
+        message_id,
+        "accepted",
+        message_id,
+        "socket_closed",
+        gateway=rpc.GatewayAnswer(
+            start_seen=True,
+            status="accepted",
+            accepted_at=1796293242701,
+            close_code=1012,
+            close_reason="service restart",
+        ),
+    )
+    # B2-P3-45-stop-align/resend-e1: a refused answer brings the gateway error.
+    error = {"status": "error", "error": {"code": "UNAVAILABLE", "message": "Input completion retry conflicts"}}
+    refused = rpc._parse_outcome(wire_terminal(message_id, status="error", text="", gateway=error), message_id)
+    assert isinstance(refused, rpc.TerminalOutcome)
+    assert refused.gateway == rpc.GatewayAnswer(
+        status="error", error_code="UNAVAILABLE", error_message="Input completion retry conflicts"
+    )
+
+
+@pytest.mark.parametrize(
+    ("gateway", "never_started"),
+    [
+        pytest.param(QUEUE_WITHDRAWN, True, id="own-queue-timeout"),
+        pytest.param({**QUEUE_WITHDRAWN, "stopReason": "rpc"}, True, id="queued-turn-aborted"),
+        pytest.param(
+            {
+                "status": "timeout",
+                "summary": "aborted",
+                "stopReason": "restart",
+                "timeoutPhase": "queue",
+                "providerStarted": False,
+            },
+            True,
+            id="queued-at-gateway-stop",
+        ),
+        pytest.param(
+            {
+                "startSeen": True,
+                "status": "timeout",
+                "summary": "aborted",
+                "timeoutPhase": "provider",
+                "providerStarted": True,
+            },
+            False,
+            id="run-timeout",
+        ),
+        pytest.param(
+            {"startSeen": True, "status": "timeout", "summary": "aborted", "stopReason": "rpc", "replaySafe": True},
+            False,
+            id="running-turn-aborted",
+        ),
+        pytest.param({**QUEUE_WITHDRAWN, "providerStarted": None}, False, id="provider-start-unknown"),
+        pytest.param({**QUEUE_WITHDRAWN, "status": "error"}, False, id="error"),
+    ],
+)
+def test_only_a_queue_timeout_before_any_provider_work_never_started(gateway, never_started):
+    message_id = str(uuid4())
+    outcome = rpc._parse_outcome(wire_terminal(message_id, status="timeout", text="", gateway=gateway), message_id)
+    assert isinstance(outcome, rpc.TerminalOutcome)
+    assert outcome.gateway is not None
+    assert outcome.gateway.never_started is never_started
+
+
+@pytest.mark.parametrize(
+    ("gateway", "expected"),
+    [
+        ("late", None),
+        ([QUEUE_WITHDRAWN], None),
+        (
+            {"status": "timeout", "timeoutPhase": "queue", "providerStarted": "false", "acceptedAt": 1.5, "close": 3},
+            rpc.GatewayAnswer(status="timeout", timeout_phase="queue"),
+        ),
+        (
+            {"startSeen": True, "error": {"code": 7, "message": "m"}, "surprise": 1},
+            rpc.GatewayAnswer(True, error_message="m"),
+        ),
+    ],
+)
+def test_malformed_gateway_answer_parts_are_dropped_without_reclassifying_the_outcome(gateway, expected):
+    message_id = str(uuid4())
+    outcome = rpc._parse_outcome(wire_terminal(message_id, gateway=gateway), message_id)
+    assert outcome == rpc.TerminalOutcome(message_id, message_id, "ok", "answer", None, gateway=expected)
+
+
 @pytest.mark.asyncio
 async def test_exec_started_is_marked_just_before_the_exec_thread_and_adapter_timing_is_returned(monkeypatch, tmp_path):
     agent = AgentRecord(id=uuid4(), name="test", creator_id=uuid4(), tenant_id=uuid4())
@@ -576,6 +726,20 @@ async def test_staged_payload_carries_the_identity_prompt_for_every_native_turn(
     assert isinstance(await turn.run(), rpc.TerminalOutcome)
     assert get_settings().APP_NAME in staged["extraSystemPrompt"]
     assert staged["message"] == "hello"
+
+
+@pytest.mark.asyncio
+async def test_staged_payload_asks_the_adapter_for_the_gateway_answer(monkeypatch, tmp_path):
+    turn = _Turn(monkeypatch, tmp_path)
+    staged = {}
+
+    def execute(_container_id, payload_name, _cancel):
+        staged.update(json.loads((tmp_path / payload_name).read_text()))
+        return wire_terminal(turn.message_id)
+
+    monkeypatch.setattr(rpc, "_execute", execute)
+    assert isinstance(await turn.run(), rpc.TerminalOutcome)
+    assert staged["reportGateway"] is True
 
 
 @pytest.mark.asyncio

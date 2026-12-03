@@ -20,7 +20,8 @@ if ((request.version !== 1 && request.version !== 2) || (request.version === 2 &
     !request.sessionKey || typeof request.message !== "string" || !request.message ||
     !Number.isInteger(request.timeoutSeconds) || request.timeoutSeconds <= 0 ||
     !(request.modelRef === null || (typeof request.modelRef === "string" && /^[^/]+\/.+/.test(request.modelRef))) ||
-    (request.extraSystemPrompt !== undefined && (typeof request.extraSystemPrompt !== "string" || !request.extraSystemPrompt))) {
+    (request.extraSystemPrompt !== undefined && (typeof request.extraSystemPrompt !== "string" || !request.extraSystemPrompt)) ||
+    (request.reportGateway !== undefined && typeof request.reportGateway !== "boolean")) {
   process.stderr.write("invalid request\n");
   early = notAdmitted("invalid_request");
 } else {
@@ -37,6 +38,12 @@ if ((request.version !== 1 && request.version !== 2) || (request.version === 2 &
 
 // Version 2 with `stream: true` writes live assistant text as NDJSON `delta` lines before the outcome line.
 const streaming = request.version === 2 && request.stream === true;
+// `reportGateway: true` adds a `gateway` object with the gateway's own answer to terminal and uncertain outcomes. It is
+// opt-in because an older engine rejects unknown outcome keys and can still run turns through this file mid-deploy.
+const reportGateway = request.reportGateway === true;
+// Copied verbatim from each answer correlated to this turn, the last one winning, so the engine classifies on them.
+const answerFields = ["status", "summary", "stopReason", "timeoutPhase", "providerStarted", "reason", "pendingInputId",
+  "replaySafe", "acceptedAt"];
 const deltaIntervalMs = 50;
 const deltaByteCap = 1024 * 1024;
 // `timeoutSeconds` is the gateway's own run deadline, counted from acceptance. The terminal wait outlasts it by
@@ -65,6 +72,7 @@ const result = early ?? await new Promise((resolve) => {
   let capped = false;
   let blocked = false;
   let aborted = false;
+  const gateway = { startSeen: false };
   const totalTimer = setTimeout(() => fail("total_timeout"), totalMs - abortWaitMs);
 
   function stamp(step) {
@@ -155,7 +163,9 @@ const result = early ?? await new Promise((resolve) => {
     } catch {
       // The outcome is already decided; a failing close must not keep it from being reported.
     }
-    resolve({ version: 1, messageId: request.messageId, ...outcome, timing });
+    // A copy, so a close after the answer cannot change what is reported.
+    const answer = reportGateway && outcome.kind !== "not_admitted" ? { gateway: { ...gateway } } : {};
+    resolve({ version: 1, messageId: request.messageId, ...outcome, ...answer, timing });
   }
 
   function fail(code) {
@@ -189,6 +199,13 @@ const result = early ?? await new Promise((resolve) => {
     timer = setTimeout(() => fail(code), ms);
   }
 
+  // A lifecycle start for this run shows the gateway began executing it. Its absence proves nothing: events can be lost.
+  function noteStart(frame) {
+    const body = frame.payload;
+    if ((phase === "submitted" || phase === "accepted") && frame.event === "agent" && body?.runId === request.messageId &&
+        body.stream === "lifecycle" && body.data?.phase === "start") gateway.startSeen = true;
+  }
+
   // The gateway trims the text, then runs /new and /reset as a session reset for an operator.admin caller, which this
   // adapter is. U+200B is not whitespace to that trim, so one in front keeps the text an ordinary turn.
   function neutralizeResetCommand(text) {
@@ -216,7 +233,10 @@ const result = early ?? await new Promise((resolve) => {
 
   deadline(10_000, "connect_timeout");
   socket.addEventListener("error", () => fail("socket_error"));
-  socket.addEventListener("close", () => fail("socket_closed"));
+  socket.addEventListener("close", (event) => {
+    gateway.close = { code: event.code, reason: event.reason };
+    fail("socket_closed");
+  });
   socket.addEventListener("message", (event) => {
     try {
       handleMessage(event);
@@ -252,6 +272,7 @@ const result = early ?? await new Promise((resolve) => {
       return;
     }
     if (frame.type === "event") {
+      noteStart(frame);
       if (streaming && phase === "accepted") onStreamEvent(frame);
       return;
     }
@@ -267,6 +288,8 @@ const result = early ?? await new Promise((resolve) => {
         return;
       }
       stamp("helloOk");
+      // A new bootId means a new gateway process, which no longer knows the runs of the old one.
+      gateway.bootId = frame.payload.server?.bootId;
       // Knowledge grants memory only to sessions with a durable chat type, which an `agent` request never records.
       // An operator `sessions.create` gives a new key one and adopts an existing one unchanged. A key that an earlier
       // bare `agent` request created never gains one and may be refused, so any answer sends the turn (that session
@@ -288,6 +311,7 @@ const result = early ?? await new Promise((resolve) => {
     }
     if ((phase !== "submitted" && phase !== "accepted") || frame.id !== agentId) return;
     const payload = frame.payload;
+    if (!frame.ok && frame.error !== undefined) gateway.error = { code: frame.error?.code, message: frame.error?.message };
     if (!frame.ok && payload === undefined) {
       if (phase === "submitted") finish({ kind: "not_admitted", admission: "rejected", code: "agent_rejected" });
       else fail("agent_response_error");
@@ -298,6 +322,7 @@ const result = early ?? await new Promise((resolve) => {
       fail("invalid_agent_response");
       return;
     }
+    for (const key of answerFields) if (payload[key] !== undefined) gateway[key] = payload[key];
     if (!frame.ok && payload.status !== "error" && payload.status !== "timeout") {
       fail("invalid_agent_response");
       return;
