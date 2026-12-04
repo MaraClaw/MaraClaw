@@ -62,6 +62,15 @@ RECORDING_DOCKER = (
     '    cp) cp "$QA_OUTPUT/created" "$3" ;;\n'
     '    info) [ -z "${QA_INFO_FAILS-}" ] || exit 1; printf "%s\\n" "${QA_LOG_DRIVER-}" ;;\n'
     '    version) printf "%s\\n" "${FAKE_DOCKER_API_VERSION:-1.47}" ;;\n'
+    "    ps)\n"
+    '        n=$(( $(cat "$QA_OUTPUT/ps_calls" 2>/dev/null || echo 0) + 1 ))\n'
+    '        printf "%s" "$n" > "$QA_OUTPUT/ps_calls"\n'
+    '        [ "${FAKE_DOCKER_PS_FAILS_AT-}" != "$n" ] || exit 1\n'
+    "        IFS=';' read -r -a entries <<< \"${FAKE_DOCKER_PS_SEQUENCE-};\"\n"
+    '        [ "$n" -le "${#entries[@]}" ] || n=${#entries[@]}\n'
+    "        printf '%s\\n' \"${entries[n-1]}\" | tr ',' '\\n' ;;\n"
+    '    stop) [ -z "${FAKE_DOCKER_STOP_FAILS-}" ] || exit 1 ;;\n'
+    '    rm) [ "$2" != -f ] || [ -z "${FAKE_DOCKER_RM_FAILS-}" ] || exit 1 ;;\n'
     "    network)\n"
     '        name="${!#}"\n'
     '        if [ "$2" = create ]; then [ -z "${FAKE_DOCKER_STATE_DIR-}" ] || : > "$FAKE_DOCKER_STATE_DIR/$name"; exit 0; fi\n'
@@ -80,6 +89,10 @@ def run_launcher(tmp_path: Path) -> Path:
     The engine reports API ``FAKE_DOCKER_API_VERSION`` (default 1.47). ``network inspect NAME`` prints the "subnet gateway"
     part of each ``NAME=subnet gateway`` entry in ``FAKE_DOCKER_IPAM`` (entries separated by ";") and, with
     ``FAKE_DOCKER_STATE_DIR`` set, fails for every network that ``network create`` has not made yet.
+
+    ``ps`` prints the names of ``FAKE_DOCKER_PS_SEQUENCE``: one listing per call, separated by ";", the names of a listing
+    separated by "," (an empty entry is an empty listing) and the last listing repeating. ``FAKE_DOCKER_PS_FAILS_AT=N``
+    makes the Nth ``ps`` fail; ``FAKE_DOCKER_STOP_FAILS`` and ``FAKE_DOCKER_RM_FAILS`` (only for ``rm -f``) make those fail.
     """
     return _launcher_with(tmp_path, RECORDING_DOCKER)
 
@@ -241,7 +254,7 @@ def test_entrypoint_grants_app_user_docker_socket_group() -> None:
     assert "do not chmod the host socket" in source
 
 
-@pytest.mark.parametrize(
+STOP_TIMEOUTS = pytest.mark.parametrize(
     ("contents", "stop_timeout"),
     [
         ("", DEFAULT_STOP_TIMEOUT),
@@ -250,6 +263,9 @@ def test_entrypoint_grants_app_user_docker_socket_group() -> None:
     ],
     ids=["defaults", "settings", "uvicorn override"],
 )
+
+
+@STOP_TIMEOUTS
 def test_run_stop_timeout_covers_uvicorn_window_cleanup_budget_and_margin(
     run_launcher: Path, contents: str, stop_timeout: str
 ) -> None:
@@ -414,7 +430,7 @@ def _trusted_proxies(run: list[str]) -> list[str]:
 
 
 def _containers_touched(launcher: Path) -> list[list[str]]:
-    return [call for call in _calls(launcher) if call[0] in {"ps", "rm", "run"}]
+    return [call for call in _calls(launcher) if call[0] in {"ps", "stop", "rm", "run"}]
 
 
 def _system_tools_without_docker(tmp_path: Path) -> str:
@@ -623,3 +639,173 @@ def test_run_refuses_podman_before_touching_any_container(run_launcher: Path, tm
     assert result.returncode != 0
     assert "podman cannot run the engine" in result.stderr
     assert _calls(run_launcher) == []
+
+
+CONTAINER = "maraclaw-engine"
+
+
+@pytest.fixture
+def replace_launcher(run_launcher: Path) -> Path:
+    """run_launcher whose `sleep` returns at once and records its arguments, one line per call, in ``sleeps``."""
+    sleep = run_launcher.parent / "bin" / "sleep"
+    _ = sleep.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$QA_OUTPUT/sleeps"\n', encoding="utf-8")
+    sleep.chmod(0o755)
+    return run_launcher
+
+
+def _replace(launcher: Path, *listings: str, **env: str) -> subprocess.CompletedProcess[str]:
+    """Start the launcher over the container listings given in call order (see RECORDING_DOCKER)."""
+    return _launch(
+        launcher,
+        "--no-build",
+        **{
+            "DOCKER_NETWORK": "n",
+            "FAKE_DOCKER_IPAM": IPAM,
+            "FAKE_DOCKER_PS_SEQUENCE": ";".join(listings),
+            "ENGINE_REMOVAL_WAIT_SECONDS": "3",
+            **env,
+        },
+    )
+
+
+def _replacement_calls(launcher: Path) -> list[list[str]]:
+    """The calls that list, stop, remove or start the engine container, in order; the CLI helper's own `rm` is left out."""
+    return [call for call in _calls(launcher) if call[0] in {"ps", "stop", "run"} or call[:2] == ["rm", "-f"]]
+
+
+def _verbs(launcher: Path) -> list[str]:
+    return [call[0] for call in _replacement_calls(launcher)]
+
+
+def _sleeps(launcher: Path) -> list[str]:
+    log = launcher.parent / "sleeps"
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+@STOP_TIMEOUTS
+def test_run_stops_the_previous_engine_for_the_stop_timeout_before_removing_it(
+    replace_launcher: Path, contents: str, stop_timeout: str
+) -> None:
+    # Given an engine container from an earlier deploy and an env file that may set the shutdown windows.
+    _ = (replace_launcher.parent / "engine.env").write_text(contents, encoding="utf-8")
+
+    # When the launcher replaces it.
+    result = _replace(replace_launcher, f"other,{CONTAINER}", ENV_FILE="engine.env")
+
+    # Then it lists, stops the old container for as long as the new one's stop timeout, removes it, and only then runs.
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = _replacement_calls(replace_launcher)
+    assert [call[0] for call in calls] == ["ps", "stop", "rm", "run"]
+    assert calls[0] == ["ps", "-a", "--format", "{{.Names}}"]
+    assert calls[1] == ["stop", "-t", stop_timeout, CONTAINER]
+    assert calls[2] == ["rm", "-f", CONTAINER]
+    assert calls[3][calls[3].index("--stop-timeout") + 1] == stop_timeout
+    assert _sleeps(replace_launcher) == []
+
+
+def test_run_replaces_a_container_that_cannot_be_stopped_after_warning(replace_launcher: Path) -> None:
+    # Given an engine container whose stop fails.
+    # When the launcher replaces it.
+    result = _replace(replace_launcher, CONTAINER, FAKE_DOCKER_STOP_FAILS="1")
+
+    # Then it warns on stderr that the drain may not have run, and still removes the container and starts the new one.
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _verbs(replace_launcher) == ["ps", "stop", "rm", "run"]
+    assert [line for line in result.stderr.splitlines() if "WARNING" in line and CONTAINER in line] != []
+
+
+@pytest.mark.parametrize(
+    "listing", ["", "other", f"{CONTAINER}-old,old-{CONTAINER}"], ids=["empty", "other", "names containing it"]
+)
+def test_run_neither_stops_nor_removes_when_no_container_has_the_name(replace_launcher: Path, listing: str) -> None:
+    # Given a first deploy: no container is called maraclaw-engine, even if some name contains it.
+    # When the launcher starts.
+    result = _replace(replace_launcher, listing)
+
+    # Then it stops and removes nothing, says nothing, and starts the container.
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _verbs(replace_launcher) == ["ps", "run"]
+    # The host-disk warning is the one stderr line that depends on the machine running the test.
+    assert [line for line in result.stderr.splitlines() if "free on the host disk" not in line] == []
+    assert _sleeps(replace_launcher) == []
+
+
+def test_run_starts_once_the_name_leaves_the_listing_after_a_failed_removal(replace_launcher: Path) -> None:
+    # Given a --rm container that the daemon is still removing: rm -f fails and the next listing no longer has it.
+    # When the launcher replaces it.
+    result = _replace(replace_launcher, CONTAINER, "", FAKE_DOCKER_RM_FAILS="1")
+
+    # Then it starts the new container without waiting.
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _verbs(replace_launcher) == ["ps", "stop", "rm", "ps", "run"]
+    assert _sleeps(replace_launcher) == []
+
+
+def test_run_waits_while_the_name_is_still_listed_after_a_failed_removal(replace_launcher: Path) -> None:
+    # Given a removal that fails and a name that is still listed once more before it is gone.
+    # When the launcher replaces the container.
+    result = _replace(replace_launcher, CONTAINER, CONTAINER, "", FAKE_DOCKER_RM_FAILS="1")
+
+    # Then it waits one second and looks again before it starts the new container.
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _verbs(replace_launcher) == ["ps", "stop", "rm", "ps", "ps", "run"]
+    assert _sleeps(replace_launcher) == ["1"]
+
+
+@pytest.mark.parametrize(("wait", "sleeps"), [("2", ["1", "1"]), ("0", [])], ids=["two seconds", "no wait"])
+def test_run_refuses_to_start_while_the_name_stays_listed(replace_launcher: Path, wait: str, sleeps: list[str]) -> None:
+    # Given a removal that fails and a name that stays listed.
+    # When the launcher replaces the container with the given bound.
+    result = _replace(replace_launcher, CONTAINER, FAKE_DOCKER_RM_FAILS="1", ENGINE_REMOVAL_WAIT_SECONDS=wait)
+
+    # Then it gives up after one look per second of the bound and never starts the new container.
+    assert result.returncode != 0
+    assert "ENGINE_REMOVAL_WAIT_SECONDS" in result.stderr
+    assert "run" not in _verbs(replace_launcher)
+    assert _sleeps(replace_launcher) == sleeps
+
+
+def test_run_touches_nothing_when_the_first_listing_fails(replace_launcher: Path) -> None:
+    # Given a container engine whose first listing fails, so a first deploy cannot be told from a running engine.
+    # When the launcher starts.
+    result = _replace(replace_launcher, CONTAINER, FAKE_DOCKER_PS_FAILS_AT="1")
+
+    # Then it fails without stopping, removing or starting anything.
+    assert result.returncode != 0
+    assert _verbs(replace_launcher) == ["ps"]
+
+
+def test_run_does_not_start_when_a_listing_fails_while_waiting(replace_launcher: Path) -> None:
+    # Given a removal that fails and a listing that fails while the launcher waits for it.
+    # When the launcher replaces the container.
+    result = _replace(replace_launcher, CONTAINER, FAKE_DOCKER_RM_FAILS="1", FAKE_DOCKER_PS_FAILS_AT="2")
+
+    # Then it fails instead of guessing that the name is gone.
+    assert result.returncode != 0
+    assert _verbs(replace_launcher) == ["ps", "stop", "rm", "ps"]
+
+
+@pytest.mark.parametrize("value", ["soon", "-1", "2.5", "1 2"])
+def test_run_refuses_a_removal_wait_that_is_not_whole_seconds(run_launcher: Path, value: str) -> None:
+    # Given a removal wait that is not a number of seconds.
+    # When the launcher starts.
+    result = _launch(run_launcher, "--no-build", ENGINE_REMOVAL_WAIT_SECONDS=value)
+
+    # Then it fails before calling the container engine at all.
+    assert result.returncode != 0
+    assert "ENGINE_REMOVAL_WAIT_SECONDS" in result.stderr
+    assert _calls(run_launcher) == []
+
+
+@pytest.mark.parametrize("app", ["web-e", "web-a"])
+def test_web_launchers_still_remove_the_previous_container_without_stopping_it(log_launcher: Path, app: str) -> None:
+    # Given a previous web container.
+    name = f"maraclaw-{app}"
+
+    # When the web launcher starts.
+    _ = _docker_run(log_launcher, DOCKER_NETWORK="n", FAKE_DOCKER_IPAM=IPAM, FAKE_DOCKER_PS_SEQUENCE=name)
+
+    # Then it removes the container by force as before and never stops it.
+    calls = _calls(log_launcher)
+    assert ["rm", "-f", name] in calls
+    assert not any(call[0] == "stop" for call in calls)
