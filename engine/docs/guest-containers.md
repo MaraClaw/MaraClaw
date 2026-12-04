@@ -692,6 +692,37 @@ defers the whole batch (the plugin entry waits for retained work) and applies it
 so a busy guest takes the new keys after its turn. The 2026.11.13 rollback image starts with the same generated
 config and passes its config validation.
 
+Four more generated pins keep an agent from spending or scheduling more than a 2 GiB guest can carry. The whole
+generated config validates with no warnings on 2026.12.1 and on the 2026.11.13 rollback image. In OpenClaw's reload
+table `skills` is a no-action row and `tools` and `agents.defaults` are hot rows, so none of the four should restart a
+running gateway; that comes from the table, these four were not run on a live guest.
+
+- `skills.entries` disables the bundled `control-ui` and `create-template` skills: the dashboard is off and
+  create-template needs a person in the Control UI. Both images ship both, so the catalog drops from 70 to 68 skills.
+  The generated entry wins over a guest entry of the same name.
+- `tools.deny` gains `automations`, the guest's cron tool on both images: a job an agent creates keeps firing on its own
+  schedule and its result never reaches engine delivery. This does not stop `exec` from running the `openclaw` CLI,
+  and automations created before the pin keep running.
+- `agents.defaults.subagents` is `maxSpawnDepth 1`, `maxChildrenPerAgent 2`, `maxConcurrent 2` and
+  `runTimeoutSeconds 900` (OpenClaw defaults: depth 5, 5 children, 8 running, no timeout; 900 s is the engine's own run
+  budget, a chat turn gets 840 s). In a lab guest a depth-1 child has no `sessions_spawn`, the third spawn in a session is
+  refused naming `maxChildrenPerAgent`, and the timeout applies to a child that sets none (lab: 20 s ended the child with
+  status `timeout`; 900 s itself was not run to expiry). Swarm collectors (`sessions_spawn` with `collect`) sit outside
+  the per-session cap and every spawn without a `groupId` forms its own group, so eight collectors ran at once with these
+  bounds in place and took an idle guest to 96% of its 2 GiB limit. `tools.swarm` is therefore `false`: the lab refused
+  all eight calls and `agents_wait` left the tool list, so no guest has collector fan-out.
+- `skills.limits.maxSkillsPromptChars` is 32000 (OpenClaw default 18000). Full descriptions for the 68 skills need
+  21,000 to 22,500 characters, so at the default the first request carried shortened descriptions (mean 97 characters
+  against 152, marked `compact format (descriptions shortened)`); at 32000 it lists them in full with about 30% spare.
+  The skills block grows from 7,990 to 11,741 characters in every first request on 2026.12.1. A fit to the measured points
+  (not run beyond 68 skills) puts the default at 17-character descriptions after about 30 more skills and the pin at full
+  descriptions until about 100 skills.
+
+The engine rewrites `tools`, `agents.defaults.subagents` and that one `skills.limits` key on each config write, so a guest
+value there is dropped. These are defaults, not a lock: `agents.entries.<id>.subagents` and
+`agents.entries.<id>.tools.swarm` stay guest-owned, so an agent that edits its own config can override them, and work
+started through `exec` is not governed by any of them.
+
 MCP servers added or removed on a running guest (`agent_mcp_sync`, an atomic replace of `openclaw.json`) also
 hot-apply without a restart. OpenClaw freezes each session's tool definitions at its first request, but MCP tools
 sit behind Tool Search (`tools.toolSearch.exclude` names only the four Knowledge tools), so a session that already
