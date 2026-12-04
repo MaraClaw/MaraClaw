@@ -360,6 +360,34 @@ def test_changing_only_the_guest_env_name_changes_the_fingerprint(
     assert manager._guest_config_fingerprint(primary=row, fallback=None) != current
 
 
+def test_a_key_the_guest_receives_from_the_fallback_is_not_sent_to_the_primary_proxy(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    proxied = replace(model("grok-4.8", "grok", "proxy-issued-key"), base_url="https://proxy.example/v1")
+    console = model("grok-4.8", "xai", "xai-console-key-0123456789")
+
+    config = generated(manager, proxied, console)
+
+    assert "models" not in config
+    assert json_object_from(json_object_from(config["env"])["vars"])["XAI_API_KEY"] == "xai-console-key-0123456789"
+
+
+def test_two_spellings_of_one_provider_never_share_a_key_across_endpoints(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    first = replace(model("a", "openai-response", "sk-one"), base_url="https://one.example/v1")
+    second = replace(model("b", "openai_response", "sk-two"), base_url="https://two.example/v1")
+
+    config = generated(manager, first, second)
+
+    providers = json_object_from(json_object_from(config["models"])["providers"])
+    assert set(providers) == {"openai-response"}
+    assert json_object_from(providers["openai-response"])["baseUrl"] == "https://one.example/v1"
+    assert json_object_from(json_object_from(config["env"])["vars"])["OPENAI_RESPONSE_API_KEY"] == "sk-one"
+
+
 def test_a_subscription_row_gets_no_endpoint(manager: AgentManager) -> None:
     subscription = replace(
         model("gpt-6.2-sol", "openai", ""), auth_kind="chatgpt_subscription", base_url="https://x.example"

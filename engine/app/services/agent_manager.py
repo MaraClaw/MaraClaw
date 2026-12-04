@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import tempfile
 import uuid
+from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -327,8 +328,11 @@ class AgentManager:
             block["fallbacks"] = [fallback_ref]
         return block
 
-    def _collect_provider_env(self, *models: LLMModelRecord | None) -> JsonObject:
-        env: JsonObject = {}
+    def _provider_keys(
+        self, *models: LLMModelRecord | None, warn: bool = True
+    ) -> dict[str, tuple[LLMModelRecord, str]]:
+        """Guest env var name -> the row and key the guest receives under it: the first usable row per name."""
+        keys: dict[str, tuple[LLMModelRecord, str]] = {}
         for row in models:
             if row is None:
                 continue
@@ -336,7 +340,7 @@ class AgentManager:
             if not provider:
                 continue
             key_name = guest_provider_env_key(provider)
-            if not key_name or key_name in env or not getattr(row, "api_key_encrypted", None):
+            if not key_name or key_name in keys or not getattr(row, "api_key_encrypted", None):
                 continue
             if is_grok_subscription(row) or is_chatgpt_subscription(row):
                 continue
@@ -344,20 +348,24 @@ class AgentManager:
             if not secret:
                 continue
             if guest_provider_id(provider) == "xai" and not looks_like_xai_console_key(secret):
-                logger.warning(
-                    "[OpenClaw] skipping {} env for {}; value is not an xAI console key",
-                    key_name,
-                    getattr(row, "label", None) or getattr(row, "id", provider),
-                )
+                if warn:
+                    logger.warning(
+                        "[OpenClaw] skipping {} env for {}; value is not an xAI console key",
+                        key_name,
+                        getattr(row, "label", None) or getattr(row, "id", provider),
+                    )
                 continue
-            env[key_name] = secret
-        return env
+            keys[key_name] = (row, secret)
+        return keys
 
     @staticmethod
-    def _guest_endpoints(*models: LLMModelRecord | None) -> GuestEndpoints:
+    def _guest_endpoints(
+        *models: LLMModelRecord | None, keys: Mapping[str, tuple[LLMModelRecord, str]]
+    ) -> GuestEndpoints:
         """Endpoints of the rows the guest can use; a subscription row has no pool endpoint."""
         return resolve_guest_endpoints(
-            *(row for row in models if not (is_grok_subscription(row) or is_chatgpt_subscription(row)))
+            *(row for row in models if not (is_grok_subscription(row) or is_chatgpt_subscription(row))),
+            key_rows=[row for row, _ in keys.values()],
         )
 
     def _atomic_write_json(self, path: Path, data: JsonObject) -> bool:
@@ -470,7 +478,8 @@ class AgentManager:
             )
             digest = hashlib.sha256(secret.encode()).hexdigest()[:16] if secret.strip("|") else ""
             parts.append(f"{ref}:{kind}:{expires}:{digest}")
-        endpoints = self._guest_endpoints(primary, fallback).endpoints
+        keys = self._provider_keys(primary, fallback, warn=False)
+        endpoints = self._guest_endpoints(primary, fallback, keys=keys).endpoints
         parts.append(hashlib.sha256(repr(endpoints).encode()).hexdigest()[:16] if endpoints else "")
         parts.extend(
             str(value)
@@ -593,13 +602,15 @@ class AgentManager:
             gateway_token = ensure_gateway_token(agent_dir) if agent_dir.exists() else secrets.token_urlsafe(24)
         config.update(gateway_config_block(gateway_token, self._resources_profile(agent.id)))
 
-        env = self._collect_provider_env(model, fallback)
+        keys = self._provider_keys(model, fallback)
+        env: JsonObject = {name: secret for name, (_, secret) in keys.items()}
         env["MARACLAW_API_BASE"] = guest_engine_base_url()
         config["env"] = {"vars": env}
-        endpoints = self._guest_endpoints(model, fallback)
+        endpoints = self._guest_endpoints(model, fallback, keys=keys)
         for provider_id in endpoints.conflicts:
             logger.warning(
-                "[OpenClaw] pool rows for {} disagree on the endpoint; the first row's endpoint is used", provider_id
+                "[OpenClaw] pool rows for {} disagree on the endpoint; the key-supplying row's endpoint is used",
+                provider_id,
             )
         providers = endpoints.providers(env)
         if providers:

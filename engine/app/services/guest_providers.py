@@ -1,7 +1,7 @@
 """Pool rows as OpenClaw provider ids, env names and ``models.providers`` entries."""
 
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 
 from app.core.json_types import JsonObject, json_object_from
@@ -48,7 +48,10 @@ def guest_provider_env_key(provider: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class GuestEndpoint:
-    """One guest provider id whose pool row points somewhere other than the OpenClaw default."""
+    """One guest provider id whose pool row points somewhere other than the OpenClaw default.
+
+    ``keyed`` is true when the owning row's own key is the one the guest receives under ``env_key``.
+    """
 
     provider_id: str
     base_url: str
@@ -78,25 +81,32 @@ class GuestEndpoints:
         return {endpoint.provider_id: json_object_from(endpoint.entry(env)) for endpoint in self.endpoints}
 
 
-def resolve_guest_endpoints(*rows: LLMModelRecord | None) -> GuestEndpoints:
-    """Endpoints of the rows that use the guest, one per guest provider id.
+def resolve_guest_endpoints(*rows: LLMModelRecord | None, key_rows: Collection[LLMModelRecord]) -> GuestEndpoints:
+    """Endpoints of the rows that use the guest, one per guest key variable.
 
-    The row that supplies the provider's API key owns the endpoint, so a key never travels to another row's URL.
-    Rows of the same provider id that disagree on the endpoint keep today's behaviour and are reported as conflicts.
+    ``key_rows`` are the rows whose key the guest receives. The one of a variable owns that variable's endpoint, so a
+    key never travels to another row's URL, whichever row comes first and whichever key was skipped. Rows of the same
+    variable that disagree with the owner (another endpoint, or another spelling of the provider id) get no entry
+    and are reported as conflicts, which keeps today's behaviour for them.
     """
-    by_provider: dict[str, list[LLMModelRecord]] = {}
+    by_variable: dict[str, list[LLMModelRecord]] = {}
     for row in rows:
-        provider_id = guest_provider_id(row.provider) if row is not None else ""
-        if row is not None and provider_id:
-            by_provider.setdefault(provider_id, []).append(row)
+        if row is not None and guest_provider_id(row.provider):
+            by_variable.setdefault(guest_provider_env_key(row.provider), []).append(row)
     endpoints: list[GuestEndpoint] = []
     conflicts: list[str] = []
-    for provider_id, group in by_provider.items():
-        owner = next((row for row in group if row.api_key_encrypted), group[0])
-        agreeing = [row for row in group if _effective_base_url(row) == _effective_base_url(owner)]
+    for group in by_variable.values():
+        supplier = next((row for row in group if any(row is key_row for key_row in key_rows)), None)
+        owner = supplier or next((row for row in group if row.api_key_encrypted), group[0])
+        provider_id = guest_provider_id(owner.provider)
+        agreeing = [
+            row
+            for row in group
+            if guest_provider_id(row.provider) == provider_id and _effective_base_url(row) == _effective_base_url(owner)
+        ]
         if len(agreeing) != len(group):
             conflicts.append(provider_id)
-        endpoint = _endpoint(provider_id, owner, agreeing)
+        endpoint = _endpoint(provider_id, owner, agreeing, keyed=supplier is not None)
         if endpoint is not None:
             endpoints.append(endpoint)
     return GuestEndpoints(tuple(endpoints), tuple(conflicts))
@@ -111,7 +121,9 @@ def _effective_base_url(row: LLMModelRecord) -> str:
     return _normalize_url(row.base_url) or (_normalize_url(spec.default_base_url) if spec is not None else "")
 
 
-def _endpoint(provider_id: str, owner: LLMModelRecord, rows: list[LLMModelRecord]) -> GuestEndpoint | None:
+def _endpoint(
+    provider_id: str, owner: LLMModelRecord, rows: list[LLMModelRecord], *, keyed: bool
+) -> GuestEndpoint | None:
     spec = get_provider_spec(owner.provider)
     if spec is None or spec.provider in _NO_ENTRY_PROVIDERS or spec.protocol not in _API_BY_PROTOCOL:
         return None
@@ -128,7 +140,7 @@ def _endpoint(provider_id: str, owner: LLMModelRecord, rows: list[LLMModelRecord
         base_url,
         _API_BY_PROTOCOL[spec.protocol],
         guest_provider_env_key(owner.provider),
-        bool(owner.api_key_encrypted),
+        keyed,
         _models(rows),
     )
 

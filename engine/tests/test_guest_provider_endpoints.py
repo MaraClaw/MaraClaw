@@ -1,7 +1,7 @@
 """Pool rows become OpenClaw ``models.providers`` entries only where the endpoint leaves the guest default."""
 
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from uuid import uuid4
 
 import pytest
@@ -52,9 +52,22 @@ def model_ids(entry: OpenClawProviderEntry) -> list[str]:
     return [model["id"] for model in entry.get("models", [])]
 
 
+def key_suppliers(*rows: LLMModelRecord | None) -> tuple[LLMModelRecord, ...]:
+    """The rows whose key the guest receives: the first keyed row of each variable."""
+    first: dict[str, LLMModelRecord] = {}
+    for candidate in rows:
+        if candidate is not None and candidate.api_key_encrypted:
+            first.setdefault(guest_provider_env_key(candidate.provider), candidate)
+    return tuple(first.values())
+
+
+def resolve(*rows: LLMModelRecord | None, key_rows: Collection[LLMModelRecord] | None = None) -> GuestEndpoints:
+    return resolve_guest_endpoints(*rows, key_rows=key_suppliers(*rows) if key_rows is None else key_rows)
+
+
 def providers(*rows: LLMModelRecord | None) -> dict[str, OpenClawProviderEntry]:
     env: JsonObject = {guest_provider_env_key(r.provider): "secret" for r in rows if r is not None}
-    return entries(resolve_guest_endpoints(*rows), env)
+    return entries(resolve(*rows), env)
 
 
 @pytest.mark.parametrize(
@@ -109,7 +122,7 @@ def test_providers_the_guest_cannot_reach_through_an_openai_compatible_entry_get
     ],
 )
 def test_a_provider_without_a_bundled_id_gets_a_full_entry(provider: str, env_key: str) -> None:
-    result = entries(resolve_guest_endpoints(row(provider, base_url="https://llm.example/v1/")), {env_key: "secret"})
+    result = entries(resolve(row(provider, base_url="https://llm.example/v1/")), {env_key: "secret"})
 
     assert result == {
         provider: {
@@ -141,7 +154,7 @@ def test_a_provider_with_no_default_and_no_base_url_gets_no_entry() -> None:
 
 
 def test_a_responses_provider_gets_the_responses_api() -> None:
-    result = entries(resolve_guest_endpoints(row("openai-response", base_url="https://llm.example/v1")))
+    result = entries(resolve(row("openai-response", base_url="https://llm.example/v1")))
 
     assert result["openai-response"] == {
         "baseUrl": "https://llm.example/v1",
@@ -151,7 +164,7 @@ def test_a_responses_provider_gets_the_responses_api() -> None:
 
 
 def test_a_keyed_responses_row_references_its_underscore_env_name() -> None:
-    endpoints = resolve_guest_endpoints(row("openai-response", base_url="https://llm.example/v1"))
+    endpoints = resolve(row("openai-response", base_url="https://llm.example/v1"))
 
     result = entries(endpoints, {"OPENAI_RESPONSE_API_KEY": "secret"})
 
@@ -160,7 +173,7 @@ def test_a_keyed_responses_row_references_its_underscore_env_name() -> None:
 
 
 def test_an_env_name_the_guest_cannot_resolve_is_never_referenced() -> None:
-    endpoints = resolve_guest_endpoints(row("z.ai", base_url="https://llm.example/v1"))
+    endpoints = resolve(row("z.ai", base_url="https://llm.example/v1"))
 
     result = entries(endpoints, {"Z.AI_API_KEY": "secret"})
 
@@ -204,7 +217,7 @@ def test_a_keyless_row_gets_no_api_key_reference() -> None:
 
 
 def test_a_key_the_guest_does_not_receive_is_never_referenced() -> None:
-    result = entries(resolve_guest_endpoints(row("custom", base_url="https://llm.example/v1")))
+    result = entries(resolve(row("custom", base_url="https://llm.example/v1")))
 
     assert "apiKey" not in result["custom"]
 
@@ -236,7 +249,7 @@ def test_primary_and_fallback_on_one_endpoint_share_one_entry() -> None:
     primary = row("custom", "a", base_url="https://llm.example/v1/")
     fallback = row("custom", "b", base_url="https://llm.example/v1")
 
-    endpoints = resolve_guest_endpoints(primary, fallback)
+    endpoints = resolve(primary, fallback)
 
     assert endpoints.conflicts == ()
     assert model_ids(entries(endpoints)["custom"]) == ["a", "b"]
@@ -246,7 +259,7 @@ def test_rows_of_one_provider_on_different_endpoints_keep_the_first_and_report_t
     primary = row("custom", "a", base_url="https://one.example/v1")
     fallback = row("custom", "b", base_url="https://two.example/v1")
 
-    endpoints = resolve_guest_endpoints(primary, fallback)
+    endpoints = resolve(primary, fallback)
 
     assert endpoints.conflicts == ("custom",)
     result = entries(endpoints)
@@ -258,7 +271,7 @@ def test_a_fallback_moved_off_the_default_does_not_redirect_a_primary_on_it() ->
     primary = row("openai")
     fallback = row("openai", "gpt-other", base_url="https://llm.example/v1")
 
-    endpoints = resolve_guest_endpoints(primary, fallback)
+    endpoints = resolve(primary, fallback)
 
     assert entries(endpoints) == {}
     assert endpoints.conflicts == ("openai",)
@@ -268,7 +281,7 @@ def test_the_row_that_supplies_the_key_owns_the_endpoint() -> None:
     keyless = row("custom", "a", key="", base_url="https://one.example/v1")
     keyed = row("custom", "b", base_url="https://two.example/v1")
 
-    endpoints = resolve_guest_endpoints(keyless, keyed)
+    endpoints = resolve(keyless, keyed)
 
     assert entries(endpoints, {"CUSTOM_API_KEY": "secret"})["custom"]["baseUrl"] == "https://two.example/v1"
     assert endpoints.conflicts == ("custom",)
@@ -280,3 +293,43 @@ def test_two_providers_each_get_their_own_entry() -> None:
     )
 
     assert set(result) == {"openai", "deepseek"}
+
+
+def test_a_key_the_guest_receives_from_another_row_never_goes_to_the_first_rows_endpoint() -> None:
+    skipped = row("grok", "a", base_url="https://proxy.example/v1")
+    received = row("xai", "b")
+
+    endpoints = resolve(skipped, received, key_rows=(received,))
+
+    assert entries(endpoints) == {}
+    assert endpoints.conflicts == ("xai",)
+
+
+def test_the_row_whose_key_the_guest_receives_owns_its_endpoint_even_when_it_is_not_the_first_keyed_row() -> None:
+    skipped = row("grok", "a")
+    received = row("xai", "b", base_url="https://two.example/v1")
+
+    endpoints = resolve(skipped, received, key_rows=(received,))
+
+    assert entries(endpoints) == {"xai": {"baseUrl": "https://two.example/v1"}}
+    assert endpoints.conflicts == ("xai",)
+
+
+def test_two_spellings_of_one_key_variable_get_one_entry_for_the_row_that_supplies_the_key() -> None:
+    first = row("openai-response", "a", base_url="https://one.example/v1")
+    second = row("openai_response", "b", base_url="https://two.example/v1")
+
+    endpoints = resolve(first, second, key_rows=(first,))
+
+    result = entries(endpoints, {"OPENAI_RESPONSE_API_KEY": "secret"})
+    assert set(result) == {"openai-response"}
+    assert result["openai-response"].get("baseUrl") == "https://one.example/v1"
+    assert result["openai-response"].get("apiKey") == "${OPENAI_RESPONSE_API_KEY}"
+    assert model_ids(result["openai-response"]) == ["a"]
+    assert endpoints.conflicts == ("openai-response",)
+
+
+def test_a_key_the_guest_does_not_receive_is_not_referenced_even_when_its_variable_is_set() -> None:
+    endpoints = resolve(row("custom", base_url="https://llm.example/v1"), key_rows=())
+
+    assert "apiKey" not in entries(endpoints, {"CUSTOM_API_KEY": "secret"})["custom"]
