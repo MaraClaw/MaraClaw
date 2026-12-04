@@ -45,10 +45,13 @@ per-agent lock itself after the request released it, and the shutdown drain stop
 operation: clients follow the start state of the [lifecycle](#recorded-lifecycle-state) read
 (`GET /api/agents/{id}/lifecycle`, managers only), which also reports a failure. Measured with the engine as a host
 process (uvicorn 0.55.0) and the 2026.12.1 guest image: the POST answered in 0.026 to 0.039 s and `running` was
-published about 10 s later. Only `POST .../start-new-container` still returns after the readiness check, so only it
-can wait up to 240 s on top of preparation. The web clients give up after 90 s and their Caddy proxy after 120 s
-(upstream read timeout); a client that gives up earlier does not stop that start, which keeps running on the
-server.
+published about 10 s later. `POST .../start-new-container` is asynchronous too: it answers **202** with the
+`AgentOut` as it was once its tracked background task holds the per-agent lock, has passed the refusals and
+has begun, or joined, the start operation. The route waits at most 10 s for that (`HANDSHAKE_WAIT_SECONDS`) and otherwise answers 503
+`guest_start_unavailable`; a task that has not reached the begin step by then begins nothing, and one already
+inside it goes on without the request. The snapshot, the pin clear and the start run in that task, so no request
+waits for readiness and the web clients' 90 s and Caddy's 120 s limits no longer bound any start route; a client
+that gives up earlier does not stop the start, which keeps running on the server.
 
 New and replacement guests bind the existing host agent directory at
 `/home/node/custom-state`, with `OPENCLAW_STATE_DIR` pointing there and
@@ -204,7 +207,7 @@ Guests created before this change keep Docker's 10 s default for stops the engin
 does not send.
 
 Guest start, stop, admission, the image check, readiness, the metrics container
-status and every background Docker sweep (start reconciler, container recovery,
+status and every background Docker sweep (start reconciler,
 deletion and transfer cleanup, orphan sweep, resource-pressure and workspace-quota
 sampling, the admin runtime and tier-change observations) run their Docker CLI calls
 on the guest Docker lane
@@ -213,12 +216,15 @@ threads (default 16) per event loop, apart from the thread pool the rest of the 
 borrows, so a stalled daemon delays only guest Docker work. Each call holds one thread
 until it returns, and readiness holds one only while a probe attempt runs, never
 while it waits for the next attempt. Calls beyond the threads queue, interactive
-work (user start and stop) ahead of background work, and each priority queues at most
+work (user start and stop, the recovery's checks before its 202) ahead of background
+work, and each priority queues at most
 `DOCKER_LANE_QUEUE_LIMIT` calls (default 256). A call arriving at a full queue gets
-`DockerBusyError`: an HTTP route that waits for the lane (`/stop`, `/start-new-container`)
+`DockerBusyError`: an HTTP route that waits for the lane (`/stop`, and the guest and image
+checks `/start-new-container` makes at interactive priority before it answers 202)
 answers 503 with `Retry-After`, a start refused this way stays pending and is retried by
 the start reconciler under the `capacity_exceeded` code (a requested `/start` runs in the
-background and answers no error), a stop refused this way changes nothing and can be
+background and answers no error; a recovery start refused after its 202 is recorded the
+same way), a stop refused this way changes nothing and can be
 retried, and a background loop skips that pass. A caller cancelled while queued leaves without
 running its call. When the waiting start is cancelled, or its operation is stopped while a probe runs (checked
 every 2 seconds during the probe as well as before it), ordinary readiness returns
@@ -916,8 +922,9 @@ Authenticated callers with agent management access use
 start is accepted (see [Ownership And Replacement](#ownership-and-replacement)), so it
 refuses only what needs no Docker work and records every later failure on the start
 operation instead of answering it. The recovery endpoint
-[`/start-new-container`](#lost-guest-recovery) runs its start inside the request and keeps
-the HTTP failures:
+[`/start-new-container`](#lost-guest-recovery) refuses synchronously only what its task finds before it
+begins the start operation (the refusals below and the inspection row) and, like `/start`, records every
+later failure on the operation instead of answering it:
 
 | Failure | HTTP outcome and retained state |
 |---|---|
@@ -928,11 +935,15 @@ the HTTP failures:
 | Second `/start` while a start holds the lock | Its 1 s lock wait times out: 202 with the same pending operation when that operation has `next_retry_at` set, else 409 `agent_workspace_busy` (a parked operation, or another lock holder such as a stop) |
 | Preparation, admission, ownership, readiness or publication failure of `/start` | No HTTP outcome, the 202 is already sent: recorded on the operation as `last_failure_code`, with the same retry schedule and parking as a reconciler start (the route task and the reconciler share one exception ladder, `run_start_operation`) |
 | Stop pressed while a `/start` runs | The stop's cancel commits, then it answers 409 `agent_workspace_busy` while the start holds the lock; the start ends at its next checkpoint (cancelled, candidate stopped, `cleanup_complete`) with no failure code and no retry |
-| Stop pressed while `/start-new-container` runs (or a later start replaced its operation) | That request answers 409 `guest_start_cancelled`; a candidate it created is stopped; no failure code, no retry |
-| Agent stops qualifying mid-start (expiry, disable, transfer) | `/start-new-container` answers 409 `guest_start_ineligible`, `/start` has no HTTP outcome; either way the operation is cancelled and a candidate it created is stopped; no failure code, no retry |
-| `/start-new-container`: preparation, ownership or readiness refusal | 502 `guest_start_failed`; no automatic replacement of an existing guest; committed start intent remains recoverable |
-| `/start-new-container`: start cannot publish its result while its operation is still active | 502 `guest_start_failed`; worker recovery resolves pending intent against current eligibility |
-| Engine drains during `/start-new-container` | 503 `guest_start_deferred`; the attempt is refunded and the reconciler resumes the start |
+| Stop pressed while a `/start-new-container` task runs | As for `/start`: the stop's cancel commits, then it answers 409 `agent_workspace_busy` while the task holds the lock; the task ends at its next checkpoint with no failure code and no retry. Before the pin clear it drops the snapshot it took, if any, and leaves the pin; after the pin clear it rolls back: removes the writer, restores the snapshot, re-pins (committed), then drops the discarded state |
+| Agent stops qualifying mid-start (expiry, disable, transfer) | Neither start route has an HTTP outcome (both answered 202); the operation is cancelled and a candidate it created is stopped; no failure code, no retry; a recovery that had cleared the pin rolls back as for a stop |
+| `/start-new-container`: guest or image inspection, or ownership refusal, before the answer | 502 `guest_start_failed`; nothing begun, no snapshot, the pin untouched |
+| `/start-new-container`: preparation, admission, ownership, readiness or publication failure of the start itself | No HTTP outcome, the 202 is already sent: recorded as `last_failure_code` like a `/start` failure, with the same retry schedule and parking. The recovery goes forward only: the guest, the cleared pin and the snapshot stay and nothing is restored or re-pinned; the next click (guest present, no pin, snapshot present) is a plain start on the same operation, and a published start drops the snapshot |
+| `/start-new-container`: start cannot publish its result while its operation is still active | No HTTP outcome: `publication_failed` is recorded and the reconciler retries on its schedule and resolves the pending intent against current eligibility |
+| Engine drains during a `/start-new-container` task | No HTTP outcome; no attempt is spent (one already reserved is refunded) and nothing is restored. After the pin clear the guest, the cleared pin and the snapshot stay and the next process's reconciler resumes the start; before it the original pin stays, with the snapshot if it was already taken, and the operation waits for the next click, because the reconciler's plain start meets the stale pin |
+| `/start-new-container` the drain could not schedule, or whose task did not begin the operation within 10 s | 503 `guest_start_unavailable` (it replaces `guest_start_deferred`, which no longer exists); a task that had not reached the begin step begins nothing, and one already inside it goes on without the request |
+| `/start-new-container`: the snapshot cannot be taken after the answer (no space, directory not measurable in time) | Recorded as `configuration_failed`, so the operation parks (`next_retry_at` null); the pin is untouched and the staging directory is removed |
+| `/start-new-container` pressed while its task holds the lock | 202 with the same pending operation when it has `next_retry_at` set (no second execution), else 409 `agent_workspace_busy` |
 | Manager stop returns `False` | 502 `guest_stop_failed`; `stopped` intent is persisted with the reference retained for the existing worker retry |
 
 Start intent is committed independently in `agent_start_operations` before Docker
@@ -996,8 +1007,10 @@ is recorded whatever ended the start (a readiness poll, closed Docker capacity).
 refunds the attempt (`attempts` less one, never below zero), sets `next_retry_at` to now and
 leaves the guest as it is; the log says `Pending guest start for agent <id> yielded to the
 next process`. The next process resumes the operation on its first reconciler pass and adopts
-the running guest. A requested `/start` is a route background task that the shutdown drains
-first; `/start-new-container` answers 503 `guest_start_deferred`. `Runtime.start` reopens the
+the running guest. A requested `/start` or `/start-new-container` is a route background task that the shutdown drains
+first (the recovery's task yields at its next checkpoint like a start's). A `/start-new-container`
+the shutdown refused to schedule answers 503 `guest_start_unavailable`; `guest_start_deferred` no
+longer exists. `Runtime.start` reopens the
 flag. The engine container's stop timeout (115 s by default) is unchanged, and
 `start-from-docker.sh` stops a previous engine container with `docker stop -t` of that same value
 before it removes it, so a redeploy delivers SIGTERM and the yield can run. Measured with the
@@ -1024,6 +1037,19 @@ trigger in 15 live runs and is covered by fake-docker tests only. A graceful SIG
 signal 15 (143 as a container exit code) because uvicorn re-raises the captured signal; it is not
 a crash. Engine logs need `PYTHONUNBUFFERED=1` (the image sets it): a process started without it
 loses its buffered log on any signal exit.
+
+`/start-new-container` was measured the same way, with a 1.25 GiB agent directory whose snapshot copy takes
+18.5 s. SIGTERM while the recovery's start waits for readiness (guest paused) exits 2.05 s after the signal
+with the operation pending, its attempt refunded, the pin cleared and the snapshot kept; the next process
+resumes it. SIGTERM late in the copy (at 90 % of it) exits after 1.8 s: the copy finishes inside the drain
+and the start yields at the checkpoint after it, leaving the committed snapshot, the original pin and a
+pending operation that was never reserved. SIGTERM early in the copy (about 2 s in) exits after 10.9 s: the
+copy runs in a thread that cannot be interrupted, the background-task drain gives up on it after 6 s
+(`Background task drain timed out; cancelling 1 owned tasks`) and the shutdown abandons the task at its
+deadline, about 11 s after the signal; only the partial `.tmp` staging remains, with the original pin and a
+pending operation that was never reserved, and the next recovery's leftover drop removes the staging. A
+SIGKILL at the points measured leaves the states of the crash-point table under
+[lost-guest recovery](#lost-guest-recovery).
 
 Stop cancels start intent and commits its runtime outcome inside the per-agent
 flock before returning a manager-result failure. A 502 does not roll back that
@@ -1067,9 +1093,9 @@ next checkpoint; publication still checks the operation under its row lock.
 
 A cancelled or replaced operation ends the start, and so does an agent that stopped
 qualifying (expiry, deactivation, transfer), also when publication is refused for either
-reason. `/start-new-container` answers 409 `guest_start_cancelled` or 409
-`guest_start_ineligible` and restores its image pin and snapshot as for any failed start; a
-requested `/start` already answered 202, so it ends silently. No container is created after
+reason. A requested `/start` or `/start-new-container` already answered 202, so it ends silently. A recovery that had
+cleared the pin then removes its writer, restores the snapshot, re-pins and drops the discarded state; one
+that had not drops its own snapshot and leaves the pin. No container is created after
 the stop is seen. A candidate the start created is stopped, and cancelled-start cleanup
 stops only the exactly owned candidate. Nothing is recorded as a failure and nothing is
 retried; `run_start_operation` logs the outcome at info level. The stop then takes the
@@ -1438,16 +1464,22 @@ a loss cleared by a published start and later detected again, alerts again.
 ([service](../app/services/agent_container_recovery.py)) has the same
 authorization as `/start` (`manage`, else 403; incomplete setup 409) and runs in
 the same exclusive per-agent section, so the start reconciler defers. It refuses
-with 409 `guest_container_present` while any owned guest exists (use Start) and
+with 409 `guest_container_present` while an owned guest exists that is not what a recovery that failed
+forward leaves behind (below; otherwise use Start) and
 409 `guest_image_unavailable` when neither a usable pin nor the configured image
-is present. An inspection or snapshot failure is 502 `guest_start_failed`.
-Otherwise it takes over the pending start operation like `/start`, but it stays
-synchronous: it runs the start inside the request and answers 200 `AgentOut` with the
-published agent, or one of the HTTP failure codes of the
-[failure table](#ports-and-durable-failures), plus 503 `guest_start_deferred` when the
-engine drains during it (the attempt is refunded and the reconciler resumes the start).
-The 90 s browser and 120 s Caddy limits against the 240 s readiness bound remain for
-this endpoint only. Without Docker it follows `/start`'s `idle` path.
+is present. An inspection or ownership failure is 502 `guest_start_failed`; the other refusals are 409
+`guest_setup_incomplete`, `guest_start_ineligible` and `openclaw_update_in_progress`, and all of them
+answer before anything is begun.
+Otherwise it begins, or joins, the start operation like `/start` and answers **202** with the
+`AgentOut` as it was before the start. A tracked background task that holds the per-agent lock the whole
+time runs the rest (snapshot and pin clear when the pin is stale, then the start). Its failures are
+recorded on the operation (`lifecycle.start.last_failure_code`), never answered; see the
+[failure table](#ports-and-durable-failures). A guest that is present with no pin and a complete
+recovery snapshot, which an earlier recovery that failed forward leaves behind, makes the click a plain
+start (no snapshot, no pin change, never a rollback); any other present guest is still 409
+`guest_container_present`. Pressed while the task holds the lock, it answers 202 for a scheduled pending
+start (no second execution) and 409 `agent_workspace_busy` otherwise. Without Docker it follows
+`/start`'s `idle` path.
 
 **What carries over:** everything durable lives in the host agent directory
 mounted at `/home/node/custom-state`: OpenClaw transcripts (the session key comes
@@ -1462,15 +1494,22 @@ executing when the old gateway died is recorded as an error ("job interrupted by
 gateway restart") and not retried.
 
 **Snapshot:** when the agent is pinned to a vanished image and the configured
-image differs, the new guest may migrate state one way. The endpoint first commits
+image differs, the new guest may migrate state one way. Its task first commits
 a copy of the agent directory under `_upgrade_snapshots/<id>` (a fixed id per agent,
 distinct from upgrade run ids), clears the pin with a compare-and-set and starts on
-the configured image. Success drops the snapshot. Failure removes owned guests the
-attempt left, restores the snapshot and re-pins the old image only if the pin is
-still empty. If that removal fails, the snapshot is kept rather than restored under
-a live guest, and the next published start drops it. A host disk short of its
+the configured image. A published start drops the snapshot (`guest_published`; the recovery adds
+no second cleanup). The recovery is forward-only: a recorded failure, a yield to shutdown or a
+cancellation leaves the guest, the pin and the snapshot as they are at that moment, and the operation
+retries from there. Only a Stop (or the agent ceasing to qualify) that the task sees after it cleared the
+pin rolls back: it removes the writer, restores the snapshot, re-pins the old image (committed) only if
+the pin is still empty, then drops the discarded state, in that order, and it stops at the first step that
+fails (the snapshot is kept and the pin stays empty, since restoring under a live guest would split its
+state). A Stop seen before the pin clear drops the attempt's own snapshot and leaves the pin. Limits: the
+original pin lives only in the task, so a process that dies between the pin clear and the publication
+cannot put it back, and a later Stop is not a guaranteed rollback. A host disk short of its
 [headroom](agent-state-snapshots.md#host-disk-headroom) fails the snapshot before anything
-is written: the endpoint answers 502 `guest_start_failed` and the pin stays.
+is written: after the 202 that is recorded as `configuration_failed`, the operation parks and the pin
+stays.
 
 **Running observation:** native dispatch clears only a `container_stopped` loss
 when the owned guest is observed running. The delete checks the reason in the
@@ -1484,3 +1523,37 @@ Other processes keep their own backoff (up to 30 s) and catch up through the
 one-second dispatch reconciler, about 31 s in the worst case. OpenClaw cron runs
 that fell due while the guest was gone are not replayed by the engine; the jobs
 themselves persist, and any catch-up is up to OpenClaw's own scheduler.
+
+**Measured recovery:** with the engine as a host process and a 1.25 GiB agent directory (80,000 files), the
+snapshot copy takes 18.5 s inside the task (9.5 s as a bare directory copy), the start that follows takes 24 s
+to publication, and a click publishes a running guest on the configured image about 42 s later.
+`POST .../start-new-container` answers 202 in 0.05 to 0.15 s throughout: its task holds the per-agent lock,
+passes the refusals and begins or joins the start operation, and the request waits for nothing after that.
+`GET .../lifecycle` shows `start.state` `pending` from the first poll after the answer until the publish, then
+`succeeded`; at that point the pin is NULL, the loss is cleared and the snapshot is dropped. A Stop pressed
+during the copy answers 409 `agent_workspace_busy` after its 1 s lock wait with the operation already
+cancelled; the task ends at its next checkpoint after the copy, drops its own snapshot, leaves the original pin
+and starts nothing.
+
+**Crash points:** a process killed at one of the points below leaves the state shown. Every row keeps the rule
+that whenever the pin is NULL and the recovery is unpublished, the pre-recovery state is in the committed
+snapshot or in the agent directory.
+
+| The process dies | Pin | Snapshot | Agent directory | Operation | What happens next |
+|---|---|---|---|---|---|
+| Before the operation is begun | original (stale) | none | untouched | none | A click starts afresh |
+| After begin, before the snapshot | original | none | untouched | pending, due, 0 attempts | The reconciler's plain start fails with `runtime_failed` against the stale pin and keeps failing; a click joins the same operation and takes the unpin path |
+| During the copy | original | only the `.tmp` staging | untouched | pending | A click removes the staging, takes a fresh snapshot and recovers |
+| After the snapshot, before the pin clear | original | complete | untouched | pending | A click drops that snapshot, takes a fresh one and recovers; the reconciler's plain start fails as in the second row |
+| After the pin clear, before or while the guest is created | NULL | complete | the pre-recovery state (the candidate writes to it once it runs) | pending, 0 attempts (1 once the guest is created) | The next process's reconciler starts on the configured image, publishes, clears the loss and drops the snapshot |
+| Rollback killed after the writer removal | NULL | complete | the candidate's state | cancelled | A plain Start publishes forward on the configured image and the publish drops the snapshot |
+| Rollback killed after the restore, before the re-pin | NULL | none | the restored pre-recovery state | cancelled | A plain Start uses the configured image; the publish removes the `<agent>.rollback-<run8>` directory that holds the candidate's state |
+| Rollback killed after the re-pin, before the final drop | original | none | the restored pre-recovery state | cancelled | The next recovery's leftover drop removes the discard directory |
+| After the publish, before its cleanup | NULL | complete | the running state | succeeded | The loss record and the snapshot stay while the agent runs; a click takes the plain-retry path (202, no snapshot, no pin change) and removes both |
+
+A yield (SIGTERM) before the pin clear leaves the same state as a kill at that point, with the operation never
+reserved, so a first yield costs no attempt. A rollback that finds no committed snapshot to restore re-pins
+nothing and drops nothing: the pin stays NULL, the agent directory keeps the candidate's state and the
+operation is cancelled, so the next Start goes forward on the configured image. Until a click joins the
+operation again, the lifecycle shows a pending start whose last failure is `runtime_failed` whenever the
+reconciler has tried it against the stale pin.
