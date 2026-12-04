@@ -634,8 +634,10 @@ class AgentManager:
         # automations is the guest's cron tool (2026.11.13 and 2026.12.1 both name it so): a job an agent creates
         # keeps firing on its own schedule and its result never reaches engine delivery. This does not stop `exec`
         # from running the openclaw CLI, and it leaves automations created earlier running.
+        # sessions_create is denied because a model read the user text `/new` as a request and opened a session nobody
+        # sees; the engine creates sessions with the sessions.create RPC, which the deny does not touch.
         config["tools"] = {
-            "deny": ["web_search", "web_fetch", "skill_workshop", "automations"],
+            "deny": ["web_search", "web_fetch", "skill_workshop", "automations", "sessions_create"],
             "web": {
                 "search": {
                     "enabled": False,

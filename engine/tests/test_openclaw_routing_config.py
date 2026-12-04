@@ -177,7 +177,7 @@ def test_unset_experiments_keep_original_generated_json_bytes(monkeypatch):
             "limits": {"maxSkillsPromptChars": 32000},
         },
         "tools": {
-            "deny": ["web_search", "web_fetch", "skill_workshop", "automations"],
+            "deny": ["web_search", "web_fetch", "skill_workshop", "automations", "sessions_create"],
             "web": {"search": {"enabled": False}, "fetch": {"enabled": False}},
             "sessions": {"visibility": "self"},
             "toolSearch": {
