@@ -288,21 +288,56 @@ test('a recorded start failure shows in the loss dialog, and a parked start can 
   await expect(dialog.getByRole('button', { name: 'Start', exact: true })).toBeEnabled()
 })
 
-test('a new container deferred by an engine restart shows its message instead of a generic failure', async ({ page }) => {
+test('an accepted new container stays pending without a success toast, shows a recorded failure and closes when the start finishes', async ({ page }) => {
   // Given
-  await prepareLifecycle(page, lostLifecycle, lostAgent)
-  const recreate = await routeAgentAction(page, 'start-new-container', () => ({
-    status: 503, json: { detail: { code: 'guest_start_deferred', message: 'Synthetic engine detail must stay hidden' } },
-  }))
+  const api = await prepareLifecycle(page, lostLifecycle, lostAgent)
+  const recreate = await routeAgentAction(page, 'start-new-container', () => {
+    api.set({ ...lostLifecycle, start: pendingStart })
+    return { status: 202, json: lostAgent }
+  })
   await page.goto(settingsPath)
   const dialog = lossDialog(page)
+  const pending = dialog.getByRole('button', { name: 'Starting a new container...', exact: true })
   // When
   await dialog.getByRole('button', { name: 'Start a new container', exact: true }).click()
   // Then
-  await expect(dialog.getByRole('alert')).toHaveText(startNewContainerFailureMessage.start_deferred)
-  await expect(dialog).not.toContainText('Synthetic engine detail')
+  await expect(pending).toBeDisabled()
+  await expect(dialog).toContainText(startProgressMessage)
+  await expect(dialog.getByRole('button', { name: 'Not now', exact: true })).toBeEnabled()
+  await expect(dialog.getByRole('alert')).toHaveCount(0)
+  // A toast leaves on its own inside toHaveCount's retry window, so its absence is read once, after the accepted start shows.
+  expect(await toasts(page).count()).toBe(0)
   expect(recreate.calls()).toBe(1)
+  expect(recreate.bodies).toEqual([null])
+  api.set({ ...lostLifecycle, start: { ...pendingStart, attempts: 2, last_failure_code: 'readiness_failed' } })
+  await expect(dialog).toContainText(startFailureMessage.readiness_failed)
+  await expect(pending).toBeDisabled()
+  api.setAgent(healthyAgent)
+  api.set({ ...healthyLifecycle, start: finishedStart })
+  await expect(dialog).toHaveCount(0)
+  expect(await toasts(page).count()).toBe(0)
 })
+
+for (const [refusal, status, code, message] of [
+  ['a start the engine could not take up', 503, 'guest_start_unavailable', startNewContainerFailureMessage.start_failed],
+  ['a guest container that is still present', 409, 'guest_container_present', startNewContainerFailureMessage.container_present],
+] as const) {
+  test(`a new container refused for ${refusal} shows its message instead of a generic failure`, async ({ page }) => {
+    // Given
+    await prepareLifecycle(page, lostLifecycle, lostAgent)
+    const recreate = await routeAgentAction(page, 'start-new-container', () => ({
+      status, json: { detail: { code, message: 'Synthetic engine detail must stay hidden' } },
+    }))
+    await page.goto(settingsPath)
+    const dialog = lossDialog(page)
+    // When
+    await dialog.getByRole('button', { name: 'Start a new container', exact: true }).click()
+    // Then
+    await expect(dialog.getByRole('alert')).toHaveText(message)
+    await expect(dialog).not.toContainText('Synthetic engine detail')
+    expect(recreate.calls()).toBe(1)
+  })
+}
 
 for (const [outcome, reads] of [['cancelled', 'stopping'], ['succeeded', 'an error'], ['pending', 'an error']] as const) {
   test(`a Stop answered busy while the start is ${outcome} reads as ${reads}`, async ({ page }) => {

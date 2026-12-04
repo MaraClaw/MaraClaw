@@ -49,12 +49,11 @@ const known: ReadonlyArray<readonly [string, number, unknown, StartNewContainerF
   ['a container that still exists', 409, { code: 'guest_container_present', message: engineText }, 'container_present'],
   ['an unavailable runtime image', 409, { code: 'guest_image_unavailable', message: engineText }, 'image_unavailable'],
   ['an ineligible agent', 409, { code: 'guest_start_ineligible', message: engineText }, 'start_ineligible'],
-  ['a start stopped before it finished', 409, { code: 'guest_start_cancelled', message: engineText }, 'start_cancelled'],
   ['exhausted memory capacity', 409, { code: 'guest_memory_capacity_exceeded', message: engineText }, 'capacity_exceeded'],
   ['an unbounded memory limit', 409, { code: 'guest_memory_unbounded', message: engineText }, 'runtime_attention'],
   ['a required recreation', 409, { code: 'guest_recreation_required', message: engineText }, 'runtime_attention'],
   ['a failed start', 502, { code: 'guest_start_failed', message: engineText }, 'start_failed'],
-  ['a start deferred by an engine restart', 503, { code: 'guest_start_deferred', message: engineText }, 'start_deferred'],
+  ['a start the engine could not take up', 503, { code: 'guest_start_unavailable', message: engineText }, 'start_failed'],
   ['an outstanding OpenClaw upgrade', 423, { code: 'openclaw_update_required', notice_id: id }, 'update_required'],
   ['an OpenClaw upgrade in progress', 409, { code: 'openclaw_update_in_progress' }, 'update_in_progress'],
 ]
@@ -71,7 +70,9 @@ for (const [label, status, detail, expected] of known) {
 const unrecognised: ReadonlyArray<readonly [string, unknown]> = [
   ['an unknown code on 409', new ApiError(409, { code: 'guest_unheard_of', message: engineText })],
   ['a known code on the wrong status', new ApiError(500, { code: 'guest_start_failed', message: engineText })],
-  ['a deferred start on the wrong status', new ApiError(502, { code: 'guest_start_deferred', message: engineText })],
+  ['the unavailable code on the wrong status', new ApiError(502, { code: 'guest_start_unavailable', message: engineText })],
+  ['a deferred start, which the engine no longer sends', new ApiError(503, { code: 'guest_start_deferred', message: engineText })],
+  ['a cancelled start, which the engine no longer answers', new ApiError(409, { code: 'guest_start_cancelled', message: engineText })],
   ['an upgrade code on the wrong status', new ApiError(409, { code: 'openclaw_update_required' })],
   ['a plain 409 detail', new ApiError(409, 'Something else is wrong')],
   ['a 502 without a code', new ApiError(502, null)],
@@ -102,19 +103,6 @@ test('Given the engine detail text, When a failure is mapped, Then the message i
       assert.notEqual(message, detail)
     }
   }
-})
-
-test('Given a start that Stop ended, When each recovery maps the refusal, Then Start and a new container each say it was stopped', () => {
-  // Given
-  const stopped = new ApiError(409, { code: 'guest_start_cancelled', message: engineText })
-  // When
-  const plain = runtimeLossRecovery.container_stopped.errorMessage(stopped)
-  const replacement = runtimeLossRecovery.container_missing.errorMessage(stopped)
-  // Then
-  assert.equal(plain, 'This agent was stopped before it finished starting.')
-  assert.equal(replacement, 'The new container was stopped before it finished starting.')
-  assert.equal(startNewContainerErrorMessage(stopped), replacement)
-  for (const message of [plain, replacement]) assert.notEqual(vietnamese[message], message)
 })
 
 test('Given an OpenClaw update gate refusal, When each recovery maps it, Then Start and a new container each name the upgrade', () => {
@@ -191,21 +179,22 @@ for (const [reason, endpoint, label] of [
   }
 })
 
-test('Given a start the engine only accepts, When its recovery succeeds, Then no success message is announced', () => {
-  // Given / When / Then
-  assert.equal(runtimeLossRecovery.container_stopped.success, null)
-  assert.equal(runtimeLossRecovery.container_missing.success, 'New container started')
-  assert.equal(runtimeLossRecovery.image_unavailable.success, 'New container started')
-})
+for (const reason of ['container_missing', 'image_unavailable', 'container_stopped'] as const) {
+  test(`Given the ${reason} recovery, When the engine only accepts its start, Then no success message is announced`, () => {
+    // Given / When / Then
+    assert.equal(runtimeLossRecovery[reason].success, null)
+  })
+}
 
-test('Given a deferred start, When each recovery maps it, Then the restart message shows and is translated', () => {
+test('Given a start the engine could not take up, When each recovery maps it, Then it reads as a failed start to retry, translated', () => {
   // Given
-  const deferred = new ApiError(503, { code: 'guest_start_deferred', message: engineText })
-  // When
-  const messages = Object.values(runtimeLossRecovery).map((recovery) => recovery.errorMessage(deferred))
-  // Then
-  for (const message of messages) {
-    assert.equal(message, startNewContainerFailureMessage.start_deferred)
+  const unavailable = new ApiError(503, { code: 'guest_start_unavailable', message: engineText })
+  const failed = new ApiError(502, { code: 'guest_start_failed', message: engineText })
+  // When / Then
+  for (const recovery of Object.values(runtimeLossRecovery)) {
+    const message = recovery.errorMessage(unavailable)
+    assert.equal(message, recovery.errorMessage(failed))
+    assert.notEqual(message, recovery.errorMessage(null))
     assert.notEqual(vietnamese[message], message)
   }
 })
@@ -213,7 +202,7 @@ test('Given a deferred start, When each recovery maps it, Then the restart messa
 for (const [label, error, busy] of [
   ['a busy workspace', new ApiError(409, { code: 'agent_workspace_busy', message: engineText }), true],
   ['the busy code on another status', new ApiError(503, { code: 'agent_workspace_busy' }), false],
-  ['another 409 code', new ApiError(409, { code: 'guest_start_cancelled' }), false],
+  ['another 409 code', new ApiError(409, { code: 'guest_container_present' }), false],
   ['a plain 409 detail', new ApiError(409, 'Agent workspace is busy'), false],
   ['a network failure', new TypeError('Failed to fetch'), false],
 ] as const) {

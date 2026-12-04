@@ -67,8 +67,8 @@ try {
             else {
               const accepted = agent
               agent = { ...agent, status: 'running', runtime_loss: null }
-              // The engine answers a start with 202 and the agent as it was; the background start publishes the change.
-              if (endpoint === 'start') { status = 202; body = accepted } else body = agent
+              // Both start routes answer 202 with the agent as it was; the background start publishes the change.
+              status = 202; body = accepted
             }
           }
           if (!response.destroyed) { response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); response.end(JSON.stringify(body)) }

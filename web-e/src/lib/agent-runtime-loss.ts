@@ -20,8 +20,7 @@ export function canManageAgent(
 
 export type StartNewContainerFailure =
   | 'forbidden' | 'setup_incomplete' | 'container_present' | 'image_unavailable' | 'start_ineligible'
-  | 'start_cancelled' | 'capacity_exceeded' | 'runtime_attention' | 'start_failed' | 'start_deferred' | 'update_required'
-  | 'update_in_progress' | 'unknown'
+  | 'capacity_exceeded' | 'runtime_attention' | 'start_failed' | 'update_required' | 'update_in_progress' | 'unknown'
 
 export const startNewContainerFailureMessage = {
   forbidden: 'Only this agent’s managers can start a new container.',
@@ -29,11 +28,9 @@ export const startNewContainerFailureMessage = {
   container_present: 'This agent already has a container. This page will update shortly.',
   image_unavailable: 'No runtime image is available right now. Contact your company admin.',
   start_ineligible: 'This agent can’t be started right now. Check its lifecycle status in Settings or contact your company admin.',
-  start_cancelled: 'The new container was stopped before it finished starting.',
   capacity_exceeded: 'There isn’t enough capacity to start a new container right now. Try again in a few minutes.',
   runtime_attention: 'This agent’s runtime needs attention before it can start. Contact your company admin.',
   start_failed: 'The new container couldn’t be started. Try again in a moment.',
-  start_deferred: 'The platform is restarting. The start resumes automatically once it is back.',
   update_required: 'This agent must be upgraded before a new container can start. Contact your company admin.',
   update_in_progress: 'This agent is being upgraded. Start a new container once the upgrade finishes.',
   unknown: 'Unable to start a new container. Try again, or contact your company admin if it keeps happening.',
@@ -46,12 +43,11 @@ const failureByStatusAndCode = new Map<string, StartNewContainerFailure>([
   ['409:guest_container_present', 'container_present'],
   ['409:guest_image_unavailable', 'image_unavailable'],
   ['409:guest_start_ineligible', 'start_ineligible'],
-  ['409:guest_start_cancelled', 'start_cancelled'],
   ['409:guest_memory_capacity_exceeded', 'capacity_exceeded'],
   ['409:guest_memory_unbounded', 'runtime_attention'],
   ['409:guest_recreation_required', 'runtime_attention'],
   ['502:guest_start_failed', 'start_failed'],
-  ['503:guest_start_deferred', 'start_deferred'],
+  ['503:guest_start_unavailable', 'start_failed'],
   ['423:openclaw_update_required', 'update_required'],
   ['409:openclaw_update_in_progress', 'update_in_progress'],
 ])
@@ -82,7 +78,6 @@ const startStoppedFailureMessage = {
   ...startNewContainerFailureMessage,
   forbidden: 'Only this agent’s managers can start it.',
   setup_incomplete: 'Finish this agent’s setup before starting it.',
-  start_cancelled: 'This agent was stopped before it finished starting.',
   capacity_exceeded: 'There isn’t enough capacity to start this agent right now. Try again in a few minutes.',
   start_failed: 'This agent couldn’t be started. Try again in a moment.',
   update_required: 'This agent must be upgraded before it can start. Contact your company admin.',
@@ -94,7 +89,8 @@ const newContainerRecovery = {
   start: startNewContainer,
   label: 'Start a new container',
   pending: 'Starting a new container...',
-  success: 'New container started',
+  // The engine answers 202 once the recovery is accepted, so nothing has started yet.
+  success: null,
   managerMessage: 'Your conversations, memory, skills, integrations and schedules are kept. Any message you already sent will be answered once a new container starts.',
   memberMessage: 'Ask the agent’s manager to start a new container. Your messages are saved.',
   errorMessage: startNewContainerErrorMessage,
