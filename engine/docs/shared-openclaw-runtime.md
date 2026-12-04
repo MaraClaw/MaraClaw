@@ -252,7 +252,7 @@ terminal answer, 950 total and 960 for Docker execution. When that wait or the 9
 after the gateway accepted the run, the adapter sends one `sessions.abort` for the run and waits up to 10
 seconds for the original agent response: that answer settles the turn with the status it carries (an abort
 answers `timeout`, a stalled lane `error`), otherwise the outcome stays uncertain, because closing the socket
-does not stop an accepted run. Nothing is aborted before acceptance. An `in_flight` answer proves the key is running in this very gateway process, so the adapter sends `agent.wait` for the run on the same socket (no reconnect, no second `agent` request); at the same deadlines as an accepted run (840 s plus 30 s of grace, or the 940-second total timer) it sends one `sessions.abort` and ends uncertain with the deadline code. Any failure of that wait (an error answer, a closed socket, an `ok` answer without text) ends as an `in_flight` answer did before: uncertain, admission `accepted`, code `in_flight`. Which `agent.wait` answers settle a turn is described under "Resuming a lost socket" below. A terminal `timeout` with empty text is not always a turn deadline: the gateway also answers it when it gives up a run
+does not stop an accepted run. Nothing is aborted before acceptance or for an `in_flight` answer. An `in_flight` answer means the key is already running in this gateway process, started by another call: the adapter ends the call at once as uncertain, admission `accepted`, code `in_flight`, sends neither `agent.wait` nor `sessions.abort` and closes its socket, because a second caller never waits on or aborts a run it did not start. Which `agent.wait` answers settle a turn is described under "Resuming a lost socket" below. A terminal `timeout` with empty text is not always a turn deadline: the gateway also answers it when it gives up a run
 that was still waiting behind another one (its own queue deadline, a `sessions.abort` or a restart). The gateway answer
 below tells the two apart. A session step without an answer is `session_timeout`; like every failure
 before the `agent` request is sent, it is `not_admitted`/`not_submitted` and the engine
@@ -304,8 +304,14 @@ and `reconciled` true, and its second socket carried `connect` and one `agent.wa
 only. With an in-process gateway restart between the loss and the reconnect the new `hello-ok` carried
 another `bootId`, no `agent.wait` was sent and the turn stayed uncertain. Each run sent exactly one turn
 request to the mock; after the restart the stock gateway itself added one resume request ("The Gateway
-restarted while you were working ...") that is not an adapter request. Not run live: the deadline path and
-`in_flight` (node tests only), and an abrupt TCP loss (the preload closes cleanly, code 1005).
+restarted while you were working ...") that is not an adapter request. Not run live: the deadline path (node
+tests only) and an abrupt TCP loss (the preload closes cleanly, code 1005). The `in_flight` answer was run
+live on the same image in a second lab: the mock provider held the first turn for 20 s and the second call,
+sent 3.4 to 3.9 s into it, carried the same message id. The adapter that waited on an `in_flight` answer
+kept the socket and returned terminal `ok` with the mock's text and `reconciled` true after 17.6 s; the
+adapter that ends the call at once returned uncertain, admission `accepted`, code `in_flight` in 0.34 s
+while the first turn was not aborted and ended terminal `ok`. The mock saw exactly one provider turn request
+for the message id in each run.
 
 `openclaw_routing._unanswered_notice` settles a terminal `error` or `timeout` from these fields only, never from message
 text. A terminal `timeout` with `timeoutPhase` `queue` and `providerStarted` `false` (`GatewayAnswer.never_started`)
