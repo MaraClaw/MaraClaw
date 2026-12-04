@@ -52,6 +52,7 @@ _PLATFORM_PATHS: Final[tuple[tuple[str, ...], ...]] = (
     ("agents", "defaults", "model"),
     ("agents", "defaults", "models"),
     ("agents", "defaults", "modelPolicy", "allow"),
+    ("agents", "defaults", "subagents"),
     ("agents", "defaults", "memorySearch"),
     ("agents", "defaults", "heartbeat"),
 )

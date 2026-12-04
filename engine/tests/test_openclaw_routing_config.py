@@ -148,6 +148,12 @@ def test_unset_experiments_keep_original_generated_json_bytes(monkeypatch):
                 "workspace": "${OPENCLAW_STATE_DIR}/workspace",
                 "model": {"primary": "openai/gpt-6.2-sol"},
                 "modelPolicy": {"allow": ["openai/gpt-6.2-sol"]},
+                "subagents": {
+                    "maxSpawnDepth": 1,
+                    "maxChildrenPerAgent": 2,
+                    "maxConcurrent": 2,
+                    "runTimeoutSeconds": 900,
+                },
             }
         },
         "plugins": {"entries": {"skill-workshop": {"config": {"autonomous": {"mode": "off"}}}}},
@@ -182,6 +188,7 @@ def test_unset_experiments_keep_original_generated_json_bytes(monkeypatch):
                 ]
             },
             "codeMode": False,
+            "swarm": False,
         },
     }
     assert json.dumps(actual, indent=2).encode() == json.dumps(expected, indent=2).encode()

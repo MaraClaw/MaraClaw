@@ -155,6 +155,7 @@ def test_generate_openclaw_config_confines_session_tools_to_the_current_conversa
             ]
         },
         "codeMode": False,
+        "swarm": False,
     }
 
 

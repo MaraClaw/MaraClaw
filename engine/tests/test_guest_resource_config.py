@@ -212,6 +212,7 @@ def test_guest_owned_fields_survive_while_stale_platform_fields_are_replaced(tmp
                         "workspace": "/stale/workspace",
                         "model": {"primary": "stale/model", "fallbacks": ["retired/model"]},
                         "models": {"retired/model": {"alias": "fallback"}},
+                        "subagents": {"maxSpawnDepth": 5, "maxChildrenPerAgent": 20, "archiveAfterMinutes": 5},
                         "memorySearch": {"remote": {"apiKey": "stale-embedding-key"}},
                         "heartbeat": {
                             "every": "30s",
@@ -237,6 +238,7 @@ def test_guest_owned_fields_survive_while_stale_platform_fields_are_replaced(tmp
         "workspace": "/workspace",
         "model": {"primary": "new/model"},
         "modelPolicy": {"allow": ["new/model"]},
+        "subagents": {"maxSpawnDepth": 1},
     }
     generated: JsonObject = {
         "agents": {"defaults": platform_defaults},
