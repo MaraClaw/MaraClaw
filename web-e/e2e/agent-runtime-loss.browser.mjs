@@ -64,7 +64,12 @@ try {
             receipt.actions.push({ method: request.method, path })
             if (startBarrier) await startBarrier.promise
             if (startResponse === 'refusal') { status = 409; body = { detail: { code: 'guest_memory_capacity_exceeded', message: 'Synthetic engine detail must stay hidden' } } }
-            else { agent = { ...agent, status: 'running', runtime_loss: null }; body = agent }
+            else {
+              const accepted = agent
+              agent = { ...agent, status: 'running', runtime_loss: null }
+              // The engine answers a start with 202 and the agent as it was; the background start publishes the change.
+              if (endpoint === 'start') { status = 202; body = accepted } else body = agent
+            }
           }
           if (!response.destroyed) { response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); response.end(JSON.stringify(body)) }
         } catch (error) {

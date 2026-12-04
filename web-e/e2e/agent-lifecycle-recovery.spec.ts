@@ -1,9 +1,11 @@
 import { expect, test, type Page } from '@playwright/test'
 
 import type { AgentLifecycle } from '../src/lib/agent-lifecycle-api'
+import { startFailureMessage, startProgressMessage } from '../src/lib/agent-lifecycle-policy'
+import { startNewContainerFailureMessage } from '../src/lib/agent-runtime-loss'
 import type { AgentOut } from '../src/lib/workspace-api'
 import { lifecycleReady, warningLifecycle } from './agent-lifecycle-data'
-import { deferMCPRetry, lifecyclePath, prepareLifecycle, settingsPath } from './agent-lifecycle-fixture'
+import { deferMCPRetry, lifecyclePath, prepareLifecycle, routeAgentAction, settingsPath } from './agent-lifecycle-fixture'
 import { originalAgent, replacementUser } from './session-fencing-fixture'
 
 const loss = { reason: 'container_missing', detected_at: '2030-01-01T00:10:00Z' } as const
@@ -15,6 +17,16 @@ const healthyLifecycle: AgentLifecycle = {
 }
 // Dispatch records a loss only for a running agent and leaves its recorded status, so availability is unchanged.
 const lostLifecycle: AgentLifecycle = { ...healthyLifecycle, runtime: { ...healthyLifecycle.runtime, loss } }
+const pendingStart = {
+  operation_id: '33333333-3333-4333-8333-333333333333', state: 'pending', attempts: 1, last_attempt_at: '2030-01-01T00:00:00Z',
+  next_retry_at: '2030-01-01T00:00:10Z', last_failure_code: null,
+} as const satisfies NonNullable<AgentLifecycle['start']>
+const finishedStart = { ...pendingStart, state: 'succeeded', next_retry_at: null } as const
+const stoppedAgent: AgentOut = { ...healthyAgent, status: 'stopped' }
+const stoppedLoss = { reason: 'container_stopped', detected_at: loss.detected_at } as const
+const stoppedLossAgent: AgentOut = { ...healthyAgent, runtime_loss: stoppedLoss }
+const stoppedLossLifecycle: AgentLifecycle = { ...healthyLifecycle, runtime: { ...healthyLifecycle.runtime, loss: stoppedLoss } }
+const busy = { detail: { code: 'agent_workspace_busy', message: 'Agent workspace is busy. Please retry.' } }
 const upgradeInProgress = {
   notice: null, run: { id: '0b6f4c4e-2d1a-4c8e-9a3b-5f6d7e8f9a0b', state: 'cutover', failure_code: null },
   required: false, can_upgrade: false,
@@ -173,3 +185,152 @@ test('a member sees the read-only loss dialog and never requests the manage-only
   await expect(dialog.getByRole('button', { name: 'Start a new container' })).toHaveCount(0)
   expect(api.reads() + api.replacementReads()).toBe(0)
 })
+
+const toasts = (page: Page) => page.locator('[data-sonner-toast]')
+const lifecycleRegion = (page: Page) => page.getByRole('region', { name: 'Agent lifecycle', exact: true })
+const lossDialog = (page: Page) => page.getByRole('alertdialog', { name: 'This agent’s workspace stopped running', exact: true })
+
+test('an accepted start stays pending, announces no success and flips to running without a reload', async ({ page }) => {
+  // Given
+  const api = await prepareLifecycle(page, lifecycleReady, stoppedAgent)
+  const start = await routeAgentAction(page, 'start', () => {
+    api.set({ ...lifecycleReady, start: pendingStart })
+    return { status: 202, json: stoppedAgent }
+  })
+  await page.goto(settingsPath)
+  const region = lifecycleRegion(page)
+  await expect(region).toContainText('Recorded runtime: Stopped')
+  await page.evaluate(() => { document.documentElement.dataset.sameDocument = 'yes' })
+  // When
+  await page.getByRole('button', { name: 'Start', exact: true }).click()
+  // Then
+  await expect(page.getByRole('button', { name: 'Starting...', exact: true })).toBeDisabled()
+  await expect(region).toContainText('Start request: Pending')
+  await expect(toasts(page)).toHaveCount(0)
+  expect(start.calls()).toBe(1)
+  api.setAgent({ ...stoppedAgent, status: 'running' })
+  api.set({ ...healthyLifecycle, start: finishedStart })
+  await expect(page.locator('[data-slot="badge"]').filter({ hasText: /^running$/ })).toBeVisible()
+  await expect(region).toContainText('Start request: Completed')
+  await expect(page.getByRole('button', { name: 'Start', exact: true })).toBeDisabled()
+  await expect(toasts(page)).toHaveCount(0)
+  await expect(page.locator('html')).toHaveAttribute('data-same-document', 'yes')
+})
+
+for (const code of ['readiness_failed', 'capacity_exceeded'] as const) {
+  test(`a pending start that recorded ${code} shows the failure and keeps Start disabled`, async ({ page }) => {
+    // Given
+    await prepareLifecycle(page, { ...lifecycleReady, start: { ...pendingStart, attempts: 2, last_failure_code: code } }, stoppedAgent)
+    // When
+    await page.goto(settingsPath)
+    // Then
+    await expect(lifecycleRegion(page)).toContainText(startFailureMessage[code])
+    await expect(page.getByRole('button', { name: 'Starting...', exact: true })).toBeDisabled()
+  })
+}
+
+test('a parked start accepts a new Start, which disables the control once the retry is scheduled', async ({ page }) => {
+  // Given
+  const api = await prepareLifecycle(page, {
+    ...lifecycleReady, start: { ...pendingStart, next_retry_at: null, last_failure_code: 'configuration_failed' },
+  }, stoppedAgent)
+  const start = await routeAgentAction(page, 'start', () => {
+    api.set({ ...lifecycleReady, start: { ...pendingStart, attempts: 2, last_failure_code: 'configuration_failed' } })
+    return { status: 202, json: stoppedAgent }
+  })
+  await page.goto(settingsPath)
+  await expect(lifecycleRegion(page)).toContainText(startFailureMessage.configuration_failed)
+  const button = page.getByRole('button', { name: 'Start', exact: true })
+  await expect(button).toBeEnabled()
+  // When
+  await button.click()
+  // Then
+  await expect(page.getByRole('button', { name: 'Starting...', exact: true })).toBeDisabled()
+  expect(start.calls()).toBe(1)
+})
+
+test('an accepted Start in the loss dialog stays pending without a success toast and closes when the start finishes', async ({ page }) => {
+  // Given
+  const api = await prepareLifecycle(page, stoppedLossLifecycle, stoppedLossAgent)
+  const start = await routeAgentAction(page, 'start', () => {
+    api.set({ ...stoppedLossLifecycle, start: pendingStart })
+    return { status: 202, json: stoppedLossAgent }
+  })
+  await page.goto(settingsPath)
+  const dialog = lossDialog(page)
+  // When
+  await dialog.getByRole('button', { name: 'Start', exact: true }).click()
+  // Then
+  await expect(dialog.getByRole('button', { name: 'Starting...', exact: true })).toBeDisabled()
+  await expect(dialog).toContainText(startProgressMessage)
+  await expect(dialog.getByRole('button', { name: 'Not now', exact: true })).toBeEnabled()
+  await expect(toasts(page)).toHaveCount(0)
+  expect(start.calls()).toBe(1)
+  expect(start.bodies).toEqual([null])
+  api.setAgent(healthyAgent)
+  api.set({ ...healthyLifecycle, start: finishedStart })
+  await expect(dialog).toHaveCount(0)
+  await expect(toasts(page)).toHaveCount(0)
+})
+
+test('a recorded start failure shows in the loss dialog, and a parked start can be started again', async ({ page }) => {
+  // Given
+  const api = await prepareLifecycle(page, {
+    ...stoppedLossLifecycle, start: { ...pendingStart, attempts: 2, last_failure_code: 'readiness_failed' },
+  }, stoppedLossAgent)
+  await page.goto(settingsPath)
+  const dialog = lossDialog(page)
+  // Then
+  await expect(dialog).toContainText(startFailureMessage.readiness_failed)
+  await expect(dialog.getByRole('button', { name: 'Starting...', exact: true })).toBeDisabled()
+  api.set({ ...stoppedLossLifecycle, start: { ...pendingStart, next_retry_at: null, last_failure_code: 'configuration_failed' } })
+  await expect(dialog).toContainText(startFailureMessage.configuration_failed)
+  await expect(dialog.getByRole('button', { name: 'Start', exact: true })).toBeEnabled()
+})
+
+test('a new container deferred by an engine restart shows its message instead of a generic failure', async ({ page }) => {
+  // Given
+  await prepareLifecycle(page, lostLifecycle, lostAgent)
+  const recreate = await routeAgentAction(page, 'start-new-container', () => ({
+    status: 503, json: { detail: { code: 'guest_start_deferred', message: 'Synthetic engine detail must stay hidden' } },
+  }))
+  await page.goto(settingsPath)
+  const dialog = lossDialog(page)
+  // When
+  await dialog.getByRole('button', { name: 'Start a new container', exact: true }).click()
+  // Then
+  await expect(dialog.getByRole('alert')).toHaveText(startNewContainerFailureMessage.start_deferred)
+  await expect(dialog).not.toContainText('Synthetic engine detail')
+  expect(recreate.calls()).toBe(1)
+})
+
+for (const [outcome, reads] of [['cancelled', 'stopping'], ['succeeded', 'an error'], ['pending', 'an error']] as const) {
+  test(`a Stop answered busy while the start is ${outcome} reads as ${reads}`, async ({ page }) => {
+    // Given
+    const api = await prepareLifecycle(page, { ...lifecycleReady, start: pendingStart }, stoppedAgent)
+    const stop = await routeAgentAction(page, 'stop', () => {
+      if (outcome === 'cancelled') api.set({ ...lifecycleReady, start: { ...pendingStart, state: 'cancelled', next_retry_at: null } })
+      if (outcome === 'succeeded') {
+        api.setAgent({ ...stoppedAgent, status: 'running' })
+        api.set({ ...healthyLifecycle, start: finishedStart })
+      }
+      return { status: 409, json: busy }
+    })
+    await page.goto(settingsPath)
+    const button = page.getByRole('button', { name: 'Stop', exact: true })
+    await expect(button).toBeEnabled()
+    // When
+    await button.click()
+    // Then
+    const errors = page.locator('[data-sonner-toast][data-type="error"]')
+    if (outcome === 'cancelled') {
+      await expect(toasts(page).filter({ hasText: 'Stopping this agent...' })).toBeVisible()
+      await expect(errors).toHaveCount(0)
+      await expect(lifecycleRegion(page)).toContainText('Start request: Cancelled')
+    } else {
+      await expect(errors).toHaveText('Unable to stop this agent')
+      await expect(toasts(page).filter({ hasText: 'Stopping this agent...' })).toHaveCount(0)
+    }
+    expect(stop.calls()).toBe(1)
+  })
+}
