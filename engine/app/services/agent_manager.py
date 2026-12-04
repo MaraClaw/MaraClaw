@@ -618,9 +618,13 @@ class AgentManager:
         }
         for skill in _DISABLED_BUNDLED_SKILLS:
             skill_entries[skill] = {"enabled": False}
+        # With the 68 skills a guest lists, full descriptions need 21,000 to 22,500 characters of the skills prompt
+        # budget. The default 18,000 cuts every description to about 100 characters and each skill added cuts them
+        # further. 32,000 leaves about 30% of the budget spare over the full list.
         config["skills"] = {
             "load": {"extraDirs": ["/home/node/.openclaw/skills"]},
             "entries": skill_entries,
+            "limits": {"maxSkillsPromptChars": 32000},
         }
         # OpenClaw enables native web_search and web_fetch unless they are explicitly denied. Agents reach the web
         # through the Tavily skills, which call the engine's Tavily proxy, and hand deep_research the pages as documents.

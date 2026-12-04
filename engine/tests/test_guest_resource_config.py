@@ -269,6 +269,32 @@ def test_guest_owned_fields_survive_while_stale_platform_fields_are_replaced(tmp
     }
 
 
+@pytest.mark.parametrize(
+    ("generated", "expected"),
+    [
+        (
+            {"skills": {"limits": {"maxSkillsPromptChars": 32000}}},
+            {"maxSkillsInPrompt": 40, "maxSkillsPromptChars": 32000},
+        ),
+        ({}, {"maxSkillsInPrompt": 40}),
+    ],
+)
+def test_skill_prompt_budget_is_platform_owned_beside_the_guests_other_limits(
+    tmp_path: Path, generated: JsonObject, expected: JsonObject
+) -> None:
+    # Given: a guest that lowered the budget and set a skill count cap of its own
+    path = tmp_path / "openclaw.json"
+    path.write_text(
+        json.dumps({"skills": {"limits": {"maxSkillsPromptChars": 5000, "maxSkillsInPrompt": 40}}}), encoding="utf-8"
+    )
+
+    # When
+    result = preserve_guest_resources(path, generated)
+
+    # Then: the generated budget wins, a budget the generator no longer emits is dropped, the count cap stays
+    assert result == {"skills": {"limits": expected}}
+
+
 @pytest.mark.parametrize("writer", ["refresh", "recreate"])
 async def test_guest_agent_settings_survive_regeneration_beside_platform_model(guest: Guest, writer: Writer) -> None:
     # Given
