@@ -197,6 +197,9 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
                 )
             state = inspected.state
             host_config = inspected.host_config
+            if state is not None and state.status == "restarting":
+                # Docker's restart policy is bringing it back: not ready yet, so the start retries on its schedule.
+                raise GuestStartPreflightError("Guest is restarting", code="readiness_failed")
             if state is None or state.status not in ("running", "exited", "created"):
                 raise GuestStartPreflightError("Guest is not in a resumable state")
             resume = state.status in ("exited", "created")
