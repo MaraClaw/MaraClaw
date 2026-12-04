@@ -67,6 +67,8 @@ class GatewayAnswer:
     error_message: str | None = None
     close_code: int | None = None
     close_reason: str | None = None
+    # The adapter lost its socket after acceptance and settled the turn through agent.wait on a new connection.
+    reconciled: bool = False
 
     @property
     def never_started(self) -> bool:
@@ -171,6 +173,7 @@ class _WireGateway(_WireAnswerPart):
     accepted_at: int | None = Field(default=None, alias="acceptedAt")
     error: _WireGatewayError | None = None
     close: _WireGatewayClose | None = None
+    reconciled: bool | None = None
 
 
 class _WireAnswered(_WireBase):
@@ -237,6 +240,7 @@ def _gateway_answer(wire: _WireGateway | None) -> GatewayAnswer | None:
         error.message,
         close.code,
         close.reason,
+        wire.reconciled is True,
     )
 
 

@@ -215,6 +215,73 @@ def test_gateway_answer_is_carried_on_terminal_and_uncertain_outcomes():
     )
 
 
+# What the adapter reports for a turn it settled through agent.wait after losing its socket (the replies in
+# openclaw_gateway_rpc.test.mjs, B2-P3 DIGEST.md lines 17 and 80); the answer's error string arrives as {"message": ...}.
+RECONCILED_QUEUE_WITHDRAWN = {
+    "startSeen": False,
+    "bootId": "e4946645-975a-4933-8196-b480cf242c39",
+    "status": "timeout",
+    "stopReason": "timeout",
+    "timeoutPhase": "queue",
+    "providerStarted": False,
+    "error": {"message": WITHDRAWN},
+    "acceptedAt": 1796292937116,
+    "close": {"code": 1006, "reason": ""},
+    "reconciled": True,
+}
+
+
+def test_a_reconciled_turn_is_marked_and_keeps_the_fields_the_engine_classifies_on():
+    message_id = str(uuid4())
+    queued = rpc._parse_outcome(
+        wire_terminal(message_id, status="timeout", text="", gateway=RECONCILED_QUEUE_WITHDRAWN), message_id
+    )
+    assert queued == rpc.TerminalOutcome(
+        message_id,
+        message_id,
+        "timeout",
+        "",
+        None,
+        gateway=rpc.GatewayAnswer(
+            start_seen=False,
+            boot_id="e4946645-975a-4933-8196-b480cf242c39",
+            status="timeout",
+            stop_reason="timeout",
+            timeout_phase="queue",
+            provider_started=False,
+            error_message=WITHDRAWN,
+            accepted_at=1796292937116,
+            close_code=1006,
+            close_reason="",
+            reconciled=True,
+        ),
+    )
+    assert isinstance(queued, rpc.TerminalOutcome)
+    assert queued.gateway is not None
+    assert queued.gateway.never_started is True
+    settled = {"startSeen": True, "status": "ok", "stopReason": "stop", "acceptedAt": 1796292911656, "reconciled": True}
+    ok = rpc._parse_outcome(wire_terminal(message_id, text="lab4 E1 norm", gateway=settled), message_id)
+    assert ok == rpc.TerminalOutcome(
+        message_id,
+        message_id,
+        "ok",
+        "lab4 E1 norm",
+        None,
+        gateway=rpc.GatewayAnswer(
+            start_seen=True, status="ok", stop_reason="stop", accepted_at=1796292911656, reconciled=True
+        ),
+    )
+
+
+def test_a_turn_the_adapter_did_not_reconcile_is_not_marked():
+    message_id = str(uuid4())
+    for gateway in ({"startSeen": True, "status": "accepted"}, {"startSeen": True, "reconciled": False}):
+        outcome = rpc._parse_outcome(wire_terminal(message_id, gateway=gateway), message_id)
+        assert isinstance(outcome, rpc.TerminalOutcome)
+        assert outcome.gateway is not None
+        assert outcome.gateway.reconciled is False
+
+
 @pytest.mark.parametrize(
     ("gateway", "never_started"),
     [
@@ -272,6 +339,7 @@ def test_only_a_queue_timeout_before_any_provider_work_never_started(gateway, ne
             {"startSeen": True, "error": {"code": 7, "message": "m"}, "surprise": 1},
             rpc.GatewayAnswer(True, error_message="m"),
         ),
+        ({"startSeen": True, "reconciled": "yes"}, rpc.GatewayAnswer(True)),
     ],
 )
 def test_malformed_gateway_answer_parts_are_dropped_without_reclassifying_the_outcome(gateway, expected):
