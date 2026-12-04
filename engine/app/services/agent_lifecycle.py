@@ -21,7 +21,12 @@ from app.services.agent_start_reconciler import EXPECTED_START_FAULTS, execute_s
 from app.services.agent_start_store import start_store
 from app.services.company_transfer_runtime_gate import assert_transfer_ready
 from app.services.docker_capacity import DockerBusyError, DockerPriority
-from app.services.guest_admission import GuestAdmissionError, GuestStartPreflightError, GuestStartStoppedError
+from app.services.guest_admission import (
+    GuestAdmissionError,
+    GuestStartPreflightError,
+    GuestStartStoppedError,
+    GuestStartYieldedError,
+)
 from app.services.guest_identity import GuestOwnershipError
 from app.services.openclaw_update_exclusion import locked_fresh_agent
 from app.services.openclaw_update_gate import OpenClawUpdateGateError, assert_no_active_run
@@ -97,6 +102,10 @@ async def run_start(operation: AgentStartOperation, agent: AgentRecord) -> Lifec
     except GuestStartStoppedError as exc:
         logger.info("Guest start for agent {} ended at a checkpoint: {}", agent.id, exc.reason)
         return _CANCELLED if exc.reason == "cancelled" else _INELIGIBLE
+    except GuestStartYieldedError:
+        # The engine began shutting down first: nothing failed, and the next process resumes the start.
+        logger.info("Guest start for agent {} yielded to the next process", agent.id)
+        return LifecycleFailure(503, "guest_start_deferred", "The engine is restarting; the start resumes after it")
     except GuestAdmissionError as exc:
         logger.warning("Guest admission refused for agent {}: {}", agent.id, exc.code)
         return LifecycleFailure(409, exc.code, exc.message)

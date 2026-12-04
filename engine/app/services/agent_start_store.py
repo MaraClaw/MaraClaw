@@ -67,6 +67,10 @@ class PostgresStartStore:
         async with committed_start_connection() as db:
             await agent_start_retry_dao.fail(db, operation, code)
 
+    async def refund(self, operation: AgentStartOperation) -> None:
+        async with committed_start_connection() as db:
+            await agent_start_retry_dao.refund(db, operation)
+
     async def defer(self, operation: AgentStartOperation, *, upgrade: bool = False) -> None:
         async with committed_start_connection() as db:
             await agent_start_retry_dao.defer(db, operation, upgrade=upgrade)

@@ -1,7 +1,7 @@
 """POST /start answers 202 and the durable start runs as a tracked background task (real route and PostgreSQL)."""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -16,9 +16,12 @@ from app.core.security import create_access_token
 from app.dao.agent_start_dao import agent_start_dao
 from app.db.connection import DbConnection
 from app.main import app
+from app.runtime.lifecycle import Runtime
 from app.services import agent_start_reconciler as reconciler, guest_readiness
 from app.services.agent_setup_lock import setup_workspace_lock
 from app.services.agent_start_store import PostgresStartStore
+from app.services.guest_admission import reopen_guest_starts, yield_guest_starts
+from producer_admission_fixtures import producer_admission
 from test_agent_start_retry import retry_metadata
 from test_guest_start_safety import Docker
 from test_openclaw_update_postgres import agent, member, publish, runs, tenant
@@ -26,6 +29,7 @@ from test_openclaw_update_postgres import agent, member, publish, runs, tenant
 db = fixtures.db
 start_db = fixtures.start_db
 guest_surface = fixtures.guest_surface
+__all__ = ["db", "guest_surface", "producer_admission", "start_db"]
 
 
 class Readiness:
@@ -53,6 +57,7 @@ class Surface:
     guest: SimpleNamespace
     starts: list[str]
     readiness: Readiness
+    start: Callable[[str], None]
 
 
 async def settle() -> None:
@@ -89,7 +94,7 @@ async def surface(
         transport=ASGITransport(app=app), base_url="http://start", headers=await token_for(creator)
     ) as client:
         try:
-            yield Surface(client, agent_id, creator, company, guest, starts, readiness)
+            yield Surface(client, agent_id, creator, company, guest, starts, readiness, start)
         finally:
             readiness.release.set()
             await settle()
@@ -222,6 +227,59 @@ async def test_start_failures_are_recorded_for_retry_and_only_unexpected_ones_re
     assert metadata.next_retry_at is not None
     assert await agent_status(start_db, surface.agent_id) == "stopped"
     assert reported.call_count == (0 if fault == "readiness" else 1)
+
+
+@pytest.mark.parametrize("ended_by", ["readiness_poll", "closed_docker"])
+async def test_shutdown_yields_an_unpublished_start_to_the_next_process(
+    start_db: DbConnection,
+    surface: Surface,
+    guest_surface: tuple[Docker, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    ended_by: str,
+) -> None:
+    # Given a background start that shutdown reaches before it publishes: in its readiness wait, or at a Docker
+    # call that fails because the drain closed Docker capacity. Incidents are observed at both boundaries.
+    docker = guest_surface[0]
+    reported = Mock()
+    monkeypatch.setattr(reconciler, "report_exception", reported)
+    monkeypatch.setattr(background_tasks, "report_exception", reported)
+
+    def closed(_reference: str) -> None:
+        yield_guest_starts()
+        raise RuntimeError("Docker capacity is closed")
+
+    if ended_by == "closed_docker":
+        monkeypatch.setattr(docker, "start", closed)
+    # When the owner starts it and the process begins draining.
+    assert (await asyncio.wait_for(surface.client.post(f"/api/agents/{surface.agent_id}/start"), 5)).status_code == 202
+    if ended_by == "readiness_poll":
+        await asyncio.wait_for(surface.readiness.entered.wait(), 5)
+        Runtime().begin_drain()
+        surface.readiness.release.set()
+    await settle()
+    # Then nothing failed: the attempt was given back, the start is due at once, and the guest was left as it was.
+    operation = await agent_start_dao.get(start_db, surface.agent_id)
+    assert operation is not None
+    assert operation.state == "pending"
+    row = await start_db.fetchone(
+        "SELECT attempts,last_failure_code,next_retry_at<=now() AS due FROM agent_start_retry_metadata "
+        "WHERE operation_id=%(op)s",
+        {"op": operation.operation_id},
+    )
+    assert row == {"attempts": 0, "last_failure_code": None, "due": True}
+    assert surface.guest.state.status == ("running" if ended_by == "readiness_poll" else "exited")
+    assert docker.stops == []
+    assert await agent_status(start_db, surface.agent_id) == "stopped"
+    reported.assert_not_called()
+    # And the next process's reconciler resumes it at once and publishes running, on the same operation.
+    reopen_guest_starts()
+    monkeypatch.setattr(docker, "start", surface.start)
+    surface.readiness.release.set()
+    await reconciler.reconcile_agent_starts_once()
+    assert await agent_status(start_db, surface.agent_id) == "running"
+    assert await agent_start_dao.get(start_db, surface.agent_id) == replace(operation, state="succeeded")
+    assert (await retry_metadata(start_db, operation)).attempts == 1
+    assert surface.starts == ["owned-guest"]
 
 
 @pytest.mark.parametrize("refusal", ["use_access", "setup_incomplete", "ineligible", "upgrade"])

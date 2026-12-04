@@ -27,6 +27,7 @@ from app.services.guest_admission import (
     GuestStartStoppedError,
     assert_start_active,
     guest_admission,
+    start_halt,
 )
 from app.services.guest_environment import GUEST_STATE_PATH, guest_environment, guest_environment_missing
 from app.services.guest_identity import (
@@ -154,7 +155,7 @@ async def _await_ready(client: DockerClient, agent: AgentRecord, *, created: boo
     if reference is None:
         raise GuestStartPreflightError("Guest reference is missing")
     operation = start_operation_id.get()
-    halted = None if operation is None else partial(start_store.halted, operation)
+    halted = None if operation is None else partial(start_halt, operation)
     try:
         ready = await guest_ready(client, reference, halted=halted)
     except GuestStartStoppedError:

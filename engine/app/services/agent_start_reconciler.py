@@ -15,6 +15,7 @@ from app.db.errors import DbError
 from app.db.session import flush_request_transaction
 from app.records.agent import AgentRecord
 from app.records.agent_start import AgentStartOperation
+from app.records.agent_start_retry import StartFailureCode
 from app.runtime.tasks import capped_backoff, loop_progress
 from app.services.agent_manager import agent_manager
 from app.services.agent_runtime_loss import guest_published, report_runtime_loss
@@ -25,7 +26,9 @@ from app.services.guest_admission import (
     GuestAdmissionError,
     GuestStartPreflightError,
     GuestStartStoppedError,
+    GuestStartYieldedError,
     assert_start_active,
+    guest_starts_yielding,
 )
 from app.services.guest_identity import (
     AGENT_LABEL,
@@ -56,38 +59,50 @@ async def execute_start(operation: AgentStartOperation, agent: AgentRecord, *, d
         return False
     try:
         published = await _execute_start(operation, agent)
+    except GuestStartYieldedError:
+        # Shutdown began: the attempt is given back, and the next process resumes the start at once.
+        await start_store.refund(operation)
+        raise
     except GuestAdmissionError as exc:
         code = "capacity_exceeded" if exc.code == "guest_memory_capacity_exceeded" else "configuration_failed"
-        await start_store.fail(operation, code)
+        await _record_failure(operation, code)
         raise
     except GuestImageUnavailableError as exc:
         await report_runtime_loss(agent, "image_unavailable", image=exc.image)
-        await start_store.fail(operation, "runtime_failed")
+        await _record_failure(operation, "runtime_failed")
         raise
     except GuestStartPreflightError as exc:
         code = "configuration_failed" if exc.code == "guest_recreation_required" else exc.code
-        await start_store.fail(operation, code)
+        await _record_failure(operation, code)
         raise
     except GuestOwnershipError:
-        await start_store.fail(operation, "ownership_conflict")
+        await _record_failure(operation, "ownership_conflict")
         raise
     except DockerBusyError:
         # The lane is full: the start stays pending and retries on its schedule.
-        await start_store.fail(operation, "capacity_exceeded")
+        await _record_failure(operation, "capacity_exceeded")
         raise
     except DbError, PsycopgError, RedisError:
-        await start_store.fail(operation, "publication_failed")
+        await _record_failure(operation, "publication_failed")
         raise
     except GuestStartStoppedError, OpenClawUpdateGateError:
         raise
     except Exception:
-        await start_store.fail(operation, "runtime_failed")
+        await _record_failure(operation, "runtime_failed")
         raise
     if not published:
-        await start_store.fail(operation, "publication_failed")
+        await _record_failure(operation, "publication_failed")
     else:
         await guest_published(agent, agent_manager._agent_dir(agent.id))
     return published
+
+
+async def _record_failure(operation: AgentStartOperation, code: StartFailureCode) -> None:
+    """Record why the attempt failed; once shutdown began, whatever ended an unpublished start is no failure."""
+    if guest_starts_yielding():
+        await start_store.refund(operation)
+        raise GuestStartYieldedError
+    await start_store.fail(operation, code)
 
 
 async def _execute_start(operation: AgentStartOperation, agent: AgentRecord) -> bool:
@@ -228,6 +243,9 @@ async def run_start_operation(operation: AgentStartOperation, *, due_only: bool,
     except GuestStartStoppedError as exc:
         # Superseded: already settled, with nothing failed and nothing to retry.
         logger.info("Pending guest start for agent {} ended at a checkpoint: {}", operation.agent_id, exc.reason)
+    except GuestStartYieldedError:
+        # Shutdown began first: nothing failed, and the next process resumes the start at once.
+        logger.info("Pending guest start for agent {} yielded to the next process", operation.agent_id)
     except DockerBusyError:
         # A skipped pass, not a failure: the operation retries on its schedule and the loop is healthy.
         logger.info("Pending guest start for agent {} skipped: the Docker lane is busy", operation.agent_id)

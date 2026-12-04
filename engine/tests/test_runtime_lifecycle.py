@@ -752,12 +752,13 @@ def fake_producer_drains(monkeypatch: pytest.MonkeyPatch, events: list[str], fai
 
 
 def producer_gates() -> dict[str, bool]:
-    from app.services import heartbeat, openclaw_routing, trigger_daemon
+    from app.services import guest_admission, heartbeat, openclaw_routing, trigger_daemon
 
     return {
         "trigger": trigger_daemon._admission.accepting,
         "heartbeat": heartbeat._admission.accepting,
         "wake": openclaw_routing._wake_admission.accepting,
+        "start": not guest_admission.guest_starts_yielding(),
     }
 
 
@@ -776,8 +777,8 @@ async def test_producer_gates_close_before_the_first_awaited_cleanup(monkeypatch
     monkeypatch.setattr(lifecycle, "drain_background_tasks", first_cleanup)
     # When
     await runtime.stop()
-    # Then all three gates were already closed and readiness already failed
-    assert seen == [{"trigger": False, "heartbeat": False, "wake": False}]
+    # Then the producer gates were already closed, starts already yield, and readiness already failed
+    assert seen == [{"trigger": False, "heartbeat": False, "wake": False, "start": False}]
     assert runtime.readiness.draining
 
 
@@ -928,11 +929,11 @@ async def test_repeated_lifespans_reopen_producer_gates(monkeypatch: pytest.Monk
     monkeypatch.setattr(lifecycle, "init_pool", noop)
     monkeypatch.setattr(lifecycle, "bootstrap", noop)
     monkeypatch.setattr(audit_logger, "write_audit_log", noop)
-    # When / Then each lifespan starts open and ends closed
+    # When / Then each lifespan starts open, with starts running to their end, and ends closed, with starts yielding
     for _ in range(2):
         async with lifecycle.lifespan(FastAPI()):
-            assert producer_gates() == {"trigger": True, "heartbeat": True, "wake": True}
-        assert producer_gates() == {"trigger": False, "heartbeat": False, "wake": False}
+            assert producer_gates() == {"trigger": True, "heartbeat": True, "wake": True, "start": True}
+        assert producer_gates() == {"trigger": False, "heartbeat": False, "wake": False, "start": False}
 
 
 @pytest.mark.parametrize("budget_seconds", [90, 300])

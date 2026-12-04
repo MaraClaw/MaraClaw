@@ -22,6 +22,7 @@ from app.records.user import UserRecord
 from app.services import (
     agent_lifecycle as lifecycle,
     agent_start_reconciler as reconciler,
+    guest_admission,
     openclaw_update_exclusion as exclusion,
 )
 from app.services.agent_setup_lock import setup_workspace_lock
@@ -435,6 +436,34 @@ async def test_stopped_start_answers_409_without_failure_or_runtime(surface, mon
     assert recover.await_count == (0 if seen_at == "reservation" else 1)
     assert "persist" not in runtime.events
     assert runtime.committed == agent
+
+
+async def test_draining_recovery_start_answers_503_and_gives_its_attempt_back(surface, monkeypatch):
+    # Given a synchronous recovery start that reaches a checkpoint once the process began draining.
+    app, runtime, agent = surface
+    fail, refund, reported = AsyncMock(), AsyncMock(), Mock()
+    monkeypatch.setattr(lifecycle.start_store, "halted", AsyncMock(return_value=None))
+    monkeypatch.setattr(lifecycle.start_store, "fail", fail)
+    monkeypatch.setattr(lifecycle.start_store, "refund", refund)
+    monkeypatch.setattr(lifecycle, "report_exception", reported)
+    monkeypatch.setattr(guest_admission, "_yielding", True)
+
+    async def start(record):
+        await assert_start_active(start_operation_id.get())
+        record.status, record.container_id, record.container_port = "running", "new", 18889
+        return "new"
+
+    monkeypatch.setattr(lifecycle.agent_manager, "start_container", start)
+    # When it runs.
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(f"/api/agents/{agent.id}/start-new-container")
+    # Then it yields: 503 for the caller, its attempt given back, and no failure, incident or runtime recorded.
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "guest_start_deferred"
+    refund.assert_awaited_once()
+    fail.assert_not_awaited()
+    reported.assert_not_called()
+    assert "persist" not in runtime.events
 
 
 @pytest.mark.parametrize("operation", ["start", "stop"])
