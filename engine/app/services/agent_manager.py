@@ -560,7 +560,8 @@ class AgentManager:
         # A guest with the default 2 GiB limit idles at 0.9 to 1.3 GiB and every running child is an in-process model
         # stream. The defaults allow nesting to depth 5, 5 children per session, 8 running and no run timeout. Depth 1
         # means a child cannot spawn, two children keep a session's fan-out small, and 900 s matches the longest run
-        # budget the engine sets itself (HEARTBEAT_RUN_BUDGET_SECONDS; a chat turn gets 840 s).
+        # budget the engine sets itself (HEARTBEAT_RUN_BUDGET_SECONDS; a chat turn gets 840 s). Swarm collectors
+        # (`sessions_spawn` with `collect`) stay outside the child caps.
         defaults["subagents"] = {
             "maxSpawnDepth": 1,
             "maxChildrenPerAgent": 2,
@@ -656,10 +657,6 @@ class AgentManager:
             # Code Mode defaults to auto for models whose catalog entry prefers it and ignores `toolSearch.exclude`, which
             # would hide those Knowledge tools again; the Tavily skills also assume Tool Search plus `exec`.
             "codeMode": False,
-            # A Swarm collector (`sessions_spawn` with `collect`) is outside the per-session child cap, and every spawn
-            # without a `groupId` forms a group of its own, so no Swarm limit binds it: eight ran at once and took an idle
-            # guest to 96% of the 2 GiB limit. Disabled, the call is refused and the subagent bounds above hold.
-            "swarm": False,
         }
 
         return config

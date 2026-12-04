@@ -189,7 +189,6 @@ def test_unset_experiments_keep_original_generated_json_bytes(monkeypatch):
                 ]
             },
             "codeMode": False,
-            "swarm": False,
         },
     }
     assert json.dumps(actual, indent=2).encode() == json.dumps(expected, indent=2).encode()
