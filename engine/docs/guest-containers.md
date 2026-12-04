@@ -946,20 +946,31 @@ leaves the guest as it is; the log says `Pending guest start for agent <id> yiel
 next process`. The next process resumes the operation on its first reconciler pass and adopts
 the running guest. A requested `/start` is a route background task that the shutdown drains
 first; `/start-new-container` answers 503 `guest_start_deferred`. `Runtime.start` reopens the
-flag. The engine container's stop timeout (115 s by default) is unchanged. Measured with the
+flag. The engine container's stop timeout (115 s by default) is unchanged, and
+`start-from-docker.sh` stops a previous engine container with `docker stop -t` of that same value
+before it removes it, so a redeploy delivers SIGTERM and the yield can run. Measured with the
 engine as a host process (uvicorn 0.55.0, HTTP grace 30 s, cleanup budget 75 s) and the
 2026.12.1 guest image: the process exited 0.9 s (guest paused to hold readiness open) and 2.0
 s after SIGTERM with the operation pending, its attempt refunded and no failure code, and the
 next process published `running` about 3 to 8 s after its boot on the same container without a
 request. Without the yield, with the guest paused past the grace, the held request was
 cancelled after 30 s, the process exited 30.2 s after SIGTERM and the start was abandoned with
-its attempt consumed and no failure recorded. SIGKILL bypasses the yield (`start-from-docker.sh`
-removes a previous container with `rm -f`): the attempt stays consumed, and the next process
-waits for the reserved backoff (10 s after a first attempt) and adopts the same guest (host
-process killed with SIGKILL, same image, one guest left). Not measured: the engine inside its
-container image (`docker stop` timeout, entrypoint). A graceful SIGTERM exit reports signal 15
-(143 as a container exit code) because uvicorn re-raises the captured signal; it is not a
-crash. Engine logs need `PYTHONUNBUFFERED=1` (the image sets it): a process started without it
+its attempt consumed and no failure recorded. SIGKILL bypasses the yield (for example
+`docker rm -f`; `start-from-docker.sh` stops the previous engine container with `docker stop -t`
+first, while the web launchers still use `rm -f` alone): the attempt stays consumed, and the next
+process waits for the reserved backoff (10 s after a first attempt) and adopts the same guest
+(host process killed with SIGKILL, same image, one guest left). Measured with throwaway containers
+from the engine image on Docker Desktop for macOS (`tini -s`, `entrypoint.sh`, `gosu`, `bash -c`,
+`PROCESS_ROLE=worker`, a START_COMMAND that traps TERM): the launcher's block
+(`docker stop -t 115`, then `rm -f`), extracted from the script, reached the point of the new
+`docker run` in 5 of 5 runs for a plain container and 5 of 5 for a `--rm` container, each
+throwaway container exited 0 after writing its trap file, and a plain `rm -f` gave 137 and no
+file. Not measured: the launcher run as a whole, the uvicorn drain inside the engine image, the
+115 s window and the escalation to SIGKILL, a START_COMMAND that forks a nested bash, and the wait
+for a `--rm` container that is still being removed (`ENGINE_REMOVAL_WAIT_SECONDS`), which did not
+trigger in 15 live runs and is covered by fake-docker tests only. A graceful SIGTERM exit reports
+signal 15 (143 as a container exit code) because uvicorn re-raises the captured signal; it is not
+a crash. Engine logs need `PYTHONUNBUFFERED=1` (the image sets it): a process started without it
 loses its buffered log on any signal exit.
 
 Stop cancels start intent and commits its runtime outcome inside the per-agent
