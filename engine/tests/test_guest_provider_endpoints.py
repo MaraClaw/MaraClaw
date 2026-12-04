@@ -333,3 +333,38 @@ def test_a_key_the_guest_does_not_receive_is_not_referenced_even_when_its_variab
     endpoints = resolve(row("custom", base_url="https://llm.example/v1"), key_rows=())
 
     assert "apiKey" not in entries(endpoints, {"CUSTOM_API_KEY": "secret"})["custom"]
+
+
+@pytest.mark.parametrize(("provider", "guest_id"), [("openai", "openai"), ("grok", "xai"), ("xai", "xai")])
+def test_a_provider_a_subscription_row_signs_in_to_keeps_its_default_endpoint(provider: str, guest_id: str) -> None:
+    proxied = row(provider, base_url="https://proxy.example/v1")
+
+    endpoints = resolve_guest_endpoints(proxied, key_rows=(proxied,), oauth_providers={guest_id})
+
+    assert entries(endpoints) == {}
+    assert endpoints.withheld == (guest_id,)
+
+
+def test_the_endpoint_of_another_provider_survives_a_subscription_row() -> None:
+    proxied = row("deepseek", base_url="https://proxy.example/v1")
+
+    endpoints = resolve_guest_endpoints(proxied, key_rows=(proxied,), oauth_providers={"openai", "xai"})
+
+    assert set(entries(endpoints)) == {"deepseek"}
+    assert endpoints.withheld == ()
+
+
+def test_a_row_already_on_the_default_endpoint_withholds_nothing() -> None:
+    endpoints = resolve_guest_endpoints(row("openai"), key_rows=(), oauth_providers={"openai"})
+
+    assert endpoints == GuestEndpoints((), (), ())
+
+
+def test_each_oauth_provider_withholds_only_its_own_entry() -> None:
+    openai_row = row("openai", base_url="https://one.example/v1")
+    xai_row = row("xai", base_url="https://two.example/v1")
+
+    endpoints = resolve_guest_endpoints(openai_row, xai_row, key_rows=(openai_row, xai_row), oauth_providers={"xai"})
+
+    assert entries(endpoints) == {"openai": {"baseUrl": "https://one.example/v1"}}
+    assert endpoints.withheld == ("xai",)

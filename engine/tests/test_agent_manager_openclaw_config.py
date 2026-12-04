@@ -504,6 +504,38 @@ def test_write_guest_config_stores_openai_oauth_profile(monkeypatch, tmp_path) -
     assert legacy["openai"]["accountId"] == "acct-from-row"
 
 
+def test_a_chatgpt_row_never_fills_the_xai_profile(monkeypatch, tmp_path) -> None:
+    settings = GuestSettings(agent_manager_module.settings, storage_root=str(tmp_path))
+    monkeypatch.setattr(agent_manager_module, "settings", settings)
+    monkeypatch.setattr(agent_manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    monkeypatch.setattr(agent_manager_module.settings, "TAVILY_API_KEY", "")
+    monkeypatch.setattr(agent_manager_module, "get_model_api_key", lambda row: row.api_key_encrypted)
+    monkeypatch.setattr(agent_manager_module, "decrypt_data", lambda raw, _key: raw)
+    manager = AgentManager.__new__(AgentManager)
+    agent_id = uuid.uuid4()
+    agent_dir = tmp_path / str(agent_id)
+    agent_dir.mkdir()
+    agent: Any = SimpleNamespace(id=agent_id, name="ChatGPT Agent", creator_id=uuid.uuid4(), primary_model_id=None)
+    access = ".".join(("a" * 30, "b" * 30, "c" * 30))
+    primary: Any = SimpleNamespace(
+        id=uuid.uuid4(),
+        provider="openai",
+        model="gpt-5.6-terra",
+        api_key_encrypted=access,
+        refresh_token_encrypted="oa-sub-refresh-token",
+        token_expires_at=datetime.now(UTC) + timedelta(hours=2),
+        auth_kind="chatgpt_subscription",
+        label="ChatGPT",
+    )
+
+    assert manager.write_guest_config(agent, primary=primary, selected=primary) is not None
+
+    profiles = json.loads((agent_dir / "agents" / "main" / "agent" / "auth-profiles.json").read_text(encoding="utf-8"))
+    assert set(profiles["profiles"]) == {OPENAI_OAUTH_PROFILE_ID}
+    legacy = json.loads((agent_dir / "credentials" / "oauth.json").read_text(encoding="utf-8"))
+    assert set(legacy) == {"openai"}
+
+
 def _grok_subscription_model(tenant_id: uuid.UUID | None = None) -> LLMModelRecord:
     return LLMModelRecord(
         id=uuid.uuid4(),

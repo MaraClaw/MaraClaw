@@ -8,7 +8,7 @@ import shutil
 import sqlite3
 import tempfile
 import uuid
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -92,6 +92,7 @@ __all__ = [
     "is_grok_subscription",
     "looks_like_oauth_access_token",
     "looks_like_xai_console_key",
+    "oauth_profile_provider",
     "openai_oauth_credential",
     "xai_oauth_credential",
 ]
@@ -100,6 +101,9 @@ settings = get_settings()
 
 XAI_OAUTH_PROFILE_ID = "xai:default"
 OPENAI_OAUTH_PROFILE_ID = "openai:default"
+# The provider id a subscription row signs in to, with the auth profile that carries its token. The config's auth block and
+# the guest endpoints both read it, so a provider that gets a profile also keeps its default endpoint.
+_OAUTH_PROFILE_IDS = {"xai": XAI_OAUTH_PROFILE_ID, "openai": OPENAI_OAUTH_PROFILE_ID}
 _LEGACY_AUTH_PROFILES_PATH = Path("agents/main/agent/auth-profiles.json")
 _LEGACY_OAUTH_PATH = Path("credentials/oauth.json")
 _guest_config_fingerprints: dict[str, str] = {}
@@ -139,6 +143,15 @@ def is_chatgpt_subscription(model: LLMModelRecord | None) -> bool:
     return bool((getattr(model, "auth_kind", None) or "") == AUTH_KIND_CHATGPT_SUBSCRIPTION)
 
 
+def oauth_profile_provider(model: LLMModelRecord | None) -> str | None:
+    """The provider id whose OAuth profile carries this subscription row's token: Grok to xai, ChatGPT to openai."""
+    if is_grok_subscription(model):
+        return "xai"
+    if is_chatgpt_subscription(model):
+        return "openai"
+    return None
+
+
 async def ensure_fresh_access_token(model: LLMModelRecord) -> LLMModelRecord:
     """Refresh a Grok or ChatGPT subscription token when it is about to expire."""
     if is_chatgpt_subscription(model):
@@ -167,7 +180,8 @@ def _token_expires_ms(model: LLMModelRecord) -> int:
 
 def xai_oauth_credential(model: LLMModelRecord | None) -> JsonObject | None:
     """OpenClaw auth-profile payload for a SuperGrok / X Premium row."""
-    if model is None:
+    # A ChatGPT access token is a JWT, so it passes looks_like_oauth_access_token, but it is not an xAI token.
+    if model is None or is_chatgpt_subscription(model):
         return None
     access = get_model_api_key(model).strip()
     if not access:
@@ -360,12 +374,20 @@ class AgentManager:
 
     @staticmethod
     def _guest_endpoints(
-        *models: LLMModelRecord | None, keys: Mapping[str, tuple[LLMModelRecord, str]]
+        *models: LLMModelRecord | None,
+        keys: Mapping[str, tuple[LLMModelRecord, str]],
+        stored_oauth: Collection[str] = (),
     ) -> GuestEndpoints:
-        """Endpoints of the rows the guest can use; a subscription row has no pool endpoint."""
+        """Endpoints of the rows the guest can use; a subscription row has no pool endpoint.
+
+        OpenClaw 2026.11.13 and 2026.12.1 send an OAuth token to the overridden endpoint of the provider it belongs to, so
+        a provider a selected row signs in to, or whose profile the guest still stores, keeps its default endpoint.
+        """
+        signing_in = {provider for row in models if (provider := oauth_profile_provider(row)) is not None}
         return resolve_guest_endpoints(
-            *(row for row in models if not (is_grok_subscription(row) or is_chatgpt_subscription(row))),
+            *(row for row in models if oauth_profile_provider(row) is None),
             key_rows=[row for row, _ in keys.values()],
+            oauth_providers=signing_in.union(stored_oauth),
         )
 
     def _atomic_write_json(self, path: Path, data: JsonObject) -> bool:
@@ -404,6 +426,11 @@ class AgentManager:
                     return set()
         except sqlite3.Error, ValueError, RecursionError:
             return set()
+
+    def _stored_oauth_providers(self, agent_id: uuid.UUID) -> frozenset[str]:
+        """The providers whose OAuth profile the guest's state stores, whether or not a row selects it now."""
+        stored = self._stored_oauth_profile_ids(self._agent_dir(agent_id))
+        return frozenset(provider for provider, profile_id in _OAUTH_PROFILE_IDS.items() if profile_id in stored)
 
     def _sync_guest_oauth(
         self,
@@ -467,6 +494,7 @@ class AgentManager:
         primary: LLMModelRecord | None,
         fallback: LLMModelRecord | None,
         resources_profile: GatewayResourceProfile | None = None,
+        stored_oauth: frozenset[str] = frozenset(),
     ) -> str:
         parts: list[str] = ["native-gateway-rpc-v3"]
         for row in (primary, fallback):
@@ -479,7 +507,7 @@ class AgentManager:
             digest = hashlib.sha256(secret.encode()).hexdigest()[:16] if secret.strip("|") else ""
             parts.append(f"{ref}:{kind}:{expires}:{digest}")
         keys = self._provider_keys(primary, fallback, warn=False)
-        endpoints = self._guest_endpoints(primary, fallback, keys=keys).endpoints
+        endpoints = self._guest_endpoints(primary, fallback, keys=keys, stored_oauth=stored_oauth).endpoints
         parts.append(hashlib.sha256(repr(endpoints).encode()).hexdigest()[:16] if endpoints else "")
         parts.extend(
             str(value)
@@ -511,7 +539,10 @@ class AgentManager:
             logger.info("[OpenClaw] skip guest config write; dir missing for {}", agent.id)
             return None
         fingerprint = self._guest_config_fingerprint(
-            primary=primary, fallback=fallback, resources_profile=self._resources_profile(agent.id)
+            primary=primary,
+            fallback=fallback,
+            resources_profile=self._resources_profile(agent.id),
+            stored_oauth=self._stored_oauth_providers(agent.id),
         )
         path = agent_dir / "openclaw.json"
         with GUEST_CONFIG_SCOPES.hold(agent.id):
@@ -606,10 +637,17 @@ class AgentManager:
         env: JsonObject = {name: secret for name, (_, secret) in keys.items()}
         env["MARACLAW_API_BASE"] = guest_engine_base_url()
         config["env"] = {"vars": env}
-        endpoints = self._guest_endpoints(model, fallback, keys=keys)
+        endpoints = self._guest_endpoints(
+            model, fallback, keys=keys, stored_oauth=self._stored_oauth_providers(agent.id)
+        )
         for provider_id in endpoints.conflicts:
             logger.warning(
                 "[OpenClaw] pool rows for {} disagree on the endpoint; the key-supplying row's endpoint is used",
+                provider_id,
+            )
+        for provider_id in endpoints.withheld:
+            logger.warning(
+                "[OpenClaw] an OAuth profile signs in to {}; the guest keeps its default endpoint, not the pool row's",
                 provider_id,
             )
         providers = endpoints.providers(env)
@@ -617,12 +655,11 @@ class AgentManager:
             config["models"] = {"providers": providers}
         auth_profiles: JsonObject = {}
         auth_order: JsonObject = {}
-        if any(is_grok_subscription(row) for row in (model, fallback)):
-            auth_profiles[XAI_OAUTH_PROFILE_ID] = {"provider": "xai", "mode": "oauth"}
-            auth_order["xai"] = [XAI_OAUTH_PROFILE_ID]
-        if any(is_chatgpt_subscription(row) for row in (model, fallback)):
-            auth_profiles[OPENAI_OAUTH_PROFILE_ID] = {"provider": "openai", "mode": "oauth"}
-            auth_order["openai"] = [OPENAI_OAUTH_PROFILE_ID]
+        signing_in = {oauth_profile_provider(row) for row in (model, fallback)}
+        for provider, profile_id in _OAUTH_PROFILE_IDS.items():
+            if provider in signing_in:
+                auth_profiles[profile_id] = {"provider": provider, "mode": "oauth"}
+                auth_order[provider] = [profile_id]
         if auth_profiles:
             config["auth"] = {"profiles": auth_profiles, "order": auth_order}
 
@@ -958,6 +995,7 @@ class AgentManager:
                 primary=models.primary,
                 fallback=models.fallback,
                 resources_profile=self._resources_profile(agent.id),
+                stored_oauth=self._stored_oauth_providers(agent.id),
             )
         self._ensure_openclaw_workspace_layout(agent_dir)
         gateway_token = ensure_gateway_token(agent_dir)

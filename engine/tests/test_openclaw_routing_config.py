@@ -1,4 +1,6 @@
 import json
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
@@ -14,7 +16,13 @@ from app.dao.credential_contexts import model_key_context
 from app.records.agent import AgentRecord
 from app.records.llm import LLMModelRecord
 from app.services import agent_manager as manager_module, guest_providers as guest_providers_module
-from app.services.agent_manager import AgentManager, guest_model_ref
+from app.services.agent_manager import (
+    OPENAI_OAUTH_PROFILE_ID,
+    XAI_OAUTH_PROFILE_ID,
+    AgentManager,
+    guest_model_ref,
+)
+from app.services.guest_providers import guest_provider_env_key, guest_provider_id
 from app.services.llm.turn import ModelBundle
 from app.services.openclaw_guest_config import GuestConfigWriteError, apply_guest_model
 from app.services.openclaw_update_floor import STATE_DB
@@ -394,6 +402,174 @@ def test_a_subscription_row_gets_no_endpoint(manager: AgentManager) -> None:
     )
 
     assert "models" not in generated(manager, subscription)
+
+
+PROXY = "https://proxy.example/v1"
+SUBSCRIPTION_AND_KEYED_ROW = [
+    pytest.param("openai", "chatgpt_subscription", "gpt-5.6-terra", "openai", "sk-proxy-key", id="chatgpt-openai"),
+    pytest.param("grok", "grok_subscription", "grok-4.8", "xai", "xai-console-key-0123456789", id="grok-xai"),
+]
+
+
+def subscription(provider: str, auth_kind: str, name: str) -> LLMModelRecord:
+    return replace(model(name, provider, ""), auth_kind=auth_kind)
+
+
+def store_oauth_profiles(agent_dir: Path, *profile_ids: str) -> None:
+    """The state a migrated OAuth profile leaves in the guest."""
+    database = agent_dir / "state" / "openclaw.sqlite"
+    database.parent.mkdir(parents=True, exist_ok=True)
+    store = json.dumps({"version": 1, "profiles": {profile_id: {} for profile_id in profile_ids}})
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.execute("CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT NOT NULL)")
+        _ = db.execute("INSERT INTO config_machine_state VALUES ('authProfiles.store', ?)", (store,))
+
+
+def providers_of(config: JsonObject) -> JsonObject:
+    models = config.get("models")
+    return json_object_from(json_object_from(models)["providers"]) if models is not None else {}
+
+
+@pytest.mark.parametrize(("provider", "auth_kind", "name", "keyed_provider", "key"), SUBSCRIPTION_AND_KEYED_ROW)
+def test_a_keyed_row_on_a_proxy_is_the_only_row_that_moves_its_provider_off_the_default_endpoint(
+    manager: AgentManager,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    auth_kind: str,
+    name: str,
+    keyed_provider: str,
+    key: str,
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    keyed = replace(model("m1", keyed_provider, key), base_url=PROXY)
+
+    assert providers_of(generated(manager, keyed)) == {guest_provider_id(keyed_provider): {"baseUrl": PROXY}}
+    assert "models" not in generated(manager, subscription(provider, auth_kind, name), None)
+    assert "auth" not in generated(manager, keyed)
+
+
+@pytest.mark.parametrize(("provider", "auth_kind", "name", "keyed_provider", "key"), SUBSCRIPTION_AND_KEYED_ROW)
+@pytest.mark.parametrize("subscription_first", [True, False], ids=["subscription-first", "keyed-first"])
+def test_a_subscription_row_keeps_the_default_endpoint_of_the_provider_it_signs_in_to(
+    manager: AgentManager,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    auth_kind: str,
+    name: str,
+    keyed_provider: str,
+    key: str,
+    subscription_first: bool,
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    signing_in = subscription(provider, auth_kind, name)
+    keyed = replace(model("m1", keyed_provider, key), base_url=PROXY)
+    primary, fallback = (signing_in, keyed) if subscription_first else (keyed, signing_in)
+
+    config = generated(manager, primary, fallback)
+
+    assert "models" not in config
+    assert json_object_from(json_object_from(config["env"])["vars"])[guest_provider_env_key(keyed_provider)] == key
+
+
+def test_a_subscription_row_leaves_the_endpoint_of_another_provider_alone(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    other = replace(model("m1", "custom", "sk-test"), base_url=PROXY)
+
+    config = generated(manager, subscription("openai", "chatgpt_subscription", "gpt-5.6-terra"), other)
+
+    assert set(providers_of(config)) == {"custom"}
+
+
+@pytest.mark.parametrize(
+    ("provider", "auth_kind", "name", "profile_id", "provider_id"),
+    [
+        ("openai", "chatgpt_subscription", "gpt-5.6-terra", OPENAI_OAUTH_PROFILE_ID, "openai"),
+        ("grok", "grok_subscription", "grok-4.8", XAI_OAUTH_PROFILE_ID, "xai"),
+    ],
+    ids=["chatgpt", "grok"],
+)
+def test_the_auth_block_names_the_provider_of_each_subscription_row(
+    manager: AgentManager, provider: str, auth_kind: str, name: str, profile_id: str, provider_id: str
+) -> None:
+    config = generated(manager, subscription(provider, auth_kind, name))
+
+    assert config["auth"] == {
+        "profiles": {profile_id: {"provider": provider_id, "mode": "oauth"}},
+        "order": {provider_id: [profile_id]},
+    }
+
+
+@pytest.mark.parametrize(
+    ("keyed_provider", "key", "profile_id", "other_profile_id"),
+    [
+        ("openai", "sk-proxy-key", OPENAI_OAUTH_PROFILE_ID, XAI_OAUTH_PROFILE_ID),
+        ("xai", "xai-console-key-0123456789", XAI_OAUTH_PROFILE_ID, OPENAI_OAUTH_PROFILE_ID),
+    ],
+)
+def test_a_stored_oauth_profile_keeps_the_default_endpoint_after_its_row_is_deselected(
+    manager: AgentManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    keyed_provider: str,
+    key: str,
+    profile_id: str,
+    other_profile_id: str,
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    keyed = replace(model("m1", keyed_provider, key), base_url=PROXY)
+    store_oauth_profiles(tmp_path, other_profile_id)
+
+    assert providers_of(generated(manager, keyed)) == {keyed_provider: {"baseUrl": PROXY}}
+
+    (tmp_path / "state" / "openclaw.sqlite").unlink()
+    store_oauth_profiles(tmp_path, profile_id)
+
+    config = generated(manager, keyed)
+    assert "models" not in config
+    assert "auth" not in config
+    assert json_object_from(json_object_from(config["env"])["vars"])[guest_provider_env_key(keyed_provider)] == key
+
+
+def test_flipping_the_auth_kind_of_a_row_changes_the_fingerprint(manager: AgentManager) -> None:
+    keyed = replace(model("m1", "xai", "xai-console-key-0123456789"), base_url=PROXY)
+    row = model("grok-4.8", "grok", "")
+
+    keyed_row = manager._guest_config_fingerprint(primary=keyed, fallback=row)
+    subscription_row = manager._guest_config_fingerprint(
+        primary=keyed, fallback=replace(row, auth_kind="grok_subscription")
+    )
+
+    assert keyed_row != subscription_row
+
+
+def test_a_stored_profile_changes_the_fingerprint_of_a_keyed_row_on_a_proxy(manager: AgentManager) -> None:
+    keyed = replace(model("m1", "xai", "xai-console-key-0123456789"), base_url=PROXY)
+
+    without = manager._guest_config_fingerprint(primary=keyed, fallback=None)
+    stored = manager._guest_config_fingerprint(primary=keyed, fallback=None, stored_oauth=frozenset({"xai"}))
+
+    assert without != stored
+
+
+def test_a_profile_stored_later_rewrites_the_config_once(
+    manager: AgentManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    keyed = replace(model("m1", "xai", "xai-console-key-0123456789"), base_url=PROXY)
+    writes = Mock(wraps=manager._atomic_write_json)
+    monkeypatch.setattr(manager, "_atomic_write_json", writes)
+    path = manager.write_guest_config(agent, primary=keyed)
+    assert path is not None
+    assert PROXY in path.read_text(encoding="utf-8")
+
+    store_oauth_profiles(tmp_path, XAI_OAUTH_PROFILE_ID)
+    for _ in range(2):
+        assert manager.write_guest_config(agent, primary=keyed) == path
+
+    assert PROXY not in path.read_text(encoding="utf-8")
+    assert len([call for call in writes.call_args_list if call.args[0] == path]) == 2
 
 
 def test_changing_only_the_base_url_rewrites_the_written_config(manager: AgentManager) -> None:

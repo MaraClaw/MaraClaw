@@ -75,19 +75,25 @@ class GuestEndpoint:
 class GuestEndpoints:
     endpoints: tuple[GuestEndpoint, ...]
     conflicts: tuple[str, ...]
+    withheld: tuple[str, ...] = ()
 
     def providers(self, env: Mapping[str, object]) -> JsonObject:
         """The ``models.providers`` object, empty when no row leaves its default endpoint."""
         return {endpoint.provider_id: json_object_from(endpoint.entry(env)) for endpoint in self.endpoints}
 
 
-def resolve_guest_endpoints(*rows: LLMModelRecord | None, key_rows: Collection[LLMModelRecord]) -> GuestEndpoints:
+def resolve_guest_endpoints(
+    *rows: LLMModelRecord | None, key_rows: Collection[LLMModelRecord], oauth_providers: Collection[str] = ()
+) -> GuestEndpoints:
     """Endpoints of the rows that use the guest, one per guest key variable.
 
     ``key_rows`` are the rows whose key the guest receives. The one of a variable owns that variable's endpoint, so a
     key never travels to another row's URL, whichever row comes first and whichever key was skipped. Rows of the same
     variable that disagree with the owner (another endpoint, or another spelling of the provider id) get no entry
     and are reported as conflicts, which keeps today's behaviour for them.
+
+    ``oauth_providers`` are the provider ids a subscription row signs in to. OpenClaw sends that OAuth token to an
+    overridden endpoint of the same id, so those ids keep the OpenClaw default endpoint and are reported as withheld.
     """
     by_variable: dict[str, list[LLMModelRecord]] = {}
     for row in rows:
@@ -95,6 +101,7 @@ def resolve_guest_endpoints(*rows: LLMModelRecord | None, key_rows: Collection[L
             by_variable.setdefault(guest_provider_env_key(row.provider), []).append(row)
     endpoints: list[GuestEndpoint] = []
     conflicts: list[str] = []
+    withheld: list[str] = []
     for group in by_variable.values():
         supplier = next((row for row in group if any(row is key_row for key_row in key_rows)), None)
         owner = supplier or next((row for row in group if row.api_key_encrypted), group[0])
@@ -107,9 +114,13 @@ def resolve_guest_endpoints(*rows: LLMModelRecord | None, key_rows: Collection[L
         if len(agreeing) != len(group):
             conflicts.append(provider_id)
         endpoint = _endpoint(provider_id, owner, agreeing, keyed=supplier is not None)
-        if endpoint is not None:
+        if endpoint is None:
+            continue
+        if endpoint.provider_id in oauth_providers:
+            withheld.append(endpoint.provider_id)
+        else:
             endpoints.append(endpoint)
-    return GuestEndpoints(tuple(endpoints), tuple(conflicts))
+    return GuestEndpoints(tuple(endpoints), tuple(conflicts), tuple(withheld))
 
 
 def _normalize_url(value: str | None) -> str:
