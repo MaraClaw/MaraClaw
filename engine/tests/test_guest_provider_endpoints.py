@@ -148,6 +148,15 @@ def test_a_responses_provider_gets_the_responses_api() -> None:
     }
 
 
+def test_an_env_name_the_guest_cannot_resolve_is_never_referenced() -> None:
+    endpoints = resolve_guest_endpoints(row("openai-response", base_url="https://llm.example/v1"))
+
+    result = entries(endpoints, {"OPENAI-RESPONSE_API_KEY": "secret"})
+
+    assert result["openai-response"].get("api") == "openai-responses"
+    assert "apiKey" not in result["openai-response"]
+
+
 def test_a_keyless_row_gets_no_api_key_reference() -> None:
     result = providers(row("custom", key="", base_url="https://llm.example/v1"))
 
