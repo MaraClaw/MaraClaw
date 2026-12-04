@@ -151,7 +151,7 @@ unchanged). A claim refused before any RPC also paces its requested lane on
 missing-lane or cancelled claim leaves pacing untouched. Any terminal or uncertain
 outcome clears it; a restart or another instance starts again at one second.
 An uncertain head blocks its lane until a conclusive completion or one of the exact
-restart shapes above settles it; `agent.wait` does not (see the gateway answer below). Any operator recovery must first establish that no old guest
+restart shapes above settles it; an engine-side `agent.wait` does not (see the `bootId` paragraph below). Any operator recovery must first establish that no old guest
 execution remains; a detached Gateway run is not proven cancelled by stopping the
 local Docker CLI. This is not an exactly-once execution guarantee.
 
@@ -252,7 +252,7 @@ terminal answer, 950 total and 960 for Docker execution. When that wait or the 9
 after the gateway accepted the run, the adapter sends one `sessions.abort` for the run and waits up to 10
 seconds for the original agent response: that answer settles the turn with the status it carries (an abort
 answers `timeout`, a stalled lane `error`), otherwise the outcome stays uncertain, because closing the socket
-does not stop an accepted run. Nothing is aborted before acceptance or for an `in_flight` answer. A terminal `timeout` with empty text is not always a turn deadline: the gateway also answers it when it gives up a run
+does not stop an accepted run. Nothing is aborted before acceptance. An `in_flight` answer proves the key is running in this very gateway process, so the adapter sends `agent.wait` for the run on the same socket (no reconnect, no second `agent` request); at the same deadlines as an accepted run (840 s plus 30 s of grace, or the 940-second total timer) it sends one `sessions.abort` and ends uncertain with the deadline code. Any failure of that wait (an error answer, a closed socket, an `ok` answer without text) ends as an `in_flight` answer did before: uncertain, admission `accepted`, code `in_flight`. Which `agent.wait` answers settle a turn is described under "Resuming a lost socket" below. A terminal `timeout` with empty text is not always a turn deadline: the gateway also answers it when it gives up a run
 that was still waiting behind another one (its own queue deadline, a `sessions.abort` or a restart). The gateway answer
 below tells the two apart. A session step without an answer is `session_timeout`; like every failure
 before the `agent` request is sent, it is `not_admitted`/`not_submitted` and the engine
@@ -263,11 +263,49 @@ any other type is `invalid_request`). Terminal and uncertain outcomes, never `no
 object, parsed into `openclaw_gateway_rpc.GatewayAnswer`: `startSeen` (a lifecycle `start` event for the run arrived),
 `bootId` (the gateway's boot id from `hello-ok`, new at every start), `status`, `summary`, `stopReason`, `timeoutPhase`,
 `providerStarted`, `reason`, `pendingInputId`, `replaySafe`, `acceptedAt`, `error {code, message}` (a failed `agent`
-response) and `close {code, reason}` (the socket closed). Any field may be missing, a malformed one counts as missing
+response), `close {code, reason}` (the first close of the socket) and `reconciled` (the turn was settled through `agent.wait` after a socket loss, see below). Any field may be missing, a malformed one counts as missing
 and a malformed object is dropped, so the outcome then settles as it did before. The key is opt-in because an older
 engine rejects an outcome with an unknown key: an adapter staged before the key existed ignores it, and an engine that
 does not ask gets the old outcome shape, so a deploy that mixes the two is safe. The adapter is rewritten whenever its
 bytes differ before every turn (`prepare_native_gateway_files`).
+
+Resuming a lost socket. A closed or failed socket does not stop an accepted run. When the socket
+closes or errors after `accepted` and before a terminal answer, the adapter reconnects once and sends
+only `connect` and `agent.wait {runId, timeoutMs}`; the `agent` request and `sessions.create` are never
+sent again, because a re-sent key can run again after a restart. The turn stays uncertain, with the code
+of the loss (`socket_closed` or `socket_error`), when the close code is 1012, when the first `hello-ok`
+carried no `bootId` (possible on 2026.11.13), when the new `hello-ok` carries another `bootId`, when the
+adapter already sent its own `sessions.abort`, when the loss came before `accepted`, and when the
+reconnect fails or closes (there is no second reconnect, and the reconnect has its own 10-second bound).
+A late error or close on the replaced socket is ignored. Every `agent.wait` asks for `timeoutMs` = the
+smaller of 20,000 and the time left, where the time left runs to the sooner of the terminal wait (840 s
+plus 30 s from acceptance) and the 940-second total timer; a bare `{runId, status: "timeout"}` without
+`endedAt` only ends that slice, so the adapter waits again. When no time is left, it sends
+`sessions.abort` once on the resumed socket and ends uncertain with `terminal_timeout` or `total_timeout`
+when the abort answers or after 10 seconds; a later `agent.wait` answer is not read.
+
+Only an answer that carries `endedAt` settles the turn. `status` `ok` with `terminalReply.disposition`
+`visible` and non-empty `terminalReply.text` is a terminal `ok` whose text is that reply text (the live
+stream text is partial after a drop and is never used); `status` `timeout` with `endedAt` (a provider
+timeout, or a queue withdrawal with `timeoutPhase` `queue` and `providerStarted` `false`) is a terminal
+`timeout` with empty text. An `ok` answer without a visible reply, a `status` `error` answer, an
+`ok: false` answer and an answer for another run leave the turn uncertain with the loss code. The marker
+`reconciled: true` sits inside the `gateway` object (the outcome model forbids other top-level keys), next
+to `status`, `stopReason`, `timeoutPhase` and `providerStarted` copied from the answer; the answer's string
+`error` arrives as `error {message}` without a code. `GatewayAnswer.reconciled` (default false) carries it,
+so `never_started` still recognises a withdrawn queued input. The request version and keys are unchanged,
+the resume runs for every request, and without `reportGateway` a terminal outcome keeps the plain shape
+with no `gateway` object. A malformed marker counts as missing.
+
+Lab (OpenClaw 2026.12.1 guest image, the real adapter and a mock provider, one run each; a node preload
+closed the first socket right after `accepted` and the mock held the turn for 12 s): the adapter without
+the resume ended uncertain `socket_closed`; the resuming adapter ended terminal `ok` with the mock's text
+and `reconciled` true, and its second socket carried `connect` and one `agent.wait` (`timeoutMs` 20000)
+only. With an in-process gateway restart between the loss and the reconnect the new `hello-ok` carried
+another `bootId`, no `agent.wait` was sent and the turn stayed uncertain. Each run sent exactly one turn
+request to the mock; after the restart the stock gateway itself added one resume request ("The Gateway
+restarted while you were working ...") that is not an adapter request. Not run live: the deadline path and
+`in_flight` (node tests only), and an abrupt TCP loss (the preload closes cleanly, code 1005).
 
 `openclaw_routing._unanswered_notice` settles a terminal `error` or `timeout` from these fields only, never from message
 text. A terminal `timeout` with `timeoutPhase` `queue` and `providerStarted` `false` (`GatewayAnswer.never_started`)
@@ -278,18 +316,24 @@ with other work and could not start this request in time. Please send it again."
 interrupted before it could start this request. Please send it again."). Any other timeout keeps "The agent timed out
 before completing this request.", an `error` keeps "The agent could not complete this request." and a turn without a
 gateway answer settles as before. The turn is settled, not released: the engine never re-sends it. Uncertain outcomes (a
-closed socket, a Docker exec failure) stay with their lane head until a conclusive completion or one of the exact
+closed socket the adapter could not resume, a Docker exec failure) stay with their lane head until a conclusive completion or one of the exact
 restart shapes above settles them.
 
 `bootId` changes on every gateway start, the in-process restart included, and a restarted gateway no longer knows the
 runs of the old one. A key must therefore not be re-sent once `bootId` differs from the one at admission: a queued key
 is then rejected (`UNAVAILABLE`, "Pending input ownership ended"), a completed key gets a conflict and an interrupted
-running key can run again. `agent.wait` is deliberately not used to reconcile uncertain turns (evaluated, no change):
-`gateway_messages` has no column that can hold `bootId` or `acceptedAt` without a migration; an uncertain turn from a
-Docker exec failure has no outcome line and so no `bootId`; after a restart `bootId` differs and `agent.wait` cannot
-resolve the run, so a reconcile could only report that the gateway restarted; and `agent.wait` answers a bare `timeout`
-for an interrupted or queued run after a restart and blocks for its whole timeout for an unknown or running run.
-Completed and interrupted turns are already settled from the transcript and guest-row evidence above.
+running key can run again. The engine does not use `agent.wait` to reconcile uncertain turns (evaluated twice, no
+change); the adapter uses it inside one invocation (see above). The only `bootId` an engine could compare is the one
+of the admission, which exists only in the outcome line the adapter prints when it exits: `gateway_messages` has no
+column that can hold `bootId` or `acceptedAt` without a migration, and a turn that ends without an outcome line
+(`exec_timeout`, `exec_failed`, `output_limit`, `exec_cancelled`) has none. After any gateway restart `bootId` differs
+and `agent.wait` answers a bare `timeout` for an interrupted or queued run; the one exception, a run that completed
+before a graceful restart, answers `ok` without text and so could not publish a reply either. While the gateway stays
+up and only the adapter died, the transcript and row reconcilers (`openclaw_guest_reads`,
+`openclaw_dispatch_reconciler`, `openclaw_recovered_inputs`) already settle completed and interrupted turns from the
+guest's own transcript and rows, as described above, and never resubmit a delivered input, and `agent.wait` for a
+running or unknown id blocks for its whole timeout. No class of turns is left that an engine reconcile would settle
+and these paths do not.
 
 Once the payload carries a valid message UUID, the adapter never exits without an
 outcome line: an invalid request or a missing, unreadable or empty token is
@@ -339,7 +383,13 @@ stays an ordinary turn and the session keeps its history. Every other text that 
 `/model` in any form, `/default`, `/help`, `/newsletter`) reaches the model verbatim as ordinary text and changes no
 guest configuration. A model with tools can still act on the words: in a real-provider run the text `/new` made the
 model call `sessions_create` through `dispatch_action` and open a separate session nobody sees. The guard stops the
-gateway command, not the model's reading.
+gateway command, not the model's reading, so the generated config lists `sessions_create` in `tools.deny`
+([policy](guest-containers.md#ports-and-durable-failures)). In a lab guest on 2026.12.1 (mock provider) without
+the entry Tool Search lists the tool and `dispatch_action` creates an `agent:main:dashboard:<uuid>` session; with it
+the tool is not listed, `tool_describe` and `dispatch_action` answer `Unknown tool id: sessions_create`, no session
+is created, and the engine's own turn (the `sessions.create` RPC above) still opens its session. Not shown: a real
+model reading `/new` with the deny in place, because the lab used a mock provider. The deny does not govern `exec`
+running the `openclaw` CLI.
 
 Socket `chunk` and `done` correlate through `turn_id` (the gateway message UUID).
 `chunk.seq` orders updates, and `replace` replaces the live text. `done.message_id`
