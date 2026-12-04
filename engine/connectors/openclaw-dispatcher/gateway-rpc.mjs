@@ -52,9 +52,11 @@ const deltaByteCap = 1024 * 1024;
 const gatewayGraceMs = 30_000;
 const abortWaitMs = 10_000;
 const totalMs = 950_000;
+// Each agent.wait asks the gateway for at most this long; it answers a bare timeout only after that long.
+const waitSliceMs = 20_000;
 
 const result = early ?? await new Promise((resolve) => {
-  const socket = new WebSocket("ws://127.0.0.1:18789");
+  let socket;
   const connectId = randomUUID();
   const sessionRequestId = randomUUID();
   const agentId = randomUUID();
@@ -73,6 +75,13 @@ const result = early ?? await new Promise((resolve) => {
   let blocked = false;
   let aborted = false;
   const gateway = { startSeen: false };
+  // Set once an accepted turn is settled through agent.wait: after that only this path may end the outcome.
+  let reconcile = null;
+  let resumeTimer;
+  let terminalAt = Infinity;
+  let abortId = null;
+  let abortCode = null;
+  const totalAt = performance.now() + totalMs - abortWaitMs;
   const totalTimer = setTimeout(() => fail("total_timeout"), totalMs - abortWaitMs);
 
   function stamp(step) {
@@ -156,6 +165,7 @@ const result = early ?? await new Promise((resolve) => {
     if (finished) return;
     finished = true;
     clearTimeout(timer);
+    clearTimeout(resumeTimer);
     clearTimeout(totalTimer);
     flushDelta(true);
     try {
@@ -169,14 +179,17 @@ const result = early ?? await new Promise((resolve) => {
   }
 
   function fail(code) {
-    if (phase === "accepted" && !aborted && (code === "terminal_timeout" || code === "total_timeout")) {
+    const deadlineCode = code === "terminal_timeout" || code === "total_timeout";
+    if (phase === "accepted" && !aborted && deadlineCode && (reconcile === null || reconcile.step === "wait")) {
       abortRun(code);
       return;
     }
+    // A failed agent.wait path ends the turn exactly as the loss that started it would have.
+    const ended = reconcile !== null && !deadlineCode ? reconcile.lossCode : code;
     if (phase === "challenge" || phase === "connect" || phase === "session") {
-      finish({ kind: "not_admitted", admission: "not_submitted", code });
+      finish({ kind: "not_admitted", admission: "not_submitted", code: ended });
     } else {
-      finish({ kind: "uncertain", admission: phase === "accepted" ? "accepted" : "unknown", runId, code });
+      finish({ kind: "uncertain", admission: phase === "accepted" ? "accepted" : "unknown", runId, code: ended });
     }
   }
 
@@ -184,8 +197,10 @@ const result = early ?? await new Promise((resolve) => {
   // Only the original agent response ends the turn as a terminal outcome; without it the turn stays uncertain.
   function abortRun(code) {
     aborted = true;
+    abortId = randomUUID();
+    abortCode = code;
     try {
-      socket.send(JSON.stringify({ type: "req", id: randomUUID(), method: "sessions.abort",
+      socket.send(JSON.stringify({ type: "req", id: abortId, method: "sessions.abort",
         params: { key: request.sessionKey, runId } }));
     } catch {
       fail(code);
@@ -231,19 +246,143 @@ const result = early ?? await new Promise((resolve) => {
     deadline(20_000, "admission_timeout");
   }
 
-  deadline(10_000, "connect_timeout");
-  socket.addEventListener("error", () => fail("socket_error"));
-  socket.addEventListener("close", (event) => {
-    gateway.close = { code: event.code, reason: event.reason };
-    fail("socket_closed");
-  });
-  socket.addEventListener("message", (event) => {
+  function sendConnect(id) {
     try {
-      handleMessage(event);
+      socket.send(JSON.stringify({ type: "req", id, method: "connect", params: {
+        minProtocol: 4, maxProtocol: 4,
+        client: { id: "gateway-client", version: "1.0.0", platform: process.platform, mode: "backend" },
+        role: "operator", scopes: requiredScopes, caps: [], auth: { token },
+      } }));
     } catch {
-      fail("adapter_error");
+      fail("send_failed");
     }
-  });
+  }
+
+  function isHelloOk(frame) {
+    return frame.ok === true && frame.payload?.type === "hello-ok" && frame.payload?.protocol === 4 &&
+      Array.isArray(frame.payload?.auth?.scopes) &&
+      requiredScopes.every((scope) => frame.payload.auth.scopes.includes(scope));
+  }
+
+  function armTerminalDeadline() {
+    const ms = request.timeoutSeconds * 1000 + gatewayGraceMs;
+    terminalAt = performance.now() + ms;
+    deadline(ms, "terminal_timeout");
+  }
+
+  // The accepted run survives its client socket, but only the same gateway process still knows it: 1012 means the
+  // gateway is restarting and a missing bootId leaves no way to tell, so neither resumes. The own abort ends the run.
+  function lost(code, closeCode) {
+    if (finished) return;
+    if (reconcile !== null || phase !== "accepted" || aborted || closeCode === 1012 ||
+        typeof gateway.bootId !== "string" || gateway.bootId === "") {
+      fail(code);
+      return;
+    }
+    // One reconnect, and it sends only connect and agent.wait: the agent request itself is never sent twice.
+    reconcile = { lossCode: code, step: "challenge", connectId: randomUUID(), waitId: null };
+    resumeTimer = setTimeout(() => fail("connect_timeout"), 10_000);
+    socket = open();
+  }
+
+  function waitForRun() {
+    const remaining = Math.min(terminalAt, totalAt) - performance.now();
+    const timeoutMs = Math.floor(Math.min(waitSliceMs, remaining));
+    if (timeoutMs <= 0) {
+      fail(terminalAt <= totalAt ? "terminal_timeout" : "total_timeout");
+      return;
+    }
+    reconcile.waitId = randomUUID();
+    try {
+      socket.send(JSON.stringify({ type: "req", id: reconcile.waitId, method: "agent.wait", params: { runId, timeoutMs } }));
+    } catch {
+      fail("send_failed");
+    }
+  }
+
+  function waitAnswer(frame) {
+    reconcile.waitId = null;
+    const payload = frame.payload;
+    if (!frame.ok || !payload || typeof payload !== "object" || Array.isArray(payload) || payload.runId !== runId ||
+        typeof payload.status !== "string") {
+      fail("wait_rejected");
+      return;
+    }
+    // A bare timeout names no end, so only the deadline settles it.
+    if (payload.status === "timeout" && payload.endedAt === undefined) {
+      waitForRun();
+      return;
+    }
+    // The live stream is partial after a drop, so only the gateway's own terminal reply may supply the text.
+    const reply = payload.terminalReply;
+    const text = reply?.disposition === "visible" && typeof reply.text === "string" ? reply.text : "";
+    if (typeof payload.endedAt !== "number" || !(payload.status === "timeout" || (payload.status === "ok" && text !== ""))) {
+      fail("wait_unsettled");
+      return;
+    }
+    for (const key of ["status", "stopReason", "timeoutPhase", "providerStarted"]) {
+      if (payload[key] !== undefined) gateway[key] = payload[key];
+    }
+    if (typeof payload.error === "string") gateway.error = { message: payload.error };
+    gateway.reconciled = true;
+    stamp("terminal");
+    finish({ kind: "terminal", admission: "accepted", runId, status: payload.status, text: payload.status === "ok" ? text : "",
+      code: null });
+  }
+
+  function reconcileMessage(frame) {
+    if (reconcile.step === "challenge") {
+      if (frame.type === "event" && frame.event === "connect.challenge") {
+        reconcile.step = "connect";
+        sendConnect(reconcile.connectId);
+      }
+      return;
+    }
+    if (frame.type === "event") return;
+    if (frame.type !== "res" || typeof frame.id !== "string" || typeof frame.ok !== "boolean") {
+      fail("invalid_frame");
+      return;
+    }
+    if (aborted) {
+      if (frame.id === abortId) fail(abortCode);
+      return;
+    }
+    if (reconcile.step === "connect" && frame.id === reconcile.connectId) {
+      if (!isHelloOk(frame) || frame.payload.server?.bootId !== gateway.bootId) {
+        fail("connect_rejected");
+        return;
+      }
+      clearTimeout(resumeTimer);
+      reconcile.step = "wait";
+      waitForRun();
+      return;
+    }
+    if (reconcile.step === "wait" && frame.id === reconcile.waitId) waitAnswer(frame);
+  }
+
+  // Only the socket currently in use may end the outcome: a late error or close on a replaced one is ignored.
+  function open() {
+    const ws = new WebSocket("ws://127.0.0.1:18789");
+    ws.addEventListener("error", () => {
+      if (ws === socket) lost("socket_error");
+    });
+    ws.addEventListener("close", (event) => {
+      if (gateway.close === undefined) gateway.close = { code: event.code, reason: event.reason };
+      if (ws === socket) lost("socket_closed", event.code);
+    });
+    ws.addEventListener("message", (event) => {
+      if (ws !== socket) return;
+      try {
+        handleMessage(event);
+      } catch {
+        fail("adapter_error");
+      }
+    });
+    return ws;
+  }
+
+  deadline(10_000, "connect_timeout");
+  socket = open();
   // An error escaping this handler becomes a phase-aware outcome instead of an uncaught exception.
   function handleMessage(event) {
     let frame;
@@ -258,17 +397,13 @@ const result = early ?? await new Promise((resolve) => {
       fail("invalid_frame");
       return;
     }
+    if (reconcile !== null) {
+      reconcileMessage(frame);
+      return;
+    }
     if (phase === "challenge" && frame.type === "event" && frame.event === "connect.challenge") {
       phase = "connect";
-      try {
-        socket.send(JSON.stringify({ type: "req", id: connectId, method: "connect", params: {
-          minProtocol: 4, maxProtocol: 4,
-          client: { id: "gateway-client", version: "1.0.0", platform: process.platform, mode: "backend" },
-          role: "operator", scopes: requiredScopes, caps: [], auth: { token },
-        } }));
-      } catch {
-        fail("send_failed");
-      }
+      sendConnect(connectId);
       return;
     }
     if (frame.type === "event") {
@@ -281,9 +416,7 @@ const result = early ?? await new Promise((resolve) => {
       return;
     }
     if (phase === "connect" && frame.id === connectId) {
-      if (frame.ok !== true || frame.payload?.type !== "hello-ok" || frame.payload?.protocol !== 4 ||
-          !Array.isArray(frame.payload?.auth?.scopes) ||
-          !requiredScopes.every((scope) => frame.payload.auth.scopes.includes(scope))) {
+      if (!isHelloOk(frame)) {
         finish({ kind: "not_admitted", admission: "rejected", code: "connect_rejected" });
         return;
       }
@@ -331,12 +464,15 @@ const result = early ?? await new Promise((resolve) => {
     if (payload.status === "accepted") {
       stamp("accepted");
       phase = "accepted";
-      deadline(request.timeoutSeconds * 1000 + gatewayGraceMs, "terminal_timeout");
+      armTerminalDeadline();
       return;
     }
     if (payload.status === "in_flight") {
+      // The key is running in this very gateway process, so agent.wait on this socket is safe; failure ends as in_flight.
       phase = "accepted";
-      fail("in_flight");
+      armTerminalDeadline();
+      reconcile = { lossCode: "in_flight", step: "wait", connectId: null, waitId: null };
+      waitForRun();
       return;
     }
     if (!["ok", "error", "timeout"].includes(payload.status)) {

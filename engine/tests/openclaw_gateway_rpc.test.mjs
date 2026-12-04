@@ -11,6 +11,15 @@ const messageId = "72561c0a-7b00-4ea3-a89b-37f06f93c334";
 const fixturePath = join(dirname(fileURLToPath(import.meta.url)), "fixtures/openclaw_agent_events_2026_11_1.jsonl");
 const preload = `
 import { readFileSync } from "node:fs";
+const script = JSON.parse(readFileSync(process.env.STREAM_FILE, "utf8"));
+const trace = script?.trace === true;
+if (trace) process.on("exit", () => process.stderr.write("SOCKETS " + (globalThis.__sockets ?? 0) + "\\n"));
+// With resume.clock the agent.wait answers move a virtual clock instead of taking the real time they ask for.
+if (script?.resume?.clock === true) {
+  globalThis.__skew = 0;
+  const realNow = performance.now.bind(performance);
+  Object.defineProperty(performance, "now", {value: () => realNow() + globalThis.__skew, configurable: true});
+}
 if (process.env.SCENARIO === "session_timeout" || process.env.SCENARIO === "admission_timeout") {
   const realSetTimeout = globalThis.setTimeout;
   globalThis.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms === 20000 ? 5 : ms, ...args);
@@ -26,6 +35,7 @@ class FakeSocket {
   constructor(url) {
     if (url !== "ws://127.0.0.1:18789") throw Error("wrong endpoint");
     this.listeners = {};
+    this.index = globalThis.__sockets = (globalThis.__sockets ?? 0) + 1;
     if (process.env.SCENARIO === "hung_close") setInterval(() => {}, 1000);
     queueMicrotask(() => this.emit({type:"event",event:"connect.challenge"}));
   }
@@ -35,6 +45,7 @@ class FakeSocket {
   send(raw) {
     if (process.env.SCENARIO === "connect_send_error") throw new TypeError("boom");
     const frame = JSON.parse(raw);
+    if (trace) process.stderr.write("SENT " + this.index + " " + frame.method + "\\n");
     this.methods = [...(this.methods ?? []), frame.method];
     if (frame.method === "sessions.create") {
       if (JSON.stringify(this.methods) !== JSON.stringify(["connect", "sessions.create"]) ||
@@ -61,19 +72,35 @@ class FakeSocket {
       if (frame.params.auth.token !== "secret" || frame.params.minProtocol !== 4 || frame.params.maxProtocol !== 4)
         throw Error("bad connect");
       const protocol = process.env.SCENARIO === "protocol" ? 3 : 4;
-      const server = JSON.parse(readFileSync(process.env.STREAM_FILE, "utf8"))?.server;
+      const server = this.index > 1 ? script?.resume?.server : script?.server;
       queueMicrotask(() => this.emit({type:"res",id:frame.id,ok:true,payload:{type:"hello-ok",protocol,server,
         auth:{scopes:["operator.read","operator.write","operator.admin"]}}}));
       return;
     }
     if (frame.method === "sessions.abort") {
       process.stderr.write("ABORT " + JSON.stringify(frame.params) + "\\n");
-      if (!process.env.SCENARIO.startsWith("abort_")) return;
+      if (!process.env.SCENARIO.startsWith("abort_") && !script?.resume) return;
       queueMicrotask(() => {
         this.emit({type:"res",id:frame.id,ok:true,payload:{ok:true,abortedRunId:frame.params.runId,status:"aborted"}});
-        if (!process.env.SCENARIO.endsWith("_unconfirmed")) this.emit({type:"res",id:this.agentRequestId,ok:true,
-          payload:{runId:process.env.MESSAGE_ID,status:"timeout",summary:"aborted",stopReason:"rpc"}});
+        if (this.agentRequestId !== undefined && !process.env.SCENARIO.includes("_unconfirmed")) this.emit({type:"res",
+          id:this.agentRequestId,ok:true,payload:{runId:process.env.MESSAGE_ID,status:"timeout",summary:"aborted",stopReason:"rpc"}});
+        if (process.env.SCENARIO.endsWith("_closed")) this.listeners.close({code:1006, reason:""});
       });
+      return;
+    }
+    // Answers come from script.resume.waits (the last one repeats); without a script the wait is refused.
+    if (frame.method === "agent.wait") {
+      const resume = script?.resume ?? {};
+      const waits = resume.waits ?? [];
+      const count = globalThis.__waits = (globalThis.__waits ?? 0) + 1;
+      if (trace) process.stderr.write("WAIT " + this.index + " " + JSON.stringify(frame.params) + "\\n");
+      if (resume.closeOnWait) { queueMicrotask(() => this.listeners.close({code:1006, reason:""})); return; }
+      const spec = waits.length === 0 ? {error:{code:"UNAVAILABLE", message:"no answer scripted"}} : waits[Math.min(count - 1, waits.length - 1)];
+      const answer = () => {
+        if (resume.clock === true) globalThis.__skew += frame.params.timeoutMs;
+        this.emit({type:"res", id:frame.id, ok:spec.error === undefined, ...(spec.error ? {error:spec.error} : {payload:spec.payload})});
+      };
+      if (spec.delayMs) setTimeout(answer, spec.delayMs); else queueMicrotask(answer);
       return;
     }
     if (frame.method === "agent" && ["session_close", "session_timeout", "session_send_error"].includes(process.env.SCENARIO))
@@ -91,6 +118,7 @@ class FakeSocket {
       if (process.env.SCENARIO === "replay") {
         for (const step of JSON.parse(readFileSync(process.env.STREAM_FILE, "utf8")).steps) {
           if (step.close) this.listeners.close(step.close);
+          else if (step.late) setTimeout(() => this.listeners[step.late.event](step.late.arg), 5);
           else if (step.type === "event") this.emit(step);
           else this.emit({type:"res",id:frame.id,...step});
         }
@@ -643,4 +671,153 @@ test("a version 2 request must say whether it streams", () => {
   for (const request of [{version:2}, {version:2, stream:"yes"}, {version:3, stream:true}]) {
     assertNotSubmitted(spawnAdapter("accepted", request), "invalid_request");
   }
+});
+
+// agent.wait answers of the same 2026.12.1 gateway, copied from B2-P3/DIGEST.md at the listed line; the recorded runId
+// is retargeted to the turn under test.
+const waitAnswers = {
+  ok: {line:17, recordedRunId:"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a", payload:{"runId":"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a","status":"ok","stopReason":"stop","startedAt":1796292912493,"endedAt":1796292914855,"livenessState":"working","terminalReply":{"disposition":"visible","text":"lab4 E1 norm"}}},
+  providerTimeout: {line:61, recordedRunId:"8cb6ae57-f3ad-4e67-9433-a2b208bd3c30", payload:{"runId":"8cb6ae57-f3ad-4e67-9433-a2b208bd3c30","status":"timeout","timeoutPhase":"provider","providerStarted":true,"error":"Request timed out before a response was generated: the run reached its 10s limit. Please try again, or raise the limit with `--timeout <seconds>` for `openclaw agent`, or `agents.defaults.timeoutSeconds` in your config.","startedAt":1796292923321,"endedAt":1796292934397,"livenessState":"paused","terminalReply":{"disposition":"empty"}}},
+  queueWithdrawn: {line:80, recordedRunId:"b314ff84-ce8b-4da8-9d47-57d6ca7c8b7d", payload:{"runId":"b314ff84-ce8b-4da8-9d47-57d6ca7c8b7d","status":"timeout","stopReason":"timeout","timeoutPhase":"queue","providerStarted":false,"error":"Input 991efd03-8bd1-4400-b21d-a2e4d19d39c5 was withdrawn before its turn started and was not delivered. Raise --timeout and retry.","endedAt":1796292942151}},
+  bare: {line:81, recordedRunId:"697b2890-1283-4715-a7a9-5427c7f29aeb", payload:{"runId":"697b2890-1283-4715-a7a9-5427c7f29aeb","status":"timeout"}},
+  okWithoutText: {line:679, recordedRunId:"38203826-e4cf-4f85-8234-4a2d379614ea", payload:{"runId":"38203826-e4cf-4f85-8234-4a2d379614ea","status":"ok","startedAt":1796294114230,"endedAt":1796294119439}},
+  error: {line:753, recordedRunId:"65165f79-85fd-4d2b-abbd-ff32bbac50fb", payload:{"runId":"65165f79-85fd-4d2b-abbd-ff32bbac50fb","status":"error","error":"Input completion retry conflicts with the committed input","startedAt":1796293525802,"endedAt":1796293526908}},
+};
+
+const retargeted = (recordedRunId, value) => JSON.parse(JSON.stringify(value).replaceAll(recordedRunId, messageId));
+const sessionKey = "agent:main:hook:maraclaw:session";
+
+// Runs the adapter against the fake with tracing and returns the outcome next to what each socket carried.
+function traced(scenario, request, script) {
+  const child = spawnAdapter(scenario, request, {trace:true, ...script});
+  assert.equal(child.status, 0, `${scenario}: ${child.error ?? ""}${child.stderr}`);
+  const lines = child.stdout.split("\n").filter(Boolean);
+  const { timing, ...outcome } = JSON.parse(lines.at(-1));
+  const log = child.stderr.split("\n");
+  const sent = log.filter((line) => line.startsWith("SENT ")).map((line) => line.split(" ").slice(1));
+  return {
+    outcome, timing, deltas:lines.slice(0, -1).map((line) => JSON.parse(line)),
+    sentOn:(socket) => sent.filter(([index]) => index === String(socket)).map(([, method]) => method),
+    waits:log.filter((line) => line.startsWith("WAIT ")).map((line) => JSON.parse(line.slice(line.indexOf("{")))),
+    sockets:Number(log.find((line) => line.startsWith("SOCKETS "))?.slice(8)),
+    aborts:abortRequests(child),
+  };
+}
+
+// The first socket carries the recorded start of `turn` and then drops; the adapter reconnects and asks agent.wait.
+function settle(turn, answers, { request = {reportGateway:true}, steps = turn.steps.slice(0, 2),
+  drop = [{close:{code:1006, reason:""}}], server = {version:"2026.12.1", bootId:turn.bootId}, resume = {} } = {}) {
+  return traced("replay", request, {server, steps:[...steps, ...drop].map((step) => retargeted(turn.recordedRunId, step)),
+    resume:{server:{version:"2026.12.1", bootId:turn.bootId},
+      waits:answers.map(({ recordedRunId, payload, ...rest }) => ({...rest, payload:retargeted(recordedRunId, payload)})),
+      ...resume}});
+}
+
+const lostGateway = {startSeen:true, bootId, status:"accepted", acceptedAt:1796292911656, close:{code:1006, reason:""}};
+const uncertainAfterLoss = (code, gateway) => ({version:1, messageId, kind:"uncertain", admission:"accepted", runId:messageId, code, gateway});
+
+test("a socket lost after acceptance is settled by agent.wait on one new connection and the agent request is not sent again", () => {
+  const run = settle(recordedTurns[0], [waitAnswers.ok]);
+  assert.deepEqual(run.outcome, {version:1, messageId, kind:"terminal", admission:"accepted", runId:messageId, status:"ok",
+    text:"lab4 E1 norm", code:null, gateway:{startSeen:true, bootId, status:"ok", stopReason:"stop", acceptedAt:1796292911656,
+    close:{code:1006, reason:""}, reconciled:true}});
+  assert.deepEqual(Object.keys(run.timing), ["helloOk", "accepted", "terminal"]);
+  assert.deepEqual(run.sentOn(1), ["connect", "sessions.create", "agent"]);
+  assert.deepEqual(run.sentOn(2), ["connect", "agent.wait"]);
+  assert.deepEqual(run.waits, [{runId:messageId, timeoutMs:20000}]);
+  assert.equal(run.sockets, 2);
+  const plain = settle(recordedTurns[0], [waitAnswers.ok], {request:{}});
+  assert.deepEqual(plain.outcome, {version:1, messageId, kind:"terminal", admission:"accepted", runId:messageId, status:"ok",
+    text:"lab4 E1 norm", code:null});
+});
+
+test("a provider timeout or a queue withdrawal answered with an end is a terminal timeout without text", () => {
+  const provider = settle(recordedTurns[1], [waitAnswers.providerTimeout]);
+  assert.deepEqual(provider.outcome, {version:1, messageId, kind:"terminal", admission:"accepted", runId:messageId,
+    status:"timeout", text:"", code:null, gateway:{startSeen:true, bootId, status:"timeout", timeoutPhase:"provider",
+    providerStarted:true, error:{message:waitAnswers.providerTimeout.payload.error}, acceptedAt:1796292922992,
+    close:{code:1006, reason:""}, reconciled:true}});
+  const queued = settle(recordedTurns[2], [waitAnswers.queueWithdrawn]);
+  assert.deepEqual(queued.outcome, {version:1, messageId, kind:"terminal", admission:"accepted", runId:messageId,
+    status:"timeout", text:"", code:null, gateway:{startSeen:false, bootId, status:"timeout", stopReason:"timeout",
+    timeoutPhase:"queue", providerStarted:false, error:{message:waitAnswers.queueWithdrawn.payload.error},
+    acceptedAt:1796292937116, close:{code:1006, reason:""}, reconciled:true}});
+});
+
+test("no agent.wait is sent after a restart: another or missing bootId, a 1012 close or the adapter's own abort", () => {
+  const turn = recordedTurns[0];
+  const changed = settle(turn, [waitAnswers.ok], {resume:{server:{version:"2026.12.1", bootId:recordedTurns[6].bootId}}});
+  assert.deepEqual(changed.outcome, uncertainAfterLoss("socket_closed", lostGateway));
+  assert.deepEqual(changed.sentOn(2), ["connect"]);
+  assert.deepEqual(changed.waits, []);
+  const unknownBoot = settle(turn, [waitAnswers.ok], {server:{version:"2026.12.1"}});
+  assert.deepEqual(unknownBoot.outcome, uncertainAfterLoss("socket_closed", {startSeen:true, status:"accepted",
+    acceptedAt:1796292911656, close:{code:1006, reason:""}}));
+  assert.equal(unknownBoot.sockets, 1);
+  const restarting = settle(turn, [waitAnswers.ok], {drop:[{close:{code:1012, reason:"service restart"}}]});
+  assert.deepEqual(restarting.outcome, uncertainAfterLoss("socket_closed", {...lostGateway,
+    close:{code:1012, reason:"service restart"}}));
+  assert.equal(restarting.sockets, 1);
+  const aborted = traced("abort_terminal_unconfirmed_closed", {}, {server:{version:"2026.12.1", bootId}});
+  assert.deepEqual(aborted.outcome, {version:1, messageId, kind:"uncertain", admission:"accepted", runId:messageId,
+    code:"socket_closed"});
+  assert.deepEqual(aborted.aborts, [{key:sessionKey, runId:messageId}]);
+  assert.equal(aborted.sockets, 1);
+  assert.deepEqual(aborted.waits, []);
+});
+
+test("bare agent.wait timeouts end uncertain at the deadline after one abort, each wait inside the remaining budget", () => {
+  const run = settle(recordedTurns[0], [waitAnswers.bare], {resume:{clock:true}});
+  assert.deepEqual(run.outcome, uncertainAfterLoss("terminal_timeout", lostGateway));
+  const slices = run.waits.map((wait) => wait.timeoutMs);
+  assert.ok(run.waits.every((wait) => wait.runId === messageId));
+  assert.ok(slices.length > 40 && slices.every((ms) => ms > 0 && ms <= 20000), slices.join(","));
+  assert.ok(slices.at(-1) < 20000, "the last wait is cut to what is left");
+  const total = slices.reduce((sum, ms) => sum + ms, 0);
+  assert.ok(total <= 930000 && total > 929000, `${total} ms asked of the gateway`);
+  assert.deepEqual(run.sentOn(2), ["connect", ...slices.map(() => "agent.wait"), "sessions.abort"]);
+  assert.deepEqual(run.aborts, [{key:sessionKey, runId:messageId}]);
+});
+
+test("an ok answer without a visible reply, or an error answer, leaves the turn uncertain and live text is not published", () => {
+  const request = {version:2, stream:true, reportGateway:true};
+  const turn = recordedTurns[0];
+  const steps = [...turn.steps.slice(0, 2), agentDelta("partial text")];
+  for (const answer of [waitAnswers.okWithoutText, waitAnswers.error]) {
+    const run = settle(turn, [answer], {request, steps});
+    assert.deepEqual(run.outcome, uncertainAfterLoss("socket_closed", lostGateway), `line ${answer.line}`);
+    assert.equal(applyDeltas(run.deltas), "partial text", "the live text only streamed");
+    assert.equal(run.waits.length, 1, `line ${answer.line}: an answer with an end is final`);
+    assert.deepEqual(run.aborts, []);
+  }
+  const settled = settle(turn, [waitAnswers.ok], {request, steps});
+  assert.equal(settled.outcome.text, "lab4 E1 norm");
+});
+
+test("an in_flight answer runs agent.wait on the same socket and never sends the agent request again", () => {
+  const ok = {...waitAnswers.ok, payload:retargeted(waitAnswers.ok.recordedRunId, waitAnswers.ok.payload)};
+  const run = traced("inflight", {reportGateway:true}, {server:{version:"2026.12.1", bootId}, resume:{waits:[ok]}});
+  assert.deepEqual(run.outcome, {version:1, messageId, kind:"terminal", admission:"accepted", runId:messageId, status:"ok",
+    text:"lab4 E1 norm", code:null, gateway:{startSeen:false, bootId, status:"ok", stopReason:"stop", reconciled:true}});
+  assert.deepEqual(run.sentOn(1), ["connect", "sessions.create", "agent", "agent.wait"]);
+  assert.equal(run.sockets, 1);
+  const refused = traced("inflight", {reportGateway:true}, {server:{version:"2026.12.1", bootId}});
+  assert.deepEqual(refused.outcome, {version:1, messageId, kind:"uncertain", admission:"accepted", runId:messageId,
+    code:"in_flight", gateway:{startSeen:false, bootId, status:"in_flight"}});
+  assert.deepEqual(refused.aborts, []);
+});
+
+test("a late error or close on the replaced socket does not end the outcome", () => {
+  const late = [{close:{code:1006, reason:""}}, {late:{event:"error", arg:{}}}, {late:{event:"close", arg:{code:1006, reason:""}}}];
+  const run = settle(recordedTurns[0], [{...waitAnswers.ok, delayMs:40}], {drop:late});
+  assert.equal(run.outcome.kind, "terminal");
+  assert.equal(run.outcome.text, "lab4 E1 norm");
+  assert.equal(run.sockets, 2);
+});
+
+test("the reconnect happens at most once", () => {
+  const run = settle(recordedTurns[0], [waitAnswers.ok], {resume:{closeOnWait:true}});
+  assert.deepEqual(run.outcome, uncertainAfterLoss("socket_closed", lostGateway));
+  assert.deepEqual(run.sentOn(2), ["connect", "agent.wait"]);
+  assert.equal(run.sockets, 2);
 });
