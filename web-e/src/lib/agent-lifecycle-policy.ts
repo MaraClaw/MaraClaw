@@ -43,18 +43,26 @@ export function isAgentExpired(agent: { readonly is_expired?: boolean; readonly 
   return Boolean(agent.is_expired || (agent.expires_at && Date.parse(agent.expires_at) <= now))
 }
 
-export type LifecycleStartBlock = 'expired' | 'upgrading' | 'unconfirmed' | 'unavailable'
+export const startProgressMessage = 'The start request was accepted. This page updates when the agent is ready.'
+
+// A pending start without a retry time is parked after a failure; only a new Start re-arms it.
+export function startInProgress(start: AgentLifecycle['start'] | undefined): boolean {
+  return start?.state === 'pending' && start.next_retry_at !== null
+}
+
+export type LifecycleStartBlock = 'expired' | 'upgrading' | 'unconfirmed' | 'unavailable' | 'starting'
 
 export function lifecycleStartBlock(input: {
   readonly expired: boolean
   readonly upgrading: boolean
   readonly confirmed: boolean
-  readonly lifecycle: Pick<AgentLifecycle, 'availability'> | undefined
+  readonly lifecycle: (Pick<AgentLifecycle, 'availability'> & { readonly start?: AgentLifecycle['start'] }) | undefined
 }): LifecycleStartBlock | null {
   if (input.expired) return 'expired'
   if (input.upgrading) return 'upgrading'
   if (!input.confirmed || !input.lifecycle) return 'unconfirmed'
-  return input.lifecycle.availability.can_start ? null : 'unavailable'
+  if (!input.lifecycle.availability.can_start) return 'unavailable'
+  return startInProgress(input.lifecycle.start) ? 'starting' : null
 }
 
 export function canRequestAgentDeletion(agent: {

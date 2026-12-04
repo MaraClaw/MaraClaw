@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { canRequestAgentDeletion, isAgentExpired, lifecycleStartBlock } from '../src/lib/agent-lifecycle-policy.ts'
+import { canRequestAgentDeletion, isAgentExpired, lifecycleStartBlock, startInProgress } from '../src/lib/agent-lifecycle-policy.ts'
+import type { AgentLifecycle } from '../src/lib/agent-lifecycle-api.ts'
 import { lifecycle } from './agent-lifecycle-fixture.ts'
+
+type Start = NonNullable<AgentLifecycle['start']>
 
 for (const offset of [-1, 0, 1]) {
   test(`timestamp expiry includes equality at offset ${offset}`, () => {
@@ -40,16 +43,41 @@ for (const rights of [
 }
 
 const blocked = { availability: { ...lifecycle.availability, can_start: false } }
+const startOf = (patch: Partial<Start>): Start => ({
+  operation_id: '33333333-3333-4333-8333-333333333333', state: 'pending', attempts: 1, last_attempt_at: '2029-12-31T23:59:40Z',
+  next_retry_at: '2030-01-01T00:00:20Z', last_failure_code: null, ...patch,
+})
+const withStart = (patch: Partial<Start>) => ({ ...lifecycle, start: startOf(patch) })
+const armed = withStart({ last_failure_code: 'readiness_failed' })
+const parked = withStart({ next_retry_at: null, last_failure_code: 'configuration_failed' })
 for (const [label, input, expected] of [
   ['an expired agent during an upgrade', { expired: true, upgrading: true, confirmed: true, lifecycle }, 'expired'],
   ['an upgrade with a confirmed start', { expired: false, upgrading: true, confirmed: true, lifecycle }, 'upgrading'],
   ['an unconfirmed lifecycle', { expired: false, upgrading: false, confirmed: false, lifecycle }, 'unconfirmed'],
   ['no lifecycle result', { expired: false, upgrading: false, confirmed: true, lifecycle: undefined }, 'unconfirmed'],
   ['a confirmed lifecycle that cannot start', { expired: false, upgrading: false, confirmed: true, lifecycle: blocked }, 'unavailable'],
-  ['a confirmed lifecycle that can start', { expired: false, upgrading: false, confirmed: true, lifecycle }, null],
+  ['a confirmed lifecycle that can start', { expired: false, upgrading: false, confirmed: true, lifecycle: { ...lifecycle, start: null } }, null],
+  ['a pending start with a retry scheduled', { expired: false, upgrading: false, confirmed: true, lifecycle: armed }, 'starting'],
+  ['a pending start parked after a failure', { expired: false, upgrading: false, confirmed: true, lifecycle: parked }, null],
+  ['a succeeded start', { expired: false, upgrading: false, confirmed: true, lifecycle: withStart({ state: 'succeeded', next_retry_at: null }) }, null],
+  ['a cancelled start', { expired: false, upgrading: false, confirmed: true, lifecycle: withStart({ state: 'cancelled', next_retry_at: null }) }, null],
+  ['a pending start that policy now blocks', { expired: false, upgrading: false, confirmed: true, lifecycle: { ...armed, ...blocked } }, 'unavailable'],
 ] as const) {
   test(`start block for ${label} is ${expected}`, () => {
     // Given / When / Then
     assert.equal(lifecycleStartBlock(input), expected)
+  })
+}
+
+for (const [label, start, expected] of [
+  ['no recorded start', null, false],
+  ['an unread lifecycle', undefined, false],
+  ['a pending start with a retry scheduled', startOf({}), true],
+  ['a pending start parked after a failure', startOf({ next_retry_at: null, last_failure_code: 'configuration_failed' }), false],
+  ['a succeeded start', startOf({ state: 'succeeded' }), false],
+] as const) {
+  test(`a start is${expected ? '' : ' not'} in progress for ${label}`, () => {
+    // Given / When / Then
+    assert.equal(startInProgress(start), expected)
   })
 }

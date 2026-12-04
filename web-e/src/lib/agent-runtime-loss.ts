@@ -20,8 +20,8 @@ export function canManageAgent(
 
 export type StartNewContainerFailure =
   | 'forbidden' | 'setup_incomplete' | 'container_present' | 'image_unavailable' | 'start_ineligible'
-  | 'start_cancelled' | 'capacity_exceeded' | 'runtime_attention' | 'start_failed' | 'update_required' | 'update_in_progress'
-  | 'unknown'
+  | 'start_cancelled' | 'capacity_exceeded' | 'runtime_attention' | 'start_failed' | 'start_deferred' | 'update_required'
+  | 'update_in_progress' | 'unknown'
 
 export const startNewContainerFailureMessage = {
   forbidden: 'Only this agent’s managers can start a new container.',
@@ -33,6 +33,7 @@ export const startNewContainerFailureMessage = {
   capacity_exceeded: 'There isn’t enough capacity to start a new container right now. Try again in a few minutes.',
   runtime_attention: 'This agent’s runtime needs attention before it can start. Contact your company admin.',
   start_failed: 'The new container couldn’t be started. Try again in a moment.',
+  start_deferred: 'The platform is restarting. The start resumes automatically once it is back.',
   update_required: 'This agent must be upgraded before a new container can start. Contact your company admin.',
   update_in_progress: 'This agent is being upgraded. Start a new container once the upgrade finishes.',
   unknown: 'Unable to start a new container. Try again, or contact your company admin if it keeps happening.',
@@ -50,6 +51,7 @@ const failureByStatusAndCode = new Map<string, StartNewContainerFailure>([
   ['409:guest_memory_unbounded', 'runtime_attention'],
   ['409:guest_recreation_required', 'runtime_attention'],
   ['502:guest_start_failed', 'start_failed'],
+  ['503:guest_start_deferred', 'start_deferred'],
   ['423:openclaw_update_required', 'update_required'],
   ['409:openclaw_update_in_progress', 'update_in_progress'],
 ])
@@ -65,6 +67,11 @@ export function classifyStartNewContainerError(error: unknown): StartNewContaine
   if (error.status === 409 && error.detail === SETUP_INCOMPLETE_DETAIL) return 'setup_incomplete'
   const code = detailCode(error.detail)
   return code === null ? 'unknown' : failureByStatusAndCode.get(`${error.status}:${code}`) ?? 'unknown'
+}
+
+// Stop commits its cancel before waiting for the lifecycle lock, so a start still holding it answers busy after the cancel.
+export function stopAnsweredBusy(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 409 && detailCode(error.detail) === 'agent_workspace_busy'
 }
 
 export function startNewContainerErrorMessage(error: unknown): (typeof startNewContainerFailureMessage)[StartNewContainerFailure] {
@@ -100,7 +107,8 @@ export const runtimeLossRecovery = {
     start: startAgent,
     label: 'Start',
     pending: 'Starting...',
-    success: 'Agent started',
+    // The engine answers 202 once the start is accepted, so nothing has started yet.
+    success: null,
     managerMessage: 'Your conversations, memory, skills, integrations and schedules are kept. Any message you already sent will be answered once this agent starts again.',
     memberMessage: 'Ask the agent’s manager to start it again. Your messages are saved.',
     errorMessage: (error: unknown) => startStoppedFailureMessage[classifyStartNewContainerError(error)],
@@ -109,7 +117,7 @@ export const runtimeLossRecovery = {
   readonly start: typeof startAgent
   readonly label: TranslationKey
   readonly pending: TranslationKey
-  readonly success: TranslationKey
+  readonly success: TranslationKey | null
   readonly managerMessage: TranslationKey
   readonly memberMessage: TranslationKey
   readonly errorMessage: (error: unknown) => TranslationKey

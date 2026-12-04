@@ -6,7 +6,7 @@ import { ZodError } from 'zod'
 import { getAgentLifecycle } from '../src/lib/agent-lifecycle-api.ts'
 import {
   canManageAgent, classifyStartNewContainerError, runtimeLossRecovery, runtimeLossSummary, startNewContainerErrorMessage,
-  startNewContainerFailureMessage, type StartNewContainerFailure,
+  startNewContainerFailureMessage, stopAnsweredBusy, type StartNewContainerFailure,
 } from '../src/lib/agent-runtime-loss.ts'
 import { getAgent, startNewContainer, type AgentOut } from '../src/lib/agents-api.ts'
 import { agentOptions } from '../src/lib/agents-query.ts'
@@ -54,6 +54,7 @@ const known: ReadonlyArray<readonly [string, number, unknown, StartNewContainerF
   ['an unbounded memory limit', 409, { code: 'guest_memory_unbounded', message: engineText }, 'runtime_attention'],
   ['a required recreation', 409, { code: 'guest_recreation_required', message: engineText }, 'runtime_attention'],
   ['a failed start', 502, { code: 'guest_start_failed', message: engineText }, 'start_failed'],
+  ['a start deferred by an engine restart', 503, { code: 'guest_start_deferred', message: engineText }, 'start_deferred'],
   ['an outstanding OpenClaw upgrade', 423, { code: 'openclaw_update_required', notice_id: id }, 'update_required'],
   ['an OpenClaw upgrade in progress', 409, { code: 'openclaw_update_in_progress' }, 'update_in_progress'],
 ]
@@ -70,6 +71,7 @@ for (const [label, status, detail, expected] of known) {
 const unrecognised: ReadonlyArray<readonly [string, unknown]> = [
   ['an unknown code on 409', new ApiError(409, { code: 'guest_unheard_of', message: engineText })],
   ['a known code on the wrong status', new ApiError(500, { code: 'guest_start_failed', message: engineText })],
+  ['a deferred start on the wrong status', new ApiError(502, { code: 'guest_start_deferred', message: engineText })],
   ['an upgrade code on the wrong status', new ApiError(409, { code: 'openclaw_update_required' })],
   ['a plain 409 detail', new ApiError(409, 'Something else is wrong')],
   ['a 502 without a code', new ApiError(502, null)],
@@ -182,11 +184,44 @@ for (const [reason, endpoint, label] of [
   assert.equal(request?.method, 'POST')
   assert.equal(request?.body, undefined)
   assert.equal(recovery.label, label)
-  for (const message of [recovery.label, recovery.pending, recovery.success, recovery.managerMessage, recovery.memberMessage, recovery.errorMessage(new TypeError('network'))]) {
+  const announced = recovery.success === null ? [] : [recovery.success]
+  for (const message of [recovery.label, recovery.pending, ...announced, recovery.managerMessage, recovery.memberMessage, recovery.errorMessage(new TypeError('network'))]) {
     assert.ok(isTranslationKey(message))
     assert.notEqual(vietnamese[message], message)
   }
 })
+
+test('Given a start the engine only accepts, When its recovery succeeds, Then no success message is announced', () => {
+  // Given / When / Then
+  assert.equal(runtimeLossRecovery.container_stopped.success, null)
+  assert.equal(runtimeLossRecovery.container_missing.success, 'New container started')
+  assert.equal(runtimeLossRecovery.image_unavailable.success, 'New container started')
+})
+
+test('Given a deferred start, When each recovery maps it, Then the restart message shows and is translated', () => {
+  // Given
+  const deferred = new ApiError(503, { code: 'guest_start_deferred', message: engineText })
+  // When
+  const messages = Object.values(runtimeLossRecovery).map((recovery) => recovery.errorMessage(deferred))
+  // Then
+  for (const message of messages) {
+    assert.equal(message, startNewContainerFailureMessage.start_deferred)
+    assert.notEqual(vietnamese[message], message)
+  }
+})
+
+for (const [label, error, busy] of [
+  ['a busy workspace', new ApiError(409, { code: 'agent_workspace_busy', message: engineText }), true],
+  ['the busy code on another status', new ApiError(503, { code: 'agent_workspace_busy' }), false],
+  ['another 409 code', new ApiError(409, { code: 'guest_start_cancelled' }), false],
+  ['a plain 409 detail', new ApiError(409, 'Agent workspace is busy'), false],
+  ['a network failure', new TypeError('Failed to fetch'), false],
+] as const) {
+  test(`Given ${label}, When a Stop failure is classified, Then busy is ${busy}`, () => {
+    // Given / When / Then
+    assert.equal(stopAnsweredBusy(error), busy)
+  })
+}
 
 test('Given an engine refusal, When a new container is requested, Then the ApiError carries the status and code to classify', async (t) => {
   // Given
