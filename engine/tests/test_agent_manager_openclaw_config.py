@@ -288,6 +288,7 @@ def test_generate_openclaw_config_maps_grok_subscription_to_xai_plugin(monkeypat
         provider="xai",
         model="grok-4.5",
         api_key_encrypted="xai-fallback-token",
+        base_url=None,
         auth_kind="api_key",
         label="Grok fallback",
     )
@@ -324,6 +325,7 @@ def test_generate_openclaw_config_omits_invalid_xai_console_key(monkeypatch):
         provider="grok",
         model="grok-4.8",
         api_key_encrypted="hgklshglsjgh-not-a-key",
+        base_url=None,
         auth_kind="api_key",
         label="Grok 4.6",
     )
@@ -443,6 +445,7 @@ def test_generate_openclaw_config_maps_chatgpt_subscription_to_openai_oauth(monk
         provider="openai",
         model="gpt-6.2-sol",
         api_key_encrypted="sk-openai-key",
+        base_url=None,
         auth_kind="api_key",
         label="GPT API",
     )

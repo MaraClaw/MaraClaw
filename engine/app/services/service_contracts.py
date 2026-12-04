@@ -33,6 +33,24 @@ class OpenClawGateway(TypedDict, closed=True):
     resources: NotRequired[OpenClawGatewayResources]
 
 
+type OpenClawProviderApi = Literal["openai-completions", "openai-responses"]
+
+
+class OpenClawProviderModel(TypedDict, closed=True):
+    id: str
+    name: str
+    maxTokens: NotRequired[int]
+    input: NotRequired[list[Literal["text", "image"]]]
+    reasoning: NotRequired[bool]
+
+
+class OpenClawProviderEntry(TypedDict, closed=True):
+    baseUrl: str
+    api: NotRequired[OpenClawProviderApi]
+    apiKey: NotRequired[str]
+    models: NotRequired[list[OpenClawProviderModel]]
+
+
 class WeChatContextEntry(TypedDict, closed=True):
     context_token: str
     conv_id: str

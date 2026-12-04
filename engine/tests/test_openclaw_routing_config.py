@@ -256,6 +256,77 @@ def test_alternating_selected_slots_write_the_config_once(
     assert '"primary": "anthropic/opus"' in path.read_text(encoding="utf-8")
 
 
+def generated(manager: AgentManager, primary: LLMModelRecord, fallback: LLMModelRecord | None = None) -> JsonObject:
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    return manager._generate_openclaw_config(agent, primary, fallback=fallback, gateway_token="test-token")
+
+
+@pytest.mark.parametrize(
+    ("provider", "default"),
+    [
+        ("openai", "https://api.openai.com/v1/"),
+        ("grok", "https://api.x.ai/v1"),
+        ("openrouter", "https://openrouter.ai/api/v1"),
+        ("vllm", "http://localhost:8000/v1"),
+    ],
+)
+def test_a_bundled_provider_at_its_default_endpoint_leaves_the_generated_config_byte_identical(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch, provider: str, default: str
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    plain = model("m1", provider, "sk-test")
+    prefilled = replace(plain, base_url=default)
+
+    assert json.dumps(generated(manager, prefilled), indent=2) == json.dumps(generated(manager, plain), indent=2)
+    assert "models" not in generated(manager, prefilled)
+
+
+def test_a_custom_endpoint_adds_the_providers_block_and_nothing_else(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    plain = model("m1", "custom", "sk-test")
+    redirected = replace(plain, base_url="https://llm.example/v1")
+
+    config = generated(manager, redirected)
+    expected = generated(manager, plain)
+
+    assert config.pop("models") == {
+        "providers": {
+            "custom": {
+                "baseUrl": "https://llm.example/v1",
+                "api": "openai-completions",
+                "apiKey": "${CUSTOM_API_KEY}",
+                "models": [{"id": "m1", "name": "m1"}],
+            }
+        }
+    }
+    assert config == expected
+    assert json_object_from(json_object_from(config["env"])["vars"])["CUSTOM_API_KEY"] == "sk-test"
+
+
+def test_a_keyless_custom_endpoint_gets_an_entry_without_a_key_reference(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    keyless = replace(model("m1", "custom", "sk-unused"), api_key_encrypted="", base_url="http://llm.example:8000/v1")
+
+    config = generated(manager, keyless)
+
+    entry = json_object_from(json_object_from(json_object_from(config["models"])["providers"])["custom"])
+    assert entry["baseUrl"] == "http://llm.example:8000/v1"
+    assert "apiKey" not in entry
+    assert "CUSTOM_API_KEY" not in json_object_from(json_object_from(config["env"])["vars"])
+
+
+def test_a_subscription_row_gets_no_endpoint(manager: AgentManager) -> None:
+    subscription = replace(
+        model("gpt-6.2-sol", "openai", ""), auth_kind="chatgpt_subscription", base_url="https://x.example"
+    )
+
+    assert "models" not in generated(manager, subscription)
+
+
 RESOURCE_PROFILE = "OPENCLAW_GUEST_RESOURCE_PROFILE"
 
 

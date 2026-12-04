@@ -1,0 +1,150 @@
+"""Pool rows as OpenClaw provider ids, env names and ``models.providers`` entries."""
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from app.core.json_types import JsonObject, json_object_from
+from app.records.llm import LLMModelRecord
+from app.services.llm.registry import get_provider_spec
+from app.services.service_contracts import OpenClawProviderApi, OpenClawProviderEntry, OpenClawProviderModel
+
+__all__ = [
+    "GuestEndpoint",
+    "GuestEndpoints",
+    "guest_provider_env_key",
+    "guest_provider_id",
+    "resolve_guest_endpoints",
+]
+
+_XAI_GUEST_PROVIDERS = frozenset({"grok", "xai", "x-ai", "x_ai"})
+# Their OpenClaw plugin speaks another wire protocol than the engine's client (anthropic, gemini, minimax), needs a URL
+# shape the pool row does not carry (ollama's native URL has no /v1) or authenticates differently (azure).
+_NO_ENTRY_PROVIDERS = frozenset({"anthropic", "gemini", "ollama", "azure", "minimax"})
+# OpenAI-compatible ids both guest images bundle: a baseUrl alone redirects them and they keep their own api.
+_BUNDLED_OPENAI_COMPATIBLE = frozenset({"openai", "xai", "openrouter", "vllm", "sglang"})
+_API_BY_PROTOCOL: Mapping[str, OpenClawProviderApi] = {
+    "openai_compatible": "openai-completions",
+    "openai_responses": "openai-responses",
+}
+_ENV_REFERENCE_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
+
+
+def guest_provider_id(provider: str) -> str:
+    """OpenClaw bundled plugin id. Grok/xAI pool rows map to ``xai``."""
+    normalized = (provider or "").strip().lower()
+    if normalized in _XAI_GUEST_PROVIDERS:
+        return "xai"
+    return normalized
+
+
+def guest_provider_env_key(provider: str) -> str:
+    """Env var the guest plugin reads for this pool provider."""
+    if guest_provider_id(provider) == "xai":
+        return "XAI_API_KEY"
+    name = (provider or "").strip()
+    return f"{name.upper()}_API_KEY" if name else ""
+
+
+@dataclass(frozen=True, slots=True)
+class GuestEndpoint:
+    """One guest provider id whose pool row points somewhere other than the OpenClaw default."""
+
+    provider_id: str
+    base_url: str
+    api: OpenClawProviderApi | None
+    env_key: str
+    keyed: bool
+    models: tuple[OpenClawProviderModel, ...]
+
+    def entry(self, env: Mapping[str, object]) -> OpenClawProviderEntry:
+        entry: OpenClawProviderEntry = {"baseUrl": self.base_url}
+        if self.api is None:
+            return entry
+        entry["api"] = self.api
+        if self.keyed and self.env_key in env and _ENV_REFERENCE_NAME.fullmatch(self.env_key):
+            entry["apiKey"] = "${" + self.env_key + "}"
+        entry["models"] = list(self.models)
+        return entry
+
+
+@dataclass(frozen=True, slots=True)
+class GuestEndpoints:
+    endpoints: tuple[GuestEndpoint, ...]
+    conflicts: tuple[str, ...]
+
+    def providers(self, env: Mapping[str, object]) -> JsonObject:
+        """The ``models.providers`` object, empty when no row leaves its default endpoint."""
+        return {endpoint.provider_id: json_object_from(endpoint.entry(env)) for endpoint in self.endpoints}
+
+
+def resolve_guest_endpoints(*rows: LLMModelRecord | None) -> GuestEndpoints:
+    """Endpoints of the rows that use the guest, one per guest provider id.
+
+    The row that supplies the provider's API key owns the endpoint, so a key never travels to another row's URL.
+    Rows of the same provider id that disagree on the endpoint keep today's behaviour and are reported as conflicts.
+    """
+    by_provider: dict[str, list[LLMModelRecord]] = {}
+    for row in rows:
+        provider_id = guest_provider_id(row.provider) if row is not None else ""
+        if row is not None and provider_id:
+            by_provider.setdefault(provider_id, []).append(row)
+    endpoints: list[GuestEndpoint] = []
+    conflicts: list[str] = []
+    for provider_id, group in by_provider.items():
+        owner = next((row for row in group if row.api_key_encrypted), group[0])
+        agreeing = [row for row in group if _effective_base_url(row) == _effective_base_url(owner)]
+        if len(agreeing) != len(group):
+            conflicts.append(provider_id)
+        endpoint = _endpoint(provider_id, owner, agreeing)
+        if endpoint is not None:
+            endpoints.append(endpoint)
+    return GuestEndpoints(tuple(endpoints), tuple(conflicts))
+
+
+def _normalize_url(value: str | None) -> str:
+    return (value or "").strip().rstrip("/")
+
+
+def _effective_base_url(row: LLMModelRecord) -> str:
+    spec = get_provider_spec(row.provider)
+    return _normalize_url(row.base_url) or (_normalize_url(spec.default_base_url) if spec is not None else "")
+
+
+def _endpoint(provider_id: str, owner: LLMModelRecord, rows: list[LLMModelRecord]) -> GuestEndpoint | None:
+    spec = get_provider_spec(owner.provider)
+    if spec is None or spec.provider in _NO_ENTRY_PROVIDERS or spec.protocol not in _API_BY_PROTOCOL:
+        return None
+    configured = _normalize_url(owner.base_url)
+    if provider_id in _BUNDLED_OPENAI_COMPATIBLE:
+        if not configured or configured == _normalize_url(spec.default_base_url):
+            return None
+        return GuestEndpoint(provider_id, configured, None, "", False, ())
+    base_url = _effective_base_url(owner)
+    if not base_url:
+        return None
+    return GuestEndpoint(
+        provider_id,
+        base_url,
+        _API_BY_PROTOCOL[spec.protocol],
+        guest_provider_env_key(owner.provider),
+        bool(owner.api_key_encrypted),
+        _models(rows),
+    )
+
+
+def _models(rows: list[LLMModelRecord]) -> tuple[OpenClawProviderModel, ...]:
+    models: dict[str, OpenClawProviderModel] = {}
+    for row in rows:
+        name = row.model.strip()
+        if not name or name in models:
+            continue
+        model: OpenClawProviderModel = {"id": name, "name": name}
+        if row.max_output_tokens is not None and row.max_output_tokens > 0:
+            model["maxTokens"] = row.max_output_tokens
+        if row.supports_vision:
+            model["input"] = ["text", "image"]
+        if row.reasoning_effort not in (None, "", "none"):
+            model["reasoning"] = True
+        models[name] = model
+    return tuple(models.values())

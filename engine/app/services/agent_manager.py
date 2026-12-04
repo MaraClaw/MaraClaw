@@ -58,6 +58,12 @@ from app.services.guest_image import ensure_guest_image
 from app.services.guest_limits import GuestLimits, resolve_guest_limits
 from app.services.guest_logging import guest_log_options
 from app.services.guest_ports import guest_port_candidates, is_port_bind_conflict
+from app.services.guest_providers import (
+    GuestEndpoints,
+    guest_provider_env_key,
+    guest_provider_id,
+    resolve_guest_endpoints,
+)
 from app.services.guest_resource_config import preserve_guest_resources
 from app.services.llm import get_model_api_key
 from app.services.openclaw_gateway_config import (
@@ -91,7 +97,6 @@ __all__ = [
 
 settings = get_settings()
 
-_XAI_GUEST_PROVIDERS = frozenset({"grok", "xai", "x-ai", "x_ai"})
 XAI_OAUTH_PROFILE_ID = "xai:default"
 OPENAI_OAUTH_PROFILE_ID = "openai:default"
 _LEGACY_AUTH_PROFILES_PATH = Path("agents/main/agent/auth-profiles.json")
@@ -106,28 +111,12 @@ _DISABLED_BUNDLED_SKILLS = ("control-ui", "create-template")
 _RESOURCES_PROFILE_MIN_STATE_VERSION = (2026, 12, 1)
 
 
-def guest_provider_id(provider: str) -> str:
-    """OpenClaw bundled plugin id. Grok/xAI pool rows map to ``xai``."""
-    normalized = (provider or "").strip().lower()
-    if normalized in _XAI_GUEST_PROVIDERS:
-        return "xai"
-    return normalized
-
-
 def looks_like_xai_console_key(secret: str) -> bool:
     return secret.startswith("xai-") and len(secret) > 8
 
 
 def looks_like_oauth_access_token(secret: str) -> bool:
     return secret.count(".") >= 2 and len(secret) >= 80
-
-
-def guest_provider_env_key(provider: str) -> str:
-    """Env var the guest plugin reads for this pool provider."""
-    if guest_provider_id(provider) == "xai":
-        return "XAI_API_KEY"
-    name = (provider or "").strip()
-    return f"{name.upper()}_API_KEY" if name else ""
 
 
 def guest_model_ref(model: LLMModelRecord | None) -> str | None:
@@ -364,6 +353,13 @@ class AgentManager:
             env[key_name] = secret
         return env
 
+    @staticmethod
+    def _guest_endpoints(*models: LLMModelRecord | None) -> GuestEndpoints:
+        """Endpoints of the rows the guest can use; a subscription row has no pool endpoint."""
+        return resolve_guest_endpoints(
+            *(row for row in models if not (is_grok_subscription(row) or is_chatgpt_subscription(row)))
+        )
+
     def _atomic_write_json(self, path: Path, data: JsonObject) -> bool:
         """Write JSON. False when the file already has the same bytes."""
         text = json.dumps(data, indent=2)
@@ -598,6 +594,14 @@ class AgentManager:
         env = self._collect_provider_env(model, fallback)
         env["MARACLAW_API_BASE"] = guest_engine_base_url()
         config["env"] = {"vars": env}
+        endpoints = self._guest_endpoints(model, fallback)
+        for provider_id in endpoints.conflicts:
+            logger.warning(
+                "[OpenClaw] pool rows for {} disagree on the endpoint; the first row's endpoint is used", provider_id
+            )
+        providers = endpoints.providers(env)
+        if providers:
+            config["models"] = {"providers": providers}
         auth_profiles: JsonObject = {}
         auth_order: JsonObject = {}
         if any(is_grok_subscription(row) for row in (model, fallback)):
