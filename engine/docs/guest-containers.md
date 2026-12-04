@@ -709,9 +709,15 @@ The variable is `guest_provider_env_key`: the provider id in upper case plus `_A
 registry providers only `grok` and `openai-response` (`OPENAI_RESPONSE_API_KEY`) differ
 from the plain upper-case name, so a keyed openai-response row authenticates (lab, mock
 provider, 2026.12.1 and 2026.11.13: the request to the row's `base_url` carried the row's
-key as bearer). There is one entry per guest provider id, owned by the row that supplies
-the key, so a key never travels to another row's URL; rows of the same provider id on
-another endpoint are left out and a warning names the provider id (never a key).
+key as bearer). There is one entry per guest key variable, owned by the row whose
+key the guest receives under it, so a key never travels to another row's URL. That row
+is the first usable row of the variable: an xAI key that is not a console key is
+skipped, so the next xAI row supplies the variable and owns the endpoint. A variable
+no row supplies is owned by its first keyed row (else its first row), and that entry
+carries no `apiKey`. Rows of the same variable on another endpoint, or under another
+spelling of the provider id (`openai-response` and `openai_response` share
+`OPENAI_RESPONSE_API_KEY`), are left out and a warning names the provider id (never a
+key).
 `_guest_config_fingerprint` includes the effective endpoints with their key variable names,
 so two `write_guest_config` calls that differ only in `base_url` both write.
 
