@@ -1,5 +1,6 @@
 """Pool rows become OpenClaw ``models.providers`` entries only where the endpoint leaves the guest default."""
 
+import re
 from collections.abc import Mapping
 from uuid import uuid4
 
@@ -10,7 +11,8 @@ from app.core.json_types import JsonObject
 from app.core.stored_credentials import seal_credential
 from app.dao.credential_contexts import model_key_context
 from app.records.llm import LLMModelRecord
-from app.services.guest_providers import GuestEndpoints, resolve_guest_endpoints
+from app.services.guest_providers import GuestEndpoints, guest_provider_env_key, resolve_guest_endpoints
+from app.services.llm.registry import PROVIDER_REGISTRY
 from app.services.service_contracts import OpenClawProviderEntry
 
 
@@ -51,7 +53,7 @@ def model_ids(entry: OpenClawProviderEntry) -> list[str]:
 
 
 def providers(*rows: LLMModelRecord | None) -> dict[str, OpenClawProviderEntry]:
-    env: JsonObject = {f"{(r.provider if r else '').upper()}_API_KEY": "secret" for r in rows}
+    env: JsonObject = {guest_provider_env_key(r.provider): "secret" for r in rows if r is not None}
     return entries(resolve_guest_endpoints(*rows), env)
 
 
@@ -148,13 +150,51 @@ def test_a_responses_provider_gets_the_responses_api() -> None:
     }
 
 
-def test_an_env_name_the_guest_cannot_resolve_is_never_referenced() -> None:
+def test_a_keyed_responses_row_references_its_underscore_env_name() -> None:
     endpoints = resolve_guest_endpoints(row("openai-response", base_url="https://llm.example/v1"))
 
-    result = entries(endpoints, {"OPENAI-RESPONSE_API_KEY": "secret"})
+    result = entries(endpoints, {"OPENAI_RESPONSE_API_KEY": "secret"})
 
     assert result["openai-response"].get("api") == "openai-responses"
-    assert "apiKey" not in result["openai-response"]
+    assert result["openai-response"].get("apiKey") == "${OPENAI_RESPONSE_API_KEY}"
+
+
+def test_an_env_name_the_guest_cannot_resolve_is_never_referenced() -> None:
+    endpoints = resolve_guest_endpoints(row("z.ai", base_url="https://llm.example/v1"))
+
+    result = entries(endpoints, {"Z.AI_API_KEY": "secret"})
+
+    assert result["z.ai"].get("api") == "openai-completions"
+    assert "apiKey" not in result["z.ai"]
+
+
+@pytest.mark.parametrize(
+    ("provider", "expected"),
+    [
+        ("openai-response", "OPENAI_RESPONSE_API_KEY"),
+        ("openai_response", "OPENAI_RESPONSE_API_KEY"),
+        ("grok", "XAI_API_KEY"),
+        ("x-ai", "XAI_API_KEY"),
+        ("openai", "OPENAI_API_KEY"),
+        ("anthropic", "ANTHROPIC_API_KEY"),
+        ("deepseek", "DEEPSEEK_API_KEY"),
+        ("z.ai", "Z.AI_API_KEY"),
+        (" custom ", "CUSTOM_API_KEY"),
+        ("", ""),
+    ],
+)
+def test_guest_env_key(provider: str, expected: str) -> None:
+    assert guest_provider_env_key(provider) == expected
+
+
+def test_only_the_xai_and_the_hyphenated_registry_ids_differ_from_their_plain_env_name() -> None:
+    differing = {name for name in PROVIDER_REGISTRY if guest_provider_env_key(name) != f"{name.upper()}_API_KEY"}
+
+    assert differing == {"grok", "openai-response"}
+
+
+def test_every_registry_provider_has_an_env_name_a_reference_can_use() -> None:
+    assert all(re.fullmatch(r"[A-Z][A-Z0-9_]*", guest_provider_env_key(name)) for name in PROVIDER_REGISTRY)
 
 
 def test_a_keyless_row_gets_no_api_key_reference() -> None:

@@ -39,11 +39,11 @@ def guest_provider_id(provider: str) -> str:
 
 
 def guest_provider_env_key(provider: str) -> str:
-    """Env var the guest plugin reads for this pool provider."""
+    """Env var the guest plugin reads for this pool provider; a hyphen cannot be named in a ``${VAR}`` reference."""
     if guest_provider_id(provider) == "xai":
         return "XAI_API_KEY"
     name = (provider or "").strip()
-    return f"{name.upper()}_API_KEY" if name else ""
+    return f"{name.upper().replace('-', '_')}_API_KEY" if name else ""
 
 
 @dataclass(frozen=True, slots=True)

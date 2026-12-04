@@ -13,7 +13,7 @@ from app.core.stored_credentials import seal_credential
 from app.dao.credential_contexts import model_key_context
 from app.records.agent import AgentRecord
 from app.records.llm import LLMModelRecord
-from app.services import agent_manager as manager_module
+from app.services import agent_manager as manager_module, guest_providers as guest_providers_module
 from app.services.agent_manager import AgentManager, guest_model_ref
 from app.services.llm.turn import ModelBundle
 from app.services.openclaw_guest_config import GuestConfigWriteError, apply_guest_model
@@ -317,6 +317,47 @@ def test_a_keyless_custom_endpoint_gets_an_entry_without_a_key_reference(
     assert entry["baseUrl"] == "http://llm.example:8000/v1"
     assert "apiKey" not in entry
     assert "CUSTOM_API_KEY" not in json_object_from(json_object_from(config["env"])["vars"])
+
+
+def test_a_keyed_responses_row_authenticates_through_an_underscore_env_var(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    row = replace(model("m1", "openai-response", "sk-test"), base_url="https://llm.example/v1")
+
+    config = generated(manager, row)
+
+    variables = json_object_from(json_object_from(config["env"])["vars"])
+    entry = json_object_from(json_object_from(json_object_from(config["models"])["providers"])["openai-response"])
+    assert entry["apiKey"] == "${OPENAI_RESPONSE_API_KEY}"
+    assert variables["OPENAI_RESPONSE_API_KEY"] == "sk-test"
+    assert "OPENAI-RESPONSE_API_KEY" not in variables
+
+
+def test_a_keyless_responses_row_gets_neither_the_env_var_nor_the_reference(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    row = replace(model("m1", "openai-response", ""), base_url="https://llm.example/v1")
+
+    config = generated(manager, row)
+
+    entry = json_object_from(json_object_from(json_object_from(config["models"])["providers"])["openai-response"])
+    assert "apiKey" not in entry
+    assert "OPENAI_RESPONSE_API_KEY" not in json_object_from(json_object_from(config["env"])["vars"])
+
+
+def test_changing_only_the_guest_env_name_changes_the_fingerprint(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = model("m1", "openai-response", "sk-test")
+    current = manager._guest_config_fingerprint(primary=row, fallback=None)
+
+    monkeypatch.setattr(
+        guest_providers_module, "guest_provider_env_key", lambda provider: f"{provider.upper()}_API_KEY"
+    )
+
+    assert manager._guest_config_fingerprint(primary=row, fallback=None) != current
 
 
 def test_a_subscription_row_gets_no_endpoint(manager: AgentManager) -> None:
