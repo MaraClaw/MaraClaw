@@ -32325,7 +32325,7 @@
     },
     "/api/agents/{agent_id}/start": {
       "post": {
-        "description": "Start an agent's container.",
+        "description": "Accept an agent start; the guest starts in the background and the lifecycle start state reports it.",
         "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f7374617274",
         "parameters": [
           {
@@ -32340,7 +32340,7 @@
           }
         ],
         "responses": {
-          "200": {
+          "202": {
             "content": {
               "application/json": {
                 "schema": {

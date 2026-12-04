@@ -12,20 +12,30 @@ import pytest
 from fastapi import FastAPI
 
 import test_openclaw_update_postgres as postgres_fixtures
-from app.api import agents as api
+from app.api import agents as api, background_tasks
 from app.core import events
 from app.core.domain.agents import AgentStatus
 from app.db import session
 from app.records.agent import AgentRecord
 from app.records.agent_start import AgentStartOperation
 from app.records.user import UserRecord
-from app.services import agent_lifecycle as lifecycle, openclaw_update_exclusion as exclusion
+from app.services import (
+    agent_lifecycle as lifecycle,
+    agent_start_reconciler as reconciler,
+    openclaw_update_exclusion as exclusion,
+)
 from app.services.agent_setup_lock import setup_workspace_lock
 from app.services.guest_admission import GuestAdmissionError, GuestStartPreflightError, assert_start_active
 from app.services.guest_identity import GuestOwnershipError
 from app.services.guest_start import start_operation_id
 
 db = postgres_fixtures.db
+
+
+async def settle() -> None:
+    """Let the accepted start's tracked background task finish, then reopen the registry."""
+    await background_tasks.drain_background_tasks(grace_seconds=5)
+    background_tasks.start_background_tasks()
 
 
 class TransactionalRuntime:
@@ -94,7 +104,7 @@ def surface(monkeypatch, tmp_path):
         return None
 
     async def recover(_operation):
-        return None
+        return replace(runtime.committed)
 
     monkeypatch.setattr(lifecycle.start_store, "begin", begin)
     monkeypatch.setattr(lifecycle.start_store, "cancel", cancel)
@@ -163,11 +173,14 @@ def surface(monkeypatch, tmp_path):
     monkeypatch.setattr(exclusion, "assert_transfer_ready", gate)
     monkeypatch.setattr(lifecycle, "assert_no_active_run", gate)
     monkeypatch.setattr(lifecycle, "assert_transfer_ready", gate)
+    monkeypatch.setattr(reconciler, "assert_no_active_run", gate)
     monkeypatch.setattr(exclusion, "setup_workspace_lock", lock)
+    monkeypatch.setattr(reconciler, "setup_workspace_lock", lock)
     monkeypatch.setattr(lifecycle.agent_manager, "_agent_dir", lambda _id: tmp_path / str(_id))
     app = FastAPI()
     app.include_router(api.runtime_router, prefix="/api")
     app.dependency_overrides[api.get_current_user] = lambda: user
+    background_tasks.start_background_tasks()
     return app, runtime, agent
 
 
@@ -190,16 +203,18 @@ async def test_explicit_outcome_is_committed_before_unlock(surface, monkeypatch,
         return succeeds
 
     monkeypatch.setattr(lifecycle.agent_manager, f"{operation}_container", perform)
-    # When the real ASGI route completes (including its HTTP failure response).
+    # When the real ASGI route completes (including its HTTP failure response), and an accepted start's task ends.
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(f"/api/agents/{agent.id}/{operation}")
-    # Then the runtime survives a 502 (its commit is its own transaction), and publication preceded lock release.
-    assert response.status_code == (200 if succeeds else 502)
+    await settle()
+    # Then the runtime survives a 502 (its commit is its own transaction), and publication preceded lock release:
+    # the start's, under the lock its background task took after the route released its own.
+    assert response.status_code == (202 if operation == "start" else 200 if succeeds else 502)
     if operation == "start" and not succeeds:
-        assert runtime.events[0] == "release"
+        assert runtime.events == ["release", "release"]
         assert runtime.committed == agent
         return
-    release_at = runtime.events.index("release")
+    release_at = len(runtime.events) - 1 - runtime.events[::-1].index("release")
     assert runtime.events[release_at - 2 : release_at] == ["persist", "commit_locked"]
     expected_status = ("running" if succeeds else "error") if operation == "start" else "stopped"
     assert runtime.committed.status == expected_status
@@ -212,10 +227,13 @@ async def test_explicit_outcome_is_committed_before_unlock(surface, monkeypatch,
         assert runtime.events[-1] == "release"
 
 
+@pytest.mark.parametrize("route", ["start", "start-new-container"])
 @pytest.mark.parametrize("failure", ["admission", "preflight", "layout", "ownership", "unexpected"])
-async def test_preflight_outcomes_do_not_persist_runtime(surface, monkeypatch, failure):
+async def test_preflight_outcomes_do_not_persist_runtime(surface, monkeypatch, failure, route):
     # Given a failure before destructive replacement.
     app, runtime, agent = surface
+    fail = AsyncMock()
+    monkeypatch.setattr(lifecycle.start_store, "fail", fail)
     errors = {
         "admission": GuestAdmissionError("guest_memory_capacity_exceeded", "capacity exhausted"),
         "preflight": GuestStartPreflightError("preparation failed"),
@@ -226,21 +244,35 @@ async def test_preflight_outcomes_do_not_persist_runtime(surface, monkeypatch, f
         "unexpected": RuntimeError("programming failure"),
     }
 
-    async def fail(_record):
+    async def raise_failure(_record):
         raise errors[failure]
 
-    monkeypatch.setattr(lifecycle.agent_manager, "start_container", fail)
-    # When the request crosses the HTTP boundary.
+    monkeypatch.setattr(lifecycle.agent_manager, "start_container", raise_failure)
+    # When the request crosses the HTTP boundary, and an accepted start's task ends.
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post(f"/api/agents/{agent.id}/start")
-    # Then each failure leaves runtime references intact and returns its HTTP outcome.
+        response = await client.post(f"/api/agents/{agent.id}/{route}")
+    await settle()
+    # Then each failure leaves runtime references intact, and is recorded on the operation for a background start
+    # or returned as the HTTP outcome of the synchronous recovery start.
+    codes = {
+        "admission": "capacity_exceeded",
+        "preflight": "configuration_failed",
+        "layout": "configuration_failed",
+        "ownership": "ownership_conflict",
+        "unexpected": "runtime_failed",
+    }
+    assert fail.await_args is not None
+    assert fail.await_args.args[1] == codes[failure]
+    assert runtime.committed == agent
+    assert "persist" not in runtime.events
+    if route == "start":
+        assert response.status_code == 202
+        return
     assert response.status_code == (409 if failure in ("admission", "layout") else 502)
     if failure == "layout":
         assert response.json()["detail"]["code"] == "guest_recreation_required"
     elif failure == "unexpected":
         assert response.json()["detail"]["code"] == "guest_start_failed"
-    assert runtime.committed == agent
-    assert "persist" not in runtime.events
 
 
 async def test_stop_timeout_keeps_committed_start_cancellation_and_allows_retry(db, surface, monkeypatch):
@@ -300,8 +332,10 @@ async def test_stop_timeout_keeps_committed_start_cancellation_and_allows_retry(
     stop_guest.assert_awaited_once()
 
 
-async def test_stop_cancels_a_slow_start_before_waiting_for_its_lock(surface, monkeypatch):
-    # Given a start holding the lifecycle lock through a slow phase that reaches a checkpoint between steps.
+@pytest.mark.parametrize("route", ["start", "start-new-container"])
+async def test_stop_cancels_a_slow_start_before_waiting_for_its_lock(surface, monkeypatch, route):
+    # Given a start holding the lifecycle lock through a slow phase that reaches a checkpoint between steps: an
+    # accepted start in its background task, or the synchronous recovery start in its request.
     app, runtime, agent = surface
     cancelled, entered, step = anyio.Event(), anyio.Event(), anyio.Event()
     checkpoints = []
@@ -337,7 +371,7 @@ async def test_stop_cancels_a_slow_start_before_waiting_for_its_lock(surface, mo
         httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
         anyio.create_task_group() as group,
     ):
-        group.start_soon(post, client, "start")
+        group.start_soon(post, client, route)
         with anyio.fail_after(5):
             await entered.wait()
         # When Stop is pressed while the start is in its slow phase, and that step then finishes.
@@ -345,15 +379,20 @@ async def test_stop_cancels_a_slow_start_before_waiting_for_its_lock(surface, mo
         with anyio.fail_after(5):
             await cancelled.wait()
         step.set()
+    await settle()
     # Then the cancel committed while the start still held the lock, the start ended at its next checkpoint
-    # with the cancelled code, and the stop then ran under the lock and cancelled again.
+    # (with the cancelled code for the synchronous start), and the stop then ran under the lock and cancelled again.
     assert checkpoints == [True]
-    assert responses["start"].status_code == 409
-    assert responses["start"].json()["detail"]["code"] == "guest_start_cancelled"
+    if route == "start":
+        assert responses[route].status_code == 202
+    else:
+        assert responses[route].status_code == 409
+        assert responses[route].json()["detail"]["code"] == "guest_start_cancelled"
     assert responses["stop"].status_code == 200
-    first_release = runtime.events.index("release")
-    assert runtime.events[:first_release].count("cancel") == 1
-    assert runtime.events[first_release:].count("cancel") == 1
+    releases = [index for index, event in enumerate(runtime.events) if event == "release"]
+    start_release = releases[1 if route == "start" else 0]
+    assert runtime.events[:start_release].count("cancel") == 1
+    assert runtime.events[start_release:].count("cancel") == 1
     assert runtime.committed.status == "stopped"
 
 
@@ -386,9 +425,9 @@ async def test_stopped_start_answers_409_without_failure_or_runtime(surface, mon
         monkeypatch.setattr(lifecycle.start_store, "publish", AsyncMock(return_value=False))
     if seen_at == "reservation":
         monkeypatch.setattr(lifecycle.start_store, "reserve", AsyncMock(return_value=False))
-    # When the start route sees it at a checkpoint, at publication or at reservation.
+    # When the synchronous recovery start sees it at a checkpoint, at publication or at reservation.
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post(f"/api/agents/{agent.id}/start")
+        response = await client.post(f"/api/agents/{agent.id}/start-new-container")
     # Then the start answers 409 with the stop's own code, never 502, and records no failure or runtime.
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == code
@@ -421,17 +460,24 @@ async def test_cancelled_request_drains_commit_before_releasing_lock(surface, mo
                 await client.post(f"/api/agents/{agent.id}/{operation}")
 
     request_scope = anyio.CancelScope()
-    # When the caller is cancelled while Docker is blocked.
+    # When the caller is cancelled while Docker is blocked: the stop's request, or the accepted start's background
+    # task, as the shutdown drain cancels it.
     async with anyio.create_task_group() as group:
         group.start_soon(request)
         await entered.wait()
-        request_scope.cancel()
+        if operation == "start":
+            runtime.released = anyio.Event()
+            for task in tuple(background_tasks._tasks):
+                task.cancel()
+        else:
+            request_scope.cancel()
         await anyio.lowlevel.checkpoint()
         finish.set()
         with anyio.fail_after(5):
             await runtime.released.wait()
+    await settle()
     # Then Docker finishes and its runtime is durable before the lock is released.
-    release_at = runtime.events.index("release")
+    release_at = len(runtime.events) - 1 - runtime.events[::-1].index("release")
     assert runtime.events[release_at - 2 : release_at] == ["persist", "commit_locked"]
     assert runtime.committed.container_id == ("new" if operation == "start" else "old")
 
@@ -477,8 +523,9 @@ async def test_start_fault_preserves_typed_errors_and_maps_runtime_faults(surfac
     monkeypatch.setattr(lifecycle.start_store, "fail", fail)
     monkeypatch.setattr(lifecycle, "report_exception", reported)
     monkeypatch.setattr(lifecycle.agent_manager, "start_container", AsyncMock(side_effect=errors[fault]))
+    # The synchronous recovery start keeps the HTTP mapping of start faults.
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post(f"/api/agents/{agent.id}/start")
+        response = await client.post(f"/api/agents/{agent.id}/start-new-container")
 
     assert response.status_code == status
     payload = response.json()["detail"]
@@ -502,11 +549,13 @@ async def test_docker_unavailable_preserves_idle_http_contract(surface, monkeypa
     # Given the manager's deliberate Docker-unavailable mode.
     app, runtime, agent = surface
     monkeypatch.setattr(lifecycle.agent_manager, "docker_client", None)
-    # When an explicit start is requested.
+    # When an explicit start is requested and its background task ends.
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(f"/api/agents/{agent.id}/start")
-    # Then idle is a successful, durable result rather than a failed Docker start.
-    assert response.status_code == 200
-    assert response.json()["status"] == runtime.committed.status == "idle"
-    release_at = runtime.events.index("release")
+    await settle()
+    # Then the start is accepted, and idle is a successful, durable result rather than a failed Docker start.
+    assert response.status_code == 202
+    assert response.json()["status"] == agent.status
+    assert runtime.committed.status == "idle"
+    release_at = len(runtime.events) - 1 - runtime.events[::-1].index("release")
     assert runtime.events[release_at - 2 : release_at] == ["persist", "commit_locked"]

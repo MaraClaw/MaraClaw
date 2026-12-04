@@ -5,6 +5,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
+from app.api.background_tasks import schedule_background_task
 from app.core.domain.agents import AgentStatus
 from app.core.incident_reporting import report_exception
 from app.core.logging import logger
@@ -15,11 +16,11 @@ from app.records.agent import AgentRecord
 from app.records.agent_start import AgentStartOperation
 from app.services.agent_lifecycle_events import AgentStopped, publish_agent_stopped
 from app.services.agent_manager import agent_manager
-from app.services.agent_setup_lock import drain_on_cancel
-from app.services.agent_start_reconciler import EXPECTED_START_FAULTS, execute_start
+from app.services.agent_setup_lock import WorkspaceLockTimeoutError, drain_on_cancel
+from app.services.agent_start_reconciler import EXPECTED_START_FAULTS, execute_start, run_start_operation
 from app.services.agent_start_store import start_store
 from app.services.company_transfer_runtime_gate import assert_transfer_ready
-from app.services.docker_capacity import DockerBusyError
+from app.services.docker_capacity import DockerBusyError, DockerPriority
 from app.services.guest_admission import GuestAdmissionError, GuestStartPreflightError, GuestStartStoppedError
 from app.services.guest_identity import GuestOwnershipError
 from app.services.openclaw_update_exclusion import locked_fresh_agent
@@ -58,16 +59,33 @@ async def persist_agent_runtime(agent: AgentRecord) -> AgentRecord:
     )
 
 
-async def start_agent_guest(agent_id: UUID, _persist: RuntimePersistence = persist_agent_runtime) -> LifecycleOutcome:
+async def start_agent_guest(agent_id: UUID) -> LifecycleOutcome:
+    """Accept a start: begin the durable operation, or join the pending one, and run it as a tracked background task.
+
+    Refusals still answer at once. When the lifecycle lock is busy, usually because this agent's start is running,
+    the caller joins a pending start that is scheduled to run; a parked start or another lock holder stays busy.
+    """
+
     async def section() -> LifecycleOutcome:
-        async with locked_fresh_agent(agent_id) as agent:
-            if agent.setup_pending:
-                return LifecycleFailure(409, "guest_setup_incomplete", "Agent setup is incomplete")
-            pending = await start_store.begin(agent_id)
-            if pending is None:
-                return _INELIGIBLE
-            operation, agent = pending
-            return await run_start(operation, agent)
+        try:
+            async with locked_fresh_agent(agent_id) as agent:
+                if agent.setup_pending:
+                    return LifecycleFailure(409, "guest_setup_incomplete", "Agent setup is incomplete")
+                pending = await start_store.begin(agent_id)
+        except WorkspaceLockTimeoutError:
+            armed = await start_store.armed(agent_id)
+            if armed is None:
+                raise
+            return LifecycleSuccess(armed)
+        if pending is None:
+            return _INELIGIBLE
+        operation, agent = pending
+        # Launched once the lock is released: the task takes the lock itself, as the reconciler does.
+        schedule_background_task(
+            run_start_operation(operation, due_only=False, priority=DockerPriority.INTERACTIVE),
+            f"Guest start for agent {agent_id}",
+        )
+        return LifecycleSuccess(agent)
 
     return await drain_on_cancel(section())
 

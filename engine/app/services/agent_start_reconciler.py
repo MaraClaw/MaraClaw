@@ -1,5 +1,6 @@
 from contextlib import suppress
 from functools import partial
+from typing import Literal
 from uuid import UUID
 
 from anyio import sleep
@@ -19,7 +20,7 @@ from app.services.agent_manager import agent_manager
 from app.services.agent_runtime_loss import guest_published, report_runtime_loss
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError, drain_on_cancel, setup_workspace_lock
 from app.services.agent_start_store import committed_start_connection, start_store
-from app.services.docker_capacity import DockerBusyError, DockerPriority, background_docker, run_docker
+from app.services.docker_capacity import DockerBusyError, DockerPriority, docker_priority, run_docker
 from app.services.guest_admission import (
     GuestAdmissionError,
     GuestStartPreflightError,
@@ -44,6 +45,9 @@ from app.services.openclaw_update_gate import (
 
 PROGRESS_BUDGET_SECONDS = 300.0
 EXPECTED_START_FAULTS = (DbError, PsycopgError, RedisError, OSError, DockerException)
+
+# How one pass over a start operation ended: settled for now, refused by a typed check, or failed unexpectedly.
+type StartPass = Literal["settled", "refused", "failed"]
 
 
 async def execute_start(operation: AgentStartOperation, agent: AgentRecord, *, due_only: bool = False) -> bool:
@@ -182,7 +186,9 @@ async def cleanup_cancelled_start(operation: AgentStartOperation) -> None:
         )
 
 
-async def reconcile_agent_start(operation: AgentStartOperation, *, due_only: bool = False) -> None:
+async def reconcile_agent_start(
+    operation: AgentStartOperation, *, due_only: bool = False, priority: DockerPriority = DockerPriority.BACKGROUND
+) -> None:
     async def section() -> None:
         try:
             if operation.state != "cancelled":
@@ -194,8 +200,11 @@ async def reconcile_agent_start(operation: AgentStartOperation, *, due_only: boo
                 await assert_no_active_run(operation.agent_id)
                 agent = await start_store.recover(operation)
                 if agent is not None:
-                    with background_docker():
+                    token = docker_priority.set(priority)
+                    try:
                         await execute_start(operation, agent, due_only=due_only)
+                    finally:
+                        docker_priority.reset(token)
                     return
                 await cleanup_cancelled_start(operation)
         except OpenClawUpdateInProgressError:
@@ -207,6 +216,30 @@ async def reconcile_agent_start(operation: AgentStartOperation, *, due_only: boo
                 await start_store.rotate_cleanup(operation)
 
     await drain_on_cancel(section())
+
+
+async def run_start_operation(operation: AgentStartOperation, *, due_only: bool, priority: DockerPriority) -> StartPass:
+    """One pass over a start operation for the reconciler or a requested start's background task.
+
+    Expected faults are already recorded on the operation, so they end the pass without an incident.
+    """
+    try:
+        await reconcile_agent_start(operation, due_only=due_only, priority=priority)
+    except GuestStartStoppedError as exc:
+        # Superseded: already settled, with nothing failed and nothing to retry.
+        logger.info("Pending guest start for agent {} ended at a checkpoint: {}", operation.agent_id, exc.reason)
+    except DockerBusyError:
+        # A skipped pass, not a failure: the operation retries on its schedule and the loop is healthy.
+        logger.info("Pending guest start for agent {} skipped: the Docker lane is busy", operation.agent_id)
+    except (GuestAdmissionError, GuestStartPreflightError, GuestOwnershipError) as exc:
+        logger.warning("Pending guest start retry failed for agent {}: {}", operation.agent_id, type(exc).__name__)
+        return "refused"
+    except Exception as exc:
+        if not isinstance(exc, EXPECTED_START_FAULTS):
+            report_exception(exc, source="runtime", operation="agent-start-reconcile-operation")
+        logger.warning("Pending guest start retry failed for agent {}: {}", operation.agent_id, type(exc).__name__)
+        return "failed" if operation.state == "pending" else "refused"
+    return "settled"
 
 
 async def reconcile_agent_starts_once(*, retrying: frozenset[UUID] = frozenset()) -> frozenset[UUID]:
@@ -222,26 +255,11 @@ async def reconcile_agent_starts_once(*, retrying: frozenset[UUID] = frozenset()
     failed = set(retrying)
     for operation in operations:
         failed.discard(operation.operation_id)
-        try:
-            await reconcile_agent_start(operation, due_only=True)
-        except GuestStartStoppedError as exc:
-            # Superseded: already settled, with nothing failed and nothing to retry.
-            logger.info("Pending guest start for agent {} ended at a checkpoint: {}", operation.agent_id, exc.reason)
+        outcome = await run_start_operation(operation, due_only=True, priority=DockerPriority.BACKGROUND)
+        if outcome == "settled":
             loop_progress().beat()
-        except DockerBusyError:
-            # A skipped pass, not a failure: the operation retries on its schedule and the loop is healthy.
-            logger.info("Pending guest start for agent {} skipped: the Docker lane is busy", operation.agent_id)
-            loop_progress().beat()
-        except (GuestAdmissionError, GuestStartPreflightError, GuestOwnershipError) as exc:
-            logger.warning("Pending guest start retry failed for agent {}: {}", operation.agent_id, type(exc).__name__)
-        except Exception as exc:
-            if not isinstance(exc, EXPECTED_START_FAULTS):
-                report_exception(exc, source="runtime", operation="agent-start-reconcile-operation")
-            logger.warning("Pending guest start retry failed for agent {}: {}", operation.agent_id, type(exc).__name__)
-            if operation.state == "pending":
-                failed.add(operation.operation_id)
-        else:
-            loop_progress().beat()
+        elif outcome == "failed":
+            failed.add(operation.operation_id)
     return frozenset(failed)
 
 

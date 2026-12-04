@@ -803,16 +803,16 @@ async def delete_agent(agent_id: uuid.UUID, current_user: UserRecord = Depends(g
         schedule_agent_teardown(teardown)
 
 
-@runtime_router.post("/{agent_id}/start", response_model=AgentOut)
+@runtime_router.post("/{agent_id}/start", response_model=AgentOut, status_code=status.HTTP_202_ACCEPTED)
 async def start_agent(agent_id: uuid.UUID, current_user: UserRecord = Depends(get_current_user)) -> AgentOut:
-    """Start an agent's container."""
+    """Accept an agent start; the guest starts in the background and the lifecycle start state reports it."""
     agent, access_level = await check_agent_access(current_user, agent_id)
     if access_level != "manage":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only manager can start agent")
     if agent.setup_pending:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Agent setup is incomplete")
 
-    outcome = await start_agent_guest(agent_id, _persist_agent_runtime)
+    outcome = await start_agent_guest(agent_id)
     match outcome:
         case LifecycleSuccess(agent=agent):
             return await _agent_to_out(agent, current_user)

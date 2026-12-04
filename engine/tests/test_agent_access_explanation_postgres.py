@@ -232,7 +232,7 @@ async def test_lifecycle_responses_preserve_direct_manager_reason(
 
     response = await api.client.post(f"/api/agents/{api.agent.id}/{operation}")
 
-    assert response.status_code == 200
+    assert response.status_code == (202 if operation == "start" else 200)
     assert response.json()["access_reason"] == "direct"
     assert response.json()["status"] == api.agent.status
 
