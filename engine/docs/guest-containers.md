@@ -902,7 +902,7 @@ records `idle` also commits start intent through the same eligibility check as a
 explicit start, and the reconciler starts the guest on its next pass without any
 request. That intent has the same retry schedule, failure codes, Stop cancellation
 and explicit-Start retry as any other. A failed setup gets no intent, and Start
-keeps refusing it with `guest_setup_incomplete` until a setup retry succeeds,
+keeps refusing it with 409 (detail "Agent setup is incomplete") until a setup retry succeeds,
 which then queues the start as above. An agent stopped during setup or that
 already has a container keeps its status and needs a manual Start. An ineligible
 agent (expired, inactive creator, identity or company, tenant mismatch, pending
