@@ -327,6 +327,33 @@ def test_a_subscription_row_gets_no_endpoint(manager: AgentManager) -> None:
     assert "models" not in generated(manager, subscription)
 
 
+def test_changing_only_the_base_url_rewrites_the_written_config(manager: AgentManager) -> None:
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    first = replace(model("m1", "custom", "sk-test"), base_url="https://one.example/v1")
+    second = replace(first, base_url="https://two.example/v1")
+    path = manager.write_guest_config(agent, primary=first)
+    assert path is not None
+    assert "https://one.example/v1" in path.read_text(encoding="utf-8")
+
+    assert manager.write_guest_config(agent, primary=second) == path
+
+    written = path.read_text(encoding="utf-8")
+    assert "https://two.example/v1" in written
+    assert "https://one.example/v1" not in written
+
+
+def test_a_base_url_the_generated_config_ignores_does_not_rewrite_it(manager: AgentManager) -> None:
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    first = replace(model("opus", "anthropic", "sk-test"), base_url="https://one.example")
+    path = manager.write_guest_config(agent, primary=first)
+    assert path is not None
+    path.write_text("sentinel-unchanged", encoding="utf-8")
+
+    assert manager.write_guest_config(agent, primary=replace(first, base_url="https://two.example")) == path
+
+    assert path.read_text(encoding="utf-8") == "sentinel-unchanged"
+
+
 RESOURCE_PROFILE = "OPENCLAW_GUEST_RESOURCE_PROFILE"
 
 
