@@ -794,17 +794,14 @@ test("an ok answer without a visible reply, or an error answer, leaves the turn 
   assert.equal(settled.outcome.text, "lab4 E1 norm");
 });
 
-test("an in_flight answer runs agent.wait on the same socket and never sends the agent request again", () => {
+test("an in_flight answer ends the call at once as uncertain: no agent.wait, no abort, one socket", () => {
   const ok = {...waitAnswers.ok, payload:retargeted(waitAnswers.ok.recordedRunId, waitAnswers.ok.payload)};
   const run = traced("inflight", {reportGateway:true}, {server:{version:"2026.12.1", bootId}, resume:{waits:[ok]}});
-  assert.deepEqual(run.outcome, {version:1, messageId, kind:"terminal", admission:"accepted", runId:messageId, status:"ok",
-    text:"lab4 E1 norm", code:null, gateway:{startSeen:false, bootId, status:"ok", stopReason:"stop", reconciled:true}});
-  assert.deepEqual(run.sentOn(1), ["connect", "sessions.create", "agent", "agent.wait"]);
-  assert.equal(run.sockets, 1);
-  const refused = traced("inflight", {reportGateway:true}, {server:{version:"2026.12.1", bootId}});
-  assert.deepEqual(refused.outcome, {version:1, messageId, kind:"uncertain", admission:"accepted", runId:messageId,
+  assert.deepEqual(run.outcome, {version:1, messageId, kind:"uncertain", admission:"accepted", runId:messageId,
     code:"in_flight", gateway:{startSeen:false, bootId, status:"in_flight"}});
-  assert.deepEqual(refused.aborts, []);
+  assert.deepEqual(run.sentOn(1), ["connect", "sessions.create", "agent"]);
+  assert.equal(run.sockets, 1);
+  assert.deepEqual(run.aborts, []);
 });
 
 test("a late error or close on the replaced socket does not end the outcome", () => {

@@ -468,11 +468,9 @@ const result = early ?? await new Promise((resolve) => {
       return;
     }
     if (payload.status === "in_flight") {
-      // The key is running in this very gateway process, so agent.wait on this socket is safe; failure ends as in_flight.
+      // Another call owns this run: this one must not wait on it or abort it, so it ends as uncertain at once.
       phase = "accepted";
-      armTerminalDeadline();
-      reconcile = { lossCode: "in_flight", step: "wait", connectId: null, waitId: null };
-      waitForRun();
+      fail("in_flight");
       return;
     }
     if (!["ok", "error", "timeout"].includes(payload.status)) {
