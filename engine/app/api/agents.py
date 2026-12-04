@@ -822,11 +822,11 @@ async def start_agent(agent_id: uuid.UUID, current_user: UserRecord = Depends(ge
             assert_never(outcome)
 
 
-@runtime_router.post("/{agent_id}/start-new-container", response_model=AgentOut)
+@runtime_router.post("/{agent_id}/start-new-container", response_model=AgentOut, status_code=status.HTTP_202_ACCEPTED)
 async def start_new_agent_container_route(
     agent_id: uuid.UUID, current_user: UserRecord = Depends(get_current_user)
 ) -> AgentOut:
-    """Start a new guest container for an agent whose guest container or pinned image is gone."""
+    """Accept a new guest container for an agent whose guest or pinned image is gone; it starts in the background."""
     agent, access_level = await check_agent_access(current_user, agent_id)
     if access_level != "manage":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only manager can start agent")

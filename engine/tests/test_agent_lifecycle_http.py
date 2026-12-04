@@ -20,6 +20,7 @@ from app.records.agent import AgentRecord
 from app.records.agent_start import AgentStartOperation
 from app.records.user import UserRecord
 from app.services import (
+    agent_container_recovery as recovery,
     agent_lifecycle as lifecycle,
     agent_start_reconciler as reconciler,
     guest_admission,
@@ -253,8 +254,9 @@ async def test_preflight_outcomes_do_not_persist_runtime(surface, monkeypatch, f
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(f"/api/agents/{agent.id}/{route}")
     await settle()
-    # Then each failure leaves runtime references intact, and is recorded on the operation for a background start
-    # or returned as the HTTP outcome of the synchronous recovery start.
+    # Then both routes accepted the start, and each failure leaves runtime references intact and is recorded on the
+    # operation.
+    assert response.status_code == 202
     codes = {
         "admission": "capacity_exceeded",
         "preflight": "configuration_failed",
@@ -266,14 +268,6 @@ async def test_preflight_outcomes_do_not_persist_runtime(surface, monkeypatch, f
     assert fail.await_args.args[1] == codes[failure]
     assert runtime.committed == agent
     assert "persist" not in runtime.events
-    if route == "start":
-        assert response.status_code == 202
-        return
-    assert response.status_code == (409 if failure in ("admission", "layout") else 502)
-    if failure == "layout":
-        assert response.json()["detail"]["code"] == "guest_recreation_required"
-    elif failure == "unexpected":
-        assert response.json()["detail"]["code"] == "guest_start_failed"
 
 
 async def test_stop_timeout_keeps_committed_start_cancellation_and_allows_retry(db, surface, monkeypatch):
@@ -335,8 +329,8 @@ async def test_stop_timeout_keeps_committed_start_cancellation_and_allows_retry(
 
 @pytest.mark.parametrize("route", ["start", "start-new-container"])
 async def test_stop_cancels_a_slow_start_before_waiting_for_its_lock(surface, monkeypatch, route):
-    # Given a start holding the lifecycle lock through a slow phase that reaches a checkpoint between steps: an
-    # accepted start in its background task, or the synchronous recovery start in its request.
+    # Given an accepted start holding the lifecycle lock in its background task through a slow phase that reaches a
+    # checkpoint between steps: a plain start, or a recovery start.
     app, runtime, agent = surface
     cancelled, entered, step = anyio.Event(), anyio.Event(), anyio.Event()
     checkpoints = []
@@ -381,14 +375,10 @@ async def test_stop_cancels_a_slow_start_before_waiting_for_its_lock(surface, mo
             await cancelled.wait()
         step.set()
     await settle()
-    # Then the cancel committed while the start still held the lock, the start ended at its next checkpoint
-    # (with the cancelled code for the synchronous start), and the stop then ran under the lock and cancelled again.
+    # Then the cancel committed while the start still held the lock, the start ended at its next checkpoint, and the
+    # stop then ran under the lock and cancelled again.
     assert checkpoints == [True]
-    if route == "start":
-        assert responses[route].status_code == 202
-    else:
-        assert responses[route].status_code == 409
-        assert responses[route].json()["detail"]["code"] == "guest_start_cancelled"
+    assert responses[route].status_code == 202
     assert responses["stop"].status_code == 200
     releases = [index for index, event in enumerate(runtime.events) if event == "release"]
     start_release = releases[1 if route == "start" else 0]
@@ -398,16 +388,16 @@ async def test_stop_cancels_a_slow_start_before_waiting_for_its_lock(surface, mo
 
 
 @pytest.mark.parametrize(
-    ("seen_at", "reason", "code"),
+    ("seen_at", "reason"),
     [
-        ("checkpoint", "cancelled", "guest_start_cancelled"),
-        ("checkpoint", "ineligible", "guest_start_ineligible"),
-        ("publication", "cancelled", "guest_start_cancelled"),
-        ("publication", "ineligible", "guest_start_ineligible"),
-        ("reservation", "cancelled", "guest_start_cancelled"),
+        ("checkpoint", "cancelled"),
+        ("checkpoint", "ineligible"),
+        ("publication", "cancelled"),
+        ("publication", "ineligible"),
+        ("reservation", "cancelled"),
     ],
 )
-async def test_stopped_start_answers_409_without_failure_or_runtime(surface, monkeypatch, seen_at, reason, code):
+async def test_stopped_recovery_start_records_no_failure_or_runtime(surface, monkeypatch, seen_at, reason):
     # Given a start whose operation is cancelled, or whose agent stops qualifying (say it expires), mid-start.
     app, runtime, agent = surface
     recover, fail = AsyncMock(return_value=None), AsyncMock()
@@ -426,26 +416,26 @@ async def test_stopped_start_answers_409_without_failure_or_runtime(surface, mon
         monkeypatch.setattr(lifecycle.start_store, "publish", AsyncMock(return_value=False))
     if seen_at == "reservation":
         monkeypatch.setattr(lifecycle.start_store, "reserve", AsyncMock(return_value=False))
-    # When the synchronous recovery start sees it at a checkpoint, at publication or at reservation.
+    # When the recovery start sees it at a checkpoint, at publication or at reservation, and its task ends.
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(f"/api/agents/{agent.id}/start-new-container")
-    # Then the start answers 409 with the stop's own code, never 502, and records no failure or runtime.
-    assert response.status_code == 409
-    assert response.json()["detail"]["code"] == code
+    await settle()
+    # Then the start was accepted and ended without a recorded failure or runtime.
+    assert response.status_code == 202
     fail.assert_not_awaited()
     assert recover.await_count == (0 if seen_at == "reservation" else 1)
     assert "persist" not in runtime.events
     assert runtime.committed == agent
 
 
-async def test_draining_recovery_start_answers_503_and_gives_its_attempt_back(surface, monkeypatch):
-    # Given a synchronous recovery start that reaches a checkpoint once the process began draining.
+async def test_draining_recovery_start_yields_and_gives_its_attempt_back(surface, monkeypatch):
+    # Given an accepted recovery start that reaches a checkpoint once the process began draining.
     app, runtime, agent = surface
     fail, refund, reported = AsyncMock(), AsyncMock(), Mock()
     monkeypatch.setattr(lifecycle.start_store, "halted", AsyncMock(return_value=None))
     monkeypatch.setattr(lifecycle.start_store, "fail", fail)
     monkeypatch.setattr(lifecycle.start_store, "refund", refund)
-    monkeypatch.setattr(lifecycle, "report_exception", reported)
+    monkeypatch.setattr(recovery, "report_exception", reported)
     monkeypatch.setattr(guest_admission, "_yielding", True)
 
     async def start(record):
@@ -454,12 +444,13 @@ async def test_draining_recovery_start_answers_503_and_gives_its_attempt_back(su
         return "new"
 
     monkeypatch.setattr(lifecycle.agent_manager, "start_container", start)
-    # When it runs.
+    # When it runs, and its task ends.
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(f"/api/agents/{agent.id}/start-new-container")
-    # Then it yields: 503 for the caller, its attempt given back, and no failure, incident or runtime recorded.
-    assert response.status_code == 503
-    assert response.json()["detail"]["code"] == "guest_start_deferred"
+    await settle()
+    # Then it yields: accepted, its attempt given back for the next process, and no failure, incident or runtime
+    # recorded.
+    assert response.status_code == 202
     refund.assert_awaited_once()
     fail.assert_not_awaited()
     reported.assert_not_called()
@@ -512,27 +503,24 @@ async def test_cancelled_request_drains_commit_before_releasing_lock(surface, mo
 
 
 @pytest.mark.parametrize(
-    ("fault", "status", "detail"),
+    ("fault", "code", "incident"),
     [
-        ("parse", 502, "guest_start_failed"),
-        ("io", 502, "guest_start_failed"),
-        ("docker", 502, "guest_start_failed"),
-        ("unexpected", 502, "guest_start_failed"),
-        ("http", 418, "preserved HTTP error"),
-        ("overload", 503, "database connection pool timed out"),
-        ("busy", 503, "docker_busy"),
-        ("gate", 409, "openclaw_update_in_progress"),
+        ("parse", "runtime_failed", True),
+        ("io", "runtime_failed", False),
+        ("docker", "runtime_failed", False),
+        ("unexpected", "runtime_failed", True),
+        ("overload", "publication_failed", False),
+        ("busy", "capacity_exceeded", False),
+        ("gate", None, False),
     ],
 )
-async def test_start_fault_preserves_typed_errors_and_maps_runtime_faults(surface, monkeypatch, fault, status, detail):
-    from fastapi import HTTPException
+async def test_start_faults_after_the_answer_are_recorded_not_returned(surface, monkeypatch, fault, code, incident):
     from pywhales.client_config import ParsingError
     from pywhales.exceptions import DockerException
 
     from app.db.errors import PoolCheckoutTimeoutError
-    from app.main import database_overload, docker_busy, openclaw_update_gate
     from app.services.docker_capacity import DockerBusyError
-    from app.services.openclaw_update_gate import OpenClawUpdateGateError, OpenClawUpdateInProgressError
+    from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
 
     app, runtime, agent = surface
     errors = {
@@ -540,38 +528,51 @@ async def test_start_fault_preserves_typed_errors_and_maps_runtime_faults(surfac
         "io": OSError("daemon down"),
         "docker": DockerException(["docker", "inspect"], 1),
         "unexpected": ValueError("setup incomplete"),
-        "http": HTTPException(418, "preserved HTTP error"),
         "overload": PoolCheckoutTimeoutError(),
         "busy": DockerBusyError(),
         "gate": OpenClawUpdateInProgressError(),
     }
-    app.add_exception_handler(PoolCheckoutTimeoutError, database_overload)
-    app.add_exception_handler(OpenClawUpdateGateError, openclaw_update_gate)
-    app.add_exception_handler(DockerBusyError, docker_busy)
     fail, reported = AsyncMock(), Mock()
     monkeypatch.setattr(lifecycle.start_store, "fail", fail)
-    monkeypatch.setattr(lifecycle, "report_exception", reported)
+    monkeypatch.setattr(recovery, "report_exception", reported)
     monkeypatch.setattr(lifecycle.agent_manager, "start_container", AsyncMock(side_effect=errors[fault]))
-    # The synchronous recovery start keeps the HTTP mapping of start faults.
+    # When the recovery start meets the fault in its start, after it was accepted.
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(f"/api/agents/{agent.id}/start-new-container")
-
-    assert response.status_code == status
-    payload = response.json()["detail"]
-    assert (payload["code"] if isinstance(payload, dict) else payload) == detail
+    await settle()
+    # Then the fault can no longer change the status: it is recorded on the operation, and only unexpected ones report.
+    assert response.status_code == 202
     assert runtime.committed == agent
-    if fault in {"parse", "unexpected"}:
+    if code is None:
+        fail.assert_not_awaited()
+    else:
+        assert fail.await_args is not None
+        assert fail.await_args.args[1] == code
+    if incident:
         reported.assert_called_once_with(errors[fault], source="runtime", operation="agent-lifecycle-start")
     else:
         reported.assert_not_called()
-    if fault == "gate":
-        fail.assert_not_awaited()
-    if fault == "busy":
-        # The refused start stays pending and retryable: its retry record shows the host is at capacity.
-        assert fail.await_args is not None
-        assert fail.await_args.args[1] == "capacity_exceeded"
+
+
+@pytest.mark.parametrize(("route", "status"), [("start", 202), ("start-new-container", 503)])
+async def test_a_closed_task_registry_still_accepts_start_and_refuses_the_recovery_start(
+    surface, monkeypatch, route, status
+):
+    # Given the shutdown closed the background task registry.
+    app, _runtime, agent = surface
+    started = AsyncMock()
+    monkeypatch.setattr(lifecycle.agent_manager, "start_container", started)
+    await background_tasks.drain_background_tasks(grace_seconds=0)
+    # When a start is requested through either route.
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(f"/api/agents/{agent.id}/{route}")
+    await settle()
+    # Then the plain start is accepted as before (the next process resumes it), the recovery start is refused with a
+    # 503 of its own, and no guest start ran here.
+    assert response.status_code == status
     if status == 503:
-        assert response.headers["Retry-After"] == "5"
+        assert response.json()["detail"]["code"] == "guest_start_unavailable"
+    started.assert_not_awaited()
 
 
 async def test_docker_unavailable_preserves_idle_http_contract(surface, monkeypatch):
