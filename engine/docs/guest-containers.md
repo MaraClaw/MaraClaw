@@ -684,9 +684,10 @@ rather than merged back in.
 The generated `openclaw.json` also carries `models.providers` for the primary and fallback
 pool rows ([`resolve_guest_endpoints`](../app/services/guest_providers.py)), so a pool
 row's `base_url` reaches the guest. A subscription row (SuperGrok, ChatGPT) has no pool
-endpoint and contributes nothing. The URL is trimmed, a trailing `/` is stripped and the
-provider is resolved through the registry aliases before the URL is compared with the
-registry's default URL for that provider. Per provider:
+endpoint and contributes no entry of its own, but it can withhold the entry of the id it
+signs in to (below). The URL is trimmed, a trailing `/` is stripped and the provider is
+resolved through the registry aliases before the URL is compared with the registry's
+default URL for that provider. Per provider:
 
 - No entry for anthropic, gemini, ollama, azure and minimax: their OpenClaw plugin speaks
   another wire protocol than the engine's client, needs a URL shape the row does not carry
@@ -695,7 +696,18 @@ registry's default URL for that provider. Per provider:
   `{"baseUrl": ...}` only, and only when the row's URL differs from the default. A row at
   the default URL, which is what the admin form prefills, leaves the config byte-identical
   to before. The id keeps its image's API path (lab, mock provider, model `gpt-6.2-sol`:
-  `/v1/responses` on 2026.12.1, `/v1/chat/completions` on 2026.11.13).
+  `/v1/responses` on 2026.12.1, `/v1/chat/completions` on 2026.11.13). While a selected
+  ChatGPT (openai) or Grok (xai) subscription row signs in to the id, and while the guest's
+  state still stores that id's OAuth profile (`openai:default`, `xai:default` in
+  `authProfiles.store`, which survives deselecting the row), the generated config withholds
+  that id's `baseUrl` entry: a keyed row of that id on another URL gets no entry and its key
+  goes to the default endpoint, as before the row's `base_url` was sent. A warning names the
+  provider id. The engine only reads that entry and never writes or deletes it (the credential
+  cleanup of a company transfer deletes `auth-profiles.json`, `credentials/oauth.json` and the
+  agent database's `auth_profile_store` rows, and does not open `state/openclaw.sqlite`), so
+  the entry stays withheld for that guest until the profile leaves its state some other way.
+  The reason: OpenClaw sends an OAuth token to the overridden endpoint of its own provider
+  (OAuth tokens and `baseUrl`, below).
 - Every other provider (deepseek, qwen, zhipu, baidu, kimi, custom, openai-response) gets a
   full entry: the row's URL (the registry default when the row has none), an explicit `api`
   (`openai-completions`, `openai-responses` for openai-response), `models[]` from the rows
@@ -721,6 +733,45 @@ key).
 `_guest_config_fingerprint` includes the effective endpoints with their key variable names,
 so two `write_guest_config` calls that differ only in `base_url` both write.
 
+OAuth tokens and `baseUrl` (lab, mock provider with sentinel tokens on an `--internal`
+network with a sinkhole for the real hostnames, run on 2026.12.1 and 2026.11.13 with
+identical results; the engine's own renderer and `_sync_guest_oauth`, plus the one-off
+`openclaw doctor --fix` the engine runs before the gateway when it has written OAuth
+profiles). Without an override a subscription token goes to its default host (openai:
+chatgpt.com, api `openai-chatgpt-responses`; xai: api.x.ai). Per provider id:
+
+- xai: OAuth follows `models.providers.xai.baseUrl`. With a hand-added override and no keyed
+  row the Grok token reached the mock. With the engine's own config for a keyed xai row on a
+  proxy beside a Grok row, in either order, the request to the proxy carried the subscription
+  token instead of the key (`auth.order.xai` pins the profile). After the Grok row was
+  deselected, the profile stored in the guest still went to the keyed row's URL.
+- openai: the engine's entry (`baseUrl` only) selects OpenClaw's api-key route, so OpenClaw
+  refuses to use the ChatGPT profile on it before any request (`Explicit auth order for
+  openai has no usable profiles`; no token left the guest, no request reached the mock or the
+  sinkhole). With `api: openai-chatgpt-responses` added to the entry by hand the ChatGPT
+  token reached the mock, and so did the stored profile after the row was deselected. The
+  openai guard is therefore a precaution on the engine's current shape and a measured
+  protection once the entry names the OAuth route.
+- Guard: the generated config withholds the bundled `baseUrl` entry of openai or xai while a
+  selected row signs in to it (ChatGPT to openai, Grok to xai; one mapping feeds the
+  config's `auth` block and this rule) and while the guest still stores that id's OAuth
+  profile (read from `state/openclaw.sqlite` on the guest-config lane and part of the
+  fingerprint; the paid-transfer cleanup runs the same write on its own thread). The
+  keyed same-id row's key then goes to the default endpoint, as before the row's `base_url`
+  was sent. With the guard, the same cells on both images (subscription first, keyed first
+  with the mock accepting and with it answering 429, stale profile after deselection, a
+  ChatGPT row beside a keyed xai proxy) showed zero OAuth tokens at the mock; the keyed-only
+  control still sent its key to the proxy. Also fixed: a ChatGPT row no longer writes its
+  token into `xai:default` (its JWT passed the OAuth-shape check), which had sent the OpenAI
+  token to a keyed xai row's proxy.
+
+Also observed: a mixed ChatGPT plus keyed openai config never authenticates the keyed row
+with its key (`auth.order.openai` pins the profile), with or without a proxy, so the guard
+changes nothing observable for that pairing. Guests that stored an `xai:default` profile
+holding an OpenAI token before this fix keep it. Not verified: the keyed-first xai cell
+with a mock answering 429 to the key never got a 429, because the request carried the Grok
+token instead of the key.
+
 Hot and restart-required changes (lab, 2026.12.1, mock provider): a `base_url` edit written
 through `write_guest_config` reaches the new endpoint on the next turn without restarting
 the guest (`models.providers.<id>.baseUrl` is a hot-reload path; same Gateway `bootId`,
@@ -734,8 +785,9 @@ config at its next write. The resolved key is not persisted under `agents/main/a
 exists only under `env.vars` in `openclaw.json` and `openclaw.json.last-good`.
 
 Proven live on 2026.12.1 against the mock provider: custom (keyed and keyless), deepseek,
-openai-response (keyed), and openai, vllm and sglang (`baseUrl` only). Not proven live: xai
-and openrouter with `baseUrl` only, and qwen, zhipu, baidu and kimi (the same entry shape as
+openai-response (keyed), and openai, xai, vllm and sglang (`baseUrl` only; openai and xai also
+on 2026.11.13: the keyed-only control sent the row's key to the mock). Not proven live:
+openrouter with `baseUrl` only, and qwen, zhipu, baidu and kimi (the same entry shape as
 deepseek). A keyless vllm row (no `VLLM_API_KEY`) does not run in the bundled vllm provider
 (turn error, no request); the entry is not the cause.
 
