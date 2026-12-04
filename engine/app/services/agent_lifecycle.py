@@ -68,7 +68,8 @@ async def start_agent_guest(agent_id: UUID) -> LifecycleOutcome:
     """Accept a start: begin the durable operation, or join the pending one, and run it as a tracked background task.
 
     Refusals still answer at once. When the lifecycle lock is busy, usually because this agent's start is running,
-    the caller joins a pending start that is scheduled to run; a parked start or another lock holder stays busy.
+    the caller joins a pending start that is scheduled to run, whoever holds the lock; with no such start, a parked
+    one included, the busy answer stands.
     """
 
     async def section() -> LifecycleOutcome:
