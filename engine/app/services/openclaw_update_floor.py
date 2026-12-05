@@ -1,8 +1,12 @@
-"""The OpenClaw version floor: an image older than the OpenClaw that last wrote an agent's state must not run on it.
+"""The OpenClaw version floor: an image older than the OpenClaw version an agent's state records must not run on it.
 
 OpenClaw migrates its state databases in place at the first boot of a newer version, and an older gateway then refuses
-them and exits 78 (docs/openclaw-updates.md, One-way schema floor). The state database names the version that last
-opened it in ``schema_meta.app_version``, the column OpenClaw reads itself for "It was written by OpenClaw <version>".
+them and exits 78 (docs/openclaw-updates.md, One-way schema floor). The state database records a version in
+``schema_meta.app_version``, the column OpenClaw reads itself for "It was written by OpenClaw <version>". OpenClaw sets
+it at creation; a gateway boot and the startup migration from schema 40 to 41 left it in the lab, while its
+schema-ensure path (a fresh database, a repair, other migrations) rewrites it with the running version. So a state
+created on an older image can keep that version after newer images migrated it, and the gateway's own exit 78 is the
+backstop there.
 """
 
 import sqlite3
@@ -34,7 +38,7 @@ def version_text(version: Version) -> str:
 
 
 def state_version(agent_dir: Path) -> Version | None:
-    """The OpenClaw version that last opened the agent's state database; None when there is no evidence of one.
+    """The OpenClaw version the agent's state database records; None when there is no evidence of one.
 
     A missing database is an agent that never ran. An unreadable one is logged and gives no evidence either: the guard
     then lets the start or upgrade through, and the exit-78 check of an upgrade and its rollback stay the backstop.

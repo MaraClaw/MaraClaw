@@ -77,7 +77,7 @@ def printed(case: str, *names: str) -> str:
 
 
 def write_state_db(agent_dir: Path, app_version: str) -> None:
-    """The state database of a guest that last ran OpenClaw ``app_version``."""
+    """The state database of a guest whose state records OpenClaw ``app_version``."""
     path = agent_dir / STATE_DB
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path)) as db, db:

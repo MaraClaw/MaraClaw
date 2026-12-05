@@ -292,7 +292,7 @@ async def test_readiness_needs_consecutive_passes_not_one_lucky_probe(h: Harness
 
 
 async def test_a_target_older_than_the_state_is_refused_before_anything_is_stopped(h: Harness):
-    # Given state a 2026.12.1 gateway last wrote and a target image that runs 2026.11.13.
+    # Given state a 2026.12.1 gateway created and a target image that runs 2026.11.13.
     write_state_db(h.agent_dir, "2026.12.1")
     h.docker.target_version = (2026, 11, 13)
     # When the run executes.
