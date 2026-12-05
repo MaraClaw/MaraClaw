@@ -1,4 +1,4 @@
-"""OpenClaw 2026.11.12 SQLite adapter: read the live WAL, never replay guest work."""
+"""OpenClaw 2026.12.1 SQLite adapter: read the live WAL, never replay guest work."""
 
 import json
 import os
@@ -134,13 +134,24 @@ class TranscriptSource:
     hint: TranscriptHint
     uri: str
 
+    @contextmanager
+    def connect(self) -> Generator[sqlite3.Connection]:
+        """The one way the engine opens a guest database to read it: short-lived, no writes, schema not trusted.
+
+        ``query_only`` refuses every write; ``trusted_schema=OFF`` keeps SQL functions that the guest's own schema
+        (views, triggers, generated columns, CHECK constraints) calls from running unless SQLite marks them safe.
+        """
+        with closing(sqlite3.connect(self.uri, uri=True, timeout=1)) as db:
+            _ = db.execute("PRAGMA query_only=ON")
+            _ = db.execute("PRAGMA trusted_schema=OFF")
+            yield db
+
     def read(
         self, queries: Sequence[TranscriptQuery], *, limit: int = PAGE_SIZE
     ) -> tuple[tuple[TranscriptRow, ...], ...]:
         """Run every query over one short-lived read-only connection, each with its own progress deadline."""
         pages: list[tuple[TranscriptRow, ...]] = []
-        with closing(sqlite3.connect(self.uri, uri=True, timeout=1)) as db:
-            db.execute("PRAGMA query_only=ON")
+        with self.connect() as db:
             for query in queries:
                 db.set_progress_handler(_deadline_handler(2), 1000)
                 rows = _rows.validate_python(
@@ -158,8 +169,7 @@ class TranscriptSource:
         return tuple(pages)
 
     def terminal(self, session_key: str, run_id: str) -> TranscriptReply | None:
-        with closing(sqlite3.connect(self.uri, uri=True, timeout=1)) as db:
-            db.execute("PRAGMA query_only=ON")
+        with self.connect() as db:
             db.set_progress_handler(_deadline_handler(2), 1000)
             rows = _rows.validate_python(
                 db.execute(

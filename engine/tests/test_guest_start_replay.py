@@ -270,7 +270,8 @@ async def test_superseded_resume_is_a_stop_and_never_starts_the_guest(env, monke
 async def test_ready_probe_cannot_succeed_after_deadline(env, monkeypatch):
     # Given two passes whose second completion exceeds the bounded deadline.
     _manager, docker, _agent = env
-    ticks = iter((0.0, 0.0, 0.1, 0.2, 121.0, 121.0, 121.0))
+    late = guest_readiness.READY_TIMEOUT_SECONDS + 1.0
+    ticks = iter((0.0, 0.0, 0.1, 0.2, late, late, late))
     monkeypatch.setattr(guest_readiness, "monotonic", lambda: next(ticks))
     # When the readiness deadline expires during the second probe.
     result = await guest_readiness.guest_ready(docker, "old")

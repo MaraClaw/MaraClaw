@@ -24,7 +24,9 @@ import { agentLifecycleKey } from '@/hooks/agent-lifecycle-options'
 import { agentUpdateKey } from '@/hooks/openclaw-update-options'
 import { useOpenClawUpdate } from '@/hooks/use-openclaw-update'
 import { getAgentMetrics, startAgent, stopAgent, updateAgent, type AgentOut } from '@/lib/workspace-api'
+import type { AgentLifecycle } from '@/lib/agent-lifecycle-api'
 import { canRequestAgentDeletion, lifecycleStartBlock } from '@/lib/agent-lifecycle-policy'
+import { stopAnsweredBusy } from '@/lib/agent-runtime-loss'
 
 export function AgentSettingsPage() {
   const { t: translate, owned, formatNumber } = useTranslation()
@@ -40,6 +42,9 @@ export function AgentSettingsPage() {
   const setup = useAgentSetup(agent.id, canManage)
   const lifecycle = useAgentLifecycle(agent.id, canManage)
   const expired = useAgentExpiry(agent)
+  const startBlock = lifecycleStartBlock({ expired, upgrading, confirmed: lifecycle.confirmed, lifecycle: lifecycle.data })
+  const startLabel = translate(startBlock === 'starting' ? "Starting..." : "Start")
+  const startPending = lifecycle.data?.start?.state === 'pending'
   const [activeHours, setActiveHours] = useState(agent.heartbeat_active_hours ?? '09:00-18:00')
 
   const metrics = useQuery({
@@ -51,7 +56,8 @@ export function AgentSettingsPage() {
     onSuccess() {
       void queryClient.invalidateQueries({ queryKey: ['agent', agent.id] })
       void queryClient.invalidateQueries({ queryKey: agentUpdateKey(agent.id) })
-      void queryClient.invalidateQueries({ queryKey: agentLifecycleKey(agent.id), exact: true })
+      // Held until the lifecycle shows the accepted start, so Start never reopens between the answer and that read.
+      return queryClient.invalidateQueries({ queryKey: agentLifecycleKey(agent.id), exact: true })
     },
     onError() {
       toast.error(translate("Unable to start this agent"))
@@ -63,7 +69,15 @@ export function AgentSettingsPage() {
       void queryClient.invalidateQueries({ queryKey: ['agent', agent.id] })
       void queryClient.invalidateQueries({ queryKey: agentLifecycleKey(agent.id), exact: true })
     },
-    onError() {
+    async onError(error) {
+      if (stopAnsweredBusy(error)) {
+        await queryClient.invalidateQueries({ queryKey: agentLifecycleKey(agent.id), exact: true })
+        const start = queryClient.getQueryData<AgentLifecycle>(agentLifecycleKey(agent.id))?.start
+        if (start?.state === 'cancelled') {
+          toast(translate("Stopping this agent..."))
+          return
+        }
+      }
       toast.error(translate("Unable to stop this agent"))
     },
   })
@@ -109,17 +123,16 @@ export function AgentSettingsPage() {
         {canManage ? (
           <>
             {!agent.runtime_loss ? (
-              <IconTooltip label={translate("Start")}>
-                <Button size="icon" variant="outline" className="size-11" aria-label={translate("Start")}
-                  disabled={agent.status === 'running' || start.isPending || !setup.ready ||
-                    lifecycleStartBlock({ expired, upgrading, confirmed: lifecycle.confirmed, lifecycle: lifecycle.data }) !== null}
+              <IconTooltip label={startLabel}>
+                <Button size="icon" variant="outline" className="size-11" aria-label={startLabel}
+                  disabled={agent.status === 'running' || start.isPending || !setup.ready || startBlock !== null}
                   onClick={() => start.mutate()}>
                   <Play aria-hidden="true" /></Button>
               </IconTooltip>
             ) : null}
             <IconTooltip label={translate("Stop")}>
               <Button size="icon" variant="outline" className="size-11" aria-label={translate("Stop")}
-                disabled={agent.status === 'stopped' || stop.isPending || upgrading} onClick={() => stop.mutate()}>
+                disabled={(agent.status === 'stopped' && !startPending) || stop.isPending || upgrading} onClick={() => stop.mutate()}>
                 <Square aria-hidden="true" /></Button>
             </IconTooltip>
           </>

@@ -4,10 +4,17 @@ Native Gateway terminal responses are settled by the engine through
 `settle_native_report` and `record_report`; the independent authenticated
 `POST /api/gateway/report` API also uses `record_report`. The first winning
 completion transaction persists the authoritative result and chat history.
+A turn the adapter settled through `agent.wait` after a socket loss (`gateway.reconciled`, see
+[`shared-openclaw-runtime.md`](shared-openclaw-runtime.md)) takes the same path as any terminal outcome.
+Its terminal `timeout` always has empty text; the gateway's own "Request timed out before a response was
+generated" message of a provider timeout arrives only as `gateway.error.message`. The settled wording does not
+change, because `openclaw_routing._unanswered_notice` picks the notice of every terminal `error` or `timeout`
+from the gateway fields alone: a queue withdrawal (`never_started`) settles with the queue-timeout or the
+interrupted notice, any other timeout with "The agent timed out before completing this request."
 The dispatch reconciler can also complete a delivered native source by adopting an
 independently persisted successful recovery receipt through `adopt_recovered_report`.
-The current reply binding, exact guest tombstone/transcript event, published receipt
-and existing deterministic assistant must agree; media or publication pending keeps
+The current reply binding, exact guest resume evidence (the restart-resume input and the
+resumed run's transcript reply), published receipt and existing deterministic assistant must agree; media or publication pending keeps
 the source delivered. Adoption fences the original claim's `delivered_at`, reuses
 the assistant content and ID, and runs the same burst/last-seen/intent/deferred-wake
 finalization without inserting a second assistant. Its completion notification uses

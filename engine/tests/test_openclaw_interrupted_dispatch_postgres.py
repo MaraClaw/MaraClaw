@@ -1,5 +1,8 @@
-import json
-import sqlite3
+"""A delivered turn a guest restart ended for good settles over the real PostgreSQL lane; anything less leaves it.
+
+The guest rows are real lab rows (see ``test_openclaw_interrupted_inputs``) under this case's session key and ids.
+"""
+
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -16,59 +19,48 @@ from app.records.gateway_message import GatewayMessageRecord
 from app.services import openclaw_dispatch_reconciler as reconciler, openclaw_gateway_delivery as delivery
 from app.services.openclaw_turns import runtime_session_key
 from test_chat_submission_postgres import ReceiptDatabase
+from test_openclaw_interrupted_inputs import K_KILLED, KILLED_BEFORE_RESUME_STEP, QUEUED_CANCELLED, open_guest, seed
 
 receipt_database = shared_fixtures.receipt_database
 pooled_database = shared_fixtures.pooled_database
 
 
+SETTLED = {
+    "killed_while_running": reconciler.INTERRUPTED_RUN_NOTICE,
+    "cancelled_before_start": reconciler.INTERRUPTED_NOTICE,
+}
+
+
 @contextmanager
 def guest_input(root: Path, message: GatewayMessageRecord, evidence: str) -> Generator[None]:
-    path = root / "agents/main/agent/openclaw-agent.sqlite"
-    path.parent.mkdir(parents=True)
-    with sqlite3.connect(path) as sqlite:
-        sqlite.execute("PRAGMA journal_mode=WAL")
-        sqlite.execute(
-            "CREATE TABLE session_pending_inputs (input_id TEXT PRIMARY KEY, session_key TEXT, session_id TEXT, "
-            "idempotency_key TEXT, run_id TEXT, state TEXT, consumed_event_id TEXT, lifecycle_generation TEXT)"
-        )
-        sqlite.execute(
-            "CREATE TABLE session_nodes (session_key TEXT PRIMARY KEY, current_session_id TEXT, entry_json TEXT)"
-        )
-        sqlite.execute(
-            "INSERT INTO session_nodes VALUES (?, ?, ?)",
-            (
-                runtime_session_key(message),
-                "physical-session",
-                json.dumps(
-                    {
-                        "status": "done",
-                        "restartRecoveryTerminalRunIds": [str(message.id)],
-                        "restartRecoveryTerminalDeliveryEvidence": [
-                            {"runId": str(message.id), "captured": True, "transcriptRunId": "recovery-run"}
-                        ],
-                    }
-                ),
-            ),
-        )
-        sqlite.execute(
-            "INSERT INTO session_pending_inputs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                str(uuid4()),
-                runtime_session_key(message) if evidence != "foreign_session" else "agent:main:foreign",
-                "physical-session",
-                f"{message.id}:user",
-                str(message.id),
-                "queued" if evidence == "queued" else "interrupted",
-                "consumed-event" if evidence == "consumed" else None,
-                "previous-lifecycle",
-            ),
-        )
-        sqlite.commit()
+    key = runtime_session_key(message)
+    match evidence:
+        case "cancelled_before_start":
+            rows = QUEUED_CANCELLED.rekeyed(key, uuid4(), message.id)
+        case "before_the_resume_step":
+            rows = KILLED_BEFORE_RESUME_STEP.rekeyed(key, message.id)
+        case "foreign_session":
+            rows = K_KILLED.rekeyed(f"agent:main:hook:maraclaw:{uuid4()}", message.id)
+        case _:
+            rows = K_KILLED.rekeyed(key, message.id)
+    db = open_guest(root)
+    try:
+        seed(db, rows)
         yield
+    finally:
+        db.close()
 
 
 @pytest.mark.parametrize(
-    "evidence", ["interrupted", "queued", "consumed", "foreign_session", "revoked_binding", "binding_revoked_at_write"]
+    "evidence",
+    [
+        "killed_while_running",
+        "cancelled_before_start",
+        "before_the_resume_step",
+        "foreign_session",
+        "revoked_binding",
+        "binding_revoked_at_write",
+    ],
 )
 async def test_interruption_witness_unblocks_queue_only_with_current_unconsumed_input(
     pooled_database: ReceiptDatabase,
@@ -131,8 +123,8 @@ async def test_interruption_witness_unblocks_queue_only_with_current_unconsumed_
         pending, _ = await gateway_message_dao.pending_dispatch_page(50)
         chat = await chat_message_dao.list_recent(agent_id=db.agent.id, conversation_id=str(db.session_id), limit=10)
     assert stored is not None
-    if evidence == "interrupted":
-        assert stored.status == "completed"
+    if evidence in SETTLED:
+        assert (stored.status, stored.result) == ("completed", SETTLED[evidence])
         assert [row.id for row in pending] == [messages[1].id]
         assert len(chat) == 1
         assert chat[0].content == stored.result

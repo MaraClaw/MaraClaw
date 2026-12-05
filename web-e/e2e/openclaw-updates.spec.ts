@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 
 import { NotificationKind } from '../src/lib/notifications-api'
+import type { AgentLifecycle } from '../src/lib/agent-lifecycle-api'
 import type { AgentUpdate } from '../src/lib/openclaw-updates-api'
 import { lifecycleReady } from './agent-lifecycle-data'
 import { originalAgent, originalToken, prepareWorkspace, replacementUser } from './session-fencing-fixture'
@@ -13,6 +14,10 @@ const notice = {
 }
 const runId = '33333333-3333-4333-8333-333333333333'
 const agentPath = `/app/agents/${agentId}`
+const startOperation = {
+  operation_id: runId, state: 'pending', attempts: 1, last_attempt_at: '2026-10-22T09:00:00Z',
+  next_retry_at: '2026-10-22T09:00:10Z', last_failure_code: null,
+} as const satisfies NonNullable<AgentLifecycle['start']>
 
 async function prepare(page: Page) {
   await prepareWorkspace(page)
@@ -20,6 +25,7 @@ async function prepare(page: Page) {
   const state = {
     agent: { ...originalAgent, name: 'Research assistant' },
     update,
+    start: null as AgentLifecycle['start'],
     upgrades: 0, starts: 0, fileReads: 0, statusError: false,
     statusReady: Promise.resolve(),
   }
@@ -38,11 +44,11 @@ async function prepare(page: Page) {
       case '/api/agents/page': return route.fulfill({ json: { items: [state.agent], next_cursor: null, has_more: false } })
       case `/api/agents/${agentId}`: return route.fulfill({ json: state.agent })
       case `/api/agents/${agentId}/metrics`: return route.fulfill({ json: {} })
-      case `/api/agents/${agentId}/lifecycle`: return route.fulfill({ json: { ...lifecycleReady, runtime: { ...lifecycleReady.runtime, recorded_status: state.agent.status }, upgrade: state.update } })
+      case `/api/agents/${agentId}/lifecycle`: return route.fulfill({ json: { ...lifecycleReady, runtime: { ...lifecycleReady.runtime, recorded_status: state.agent.status }, start: state.start, upgrade: state.update } })
       case `/api/agents/${agentId}/start`:
         state.starts += 1
-        state.agent.status = 'running'
-        return route.fulfill({ json: state.agent })
+        state.start = startOperation
+        return route.fulfill({ status: 202, json: state.agent })
       case `/api/agents/${agentId}/files/page`:
         state.fileReads += 1
         return route.fulfill({ json: { items: [], next_cursor: null } })
@@ -111,6 +117,10 @@ for (const width of [390, 1440, 1920]) {
       await expect(upgrade).toBeDisabled()
       await page.screenshot({ path: testInfo.outputPath('stopped-settings.png') })
       await page.getByRole('button', { name: 'Start', exact: true }).click()
+      await expect(page.getByRole('button', { name: 'Starting...', exact: true })).toBeDisabled()
+      await expect(upgrade).toBeDisabled()
+      state.agent.status = 'running'
+      state.start = { ...startOperation, state: 'succeeded', next_retry_at: null }
       await expect(upgrade).toBeEnabled()
       await page.screenshot({ path: testInfo.outputPath('ready-settings.png') })
       await upgrade.click()

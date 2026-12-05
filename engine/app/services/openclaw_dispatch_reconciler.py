@@ -15,12 +15,17 @@ from app.records.gateway_message import GatewayMessageRecord
 from app.runtime.tasks import loop_progress
 from app.services import openclaw_gateway_delivery as delivery
 from app.services.openclaw_guest_reads import GuestReadError, GuestReads
+from app.services.openclaw_interrupted_inputs import Interruption
 from app.services.openclaw_recovered_dispatch import settle_recovered_report
 from app.services.openclaw_routing import wake_shared_lane
 
 PAGE = 50
 PROGRESS_BUDGET_SECONDS = 300.0
 INTERRUPTED_NOTICE = "The agent was interrupted before it could start this request. Please send it again."
+INTERRUPTED_RUN_NOTICE = (
+    "The agent was interrupted while working on this request and may have done part of it. "
+    "Please check, and send it again if needed."
+)
 
 
 async def _settle_delivered(
@@ -31,9 +36,11 @@ async def _settle_delivered(
     if recovered is not None:
         await delivery.publish_report(agent, recovered)
         return 1
-    if not await reads.interrupted(agent, message):
+    interruption = await reads.interrupted(agent, message)
+    if interruption is None:
         return 0
-    report = await delivery.settle_native_report(agent, message.id, INTERRUPTED_NOTICE, binding_id=binding_id)
+    notice = INTERRUPTED_NOTICE if interruption is Interruption.BEFORE_START else INTERRUPTED_RUN_NOTICE
+    report = await delivery.settle_native_report(agent, message.id, notice, binding_id=binding_id)
     if report is None:
         return 0
     await delivery.publish_report(agent, report)

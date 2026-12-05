@@ -60,17 +60,18 @@ async def test_upgrade_rejects_second_pass_at_or_after_deadline(tmp_path, monkey
     assert calls == [("old-id", 120.0), ("old-id", 119.0)]
 
 
-@pytest.mark.parametrize("completion", [120.0, 121.0])
-async def test_ordinary_rejects_second_pass_at_or_after_deadline(monkeypatch, completion):
+@pytest.mark.parametrize("late", [0.0, 1.0])
+async def test_ordinary_rejects_second_pass_at_or_after_deadline(monkeypatch, late):
     # Given two successful probes, with the second completing at the overall deadline or later.
     client = DockerClient()
+    window = guest_readiness.READY_TIMEOUT_SECONDS
     now = 0.0
     calls = []
 
     def ready(_client, reference, timeout, _child):
         nonlocal now
         calls.append((reference, timeout))
-        now = 115.0 if len(calls) == 1 else completion
+        now = window - 5.0 if len(calls) == 1 else window + late
         return True
 
     async def sleep(_delay):
@@ -89,12 +90,13 @@ async def test_ordinary_rejects_second_pass_at_or_after_deadline(monkeypatch, co
 @pytest.mark.parametrize("upgrade", [False, True])
 async def test_readiness_caps_sleep_to_remaining_deadline(tmp_path, monkeypatch, upgrade):
     # Given a failing probe consumes all but one second of the readiness budget.
+    window = guest_readiness.READY_TIMEOUT_SECONDS
     now = 0.0
     sleeps = []
 
     def probe(*_args):
         nonlocal now
-        now = 119.0
+        now = window - 1.0
         return False
 
     async def sleep(delay):
@@ -109,7 +111,7 @@ async def test_readiness_caps_sleep_to_remaining_deadline(tmp_path, monkeypatch,
     )
     monkeypatch.setattr(guest_readiness, "sleep", sleep)
     harness = Harness(tmp_path)
-    harness.executor.ready_timeout = 120.0
+    harness.executor.ready_timeout = window
     harness.executor.ready_interval = 2.0
     monkeypatch.setattr(type(harness.docker), "ready", probe)
     monkeypatch.setattr(openclaw_update_executor, "monotonic", lambda: now)
@@ -125,9 +127,57 @@ async def test_readiness_caps_sleep_to_remaining_deadline(tmp_path, monkeypatch,
     assert sleeps == [1.0]
 
 
+@pytest.mark.parametrize("upgrade", [False, True], ids=["start", "cutover"])
+@pytest.mark.parametrize(("ready_at", "ready", "ended_at"), [(150.0, True, 152.0), (None, False, 240.0)])
+async def test_readiness_waits_for_a_slow_start_and_gives_up_on_a_hung_one_at_240_s(
+    tmp_path, monkeypatch, upgrade, ready_at, ready, ended_at
+):
+    # Given a clock that only the polling sleeps advance, and a guest that passes from `ready_at` on or never.
+    now = 0.0
+
+    def probe(*_args):
+        return ready_at is not None and now >= ready_at
+
+    async def sleep(delay):
+        nonlocal now
+        now += delay
+
+    monkeypatch.setattr(guest_readiness, "monotonic", lambda: now)
+    monkeypatch.setattr(guest_readiness, "probe_guest", probe)
+    monkeypatch.setattr(
+        guest_readiness, "observe_guest", lambda _client, _reference, restarts, _until: (restarts, None)
+    )
+    monkeypatch.setattr(guest_readiness, "sleep", sleep)
+    harness = Harness(tmp_path)
+    harness.executor.ready_timeout = openclaw_update_executor.READY_TIMEOUT_SECONDS
+    harness.executor.ready_interval = guest_readiness.READY_INTERVAL_SECONDS
+    monkeypatch.setattr(type(harness.docker), "ready", probe)
+    monkeypatch.setattr(openclaw_update_executor, "monotonic", lambda: now)
+    monkeypatch.setattr(openclaw_update_executor, "anyio", SimpleNamespace(sleep=sleep))
+    # When a start or a cutover waits for it.
+    result = (
+        await harness.executor._ready("old-id")
+        if upgrade
+        else await guest_readiness.guest_ready(DockerClient(), "guest")
+    )
+    # Then a start ready at 150 s is accepted at its second pass, and a hung one is given up on at 240 s.
+    assert result is ready
+    assert now == ended_at
+
+
+# One attempt takes a 1 s probe and a 2 s sleep, so a guest that is only booting gets this many probes in the window.
+WINDOW_PROBES = int(guest_readiness.READY_TIMEOUT_SECONDS // 3)
+
+
 @pytest.mark.parametrize(
     ("fate", "probes"),
-    [("exited", 1), ("removed", 1), ("crash-looping", 4), ("restarted-twice", 40), ("booting", 40)],
+    [
+        ("exited", 1),
+        ("removed", 1),
+        ("crash-looping", 4),
+        ("restarted-twice", WINDOW_PROBES),
+        ("booting", WINDOW_PROBES),
+    ],
 )
 async def test_readiness_ends_early_only_when_docker_rules_the_guest_out(env, monkeypatch, fate, probes):
     # Given a guest that never passes its probe, and whose Docker state changes while readiness waits.
@@ -154,7 +204,7 @@ async def test_readiness_ends_early_only_when_docker_rules_the_guest_out(env, mo
     monkeypatch.setattr(guest_readiness, "monotonic", lambda: now)
     monkeypatch.setattr(guest_readiness, "probe_guest", probe)
     monkeypatch.setattr(guest_readiness, "sleep", sleep)
-    # When readiness polls it against the 120-second deadline.
+    # When readiness polls it against its deadline.
     result = await guest_readiness.guest_ready(docker, "old")
     # Then a stopped, removed or crash-looping guest ends the wait at once; anything else uses the whole budget.
     assert result is False

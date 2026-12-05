@@ -1,6 +1,10 @@
-"""Successful restart recovery crosses real SQLite and PostgreSQL boundaries."""
+"""Successful restart recovery crosses real SQLite and PostgreSQL boundaries.
 
-import json
+The resumed-run evidence is the real lab shape of ``test_openclaw_recovered_inputs.R_STOPPED`` under this case's ids:
+its entry with the delayed-reply case's run as the last run, and its restart-resume input as the parent of that run's
+reply.
+"""
+
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import uuid5
@@ -17,6 +21,8 @@ from app.services import openclaw_dispatch_reconciler as reconciler, openclaw_ga
 from app.services.openclaw_delayed_replies import DelayedReplyRecovery
 from app.services.openclaw_turns import runtime_session_key
 from test_openclaw_delayed_replies_postgres import RecoveryCase
+from test_openclaw_interrupted_inputs import AGENT_SCHEMA
+from test_openclaw_recovered_inputs import R_STOPPED
 
 receipt_database = delayed_fixtures.receipt_database
 pooled_database = delayed_fixtures.pooled_database
@@ -46,29 +52,25 @@ async def recovered_dispatch(recovery_case: RecoveryCase, monkeypatch: pytest.Mo
                 "content": "successor must become eligible",
             }
         )
-    case.sqlite.execute("CREATE TABLE session_nodes (session_key TEXT PRIMARY KEY, entry_json TEXT)")
+    resumed = R_STOPPED.rekeyed(runtime_session_key(case.native), case.native.id).with_entry(
+        sessionId="physical", activeWriterRunId="tool:background:ok", lastRunId="tool:background:ok"
+    )
+    resume = resumed.event(10)
+    case.sqlite.execute(next(sql for sql in AGENT_SCHEMA.split(";\n") if sql.startswith("CREATE TABLE session_nodes ")))
     case.sqlite.execute(
-        "INSERT INTO session_nodes VALUES (?, ?)",
-        (
-            runtime_session_key(case.native),
-            json.dumps(
-                {
-                    "status": "done",
-                    "restartRecoveryTerminalRunIds": [str(case.native.id), "tool:background:ok"],
-                    "restartRecoveryTerminalDeliveryEvidence": [
-                        {
-                            "runId": str(case.native.id),
-                            "captured": True,
-                            "payloads": [{"visible": True}],
-                            "transcriptRunId": "tool:background:ok",
-                        }
-                    ],
-                    "restartRecoveryDeliverySourceRunId": None,
-                    "restartRecoveryDeliveryRunId": None,
-                    "restartRecoveryRunId": None,
-                }
-            ),
-        ),
+        "INSERT INTO session_nodes (session_key, current_session_id, entry_json, updated_at, status) "
+        "VALUES (?, 'physical', ?, 0, 'done')",
+        (resumed.key, resumed.entry),
+    )
+    case.sqlite.execute(
+        "INSERT INTO transcript_events (session_id, seq, event_json, message_role, created_at) "
+        "VALUES ('physical', 0, ?, 'user', 0)",
+        (resume.text,),
+    )
+    case.sqlite.execute(
+        "UPDATE transcript_events SET event_json = json_set(event_json, '$.parentId', ?) "
+        "WHERE session_id = 'physical' AND seq = 2",
+        (resume.id,),
     )
     case.sqlite.commit()
     reports: list[delivery.RecordedReport] = []

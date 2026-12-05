@@ -75,18 +75,26 @@ bindings. On a large existing `gateway_messages`, build those two indexes,
 [`gateway-report-delivery.md`](gateway-report-delivery.md)) with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` and the
 baseline definitions before rerunning bootstrap: the baseline's plain `CREATE INDEX`
 blocks writes to the table while it builds. A second, independent delivered-page cursor completes a
-delivered turn with a fixed interruption notice (through `settle_native_report`, so
-the next queue head wakes) only on exact guest evidence read by
-`openclaw_interrupted_inputs`: the live `session_nodes` restart-recovery tombstone for
-that run (status `done`, captured evidence once, no active recovery run) plus exactly
-one `session_pending_inputs` row for the run and `<message UUID>:user` key in state
-`interrupted` with no consumed event, under the claim's reply binding, which must
-still be current at settlement. A second conclusive case, read by
-`openclaw_recovered_inputs`, links the current binding's exact session key and a
-`done` tombstone's unique captured clean source evidence to `transcriptRunId` and
-exactly one assistant `stop`/`end_turn` event. Source, delivery and recovery markers
-must be inactive. Tombstone and event share one contained, bounded, read-only live-WAL
-SQLite snapshot; event lookup ignores the advanced reply cursor and never rewinds it.
+delivered turn with an interruption notice (through `settle_native_report`, so the
+next queue head wakes) only on exact guest evidence, read by
+`openclaw_interrupted_inputs` for the session key of the claim's reply binding, which
+must still be current at settlement, that a guest restart ended the turn for good.
+A turn queued behind another run, whose one `session_pending_inputs` row for the run
+and `<message UUID>:user` key reads `cancelled` with end cause
+`restart-unrecoverable` and no consumed event (agent schema 43), never started and
+gets the "interrupted before it could start" notice. A run the restarted gateway did
+not resume, whose session entry reads `killed` with `abortedLastRun` and
+`lastRunId` equal to the message UUID, no in-flight `lifecycleRunId` and no resume
+marker, and whose transcript holds its input once and no completed reply of that run
+after it, may have done part of the work (tools included) and gets the "interrupted
+while working on this request" notice. A resumed run is read by
+`openclaw_recovered_inputs`: the entry reads `done` with a new `lastRunId` and no
+marker, that run's single clean assistant `stop`/`end_turn` reply answers, through
+its `parentId` chain, the restart-resume input whose `provenance` is
+`{kind: internal_system, sourceTool: restart, runId: <message UUID>}`, and every later
+event reads. Entry and events come from one contained, read-only live-WAL SQLite
+snapshot bounded in time, entry size and the newest 1000 events of the session's
+current window; event lookup ignores the advanced reply cursor and never rewinds it.
 Each delivered page opens one snapshot per agent for both kinds of evidence. A
 transcript or settlement failure is logged with that turn's IDs; the scan still
 checks later turns and advances the delivered cursor. A database error withholds
@@ -101,8 +109,8 @@ the existing assistant content/attachments without inserting another chat messag
 The completion notification closes the original turn using that existing assistant ID.
 The independent delayed-reply worker never settles native input;
 incomplete receipts wait for that worker and a later dispatch scan.
-Delivered input is never released or resubmitted;
-absent, ambiguous, malformed or unreadable evidence leaves it `delivered`. Ordinary conversations use
+Delivered input is never released or resubmitted, whatever the evidence;
+absent, ambiguous, malformed, unreadable or pre-restart evidence leaves it `delivered`. Ordinary conversations use
 `openclaw_native_claims.claim_ordinary_turn` under shared tenant/owner locks plus
 the exclusive agent lock and retain their own FIFO lanes; a delivered predecessor
 blocks its lane. Sharing tenant and owner lets claims and settlements of sibling
@@ -142,10 +150,21 @@ unchanged). A claim refused before any RPC also paces its requested lane on
 `reconnecting`; the input stays pending. An empty, active, not-yet-due, lost,
 missing-lane or cancelled claim leaves pacing untouched. Any terminal or uncertain
 outcome clears it; a restart or another instance starts again at one second.
-An uncertain head can block its lane until a conclusive
-completion arrives. Any operator recovery must first establish that no old guest
+An uncertain head blocks its lane until a conclusive completion or one of the exact
+restart shapes above settles it; an engine-side `agent.wait` does not (see the `bootId` paragraph below). Any operator recovery must first establish that no old guest
 execution remains; a detached Gateway run is not proven cancelled by stopping the
 local Docker CLI. This is not an exactly-once execution guarantee.
+
+Restart evidence comes from lab dumps of OpenClaw 2026.11.13 and 2026.12.1 guests
+(2026-12-03); no tested image writes the old `restartRecovery*` tombstone keys. Photon
+sets a fresh `OPENCLAW_GATEWAY_RESTART_RESUME_SCOPE` per container start, so after an
+engine-caused stop, crash, replacement or image swap the restarted gateway skips the
+old run (`scope-changed`) and leaves the killed shape. An in-process gateway restart,
+or an image without the per-start scope, resumes the run under a new run id; the
+2026.11.13 resume input names no source run, so those turns stay `delivered`. Until
+the restarted gateway finishes that startup step the entry still shows the
+pre-restart state, a `resumeAfterRestart` marker after a graceful stop or an
+in-flight `lifecycleRunId` after a kill, which neither rule accepts.
 
 ## Lock order
 
@@ -187,7 +206,8 @@ its authorization scope changes or history is cleared.
 The generated guest config sets `tools.sessions.visibility` to `"self"`, so session
 tools see only the caller's own conversation. Memory is OpenClaw's bundled Knowledge
 plugin, which the guest image selects in `plugins.slots.memory` at every gateway start;
-the engine writes no `plugins` or `memory` keys and drops the retired embedding-backed
+the engine writes no `memory` keys and no slot or Knowledge keys under `plugins` (its one `plugins` entry pins
+Skill Workshop off, see `guest-containers.md`), and drops the retired embedding-backed
 `memory.search` and `agents.defaults.memorySearch` from existing configs. Knowledge grants
 memory only to a session with a durable chat type: every MaraClaw session is a direct,
 owner-private session, so all users of one agent share that agent's single Knowledge vault.
@@ -227,10 +247,99 @@ envelope; a cached terminal can arrive without `accepted`. Bare `ok: true` and
 `in_flight` do not prove completion. Ordered terminal text payloads are joined with
 newlines. The engine settles success text or safe empty/error/timeout notices;
 raw adapter errors are not published. Deadlines are 10 seconds for connection,
-20 for the session step, 20 for admission, 900 for the turn, 950 total and 960 for
-Docker execution. A session step without an answer is `session_timeout`; like every failure
+20 for the session step, 20 for admission, 840 for the turn plus 30 of grace for the gateway's own
+terminal answer, 950 total and 960 for Docker execution. When that wait or the 940-second total timer ends
+after the gateway accepted the run, the adapter sends one `sessions.abort` for the run and waits up to 10
+seconds for the original agent response: that answer settles the turn with the status it carries (an abort
+answers `timeout`, a stalled lane `error`), otherwise the outcome stays uncertain, because closing the socket
+does not stop an accepted run. Nothing is aborted before acceptance or for an `in_flight` answer. An `in_flight` answer means the key is already running in this gateway process, started by another call: the adapter ends the call at once as uncertain, admission `accepted`, code `in_flight`, sends neither `agent.wait` nor `sessions.abort` and closes its socket, because a second caller never waits on or aborts a run it did not start. Which `agent.wait` answers settle a turn is described under "Resuming a lost socket" below. A terminal `timeout` with empty text is not always a turn deadline: the gateway also answers it when it gives up a run
+that was still waiting behind another one (its own queue deadline, a `sessions.abort` or a restart). The gateway answer
+below tells the two apart. A session step without an answer is `session_timeout`; like every failure
 before the `agent` request is sent, it is `not_admitted`/`not_submitted` and the engine
 retries the turn.
+
+The engine asks the adapter for the gateway's own answer with `reportGateway: true` in the request (an optional boolean;
+any other type is `invalid_request`). Terminal and uncertain outcomes, never `not_admitted`, then carry a `gateway`
+object, parsed into `openclaw_gateway_rpc.GatewayAnswer`: `startSeen` (a lifecycle `start` event for the run arrived),
+`bootId` (the gateway's boot id from `hello-ok`, new at every start), `status`, `summary`, `stopReason`, `timeoutPhase`,
+`providerStarted`, `reason`, `pendingInputId`, `replaySafe`, `acceptedAt`, `error {code, message}` (a failed `agent`
+response), `close {code, reason}` (the first close of the socket) and `reconciled` (the turn was settled through `agent.wait` after a socket loss, see below). Any field may be missing, a malformed one counts as missing
+and a malformed object is dropped, so the outcome then settles as it did before. The key is opt-in because an older
+engine rejects an outcome with an unknown key: an adapter staged before the key existed ignores it, and an engine that
+does not ask gets the old outcome shape, so a deploy that mixes the two is safe. The adapter is rewritten whenever its
+bytes differ before every turn (`prepare_native_gateway_files`).
+
+Resuming a lost socket. A closed or failed socket does not stop an accepted run. When the socket
+closes or errors after `accepted` and before a terminal answer, the adapter reconnects once and sends
+only `connect` and `agent.wait {runId, timeoutMs}`; the `agent` request and `sessions.create` are never
+sent again, because a re-sent key can run again after a restart. The turn stays uncertain, with the code
+of the loss (`socket_closed` or `socket_error`), when the close code is 1012, when the first `hello-ok`
+carried no `bootId` (possible on 2026.11.13), when the new `hello-ok` carries another `bootId`, when the
+adapter already sent its own `sessions.abort`, when the loss came before `accepted`, and when the
+reconnect fails or closes (there is no second reconnect, and the reconnect has its own 10-second bound).
+A late error or close on the replaced socket is ignored. Every `agent.wait` asks for `timeoutMs` = the
+smaller of 20,000 and the time left, where the time left runs to the sooner of the terminal wait (840 s
+plus 30 s from acceptance) and the 940-second total timer; a bare `{runId, status: "timeout"}` without
+`endedAt` only ends that slice, so the adapter waits again. When no time is left, it sends
+`sessions.abort` once on the resumed socket and ends uncertain with `terminal_timeout` or `total_timeout`
+when the abort answers or after 10 seconds; a later `agent.wait` answer is not read.
+
+Only an answer that carries `endedAt` settles the turn. `status` `ok` with `terminalReply.disposition`
+`visible` and non-empty `terminalReply.text` is a terminal `ok` whose text is that reply text (the live
+stream text is partial after a drop and is never used); `status` `timeout` with `endedAt` (a provider
+timeout, or a queue withdrawal with `timeoutPhase` `queue` and `providerStarted` `false`) is a terminal
+`timeout` with empty text. An `ok` answer without a visible reply, a `status` `error` answer, an
+`ok: false` answer and an answer for another run leave the turn uncertain with the loss code. The marker
+`reconciled: true` sits inside the `gateway` object (the outcome model forbids other top-level keys), next
+to `status`, `stopReason`, `timeoutPhase` and `providerStarted` copied from the answer; the answer's string
+`error` arrives as `error {message}` without a code. `GatewayAnswer.reconciled` (default false) carries it,
+so `never_started` still recognises a withdrawn queued input. The request version and keys are unchanged,
+the resume runs for every request, and without `reportGateway` a terminal outcome keeps the plain shape
+with no `gateway` object. A malformed marker counts as missing.
+
+Lab (OpenClaw 2026.12.1 guest image, the real adapter and a mock provider, one run each; a node preload
+closed the first socket right after `accepted` and the mock held the turn for 12 s): the adapter without
+the resume ended uncertain `socket_closed`; the resuming adapter ended terminal `ok` with the mock's text
+and `reconciled` true, and its second socket carried `connect` and one `agent.wait` (`timeoutMs` 20000)
+only. With an in-process gateway restart between the loss and the reconnect the new `hello-ok` carried
+another `bootId`, no `agent.wait` was sent and the turn stayed uncertain. Each run sent exactly one turn
+request to the mock; after the restart the stock gateway itself added one resume request ("The Gateway
+restarted while you were working ...") that is not an adapter request. Not run live: the deadline path (node
+tests only) and an abrupt TCP loss (the preload closes cleanly, code 1005). The `in_flight` answer was run
+live on the same image in a second lab: the mock provider held the first turn for 20 s and the second call,
+sent 3.4 to 3.9 s into it, carried the same message id. The adapter that waited on an `in_flight` answer
+kept the socket and returned terminal `ok` with the mock's text and `reconciled` true after 17.6 s; the
+adapter that ends the call at once returned uncertain, admission `accepted`, code `in_flight` in 0.34 s
+while the first turn was not aborted and ended terminal `ok`. The mock saw exactly one provider turn request
+for the message id in each run.
+
+`openclaw_routing._unanswered_notice` settles a terminal `error` or `timeout` from these fields only, never from message
+text. A terminal `timeout` with `timeoutPhase` `queue` and `providerStarted` `false` (`GatewayAnswer.never_started`)
+means the gateway withdrew the input while it waited behind another run, so nothing ran. `stopReason` `timeout`, the
+gateway's own queue deadline while the session stayed busy, settles with `QUEUE_TIMEOUT_NOTICE` ("The agent was busy
+with other work and could not start this request in time. Please send it again."); any other value or none (`rpc` for a
+`sessions.abort`, `restart` for a gateway restart) settles with the reconciler's `INTERRUPTED_NOTICE` ("The agent was
+interrupted before it could start this request. Please send it again."). Any other timeout keeps "The agent timed out
+before completing this request.", an `error` keeps "The agent could not complete this request." and a turn without a
+gateway answer settles as before. The turn is settled, not released: the engine never re-sends it. Uncertain outcomes (a
+closed socket the adapter could not resume, a Docker exec failure) stay with their lane head until a conclusive completion or one of the exact
+restart shapes above settles them.
+
+`bootId` changes on every gateway start, the in-process restart included, and a restarted gateway no longer knows the
+runs of the old one. A key must therefore not be re-sent once `bootId` differs from the one at admission: a queued key
+is then rejected (`UNAVAILABLE`, "Pending input ownership ended"), a completed key gets a conflict and an interrupted
+running key can run again. The engine does not use `agent.wait` to reconcile uncertain turns (evaluated twice, no
+change); the adapter uses it inside one invocation (see above). The only `bootId` an engine could compare is the one
+of the admission, which exists only in the outcome line the adapter prints when it exits: `gateway_messages` has no
+column that can hold `bootId` or `acceptedAt` without a migration, and a turn that ends without an outcome line
+(`exec_timeout`, `exec_failed`, `output_limit`, `exec_cancelled`) has none. After any gateway restart `bootId` differs
+and `agent.wait` answers a bare `timeout` for an interrupted or queued run; the one exception, a run that completed
+before a graceful restart, answers `ok` without text and so could not publish a reply either. While the gateway stays
+up and only the adapter died, the transcript and row reconcilers (`openclaw_guest_reads`,
+`openclaw_dispatch_reconciler`, `openclaw_recovered_inputs`) already settle completed and interrupted turns from the
+guest's own transcript and rows, as described above, and never resubmit a delivered input, and `agent.wait` for a
+running or unknown id blocks for its whole timeout. No class of turns is left that an engine reconcile would settle
+and these paths do not.
 
 Once the payload carries a valid message UUID, the adapter never exits without an
 outcome line: an invalid request or a missing, unreadable or empty token is
@@ -269,6 +378,24 @@ provider, model or routing behind it. `DeltaRelay` passes every admitted delta t
 before it can be merged into a pending snapshot. It holds back only a tail that may still become a configured model
 id (at most the longest alias plus one character), never emits a raw prefix, restarts on a `replace` snapshot and,
 after a sequence gap from a dropped delta, withholds appends until the next snapshot or the authoritative `done`.
+
+The adapter sends the user's text as `message`, with the operator scopes of the shared token. For such a caller OpenClaw
+would run `/new` and `/reset` (any case, optional trailing text) itself: no model call happens and the model context
+of that conversation's own session key is dropped, while the engine's history, `openclaw.json` and the workspace stay.
+No `commands.*` setting blocks the reset for a shared-token client, so `neutralizeResetCommand` in `gateway-rpc.mjs`
+prefixes one U+200B (zero-width space) when the text, after optional leading whitespace, starts with `/new` or `/reset`
+(any case) followed by whitespace or the end of the text. U+200B is not whitespace to the gateway's trim, so the text
+stays an ordinary turn and the session keeps its history. Every other text that starts with a slash (`/status`,
+`/model` in any form, `/default`, `/help`, `/newsletter`) reaches the model verbatim as ordinary text and changes no
+guest configuration. A model with tools can still act on the words: in a real-provider run the text `/new` made the
+model call `sessions_create` through `dispatch_action` and open a separate session nobody sees. The guard stops the
+gateway command, not the model's reading, so the generated config lists `sessions_create` in `tools.deny`
+([policy](guest-containers.md#ports-and-durable-failures)). In a lab guest on 2026.12.1 (mock provider) without
+the entry Tool Search lists the tool and `dispatch_action` creates an `agent:main:dashboard:<uuid>` session; with it
+the tool is not listed, `tool_describe` and `dispatch_action` answer `Unknown tool id: sessions_create`, no session
+is created, and the engine's own turn (the `sessions.create` RPC above) still opens its session. Not shown: a real
+model reading `/new` with the deny in place, because the lab used a mock provider. The deny does not govern `exec`
+running the `openclaw` CLI.
 
 Socket `chunk` and `done` correlate through `turn_id` (the gateway message UUID).
 `chunk.seq` orders updates, and `replace` replaces the live text. `done.message_id`

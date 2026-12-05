@@ -125,7 +125,7 @@ async def test_normal_responses_omit_credentials_when_agent_has_key(
 
     response = await client.request(method, path, json=body)
 
-    assert response.status_code == 200
+    assert response.status_code == (202 if suffix == "/start" else 200)
     payloads = (
         TypeAdapter(list[JsonObject]).validate_json(response.content)
         if listed

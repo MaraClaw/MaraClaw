@@ -1,7 +1,9 @@
+import sqlite3
 from pathlib import Path
 
 import anyio
 
+from app.core.logging import logger
 from app.dao.channel_event_media_dao import channel_event_media_dao
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
@@ -33,6 +35,16 @@ def _terminal_text(root: Path, message: GatewayMessageRecord) -> str:
         with open_transcript(root) as source:
             terminal = source.terminal(runtime_session_key(message), str(message.id))
     except FileNotFoundError:
+        return ""
+    except sqlite3.Error as error:
+        # The turn is complete. A guest holds its database exclusively while it starts, stops or migrates; letting that
+        # reach the dispatch catch-all would keep the claim and block the lane, so the reply goes out without the
+        # transcript-only MEDIA lines.
+        logger.warning(
+            "[OpenClaw] terminal transcript unreadable message={} code=terminal_read_failed error={}",
+            message.id,
+            type(error).__name__,
+        )
         return ""
     return terminal.text if terminal is not None else ""
 

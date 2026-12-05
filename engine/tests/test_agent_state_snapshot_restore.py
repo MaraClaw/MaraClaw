@@ -315,7 +315,7 @@ async def test_a_snapshot_this_image_must_not_restore_is_held_and_the_start_goes
     # Given a snapshot this image cannot use.
     match refusal:
         case "newer runtime":
-            name = host.publish(1, runtime_version="2026.12.1")
+            name = host.publish(1, runtime_version="2026.12.2")
         case "archive rejected":
             name = host.publish(1)
             host.docker.act = restore_by(exit_code=1)
@@ -345,6 +345,9 @@ async def test_a_snapshot_this_image_must_not_restore_is_held_and_the_start_goes
         ("2026.11.13", "2026.11.12", False),
         ("2027.1.1", "2026.11.12", False),
         ("nightly", "2026.11.12", False),
+        ("2026.11.12", "2026.12.1", True),
+        ("2026.12.1", "2026.11.12", False),
+        ("2026.12.2", "2026.12.1", False),
     ],
 )
 async def test_versions_compare_numerically(host: Host, snapshot: str, image: str, restored: bool) -> None:

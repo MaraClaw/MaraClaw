@@ -14,7 +14,9 @@ from app.services.docker_capacity import run_docker
 from app.services.guest_admission import GuestStartStoppedError
 from app.services.guest_probe import ProbeChild, probe_guest
 
-READY_TIMEOUT_SECONDS = 120.0
+# Photon's bootstrap gives the gateway 180 s from spawn (a replacement after SIGKILL first waits about 100 s for the
+# old heartbeat); stay 60 s above that so one exit-124 restart still fits. The cutover readiness wait shares this.
+READY_TIMEOUT_SECONDS = 240.0
 READY_INTERVAL_SECONDS = 2.0
 # One probe's CLI runs at most this long, so a hung exec fails that probe instead of the whole readiness window.
 PROBE_TIMEOUT_SECONDS = 10.0

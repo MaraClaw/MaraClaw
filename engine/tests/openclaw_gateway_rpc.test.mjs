@@ -11,14 +11,31 @@ const messageId = "72561c0a-7b00-4ea3-a89b-37f06f93c334";
 const fixturePath = join(dirname(fileURLToPath(import.meta.url)), "fixtures/openclaw_agent_events_2026_11_1.jsonl");
 const preload = `
 import { readFileSync } from "node:fs";
-if (process.env.SCENARIO === "session_timeout") {
+const script = JSON.parse(readFileSync(process.env.STREAM_FILE, "utf8"));
+const trace = script?.trace === true;
+if (trace) process.on("exit", () => process.stderr.write("SOCKETS " + (globalThis.__sockets ?? 0) + "\\n"));
+// With resume.clock the agent.wait answers move a virtual clock instead of taking the real time they ask for.
+if (script?.resume?.clock === true) {
+  globalThis.__skew = 0;
+  const realNow = performance.now.bind(performance);
+  Object.defineProperty(performance, "now", {value: () => realNow() + globalThis.__skew, configurable: true});
+}
+if (process.env.SCENARIO === "session_timeout" || process.env.SCENARIO === "admission_timeout") {
   const realSetTimeout = globalThis.setTimeout;
   globalThis.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms === 20000 ? 5 : ms, ...args);
+}
+// The terminal wait (900 s run timeout + 30 s grace) or the total deadline (950 s - 10 s) fires at once and the 10 s abort window shrinks.
+const abortScenario = /^abort_(terminal|total)_/.exec(process.env.SCENARIO);
+if (abortScenario) {
+  const realSetTimeout = globalThis.setTimeout;
+  const expiry = abortScenario[1] === "terminal" ? 930000 : 940000;
+  globalThis.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms === expiry ? 5 : ms === 10000 ? 50 : ms, ...args);
 }
 class FakeSocket {
   constructor(url) {
     if (url !== "ws://127.0.0.1:18789") throw Error("wrong endpoint");
     this.listeners = {};
+    this.index = globalThis.__sockets = (globalThis.__sockets ?? 0) + 1;
     if (process.env.SCENARIO === "hung_close") setInterval(() => {}, 1000);
     queueMicrotask(() => this.emit({type:"event",event:"connect.challenge"}));
   }
@@ -28,6 +45,7 @@ class FakeSocket {
   send(raw) {
     if (process.env.SCENARIO === "connect_send_error") throw new TypeError("boom");
     const frame = JSON.parse(raw);
+    if (trace) process.stderr.write("SENT " + this.index + " " + frame.method + "\\n");
     this.methods = [...(this.methods ?? []), frame.method];
     if (frame.method === "sessions.create") {
       if (JSON.stringify(this.methods) !== JSON.stringify(["connect", "sessions.create"]) ||
@@ -37,7 +55,7 @@ class FakeSocket {
       if (process.env.SCENARIO === "session_send_error") throw new TypeError("boom");
       queueMicrotask(() => {
         if (process.env.SCENARIO === "session_timeout") return;
-        if (process.env.SCENARIO === "session_close") { this.listeners.close(); return; }
+        if (process.env.SCENARIO === "session_close") { this.listeners.close({code:1006, reason:""}); return; }
         if (process.env.SCENARIO === "session_reject") {
           this.emit({type:"res",id:frame.id,ok:false,error:{code:"UNAVAILABLE",
             message:"Session is still active; retry workspace preparation after its work finishes."}});
@@ -54,8 +72,35 @@ class FakeSocket {
       if (frame.params.auth.token !== "secret" || frame.params.minProtocol !== 4 || frame.params.maxProtocol !== 4)
         throw Error("bad connect");
       const protocol = process.env.SCENARIO === "protocol" ? 3 : 4;
-      queueMicrotask(() => this.emit({type:"res",id:frame.id,ok:true,payload:{type:"hello-ok",protocol,
+      const server = this.index > 1 ? script?.resume?.server : script?.server;
+      queueMicrotask(() => this.emit({type:"res",id:frame.id,ok:true,payload:{type:"hello-ok",protocol,server,
         auth:{scopes:["operator.read","operator.write","operator.admin"]}}}));
+      return;
+    }
+    if (frame.method === "sessions.abort") {
+      process.stderr.write("ABORT " + JSON.stringify(frame.params) + "\\n");
+      if (!process.env.SCENARIO.startsWith("abort_") && !script?.resume) return;
+      queueMicrotask(() => {
+        this.emit({type:"res",id:frame.id,ok:true,payload:{ok:true,abortedRunId:frame.params.runId,status:"aborted"}});
+        if (this.agentRequestId !== undefined && !process.env.SCENARIO.includes("_unconfirmed")) this.emit({type:"res",
+          id:this.agentRequestId,ok:true,payload:{runId:process.env.MESSAGE_ID,status:"timeout",summary:"aborted",stopReason:"rpc"}});
+        if (process.env.SCENARIO.endsWith("_closed")) this.listeners.close({code:1006, reason:""});
+      });
+      return;
+    }
+    // Answers come from script.resume.waits (the last one repeats); without a script the wait is refused.
+    if (frame.method === "agent.wait") {
+      const resume = script?.resume ?? {};
+      const waits = resume.waits ?? [];
+      const count = globalThis.__waits = (globalThis.__waits ?? 0) + 1;
+      if (trace) process.stderr.write("WAIT " + this.index + " " + JSON.stringify(frame.params) + "\\n");
+      if (resume.closeOnWait) { queueMicrotask(() => this.listeners.close({code:1006, reason:""})); return; }
+      const spec = waits.length === 0 ? {error:{code:"UNAVAILABLE", message:"no answer scripted"}} : waits[Math.min(count - 1, waits.length - 1)];
+      const answer = () => {
+        if (resume.clock === true) globalThis.__skew += frame.params.timeoutMs;
+        this.emit({type:"res", id:frame.id, ok:spec.error === undefined, ...(spec.error ? {error:spec.error} : {payload:spec.payload})});
+      };
+      if (spec.delayMs) setTimeout(answer, spec.delayMs); else queueMicrotask(answer);
       return;
     }
     if (frame.method === "agent" && ["session_close", "session_timeout", "session_send_error"].includes(process.env.SCENARIO))
@@ -65,16 +110,27 @@ class FakeSocket {
         frame.params.sessionKey !== "agent:main:hook:maraclaw:session" || frame.params.deliver !== false ||
         frame.params.provider !== "provider" || frame.params.model !== "model/sub" || frame.params.timeout !== 900)
       throw Error("bad agent request");
+    this.agentRequestId = frame.id;
     if (process.env.SCENARIO === "send_failed") throw new DOMException("closed", "InvalidStateError");
     if (process.env.SCENARIO === "send_error") throw new TypeError("boom");
     const send = (payload) => this.emit({type:"res",id:frame.id,ok:true,payload});
     queueMicrotask(() => {
-      if (process.env.SCENARIO === "disconnect") { this.listeners.close(); return; }
+      if (process.env.SCENARIO === "replay") {
+        for (const step of JSON.parse(readFileSync(process.env.STREAM_FILE, "utf8")).steps) {
+          if (step.close) this.listeners.close(step.close);
+          else if (step.late) setTimeout(() => this.listeners[step.late.event](step.late.arg), 5);
+          else if (step.type === "event") this.emit(step);
+          else this.emit({type:"res",id:frame.id,...step});
+        }
+        return;
+      }
+      if (process.env.SCENARIO === "disconnect") { this.listeners.close({code:1006, reason:""}); return; }
       if (process.env.SCENARIO === "reject") { this.emit({type:"res",id:frame.id,ok:false}); return; }
       if (process.env.SCENARIO === "mismatch") { send({runId:"wrong",status:"accepted"}); return; }
       if (process.env.SCENARIO === "malformed") { this.emit({type:"res",id:frame.id}); return; }
       if (process.env.SCENARIO === "bad_payload") { send({runId:process.env.MESSAGE_ID,status:"ok",result:{payloads:[null]}}); return; }
       if (process.env.SCENARIO === "inflight") { send({runId:process.env.MESSAGE_ID,status:"in_flight"}); return; }
+      if (process.env.SCENARIO === "admission_timeout") return;
       if (process.env.SCENARIO === "negative_mismatch") {
         this.emit({type:"res",id:frame.id,ok:false,payload:{runId:"wrong",status:"error"}}); return;
       }
@@ -96,8 +152,13 @@ class FakeSocket {
         send({runId:process.env.MESSAGE_ID,status:"ok",result:{payloads:[{text:frame.params.extraSystemPrompt ?? "<absent>"}]}});
         return;
       }
+      if (process.env.SCENARIO === "message") {
+        send({runId:process.env.MESSAGE_ID,status:"ok",result:{payloads:[{text:frame.params.message}]}});
+        return;
+      }
       if (process.env.SCENARIO !== "cached") send({runId:process.env.MESSAGE_ID,status:"accepted"});
-      if (process.env.SCENARIO === "accepted_disconnect") { this.listeners.close(); return; }
+      if (process.env.SCENARIO.startsWith("abort_")) return;
+      if (process.env.SCENARIO === "accepted_disconnect") { this.listeners.close({code:1006, reason:""}); return; }
       if (process.env.SCENARIO === "handler_throws") { this.listeners.message({get data() { throw new RangeError("boom"); }}); return; }
       if (process.env.SCENARIO === "accepted_reject") { this.emit({type:"res",id:frame.id,ok:false}); return; }
       if (process.env.SCENARIO === "accepted_negative_mismatch") {
@@ -270,6 +331,22 @@ test("an optional system prompt addendum is forwarded verbatim and must be a non
   }
 });
 
+// The gateway trims the text and then runs /new and /reset as a session reset, so only those two get the U+200B prefix.
+test("text the gateway would run as /new or /reset is sent behind U+200B and any other text untouched", () => {
+  const sentText = (message) => {
+    const child = spawnAdapter("message", {message});
+    assert.equal(child.status, 0, `${JSON.stringify(message)}: ${child.error ?? ""}${child.stderr}`);
+    return JSON.parse(child.stdout).text;
+  };
+  for (const message of ["/new", "/NEW", "/Reset", " /reset please", "/new\nplease continue", "\n \t/reset"]) {
+    assert.equal(sentText(message), `\u200b${message}`, JSON.stringify(message));
+  }
+  for (const message of ["hello", "/newsletter", "/resetfoo", "/tmp/foo is missing", "/status", "/model openai/gpt", "please /new",
+    "line\n/new", "\u200b/new"]) {
+    assert.equal(sentText(message), message, JSON.stringify(message));
+  }
+});
+
 test("correlated negative terminal responses are accepted with or without prior admission", () => {
   for (const status of ["error", "timeout"]) {
     for (const mode of ["accepted", "cached"]) {
@@ -302,6 +379,148 @@ test("unsafe or rejected admission is distinguished", () => {
     assert.equal(result.admission, admission);
     assert.equal(result.code, code);
   }
+});
+
+// Answers of a real 2026.12.1 gateway, copied from lab/results/B2-P3/<source>.frames.jsonl at the listed lines with
+// `result.meta` dropped. A recorded runId is that turn's idempotency key, so the replay retargets it to `messageId`.
+const bootId = "e4946645-975a-4933-8196-b480cf242c39";
+const recordedTurns = [
+  {source:"B2-P3-1-align/turn lines 11,12,24", recordedRunId:"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a", bootId, steps:[
+    {"ok":true,"payload":{"runId":"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a","sessionKey":"agent:main:hook:maraclaw:141f04ea-0eed-457e-9e8e-7a2c91061abf","agentId":"main","status":"accepted","acceptedAt":1796292911656}},
+    {"type":"event","event":"agent","payload":{"runId":"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a","sessionKey":"agent:main:hook:maraclaw:141f04ea-0eed-457e-9e8e-7a2c91061abf","sessionId":"afa4e73c-5702-48c6-8fd0-1c2a7fd9e8d1","agentId":"main","stream":"lifecycle","data":{"phase":"start","startedAt":1796292914405},"seq":1,"ts":1796292914406},"seq":1,"recipientProfileId":"gateway-owner"},
+    {"ok":true,"payload":{"runId":"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a","status":"ok","summary":"completed","result":{"payloads":[{"text":"lab4 E1 norm","mediaUrl":null}],"sourceReplyDeliveryState":"missing"}}},
+  ], outcome:{kind:"terminal", admission:"accepted", status:"ok", text:"lab4 E1 norm", code:null},
+  gateway:{startSeen:true, bootId, status:"ok", summary:"completed", acceptedAt:1796292911656}},
+  {source:"B2-P3-2-align/turn lines 11,12,19 (run timeout)", recordedRunId:"8cb6ae57-f3ad-4e67-9433-a2b208bd3c30", bootId, steps:[
+    {"ok":true,"payload":{"runId":"8cb6ae57-f3ad-4e67-9433-a2b208bd3c30","sessionKey":"agent:main:hook:maraclaw:26de2443-5513-4278-bf89-5fc36581c289","agentId":"main","status":"accepted","acceptedAt":1796292922992}},
+    {"type":"event","event":"agent","payload":{"runId":"8cb6ae57-f3ad-4e67-9433-a2b208bd3c30","sessionKey":"agent:main:hook:maraclaw:26de2443-5513-4278-bf89-5fc36581c289","sessionId":"085839d8-57ce-48f4-97c2-a58e9fac5d5b","agentId":"main","stream":"lifecycle","data":{"phase":"start","startedAt":1796292924144},"seq":1,"ts":1796292924144},"seq":1,"recipientProfileId":"gateway-owner"},
+    {"ok":true,"payload":{"runId":"8cb6ae57-f3ad-4e67-9433-a2b208bd3c30","status":"timeout","summary":"aborted","timeoutPhase":"provider","providerStarted":true,"result":{"payloads":[{"text":"Request timed out before a response was generated: the run reached its 10s limit. Please try again, or raise the limit with `--timeout <seconds>` for `openclaw agent`, or `agents.defaults.timeoutSeconds` in your config.","isError":true,"mediaUrl":null}],"sourceReplyDeliveryState":"missing"}}},
+  ], outcome:{kind:"terminal", admission:"accepted", status:"timeout", code:null,
+    text:"Request timed out before a response was generated: the run reached its 10s limit. Please try again, or raise the limit with `--timeout <seconds>` for `openclaw agent`, or `agents.defaults.timeoutSeconds` in your config."},
+  gateway:{startSeen:true, bootId, status:"timeout", summary:"aborted", timeoutPhase:"provider", providerStarted:true, acceptedAt:1796292922992}},
+  // The second step is the start of the turn holding the session (B2-P3-3-align/running line 12), which the gateway
+  // broadcasts to every operator connection: a start for another run must not count.
+  {source:"B2-P3-3-align/queued lines 11,14,15 (own queue timeout)", recordedRunId:"b314ff84-ce8b-4da8-9d47-57d6ca7c8b7d", bootId, steps:[
+    {"ok":true,"payload":{"runId":"b314ff84-ce8b-4da8-9d47-57d6ca7c8b7d","sessionKey":"agent:main:hook:maraclaw:9181bfc1-7ed5-4a46-9651-b0d707749f97","agentId":"main","status":"accepted","acceptedAt":1796292937116}},
+    {"type":"event","event":"agent","payload":{"runId":"697b2890-1283-4715-a7a9-5427c7f29aeb","sessionKey":"agent:main:hook:maraclaw:9181bfc1-7ed5-4a46-9651-b0d707749f97","sessionId":"fd12fa88-7e35-4fa1-8f08-1a114d29d303","agentId":"main","stream":"lifecycle","data":{"phase":"start","startedAt":1796292936514},"seq":1,"ts":1796292936514},"seq":1,"recipientProfileId":"gateway-owner"},
+    {"type":"event","event":"agent","payload":{"runId":"b314ff84-ce8b-4da8-9d47-57d6ca7c8b7d","sessionKey":"agent:main:hook:maraclaw:9181bfc1-7ed5-4a46-9651-b0d707749f97","sessionId":"fd12fa88-7e35-4fa1-8f08-1a114d29d303","agentId":"main","stream":"lifecycle","data":{"phase":"end","status":"cancelled","aborted":true,"stopReason":"timeout","executionStarted":false,"providerStarted":false,"timeoutPhase":"queue","endedAt":1796292942116},"seq":1,"ts":1796292942116},"seq":3,"recipientProfileId":"gateway-owner"},
+    {"ok":true,"payload":{"runId":"b314ff84-ce8b-4da8-9d47-57d6ca7c8b7d","agentId":"main","status":"timeout","summary":"Input 991efd03-8bd1-4400-b21d-a2e4d19d39c5 was withdrawn before its turn started and was not delivered. Raise --timeout and retry.","stopReason":"timeout","timeoutPhase":"queue","providerStarted":false,"reason":"input_withdrawn_before_turn","pendingInputId":"991efd03-8bd1-4400-b21d-a2e4d19d39c5"}},
+  ], outcome:{kind:"terminal", admission:"accepted", status:"timeout", text:"", code:null},
+  gateway:{startSeen:false, bootId, status:"timeout",
+    summary:"Input 991efd03-8bd1-4400-b21d-a2e4d19d39c5 was withdrawn before its turn started and was not delivered. Raise --timeout and retry.",
+    stopReason:"timeout", timeoutPhase:"queue", providerStarted:false, reason:"input_withdrawn_before_turn",
+    pendingInputId:"991efd03-8bd1-4400-b21d-a2e4d19d39c5", acceptedAt:1796292937116}},
+  {source:"B2-P3-7-align/queued-turn lines 11,13,14 (queued turn aborted)", recordedRunId:"09ee2835-a42e-45d8-b0c7-6ba6690ad69f", bootId, steps:[
+    {"ok":true,"payload":{"runId":"09ee2835-a42e-45d8-b0c7-6ba6690ad69f","sessionKey":"agent:main:hook:maraclaw:ffe81af2-d912-47c0-8a25-102deac330d1","agentId":"main","status":"accepted","acceptedAt":1796293146019}},
+    {"type":"event","event":"agent","payload":{"runId":"09ee2835-a42e-45d8-b0c7-6ba6690ad69f","sessionKey":"agent:main:hook:maraclaw:ffe81af2-d912-47c0-8a25-102deac330d1","sessionId":"e9b79ab6-5d44-4383-a552-93dd5b741459","agentId":"main","stream":"lifecycle","data":{"phase":"end","status":"cancelled","aborted":true,"stopReason":"rpc","executionStarted":false,"providerStarted":false,"endedAt":1796293146320},"seq":1,"ts":1796293146320},"seq":2,"recipientProfileId":"gateway-owner"},
+    {"ok":true,"payload":{"runId":"09ee2835-a42e-45d8-b0c7-6ba6690ad69f","agentId":"main","status":"timeout","summary":"Input 913bdf03-16e7-44fb-b2b0-13cf7768e18f was withdrawn before its turn started and was not delivered. Resend it when ready.","stopReason":"rpc","timeoutPhase":"queue","providerStarted":false,"reason":"input_withdrawn_before_turn","pendingInputId":"913bdf03-16e7-44fb-b2b0-13cf7768e18f"}},
+  ], outcome:{kind:"terminal", admission:"accepted", status:"timeout", text:"", code:null},
+  gateway:{startSeen:false, bootId, status:"timeout",
+    summary:"Input 913bdf03-16e7-44fb-b2b0-13cf7768e18f was withdrawn before its turn started and was not delivered. Resend it when ready.",
+    stopReason:"rpc", timeoutPhase:"queue", providerStarted:false, reason:"input_withdrawn_before_turn",
+    pendingInputId:"913bdf03-16e7-44fb-b2b0-13cf7768e18f", acceptedAt:1796293146019}},
+  // The close after the answer ends nothing, so it is not reported.
+  {source:"B2-P3-45-stop-align/queued lines 11,12,13,15 (queued turn at gateway stop)", recordedRunId:"176c824a-507b-4053-a96c-a98fa0d5ff4f", bootId, steps:[
+    {"ok":true,"payload":{"runId":"176c824a-507b-4053-a96c-a98fa0d5ff4f","sessionKey":"agent:main:hook:maraclaw:e925fff9-7230-4fe8-ba2d-c692b50fa491","agentId":"main","status":"accepted","acceptedAt":1796293246279}},
+    {"type":"event","event":"shutdown","payload":{"reason":"gateway stopping"},"seq":1,"recipientProfileId":"gateway-owner"},
+    {"ok":true,"payload":{"runId":"176c824a-507b-4053-a96c-a98fa0d5ff4f","agentId":"main","status":"timeout","summary":"aborted","stopReason":"restart","timeoutPhase":"queue","providerStarted":false}},
+    {"close":{"code":1012,"reason":"service restart"}},
+  ], outcome:{kind:"terminal", admission:"accepted", status:"timeout", text:"", code:null},
+  gateway:{startSeen:false, bootId, status:"timeout", summary:"aborted", stopReason:"restart", timeoutPhase:"queue",
+    providerStarted:false, acceptedAt:1796293246279}},
+  {source:"B2-P3-45-stop-align/running lines 11,12,14,15 (running turn at gateway stop)", recordedRunId:"fd89d9d2-99a2-4c4b-9407-367edca600e2", bootId, steps:[
+    {"ok":true,"payload":{"runId":"fd89d9d2-99a2-4c4b-9407-367edca600e2","sessionKey":"agent:main:hook:maraclaw:e925fff9-7230-4fe8-ba2d-c692b50fa491","agentId":"main","status":"accepted","acceptedAt":1796293242701}},
+    {"type":"event","event":"agent","payload":{"runId":"fd89d9d2-99a2-4c4b-9407-367edca600e2","sessionKey":"agent:main:hook:maraclaw:e925fff9-7230-4fe8-ba2d-c692b50fa491","sessionId":"f11d1e71-6b0f-4470-afa5-f28ed1d5623c","agentId":"main","stream":"lifecycle","data":{"phase":"start","startedAt":1796293245068},"seq":1,"ts":1796293245068},"seq":1,"recipientProfileId":"gateway-owner"},
+    {"type":"event","event":"shutdown","payload":{"reason":"gateway stopping"},"seq":3,"recipientProfileId":"gateway-owner"},
+    {"close":{"code":1012,"reason":"service restart"}},
+  ], outcome:{kind:"uncertain", admission:"accepted", code:"socket_closed"},
+  gateway:{startSeen:true, bootId, status:"accepted", acceptedAt:1796293242701, close:{code:1012, reason:"service restart"}}},
+  {source:"B2-P3-45-stop-align/resend-e1 lines 11,13,16 (completed key sent again after a restart)",
+    recordedRunId:"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a", bootId:"c5efb629-09c1-476f-a3e5-453991d23c23", steps:[
+    {"ok":true,"payload":{"runId":"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a","sessionKey":"agent:main:hook:maraclaw:141f04ea-0eed-457e-9e8e-7a2c91061abf","agentId":"main","status":"accepted","acceptedAt":1796293379285}},
+    {"type":"event","event":"agent","payload":{"runId":"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a","stream":"lifecycle","data":{"phase":"error","startedAt":1796293379466,"endedAt":1796293379954,"error":"Input completion retry conflicts with the committed input","executionStarted":false,"providerStarted":false,"executionSettled":true},"sessionKey":"agent:main:hook:maraclaw:141f04ea-0eed-457e-9e8e-7a2c91061abf","sessionId":"afa4e73c-5702-48c6-8fd0-1c2a7fd9e8d1","agentId":"main","seq":2,"ts":1796293379955},"seq":2,"recipientProfileId":"gateway-owner"},
+    {"ok":false,"payload":{"runId":"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a","status":"error","summary":"Input completion retry conflicts with the committed input"},"error":{"code":"UNAVAILABLE","message":"Input completion retry conflicts with the committed input"}},
+  ], outcome:{kind:"terminal", admission:"accepted", status:"error", text:"", code:null},
+  gateway:{startSeen:false, bootId:"c5efb629-09c1-476f-a3e5-453991d23c23", status:"error",
+    summary:"Input completion retry conflicts with the committed input", acceptedAt:1796293379285,
+    error:{code:"UNAVAILABLE", message:"Input completion retry conflicts with the committed input"}}},
+];
+
+function replayTurn({ recordedRunId, bootId, steps }, request) {
+  const retarget = (step) => JSON.parse(JSON.stringify(step).replaceAll(recordedRunId, messageId));
+  const child = spawnAdapter("replay", request, {server:{version:"2026.12.1", bootId}, steps:steps.map(retarget)});
+  assert.equal(child.status, 0, `${child.error ?? ""}${child.stderr}`);
+  const { timing, ...outcome } = JSON.parse(child.stdout);
+  return outcome;
+}
+
+test("reportGateway adds the recorded gateway answer verbatim and leaves the outcome itself unchanged", () => {
+  for (const turn of recordedTurns) {
+    const outcome = {version:1, messageId, runId:messageId, ...turn.outcome};
+    assert.deepEqual(replayTurn(turn, {reportGateway:true}), {...outcome, gateway:turn.gateway}, turn.source);
+    for (const request of [{}, {reportGateway:false}]) assert.deepEqual(replayTurn(turn, request), outcome, turn.source);
+  }
+});
+
+test("reportGateway must be a boolean and a turn that was not admitted carries no gateway answer", () => {
+  for (const invalid of ["yes", 1, null]) {
+    assertNotSubmitted(spawnAdapter("accepted", {reportGateway:invalid}), "invalid_request");
+  }
+  for (const scenario of ["protocol", "session_close", "reject"]) {
+    const child = spawnAdapter(scenario, {reportGateway:true});
+    assert.equal(child.status, 0, `${scenario}: ${child.error ?? ""}${child.stderr}`);
+    const outcome = JSON.parse(child.stdout);
+    assert.equal(outcome.kind, "not_admitted", scenario);
+    assert.ok(!("gateway" in outcome), scenario);
+  }
+});
+
+// The fake gateway logs each sessions.abort request to stderr as one "ABORT <params>" line.
+function abortRequests(child) {
+  return child.stderr.split("\n").filter((line) => line.startsWith("ABORT ")).map((line) => JSON.parse(line.slice(6)));
+}
+
+function runAbort(scenario) {
+  const child = spawnAdapter(scenario, {});
+  assert.equal(child.status, 0, `${scenario}: ${child.error ?? ""}${child.stderr}`);
+  const { timing, ...outcome } = JSON.parse(child.stdout);
+  return { outcome, timing, aborts: abortRequests(child) };
+}
+
+const abortScenarios = ["terminal", "total"].flatMap((deadline) => ["confirmed", "unconfirmed"].map((answer) => `abort_${deadline}_${answer}`));
+
+test("a deadline reached after acceptance aborts exactly that run once", () => {
+  for (const scenario of abortScenarios) {
+    assert.deepEqual(runAbort(scenario).aborts, [{key:"agent:main:hook:maraclaw:session", runId:messageId}], scenario);
+  }
+});
+
+test("an abort confirmed by the pending agent response is a terminal timeout", () => {
+  for (const scenario of ["abort_terminal_confirmed", "abort_total_confirmed"]) {
+    const { outcome, timing } = runAbort(scenario);
+    assert.deepEqual(outcome, {version:1, messageId, kind:"terminal", admission:"accepted", runId:messageId,
+      status:"timeout", text:"", code:null}, scenario);
+    assert.deepEqual(Object.keys(timing), ["helloOk", "accepted", "terminal"], scenario);
+  }
+});
+
+test("an abort without confirmation in its window stays uncertain under the deadline code", () => {
+  for (const [scenario, code] of [["abort_terminal_unconfirmed", "terminal_timeout"], ["abort_total_unconfirmed", "total_timeout"]]) {
+    const { outcome, timing } = runAbort(scenario);
+    assert.deepEqual(outcome, {version:1, messageId, kind:"uncertain", admission:"accepted", runId:messageId, code}, scenario);
+    assert.deepEqual(Object.keys(timing), ["helloOk", "accepted"], scenario);
+  }
+});
+
+test("a run that completes normally or was never accepted is not aborted", () => {
+  for (const scenario of ["accepted", "slow", "cached", "terminal_error_accepted", "inflight", "reject", "admission_timeout",
+    "accepted_disconnect"]) {
+    const child = spawnAdapter(scenario, {});
+    assert.equal(child.status, 0, `${scenario}: ${child.error ?? ""}${child.stderr}`);
+    assert.deepEqual(abortRequests(child), [], scenario);
+  }
+  assert.deepEqual(run("admission_timeout"), {version:1, messageId, kind:"uncertain", admission:"unknown", runId:null,
+    code:"admission_timeout"});
 });
 
 test("the final line reports non-decreasing adapter timing for the steps it reached", () => {
@@ -452,4 +671,150 @@ test("a version 2 request must say whether it streams", () => {
   for (const request of [{version:2}, {version:2, stream:"yes"}, {version:3, stream:true}]) {
     assertNotSubmitted(spawnAdapter("accepted", request), "invalid_request");
   }
+});
+
+// agent.wait answers of the same 2026.12.1 gateway, copied from B2-P3/DIGEST.md at the listed line; the recorded runId
+// is retargeted to the turn under test.
+const waitAnswers = {
+  ok: {line:17, recordedRunId:"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a", payload:{"runId":"ee8ba783-d062-4d3c-ae89-dc74cf3c8b6a","status":"ok","stopReason":"stop","startedAt":1796292912493,"endedAt":1796292914855,"livenessState":"working","terminalReply":{"disposition":"visible","text":"lab4 E1 norm"}}},
+  providerTimeout: {line:61, recordedRunId:"8cb6ae57-f3ad-4e67-9433-a2b208bd3c30", payload:{"runId":"8cb6ae57-f3ad-4e67-9433-a2b208bd3c30","status":"timeout","timeoutPhase":"provider","providerStarted":true,"error":"Request timed out before a response was generated: the run reached its 10s limit. Please try again, or raise the limit with `--timeout <seconds>` for `openclaw agent`, or `agents.defaults.timeoutSeconds` in your config.","startedAt":1796292923321,"endedAt":1796292934397,"livenessState":"paused","terminalReply":{"disposition":"empty"}}},
+  queueWithdrawn: {line:80, recordedRunId:"b314ff84-ce8b-4da8-9d47-57d6ca7c8b7d", payload:{"runId":"b314ff84-ce8b-4da8-9d47-57d6ca7c8b7d","status":"timeout","stopReason":"timeout","timeoutPhase":"queue","providerStarted":false,"error":"Input 991efd03-8bd1-4400-b21d-a2e4d19d39c5 was withdrawn before its turn started and was not delivered. Raise --timeout and retry.","endedAt":1796292942151}},
+  bare: {line:81, recordedRunId:"697b2890-1283-4715-a7a9-5427c7f29aeb", payload:{"runId":"697b2890-1283-4715-a7a9-5427c7f29aeb","status":"timeout"}},
+  okWithoutText: {line:679, recordedRunId:"38203826-e4cf-4f85-8234-4a2d379614ea", payload:{"runId":"38203826-e4cf-4f85-8234-4a2d379614ea","status":"ok","startedAt":1796294114230,"endedAt":1796294119439}},
+  error: {line:753, recordedRunId:"65165f79-85fd-4d2b-abbd-ff32bbac50fb", payload:{"runId":"65165f79-85fd-4d2b-abbd-ff32bbac50fb","status":"error","error":"Input completion retry conflicts with the committed input","startedAt":1796293525802,"endedAt":1796293526908}},
+};
+
+const retargeted = (recordedRunId, value) => JSON.parse(JSON.stringify(value).replaceAll(recordedRunId, messageId));
+const sessionKey = "agent:main:hook:maraclaw:session";
+
+// Runs the adapter against the fake with tracing and returns the outcome next to what each socket carried.
+function traced(scenario, request, script) {
+  const child = spawnAdapter(scenario, request, {trace:true, ...script});
+  assert.equal(child.status, 0, `${scenario}: ${child.error ?? ""}${child.stderr}`);
+  const lines = child.stdout.split("\n").filter(Boolean);
+  const { timing, ...outcome } = JSON.parse(lines.at(-1));
+  const log = child.stderr.split("\n");
+  const sent = log.filter((line) => line.startsWith("SENT ")).map((line) => line.split(" ").slice(1));
+  return {
+    outcome, timing, deltas:lines.slice(0, -1).map((line) => JSON.parse(line)),
+    sentOn:(socket) => sent.filter(([index]) => index === String(socket)).map(([, method]) => method),
+    waits:log.filter((line) => line.startsWith("WAIT ")).map((line) => JSON.parse(line.slice(line.indexOf("{")))),
+    sockets:Number(log.find((line) => line.startsWith("SOCKETS "))?.slice(8)),
+    aborts:abortRequests(child),
+  };
+}
+
+// The first socket carries the recorded start of `turn` and then drops; the adapter reconnects and asks agent.wait.
+function settle(turn, answers, { request = {reportGateway:true}, steps = turn.steps.slice(0, 2),
+  drop = [{close:{code:1006, reason:""}}], server = {version:"2026.12.1", bootId:turn.bootId}, resume = {} } = {}) {
+  return traced("replay", request, {server, steps:[...steps, ...drop].map((step) => retargeted(turn.recordedRunId, step)),
+    resume:{server:{version:"2026.12.1", bootId:turn.bootId},
+      waits:answers.map(({ recordedRunId, payload, ...rest }) => ({...rest, payload:retargeted(recordedRunId, payload)})),
+      ...resume}});
+}
+
+const lostGateway = {startSeen:true, bootId, status:"accepted", acceptedAt:1796292911656, close:{code:1006, reason:""}};
+const uncertainAfterLoss = (code, gateway) => ({version:1, messageId, kind:"uncertain", admission:"accepted", runId:messageId, code, gateway});
+
+test("a socket lost after acceptance is settled by agent.wait on one new connection and the agent request is not sent again", () => {
+  const run = settle(recordedTurns[0], [waitAnswers.ok]);
+  assert.deepEqual(run.outcome, {version:1, messageId, kind:"terminal", admission:"accepted", runId:messageId, status:"ok",
+    text:"lab4 E1 norm", code:null, gateway:{startSeen:true, bootId, status:"ok", stopReason:"stop", acceptedAt:1796292911656,
+    close:{code:1006, reason:""}, reconciled:true}});
+  assert.deepEqual(Object.keys(run.timing), ["helloOk", "accepted", "terminal"]);
+  assert.deepEqual(run.sentOn(1), ["connect", "sessions.create", "agent"]);
+  assert.deepEqual(run.sentOn(2), ["connect", "agent.wait"]);
+  assert.deepEqual(run.waits, [{runId:messageId, timeoutMs:20000}]);
+  assert.equal(run.sockets, 2);
+  const plain = settle(recordedTurns[0], [waitAnswers.ok], {request:{}});
+  assert.deepEqual(plain.outcome, {version:1, messageId, kind:"terminal", admission:"accepted", runId:messageId, status:"ok",
+    text:"lab4 E1 norm", code:null});
+});
+
+test("a provider timeout or a queue withdrawal answered with an end is a terminal timeout without text", () => {
+  const provider = settle(recordedTurns[1], [waitAnswers.providerTimeout]);
+  assert.deepEqual(provider.outcome, {version:1, messageId, kind:"terminal", admission:"accepted", runId:messageId,
+    status:"timeout", text:"", code:null, gateway:{startSeen:true, bootId, status:"timeout", timeoutPhase:"provider",
+    providerStarted:true, error:{message:waitAnswers.providerTimeout.payload.error}, acceptedAt:1796292922992,
+    close:{code:1006, reason:""}, reconciled:true}});
+  const queued = settle(recordedTurns[2], [waitAnswers.queueWithdrawn]);
+  assert.deepEqual(queued.outcome, {version:1, messageId, kind:"terminal", admission:"accepted", runId:messageId,
+    status:"timeout", text:"", code:null, gateway:{startSeen:false, bootId, status:"timeout", stopReason:"timeout",
+    timeoutPhase:"queue", providerStarted:false, error:{message:waitAnswers.queueWithdrawn.payload.error},
+    acceptedAt:1796292937116, close:{code:1006, reason:""}, reconciled:true}});
+});
+
+test("no agent.wait is sent after a restart: another or missing bootId, a 1012 close or the adapter's own abort", () => {
+  const turn = recordedTurns[0];
+  const changed = settle(turn, [waitAnswers.ok], {resume:{server:{version:"2026.12.1", bootId:recordedTurns[6].bootId}}});
+  assert.deepEqual(changed.outcome, uncertainAfterLoss("socket_closed", lostGateway));
+  assert.deepEqual(changed.sentOn(2), ["connect"]);
+  assert.deepEqual(changed.waits, []);
+  const unknownBoot = settle(turn, [waitAnswers.ok], {server:{version:"2026.12.1"}});
+  assert.deepEqual(unknownBoot.outcome, uncertainAfterLoss("socket_closed", {startSeen:true, status:"accepted",
+    acceptedAt:1796292911656, close:{code:1006, reason:""}}));
+  assert.equal(unknownBoot.sockets, 1);
+  const restarting = settle(turn, [waitAnswers.ok], {drop:[{close:{code:1012, reason:"service restart"}}]});
+  assert.deepEqual(restarting.outcome, uncertainAfterLoss("socket_closed", {...lostGateway,
+    close:{code:1012, reason:"service restart"}}));
+  assert.equal(restarting.sockets, 1);
+  const aborted = traced("abort_terminal_unconfirmed_closed", {}, {server:{version:"2026.12.1", bootId}});
+  assert.deepEqual(aborted.outcome, {version:1, messageId, kind:"uncertain", admission:"accepted", runId:messageId,
+    code:"socket_closed"});
+  assert.deepEqual(aborted.aborts, [{key:sessionKey, runId:messageId}]);
+  assert.equal(aborted.sockets, 1);
+  assert.deepEqual(aborted.waits, []);
+});
+
+test("bare agent.wait timeouts end uncertain at the deadline after one abort, each wait inside the remaining budget", () => {
+  const run = settle(recordedTurns[0], [waitAnswers.bare], {resume:{clock:true}});
+  assert.deepEqual(run.outcome, uncertainAfterLoss("terminal_timeout", lostGateway));
+  const slices = run.waits.map((wait) => wait.timeoutMs);
+  assert.ok(run.waits.every((wait) => wait.runId === messageId));
+  assert.ok(slices.length > 40 && slices.every((ms) => ms > 0 && ms <= 20000), slices.join(","));
+  assert.ok(slices.at(-1) < 20000, "the last wait is cut to what is left");
+  const total = slices.reduce((sum, ms) => sum + ms, 0);
+  assert.ok(total <= 930000 && total > 929000, `${total} ms asked of the gateway`);
+  assert.deepEqual(run.sentOn(2), ["connect", ...slices.map(() => "agent.wait"), "sessions.abort"]);
+  assert.deepEqual(run.aborts, [{key:sessionKey, runId:messageId}]);
+});
+
+test("an ok answer without a visible reply, or an error answer, leaves the turn uncertain and live text is not published", () => {
+  const request = {version:2, stream:true, reportGateway:true};
+  const turn = recordedTurns[0];
+  const steps = [...turn.steps.slice(0, 2), agentDelta("partial text")];
+  for (const answer of [waitAnswers.okWithoutText, waitAnswers.error]) {
+    const run = settle(turn, [answer], {request, steps});
+    assert.deepEqual(run.outcome, uncertainAfterLoss("socket_closed", lostGateway), `line ${answer.line}`);
+    assert.equal(applyDeltas(run.deltas), "partial text", "the live text only streamed");
+    assert.equal(run.waits.length, 1, `line ${answer.line}: an answer with an end is final`);
+    assert.deepEqual(run.aborts, []);
+  }
+  const settled = settle(turn, [waitAnswers.ok], {request, steps});
+  assert.equal(settled.outcome.text, "lab4 E1 norm");
+});
+
+test("an in_flight answer ends the call at once as uncertain: no agent.wait, no abort, one socket", () => {
+  const ok = {...waitAnswers.ok, payload:retargeted(waitAnswers.ok.recordedRunId, waitAnswers.ok.payload)};
+  const run = traced("inflight", {reportGateway:true}, {server:{version:"2026.12.1", bootId}, resume:{waits:[ok]}});
+  assert.deepEqual(run.outcome, {version:1, messageId, kind:"uncertain", admission:"accepted", runId:messageId,
+    code:"in_flight", gateway:{startSeen:false, bootId, status:"in_flight"}});
+  assert.deepEqual(run.sentOn(1), ["connect", "sessions.create", "agent"]);
+  assert.equal(run.sockets, 1);
+  assert.deepEqual(run.aborts, []);
+});
+
+test("a late error or close on the replaced socket does not end the outcome", () => {
+  const late = [{close:{code:1006, reason:""}}, {late:{event:"error", arg:{}}}, {late:{event:"close", arg:{code:1006, reason:""}}}];
+  const run = settle(recordedTurns[0], [{...waitAnswers.ok, delayMs:40}], {drop:late});
+  assert.equal(run.outcome.kind, "terminal");
+  assert.equal(run.outcome.text, "lab4 E1 norm");
+  assert.equal(run.sockets, 2);
+});
+
+test("the reconnect happens at most once", () => {
+  const run = settle(recordedTurns[0], [waitAnswers.ok], {resume:{closeOnWait:true}});
+  assert.deepEqual(run.outcome, uncertainAfterLoss("socket_closed", lostGateway));
+  assert.deepEqual(run.sentOn(2), ["connect", "agent.wait"]);
+  assert.equal(run.sockets, 2);
 });

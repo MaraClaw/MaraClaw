@@ -27,9 +27,11 @@ def _inspect(tmp_path: Path, archive: Path, max_bytes: int = LIMIT) -> None:
     inspect_archive(archive, scratch, max_bytes)
 
 
-def _sessions(state: Path, entries: Sequence[Mapping[str, object]], *, pending: int = 0, inputs: bool = True) -> None:
+def _sessions(
+    state: Path, entries: Sequence[Mapping[str, object]], *, pending: int = 0, cancelled: int = 0, inputs: bool = True
+) -> None:
     (state / AGENT_DB).unlink()
-    _ = agent_database(state / AGENT_DB, entries=entries, pending=pending, inputs_table=inputs)
+    _ = agent_database(state / AGENT_DB, entries=entries, pending=pending, cancelled=cancelled, inputs_table=inputs)
 
 
 def test_a_verified_backup_of_the_state_directory_alone_is_accepted() -> None:
@@ -74,6 +76,14 @@ def test_an_idle_archive_with_finished_journals_and_intact_databases_passes(
     _sessions(state, entries, inputs=inputs)
     _ = write_file(state / "state" / "openclaw.sqlite-wal", b"")
     _ = write_file(state / "knowledge" / "registry.sqlite-journal", b"")
+    # Then its archive passes every check.
+    _inspect(tmp_path, write_archive(tmp_path / "out" / ARCHIVE_NAME, state))
+
+
+def test_a_cancelled_input_left_by_a_failed_turn_does_not_hold_back_the_snapshot(tmp_path: Path) -> None:
+    # Given an idle agent whose failed turn left a cancelled input row, which OpenClaw keeps for good.
+    state = openclaw_state(tmp_path / "state")
+    _sessions(state, [{"status": "done"}], cancelled=1)
     # Then its archive passes every check.
     _inspect(tmp_path, write_archive(tmp_path / "out" / ARCHIVE_NAME, state))
 

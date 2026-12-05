@@ -10,6 +10,8 @@ const lifecycleCases = [
   { action: 'stop', label: 'Stop', initialStatus: 'running', finalStatus: 'stopped' },
 ] as const
 
+const accepted = { start: 202, stop: 200 } as const
+
 async function routeAgent(page: Page, initial: AgentOut = originalAgent) {
   let agent = initial
   let reads = 0
@@ -38,9 +40,9 @@ async function deferLifecycle(page: Page, action: 'start' | 'stop') {
     expect(route.request().headers().authorization).toBe(`Bearer ${originalToken}`)
     requested.resolve()
     const status = await response.promise
-    await route.fulfill({ status, json: status === 200 ? originalAgent : { detail: 'Lifecycle request refused' } })
+    await route.fulfill({ status, json: status < 300 ? originalAgent : { detail: 'Lifecycle request refused' } })
   })
-  return { requested: requested.promise, release: (status = 200) => response.resolve(status) }
+  return { requested: requested.promise, release: (status: number = accepted[action]) => response.resolve(status) }
 }
 
 test('agent information stays in Settings while focused chat and the section rail remain usable', async ({ page }) => {
@@ -129,7 +131,7 @@ for (const lifecycle of lifecycleCases) {
     expect(api.reads()).toBe(2)
   })
 
-  for (const status of [200, 503]) {
+  for (const status of [accepted[lifecycle.action], 503]) {
     test(`late ${lifecycle.action} ${status} cannot affect a signed-out session`, async ({ page }) => {
       await prepareWorkspace(page)
       await routeAgent(page, { ...originalAgent, status: lifecycle.initialStatus })

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,14 +23,76 @@ from app.records.agent import AgentRecord
 from app.records.openclaw_update import OpenClawUpdateRunRecord, RunJournal
 from app.services import openclaw_update_executor
 from app.services.agent_manager import guest_container_name
+from app.services.agent_resource_pressure_docker import GuestInspection, _inspection
 from app.services.docker_capacity import DockerBusyError, DockerPriority, docker_priority
 from app.services.guest_image import image_repository
 from app.services.openclaw_update_docker import ContainerInfo
+from app.services.openclaw_update_floor import STATE_DB, Version
+from app.services.openclaw_update_preflight import Staged
 
 NEW_IMAGE = "sha256:new-image"
 OLD_IMAGE = "sha256:old-image"
 PULLED_DIGEST = "sha256:" + "d" * 64
-REGISTRY_IMAGE = "registry.example/ns/openclaw:2026.11.12"
+REGISTRY_IMAGE = "registry.example/ns/openclaw:2026.12.1"
+
+# schema_meta as OpenClaw 2026.12.1 creates it in state/openclaw.sqlite (PRAGMA user_version 41), with the row its
+# first boot leaves; copied from a real guest.
+_SCHEMA_META = """CREATE TABLE schema_meta (
+  meta_key TEXT NOT NULL PRIMARY KEY,
+  role TEXT NOT NULL,
+  schema_version INTEGER NOT NULL,
+  agent_id TEXT,
+  app_version TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT"""
+
+# `docker inspect` State and RestartCount of arm64-openclaw:2026.11.13 started with restart policy unless-stopped on
+# state 2026.12.1 had migrated, caught while Docker waits to restart the gateway that exited 78 (a real capture).
+GATEWAY_REFUSED_STATE = {
+    "Status": "restarting",
+    "Running": True,
+    "Paused": False,
+    "Restarting": True,
+    "OOMKilled": False,
+    "Dead": False,
+    "Pid": 0,
+    "ExitCode": 78,
+    "Error": "",
+    "StartedAt": "2026-12-03T03:34:27.773636009Z",
+    "FinishedAt": "2026-12-03T03:34:31.425889303Z",
+}
+GATEWAY_REFUSED_RESTARTS = 8
+
+# What `openclaw database preflight` and `preflight-agent` really printed and exited with (OpenClaw 2026.12.1 and
+# 2026.11.13, Lab-5 B2-DB), by case.
+CAPTURED = json.loads(
+    (Path(__file__).parent / "fixtures" / "openclaw_database_preflight.json").read_text(encoding="utf-8")
+)
+
+
+def printed(case: str, *names: str) -> str:
+    """What the preflight script prints for the named commands of a captured case: the CLI's stdout, then its marker."""
+    return "".join(f"{CAPTURED[case][name]['stdout']}@@exit {name} {CAPTURED[case][name]['exit']}\n" for name in names)
+
+
+def write_state_db(agent_dir: Path, app_version: str) -> None:
+    """The state database of a guest that last ran OpenClaw ``app_version``."""
+    path = agent_dir / STATE_DB
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        _ = db.execute(_SCHEMA_META)
+        _ = db.execute(
+            "INSERT INTO schema_meta VALUES ('primary', 'global', 41, NULL, ?, 1796268560920, 1796268560920)",
+            (app_version,),
+        )
+
+
+def refused_gateway(
+    state: dict[str, object] | None = None, restarts: int = GATEWAY_REFUSED_RESTARTS
+) -> GuestInspection:
+    """What the adapter reads from a replacement whose gateway refused to start; ``state`` overrides captured fields."""
+    return _inspection({"Id": "new", "State": {**GATEWAY_REFUSED_STATE, **(state or {})}, "RestartCount": restarts})
 
 
 @dataclass(slots=True)
@@ -52,6 +117,15 @@ class FakeDocker:
     calls: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
     probe_seconds: float = 1.0
     probe_clock: float = 0.0
+    target_version: Version = (2026, 12, 1)
+    versions_read: list[str] = field(default_factory=list[str])
+    run_states: dict[str, GuestInspection] = field(default_factory=dict[str, GuestInspection])
+    states_read: list[str] = field(default_factory=list[str])
+    # What the target image's preflight prints: both databases current unless a test scripts otherwise or a failure.
+    preflight_output: str | None = None
+    preflight_error: Exception | None = None
+    on_preflight: Callable[[Staged], None] | None = None
+    preflighted: list[str] = field(default_factory=list[str])
 
     def clock(self) -> float:
         """Virtual time driven by the probes and any waits scripted by the test."""
@@ -111,6 +185,23 @@ class FakeDocker:
         found = self._find(reference)
         if found is not None:
             del self.containers[found.id]
+
+    def openclaw_version(self, image: str, agent_id: uuid.UUID) -> Version:
+        self.versions_read.append(image)
+        return self.target_version
+
+    def preflight(self, image: str, agent_id: uuid.UUID, staged: Staged) -> str:
+        self.preflighted.append(image)
+        if self.on_preflight is not None:
+            self.on_preflight(staged)
+        if self.preflight_error is not None:
+            raise self.preflight_error
+        return printed("exact", *staged.databases) if self.preflight_output is None else self.preflight_output
+
+    def run_state(self, reference: str, timeout: float) -> GuestInspection | None:
+        assert timeout > 0
+        self.states_read.append(reference)
+        return self.run_states.get(reference)
 
     def ready(self, reference: str, timeout: float) -> bool:
         assert timeout > 0
