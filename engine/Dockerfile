@@ -49,7 +49,7 @@ ARG MARACLAW_TORCH_INDEX_URL
 RUN set -eu; set --; \
     if [ -n "${MARACLAW_PIP_INDEX_URL:-}" ]; then set -- "$@" --index-url "$MARACLAW_PIP_INDEX_URL"; fi; \
     if [ -n "${MARACLAW_PIP_TRUSTED_HOST:-}" ]; then set -- "$@" --trusted-host "$MARACLAW_PIP_TRUSTED_HOST"; fi; \
-    pip install --no-cache-dir "$@" uv==0.13.10 && \
+    pip install --no-cache-dir "$@" uv==0.13.13 && \
     uv export --locked --no-dev --no-emit-project --format requirements.txt --output-file /tmp/requirements.txt && \
     uv pip install --system --no-cache --require-hashes "$@" \
         --extra-index-url "${MARACLAW_TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}" \
