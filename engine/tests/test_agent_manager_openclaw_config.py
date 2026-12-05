@@ -152,6 +152,7 @@ def test_generate_openclaw_config_confines_session_tools_to_the_current_conversa
                 {"source": "openclaw", "name": "knowledge_grep"},
                 {"source": "openclaw", "name": "knowledge_lookup"},
                 {"source": "openclaw", "name": "knowledge_record"},
+                {"source": "openclaw", "name": "deep_research"},
             ]
         },
         "codeMode": False,

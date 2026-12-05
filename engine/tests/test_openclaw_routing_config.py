@@ -194,6 +194,7 @@ def test_unset_experiments_keep_original_generated_json_bytes(monkeypatch):
                     {"source": "openclaw", "name": "knowledge_grep"},
                     {"source": "openclaw", "name": "knowledge_lookup"},
                     {"source": "openclaw", "name": "knowledge_record"},
+                    {"source": "openclaw", "name": "deep_research"},
                 ]
             },
             "codeMode": False,

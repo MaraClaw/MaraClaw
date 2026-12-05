@@ -708,14 +708,24 @@ class AgentManager:
             "sessions": {"visibility": "self"},
             # Tool Search defers plugin tool schemas by default. With Knowledge's save and recall tools deferred, agents
             # wrote "remember this" requests to MEMORY.md, which Knowledge never reads, so these four stay visible.
+            # deep_research stays visible too, so the model sees its full nested schema and can call it directly instead
+            # of building `request` inside dispatch_action's open `args`. In a live run all six dispatch_action calls
+            # put `budget` inside `sources`, three of them after tool_describe returned the full schema; those three
+            # were `args` strings missing the brace closing `sources`.
             "toolSearch": {
                 "exclude": [
                     {"source": "openclaw", "name": name}
-                    for name in ("knowledge_remember", "knowledge_grep", "knowledge_lookup", "knowledge_record")
+                    for name in (
+                        "knowledge_remember",
+                        "knowledge_grep",
+                        "knowledge_lookup",
+                        "knowledge_record",
+                        "deep_research",
+                    )
                 ]
             },
             # Code Mode defaults to auto for models whose catalog entry prefers it and ignores `toolSearch.exclude`, which
-            # would hide those Knowledge tools again; the Tavily skills also assume Tool Search plus `exec`.
+            # would hide those tools again; the Tavily skills also assume Tool Search plus `exec`.
             "codeMode": False,
         }
 

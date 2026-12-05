@@ -215,11 +215,15 @@ A fact one user's turn saves is visible to every other user of the same agent. R
 keyword search (SQLite FTS5); no embedding service is involved. Native `web_search` and
 `web_fetch` are denied and disabled: agents use the Tavily skills, which call the engine's
 Tavily proxy, and pass the pages they fetched to `deep_research` as documents.
-`tools.toolSearch.exclude` keeps `knowledge_remember`, `knowledge_grep`, `knowledge_lookup`
-and `knowledge_record` directly visible while Tool Search still defers other schemas: with
-every Knowledge tool deferred, a live turn saved "remember this" to `MEMORY.md`, which
-Knowledge never reads. The guest image's `knowledge-soul.md` gives the matching guidance. The config
-fingerprint prefix is `native-gateway-rpc-v3`; a different fingerprint rewrites the file.
+`tools.toolSearch.exclude` keeps `knowledge_remember`, `knowledge_grep`, `knowledge_lookup`,
+`knowledge_record` and `deep_research` directly visible while Tool Search still defers other
+schemas: with every Knowledge tool deferred, a live turn saved "remember this" to `MEMORY.md`,
+which Knowledge never reads; with `deep_research` deferred, a live turn had to build its nested
+`request` inside `dispatch_action`'s open `args`. All six calls put `budget` inside `sources` (the
+first also put `sources` beside `request`); the last three, sent after `tool_describe` returned the
+full schema, were `args` strings missing the `}` that closes `sources`. The guest image's
+`knowledge-soul.md` and `tavily-soul.md` give the matching guidance. The config fingerprint prefix
+is `native-gateway-rpc-v3`; a different fingerprint rewrites the file.
 
 The `hook:maraclaw` segment is an opaque, preserved transcript namespace, not a
 requirement to use the retired HTTP hook transport. Native `agent` requests pass

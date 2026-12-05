@@ -802,8 +802,9 @@ deepseek). A keyless vllm row (no `VLLM_API_KEY`) does not run in the bundled vl
 
 Generated keys pin three OpenClaw 2026.12.1 defaults. `tools.codeMode` is `false` because Code Mode defaults to
 `auto` for models whose catalog entry prefers it and ignores `tools.toolSearch.exclude`, which would hide
-`knowledge_remember`, `knowledge_grep`, `knowledge_lookup` and `knowledge_record` from the model (knowledge
-saves would regress to `MEMORY.md`, and the Tavily and `deep_research` guidance assumes Tool Search plus `exec`).
+`knowledge_remember`, `knowledge_grep`, `knowledge_lookup`, `knowledge_record` and `deep_research` from the model
+(knowledge saves would regress to `MEMORY.md`, and the Tavily and `deep_research` guidance assumes Tool Search plus
+`exec`).
 Skill Workshop is bundled and on: a skill it learns belongs to the agent, so on a shared agent a skill written from
 one user's private conversation would be loaded by every user. `plugins.entries.skill-workshop.config.autonomous.mode`
 is `"off"` (no background review, and per the plugin docs no cleanup of learned skills) and `skill_workshop` is in
@@ -872,7 +873,7 @@ work started through `exec` is not governed by any of them.
 
 MCP servers added or removed on a running guest (`agent_mcp_sync`, an atomic replace of `openclaw.json`) also
 hot-apply without a restart. OpenClaw freezes each session's tool definitions at its first request, but MCP tools
-sit behind Tool Search (`tools.toolSearch.exclude` names only the four Knowledge tools), so a session that already
+sit behind Tool Search (`tools.toolSearch.exclude` names only non-MCP tools), so a session that already
 had a turn receives the new catalog as an appended `System prompt update.` item and calls the tool through
 `dispatch_action`; a removed server's tool id then answers "Unknown tool id". Every conversation that uses an MCP
 tool starts its own stdio process for the server, so memory use grows with the number of concurrent conversations
