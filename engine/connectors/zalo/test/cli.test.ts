@@ -3,8 +3,10 @@ import { test } from 'node:test';
 import { MAX_FRAME_BYTES } from '../src/protocol.js';
 import { credentials, launch, token } from './support.js';
 
+// A hang guard, not a speed assertion: a cold SDK worker thread can take seconds to start on a loaded CI builder.
+const timeout = 20_000;
 const init = { id: 'init', token, type: 'init', lease_ms: 30_000, credentials: JSON.stringify(credentials) } as const;
-test('actual production entry rejects invalid restore without SDK networking or error disclosure', { timeout: 5000 }, async context => {
+test('actual production entry rejects invalid restore without SDK networking or error disclosure', { timeout }, async context => {
   const p = launch(context, 'production');
   p.write({ ...init, credentials: '{}' });
   const frame = await p.next();
@@ -13,7 +15,7 @@ test('actual production entry rejects invalid restore without SDK networking or 
   assert.equal(frame.token, token);
   assert.deepEqual(await p.exit, [0, null]);
 });
-test('stdout worker isolation, correlated commit and explicit shutdown work over real pipes', { timeout: 5000 }, async context => {
+test('stdout worker isolation, correlated commit and explicit shutdown work over real pipes', { timeout }, async context => {
   const p = launch(context);
   p.write(init);
   const commit = await p.next();
@@ -28,13 +30,14 @@ test('stdout worker isolation, correlated commit and explicit shutdown work over
   assert.deepEqual(await p.exit, [0, null]);
 });
 for (const mode of ['eof', 'lease', 'wrong-token', 'second-init', 'oversize', 'malformed-send', 'signal'] as const) {
-  test(`pipe ${mode} closes and reaps worker while credential acknowledgment is withheld`, { timeout: 5000 }, async context => {
+  test(`pipe ${mode} closes and reaps worker while credential acknowledgment is withheld`, { timeout }, async context => {
     const p = launch(context);
-    p.write({ ...init, lease_ms: mode === 'lease' ? 800 : 30_000 });
+    p.write(init);
     assert.equal((await p.next()).type, 'creds_set');
     switch (mode) {
       case 'eof': p.child.stdin.end(); break;
-      case 'lease': break;
+      // Shorten the lease only after creds_set: one armed at init also times the worker's cold start.
+      case 'lease': p.write({ id: 'short-lease', token, type: 'lease', lease_ms: 800 }); break;
       case 'wrong-token': p.write({ type: 'lease', id: 'wrong', token: 'wrong-token', lease_ms: 30_000 }); break;
       case 'second-init': p.write(init); break;
       case 'oversize': p.child.stdin.write(Buffer.alloc(MAX_FRAME_BYTES + 1, 32)); break;
@@ -48,7 +51,7 @@ for (const mode of ['eof', 'lease', 'wrong-token', 'second-init', 'oversize', 'm
     assert.deepEqual(await p.exit, [0, null]);
   });
 }
-test('independent main-thread deadline reaps an unresponsive SDK worker', { timeout: 6000 }, async context => {
+test('independent main-thread deadline reaps an unresponsive SDK worker', { timeout }, async context => {
   const p = launch(context, 'stuck');
   p.write(init);
   assert.equal((await p.next()).type, 'qr');
@@ -59,7 +62,7 @@ test('independent main-thread deadline reaps an unresponsive SDK worker', { time
   assert.deepEqual(await p.exit, [0, null]);
 });
 for (const ok of [true, false]) {
-  test(`real pipes carry post-ready refresh ACK ${ok} and gate authorized typing and sends`, { timeout: 5000 }, async context => {
+  test(`real pipes carry post-ready refresh ACK ${ok} and gate authorized typing and sends`, { timeout }, async context => {
     const p = launch(context, 'heartbeat');
     p.write({ ...init, lease_ms: 120_000, keepalive_interval_ms: 60_000 });
     const initial = await p.next();
