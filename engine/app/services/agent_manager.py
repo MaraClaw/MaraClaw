@@ -113,7 +113,7 @@ _guest_config_fingerprints: dict[str, str] = {}
 # 2026.12.1 both ship both.
 _DISABLED_BUNDLED_SKILLS = ("control-ui", "create-template")
 # OpenClaw 2026.11.x rejects `gateway.resources`, and a rollback start rewrites the generated config from the state it
-# restored, so the key is written only while the state was last opened by this version or a newer one.
+# restored, so the key is written only for a state that records this version or a newer one.
 _RESOURCES_PROFILE_MIN_STATE_VERSION = (2026, 12, 1)
 
 
@@ -482,7 +482,7 @@ class AgentManager:
             logger.info("[OpenClaw] wrote OAuth profiles for guest {}", agent_dir.name)
 
     def _resources_profile(self, agent_id: uuid.UUID) -> GatewayResourceProfile | None:
-        """The configured gateway resource profile when OpenClaw 2026.12.1 or newer last opened the agent's state."""
+        """The configured gateway resource profile when the agent's state records OpenClaw 2026.12.1 or newer."""
         profile = settings.OPENCLAW_GUEST_RESOURCE_PROFILE
         if profile is None:
             return None

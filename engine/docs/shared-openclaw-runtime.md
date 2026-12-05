@@ -397,6 +397,22 @@ is created, and the engine's own turn (the `sessions.create` RPC above) still op
 model reading `/new` with the deny in place, because the lab used a mock provider. The deny does not govern `exec`
 running the `openclaw` CLI.
 
+Re-run on OpenClaw 2026.12.3 (2026-12-05; same lab shape as above: guest image `arm64-openclaw:2026.12.3` next to a
+2026.12.1 control, the real adapter and a mock provider, one run each). 59 slash-command strings (`/new`, ` /RESET x`,
+`/stop`, `/acp cancel`, `/goal`, `/followup`, `/codex permissions yolo`, `/model`, `/status`, `/help` and `/tools`
+among them) reached the provider as plain text on both images and no gateway command ran; the tool list the model was
+offered was identical on both (20 tools, `sessions_create` absent with the deny in place). With the guard, `/new` kept
+the history (one provider call, the follow-up saw the seed message); an adapter copy without the U+200B guard answered
+"New session started." with no provider call and dropped the history, and `/reset text` dropped it and ran the
+trailing text as a turn, the same on both images. A turn whose provider held 40 s against a 6 s run timeout ended
+terminal `timeout` after 9 to 12 s on both, and the next turn on that session was answered after about 44 s on both. A
+hot reload that changed the provider during a busy turn applied in 1.4 to 1.9 s on both, the busy turn finished `ok`
+and the next turn used the new provider and model. The reload log, filtered to reload, config, plugin, drain, restart
+and defer lines, showed a 677 ms main-thread stall in `plugins.metadata.scan` on 2026.12.3 (the plugin plan is
+recomputed on reload) and a second 617 ms stall profile a second later; on 2026.12.1 it showed none. Not re-run on
+2026.12.3: the socket-loss resume and `in_flight` labs above; the gateway handlers behind `agent`, `agent.wait` and the
+restart resume are byte-identical in the 2026.12.1 and 2026.12.3 packages (hash-normalised chunk comparison).
+
 Socket `chunk` and `done` correlate through `turn_id` (the gateway message UUID).
 `chunk.seq` orders updates, and `replace` replaces the live text. `done.message_id`
 remains the persisted assistant message UUID. The frontend ignores stale sequence

@@ -1,4 +1,4 @@
-"""The OpenClaw version floor: the version that last wrote an agent's state against the image a guest runs on it."""
+"""The OpenClaw version floor: the version an agent's state records against the image a guest runs on it."""
 
 import sqlite3
 from contextlib import closing

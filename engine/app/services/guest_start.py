@@ -98,7 +98,7 @@ def _restart_image(
 
 
 async def _require_state_floor(client: DockerClient, agent: AgentRecord, agent_dir: Path, image: str) -> None:
-    """Refuse to create a guest from an image older than the OpenClaw that last wrote the agent's state.
+    """Refuse to create a guest from an image older than the OpenClaw version the agent's state records.
 
     Only a creation gets here, never the start of an existing container, and only an agent that has state pays for
     the image's version probe, which runs once per image id.

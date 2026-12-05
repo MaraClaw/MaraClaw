@@ -450,7 +450,7 @@ class Settings(BaseSettings):
 
     # Docker (for Agent containers)
     DOCKER_NETWORK: str = "maraclaw_network"
-    MARACLAW_OPENCLAW_IMAGE: str = "arm64-openclaw:2026.12.1"
+    MARACLAW_OPENCLAW_IMAGE: str = "arm64-openclaw:2026.12.3"
     OPENCLAW_GATEWAY_PORT: int = 18789
     OPENCLAW_THINKING_DEFAULT: (
         Literal["off", "minimal", "low", "medium", "high", "xhigh", "adaptive", "max", "ultra"] | None
@@ -458,7 +458,7 @@ class Settings(BaseSettings):
     OPENCLAW_ANTHROPIC_CACHE_RETENTION: Literal["long"] | None = None
     OPENCLAW_BOOTSTRAP_MAX_CHARS: int | None = Field(default=None, gt=0)
     OPENCLAW_BOOTSTRAP_TOTAL_MAX_CHARS: int | None = Field(default=None, gt=0)
-    # Gateway resource profile of guests whose state OpenClaw 2026.12.1 or newer last opened; unset writes no key.
+    # Gateway resource profile of guests whose state records OpenClaw 2026.12.1 or newer; unset writes no key.
     OPENCLAW_GUEST_RESOURCE_PROFILE: Literal["auto", "standard", "lean"] | None = None
     OPENCLAW_AGENT_MAX_PARALLEL_TURNS: int = Field(default=4, ge=1, le=16)
     OPENCLAW_PROCESS_MAX_PARALLEL_TURNS: int = Field(default=16, ge=1, le=256)

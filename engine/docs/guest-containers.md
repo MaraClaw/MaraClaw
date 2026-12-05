@@ -131,7 +131,7 @@ is handled by the form of its reference, the same rule
 
 | Missing reference | Outcome |
 |---|---|
-| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.12.1`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
+| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.12.3`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
 | Namespaced/registry or digest-pinned reference | Pulled once, bounded by `OPENCLAW_GUEST_IMAGE_PULL_TIMEOUT_SECONDS`. A failed or timed-out pull fails the start with `runtime_failed` |
 
 A refusal is logged as a warning with the image reference and its cause. A Docker
@@ -356,11 +356,14 @@ about 0.4 s slower than under `standard`), shared one worker host, and held abou
 memory after the same four turns. The Photon image sets `MALLOC_ARENA_MAX=2`, as OpenClaw's own image does.
 
 The engine writes no `gateway.resources` key by default. `OPENCLAW_GUEST_RESOURCE_PROFILE` (`auto`, `standard` or
-`lean`, unset by default) writes `gateway.resources.profile`, but only for an agent whose state OpenClaw 2026.12.1 or
-newer last opened ([`state_version`](../app/services/openclaw_update_floor.py)). OpenClaw 2026.11.x refuses the key
-(`gateway: Unrecognized key: "resources"`, exit 78, restart loop) and a cutover rollback rewrites the generated config
-for the old image, so an older or unreadable state gets no key. Set `lean` to pin today's behaviour or `standard` to opt
-a fleet out; leave it unset to accept `auto`. The engine does not set `memoryBudgetMiB`.
+`lean`, unset by default) writes `gateway.resources.profile`, but only for an agent whose state records OpenClaw
+2026.12.1 or newer ([`state_version`](../app/services/openclaw_update_floor.py)). A gateway boot on a healthy database
+and the startup migration from schema 40 to 41 left that version alone in the lab
+([the schema floor](openclaw-updates.md#one-way-schema-floor)), so an agent created on 2026.11.x and migrated that way
+still gets no key. OpenClaw 2026.11.x refuses the key (`gateway: Unrecognized key: "resources"`, exit 78, restart
+loop) and a cutover rollback rewrites the generated config for the old image, so an older or unreadable state gets no
+key. Set `lean` to pin today's behaviour or `standard` to opt a fleet out; leave it unset to accept `auto`. The engine
+does not set `memoryBudgetMiB`.
 
 A running guest does not pick the value up. Existing guests receive the key at their next config write, as with the
 other generated keys, but the Gateway then logs `config change requires gateway restart`, waits for in-flight turns,
