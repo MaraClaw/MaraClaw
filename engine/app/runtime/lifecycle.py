@@ -31,6 +31,7 @@ from app.runtime.thread_workers import close_thread_lanes, reopen_thread_workers
 from app.services.channels.outbound_http import shutdown_outbound_client
 from app.services.docker_capacity import shutdown_docker_capacity
 from app.services.document_parser.runtime import shutdown_document_parser
+from app.services.guest_admission import reopen_guest_starts, yield_guest_starts
 from app.services.heartbeat import close_heartbeat_admission, drain_heartbeat_tasks, open_heartbeat_admission
 from app.services.llm.client_cache import shutdown_llm_clients
 from app.services.mcp_client import shutdown_mcp_sessions
@@ -76,6 +77,7 @@ class Runtime:
         open_trigger_admission()
         open_heartbeat_admission()
         open_wake_admission()
+        reopen_guest_starts()
         settings = get_settings()
         restarts = RestartPolicy(
             budget=settings.WORKER_LOOP_RESTART_BUDGET,
@@ -447,6 +449,7 @@ class Runtime:
         close_trigger_admission()
         close_heartbeat_admission()
         close_wake_admission()
+        yield_guest_starts()
 
     async def stop(self) -> None:
         """Run every cleanup step in order within SHUTDOWN_CLEANUP_BUDGET_SECONDS; resources always get their tail."""

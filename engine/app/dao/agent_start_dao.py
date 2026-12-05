@@ -112,6 +112,16 @@ class AgentStartDAO:
         )
         return AgentRecord.from_row(row) if row is not None else None
 
+    async def armed_agent(self, db: DbConnection, agent_id: UUID) -> AgentRecord | None:
+        """The agent of a pending start that may run and has a retry scheduled (not parked); takes no row locks."""
+        row = await db.fetchone(
+            "SELECT a.* FROM agents a JOIN agent_start_operations o ON o.agent_id=a.id "
+            "JOIN agent_start_retry_metadata r ON r.operation_id=o.operation_id "
+            f"WHERE a.id=%(id)s AND r.next_retry_at IS NOT NULL AND {ACTIVE_OPERATION_SQL}",
+            {"id": agent_id},
+        )
+        return AgentRecord.from_row(row) if row is not None else None
+
     async def halt(self, db: DbConnection, operation_id: UUID) -> StartHalt | None:
         """Why the operation may no longer proceed, or None; the read takes no row locks."""
         row = await db.fetchone(

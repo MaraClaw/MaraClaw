@@ -49,7 +49,7 @@ ARG MARACLAW_TORCH_INDEX_URL
 RUN set -eu; set --; \
     if [ -n "${MARACLAW_PIP_INDEX_URL:-}" ]; then set -- "$@" --index-url "$MARACLAW_PIP_INDEX_URL"; fi; \
     if [ -n "${MARACLAW_PIP_TRUSTED_HOST:-}" ]; then set -- "$@" --trusted-host "$MARACLAW_PIP_TRUSTED_HOST"; fi; \
-    pip install --no-cache-dir "$@" uv==0.13.10 && \
+    pip install --no-cache-dir "$@" uv==0.13.13 && \
     uv export --locked --no-dev --no-emit-project --format requirements.txt --output-file /tmp/requirements.txt && \
     uv pip install --system --no-cache --require-hashes "$@" \
         --extra-index-url "${MARACLAW_TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}" \
@@ -100,7 +100,7 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
         fonts-wqy-microhei=0.2.0-beta-4 \
         fonts-wqy-zenhei=0.9.45-8 \
         fonts-noto-cjk=1:20240730+repack1-1 \
-        chromium=156.0.8078.114-1~deb13u1 && \
+        chromium=156.0.8078.129-1~deb13u1 && \
     fc-cache -f && \
     rm -rf /var/lib/apt/lists/*
 

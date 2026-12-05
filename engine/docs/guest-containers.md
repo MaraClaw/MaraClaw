@@ -32,9 +32,26 @@ container layer alone blocks the [workspace disk quota](#workspace-disk-quota) o
 is missing an engine-managed [environment variable](#guest-environment). In those
 cases the engine can recreate it on the same image. These paths require application readiness before publishing `running`:
 two consecutive successful [bootstrap-aware probes](#bootstrap-handshake) within
-a 120-second bound. Conflicting ownership, multiple owned guests or an
-unresumable state fail rather than replacing a guest.
+a 240-second bound. Conflicting ownership, multiple owned guests or an
+unresumable state fail rather than replacing a guest. A guest in Docker state `restarting` is on its
+way back, so it fails as `readiness_failed` and the start retries on its schedule; paused, dead and other states
+park the start (`configuration_failed`, `next_retry_at` null) until an operator acts.
 If none exists, the engine prepares and creates one, then checks readiness.
+`POST /api/agents/{agent_id}/start` waits for none of this. It answers **202** with the `AgentOut` as it was before
+the start (status unchanged, for example `stopped`) once the start operation is committed or joined, and the start
+then runs as a tracked route background task in the same process
+([`run_start_operation`](../app/services/agent_start_reconciler.py), interactive Docker priority). The task takes the
+per-agent lock itself after the request released it, and the shutdown drain stops it first. The 202 body carries no
+operation: clients follow the start state of the [lifecycle](#recorded-lifecycle-state) read
+(`GET /api/agents/{id}/lifecycle`, managers only), which also reports a failure. Measured with the engine as a host
+process (uvicorn 0.55.0) and the 2026.12.1 guest image: the POST answered in 0.026 to 0.039 s and `running` was
+published about 10 s later. `POST .../start-new-container` is asynchronous too: it answers **202** with the
+`AgentOut` as it was once its tracked background task holds the per-agent lock, has passed the refusals and
+has begun, or joined, the start operation. The route waits at most 10 s for that (`HANDSHAKE_WAIT_SECONDS`) and otherwise answers 503
+`guest_start_unavailable`; a task that has not reached the begin step by then begins nothing, and one already
+inside it goes on without the request. The snapshot, the pin clear and the start run in that task, so no request
+waits for readiness and the web clients' 90 s and Caddy's 120 s limits no longer bound any start route; a client
+that gives up earlier does not stop the start, which keeps running on the server.
 
 New and replacement guests bind the existing host agent directory at
 `/home/node/custom-state`, with `OPENCLAW_STATE_DIR` pointing there and
@@ -114,7 +131,7 @@ is handled by the form of its reference, the same rule
 
 | Missing reference | Outcome |
 |---|---|
-| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.11.12`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
+| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.12.3`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
 | Namespaced/registry or digest-pinned reference | Pulled once, bounded by `OPENCLAW_GUEST_IMAGE_PULL_TIMEOUT_SECONDS`. A failed or timed-out pull fails the start with `runtime_failed` |
 
 A refusal is logged as a warning with the image reference and its cause. A Docker
@@ -141,7 +158,7 @@ deadline. Sleeps are capped to that remainder, and even a second successful prob
 or after the deadline is rejected.
 
 Readiness is decided only by the guest's own check: two consecutive successful
-probes inside the 120-second deadline. Docker state can only end the wait early; it
+probes inside the 240-second deadline. Docker state can only end the wait early; it
 never grants readiness. After each failed probe that leaves time before the
 deadline, the engine reads the container's Docker state
 ([readiness loop](../app/services/guest_readiness.py)). That normally
@@ -167,13 +184,30 @@ deletion cleanup, upgrade) gives the guest `GUEST_STOP_TIMEOUT_SECONDS` (30 s,
 [guest identity](../app/services/guest_identity.py)) between SIGTERM and SIGKILL, and
 new guests are created with the same `stop_timeout`, so a daemon shutdown or a manual
 `docker stop` honours it too. The window stays above the image bootstrap's 20 s
-gateway grace: a gateway killed while it holds its ownership lease leaves the lease
-behind, and the next guest on the same state waits 95 s and then refuses to start.
+gateway grace: a gateway killed while it holds its ownership lock leaves the lock
+behind. OpenClaw 2026.12.1 does not refuse the next guest on the same state for it: a
+replacement takes the lock over once the old owner has missed more than 90 s of heartbeat
+renewal, about 95 s in all, and only an old owner that keeps renewing still fails the
+start after about 95 s. The image clears the lock a gateway killed in the same container
+left behind before it starts the next gateway. The image's bootstrap gives the gateway 180 s from
+spawn (`OPENCLAW_BOOTSTRAP_TIMEOUT_SECONDS=180` in the guest image project's `Dockerfile.openclaw`; the
+bootstrap default without the variable is 120 s) and exits 124 when the budget runs out, after which Docker
+restarts the container. The engine's 240 s readiness window stays 60 s above that budget, so one exit-124
+restart still fits. Measured on 2 GiB guests on Docker Desktop (macOS) with OpenClaw 2026.12.1: a replacement
+container that starts right after its old guest was SIGKILLed logs `gateway lease: skipped:foreign-holder`,
+then `waiting for the previous Gateway to stop`, and was ready after 93.1, 93.8 and 96.5 s under the 180 s
+budget (three of three, none exited 124). Under the former 120 s budget the same case was ready after 110,
+115 and 192 s, the last one only after an exit-124 restart (the second start does not wait). Cold starts
+took 14.5 to 16.8 s. Stops took 1 to 10 s, a replacement after a graceful stop was ready in
+35 to 68 s, and a gateway that crashed inside its own container restarted in place and was ready in
+23 to 35 s. `docker kill` does not trigger the restart policy. A start that outlasts the readiness
+window ends as `readiness_failed` (the created guest is stopped and the agent shows an error); the next start
+finds the old heartbeat stale and is quick.
 Guests created before this change keep Docker's 10 s default for stops the engine
 does not send.
 
 Guest start, stop, admission, the image check, readiness, the metrics container
-status and every background Docker sweep (start reconciler, container recovery,
+status and every background Docker sweep (start reconciler,
 deletion and transfer cleanup, orphan sweep, resource-pressure and workspace-quota
 sampling, the admin runtime and tier-change observations) run their Docker CLI calls
 on the guest Docker lane
@@ -182,12 +216,16 @@ threads (default 16) per event loop, apart from the thread pool the rest of the 
 borrows, so a stalled daemon delays only guest Docker work. Each call holds one thread
 until it returns, and readiness holds one only while a probe attempt runs, never
 while it waits for the next attempt. Calls beyond the threads queue, interactive
-work (user start and stop) ahead of background work, and each priority queues at most
+work (user start and stop, the recovery's checks before its 202) ahead of background
+work, and each priority queues at most
 `DOCKER_LANE_QUEUE_LIMIT` calls (default 256). A call arriving at a full queue gets
-`DockerBusyError`: an HTTP route answers 503 with `Retry-After`, a start refused
-this way stays pending and is retried by the start reconciler under the
-`capacity_exceeded` code, a stop refused this way changes nothing and can be retried,
-and a background loop skips that pass. A caller cancelled while queued leaves without
+`DockerBusyError`: an HTTP route that waits for the lane (`/stop`, and the guest and image
+checks `/start-new-container` makes at interactive priority before it answers 202)
+answers 503 with `Retry-After`, a start refused this way stays pending and is retried by
+the start reconciler under the `capacity_exceeded` code (a requested `/start` runs in the
+background and answers no error; a recovery start refused after its 202 is recorded the
+same way), a stop refused this way changes nothing and can be
+retried, and a background loop skips that pass. A caller cancelled while queued leaves without
 running its call. When the waiting start is cancelled, or its operation is stopped while a probe runs (checked
 every 2 seconds during the probe as well as before it), ordinary readiness returns
 at once and kills the probe's CLI, which its lane thread reaps.
@@ -203,12 +241,17 @@ rollback path; a probe timeout alone is not a daemon rollback guarantee.
 ### Bootstrap Handshake
 
 The guest image must provide executable `/usr/local/bin/bootstrap-agent-container.py`
-and, once bootstrap finishes, write `/tmp/maraclaw-bootstrap/AgentBootstrapCompleted.json`:
-`{"version":1,"event":"AgentBootstrapCompleted","boot_id":<Linux boot id>,"pid1_start_ticks":"<field 22 of /proc/1/stat>"}`.
-The event belongs to one guest lifetime, so a stop/start of the same container makes
-the earlier event stale. The helper validates it before acting:
+and, once bootstrap finishes, write `/tmp/maraclaw-bootstrap/AgentBootstrapCompleted.json`, event version 3:
+`{"version":3,"event":"AgentBootstrapCompleted","boot_id":<Linux boot id>,"pid1_start_ticks":"<field 22 of /proc/1/stat>","gateway_port":<port>,"gateway_pid":<pid>,"gateway_start_ticks":"<field 22 of /proc/<gateway_pid>/stat>"}`.
+The event belongs to one guest lifetime and one live gateway run, so a stop/start of the
+same container, or a gateway process that is gone, makes the earlier event stale. A
+version 1 event, or any event without exactly these keys, is refused: the engine and the
+image are a matched pair and the helper has no fallback to the old shape. The helper
+validates the event before acting:
 
-- `check-ready`: current-boot event first, then `/readyz`; exit 0 only if both pass.
+- `check-ready`: current event first (it must name a live gateway run of this guest
+  lifetime), then `/readyz` on the recorded port, which must be answered by that run; exit 0
+  only if both pass.
 - `exec -- <argv>`: current-boot event immediately before `os.exec` of `argv`; the
   action's own exit status is unchanged.
 
@@ -302,6 +345,30 @@ the global settings, therefore reaches a guest at its next stop and resume or at
 replacement. Docker's `unless-stopped` restarts do not pass through the engine, so
 they neither reapply limits nor run admission. Compare the inspected and target limits
 with `expected_limits` and `limits_drift` in the [metrics](#reconciliation-and-safe-observations).
+
+### Gateway Resource Profile
+
+OpenClaw 2026.12.1 sizes its Gateway from the smallest memory limit it can see: `gateway.resources.profile`
+defaults to `auto`, which means `lean` below 8 GiB and `standard` above. Every guest limit above (2, 3 and 5 GiB) is
+below that line, so guests already run the lean profile with a memory budget of 85% of their limit (1740.8, 2611.2 and
+4352.0 MiB). In disposable 2 GiB guests lean started Knowledge storage on first use (the first `knowledge_*` call was
+about 0.4 s slower than under `standard`), shared one worker host, and held about 140 to 200 MiB less total process
+memory after the same four turns. The Photon image sets `MALLOC_ARENA_MAX=2`, as OpenClaw's own image does.
+
+The engine writes no `gateway.resources` key by default. `OPENCLAW_GUEST_RESOURCE_PROFILE` (`auto`, `standard` or
+`lean`, unset by default) writes `gateway.resources.profile`, but only for an agent whose state records OpenClaw
+2026.12.1 or newer ([`state_version`](../app/services/openclaw_update_floor.py)). A gateway boot on a healthy database
+and the startup migration from schema 40 to 41 left that version alone in the lab
+([the schema floor](openclaw-updates.md#one-way-schema-floor)), so an agent created on 2026.11.x and migrated that way
+still gets no key. OpenClaw 2026.11.x refuses the key (`gateway: Unrecognized key: "resources"`, exit 78, restart
+loop) and a cutover rollback rewrites the generated config for the old image, so an older or unreadable state gets no
+key. Set `lean` to pin today's behaviour or `standard` to opt a fleet out; leave it unset to accept `auto`. The engine
+does not set `memoryBudgetMiB`.
+
+A running guest does not pick the value up. Existing guests receive the key at their next config write, as with the
+other generated keys, but the Gateway then logs `config change requires gateway restart`, waits for in-flight turns,
+fails its restart preflight (`gateway restart preparation failed`) and keeps its current profile while staying up. The
+value applies at the next guest start or replacement.
 
 ### Docker CLI And Image Pull Deadlines
 
@@ -423,6 +490,12 @@ and not measured again in that pass.
   reads and keeps the stored sizes (one warning per pass), so a stalled daemon costs a
   pass one 60-second wait, not one per agent. A failed exit for a single container (for
   example one that no longer exists) skips only that agent's read.
+- Exec scratch counts. OpenClaw 2026.12.1 points `TMPDIR`, `TMP` and `TEMP` of agent commands at
+  `workspace/.openclaw/tmp` inside the agent directory, so temp files and caches from commands are measured here, are
+  not mirrored (the dot segment keeps them out of the mirror scope) and are not in state snapshots, and OpenClaw deletes
+  them 24 hours after their newest change (hourly maintenance, no setting). A burst of large temp files can hold an
+  agent over quota for up to about a day. Anything that must survive, such as outbound media, has to be written outside
+  `.openclaw/tmp`.
 - Each result is stored in `agent_workspace_usage` with the tier's limit. The agent is
   over quota while usage is greater than the limit. A tier change applies at the next
   measurement. An agent that no longer has an allowance (a system agent, or one without
@@ -591,26 +664,220 @@ Platform admins read them through the three
 
 New and replacement guests publish their gateway port on host `127.0.0.1`
 only. Inside the Docker network, the gateway retains `bind: lan` and token
-authentication; native turns connect to loopback from inside the owned guest. The generated
-`openclaw.json` declares `gateway.controlUi.allowedOrigins` as exactly
-`http://localhost:18789` and `http://127.0.0.1:18789` (no wildcard), so OpenClaw
-no longer seeds them at startup for the non-loopback bind. The engine rewrites
+authentication; native turns connect to loopback from inside the owned guest. The Control UI is
+off (`gateway.controlUi.enabled: false`): nothing in the platform uses the dashboard, readiness is
+the in-guest `/readyz` and native turns use the Gateway WebSocket. The key hot-applies, so a running
+guest stops serving the dashboard pages (`/` answers 404) without a restart, and the 2026.11.13
+rollback image accepts it. The generated
+`openclaw.json` still declares `gateway.controlUi.allowedOrigins` as exactly
+`http://localhost:18789` and `http://127.0.0.1:18789` (no wildcard): without them OpenClaw
+seeds the same two origins in memory at every startup for the non-loopback bind, with the UI on or
+off, and logs the seeding. The engine rewrites
 `gateway` wholesale on each config write, so extra origins added by hand to a guest's
-`openclaw.json` are not retained. OpenClaw's generic non-loopback warning still
+`openclaw.json`, or a re-enabled UI, are not retained. OpenClaw's generic non-loopback warning still
 appears because it checks the in-container bind address, not authentication,
 origins or Docker's host binding; it is expected. Existing guests retain
 their original published binding until explicitly recreated. Their config gains
-the origins when the engine next rewrites it, such as on the next gated work
-turn or replacement/upgrade; the origins hot-reload without a gateway restart.
+`enabled: false` when the engine next rewrites it, such as on the next gated work
+turn or replacement/upgrade; the key hot-reloads without a gateway restart.
 The seeding notice is absent on the next gateway startup with that config.
 This change does not proactively migrate or restart existing guests.
 
 Config writes retain guest-owned fields, including agent identity and model policy,
 alongside MCP/skill/plugin entries, the plugin slots and custom skill roots. The guest image
-selects the memory plugin (Knowledge) in `plugins.slots`, so the engine writes no `plugins` or `memory`
-keys. Platform model selections, aliases, provider credentials, gateway and tool settings remain
+selects the memory plugin (Knowledge) in `plugins.slots`, so the engine writes no `plugins.slots`, Knowledge
+entry or `memory` keys. Platform model selections, aliases, provider credentials, gateway and tool settings remain
 authoritative; retired managed values, such as the former embedding-backed `memory.search`, are removed
 rather than merged back in.
+
+The generated `openclaw.json` also carries `models.providers` for the primary and fallback
+pool rows ([`resolve_guest_endpoints`](../app/services/guest_providers.py)), so a pool
+row's `base_url` reaches the guest. A subscription row (SuperGrok, ChatGPT) has no pool
+endpoint and contributes no entry of its own, but it can withhold the entry of the id it
+signs in to (below). The URL is trimmed, a trailing `/` is stripped and the provider is
+resolved through the registry aliases before the URL is compared with the registry's
+default URL for that provider. Per provider:
+
+- No entry for anthropic, gemini, ollama, azure and minimax: their OpenClaw plugin speaks
+  another wire protocol than the engine's client, needs a URL shape the row does not carry
+  or authenticates differently, so their `base_url` never reaches the guest.
+- A bundled OpenAI-compatible id (openai, xai, openrouter, vllm, sglang) gets
+  `{"baseUrl": ...}` only, and only when the row's URL differs from the default. A row at
+  the default URL, which is what the admin form prefills, leaves the config byte-identical
+  to before. The id keeps its image's API path (lab, mock provider, model `gpt-6.2-sol`:
+  `/v1/responses` on 2026.12.1, `/v1/chat/completions` on 2026.11.13). While a selected
+  ChatGPT (openai) or Grok (xai) subscription row signs in to the id, and while the guest's
+  state still stores that id's OAuth profile (`openai:default`, `xai:default` in
+  `authProfiles.store`, which survives deselecting the row), the generated config withholds
+  that id's `baseUrl` entry: a keyed row of that id on another URL gets no entry and its key
+  goes to the default endpoint, as before the row's `base_url` was sent. A warning names the
+  provider id. The engine only reads that entry and never writes or deletes it (the credential
+  cleanup of a company transfer deletes `auth-profiles.json`, `credentials/oauth.json` and the
+  agent database's `auth_profile_store` rows, and does not open `state/openclaw.sqlite`), so
+  the entry stays withheld for that guest until the profile leaves its state some other way.
+  The reason: OpenClaw sends an OAuth token to the overridden endpoint of its own provider
+  (OAuth tokens and `baseUrl`, below).
+- Every other provider (deepseek, qwen, zhipu, baidu, kimi, custom, openai-response) gets a
+  full entry: the row's URL (the registry default when the row has none), an explicit `api`
+  (`openai-completions`, `openai-responses` for openai-response), `models[]` from the rows
+  of that provider and `apiKey: "${ENV}"`.
+
+The `apiKey` reference is written only when the row has a key, the variable is in
+`env.vars` and its name matches `[A-Z][A-Z0-9_]*`. A keyless row gets an entry without
+`apiKey` (lab: it loads and runs a turn), and so does a provider string such as `z.ai`.
+The variable is `guest_provider_env_key`: the provider id in upper case plus `_API_KEY` with
+`-` replaced by `_`, and `XAI_API_KEY` for `grok`, `xai`, `x-ai` and `x_ai`. Among the
+registry providers only `grok` and `openai-response` (`OPENAI_RESPONSE_API_KEY`) differ
+from the plain upper-case name, so a keyed openai-response row authenticates (lab, mock
+provider, 2026.12.1 and 2026.11.13: the request to the row's `base_url` carried the row's
+key as bearer). There is one entry per guest key variable, owned by the row whose
+key the guest receives under it, so a key never travels to another row's URL. That row
+is the first usable row of the variable: an xAI key that is not a console key is
+skipped, so the next xAI row supplies the variable and owns the endpoint. A variable
+no row supplies is owned by its first keyed row (else its first row), and that entry
+carries no `apiKey`. Rows of the same variable on another endpoint, or under another
+spelling of the provider id (`openai-response` and `openai_response` share
+`OPENAI_RESPONSE_API_KEY`), are left out and a warning names the provider id (never a
+key).
+`_guest_config_fingerprint` includes the effective endpoints with their key variable names,
+so two `write_guest_config` calls that differ only in `base_url` both write.
+
+OAuth tokens and `baseUrl` (lab, mock provider with sentinel tokens on an `--internal`
+network with a sinkhole for the real hostnames, run on 2026.12.1 and 2026.11.13 with
+identical results; the engine's own renderer and `_sync_guest_oauth`, plus the one-off
+`openclaw doctor --fix` the engine runs before the gateway when it has written OAuth
+profiles). Without an override a subscription token goes to its default host (openai:
+chatgpt.com, api `openai-chatgpt-responses`; xai: api.x.ai). Per provider id:
+
+- xai: OAuth follows `models.providers.xai.baseUrl`. With a hand-added override and no keyed
+  row the Grok token reached the mock. With the engine's own config for a keyed xai row on a
+  proxy beside a Grok row, in either order, the request to the proxy carried the subscription
+  token instead of the key (`auth.order.xai` pins the profile). After the Grok row was
+  deselected, the profile stored in the guest still went to the keyed row's URL.
+- openai: the engine's entry (`baseUrl` only) selects OpenClaw's api-key route, so OpenClaw
+  refuses to use the ChatGPT profile on it before any request (`Explicit auth order for
+  openai has no usable profiles`; no token left the guest, no request reached the mock or the
+  sinkhole). With `api: openai-chatgpt-responses` added to the entry by hand the ChatGPT
+  token reached the mock, and so did the stored profile after the row was deselected. The
+  openai guard is therefore a precaution on the engine's current shape and a measured
+  protection once the entry names the OAuth route.
+- Guard: the generated config withholds the bundled `baseUrl` entry of openai or xai while a
+  selected row signs in to it (ChatGPT to openai, Grok to xai; one mapping feeds the
+  config's `auth` block and this rule) and while the guest still stores that id's OAuth
+  profile (read from `state/openclaw.sqlite` on the guest-config lane and part of the
+  fingerprint; the paid-transfer cleanup runs the same write on its own thread). The
+  keyed same-id row's key then goes to the default endpoint, as before the row's `base_url`
+  was sent. With the guard, the same cells on both images (subscription first, keyed first
+  with the mock accepting and with it answering 429, stale profile after deselection, a
+  ChatGPT row beside a keyed xai proxy) showed zero OAuth tokens at the mock; the keyed-only
+  control still sent its key to the proxy. Also fixed: a ChatGPT row no longer writes its
+  token into `xai:default` (its JWT passed the OAuth-shape check), which had sent the OpenAI
+  token to a keyed xai row's proxy.
+
+Also observed: a mixed ChatGPT plus keyed openai config never authenticates the keyed row
+with its key (`auth.order.openai` pins the profile), with or without a proxy, so the guard
+changes nothing observable for that pairing. Guests that stored an `xai:default` profile
+holding an OpenAI token before this fix keep it. Not verified: the keyed-first xai cell
+with a mock answering 429 to the key never got a 429, because the request carried the Grok
+token instead of the key.
+
+Hot and restart-required changes (lab, 2026.12.1, mock provider): a `base_url` edit written
+through `write_guest_config` reaches the new endpoint on the next turn without restarting
+the guest (`models.providers.<id>.baseUrl` is a hot-reload path; same Gateway `bootId`,
+container not restarted). A key change is not hot: after `env.vars.<NAME>` changed, the
+Gateway logged `config change requires gateway restart (env.vars.<NAME>)` and the next turn
+still used the old key, so a rotated key needs a guest restart. The same holds for the
+`openai-response` variable rename: a guest started before it keeps the old variable and
+sends OpenClaw's placeholder bearer until its next start, although the engine rewrites the
+config at its next write. The resolved key is not persisted under `agents/main/agent` (only
+`openclaw-agent.sqlite` files, no `models.json`, on 2026.12.1 and 2026.11.13); on disk it
+exists only under `env.vars` in `openclaw.json` and `openclaw.json.last-good`.
+
+Proven live on 2026.12.1 against the mock provider: custom (keyed and keyless), deepseek,
+openai-response (keyed), and openai, xai, vllm and sglang (`baseUrl` only; openai and xai also
+on 2026.11.13: the keyed-only control sent the row's key to the mock). Not proven live:
+openrouter with `baseUrl` only, and qwen, zhipu, baidu and kimi (the same entry shape as
+deepseek). A keyless vllm row (no `VLLM_API_KEY`) does not run in the bundled vllm provider
+(turn error, no request); the entry is not the cause.
+
+Generated keys pin three OpenClaw 2026.12.1 defaults. `tools.codeMode` is `false` because Code Mode defaults to
+`auto` for models whose catalog entry prefers it and ignores `tools.toolSearch.exclude`, which would hide
+`knowledge_remember`, `knowledge_grep`, `knowledge_lookup`, `knowledge_record` and `deep_research` from the model
+(knowledge saves would regress to `MEMORY.md`, and the Tavily and `deep_research` guidance assumes Tool Search plus
+`exec`).
+Skill Workshop is bundled and on: a skill it learns belongs to the agent, so on a shared agent a skill written from
+one user's private conversation would be loaded by every user. `plugins.entries.skill-workshop.config.autonomous.mode`
+is `"off"` (no background review, and per the plugin docs no cleanup of learned skills) and `skill_workshop` is in
+`tools.deny`. Both are needed: in a guest lab the background review never ran for the engine's `hook` session keys,
+even in mode `auto`, but mode `off` leaves the model's in-turn `skill_workshop` tool callable (and `/learn` reaches the
+model only as text for that same tool), so the deny entry is what closes it. `enabled: false` would close every path
+but also hides the skills already learned, so it is not used. The generated entry replaces any `skill-workshop`
+entry a guest wrote, and `meta.migrations.skillWorkshopPlugin: true` travels with it because OpenClaw ignores the
+entry without that marker. Skills a guest already learned stay untouched and visible: the engine never deletes or
+hides them. No setting stops an agent with `exec` from writing a `SKILL.md` into the agent's `workshop-skills`
+directory, which every later session of that agent loads.
+
+On a running guest these keys, like `gateway.controlUi.enabled`, hot-apply when the engine replaces
+`openclaw.json`: no gateway restart (lab: same process, `RestartCount` 0). While a turn is in flight OpenClaw
+defers the whole batch (the plugin entry waits for retained work) and applies it by itself once the guest is idle,
+so a busy guest takes the new keys after its turn. The 2026.11.13 rollback image starts with the same generated
+config and passes its config validation.
+
+Four more generated keys bound what an agent can open, schedule or spend in a 2 GiB guest; Swarm is left out on purpose
+(below the list). The whole generated config validates with no warnings on 2026.12.1 and on the 2026.11.13 rollback
+image, and a 2026.11.13 guest started with it and answered a turn (lab). In OpenClaw's reload table `skills` is a
+no-action row and `tools` and `agents.defaults` are hot rows, so none of the four should restart a running gateway;
+that comes from the table: the lab guests started with this config, and none had it applied while running.
+
+- `skills.entries` disables the bundled `control-ui` and `create-template` skills: the dashboard is off and
+  create-template needs a person in the Control UI. Both images ship both, so the catalog drops from 70 to 68 skills.
+  The generated entry wins over a guest entry of the same name.
+- `tools.deny` gains `automations` and `sessions_create`. `automations` is the guest's cron tool on both images: a job an
+  agent creates keeps firing on its own schedule and its result never reaches engine delivery. `sessions_create` opens a
+  persistent visible session: in a real-provider run the user text `/new` made the model call it through
+  `dispatch_action` and open a separate session nobody sees (the gateway's `/new` guard stops the command, not the
+  model's reading). In a lab guest on 2026.12.1 without the entry Tool Search lists the tool and `dispatch_action`
+  created an `agent:main:dashboard:<uuid>` session; with it the tool is not listed, `tool_describe` and
+  `dispatch_action` both answer `Unknown tool id: sessions_create`, and no session is created. The engine opens its own
+  sessions with the `sessions.create` RPC, not this tool, and in the lab its turn still opened its session and
+  finished. Neither entry stops `exec` from running the `openclaw` CLI, and automations created before the pin keep
+  running.
+- `agents.defaults.subagents` is `maxSpawnDepth 1`, `maxChildrenPerAgent 2`, `maxConcurrent 2` and
+  `runTimeoutSeconds 900` (OpenClaw defaults: depth 5, 5 children, 8 running, no timeout; 900 s is the engine's own run
+  budget, a chat turn gets 840 s). In a lab guest a depth-1 child has no `sessions_spawn`, the third spawn in a session is
+  refused naming `maxChildrenPerAgent`, and the timeout applies to a child that sets none (lab: 20 s ended the child with
+  status `timeout`; 900 s itself was not run to expiry). These bounds do not cover Swarm collectors (next
+  paragraph).
+- `skills.limits.maxSkillsPromptChars` is 32000 (OpenClaw default 18000). Full descriptions for the 68 skills need
+  21,000 to 22,500 characters, so at the default the first request carried shortened descriptions (mean 97 characters
+  against 152, marked `compact format (descriptions shortened)`); at 32000 it lists them in full with about 30% spare.
+  The skills block grows from 7,990 to 11,741 characters in every first request on 2026.12.1. A fit to the measured points
+  (not run beyond 68 skills) puts the default at 17-character descriptions after about 30 more skills and the pin at full
+  descriptions until about 100 skills.
+
+Swarm is not pinned. The engine generates no `tools.swarm`, so `sessions_spawn` with `collect: true` works (lab,
+2026.12.1: accepted; with `tools.swarm` set to `false` the same call is refused with `sessions_spawn parameter "collect"
+requires tools.swarm.enabled=true`). Collectors that share a `groupId` follow OpenClaw's own Swarm cap, documented as 32
+running. Collectors without a `groupId` ignore every cap above: each forms a group of its own, so neither the
+per-session child cap nor a Swarm limit binds them. The lab ran eight ungrouped collectors at once on an idle 2 GiB
+guest with the subagent bounds in place and the guest reached 96.0% of its memory limit (96.9% on OpenClaw's defaults)
+with no OOM kill. More than eight, and children with real model contexts instead of the lab's small mock ones, were
+not run. The owner chose to leave Swarm on knowing this, against the engineering recommendation, and the engine adds no
+replacement cap: no engine setting bounds an agent that fans out collectors without a `groupId`.
+
+The engine rewrites `tools`, `agents.defaults.subagents` and that one `skills.limits` key on each config write, so a guest
+value there is dropped (a guest `tools.swarm` at the top level goes with the rest of `tools`; checked with the merge
+function). These are defaults, not a lock: `agents.entries.<id>.subagents` and `agents.entries.<id>.tools.swarm` stay
+guest-owned, so an agent that edits its own config can override them (a per-agent `tools.swarm` survives the merge), and
+work started through `exec` is not governed by any of them.
+
+MCP servers added or removed on a running guest (`agent_mcp_sync`, an atomic replace of `openclaw.json`) also
+hot-apply without a restart. OpenClaw freezes each session's tool definitions at its first request, but MCP tools
+sit behind Tool Search (`tools.toolSearch.exclude` names only non-MCP tools), so a session that already
+had a turn receives the new catalog as an appended `System prompt update.` item and calls the tool through
+`dispatch_action`; a removed server's tool id then answers "Unknown tool id". Every conversation that uses an MCP
+tool starts its own stdio process for the server, so memory use grows with the number of concurrent conversations
+on a 2 GiB guest.
 
 ### Optional latency experiments
 
@@ -655,16 +922,32 @@ attempts. Other Docker errors or exhausted candidates fail the start.
 
 Authenticated callers with agent management access use
 `POST /api/agents/{id}/start` and `POST /api/agents/{id}/stop` through
-[lifecycle orchestration](../app/services/agent_lifecycle.py):
+[lifecycle orchestration](../app/services/agent_lifecycle.py). `/start` answers 202 once the
+start is accepted (see [Ownership And Replacement](#ownership-and-replacement)), so it
+refuses only what needs no Docker work and records every later failure on the start
+operation instead of answering it. The recovery endpoint
+[`/start-new-container`](#lost-guest-recovery) refuses synchronously only what its task finds before it
+begins the start operation (the refusals below and the inspection row) and, like `/start`, records every
+later failure on the operation instead of answering it:
 
 | Failure | HTTP outcome and retained state |
 |---|---|
-| Setup incomplete | 409 `guest_setup_incomplete`; no start |
+| No manage access | 403; no start (`/start`, `/start-new-container`, `/stop`) |
+| Setup incomplete | 409 with detail "Agent setup is incomplete" from the route, or 409 `guest_setup_incomplete` when the check under the lock finds it; no start |
 | Current agent/creator/tenant is ineligible | 409 `guest_start_ineligible`; no new start operation |
-| Stop pressed while the start runs (or a later start replaced its operation) | 409 `guest_start_cancelled`; a candidate it created is stopped; no failure code, no retry |
-| Agent stops qualifying mid-start (expiry, disable, transfer) | 409 `guest_start_ineligible`; the operation is cancelled and a candidate it created is stopped; no failure code, no retry |
-| Preparation, ownership or readiness refusal | 502 `guest_start_failed`; no automatic replacement of an existing guest; committed start intent remains recoverable |
-| Start cannot publish its result while its operation is still active | 502 `guest_start_failed`; worker recovery resolves pending intent against current eligibility |
+| OpenClaw update in progress | 409 `openclaw_update_in_progress`; no start |
+| Second `/start` while a start holds the lock | Its 1 s lock wait times out: 202 with the same pending operation when that operation has `next_retry_at` set, else 409 `agent_workspace_busy` (a parked operation, or another lock holder such as a stop) |
+| Preparation, admission, ownership, readiness or publication failure of `/start` | No HTTP outcome, the 202 is already sent: recorded on the operation as `last_failure_code`, with the same retry schedule and parking as a reconciler start (the route task and the reconciler share one exception ladder, `run_start_operation`) |
+| Stop pressed while a `/start` runs | The stop's cancel commits, then it answers 409 `agent_workspace_busy` while the start holds the lock; the start ends at its next checkpoint (cancelled, candidate stopped, `cleanup_complete`) with no failure code and no retry |
+| Stop pressed while a `/start-new-container` task runs | As for `/start`: the stop's cancel commits, then it answers 409 `agent_workspace_busy` while the task holds the lock; the task ends at its next checkpoint with no failure code and no retry. Before the pin clear it drops the snapshot it took, if any, and leaves the pin; after the pin clear it rolls back: removes the writer, restores the snapshot, re-pins (committed), then drops the discarded state |
+| Agent stops qualifying mid-start (expiry, disable, transfer) | Neither start route has an HTTP outcome (both answered 202); the operation is cancelled and a candidate it created is stopped; no failure code, no retry; a recovery that had cleared the pin rolls back as for a stop |
+| `/start-new-container`: guest or image inspection, or ownership refusal, before the answer | 502 `guest_start_failed`; nothing begun, no snapshot, the pin untouched |
+| `/start-new-container`: preparation, admission, ownership, readiness or publication failure of the start itself | No HTTP outcome, the 202 is already sent: recorded as `last_failure_code` like a `/start` failure, with the same retry schedule and parking. The recovery goes forward only: the guest, the cleared pin and the snapshot stay and nothing is restored or re-pinned; the next click (guest present, no pin, snapshot present) is a plain start on the same operation, and a published start drops the snapshot |
+| `/start-new-container`: start cannot publish its result while its operation is still active | No HTTP outcome: `publication_failed` is recorded and the reconciler retries on its schedule and resolves the pending intent against current eligibility |
+| Engine drains during a `/start-new-container` task | No HTTP outcome; no attempt is spent (one already reserved is refunded) and nothing is restored. After the pin clear the guest, the cleared pin and the snapshot stay and the next process's reconciler resumes the start; before it the original pin stays, with the snapshot if it was already taken, and the operation waits for the next click, because the reconciler's plain start meets the stale pin |
+| `/start-new-container` the drain could not schedule, or whose task did not begin the operation within 10 s | 503 `guest_start_unavailable` (it replaces `guest_start_deferred`, which no longer exists); a task that had not reached the begin step begins nothing, and one already inside it goes on without the request |
+| `/start-new-container`: the snapshot cannot be taken after the answer (no space, directory not measurable in time) | Recorded as `configuration_failed`, so the operation parks (`next_retry_at` null); the pin is untouched and the staging directory is removed |
+| `/start-new-container` pressed while its task holds the lock | 202 with the same pending operation when it has `next_retry_at` set (no second execution), else 409 `agent_workspace_busy` |
 | Manager stop returns `False` | 502 `guest_stop_failed`; `stopped` intent is persisted with the reference retained for the existing worker retry |
 
 Start intent is committed independently in `agent_start_operations` before Docker
@@ -692,7 +975,7 @@ records `idle` also commits start intent through the same eligibility check as a
 explicit start, and the reconciler starts the guest on its next pass without any
 request. That intent has the same retry schedule, failure codes, Stop cancellation
 and explicit-Start retry as any other. A failed setup gets no intent, and Start
-keeps refusing it with `guest_setup_incomplete` until a setup retry succeeds,
+keeps refusing it with 409 (detail "Agent setup is incomplete") until a setup retry succeeds,
 which then queues the start as above. An agent stopped during setup or that
 already has a container keeps its status and needs a manual Start. An ineligible
 agent (expired, inactive creator, identity or company, tenant mismatch, pending
@@ -719,6 +1002,59 @@ defers intent by ten seconds without incrementing attempts or calling Docker;
 the scan can continue with other agents. Lock contention also defers work without
 an attempt. Other retryable failures retain the reserved schedule.
 
+At shutdown (`Runtime.begin_drain`, run when SIGTERM starts the lifespan shutdown) a start
+that has not published yields instead of failing, and no new `last_failure_code` exists for
+it. `guest_admission.yield_guest_starts` sets a flag: the next start checkpoint, a readiness
+poll included, raises a yield (a stop or ineligibility found at the same checkpoint wins),
+and a failure the start would record after the flag is set becomes a yield too, so nothing
+is recorded whatever ended the start (a readiness poll, closed Docker capacity). The yield
+refunds the attempt (`attempts` less one, never below zero), sets `next_retry_at` to now and
+leaves the guest as it is; the log says `Pending guest start for agent <id> yielded to the
+next process`. The next process resumes the operation on its first reconciler pass and adopts
+the running guest. A requested `/start` or `/start-new-container` is a route background task that the shutdown drains
+first (the recovery's task yields at its next checkpoint like a start's). A `/start-new-container`
+the shutdown refused to schedule answers 503 `guest_start_unavailable`; `guest_start_deferred` no
+longer exists. `Runtime.start` reopens the
+flag. The engine container's stop timeout (115 s by default) is unchanged, and
+`start-from-docker.sh` stops a previous engine container with `docker stop -t` of that same value
+before it removes it, so a redeploy delivers SIGTERM and the yield can run. Measured with the
+engine as a host process (uvicorn 0.55.0, HTTP grace 30 s, cleanup budget 75 s) and the
+2026.12.1 guest image: the process exited 0.9 s (guest paused to hold readiness open) and 2.0
+s after SIGTERM with the operation pending, its attempt refunded and no failure code, and the
+next process published `running` about 3 to 8 s after its boot on the same container without a
+request. Without the yield, with the guest paused past the grace, the held request was
+cancelled after 30 s, the process exited 30.2 s after SIGTERM and the start was abandoned with
+its attempt consumed and no failure recorded. SIGKILL bypasses the yield (for example
+`docker rm -f`; `start-from-docker.sh` stops the previous engine container with `docker stop -t`
+first, while the web launchers still use `rm -f` alone): the attempt stays consumed, and the next
+process waits for the reserved backoff (10 s after a first attempt) and adopts the same guest
+(host process killed with SIGKILL, same image, one guest left). Measured with throwaway containers
+from the engine image on Docker Desktop for macOS (`tini -s`, `entrypoint.sh`, `gosu`, `bash -c`,
+`PROCESS_ROLE=worker`, a START_COMMAND that traps TERM): the launcher's block
+(`docker stop -t 115`, then `rm -f`), extracted from the script, reached the point of the new
+`docker run` in 5 of 5 runs for a plain container and 5 of 5 for a `--rm` container, each
+throwaway container exited 0 after writing its trap file, and a plain `rm -f` gave 137 and no
+file. Not measured: the launcher run as a whole, the uvicorn drain inside the engine image, the
+115 s window and the escalation to SIGKILL, a START_COMMAND that forks a nested bash, and the wait
+for a `--rm` container that is still being removed (`ENGINE_REMOVAL_WAIT_SECONDS`), which did not
+trigger in 15 live runs and is covered by fake-docker tests only. A graceful SIGTERM exit reports
+signal 15 (143 as a container exit code) because uvicorn re-raises the captured signal; it is not
+a crash. Engine logs need `PYTHONUNBUFFERED=1` (the image sets it): a process started without it
+loses its buffered log on any signal exit.
+
+`/start-new-container` was measured the same way, with a 1.25 GiB agent directory whose snapshot copy takes
+18.5 s. SIGTERM while the recovery's start waits for readiness (guest paused) exits 2.05 s after the signal
+with the operation pending, its attempt refunded, the pin cleared and the snapshot kept; the next process
+resumes it. SIGTERM late in the copy (at 90 % of it) exits after 1.8 s: the copy finishes inside the drain
+and the start yields at the checkpoint after it, leaving the committed snapshot, the original pin and a
+pending operation that was never reserved. SIGTERM early in the copy (about 2 s in) exits after 10.9 s: the
+copy runs in a thread that cannot be interrupted, the background-task drain gives up on it after 6 s
+(`Background task drain timed out; cancelling 1 owned tasks`) and the shutdown abandons the task at its
+deadline, about 11 s after the signal; only the partial `.tmp` staging remains, with the original pin and a
+pending operation that was never reserved, and the next recovery's leftover drop removes the staging. A
+SIGKILL at the points measured leaves the states of the crash-point table under
+[lost-guest recovery](#lost-guest-recovery).
+
 Stop cancels start intent and commits its runtime outcome inside the per-agent
 flock before returning a manager-result failure. A 502 does not roll back that
 durable stop intent. See [Stopping A Start In Progress](#stopping-a-start-in-progress)
@@ -730,11 +1066,16 @@ the bounded readiness check passed, not that the application will stay healthy.
 ### Stopping A Start In Progress
 
 A start holds the per-agent flock for its whole run, and cancelling its task does not
-stop it (start sections drain on cancellation, and reconciler starts run in the
-worker process). So [Stop](../app/services/agent_lifecycle.py) first runs its
+stop it (start sections drain on cancellation; a requested `/start` runs as a route
+background task and a reconciler start in the worker process). So
+[Stop](../app/services/agent_lifecycle.py) first runs its
 refusal checks (an active OpenClaw upgrade, pending company-transfer cleanup), then
 commits the cancel to `agent_start_operations` **before** waiting for the flock, and
-cancels again once it holds it. A refused stop cancels nothing.
+cancels again once it holds it. A refused stop cancels nothing. While the start still holds
+the flock, the stop's own wait for it times out after one second and answers 409
+`agent_workspace_busy`; the committed cancel still ends the start at its next checkpoint, so
+a client that gets that answer reads the lifecycle start state (`cancelled`) to tell it from
+a refusal.
 
 The start notices at its next checkpoint, a read-only
 [probe](../app/services/agent_start_store.py) of the same condition publication
@@ -754,14 +1095,14 @@ eligibility) taken without row locks:
 A probe that cannot read the database logs a warning and lets the start go on to its
 next checkpoint; publication still checks the operation under its row lock.
 
-A cancelled or replaced operation ends the start with 409 `guest_start_cancelled`; an
-agent that stopped qualifying (expiry, deactivation, transfer) ends it with 409
-`guest_start_ineligible`. The same mapping applies when publication is refused for
-either reason. No container is created after the stop is seen. A candidate the start
-created is stopped, and cancelled-start cleanup stops only the exactly owned
-candidate. Nothing is recorded as a failure and nothing is retried; the reconciler
-logs the outcome at info level. Start-new-container passes the code through and
-restores its image pin and snapshot as for any failed start. The stop then takes the
+A cancelled or replaced operation ends the start, and so does an agent that stopped
+qualifying (expiry, deactivation, transfer), also when publication is refused for either
+reason. A requested `/start` or `/start-new-container` already answered 202, so it ends silently. A recovery that had
+cleared the pin then removes its writer, restores the snapshot, re-pins and drops the discarded state; one
+that had not drops its own snapshot and leaves the pin. No container is created after
+the stop is seen. A candidate the start created is stopped, and cancelled-start cleanup
+stops only the exactly owned candidate. Nothing is recorded as a failure and nothing is
+retried; `run_start_operation` logs the outcome at info level. The stop then takes the
 flock and stops the guest as usual.
 
 These steps are not preemptible, so a stop waits for the one in progress: an image
@@ -1127,12 +1468,22 @@ a loss cleared by a published start and later detected again, alerts again.
 ([service](../app/services/agent_container_recovery.py)) has the same
 authorization as `/start` (`manage`, else 403; incomplete setup 409) and runs in
 the same exclusive per-agent section, so the start reconciler defers. It refuses
-with 409 `guest_container_present` while any owned guest exists (use Start) and
+with 409 `guest_container_present` while an owned guest exists that is not what a recovery that failed
+forward leaves behind (below; otherwise use Start) and
 409 `guest_image_unavailable` when neither a usable pin nor the configured image
-is present. An inspection or snapshot failure is 502 `guest_start_failed`.
-Otherwise it takes over the pending start operation exactly like `/start` and
-returns the same `AgentOut` or failure codes. Without Docker it follows `/start`'s
-`idle` path.
+is present. An inspection or ownership failure is 502 `guest_start_failed`; the other refusals are 409
+`guest_setup_incomplete`, `guest_start_ineligible` and `openclaw_update_in_progress`, and all of them
+answer before anything is begun.
+Otherwise it begins, or joins, the start operation like `/start` and answers **202** with the
+`AgentOut` as it was before the start. A tracked background task that holds the per-agent lock the whole
+time runs the rest (snapshot and pin clear when the pin is stale, then the start). Its failures are
+recorded on the operation (`lifecycle.start.last_failure_code`), never answered; see the
+[failure table](#ports-and-durable-failures). A guest that is present with no pin and a complete
+recovery snapshot, which an earlier recovery that failed forward leaves behind, makes the click a plain
+start (no snapshot, no pin change, never a rollback); any other present guest is still 409
+`guest_container_present`. Pressed while the task holds the lock, it answers 202 for a scheduled pending
+start (no second execution) and 409 `agent_workspace_busy` otherwise. Without Docker it follows
+`/start`'s `idle` path.
 
 **What carries over:** everything durable lives in the host agent directory
 mounted at `/home/node/custom-state`: OpenClaw transcripts (the session key comes
@@ -1140,18 +1491,29 @@ from the Postgres reply binding), `openclaw.json` MCP servers, `state/openclaw.s
 (cron jobs, MCP OAuth, skill uploads, plugin state), `skills/`, `plugin-skills/`
 and gogcli credentials. The new container is created with the usual rehydration,
 so history, MCP, skills and cron jobs survive; only container-layer caches are
-lost. No history is injected.
+lost. No history is injected. A lab check from OpenClaw 2026.11.13 to 2026.12.1 kept
+every automation the agent had created (every-job and one-shot) firing after the swap
+with no doctor or edit step; the state databases migrated in place at the first start. A run that was
+executing when the old gateway died is recorded as an error ("job interrupted by
+gateway restart") and not retried.
 
 **Snapshot:** when the agent is pinned to a vanished image and the configured
-image differs, the new guest may migrate state one way. The endpoint first commits
+image differs, the new guest may migrate state one way. Its task first commits
 a copy of the agent directory under `_upgrade_snapshots/<id>` (a fixed id per agent,
 distinct from upgrade run ids), clears the pin with a compare-and-set and starts on
-the configured image. Success drops the snapshot. Failure removes owned guests the
-attempt left, restores the snapshot and re-pins the old image only if the pin is
-still empty. If that removal fails, the snapshot is kept rather than restored under
-a live guest, and the next published start drops it. A host disk short of its
+the configured image. A published start drops the snapshot (`guest_published`; the recovery adds
+no second cleanup). The recovery is forward-only: a recorded failure, a yield to shutdown or a
+cancellation leaves the guest, the pin and the snapshot as they are at that moment, and the operation
+retries from there. Only a Stop (or the agent ceasing to qualify) that the task sees after it cleared the
+pin rolls back: it removes the writer, restores the snapshot, re-pins the old image (committed) only if
+the pin is still empty, then drops the discarded state, in that order, and it stops at the first step that
+fails (the snapshot is kept and the pin stays empty, since restoring under a live guest would split its
+state). A Stop seen before the pin clear drops the attempt's own snapshot and leaves the pin. Limits: the
+original pin lives only in the task, so a process that dies between the pin clear and the publication
+cannot put it back, and a later Stop is not a guaranteed rollback. A host disk short of its
 [headroom](agent-state-snapshots.md#host-disk-headroom) fails the snapshot before anything
-is written: the endpoint answers 502 `guest_start_failed` and the pin stays.
+is written: after the 202 that is recorded as `configuration_failed`, the operation parks and the pin
+stays.
 
 **Running observation:** native dispatch clears only a `container_stopped` loss
 when the owned guest is observed running. The delete checks the reason in the
@@ -1165,3 +1527,37 @@ Other processes keep their own backoff (up to 30 s) and catch up through the
 one-second dispatch reconciler, about 31 s in the worst case. OpenClaw cron runs
 that fell due while the guest was gone are not replayed by the engine; the jobs
 themselves persist, and any catch-up is up to OpenClaw's own scheduler.
+
+**Measured recovery:** with the engine as a host process and a 1.25 GiB agent directory (80,000 files), the
+snapshot copy takes 18.5 s inside the task (9.5 s as a bare directory copy), the start that follows takes 24 s
+to publication, and a click publishes a running guest on the configured image about 42 s later.
+`POST .../start-new-container` answers 202 in 0.05 to 0.15 s throughout: its task holds the per-agent lock,
+passes the refusals and begins or joins the start operation, and the request waits for nothing after that.
+`GET .../lifecycle` shows `start.state` `pending` from the first poll after the answer until the publish, then
+`succeeded`; at that point the pin is NULL, the loss is cleared and the snapshot is dropped. A Stop pressed
+during the copy answers 409 `agent_workspace_busy` after its 1 s lock wait with the operation already
+cancelled; the task ends at its next checkpoint after the copy, drops its own snapshot, leaves the original pin
+and starts nothing.
+
+**Crash points:** a process killed at one of the points below leaves the state shown. Every row keeps the rule
+that whenever the pin is NULL and the recovery is unpublished, the pre-recovery state is in the committed
+snapshot or in the agent directory.
+
+| The process dies | Pin | Snapshot | Agent directory | Operation | What happens next |
+|---|---|---|---|---|---|
+| Before the operation is begun | original (stale) | none | untouched | none | A click starts afresh |
+| After begin, before the snapshot | original | none | untouched | pending, due, 0 attempts | The reconciler's plain start fails with `runtime_failed` against the stale pin and keeps failing; a click joins the same operation and takes the unpin path |
+| During the copy | original | only the `.tmp` staging | untouched | pending | A click removes the staging, takes a fresh snapshot and recovers |
+| After the snapshot, before the pin clear | original | complete | untouched | pending | A click drops that snapshot, takes a fresh one and recovers; the reconciler's plain start fails as in the second row |
+| After the pin clear, before or while the guest is created | NULL | complete | the pre-recovery state (the candidate writes to it once it runs) | pending, 0 attempts (1 once the guest is created) | The next process's reconciler starts on the configured image, publishes, clears the loss and drops the snapshot |
+| Rollback killed after the writer removal | NULL | complete | the candidate's state | cancelled | A plain Start publishes forward on the configured image and the publish drops the snapshot |
+| Rollback killed after the restore, before the re-pin | NULL | none | the restored pre-recovery state | cancelled | A plain Start uses the configured image; the publish removes the `<agent>.rollback-<run8>` directory that holds the candidate's state |
+| Rollback killed after the re-pin, before the final drop | original | none | the restored pre-recovery state | cancelled | The next recovery's leftover drop removes the discard directory |
+| After the publish, before its cleanup | NULL | complete | the running state | succeeded | The loss record and the snapshot stay while the agent runs; a click takes the plain-retry path (202, no snapshot, no pin change) and removes both |
+
+A yield (SIGTERM) before the pin clear leaves the same state as a kill at that point, with the operation never
+reserved, so a first yield costs no attempt. A rollback that finds no committed snapshot to restore re-pins
+nothing and drops nothing: the pin stays NULL, the agent directory keeps the candidate's state and the
+operation is cancelled, so the next Start goes forward on the configured image. Until a click joins the
+operation again, the lifecycle shows a pending start whose last failure is `runtime_failed` whenever the
+reconciler has tried it against the stale pin.

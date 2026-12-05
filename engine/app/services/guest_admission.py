@@ -55,11 +55,49 @@ class GuestStartStoppedError(RuntimeError):
         return f"Guest start {self.reason}"
 
 
+class GuestStartYieldedError(RuntimeError):
+    """Shutdown began before the start published: it ends with its guest as it is, for the next process to resume.
+
+    Nothing failed and nothing was stopped, so it is not a ``GuestStartStoppedError``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("Guest start yielded to the next process")
+
+
+# Set while the process drains: an unpublished start yields at its next checkpoint instead of failing.
+_yielding = False
+
+
+def yield_guest_starts() -> None:
+    """Shutdown began: unpublished starts yield at their next checkpoint and record no failure."""
+    global _yielding
+    _yielding = True
+
+
+def reopen_guest_starts() -> None:
+    """A new lifespan: starts run to their end again."""
+    global _yielding
+    _yielding = False
+
+
+def guest_starts_yielding() -> bool:
+    return _yielding
+
+
+async def start_halt(operation_id: UUID) -> StartHalt | None:
+    """Why the durable start may not proceed; once shutdown began, raise so it yields with its guest untouched."""
+    reason = await start_store.halted(operation_id)
+    if reason is None and _yielding:
+        raise GuestStartYieldedError
+    return reason
+
+
 async def assert_start_active(operation_id: UUID | None) -> None:
     """Start checkpoint: raise once the durable operation may no longer proceed. Untracked starts always proceed."""
     if operation_id is None:
         return
-    reason = await start_store.halted(operation_id)
+    reason = await start_halt(operation_id)
     if reason is not None:
         raise GuestStartStoppedError(reason)
 

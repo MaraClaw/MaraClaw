@@ -1,4 +1,4 @@
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -13,9 +13,11 @@ from app.services import openclaw_channel_media
 from app.services.agent_manager import agent_manager
 from app.services.channels import channel_media as media
 from app.services.openclaw_transcript import ReplyMediaError
+from app.services.openclaw_turns import runtime_session_key
 from app.services.storage_runtime import facade
 from app.services.storage_runtime.base import StorageLinkRefusedError
 from app.services.storage_runtime.local import LocalStorageBackend
+from test_openclaw_delayed_replies import append, transcript
 
 
 @pytest.fixture
@@ -178,3 +180,19 @@ async def test_channel_input_attaches_event_files_for_every_conversation(monkeyp
         "/home/node/custom-state/workspace/inbound/report.pdf"
     )
     assert instruction == ""
+
+
+async def test_a_locked_guest_database_leaves_the_rpc_text_as_the_reply(local_media):
+    agent, root, _ = local_media
+    message = GatewayMessageRecord(id=uuid4(), agent_id=agent.id, content="make a file")
+    marker = "MEDIA:/home/node/custom-state/workspace/result.pdf"
+    with closing(transcript(root / "agents/main/agent/openclaw-agent.sqlite")) as guest:
+        _ = guest.execute("INSERT INTO session_windows VALUES ('physical', ?)", (runtime_session_key(message),))
+        append(guest, "physical", 1, run=str(message.id), text=marker)
+        assert await openclaw_channel_media.native_completion_result(agent, message, "Done.") == marker
+
+        # The guest holds exclusive custody of its database, as it does while it starts, stops or migrates.
+        _ = guest.execute("PRAGMA locking_mode=EXCLUSIVE")
+        _ = guest.execute("BEGIN EXCLUSIVE")
+        _ = guest.execute("SELECT count(*) FROM transcript_events").fetchall()
+        assert await openclaw_channel_media.native_completion_result(agent, message, "Done.") == "Done."

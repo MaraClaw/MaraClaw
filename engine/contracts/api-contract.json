@@ -3958,6 +3958,7 @@
         "properties": {
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "title": "File",
             "type": "string"
           },
@@ -3977,6 +3978,7 @@
         "properties": {
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "title": "File",
             "type": "string"
           }
@@ -3991,6 +3993,7 @@
         "properties": {
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "title": "File",
             "type": "string"
           }
@@ -4010,6 +4013,7 @@
           },
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "title": "File",
             "type": "string"
           }
@@ -4024,6 +4028,7 @@
         "properties": {
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "title": "File",
             "type": "string"
           }
@@ -4038,6 +4043,7 @@
         "properties": {
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "title": "File",
             "type": "string"
           }
@@ -21741,7 +21747,7 @@
   },
   "info": {
     "title": "MaraClaw",
-    "version": "1.1.30"
+    "version": "1.1.32"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -32325,7 +32331,7 @@
     },
     "/api/agents/{agent_id}/start": {
       "post": {
-        "description": "Start an agent's container.",
+        "description": "Accept an agent start; the guest starts in the background and the lifecycle start state reports it.",
         "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f7374617274",
         "parameters": [
           {
@@ -32340,7 +32346,7 @@
           }
         ],
         "responses": {
-          "200": {
+          "202": {
             "content": {
               "application/json": {
                 "schema": {
@@ -32374,7 +32380,7 @@
     },
     "/api/agents/{agent_id}/start-new-container": {
       "post": {
-        "description": "Start a new guest container for an agent whose guest container or pinned image is gone.",
+        "description": "Accept a new guest container for an agent whose guest or pinned image is gone; it starts in the background.",
         "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f73746172742d6e65772d636f6e7461696e6572",
         "parameters": [
           {
@@ -32389,7 +32395,7 @@
           }
         ],
         "responses": {
-          "200": {
+          "202": {
             "content": {
               "application/json": {
                 "schema": {

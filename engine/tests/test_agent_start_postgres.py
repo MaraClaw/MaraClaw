@@ -6,6 +6,7 @@ from importlib import import_module
 import pytest
 
 import test_openclaw_update_postgres as postgres_fixtures
+from app.api import background_tasks
 from app.dao.agent_dao import agent_dao
 from app.dao.agent_start_dao import START_OPERATIONS_DDL, agent_start_dao
 from app.db.session import connection_ctx
@@ -294,13 +295,21 @@ async def test_real_start_surface_repeated_start_resumes_without_replacement(sta
     _operation, original = await pending_start(start_db)
     docker, probes = guest_surface
     docker.add(replace(original, container_id="same-id"), status="exited")
-    # When the service receives consecutive ordinary Starts.
+    # When the service accepts consecutive ordinary Starts, each running to its end in the background.
+    background_tasks.start_background_tasks()
     first = await start_agent_guest(original.id)
+    await background_tasks.drain_background_tasks(grace_seconds=5)
+    background_tasks.start_background_tasks()
     second = await start_agent_guest(original.id)
-    # Then both responses identify the same ready guest and no replacement occurs.
+    await background_tasks.drain_background_tasks(grace_seconds=5)
+    background_tasks.start_background_tasks()
+    # Then both were accepted, both published the same ready guest and no replacement occurs.
     assert isinstance(first, LifecycleSuccess)
     assert isinstance(second, LifecycleSuccess)
-    assert first.agent.container_id == second.agent.container_id == "same-id"
+    assert await start_db.fetchone("SELECT status,container_id FROM agents WHERE id=%(id)s", {"id": original.id}) == {
+        "status": "running",
+        "container_id": "same-id",
+    }
     assert probes == ["same-id"] * 4
     assert docker.runs == docker.removed == []
 

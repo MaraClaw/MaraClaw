@@ -17,6 +17,7 @@ from pywhales.exceptions import NoSuchContainer
 
 from app.config import Settings, get_settings
 from app.core.domain.agents import AgentStatus
+from app.core.json_types import JsonObject
 from app.dao.agent_mcp_dao import agent_mcp_server_dao
 from app.records.agent import AgentRecord
 from app.records.llm import LLMModelRecord
@@ -110,6 +111,9 @@ class GuestSettings:
         return getattr(self.wrapped_settings, name)
 
 
+SKILL_WORKSHOP_PINNED: JsonObject = {"config": {"autonomous": {"mode": "off"}}}
+
+
 def test_generate_openclaw_config_leaves_the_memory_plugin_to_the_guest_image(monkeypatch, tmp_path):
     # Given
     settings = GuestSettings(agent_manager_module.settings, storage_root=str(tmp_path))
@@ -122,7 +126,8 @@ def test_generate_openclaw_config_leaves_the_memory_plugin_to_the_guest_image(mo
 
     # Then
     assert "memory" not in config
-    assert "plugins" not in config
+    assert config["plugins"] == {"entries": {"skill-workshop": SKILL_WORKSHOP_PINNED}}
+    assert config["meta"] == {"migrations": {"skillWorkshopPlugin": True}}
     assert "memorySearch" not in config["agents"]["defaults"]
 
 
@@ -138,7 +143,7 @@ def test_generate_openclaw_config_confines_session_tools_to_the_current_conversa
 
     # Then
     assert config["tools"] == {
-        "deny": ["web_search", "web_fetch"],
+        "deny": ["web_search", "web_fetch", "skill_workshop", "automations", "sessions_create"],
         "web": {"search": {"enabled": False}, "fetch": {"enabled": False}},
         "sessions": {"visibility": "self"},
         "toolSearch": {
@@ -147,12 +152,14 @@ def test_generate_openclaw_config_confines_session_tools_to_the_current_conversa
                 {"source": "openclaw", "name": "knowledge_grep"},
                 {"source": "openclaw", "name": "knowledge_lookup"},
                 {"source": "openclaw", "name": "knowledge_record"},
+                {"source": "openclaw", "name": "deep_research"},
             ]
         },
+        "codeMode": False,
     }
 
 
-CONTROL_UI_ORIGINS = ["http://localhost:18789", "http://127.0.0.1:18789"]
+CONTROL_UI = {"enabled": False, "allowedOrigins": ["http://localhost:18789", "http://127.0.0.1:18789"]}
 
 
 def test_generate_openclaw_config_seeds_exact_control_ui_origins_and_keeps_token(monkeypatch, tmp_path):
@@ -174,7 +181,7 @@ def test_generate_openclaw_config_seeds_exact_control_ui_origins_and_keeps_token
         "bind": "lan",
         "port": 18789,
         "auth": {"mode": "token", "token": "persisted-gateway-token"},
-        "controlUi": {"allowedOrigins": CONTROL_UI_ORIGINS},
+        "controlUi": CONTROL_UI,
     }
 
 
@@ -210,7 +217,7 @@ def test_write_guest_config_adds_control_ui_origins_to_legacy_config_without_rot
 
     # Then
     gateway = json.loads(config_path.read_text(encoding="utf-8"))["gateway"]
-    assert gateway["controlUi"] == {"allowedOrigins": CONTROL_UI_ORIGINS}
+    assert gateway["controlUi"] == CONTROL_UI
     assert gateway["auth"] == {"mode": "token", "token": "legacy-gateway-token"}
     assert (gateway["bind"], gateway["port"]) == ("lan", 18789)
 
@@ -282,6 +289,7 @@ def test_generate_openclaw_config_maps_grok_subscription_to_xai_plugin(monkeypat
         provider="xai",
         model="grok-4.5",
         api_key_encrypted="xai-fallback-token",
+        base_url=None,
         auth_kind="api_key",
         label="Grok fallback",
     )
@@ -318,6 +326,7 @@ def test_generate_openclaw_config_omits_invalid_xai_console_key(monkeypatch):
         provider="grok",
         model="grok-4.8",
         api_key_encrypted="hgklshglsjgh-not-a-key",
+        base_url=None,
         auth_kind="api_key",
         label="Grok 4.6",
     )
@@ -369,6 +378,7 @@ def test_write_guest_config_keeps_the_guest_memory_plugin_with_empty_process_cac
         "entries": {
             "custom": {"enabled": True, "config": {"keep": "custom-value"}},
             "knowledge": {"enabled": True},
+            "skill-workshop": SKILL_WORKSHOP_PINNED,
         },
     }
 
@@ -436,6 +446,7 @@ def test_generate_openclaw_config_maps_chatgpt_subscription_to_openai_oauth(monk
         provider="openai",
         model="gpt-6.2-sol",
         api_key_encrypted="sk-openai-key",
+        base_url=None,
         auth_kind="api_key",
         label="GPT API",
     )
@@ -492,6 +503,38 @@ def test_write_guest_config_stores_openai_oauth_profile(monkeypatch, tmp_path) -
     legacy = json.loads((agent_dir / "credentials" / "oauth.json").read_text(encoding="utf-8"))
     assert legacy["openai"]["access"] == access
     assert legacy["openai"]["accountId"] == "acct-from-row"
+
+
+def test_a_chatgpt_row_never_fills_the_xai_profile(monkeypatch, tmp_path) -> None:
+    settings = GuestSettings(agent_manager_module.settings, storage_root=str(tmp_path))
+    monkeypatch.setattr(agent_manager_module, "settings", settings)
+    monkeypatch.setattr(agent_manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    monkeypatch.setattr(agent_manager_module.settings, "TAVILY_API_KEY", "")
+    monkeypatch.setattr(agent_manager_module, "get_model_api_key", lambda row: row.api_key_encrypted)
+    monkeypatch.setattr(agent_manager_module, "decrypt_data", lambda raw, _key: raw)
+    manager = AgentManager.__new__(AgentManager)
+    agent_id = uuid.uuid4()
+    agent_dir = tmp_path / str(agent_id)
+    agent_dir.mkdir()
+    agent: Any = SimpleNamespace(id=agent_id, name="ChatGPT Agent", creator_id=uuid.uuid4(), primary_model_id=None)
+    access = ".".join(("a" * 30, "b" * 30, "c" * 30))
+    primary: Any = SimpleNamespace(
+        id=uuid.uuid4(),
+        provider="openai",
+        model="gpt-5.6-terra",
+        api_key_encrypted=access,
+        refresh_token_encrypted="oa-sub-refresh-token",
+        token_expires_at=datetime.now(UTC) + timedelta(hours=2),
+        auth_kind="chatgpt_subscription",
+        label="ChatGPT",
+    )
+
+    assert manager.write_guest_config(agent, primary=primary, selected=primary) is not None
+
+    profiles = json.loads((agent_dir / "agents" / "main" / "agent" / "auth-profiles.json").read_text(encoding="utf-8"))
+    assert set(profiles["profiles"]) == {OPENAI_OAUTH_PROFILE_ID}
+    legacy = json.loads((agent_dir / "credentials" / "oauth.json").read_text(encoding="utf-8"))
+    assert set(legacy) == {"openai"}
 
 
 def _grok_subscription_model(tenant_id: uuid.UUID | None = None) -> LLMModelRecord:
@@ -631,7 +674,7 @@ async def test_start_container_writes_openclaw_config_at_state_root_and_passes_e
     assert host_config_path.exists()
     assert not (agent_dir / ".openclaw" / "openclaw.json").exists()
     config = json.loads(host_config_path.read_text(encoding="utf-8"))
-    assert "plugins" not in config
+    assert config["plugins"] == {"entries": {"skill-workshop": SKILL_WORKSHOP_PINNED}}
     assert (agent_dir / ".maraclaw-rpc.mjs").is_file()
 
     run_kwargs = docker_client.run_kwargs
@@ -654,7 +697,7 @@ async def test_start_container_writes_openclaw_config_at_state_root_and_passes_e
     assert config["agents"]["defaults"]["workspace"] == "${OPENCLAW_STATE_DIR}/workspace"
     assert config["skills"]["load"]["extraDirs"] == ["/home/node/.openclaw/skills"]
     assert run_kwargs["envs"]["OPENCLAW_GATEWAY_TOKEN"] == config["gateway"]["auth"]["token"]
-    assert config["gateway"]["controlUi"] == {"allowedOrigins": CONTROL_UI_ORIGINS}
+    assert config["gateway"]["controlUi"] == CONTROL_UI
     assert run_kwargs["envs"]["MARACLAW_API_BASE"] == "http://maraclaw-engine:8000"
     envs = run_kwargs["envs"]
     assert "lk_upstream_secret_must_not_leak" not in envs.values()
@@ -717,7 +760,7 @@ async def test_start_container_refreshes_native_memory_config(monkeypatch, tmp_p
     config = json.loads((agent_dir / "openclaw.json").read_text(encoding="utf-8"))
     assert "memory" not in config
     assert "memorySearch" not in config["agents"]["defaults"]
-    assert "plugins" not in config
+    assert config["plugins"] == {"entries": {"skill-workshop": SKILL_WORKSHOP_PINNED}}
 
 
 async def test_start_container_returns_none_when_pywhales_client_is_missing(monkeypatch, tmp_path):

@@ -1,6 +1,6 @@
 """Disposable real-gateway smoke: python tests/manual_openclaw_gateway_rpc.py.
 
-Requires the already-present arm64-openclaw:2026.11.12 image and Docker. No pull,
+Requires the already-present arm64-openclaw:2026.12.3 image and Docker. No pull,
 existing guest, engine services, or database is used. The container has no network.
 """
 
@@ -217,7 +217,7 @@ async def main() -> None:
             "node",
             "--mount",
             f"type=bind,src={state},dst=/qa",
-            "sha256:6d5211a431a7757d1f67ebb4e506bf0587fb28a400ccf0abde525ec1fd31f5d1",
+            "sha256:209e49153975f4c567f21888edcf8b990dbb836755cf7238552ec8c888080456",
             "/qa/driver.mjs",
             capture_output=True,
             deadline=30,

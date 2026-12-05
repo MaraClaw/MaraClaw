@@ -15,13 +15,13 @@ import pytest
 from fastapi import HTTPException
 from tests.rate_limit_fakes import install_limiter_redis
 
-from app.api import agents as agents_api, files as files_api
+from app.api import agents as agents_api, background_tasks, files as files_api
 from app.core.domain.agents import AgentStatus
 from app.main import app
 from app.records.agent import AgentRecord
 from app.records.agent_start import AgentStartOperation
 from app.records.user import UserRecord
-from app.services import agent_lifecycle, agent_stops, openclaw_update_exclusion as exclusion
+from app.services import agent_lifecycle, agent_start_reconciler, agent_stops, openclaw_update_exclusion as exclusion
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError, setup_workspace_lock
 from app.services.agent_start_store import start_store
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
@@ -105,6 +105,8 @@ async def test_contended_workspace_routes_return_the_typed_busy_response(
     monkeypatch.setattr(agents_api, "check_agent_access", authorize)
     monkeypatch.setattr(exclusion, "check_agent_access", authorize)
     monkeypatch.setattr(agent_lifecycle, "assert_no_active_run", gate)
+    # No pending start is scheduled, so a busy start has nothing to join.
+    monkeypatch.setattr(start_store, "armed", AsyncMock(return_value=None))
     monkeypatch.setattr(exclusion, budget, 0)
     held, release = anyio.Event(), anyio.Event()
 
@@ -293,6 +295,9 @@ def lifecycle(gate: Gate, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(start_store, "begin", AsyncMock(return_value=(operation, fresh)))
     monkeypatch.setattr(start_store, "reserve", AsyncMock(return_value=True))
     monkeypatch.setattr(start_store, "publish", publish)
+    # The accepted start's background task reads the operation's agent again under its own lock.
+    monkeypatch.setattr(start_store, "recover", AsyncMock(return_value=fresh))
+    monkeypatch.setattr(agent_start_reconciler, "assert_no_active_run", gate)
     cancel = AsyncMock()
     monkeypatch.setattr(start_store, "cancel", cancel)
     monkeypatch.setattr(agent_lifecycle, "assert_no_active_run", gate)
@@ -305,7 +310,10 @@ def lifecycle(gate: Gate, monkeypatch: pytest.MonkeyPatch):
 
 
 async def test_start_and_stop_act_on_the_fresh_row_not_the_stale_authorization_snapshot(lifecycle):
+    background_tasks.start_background_tasks()
     _ = await agents_api.start_agent(lifecycle.stale.id, lifecycle.user)
+    await background_tasks.drain_background_tasks(grace_seconds=5)
+    background_tasks.start_background_tasks()
     _ = await agents_api.stop_agent(lifecycle.stale.id, lifecycle.user)
     lifecycle.start.assert_awaited_once_with(lifecycle.fresh)
     lifecycle.stop.assert_awaited_once_with(lifecycle.fresh)

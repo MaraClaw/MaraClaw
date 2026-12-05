@@ -1,4 +1,6 @@
 import json
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
@@ -8,14 +10,23 @@ import pytest
 from pydantic import ValidationError
 
 from app.config import get_settings
+from app.core.json_types import JsonObject, json_loads_value, json_object_from
 from app.core.stored_credentials import seal_credential
 from app.dao.credential_contexts import model_key_context
 from app.records.agent import AgentRecord
 from app.records.llm import LLMModelRecord
-from app.services import agent_manager as manager_module
-from app.services.agent_manager import AgentManager, guest_model_ref
+from app.services import agent_manager as manager_module, guest_providers as guest_providers_module
+from app.services.agent_manager import (
+    OPENAI_OAUTH_PROFILE_ID,
+    XAI_OAUTH_PROFILE_ID,
+    AgentManager,
+    guest_model_ref,
+)
+from app.services.guest_providers import guest_provider_env_key, guest_provider_id
 from app.services.llm.turn import ModelBundle
 from app.services.openclaw_guest_config import GuestConfigWriteError, apply_guest_model
+from app.services.openclaw_update_floor import STATE_DB
+from openclaw_update_fakes import write_state_db
 
 
 def model(name: str, provider: str = "anthropic", key: str = "sk-test") -> LLMModelRecord:
@@ -125,6 +136,7 @@ def test_explicit_experiment_overrides_existing_guest_default(
         ("OPENCLAW_ANTHROPIC_CACHE_RETENTION", "short"),
         ("OPENCLAW_BOOTSTRAP_MAX_CHARS", 0),
         ("OPENCLAW_BOOTSTRAP_TOTAL_MAX_CHARS", -1),
+        ("OPENCLAW_GUEST_RESOURCE_PROFILE", "turbo"),
     ],
 )
 def test_experiment_settings_reject_invalid_values(setting, value):
@@ -144,14 +156,22 @@ def test_unset_experiments_keep_original_generated_json_bytes(monkeypatch):
                 "workspace": "${OPENCLAW_STATE_DIR}/workspace",
                 "model": {"primary": "openai/gpt-6.2-sol"},
                 "modelPolicy": {"allow": ["openai/gpt-6.2-sol"]},
+                "subagents": {
+                    "maxSpawnDepth": 1,
+                    "maxChildrenPerAgent": 2,
+                    "maxConcurrent": 2,
+                    "runTimeoutSeconds": 900,
+                },
             }
         },
+        "plugins": {"entries": {"skill-workshop": {"config": {"autonomous": {"mode": "off"}}}}},
+        "meta": {"migrations": {"skillWorkshopPlugin": True}},
         "gateway": {
             "mode": "local",
             "bind": "lan",
             "port": 18789,
             "auth": {"mode": "token", "token": "test-token"},
-            "controlUi": {"allowedOrigins": ["http://localhost:18789", "http://127.0.0.1:18789"]},
+            "controlUi": {"enabled": False, "allowedOrigins": ["http://localhost:18789", "http://127.0.0.1:18789"]},
         },
         "env": {"vars": {"MARACLAW_API_BASE": "http://maraclaw-engine:8000"}},
         "skills": {
@@ -159,10 +179,13 @@ def test_unset_experiments_keep_original_generated_json_bytes(monkeypatch):
             "entries": {
                 "tavily-search": {"enabled": False, "env": {}},
                 "tavily-crawl": {"enabled": False, "env": {}},
+                "control-ui": {"enabled": False},
+                "create-template": {"enabled": False},
             },
+            "limits": {"maxSkillsPromptChars": 32000},
         },
         "tools": {
-            "deny": ["web_search", "web_fetch"],
+            "deny": ["web_search", "web_fetch", "skill_workshop", "automations", "sessions_create"],
             "web": {"search": {"enabled": False}, "fetch": {"enabled": False}},
             "sessions": {"visibility": "self"},
             "toolSearch": {
@@ -171,8 +194,10 @@ def test_unset_experiments_keep_original_generated_json_bytes(monkeypatch):
                     {"source": "openclaw", "name": "knowledge_grep"},
                     {"source": "openclaw", "name": "knowledge_lookup"},
                     {"source": "openclaw", "name": "knowledge_record"},
+                    {"source": "openclaw", "name": "deep_research"},
                 ]
             },
+            "codeMode": False,
         },
     }
     assert json.dumps(actual, indent=2).encode() == json.dumps(expected, indent=2).encode()
@@ -238,6 +263,416 @@ def test_alternating_selected_slots_write_the_config_once(
     openclaw_writes = [call for call in writes.call_args_list if call.args[0] == path]
     assert len(openclaw_writes) == 1
     assert '"primary": "anthropic/opus"' in path.read_text(encoding="utf-8")
+
+
+def generated(manager: AgentManager, primary: LLMModelRecord, fallback: LLMModelRecord | None = None) -> JsonObject:
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    return manager._generate_openclaw_config(agent, primary, fallback=fallback, gateway_token="test-token")
+
+
+@pytest.mark.parametrize(
+    ("provider", "default"),
+    [
+        ("openai", "https://api.openai.com/v1/"),
+        ("grok", "https://api.x.ai/v1"),
+        ("openrouter", "https://openrouter.ai/api/v1"),
+        ("vllm", "http://localhost:8000/v1"),
+    ],
+)
+def test_a_bundled_provider_at_its_default_endpoint_leaves_the_generated_config_byte_identical(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch, provider: str, default: str
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    plain = model("m1", provider, "sk-test")
+    prefilled = replace(plain, base_url=default)
+
+    assert json.dumps(generated(manager, prefilled), indent=2) == json.dumps(generated(manager, plain), indent=2)
+    assert "models" not in generated(manager, prefilled)
+
+
+def test_a_custom_endpoint_adds_the_providers_block_and_nothing_else(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    plain = model("m1", "custom", "sk-test")
+    redirected = replace(plain, base_url="https://llm.example/v1")
+
+    config = generated(manager, redirected)
+    expected = generated(manager, plain)
+
+    assert config.pop("models") == {
+        "providers": {
+            "custom": {
+                "baseUrl": "https://llm.example/v1",
+                "api": "openai-completions",
+                "apiKey": "${CUSTOM_API_KEY}",
+                "models": [{"id": "m1", "name": "m1"}],
+            }
+        }
+    }
+    assert config == expected
+    assert json_object_from(json_object_from(config["env"])["vars"])["CUSTOM_API_KEY"] == "sk-test"
+
+
+def test_a_keyless_custom_endpoint_gets_an_entry_without_a_key_reference(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    keyless = replace(model("m1", "custom", "sk-unused"), api_key_encrypted="", base_url="http://llm.example:8000/v1")
+
+    config = generated(manager, keyless)
+
+    entry = json_object_from(json_object_from(json_object_from(config["models"])["providers"])["custom"])
+    assert entry["baseUrl"] == "http://llm.example:8000/v1"
+    assert "apiKey" not in entry
+    assert "CUSTOM_API_KEY" not in json_object_from(json_object_from(config["env"])["vars"])
+
+
+def test_a_keyed_responses_row_authenticates_through_an_underscore_env_var(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    row = replace(model("m1", "openai-response", "sk-test"), base_url="https://llm.example/v1")
+
+    config = generated(manager, row)
+
+    variables = json_object_from(json_object_from(config["env"])["vars"])
+    entry = json_object_from(json_object_from(json_object_from(config["models"])["providers"])["openai-response"])
+    assert entry["apiKey"] == "${OPENAI_RESPONSE_API_KEY}"
+    assert variables["OPENAI_RESPONSE_API_KEY"] == "sk-test"
+    assert "OPENAI-RESPONSE_API_KEY" not in variables
+
+
+def test_a_keyless_responses_row_gets_neither_the_env_var_nor_the_reference(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    row = replace(model("m1", "openai-response", ""), base_url="https://llm.example/v1")
+
+    config = generated(manager, row)
+
+    entry = json_object_from(json_object_from(json_object_from(config["models"])["providers"])["openai-response"])
+    assert "apiKey" not in entry
+    assert "OPENAI_RESPONSE_API_KEY" not in json_object_from(json_object_from(config["env"])["vars"])
+
+
+def test_changing_only_the_guest_env_name_changes_the_fingerprint(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = model("m1", "openai-response", "sk-test")
+    current = manager._guest_config_fingerprint(primary=row, fallback=None)
+
+    monkeypatch.setattr(
+        guest_providers_module, "guest_provider_env_key", lambda provider: f"{provider.upper()}_API_KEY"
+    )
+
+    assert manager._guest_config_fingerprint(primary=row, fallback=None) != current
+
+
+def test_a_key_the_guest_receives_from_the_fallback_is_not_sent_to_the_primary_proxy(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    proxied = replace(model("grok-4.8", "grok", "proxy-issued-key"), base_url="https://proxy.example/v1")
+    console = model("grok-4.8", "xai", "xai-console-key-0123456789")
+
+    config = generated(manager, proxied, console)
+
+    assert "models" not in config
+    assert json_object_from(json_object_from(config["env"])["vars"])["XAI_API_KEY"] == "xai-console-key-0123456789"
+
+
+def test_two_spellings_of_one_provider_never_share_a_key_across_endpoints(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    first = replace(model("a", "openai-response", "sk-one"), base_url="https://one.example/v1")
+    second = replace(model("b", "openai_response", "sk-two"), base_url="https://two.example/v1")
+
+    config = generated(manager, first, second)
+
+    providers = json_object_from(json_object_from(config["models"])["providers"])
+    assert set(providers) == {"openai-response"}
+    assert json_object_from(providers["openai-response"])["baseUrl"] == "https://one.example/v1"
+    assert json_object_from(json_object_from(config["env"])["vars"])["OPENAI_RESPONSE_API_KEY"] == "sk-one"
+
+
+def test_a_subscription_row_gets_no_endpoint(manager: AgentManager) -> None:
+    subscription = replace(
+        model("gpt-6.2-sol", "openai", ""), auth_kind="chatgpt_subscription", base_url="https://x.example"
+    )
+
+    assert "models" not in generated(manager, subscription)
+
+
+PROXY = "https://proxy.example/v1"
+SUBSCRIPTION_AND_KEYED_ROW = [
+    pytest.param("openai", "chatgpt_subscription", "gpt-5.6-terra", "openai", "sk-proxy-key", id="chatgpt-openai"),
+    pytest.param("grok", "grok_subscription", "grok-4.8", "xai", "xai-console-key-0123456789", id="grok-xai"),
+]
+
+
+def subscription(provider: str, auth_kind: str, name: str) -> LLMModelRecord:
+    return replace(model(name, provider, ""), auth_kind=auth_kind)
+
+
+def store_oauth_profiles(agent_dir: Path, *profile_ids: str) -> None:
+    """The state a migrated OAuth profile leaves in the guest."""
+    database = agent_dir / "state" / "openclaw.sqlite"
+    database.parent.mkdir(parents=True, exist_ok=True)
+    store = json.dumps({"version": 1, "profiles": {profile_id: {} for profile_id in profile_ids}})
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.execute("CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT NOT NULL)")
+        _ = db.execute("INSERT INTO config_machine_state VALUES ('authProfiles.store', ?)", (store,))
+
+
+def providers_of(config: JsonObject) -> JsonObject:
+    models = config.get("models")
+    return json_object_from(json_object_from(models)["providers"]) if models is not None else {}
+
+
+@pytest.mark.parametrize(("provider", "auth_kind", "name", "keyed_provider", "key"), SUBSCRIPTION_AND_KEYED_ROW)
+def test_a_keyed_row_on_a_proxy_is_the_only_row_that_moves_its_provider_off_the_default_endpoint(
+    manager: AgentManager,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    auth_kind: str,
+    name: str,
+    keyed_provider: str,
+    key: str,
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    keyed = replace(model("m1", keyed_provider, key), base_url=PROXY)
+
+    assert providers_of(generated(manager, keyed)) == {guest_provider_id(keyed_provider): {"baseUrl": PROXY}}
+    assert "models" not in generated(manager, subscription(provider, auth_kind, name), None)
+    assert "auth" not in generated(manager, keyed)
+
+
+@pytest.mark.parametrize(("provider", "auth_kind", "name", "keyed_provider", "key"), SUBSCRIPTION_AND_KEYED_ROW)
+@pytest.mark.parametrize("subscription_first", [True, False], ids=["subscription-first", "keyed-first"])
+def test_a_subscription_row_keeps_the_default_endpoint_of_the_provider_it_signs_in_to(
+    manager: AgentManager,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    auth_kind: str,
+    name: str,
+    keyed_provider: str,
+    key: str,
+    subscription_first: bool,
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    signing_in = subscription(provider, auth_kind, name)
+    keyed = replace(model("m1", keyed_provider, key), base_url=PROXY)
+    primary, fallback = (signing_in, keyed) if subscription_first else (keyed, signing_in)
+
+    config = generated(manager, primary, fallback)
+
+    assert "models" not in config
+    assert json_object_from(json_object_from(config["env"])["vars"])[guest_provider_env_key(keyed_provider)] == key
+
+
+def test_a_subscription_row_leaves_the_endpoint_of_another_provider_alone(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    other = replace(model("m1", "custom", "sk-test"), base_url=PROXY)
+
+    config = generated(manager, subscription("openai", "chatgpt_subscription", "gpt-5.6-terra"), other)
+
+    assert set(providers_of(config)) == {"custom"}
+
+
+@pytest.mark.parametrize(
+    ("provider", "auth_kind", "name", "profile_id", "provider_id"),
+    [
+        ("openai", "chatgpt_subscription", "gpt-5.6-terra", OPENAI_OAUTH_PROFILE_ID, "openai"),
+        ("grok", "grok_subscription", "grok-4.8", XAI_OAUTH_PROFILE_ID, "xai"),
+    ],
+    ids=["chatgpt", "grok"],
+)
+def test_the_auth_block_names_the_provider_of_each_subscription_row(
+    manager: AgentManager, provider: str, auth_kind: str, name: str, profile_id: str, provider_id: str
+) -> None:
+    config = generated(manager, subscription(provider, auth_kind, name))
+
+    assert config["auth"] == {
+        "profiles": {profile_id: {"provider": provider_id, "mode": "oauth"}},
+        "order": {provider_id: [profile_id]},
+    }
+
+
+@pytest.mark.parametrize(
+    ("keyed_provider", "key", "profile_id", "other_profile_id"),
+    [
+        ("openai", "sk-proxy-key", OPENAI_OAUTH_PROFILE_ID, XAI_OAUTH_PROFILE_ID),
+        ("xai", "xai-console-key-0123456789", XAI_OAUTH_PROFILE_ID, OPENAI_OAUTH_PROFILE_ID),
+    ],
+)
+def test_a_stored_oauth_profile_keeps_the_default_endpoint_after_its_row_is_deselected(
+    manager: AgentManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    keyed_provider: str,
+    key: str,
+    profile_id: str,
+    other_profile_id: str,
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    keyed = replace(model("m1", keyed_provider, key), base_url=PROXY)
+    store_oauth_profiles(tmp_path, other_profile_id)
+
+    assert providers_of(generated(manager, keyed)) == {keyed_provider: {"baseUrl": PROXY}}
+
+    (tmp_path / "state" / "openclaw.sqlite").unlink()
+    store_oauth_profiles(tmp_path, profile_id)
+
+    config = generated(manager, keyed)
+    assert "models" not in config
+    assert "auth" not in config
+    assert json_object_from(json_object_from(config["env"])["vars"])[guest_provider_env_key(keyed_provider)] == key
+
+
+def test_flipping_the_auth_kind_of_a_row_changes_the_fingerprint(manager: AgentManager) -> None:
+    keyed = replace(model("m1", "xai", "xai-console-key-0123456789"), base_url=PROXY)
+    row = model("grok-4.8", "grok", "")
+
+    keyed_row = manager._guest_config_fingerprint(primary=keyed, fallback=row)
+    subscription_row = manager._guest_config_fingerprint(
+        primary=keyed, fallback=replace(row, auth_kind="grok_subscription")
+    )
+
+    assert keyed_row != subscription_row
+
+
+def test_a_stored_profile_changes_the_fingerprint_of_a_keyed_row_on_a_proxy(manager: AgentManager) -> None:
+    keyed = replace(model("m1", "xai", "xai-console-key-0123456789"), base_url=PROXY)
+
+    without = manager._guest_config_fingerprint(primary=keyed, fallback=None)
+    stored = manager._guest_config_fingerprint(primary=keyed, fallback=None, stored_oauth=frozenset({"xai"}))
+
+    assert without != stored
+
+
+def test_a_profile_stored_later_rewrites_the_config_once(
+    manager: AgentManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    keyed = replace(model("m1", "xai", "xai-console-key-0123456789"), base_url=PROXY)
+    writes = Mock(wraps=manager._atomic_write_json)
+    monkeypatch.setattr(manager, "_atomic_write_json", writes)
+    path = manager.write_guest_config(agent, primary=keyed)
+    assert path is not None
+    assert PROXY in path.read_text(encoding="utf-8")
+
+    store_oauth_profiles(tmp_path, XAI_OAUTH_PROFILE_ID)
+    for _ in range(2):
+        assert manager.write_guest_config(agent, primary=keyed) == path
+
+    assert PROXY not in path.read_text(encoding="utf-8")
+    assert len([call for call in writes.call_args_list if call.args[0] == path]) == 2
+
+
+def test_changing_only_the_base_url_rewrites_the_written_config(manager: AgentManager) -> None:
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    first = replace(model("m1", "custom", "sk-test"), base_url="https://one.example/v1")
+    second = replace(first, base_url="https://two.example/v1")
+    path = manager.write_guest_config(agent, primary=first)
+    assert path is not None
+    assert "https://one.example/v1" in path.read_text(encoding="utf-8")
+
+    assert manager.write_guest_config(agent, primary=second) == path
+
+    written = path.read_text(encoding="utf-8")
+    assert "https://two.example/v1" in written
+    assert "https://one.example/v1" not in written
+
+
+def test_a_base_url_the_generated_config_ignores_does_not_rewrite_it(manager: AgentManager) -> None:
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    first = replace(model("opus", "anthropic", "sk-test"), base_url="https://one.example")
+    path = manager.write_guest_config(agent, primary=first)
+    assert path is not None
+    path.write_text("sentinel-unchanged", encoding="utf-8")
+
+    assert manager.write_guest_config(agent, primary=replace(first, base_url="https://two.example")) == path
+
+    assert path.read_text(encoding="utf-8") == "sentinel-unchanged"
+
+
+RESOURCE_PROFILE = "OPENCLAW_GUEST_RESOURCE_PROFILE"
+
+
+def generated_gateway(manager: AgentManager) -> JsonObject:
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    gateway = manager._generate_openclaw_config(agent, None, gateway_token="test-token")["gateway"]
+    assert isinstance(gateway, dict)
+    return gateway
+
+
+def written_gateway(path: Path) -> JsonObject:
+    return json_object_from(json_object_from(json_loads_value(path.read_text(encoding="utf-8")))["gateway"])
+
+
+def test_an_unset_resource_profile_writes_no_key_even_for_current_state(manager: AgentManager, tmp_path: Path) -> None:
+    write_state_db(tmp_path, "2026.12.1")
+    assert "resources" not in generated_gateway(manager)
+
+
+@pytest.mark.parametrize(
+    ("written_by", "resources"),
+    [("2026.12.1", {"profile": "lean"}), ("2026.12.2", {"profile": "lean"}), ("2026.11.13", None), (None, None)],
+    ids=["the floor itself", "newer", "older", "no state database"],
+)
+def test_the_resource_profile_is_written_only_for_state_last_opened_by_12_1_or_newer(
+    manager: AgentManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    written_by: str | None,
+    resources: JsonObject | None,
+) -> None:
+    monkeypatch.setattr(manager_module.settings, RESOURCE_PROFILE, "lean")
+    if written_by is not None:
+        write_state_db(tmp_path, written_by)
+    assert generated_gateway(manager).get("resources") == resources
+
+
+def test_the_resource_profile_is_omitted_when_the_state_database_is_unreadable(
+    manager: AgentManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, RESOURCE_PROFILE, "lean")
+    (tmp_path / STATE_DB).parent.mkdir(parents=True)
+    (tmp_path / STATE_DB).write_bytes(b"not a sqlite database" * 100)
+    assert "resources" not in generated_gateway(manager)
+
+
+def test_changing_the_resource_profile_setting_rewrites_the_written_config(
+    manager: AgentManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    write_state_db(tmp_path, "2026.12.1")
+    path = manager.write_guest_config(agent, primary=None)
+    assert path is not None
+    assert "resources" not in written_gateway(path)
+    for profile in ("standard", "lean"):
+        monkeypatch.setattr(manager_module.settings, RESOURCE_PROFILE, profile)
+        assert manager.write_guest_config(agent, primary=None) == path
+        assert written_gateway(path)["resources"] == {"profile": profile}
+
+
+def test_state_that_reaches_12_1_gets_the_profile_at_the_next_write(
+    manager: AgentManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, RESOURCE_PROFILE, "lean")
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    write_state_db(tmp_path, "2026.11.13")
+    path = manager.write_guest_config(agent, primary=None)
+    assert path is not None
+    assert "resources" not in written_gateway(path)
+    (tmp_path / STATE_DB).unlink()
+    write_state_db(tmp_path, "2026.12.1")
+    assert manager.write_guest_config(agent, primary=None) == path
+    assert written_gateway(path)["resources"] == {"profile": "lean"}
 
 
 @pytest.mark.parametrize(

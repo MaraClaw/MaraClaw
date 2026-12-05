@@ -32,7 +32,11 @@
 #                        to the container at run time
 #   ENV_FILE             path to env file to source      (default: .env)
 #   SHUTDOWN_HTTP_GRACE_SECONDS, SHUTDOWN_CLEANUP_BUDGET_SECONDS (or UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN)
-#                        their sum plus 10 s is the container's --stop-timeout (default: 115)
+#                        their sum plus 10 s is the container's --stop-timeout and the grace `docker stop` gives the
+#                        previous container when it is replaced (default: 115)
+#   ENGINE_REMOVAL_WAIT_SECONDS
+#                        whole seconds to wait for the daemon to finish removing the previous container when `rm -f`
+#                        fails after the stop (a --rm container is removed asynchronously) (default: 10)
 #   DETACH=1             run detached (docker -d)
 #   PULL=1               docker pull base image before build
 #   CONTAINER_LOG_MAX_SIZE, CONTAINER_LOG_MAX_FILE
@@ -97,7 +101,7 @@ DATA_DIR="${DATA_DIR:-$SCRIPT_DIR/.docker-data}"
 
 # docker stop waits this long between SIGTERM and SIGKILL: the uvicorn HTTP window, the lifespan cleanup budget and a
 # 10 s margin for interpreter exit (app/config.py SHUTDOWN_KILL_MARGIN_SECONDS).
-for key in UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN SHUTDOWN_HTTP_GRACE_SECONDS SHUTDOWN_CLEANUP_BUDGET_SECONDS; do
+for key in UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN SHUTDOWN_HTTP_GRACE_SECONDS SHUTDOWN_CLEANUP_BUDGET_SECONDS ENGINE_REMOVAL_WAIT_SECONDS; do
     value="${!key:-}"
     if [ -n "$value" ] && ! [[ "$value" =~ ^[0-9]+$ ]]; then
         echo "[docker-run] ERROR: $key=$value is not a whole number of seconds" >&2
@@ -106,6 +110,8 @@ for key in UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN SHUTDOWN_HTTP_GRACE_SECONDS SHUTDOW
 done
 HTTP_GRACE_SECONDS="${UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN:-${SHUTDOWN_HTTP_GRACE_SECONDS:-30}}"
 STOP_TIMEOUT=$((10#$HTTP_GRACE_SECONDS + 10#${SHUTDOWN_CLEANUP_BUDGET_SECONDS:-75} + 10))
+# ENGINE_REMOVAL_WAIT_SECONDS bounds the wait for the daemon to finish removing a --rm container after its stop.
+REMOVAL_WAIT_SECONDS=$((10#${ENGINE_REMOVAL_WAIT_SECONDS:-10}))
 
 # Caddy reuses an idle engine connection for up to 60 s (keepalive in both Caddyfiles), so uvicorn must keep it longer.
 if [ -n "${UVICORN_TIMEOUT_KEEP_ALIVE:-}" ] \
@@ -334,10 +340,44 @@ elif [ -S /var/run/docker.sock ]; then
     DOCKER_SOCK="/var/run/docker.sock"
 fi
 
-# Remove any previous container with the same name.
-if "$ENGINE" ps -a --format '{{.Names}}' | grep -Fxq "$CONTAINER_NAME"; then
+# The previous container is stopped before it is removed: rm -f alone is SIGKILL and skips the engine's shutdown drain.
+# container_listed sets CONTAINER_LISTED from a fresh listing and fails when it cannot list, which is not a first deploy.
+container_listed() {
+    local names
+    names="$("$ENGINE" ps -a --format '{{.Names}}')" || return 1
+    CONTAINER_LISTED=0
+    if grep -Fxq -- "$CONTAINER_NAME" <<< "$names"; then CONTAINER_LISTED=1; fi
+}
+if ! container_listed; then
+    echo "[docker-run] ERROR: could not list containers, so $CONTAINER_NAME was not touched" >&2
+    exit 1
+fi
+if [ "$CONTAINER_LISTED" = "1" ]; then
+    echo "[docker-run] Stopping existing container: $CONTAINER_NAME (up to ${STOP_TIMEOUT}s)"
+    # docker stop exits 0 even after it escalated to SIGKILL; a failure here means the stop was not issued at all.
+    if ! "$ENGINE" stop -t "$STOP_TIMEOUT" "$CONTAINER_NAME" >/dev/null; then
+        echo "[docker-run] WARNING: could not stop $CONTAINER_NAME; its shutdown drain may not have run" >&2
+    fi
     echo "[docker-run] Removing existing container: $CONTAINER_NAME"
-    "$ENGINE" rm -f "$CONTAINER_NAME" >/dev/null
+    # The daemon removes a --rm container after the stop, so rm -f can lose that race; wait for the name to go.
+    if ! "$ENGINE" rm -f "$CONTAINER_NAME" >/dev/null; then
+        waited=0
+        while :; do
+            if ! container_listed; then
+                echo "[docker-run] ERROR: could not list containers while waiting for $CONTAINER_NAME to be removed" >&2
+                exit 1
+            fi
+            if [ "$CONTAINER_LISTED" = "0" ]; then
+                break
+            fi
+            if [ "$waited" -ge "$REMOVAL_WAIT_SECONDS" ]; then
+                echo "[docker-run] ERROR: $CONTAINER_NAME is still listed after ${REMOVAL_WAIT_SECONDS}s; remove it by hand or raise ENGINE_REMOVAL_WAIT_SECONDS" >&2
+                exit 1
+            fi
+            sleep 1
+            waited=$((waited + 1))
+        done
+    fi
 fi
 
 RUN_ARGS=(

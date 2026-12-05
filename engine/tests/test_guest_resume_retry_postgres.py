@@ -163,6 +163,32 @@ async def test_transient_admission_inventory_when_due_recovers_existing_guest(
     assert docker.runs == docker.removed == []
 
 
+async def test_restarting_guest_when_scanned_stays_scheduled_and_resumes_when_due(
+    start_db: DbConnection,
+    guest_surface: tuple[Docker, list[str]],
+    resume_operation: tuple[AgentStartOperation, AgentRecord, Guest],
+) -> None:
+    # Given an owned guest that Docker is restarting under its restart policy.
+    operation, original, guest = resume_operation
+    docker, probes = guest_surface
+    guest.state.status = "restarting"
+    # When a worker scan reaches it.
+    await reconciler.reconcile_agent_starts_once()
+    # Then the start is not parked: a retryable failure keeps its retry schedule, and nothing was touched.
+    metadata = await retry_metadata(start_db, operation)
+    assert (metadata.attempts, metadata.last_failure_code) == (1, "readiness_failed")
+    assert metadata.next_retry_at is not None
+    assert await agent_start_dao.get(start_db, original.id) == operation
+    assert probes == docker.runs == docker.removed == []
+    # And once Docker brought it back, the due retry publishes it on the same operation.
+    guest.state.status = "running"
+    await due_now(start_db, operation)
+    await reconciler.reconcile_agent_starts_once()
+    assert await agent_start_dao.get(start_db, original.id) == replace(operation, state="succeeded")
+    assert await start_db.fetchval("SELECT status FROM agents WHERE id=%(id)s", {"id": original.id}) == "running"
+    assert docker.runs == docker.removed == []
+
+
 @pytest.mark.parametrize("foreign_owner", [False, True], ids=["configuration", "ownership"])
 async def test_real_resume_refusals_when_scanned_remain_intervention_only(
     start_db: DbConnection,

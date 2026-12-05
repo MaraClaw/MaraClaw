@@ -39,6 +39,10 @@ class PostgresStartStore:
             await agent_start_retry_dao.initialize(db, operation)
         return operation, agent
 
+    async def armed(self, agent_id: UUID) -> AgentRecord | None:
+        async with committed_start_connection() as db:
+            return await agent_start_dao.armed_agent(db, agent_id)
+
     async def recover(self, operation: AgentStartOperation) -> AgentRecord | None:
         async with committed_start_connection() as db:
             agent = await agent_start_dao.active_agent(db, operation)
@@ -62,6 +66,10 @@ class PostgresStartStore:
     async def fail(self, operation: AgentStartOperation, code: StartFailureCode) -> None:
         async with committed_start_connection() as db:
             await agent_start_retry_dao.fail(db, operation, code)
+
+    async def refund(self, operation: AgentStartOperation) -> None:
+        async with committed_start_connection() as db:
+            await agent_start_retry_dao.refund(db, operation)
 
     async def defer(self, operation: AgentStartOperation, *, upgrade: bool = False) -> None:
         async with committed_start_connection() as db:

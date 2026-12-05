@@ -89,6 +89,16 @@ class AgentStartRetryDAO:
             {"op": operation.operation_id, "code": code},
         )
 
+    async def refund(self, db: DbConnection, operation: AgentStartOperation) -> None:
+        """Give back a yielded attempt and make the start due at once; its last failure stays as it was."""
+        if not await self.lock_pending(db, operation):
+            return
+        await db.execute(
+            "UPDATE agent_start_retry_metadata SET attempts=GREATEST(attempts-1,0),next_retry_at=now(),"
+            "updated_at=now() WHERE operation_id=%(op)s",
+            {"op": operation.operation_id},
+        )
+
     async def defer(self, db: DbConnection, operation: AgentStartOperation, *, upgrade: bool) -> None:
         if not await self.lock_pending(db, operation):
             return

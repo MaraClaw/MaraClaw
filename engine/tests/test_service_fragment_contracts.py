@@ -19,6 +19,7 @@ from app.services import template_seeder, tool_config
 from app.services.channels import google_chat
 from app.services.openclaw_gateway_config import gateway_config_block
 from app.services.service_contracts import (
+    GatewayResourceProfile,
     GoogleChatMessage,
     OpenClawGateway,
     TeamsMessageActivity,
@@ -36,6 +37,7 @@ def test_guest_fragments_validate_when_generated() -> None:
     parsed = TypeAdapter(OpenClawGateway).validate_python(config["gateway"], strict=True)
 
     assert parsed["auth"]["token"] == "gateway-secret"
+    assert parsed["controlUi"]["enabled"] is False
     assert parsed["controlUi"]["allowedOrigins"] == ["http://localhost:18789", "http://127.0.0.1:18789"]
 
 
@@ -43,7 +45,37 @@ def test_guest_gateway_contract_rejects_wildcard_control_ui_origin() -> None:
     config = gateway_config_block("gateway-secret")
     gateway = config["gateway"]
     assert isinstance(gateway, dict)
-    gateway["controlUi"] = {"allowedOrigins": ["*"]}
+    gateway["controlUi"] = {"enabled": False, "allowedOrigins": ["*"]}
+
+    with pytest.raises(ValidationError):
+        TypeAdapter(OpenClawGateway).validate_python(gateway, strict=True)
+
+
+def test_guest_gateway_contract_rejects_enabled_control_ui() -> None:
+    config = gateway_config_block("gateway-secret")
+    gateway = config["gateway"]
+    assert isinstance(gateway, dict)
+    gateway["controlUi"] = {"enabled": True, "allowedOrigins": ["http://localhost:18789", "http://127.0.0.1:18789"]}
+
+    with pytest.raises(ValidationError):
+        TypeAdapter(OpenClawGateway).validate_python(gateway, strict=True)
+
+
+@pytest.mark.parametrize("profile", ["auto", "standard", "lean"])
+def test_guest_gateway_contract_carries_each_resource_profile(profile: GatewayResourceProfile) -> None:
+    config = gateway_config_block("gateway-secret", profile)
+
+    parsed = TypeAdapter(OpenClawGateway).validate_python(config["gateway"], strict=True)
+
+    assert parsed.get("resources") == {"profile": profile}
+
+
+@pytest.mark.parametrize("resources", [{"profile": "turbo"}, {"profile": "lean", "memoryBudgetMiB": 512}])
+def test_guest_gateway_contract_rejects_an_unknown_resource_profile_or_key(resources: JsonObject) -> None:
+    config = gateway_config_block("gateway-secret", "lean")
+    gateway = config["gateway"]
+    assert isinstance(gateway, dict)
+    gateway["resources"] = resources
 
     with pytest.raises(ValidationError):
         TypeAdapter(OpenClawGateway).validate_python(gateway, strict=True)

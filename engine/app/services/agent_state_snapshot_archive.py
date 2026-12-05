@@ -147,7 +147,10 @@ def _check_integrity(database: Path, deadline: float) -> None:
 
 
 def _check_quiescent(database: Path, deadline: float) -> None:
-    """Reject a snapshot of a session mid-run: restored, the gateway would resume it as a ghost turn."""
+    """Reject a snapshot of a session mid-run: restored, the gateway would resume it as a ghost turn.
+
+    A cancelled input never runs again; OpenClaw keeps the row of a failed turn for good, so it must not block snapshots.
+    """
     try:
         with closing(_connect(database, deadline)) as connection:
             tables = {
@@ -157,7 +160,11 @@ def _check_quiescent(database: Path, deadline: float) -> None:
                 )
             }
             pending = (
-                _rows.validate_python(connection.execute("SELECT count(*) FROM session_pending_inputs").fetchall())
+                _rows.validate_python(
+                    connection.execute(
+                        "SELECT count(*) FROM session_pending_inputs WHERE state != 'cancelled'"
+                    ).fetchall()
+                )
                 if "session_pending_inputs" in tables
                 else [(0,)]
             )

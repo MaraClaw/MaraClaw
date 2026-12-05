@@ -13,7 +13,15 @@ class OpenClawGatewayAuth(TypedDict, closed=True):
 
 
 class OpenClawControlUi(TypedDict, closed=True):
+    enabled: Literal[False]
     allowedOrigins: list[Literal["http://localhost:18789", "http://127.0.0.1:18789"]]
+
+
+type GatewayResourceProfile = Literal["auto", "standard", "lean"]
+
+
+class OpenClawGatewayResources(TypedDict, closed=True):
+    profile: GatewayResourceProfile
 
 
 class OpenClawGateway(TypedDict, closed=True):
@@ -22,6 +30,25 @@ class OpenClawGateway(TypedDict, closed=True):
     port: Literal[18789]
     auth: OpenClawGatewayAuth
     controlUi: OpenClawControlUi
+    resources: NotRequired[OpenClawGatewayResources]
+
+
+type OpenClawProviderApi = Literal["openai-completions", "openai-responses"]
+
+
+class OpenClawProviderModel(TypedDict, closed=True):
+    id: str
+    name: str
+    maxTokens: NotRequired[int]
+    input: NotRequired[list[Literal["text", "image"]]]
+    reasoning: NotRequired[bool]
+
+
+class OpenClawProviderEntry(TypedDict, closed=True):
+    baseUrl: str
+    api: NotRequired[OpenClawProviderApi]
+    apiKey: NotRequired[str]
+    models: NotRequired[list[OpenClawProviderModel]]
 
 
 class WeChatContextEntry(TypedDict, closed=True):

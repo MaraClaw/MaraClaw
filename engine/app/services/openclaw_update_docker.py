@@ -1,8 +1,9 @@
 """Blocking Docker operations used by the OpenClaw upgrade executor.
 
-Every method blocks and is one Docker CLI call. The executor admits each through ``docker_capacity.run_docker`` at
-background priority, so a call holds one slot of the Docker lane for its own duration and never borrows anyio's
-default worker threads.
+Every method blocks and is one Docker CLI call, except ``openclaw_version``: an inspection and, once per image id, a
+one-off container, and ``preflight``: a one-off container. The executor admits each through
+``docker_capacity.run_docker`` at background priority, so a call holds one slot of the Docker lane for its own duration
+and never borrows anyio's default worker threads.
 """
 
 from __future__ import annotations
@@ -11,14 +12,18 @@ import re
 from collections.abc import Iterator
 from contextlib import closing, suppress
 from dataclasses import dataclass
+from uuid import UUID
 
 from pywhales import DockerClient
 from pywhales.exceptions import NoSuchContainer, NoSuchImage
 
 from app.config import get_settings
+from app.services.agent_resource_pressure_docker import GuestInspection, inspect_guests
 from app.services.guest_identity import AGENT_LABEL, GUEST_STOP_TIMEOUT_SECONDS
 from app.services.guest_image import image_repository, is_local_reference
 from app.services.guest_probe import probe_guest
+from app.services.openclaw_update_floor import Version, image_version
+from app.services.openclaw_update_preflight import Staged, run_preflight
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +100,23 @@ class UpgradeDocker:
             image_id=image,
             agent_id=(config.labels or {}).get(AGENT_LABEL) if config is not None else None,
         )
+
+    def openclaw_version(self, image: str, agent_id: UUID) -> Version:
+        """The OpenClaw version the image runs; a one-off container, once per image id."""
+        return image_version(self.client, image, agent_id)
+
+    def preflight(self, image: str, agent_id: UUID, staged: Staged) -> str:
+        """Both database preflights of the target image over the consolidated copies: one confined one-off container."""
+        return run_preflight(self.client, image, agent_id, staged)
+
+    def run_state(self, reference: str, timeout: float) -> GuestInspection | None:
+        """One read of the container's run state; `None` when Docker could not answer.
+
+        The exit code of a crash-looping guest is only visible while Docker waits to restart it (state `restarting`):
+        it reads 0 again once the next start is running.
+        """
+        inspected = inspect_guests(self.client, [reference], timeout)
+        return None if inspected is None else inspected.get(reference)
 
     def image_exists(self, image_id: str) -> bool:
         try:

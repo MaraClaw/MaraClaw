@@ -1,102 +1,82 @@
-"""Exact durable guest evidence that a delivered native turn was interrupted before its input was consumed."""
+"""Exact guest evidence that a guest restart ended a delivered native turn for good, and how far it had got.
+
+Two final shapes exist (lab dumps of OpenClaw 2026.12.1 and 2026.11.13, see docs/shared-openclaw-runtime.md):
+
+- before start: the turn was queued behind another run and the restart cancelled it; its pending input row reads
+  ``cancelled`` with end cause ``restart-unrecoverable`` and no consumed event.
+- while running: the restarted gateway declined to resume the run (a per-start restart-resume scope changed); the
+  session entry reads ``killed`` with ``abortedLastRun`` for this run and no resume pending, and the run never
+  recorded a final reply.
+"""
 
 import sqlite3
-import time
-from typing import Literal
+from enum import StrEnum
 from uuid import UUID
 
-from pydantic import BaseModel, Field, Json, StrictBool, TypeAdapter, ValidationError
+from pydantic import TypeAdapter, ValidationError
 
-MAX_ENTRY_CHARS = 1024 * 1024
-READ_SECONDS = 2.0
-_FIELDS = ("status", "terminal", "evidence", "source", "delivery")
-_rows = TypeAdapter(list[tuple[object, ...]])
+from app.services.openclaw_recovered_inputs import READ_SECONDS, read_session
+from app.services.openclaw_transcript import _deadline_handler
 
-
-class _Flags(BaseModel):
-    aborted: object = None
-    error: object = None
-    yielded: object = None
-    continuation_pending: object = Field(default=None, alias="continuationPending")
-
-    @property
-    def clean(self) -> bool:
-        return all(
-            flag is None or flag is False
-            for flag in (self.aborted, self.error, self.yielded, self.continuation_pending)
-        )
+_names = TypeAdapter(list[tuple[str]])
+_pending = TypeAdapter(list[tuple[str, str | None, str | None]])
 
 
-class _Evidence(_Flags):
-    run_id: str = Field(alias="runId")
-    captured: StrictBool
-    meta: _Flags | None = None
+class Interruption(StrEnum):
+    BEFORE_START = "before_start"
+    WHILE_RUNNING = "while_running"
 
 
-class _Entry(BaseModel):
-    """The restart-recovery tombstone fields of ``session_nodes.entry_json``; any other shape is not evidence."""
-
-    status: Literal["done"]
-    terminal: Json[list[str]]
-    evidence: Json[list[_Evidence]]
-    source: None
-    delivery: None
-
-
-def _terminal_recovery(db: sqlite3.Connection, session_key: str, run_id: str) -> bool:
-    rows = _rows.validate_python(
-        db.execute(
-            "SELECT json_extract(entry_json, '$.status'), json_extract(entry_json, '$.restartRecoveryTerminalRunIds'), "
-            "json_extract(entry_json, '$.restartRecoveryTerminalDeliveryEvidence'), "
-            "json_extract(entry_json, '$.restartRecoveryDeliverySourceRunId'), "
-            "json_extract(entry_json, '$.restartRecoveryDeliveryRunId') FROM session_nodes "
-            "WHERE session_key = ? AND length(entry_json) <= ? AND json_valid(entry_json) LIMIT 2",
-            (session_key, MAX_ENTRY_CHARS),
-        ).fetchall()
+def _cancelled_before_start(db: sqlite3.Connection, session_key: str, run_id: str) -> bool:
+    columns = _names.validate_python(
+        db.execute("SELECT name FROM pragma_table_info('session_pending_inputs')").fetchall()
     )
-    if len(rows) != 1:
+    # Agent schema 42 (2026.11.13) records no end cause, so a cancelled row there does not say why.
+    if ("end_cause",) not in columns:
         return False
-    entry = _Entry.model_validate(dict(zip(_FIELDS, rows[0], strict=True)))
-    matching = [item for item in entry.evidence if item.run_id == run_id]
-    return (
-        run_id in entry.terminal
-        and len(matching) == 1
-        and matching[0].captured
-        and matching[0].clean
-        and (matching[0].meta is None or matching[0].meta.clean)
-    )
-
-
-def _unconsumed_interruption(db: sqlite3.Connection, session_key: str, run_id: str) -> bool:
-    rows = _rows.validate_python(
+    rows = _pending.validate_python(
         db.execute(
-            "SELECT state, consumed_event_id FROM session_pending_inputs "
+            "SELECT state, end_cause, consumed_event_id FROM session_pending_inputs "
             "WHERE session_key = ? AND run_id = ? AND idempotency_key = ? LIMIT 2",
             (session_key, run_id, f"{run_id}:user"),
         ).fetchall()
     )
-    return len(rows) == 1 and rows[0][0] == "interrupted" and rows[0][1] is None
+    return len(rows) == 1 and rows[0] == ("cancelled", "restart-unrecoverable", None)
 
 
-def interrupted_before_consumption(db: sqlite3.Connection, session_key: str, message_id: UUID) -> bool:
-    """True only for a terminal restart recovery of this exact run plus its one interrupted, unconsumed input row.
+def _killed_while_running(db: sqlite3.Connection, session_key: str, run_id: str) -> bool:
+    session = read_session(db, session_key)
+    if session is None:
+        return False
+    entry = session.entry
+    if (
+        entry.status != "killed"
+        or entry.aborted_last_run is not True
+        or entry.last_run_id != run_id
+        or not entry.at_rest
+    ):
+        return False
+    inputs = [position for position, event in enumerate(session.events) if event is not None and event.input_of(run_id)]
+    if len(inputs) != 1:
+        return False
+    later = session.after(inputs[0])
+    return later is not None and not any(event.reply_of(run_id) for event in later)
+
+
+def interruption(db: sqlite3.Connection, session_key: str, message_id: UUID) -> Interruption | None:
+    """How a guest restart ended this exact run for good, or ``None`` without exact final evidence.
 
     ``db`` is a read-only connection inside the caller's read transaction (``openclaw_guest_reads``); this call bounds
-    its own queries by ``READ_SECONDS``. Anything missing, ambiguous, malformed or unreadable by schema is ``False``;
-    SQLite failures propagate.
+    its own queries by ``READ_SECONDS``. Anything missing, ambiguous, malformed or from an older schema is ``None``.
+    Evidence of both kinds at once contradicts itself and is ``None`` too. SQLite failures propagate.
     """
+    db.set_progress_handler(_deadline_handler(READ_SECONDS), 1000)
     run_id = str(message_id)
     try:
-        deadline = time.monotonic() + READ_SECONDS
-        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-        tables = _rows.validate_python(
-            db.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' "
-                "AND name IN ('session_nodes', 'session_pending_inputs')"
-            ).fetchall()
-        )
-        if len(tables) != 2:
-            return False
-        return _terminal_recovery(db, session_key, run_id) and _unconsumed_interruption(db, session_key, run_id)
+        before = _cancelled_before_start(db, session_key, run_id)
+        during = _killed_while_running(db, session_key, run_id)
     except ValidationError:
-        return False
+        return None
+    if before == during:
+        return None
+    return Interruption.BEFORE_START if before else Interruption.WHILE_RUNNING

@@ -17,6 +17,7 @@ from app.services import (
     openclaw_routing as routing,
 )
 from app.services.openclaw_guest_reads import GuestReads
+from app.services.openclaw_interrupted_inputs import Interruption
 from app.services.openclaw_native_capacity import native_capacity
 from worker_progress_fixtures import WorkerHTTP, worker_http
 
@@ -289,10 +290,10 @@ async def test_dispatch_suspended_dependency_keeps_delivered_input_and_recovers_
             await pause()
         return [agent]
 
-    async def evidence(*_args: object) -> bool:
+    async def evidence(*_args: object) -> Interruption | None:
         if dependency == "evidence":
             await pause()
-        return dependency in {"settle", "publish"}
+        return Interruption.BEFORE_START if dependency in {"settle", "publish"} else None
 
     async def settle(*_args: object, **_kwargs: object) -> GatewayMessageRecord:
         if dependency == "settle":

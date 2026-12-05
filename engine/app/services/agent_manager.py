@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import tempfile
 import uuid
+from collections.abc import Collection, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -59,6 +60,12 @@ from app.services.guest_image import ensure_guest_image
 from app.services.guest_limits import GuestLimits, resolve_guest_limits
 from app.services.guest_logging import guest_log_options
 from app.services.guest_ports import guest_port_candidates, is_port_bind_conflict
+from app.services.guest_providers import (
+    GuestEndpoints,
+    guest_provider_env_key,
+    guest_provider_id,
+    resolve_guest_endpoints,
+)
 from app.services.guest_resource_config import preserve_guest_resources
 from app.services.llm import get_model_api_key
 from app.services.openclaw_gateway_config import (
@@ -68,6 +75,7 @@ from app.services.openclaw_gateway_config import (
     guest_engine_base_url,
     prepare_native_gateway_files,
 )
+from app.services.service_contracts import GatewayResourceProfile
 from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.tavily_runtime import tavily_default_skill_folder_names
 
@@ -85,26 +93,28 @@ __all__ = [
     "is_grok_subscription",
     "looks_like_oauth_access_token",
     "looks_like_xai_console_key",
+    "oauth_profile_provider",
     "openai_oauth_credential",
     "xai_oauth_credential",
 ]
 
 settings = get_settings()
 
-_XAI_GUEST_PROVIDERS = frozenset({"grok", "xai", "x-ai", "x_ai"})
 XAI_OAUTH_PROFILE_ID = "xai:default"
 OPENAI_OAUTH_PROFILE_ID = "openai:default"
+# The provider id a subscription row signs in to, with the auth profile that carries its token. The config's auth block and
+# the guest endpoints both read it, so a provider that gets a profile also keeps its default endpoint.
+_OAUTH_PROFILE_IDS = {"xai": XAI_OAUTH_PROFILE_ID, "openai": OPENAI_OAUTH_PROFILE_ID}
 _LEGACY_AUTH_PROFILES_PATH = Path("agents/main/agent/auth-profiles.json")
 _LEGACY_OAUTH_PATH = Path("credentials/oauth.json")
 _guest_config_fingerprints: dict[str, str] = {}
-
-
-def guest_provider_id(provider: str) -> str:
-    """OpenClaw bundled plugin id. Grok/xAI pool rows map to ``xai``."""
-    normalized = (provider or "").strip().lower()
-    if normalized in _XAI_GUEST_PROVIDERS:
-        return "xai"
-    return normalized
+# Bundled OpenClaw skills that no guest can use, so they only cost catalog characters on every turn: the dashboard is
+# off (`gateway.controlUi`), and create-template needs a person in the Control UI to review its draft. 2026.11.13 and
+# 2026.12.1 both ship both.
+_DISABLED_BUNDLED_SKILLS = ("control-ui", "create-template")
+# OpenClaw 2026.11.x rejects `gateway.resources`, and a rollback start rewrites the generated config from the state it
+# restored, so the key is written only for a state that records this version or a newer one.
+_RESOURCES_PROFILE_MIN_STATE_VERSION = (2026, 12, 1)
 
 
 def looks_like_xai_console_key(secret: str) -> bool:
@@ -113,14 +123,6 @@ def looks_like_xai_console_key(secret: str) -> bool:
 
 def looks_like_oauth_access_token(secret: str) -> bool:
     return secret.count(".") >= 2 and len(secret) >= 80
-
-
-def guest_provider_env_key(provider: str) -> str:
-    """Env var the guest plugin reads for this pool provider."""
-    if guest_provider_id(provider) == "xai":
-        return "XAI_API_KEY"
-    name = (provider or "").strip()
-    return f"{name.upper()}_API_KEY" if name else ""
 
 
 def guest_model_ref(model: LLMModelRecord | None) -> str | None:
@@ -140,6 +142,15 @@ def is_grok_subscription(model: LLMModelRecord | None) -> bool:
 
 def is_chatgpt_subscription(model: LLMModelRecord | None) -> bool:
     return bool((getattr(model, "auth_kind", None) or "") == AUTH_KIND_CHATGPT_SUBSCRIPTION)
+
+
+def oauth_profile_provider(model: LLMModelRecord | None) -> str | None:
+    """The provider id whose OAuth profile carries this subscription row's token: Grok to xai, ChatGPT to openai."""
+    if is_grok_subscription(model):
+        return "xai"
+    if is_chatgpt_subscription(model):
+        return "openai"
+    return None
 
 
 async def ensure_fresh_access_token(model: LLMModelRecord) -> LLMModelRecord:
@@ -170,7 +181,8 @@ def _token_expires_ms(model: LLMModelRecord) -> int:
 
 def xai_oauth_credential(model: LLMModelRecord | None) -> JsonObject | None:
     """OpenClaw auth-profile payload for a SuperGrok / X Premium row."""
-    if model is None:
+    # A ChatGPT access token is a JWT, so it passes looks_like_oauth_access_token, but it is not an xAI token.
+    if model is None or is_chatgpt_subscription(model):
         return None
     access = get_model_api_key(model).strip()
     if not access:
@@ -334,8 +346,11 @@ class AgentManager:
             block["fallbacks"] = [fallback_ref]
         return block
 
-    def _collect_provider_env(self, *models: LLMModelRecord | None) -> JsonObject:
-        env: JsonObject = {}
+    def _provider_keys(
+        self, *models: LLMModelRecord | None, warn: bool = True
+    ) -> dict[str, tuple[LLMModelRecord, str]]:
+        """Guest env var name -> the row and key the guest receives under it: the first usable row per name."""
+        keys: dict[str, tuple[LLMModelRecord, str]] = {}
         for row in models:
             if row is None:
                 continue
@@ -343,7 +358,7 @@ class AgentManager:
             if not provider:
                 continue
             key_name = guest_provider_env_key(provider)
-            if not key_name or key_name in env or not getattr(row, "api_key_encrypted", None):
+            if not key_name or key_name in keys or not getattr(row, "api_key_encrypted", None):
                 continue
             if is_grok_subscription(row) or is_chatgpt_subscription(row):
                 continue
@@ -351,14 +366,33 @@ class AgentManager:
             if not secret:
                 continue
             if guest_provider_id(provider) == "xai" and not looks_like_xai_console_key(secret):
-                logger.warning(
-                    "[OpenClaw] skipping {} env for {}; value is not an xAI console key",
-                    key_name,
-                    getattr(row, "label", None) or getattr(row, "id", provider),
-                )
+                if warn:
+                    logger.warning(
+                        "[OpenClaw] skipping {} env for {}; value is not an xAI console key",
+                        key_name,
+                        getattr(row, "label", None) or getattr(row, "id", provider),
+                    )
                 continue
-            env[key_name] = secret
-        return env
+            keys[key_name] = (row, secret)
+        return keys
+
+    @staticmethod
+    def _guest_endpoints(
+        *models: LLMModelRecord | None,
+        keys: Mapping[str, tuple[LLMModelRecord, str]],
+        stored_oauth: Collection[str] = (),
+    ) -> GuestEndpoints:
+        """Endpoints of the rows the guest can use; a subscription row has no pool endpoint.
+
+        OpenClaw 2026.11.13 and 2026.12.1 send an OAuth token to the overridden endpoint of the provider it belongs to, so
+        a provider a selected row signs in to, or whose profile the guest still stores, keeps its default endpoint.
+        """
+        signing_in = {provider for row in models if (provider := oauth_profile_provider(row)) is not None}
+        return resolve_guest_endpoints(
+            *(row for row in models if oauth_profile_provider(row) is None),
+            key_rows=[row for row, _ in keys.values()],
+            oauth_providers=signing_in.union(stored_oauth),
+        )
 
     def _atomic_write_json(self, path: Path, data: JsonObject) -> bool:
         """Write JSON. False when the file already has the same bytes."""
@@ -381,6 +415,8 @@ class AgentManager:
         db_uri = (agent_dir / "state" / "openclaw.sqlite").absolute().as_uri()
         try:
             with closing(sqlite3.connect(f"{db_uri}?mode=ro", uri=True)) as conn:
+                _ = conn.execute("PRAGMA query_only=ON")
+                _ = conn.execute("PRAGMA trusted_schema=OFF")
                 cursor = conn.execute(
                     "SELECT value_json FROM config_machine_state WHERE state_key = 'authProfiles.store'"
                 )
@@ -394,6 +430,11 @@ class AgentManager:
                     return set()
         except sqlite3.Error, ValueError, RecursionError:
             return set()
+
+    def _stored_oauth_providers(self, agent_id: uuid.UUID) -> frozenset[str]:
+        """The providers whose OAuth profile the guest's state stores, whether or not a row selects it now."""
+        stored = self._stored_oauth_profile_ids(self._agent_dir(agent_id))
+        return frozenset(provider for provider, profile_id in _OAUTH_PROFILE_IDS.items() if profile_id in stored)
 
     def _sync_guest_oauth(
         self,
@@ -440,11 +481,24 @@ class AgentManager:
         if wrote_legacy or wrote_store:
             logger.info("[OpenClaw] wrote OAuth profiles for guest {}", agent_dir.name)
 
+    def _resources_profile(self, agent_id: uuid.UUID) -> GatewayResourceProfile | None:
+        """The configured gateway resource profile when the agent's state records OpenClaw 2026.12.1 or newer."""
+        profile = settings.OPENCLAW_GUEST_RESOURCE_PROFILE
+        if profile is None:
+            return None
+        # openclaw_update_floor imports this module through its snapshot imports, so it loads at call time.
+        from app.services.openclaw_update_floor import state_version
+
+        written_by = state_version(self._agent_dir(agent_id))
+        return profile if written_by is not None and written_by >= _RESOURCES_PROFILE_MIN_STATE_VERSION else None
+
     def _guest_config_fingerprint(
         self,
         *,
         primary: LLMModelRecord | None,
         fallback: LLMModelRecord | None,
+        resources_profile: GatewayResourceProfile | None = None,
+        stored_oauth: frozenset[str] = frozenset(),
     ) -> str:
         parts: list[str] = ["native-gateway-rpc-v3"]
         for row in (primary, fallback):
@@ -456,6 +510,9 @@ class AgentManager:
             )
             digest = hashlib.sha256(secret.encode()).hexdigest()[:16] if secret.strip("|") else ""
             parts.append(f"{ref}:{kind}:{expires}:{digest}")
+        keys = self._provider_keys(primary, fallback, warn=False)
+        endpoints = self._guest_endpoints(primary, fallback, keys=keys, stored_oauth=stored_oauth).endpoints
+        parts.append(hashlib.sha256(repr(endpoints).encode()).hexdigest()[:16] if endpoints else "")
         parts.extend(
             str(value)
             for value in (
@@ -463,6 +520,7 @@ class AgentManager:
                 settings.OPENCLAW_ANTHROPIC_CACHE_RETENTION,
                 settings.OPENCLAW_BOOTSTRAP_MAX_CHARS,
                 settings.OPENCLAW_BOOTSTRAP_TOTAL_MAX_CHARS,
+                resources_profile,
             )
         )
         return "|".join(parts)
@@ -484,7 +542,12 @@ class AgentManager:
         if not agent_dir.exists():
             logger.info("[OpenClaw] skip guest config write; dir missing for {}", agent.id)
             return None
-        fingerprint = self._guest_config_fingerprint(primary=primary, fallback=fallback)
+        fingerprint = self._guest_config_fingerprint(
+            primary=primary,
+            fallback=fallback,
+            resources_profile=self._resources_profile(agent.id),
+            stored_oauth=self._stored_oauth_providers(agent.id),
+        )
         path = agent_dir / "openclaw.json"
         with GUEST_CONFIG_SCOPES.hold(agent.id):
             if path.is_file() and _guest_config_fingerprints.get(str(agent.id)) == fingerprint:
@@ -536,6 +599,17 @@ class AgentManager:
         }
         aliases = self._model_aliases(model, fallback)
         defaults["modelPolicy"] = {"allow": list(aliases) or [chosen_ref]}
+        # A guest with the default 2 GiB limit idles at 0.9 to 1.3 GiB and every running child is an in-process model
+        # stream. The defaults allow nesting to depth 5, 5 children per session, 8 running and no run timeout. Depth 1
+        # means a child cannot spawn, two children keep a session's fan-out small, and 900 s matches the longest run
+        # budget the engine sets itself (HEARTBEAT_RUN_BUDGET_SECONDS; a chat turn gets 840 s). Swarm collectors
+        # (`sessions_spawn` with `collect`) stay outside the child caps.
+        defaults["subagents"] = {
+            "maxSpawnDepth": 1,
+            "maxChildrenPerAgent": 2,
+            "maxConcurrent": 2,
+            "runTimeoutSeconds": 900,
+        }
         if settings.OPENCLAW_ANTHROPIC_CACHE_RETENTION is not None:
             for ref, entry in aliases.items():
                 if ref.startswith(("anthropic/", "anthropic-vertex/")) and isinstance(entry, dict):
@@ -548,42 +622,80 @@ class AgentManager:
             defaults["bootstrapTotalMaxChars"] = settings.OPENCLAW_BOOTSTRAP_TOTAL_MAX_CHARS
         if aliases:
             defaults["models"] = aliases
-        # The guest image selects and enables the Knowledge memory plugin; the engine leaves `plugins` and `memory` alone.
-        config: JsonObject = {"agents": {"defaults": defaults}}
+        # The guest image selects and enables the Knowledge memory plugin, so the engine leaves `memory` and the rest of
+        # `plugins` alone. It pins one entry: Skill Workshop learns skills from conversation iterations and a learned
+        # skill belongs to the agent, so on a shared agent a skill learned from one user's private conversation would be
+        # visible to every user. OpenClaw ignores the entry unless the config carries the `skillWorkshopPlugin`
+        # migration marker, so the two keys go together.
+        config: JsonObject = {
+            "agents": {"defaults": defaults},
+            "plugins": {"entries": {"skill-workshop": {"config": {"autonomous": {"mode": "off"}}}}},
+            "meta": {"migrations": {"skillWorkshopPlugin": True}},
+        }
         if gateway_token is None:
             agent_dir = self._agent_dir(agent.id)
             gateway_token = ensure_gateway_token(agent_dir) if agent_dir.exists() else secrets.token_urlsafe(24)
-        config.update(gateway_config_block(gateway_token))
+        config.update(gateway_config_block(gateway_token, self._resources_profile(agent.id)))
 
-        env = self._collect_provider_env(model, fallback)
+        keys = self._provider_keys(model, fallback)
+        env: JsonObject = {name: secret for name, (_, secret) in keys.items()}
         env["MARACLAW_API_BASE"] = guest_engine_base_url()
         config["env"] = {"vars": env}
+        endpoints = self._guest_endpoints(
+            model, fallback, keys=keys, stored_oauth=self._stored_oauth_providers(agent.id)
+        )
+        for provider_id in endpoints.conflicts:
+            logger.warning(
+                "[OpenClaw] pool rows for {} disagree on the endpoint; the key-supplying row's endpoint is used",
+                provider_id,
+            )
+        for provider_id in endpoints.withheld:
+            logger.warning(
+                "[OpenClaw] an OAuth profile signs in to {}; the guest keeps its default endpoint, not the pool row's",
+                provider_id,
+            )
+        providers = endpoints.providers(env)
+        if providers:
+            config["models"] = {"providers": providers}
         auth_profiles: JsonObject = {}
         auth_order: JsonObject = {}
-        if any(is_grok_subscription(row) for row in (model, fallback)):
-            auth_profiles[XAI_OAUTH_PROFILE_ID] = {"provider": "xai", "mode": "oauth"}
-            auth_order["xai"] = [XAI_OAUTH_PROFILE_ID]
-        if any(is_chatgpt_subscription(row) for row in (model, fallback)):
-            auth_profiles[OPENAI_OAUTH_PROFILE_ID] = {"provider": "openai", "mode": "oauth"}
-            auth_order["openai"] = [OPENAI_OAUTH_PROFILE_ID]
+        signing_in = {oauth_profile_provider(row) for row in (model, fallback)}
+        for provider, profile_id in _OAUTH_PROFILE_IDS.items():
+            if provider in signing_in:
+                auth_profiles[profile_id] = {"provider": provider, "mode": "oauth"}
+                auth_order[provider] = [profile_id]
         if auth_profiles:
             config["auth"] = {"profiles": auth_profiles, "order": auth_order}
 
         tavily_skill_env: JsonObject = {**tavily_proxy_environment(agent.id, settings)}
+        skill_entries: JsonObject = {
+            folder_name: {
+                "enabled": settings.TAVILY_PROXY_ENABLED,
+                "env": tavily_skill_env,
+            }
+            for folder_name in tavily_default_skill_folder_names()
+        }
+        for skill in _DISABLED_BUNDLED_SKILLS:
+            skill_entries[skill] = {"enabled": False}
+        # With the 68 skills a guest lists, full descriptions need 21,000 to 22,500 characters of the skills prompt
+        # budget. The default 18,000 cuts every description to about 100 characters and each skill added cuts them
+        # further. 32,000 leaves about 30% of the budget spare over the full list.
         config["skills"] = {
             "load": {"extraDirs": ["/home/node/.openclaw/skills"]},
-            "entries": {
-                folder_name: {
-                    "enabled": settings.TAVILY_PROXY_ENABLED,
-                    "env": tavily_skill_env,
-                }
-                for folder_name in tavily_default_skill_folder_names()
-            },
+            "entries": skill_entries,
+            "limits": {"maxSkillsPromptChars": 32000},
         }
         # OpenClaw enables native web_search and web_fetch unless they are explicitly denied. Agents reach the web
         # through the Tavily skills, which call the engine's Tavily proxy, and hand deep_research the pages as documents.
+        # skill_workshop is denied for the reason given with the plugin pin above: autonomous mode `off` still leaves its
+        # in-turn tool callable, and the skill it writes is loaded by every user of the agent.
+        # automations is the guest's cron tool (2026.11.13 and 2026.12.1 both name it so): a job an agent creates
+        # keeps firing on its own schedule and its result never reaches engine delivery. This does not stop `exec`
+        # from running the openclaw CLI, and it leaves automations created earlier running.
+        # sessions_create is denied because a model read the user text `/new` as a request and opened a session nobody
+        # sees; the engine creates sessions with the sessions.create RPC, which the deny does not touch.
         config["tools"] = {
-            "deny": ["web_search", "web_fetch"],
+            "deny": ["web_search", "web_fetch", "skill_workshop", "automations", "sessions_create"],
             "web": {
                 "search": {
                     "enabled": False,
@@ -596,12 +708,25 @@ class AgentManager:
             "sessions": {"visibility": "self"},
             # Tool Search defers plugin tool schemas by default. With Knowledge's save and recall tools deferred, agents
             # wrote "remember this" requests to MEMORY.md, which Knowledge never reads, so these four stay visible.
+            # deep_research stays visible too, so the model sees its full nested schema and can call it directly instead
+            # of building `request` inside dispatch_action's open `args`. In a live run all six dispatch_action calls
+            # put `budget` inside `sources`, three of them after tool_describe returned the full schema; those three
+            # were `args` strings missing the brace closing `sources`.
             "toolSearch": {
                 "exclude": [
                     {"source": "openclaw", "name": name}
-                    for name in ("knowledge_remember", "knowledge_grep", "knowledge_lookup", "knowledge_record")
+                    for name in (
+                        "knowledge_remember",
+                        "knowledge_grep",
+                        "knowledge_lookup",
+                        "knowledge_record",
+                        "deep_research",
+                    )
                 ]
             },
+            # Code Mode defaults to auto for models whose catalog entry prefers it and ignores `toolSearch.exclude`, which
+            # would hide those tools again; the Tavily skills also assume Tool Search plus `exec`.
+            "codeMode": False,
         }
 
         return config
@@ -883,6 +1008,8 @@ class AgentManager:
             _guest_config_fingerprints[str(agent.id)] = self._guest_config_fingerprint(
                 primary=models.primary,
                 fallback=models.fallback,
+                resources_profile=self._resources_profile(agent.id),
+                stored_oauth=self._stored_oauth_providers(agent.id),
             )
         self._ensure_openclaw_workspace_layout(agent_dir)
         gateway_token = ensure_gateway_token(agent_dir)

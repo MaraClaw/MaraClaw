@@ -22,13 +22,13 @@ APPROVED_DIRECT_PINS: Final = (
     "tini=0.19.0-3+b8",
     "curl=8.14.1-2+deb13u7",
     "bubblewrap=0.12.0-1~deb13u1",
-    "chromium=156.0.8078.114-1~deb13u1",
+    "chromium=156.0.8078.129-1~deb13u1",
 )
 REGRESSION_CASES: Final = (
     ("ARG TINI_VERSION=0.19.0-3+b8", "ARG TINI_VERSION=0.19.0-3+b7", "stale tini pin"),
     ("curl=8.14.1-2+deb13u7", "curl=8.14.1-2+deb13u5", "stale curl pin"),
     ("bubblewrap=0.12.0-1~deb13u1", "bubblewrap=0.11.0-2+deb13u1", "stale bubblewrap pin"),
-    ("chromium=156.0.8078.114-1~deb13u1", "chromium=156.0.8078.108-1~deb13u1", "stale Chromium pin"),
+    ("chromium=156.0.8078.129-1~deb13u1", "chromium=156.0.8078.114-1~deb13u1", "stale Chromium pin"),
     ("curl=8.14.1-2+deb13u7", "", "missing curl direct entry"),
     ("curl=8.14.1-2+deb13u7", "curl", "unpinned curl direct entry"),
     (
@@ -37,8 +37,8 @@ REGRESSION_CASES: Final = (
         "duplicate curl direct entry",
     ),
     (
-        "chromium=156.0.8078.114-1~deb13u1",
-        "chromium=156.0.8078.114-1",
+        "chromium=156.0.8078.129-1~deb13u1",
+        "chromium=156.0.8078.129-1",
         "non-security Chromium replacement",
     ),
 )
@@ -158,7 +158,7 @@ def _assert_locked_dependencies(source: str) -> None:
     ]
     bootstrap, export, install, cleanup = commands
     assert bootstrap[:2] == ["pip", "install"]
-    assert {"--no-cache-dir", "uv==0.13.10"} <= set(bootstrap)
+    assert {"--no-cache-dir", "uv==0.13.13"} <= set(bootstrap)
     assert export[:2] == ["uv", "export"]
     assert {"--locked", "--no-dev", "--no-emit-project"} <= set(export)
     assert export[export.index("--format") + 1] == "requirements.txt"
@@ -212,7 +212,7 @@ def _assert_locked_dependencies(source: str) -> None:
         expected = (["--index-url", index] if index not in (None, "") else []) + (
             ["--trusted-host", host] if host not in (None, "") else []
         )
-        assert observed[0] == ["pip", "install", "--no-cache-dir", *expected, "uv==0.13.10"]
+        assert observed[0] == ["pip", "install", "--no-cache-dir", *expected, "uv==0.13.13"]
         assert observed[1] == export
         assert observed[2] == [
             "uv",
@@ -277,7 +277,7 @@ def test_dependencies_are_locked_system_installs() -> None:
         ("--no-dev", "--only-dev"),
         ("--no-dev", "--no-dev --extra dev"),
         ("--no-dev", "--no-dev --all-extras"),
-        ("uv==0.13.10", "uv"),
+        ("uv==0.13.13", "uv"),
         ("--require-hashes", ""),
         ('--extra-index-url "${MARACLAW_TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}"', ""),
         ("--index-strategy unsafe-best-match", ""),

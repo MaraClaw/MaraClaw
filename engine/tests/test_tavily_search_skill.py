@@ -30,6 +30,7 @@ DEFAULT_TAVILY_SKILLS = (
     TAVILY_SEARCH_SKILL_FOLDER,
     TAVILY_CRAWL_SKILL_FOLDER,
 )
+DISABLED_BUNDLED_SKILLS = ("control-ui", "create-template")
 
 REMOVED_SEARCH_TOOL_NAMES = (
     "web_search",
@@ -104,7 +105,7 @@ def test_generate_openclaw_config_enables_authenticated_tavily_proxy(
 
     assert "lk_raw_must_not_leak" not in json.dumps(config)
     skills = json_object_from(json_object_from(config["skills"])["entries"])
-    assert set(skills) == set(DEFAULT_TAVILY_SKILLS)
+    assert set(skills) == set(DEFAULT_TAVILY_SKILLS) | set(DISABLED_BUNDLED_SKILLS)
     for folder_name in DEFAULT_TAVILY_SKILLS:
         entry = json_object_from(skills[folder_name])
         assert entry["enabled"] is True
@@ -136,7 +137,7 @@ def test_generate_openclaw_config_disables_tavily_without_raw_key_fallback(
 
     assert "lk_raw_must_not_leak" not in json.dumps(config)
     skills = json_object_from(json_object_from(config["skills"])["entries"])
-    assert set(skills) == set(DEFAULT_TAVILY_SKILLS)
+    assert set(skills) == set(DEFAULT_TAVILY_SKILLS) | set(DISABLED_BUNDLED_SKILLS)
     for folder_name in DEFAULT_TAVILY_SKILLS:
         assert skills[folder_name] == {"enabled": False, "env": {}}
     assert "web_search" in str_list_from_row(json_object_from(config["tools"])["deny"])

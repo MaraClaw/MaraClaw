@@ -11,7 +11,9 @@ import { useAgentLifecycle } from '@/hooks/use-agent-lifecycle'
 import { useAuth } from '@/hooks/use-auth'
 import { useOpenClawUpdate } from '@/hooks/use-openclaw-update'
 import { useTranslation } from '@/hooks/use-translation'
-import { lifecycleBlockMessage, lifecycleStartBlock, type LifecycleStartBlock } from '@/lib/agent-lifecycle-policy'
+import {
+  lifecycleBlockMessage, lifecycleStartBlock, startFailureMessage, startInProgress, startProgressMessage, type LifecycleStartBlock,
+} from '@/lib/agent-lifecycle-policy'
 import {
   canManageAgent, runtimeLossRecovery, runtimeLossSummary, startNewContainerFailureMessage, type RuntimeLossReason,
 } from '@/lib/agent-runtime-loss'
@@ -19,7 +21,7 @@ import { cn } from '@/lib/utils'
 import type { AgentOut } from '@/lib/workspace-api'
 
 type RuntimeLoss = NonNullable<AgentOut['runtime_loss']>
-type RecoveryGate = { readonly blocked: boolean; readonly reasons: readonly string[] }
+type RecoveryGate = { readonly blocked: boolean; readonly starting: boolean; readonly reasons: readonly string[] }
 
 export function AgentRuntimeLossNotice({ agent, className }: {
   readonly agent: AgentOut
@@ -68,9 +70,16 @@ function ManagerRuntimeLossNotice({ agent, loss, className }: {
         return codes.length ? codes.map((code) => owned(lifecycleBlockMessage[code]))
           : [translate(startNewContainerFailureMessage.start_ineligible)]
       }
+      case 'starting': return []
     }
   }
-  return <RuntimeLossDialog agent={agent} loss={loss} className={className} gate={{ blocked: block !== null, reasons: reasons(block) }} />
+  const start = lifecycle.data?.start
+  const startReasons = start?.state !== 'pending' ? [] : [
+    ...(startInProgress(start) ? [translate(startProgressMessage)] : []),
+    ...(start.last_failure_code ? [owned(startFailureMessage[start.last_failure_code])] : []),
+  ]
+  return <RuntimeLossDialog agent={agent} loss={loss} className={className}
+    gate={{ blocked: block !== null, starting: block === 'starting', reasons: [...reasons(block), ...startReasons] }} />
 }
 
 function RuntimeLossDialog({ agent, loss, className, gate }: {
@@ -87,10 +96,12 @@ function RuntimeLossDialog({ agent, loss, className, gate }: {
   const start = useMutation({
     mutationFn: (reason: RuntimeLossReason) => runtimeLossRecovery[reason].start(agent.id),
     onSuccess(_agent, reason) {
-      toast.success(translate(runtimeLossRecovery[reason].success))
+      const { success } = runtimeLossRecovery[reason]
+      if (success !== null) toast.success(translate(success))
       void scope.client.invalidateQueries({ queryKey: ['agent', agent.id] })
       void scope.client.invalidateQueries({ queryKey: agentUpdateKey(agent.id) })
-      void scope.client.invalidateQueries({ queryKey: agentLifecycleKey(agent.id), exact: true })
+      // Held until the lifecycle shows the accepted start, so Start never reopens between the answer and that read.
+      return scope.client.invalidateQueries({ queryKey: agentLifecycleKey(agent.id), exact: true })
     },
     onError() {
       void scope.client.invalidateQueries({ queryKey: agentLifecycleKey(agent.id), exact: true })
@@ -141,7 +152,7 @@ function RuntimeLossDialog({ agent, loss, className, gate }: {
                 <Button type="button" className="h-auto min-h-11 whitespace-normal" disabled={busy || gate.blocked}
                   aria-describedby={gate.blocked && gate.reasons.length ? reasonId : undefined}
                   onClick={() => start.mutate(loss.reason)}>
-                  {translate(busy ? recovery.pending : recovery.label)}</Button>
+                  {translate(busy || gate.starting ? recovery.pending : recovery.label)}</Button>
               ) : null}
             </div>
           </Dialog.Content>

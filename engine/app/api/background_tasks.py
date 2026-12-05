@@ -37,11 +37,14 @@ async def drain_background_tasks(grace_seconds: float = 20.0) -> None:
     _tasks.difference_update(tasks)
 
 
-def schedule_background_task(
+def launch_background_task(
     coroutine: Coroutine[object, None, object],
     description: str,
-) -> None:
-    """Start after the caller commits, in a fresh trace-only context; drop on rollback."""
+) -> asyncio.Task[object] | None:
+    """Start after the caller commits, in a fresh trace-only context; drop on rollback.
+
+    Returns the running task, or ``None`` when it was rejected or still waits for the caller's commit.
+    """
 
     def reject() -> None:
         coroutine.close()
@@ -49,8 +52,9 @@ def schedule_background_task(
 
     if not _accepting:
         reject()
-        return
+        return None
     generation = _generation
+    launched: list[asyncio.Task[object]] = []
     ctx = contextvars.Context()
     trace_id = get_trace_id()
     if trace_id is not None:
@@ -72,9 +76,19 @@ def schedule_background_task(
         task = asyncio.create_task(coroutine, name=description[:120], context=ctx)
         _tasks.add(task)
         task.add_done_callback(observe_completion, context=ctx)
+        launched.append(task)
 
     def drop() -> None:
         coroutine.close()
         logger.warning(f"Background task dropped because transaction rolled back: {description}")
 
     run_after_commit(launch, drop)
+    return launched[0] if launched else None
+
+
+def schedule_background_task(
+    coroutine: Coroutine[object, None, object],
+    description: str,
+) -> None:
+    """Start after the caller commits, in a fresh trace-only context; drop on rollback."""
+    _ = launch_background_task(coroutine, description)

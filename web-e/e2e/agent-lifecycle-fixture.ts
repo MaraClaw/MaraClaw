@@ -35,6 +35,19 @@ export async function prepareLifecycle(page: Page, initial = warningLifecycle, a
   }
 }
 
+export async function routeAgentAction(page: Page, action: 'start' | 'stop' | 'start-new-container', answer: () => { status: number; json: unknown }) {
+  const bodies: unknown[] = []
+  let calls = 0
+  await page.route(`**/api/agents/${originalAgent.id}/${action}`, (route) => {
+    expect(route.request().method()).toBe('POST')
+    expect(route.request().headers().authorization).toBe(`Bearer ${originalToken}`)
+    calls++
+    bodies.push(route.request().postData())
+    return route.fulfill(answer())
+  })
+  return { calls: () => calls, bodies }
+}
+
 export async function deferMCPRetry(page: Page) {
   const requested = Promise.withResolvers<void>()
   const response = Promise.withResolvers<number>()
