@@ -61,6 +61,7 @@ async def test_native_rpc_rematerializes_accepted_bytes_and_uses_real_guest_path
             "modelRef",
             "extraSystemPrompt",
             "timeoutSeconds",
+            "reportGateway",
         }
         payloads.append(payload)
         return wire_terminal(str(message.id))
