@@ -64,6 +64,23 @@ def test_credential_scrub_preserves_workspace_and_guest_history(
         assert secret.read_text() == "personal-secret"
 
 
+@pytest.mark.parametrize("free", [True, False])
+def test_credential_scrub_removes_the_last_good_copy_of_the_guest_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, free: bool
+) -> None:
+    # Given a guest whose last-good config copy carries every key of the source company.
+    root = tmp_path / str(uuid4())
+    root.mkdir()
+    keys = json.dumps({"env": {"vars": {"SOURCE_API_KEY": "secret"}}})
+    (root / "openclaw.json").write_text(keys, encoding="utf-8")
+    (root / "openclaw.json.last-good").write_text(keys, encoding="utf-8")
+    monkeypatch.setattr(credentials, "gogcli_secret_file", lambda _id: tmp_path / "_gogcli_secrets" / root.name / "k")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(root, free=free, source_tool_names=frozenset())
+    # Then the copy is gone in both transfer modes.
+    assert not (root / "openclaw.json.last-good").exists()
+
+
 def test_credential_cleanup_refuses_symlinked_parent(tmp_path: Path) -> None:
     # Given guest storage reached through a symlink to someone else's directory.
     real = tmp_path / "real"

@@ -1,6 +1,7 @@
 import fcntl
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import override
@@ -14,6 +15,7 @@ from app.db.errors import DbError
 from app.records.agent import AgentRecord
 from app.records.company_transfer import TransferChoice
 from app.records.company_transfer_cleanup import TransferCleanupRecord
+from app.records.llm import LLMModelRecord
 from app.services import company_transfer_cleanup as service, workspace_mirror
 from app.services.agent_state_snapshot import agent_prefix
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
@@ -220,6 +222,42 @@ async def test_transfer_cleanup_deletes_the_agents_snapshots_after_the_scrub(
     assert events == ["scrub", "delete snapshots", "detach", ("attempt", None)]
     assert not any(key.startswith(agent_prefix(item.agent_id)) for key in store.objects)
     assert len(store.objects) == 1
+
+
+async def test_a_paid_transfer_writes_the_catalog_of_the_target_company_into_the_guest_config(
+    snapshot_transfer: SnapshotTransfer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a paid transfer whose target company lists a keyed row, a keyless row and a subscription row.
+    item, _events, _store, _agent_dir = snapshot_transfer
+    target = uuid4()
+
+    def listed(auth_kind: str, key: str) -> LLMModelRecord:
+        return LLMModelRecord(uuid4(), "openai", "m", key, "m", tenant_id=target, auth_kind=auth_kind)
+
+    keyed = listed("api_key", "sealed")
+    written: list[tuple[LLMModelRecord, ...]] = []
+
+    async def pending() -> list[TransferCleanupRecord]:
+        return [replace(item, choice=TransferChoice.PAID)]
+
+    async def transfer_row(_id: object) -> SimpleNamespace:
+        return SimpleNamespace(source_tenant_id=uuid4(), target_tenant_id=target)
+
+    async def enabled(*, tenant_id: object) -> list[LLMModelRecord]:
+        assert tenant_id == target
+        return [keyed, listed("api_key", ""), listed("chatgpt_subscription", "sealed")]
+
+    def write(_agent: AgentRecord, *, primary: object, fallback: object, catalog: tuple[LLMModelRecord, ...]) -> None:
+        written.append(catalog)
+
+    monkeypatch.setattr(service.cleanup, "pending", pending)
+    monkeypatch.setattr(service.company_transfer_dao, "get", transfer_row)
+    monkeypatch.setattr(service.llm_model_dao, "list_enabled", enabled)
+    monkeypatch.setattr(service.agent_manager, "write_guest_config", write)
+    # When the cleanup rewrites the guest's configuration.
+    _ = await service.reconcile_transfer_cleanup()
+    # Then it carries the key of the keyed row only.
+    assert written == [(keyed,)]
 
 
 @pytest.mark.parametrize(("failure", "error"), [("busy", "snapshot_busy"), ("storage", "snapshot_delete_failed")])

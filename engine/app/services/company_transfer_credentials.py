@@ -37,6 +37,7 @@ def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozens
         ".openclaw-gateway-token",
         "agents/main/agent/auth-profiles.json",
         "credentials/oauth.json",
+        "openclaw.json.last-good",
     ):
         remove_artifact(agent_dir, relative)
     database = credential_path(agent_dir, "agents/main/agent/openclaw-agent.sqlite")
