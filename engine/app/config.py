@@ -675,7 +675,7 @@ class Settings(BaseSettings):
         "http://127.0.0.1:5174",
     ]
 
-    # Tavily API key: seeds the DB ring when empty; proxy uses the ring after that.
+    # Tavily API key: only a fallback the proxy uses while no stored key is usable; never written to the database.
     TAVILY_API_KEY: str = ""
     # xAI key for Search X and Grok Imagine when the tool config api_key is empty.
     XAI_API_KEY: str = ""

@@ -153,7 +153,7 @@ Self-prefixed exceptions (no double-prefix): `okr` → `/api/okr`, plus a few pu
 | `GET` | `/api/admin/platform-settings` | - | `{ invitation_code_enabled, sso_custom_domain_redirect_enabled }` |
 | `PUT` | `/api/admin/platform-settings` | Same fields optional | Updated `PlatformSettingsOut` |
 | `GET` | `/api/admin/tavily-keys` | - | Stored Tavily key ring (id, label, fingerprint, status, position). Never returns ciphertext. **Router:** `app/api/admin_tavily.py`. |
-| `POST` | `/api/admin/tavily-keys` | `{ label, api_key }` | **201** add a key. Missing/blank `label` or `api_key` → **422**. Duplicate secret → **409**. Appends to the rotation cycle. |
+| `POST` | `/api/admin/tavily-keys` | `{ label, api_key }` | **201** add a key. Missing/blank `label` or `api_key` → **422**. Duplicate secret → **409** `detail.code` `tavily_key_already_stored`; duplicate label, ignoring case → **409** `detail.code` `tavily_key_label_taken`. Appends to the rotation cycle. |
 | `DELETE` | `/api/admin/tavily-keys/{key_id}` | - | Remove a key and retarget the cursor. **404** if missing. |
 | `GET` | `/api/admin/search-analytics/summary` | Query: `start?`, `end?`, `tenant_id?` | Platform-only. Omit `tenant_id` for **entire system**; pass it to scope one org. Adds `scope: system\|org`. Counts, kind mix, unique orgs/agents, unattributed. Default last 7 days, max 90. No raw queries. **Router:** `app/api/admin_search_analytics.py`. |
 | `GET` | `/api/admin/search-analytics/timeseries` | Query: `start?`, `end?`, `tenant_id?` | Daily volume + errors. Same system vs org rule. |

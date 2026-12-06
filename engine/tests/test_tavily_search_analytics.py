@@ -548,7 +548,7 @@ async def test_oversize_request_has_no_key_lookup_upstream_or_event(
     from app.services.tavily import client as client_mod
 
     lookup = AsyncMock()
-    monkeypatch.setattr(client_mod, "ensure_env_key_seeded", lookup)
+    monkeypatch.setattr(client_mod, "current_key", lookup)
     calls = use_upstream(monkeypatch, [])
     consumed: list[int] = []
     headers = {"Authorization": "Bearer agent.digest"}

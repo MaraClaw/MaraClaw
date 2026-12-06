@@ -10,10 +10,12 @@ from uuid import UUID, uuid4
 import pytest
 
 from app.core.security import encrypt_data
-from app.records.tavily_api_key import TavilyApiKeyRecord
+from app.dao.tavily_api_key import TavilyApiKeyRecord
+from app.db.errors import UniqueViolationError
 from app.services.tavily.errors import is_quota_error
 from app.services.tavily.keys import (
     DuplicateTavilyKeyError,
+    DuplicateTavilyKeyLabelError,
     TavilyKeyNotFoundError,
     add_key,
     advance_cursor,
@@ -40,8 +42,11 @@ class MemoryKeyDao:
                 return row
         return None
 
-    async def is_empty(self) -> bool:
-        return not self.rows
+    async def get_by_label(self, label: str) -> TavilyApiKeyRecord | None:
+        for row in self.rows.values():
+            if row.label.lower() == label.lower():
+                return row
+        return None
 
     async def max_position(self) -> int | None:
         if not self.rows:
@@ -131,6 +136,37 @@ async def test_add_duplicate_fingerprint_raises(key_dao: MemoryKeyDao) -> None:
     _ = await add_key(label="a", api_key="same-secret")
     with pytest.raises(DuplicateTavilyKeyError):
         _ = await add_key(label="b", api_key="same-secret")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", ["Prod", "PROD", "prod", "  pRoD  "])
+async def test_add_duplicate_label_raises_and_stores_nothing(key_dao: MemoryKeyDao, label: str) -> None:
+    first = await add_key(label="Prod", api_key="lk-one")
+    with pytest.raises(DuplicateTavilyKeyLabelError):
+        _ = await add_key(label=label, api_key="lk-two")
+    assert list(key_dao.rows) == [first.id]
+    assert key_dao.cursor == first.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("constraint", "expected"),
+    [
+        ("ux_tavily_api_keys_label", DuplicateTavilyKeyLabelError),
+        ("uq_tavily_api_keys_fingerprint", DuplicateTavilyKeyError),
+    ],
+)
+async def test_add_race_maps_the_violated_constraint(
+    key_dao: MemoryKeyDao, monkeypatch: pytest.MonkeyPatch, constraint: str, expected: type[Exception]
+) -> None:
+    async def lose_the_race(*, obj_in: dict[str, Any]) -> TavilyApiKeyRecord:
+        del obj_in
+        raise UniqueViolationError(constraint=constraint)
+
+    monkeypatch.setattr(key_dao, "create", lose_the_race)
+    with pytest.raises(expected):
+        _ = await add_key(label="a", api_key="lk-one")
+    assert key_dao.rows == {}
 
 
 @pytest.mark.asyncio

@@ -21,12 +21,9 @@ from app.services.tavily.errors import (
 )
 from app.services.tavily.http_client import tavily_client
 from app.services.tavily.keys import (
-    DuplicateTavilyKeyError,
-    add_key,
     advance_cursor,
     current_key,
     decrypt_api_key,
-    ensure_env_key_seeded,
     mark_exhausted,
     touch_used,
 )
@@ -138,18 +135,8 @@ async def _send(
             redirects += 1
 
 
-async def _env_fallback_key() -> str | None:
-    env_key = get_settings().TAVILY_API_KEY.strip()
-    if not env_key:
-        return None
-    try:
-        record = await add_key(label="Environment TAVILY_API_KEY", api_key=env_key)
-        return decrypt_api_key(record)
-    except DuplicateTavilyKeyError:
-        current = await current_key()
-        return decrypt_api_key(current) if current is not None else env_key
-    except Exception:
-        return env_key
+def _env_fallback_key() -> str | None:
+    return get_settings().TAVILY_API_KEY.strip() or None
 
 
 async def _record_result(
@@ -323,7 +310,6 @@ async def _proxy_tavily(
     max_response_bytes: int,
     state: _CallState,
 ) -> tuple[int, str, dict[str, str]]:
-    await ensure_env_key_seeded()
     deadline.check()
     cleaned = path.lstrip("/")
     url = f"{UPSTREAM_BASE}/{cleaned}"
@@ -340,7 +326,7 @@ async def _proxy_tavily(
         # Stop before touching or trying another key. Local failures leave the ring alone.
         deadline.check()
         if record is None:
-            api_key = await _env_fallback_key()
+            api_key = _env_fallback_key()
             if api_key is None:
                 raise TavilyProxyError(503, "no Tavily API keys configured")
         else:

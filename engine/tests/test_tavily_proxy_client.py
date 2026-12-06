@@ -16,8 +16,8 @@ import pytest
 from fastapi import FastAPI, Request
 
 from app.api import tavily_proxy
+from app.dao.tavily_api_key import TavilyApiKeyRecord
 from app.dao.tavily_proxy_dao import TavilyAgentAvailability
-from app.records.tavily_api_key import TavilyApiKeyRecord
 from app.services.tavily import client as client_mod, http_client
 from app.services.tavily.client import TavilyProxyError, allowed_upstream_path, proxy_tavily
 from app.services.tavily.errors import TavilyDeadlineExceededError, TavilyLimitError, TavilyResponseTooLargeError
@@ -40,8 +40,11 @@ class MemoryKeyDao:
                 return row
         return None
 
-    async def is_empty(self) -> bool:
-        return not self.rows
+    async def get_by_label(self, label: str) -> TavilyApiKeyRecord | None:
+        for row in self.rows.values():
+            if row.label.lower() == label.lower():
+                return row
+        return None
 
     async def max_position(self) -> int | None:
         if not self.rows:
@@ -759,6 +762,7 @@ async def test_env_key_fallback_retries_until_success_or_four_failures(
         ("POST", f"https://api.tavily.com/{path}", "Bearer env-key")
     ] * min(failures + 1, 4)
     _assert_ring_untouched(ring, spy, stored)
+    assert ring.rows == {stored.id: stored}
     assert stored.last_used_at is None
     assert len(recorded) == 1
     assert recorded[0]["key_id"] is None
@@ -808,10 +812,26 @@ async def test_env_key_fallback_local_limits_are_terminal(
     assert [auth for _m, _u, auth in calls] == ["Bearer env-key"] * (prior_failures + 1)
     assert limited.stream.closed
     _assert_ring_untouched(ring, spy, stored)
+    assert ring.rows == {stored.id: stored}
     assert len(recorded) == 1
     assert recorded[0]["key_id"] is None
     assert recorded[0]["quota_rotated"] is False
     assert recorded[0]["local_failure"] is exc.value
+
+
+@pytest.mark.asyncio
+async def test_env_key_is_used_without_being_stored(
+    ring: MemoryKeyDao, limits: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limits.TAVILY_API_KEY = "env-key"
+    calls = use_upstream(monkeypatch, [FakeResponse(200, '{"ok":true}')])
+
+    status, body, _headers = await proxy_tavily(method="POST", path="search", headers={}, content=b"{}")
+
+    assert (status, body) == (200, '{"ok":true}')
+    assert [auth for _m, _u, auth in calls] == ["Bearer env-key"]
+    assert ring.rows == {}
+    assert ring.cursor is None
 
 
 @pytest.mark.asyncio

@@ -18,7 +18,7 @@ import { PasswordField } from '@/components/ui/password-field'
 import { useSessionCurrent } from '@/hooks/use-auth'
 import { useSessionMutation as useMutation } from '@/hooks/use-session-mutation'
 import { useTranslation } from '@/hooks/use-translation'
-import { createTavilyKey, deleteTavilyKey, listTavilyKeys, type TavilyKey } from '@/lib/tavily-keys-api'
+import { createTavilyKey, deleteTavilyKey, listTavilyKeys, tavilyKeyConflict, type TavilyKey } from '@/lib/tavily-keys-api'
 import { ApiError, formatApiDetail } from '@/lib/http'
 import { tavilyKeyPresentation } from '@/lib/tavily-key-presentation'
 import { SearchEngineAnalytics } from '@/pages/search-engine-analytics'
@@ -72,6 +72,7 @@ export function SearchEnginePage() {
     register,
     handleSubmit,
     reset,
+    setError,
     formState: { errors, isSubmitting },
   } = useForm<FormValues>({
     resolver: zodResolver(schema),
@@ -104,8 +105,13 @@ export function SearchEnginePage() {
     } catch (error) {
       if (!isCurrent()) return
       if (error instanceof ApiError) {
-        if (error.status === 409) {
-          setFormError(formatApiDetail(error.detail) ?? 'This Tavily API key is already stored.')
+        const conflict = tavilyKeyConflict(error)
+        if (conflict === 'label_taken') {
+          setError('label', { type: 'server', message: 'Another key already uses this label' }, { shouldFocus: true })
+          return
+        }
+        if (conflict === 'already_stored') {
+          setFormError('This Tavily API key is already stored.')
           return
         }
         if (error.status === 403) {
@@ -206,10 +212,11 @@ export function SearchEnginePage() {
                 autoComplete="off"
                 placeholder={t('Production account')}
                 aria-invalid={errors.label ? true : undefined}
+                aria-describedby={errors.label ? `${formId}-label-error` : undefined}
                 {...register('label')}
               />
               {errors.label ? (
-                <p className="text-xs text-destructive" role="alert">
+                <p id={`${formId}-label-error`} className="text-xs text-destructive" role="alert">
                   {owned(errors.label.message)}
                 </p>
               ) : null}

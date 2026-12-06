@@ -8,15 +8,19 @@ from uuid import UUID
 
 from app.config import get_settings
 from app.core.security import decrypt_data, encrypt_data
-from app.dao.tavily_api_key_dao import tavily_api_key_dao
+from app.dao.tavily_api_key import TavilyApiKeyRecord
+from app.dao.tavily_api_key_dao import LABEL_UNIQUE_CONSTRAINT, tavily_api_key_dao
 from app.db.errors import UniqueViolationError
-from app.records.tavily_api_key import TavilyApiKeyRecord
 
 EXHAUSTED_COOLDOWN = timedelta(hours=24)
 
 
 class DuplicateTavilyKeyError(Exception):
     """The same API secret is already stored."""
+
+
+class DuplicateTavilyKeyLabelError(Exception):
+    """A key with the same label, ignoring case, is already stored."""
 
 
 class TavilyKeyNotFoundError(Exception):
@@ -66,6 +70,8 @@ async def add_key(*, label: str, api_key: str) -> TavilyApiKeyRecord:
     existing = await tavily_api_key_dao.get_by_fingerprint(fingerprint)
     if existing is not None:
         raise DuplicateTavilyKeyError("This Tavily API key is already stored")
+    if await tavily_api_key_dao.get_by_label(clean_label) is not None:
+        raise DuplicateTavilyKeyLabelError("A key with the same label, ignoring case, is already stored.")
 
     max_position = await tavily_api_key_dao.max_position()
     position = 0 if max_position is None else max_position + 1
@@ -81,6 +87,8 @@ async def add_key(*, label: str, api_key: str) -> TavilyApiKeyRecord:
             }
         )
     except UniqueViolationError as exc:
+        if exc.constraint == LABEL_UNIQUE_CONSTRAINT:
+            raise DuplicateTavilyKeyLabelError("A key with the same label, ignoring case, is already stored.") from exc
         raise DuplicateTavilyKeyError("This Tavily API key is already stored") from exc
 
     cursor = await tavily_api_key_dao.get_cursor_key_id()
@@ -173,22 +181,8 @@ async def has_active_keys() -> bool:
     return bool(await tavily_api_key_dao.list_active_ordered(now=_now()))
 
 
-async def ensure_env_key_seeded() -> None:
-    """Insert env TAVILY_API_KEY as the first row when the table is empty."""
-    if not await tavily_api_key_dao.is_empty():
-        return
-    env_key = get_settings().TAVILY_API_KEY.strip()
-    if not env_key:
-        return
-    try:
-        _ = await add_key(label="Environment TAVILY_API_KEY", api_key=env_key)
-    except DuplicateTavilyKeyError:
-        return
-
-
 async def should_use_tavily_proxy() -> bool:
     settings = get_settings()
     if not settings.TAVILY_PROXY_ENABLED:
         return False
-    await ensure_env_key_seeded()
     return await has_active_keys() or bool(settings.TAVILY_API_KEY.strip())

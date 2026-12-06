@@ -9,7 +9,10 @@ from uuid import UUID
 
 from app.core.json_types import int_from_row, uuid_from_row_opt
 from app.dao.base import BaseDAO
-from app.records.tavily_api_key import TavilyApiKeyRecord
+from app.dao.tavily_api_key import TavilyApiKeyRecord
+
+# The unique index on ``lower(label)`` in the baseline.
+LABEL_UNIQUE_CONSTRAINT = "ux_tavily_api_keys_label"
 
 _KEY_COLUMNS = (
     "id",
@@ -40,6 +43,14 @@ class TavilyApiKeyDAO(BaseDAO[TavilyApiKeyRecord]):
             row = await db.fetchone(
                 f"SELECT {self._select_list()} FROM tavily_api_keys WHERE key_fingerprint = %(fingerprint)s",
                 {"fingerprint": fingerprint},
+            )
+            return TavilyApiKeyRecord.from_row(row) if row is not None else None
+
+    async def get_by_label(self, label: str) -> TavilyApiKeyRecord | None:
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"SELECT {self._select_list()} FROM tavily_api_keys WHERE lower(label) = lower(%(label)s)",
+                {"label": label},
             )
             return TavilyApiKeyRecord.from_row(row) if row is not None else None
 

@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import ANY
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 from pydantic import ValidationError
 
 from app.api.admin_tavily import TavilyKeyCreateRequest, create_tavily_key, delete_tavily_key, list_tavily_keys
-from app.records.tavily_api_key import TavilyApiKeyRecord
+from app.dao.tavily_api_key import TavilyApiKeyRecord
 from app.services.tavily.keys import DuplicateTavilyKeyError
 
 
@@ -28,8 +30,11 @@ class MemoryKeyDao:
                 return row
         return None
 
-    async def is_empty(self) -> bool:
-        return not self.rows
+    async def get_by_label(self, label: str) -> TavilyApiKeyRecord | None:
+        for row in self.rows.values():
+            if row.label.lower() == label.lower():
+                return row
+        return None
 
     async def max_position(self) -> int | None:
         if not self.rows:
@@ -110,21 +115,30 @@ async def test_admin_add_list_remove_never_returns_ciphertext(key_store: MemoryK
 
 
 @pytest.mark.asyncio
-async def test_admin_add_duplicate_returns_409(key_store: MemoryKeyDao, admin_user: Any) -> None:
+@pytest.mark.parametrize(
+    ("label", "api_key", "code"),
+    [
+        ("b", "same", "tavily_key_already_stored"),
+        ("A", "other", "tavily_key_label_taken"),
+    ],
+)
+async def test_admin_add_duplicate_returns_coded_409(
+    key_store: MemoryKeyDao, admin_user: Any, label: str, api_key: str, code: str
+) -> None:
     _ = key_store
     _ = await create_tavily_key(
         TavilyKeyCreateRequest(label="a", api_key="same"),
         current_user=admin_user,
         client_ip=None,
     )
-    with pytest.raises(Exception) as exc:
+    with pytest.raises(HTTPException) as exc:
         await create_tavily_key(
-            TavilyKeyCreateRequest(label="b", api_key="same"),
+            TavilyKeyCreateRequest(label=label, api_key=api_key),
             current_user=admin_user,
             client_ip=None,
         )
-    status = getattr(exc.value, "status_code", None)
-    assert status == 409
+    assert exc.value.status_code == 409
+    assert exc.value.detail == {"code": code, "message": ANY}
 
 
 @pytest.mark.asyncio
