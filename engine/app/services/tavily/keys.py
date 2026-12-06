@@ -173,22 +173,8 @@ async def has_active_keys() -> bool:
     return bool(await tavily_api_key_dao.list_active_ordered(now=_now()))
 
 
-async def ensure_env_key_seeded() -> None:
-    """Insert env TAVILY_API_KEY as the first row when the table is empty."""
-    if not await tavily_api_key_dao.is_empty():
-        return
-    env_key = get_settings().TAVILY_API_KEY.strip()
-    if not env_key:
-        return
-    try:
-        _ = await add_key(label="Environment TAVILY_API_KEY", api_key=env_key)
-    except DuplicateTavilyKeyError:
-        return
-
-
 async def should_use_tavily_proxy() -> bool:
     settings = get_settings()
     if not settings.TAVILY_PROXY_ENABLED:
         return False
-    await ensure_env_key_seeded()
     return await has_active_keys() or bool(settings.TAVILY_API_KEY.strip())

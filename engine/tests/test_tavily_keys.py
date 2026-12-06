@@ -40,9 +40,6 @@ class MemoryKeyDao:
                 return row
         return None
 
-    async def is_empty(self) -> bool:
-        return not self.rows
-
     async def max_position(self) -> int | None:
         if not self.rows:
             return None
