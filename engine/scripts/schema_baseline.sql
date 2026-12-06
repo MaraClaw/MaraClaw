@@ -2862,6 +2862,7 @@ CREATE TABLE IF NOT EXISTS tavily_api_keys (
 );
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tavily_api_keys_position ON tavily_api_keys (position)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_tavily_api_keys_label ON tavily_api_keys (lower(label))$ddl$);
 
 CREATE TABLE IF NOT EXISTS tavily_key_ring_state (
 	id SMALLINT NOT NULL DEFAULT 1,
