@@ -697,8 +697,17 @@ row of the agent's company that holds a stored key
 ([`company_provider_catalog`](../app/services/enterprise_llm.py), read from the database at
 each config write and sorted by id; a row whose stored key cannot be read is skipped with a
 warning). Its keys go into `env.vars` as well, so every guest holds every enabled company
-model's key. A variable that an assigned row and a catalog row both supply keeps the
-assigned row's key and endpoint. The allowlist (`modelPolicy.allow`), the alias map
+model's key. The catalog only adds: the assigned rows (primary and fallback) get exactly what
+they get without a catalog, a variable that an assigned row maps to (whatever that row's key
+state) never takes a catalog key, and the entry of an assigned row's provider is resolved from
+the assigned rows alone and then also lists the models of the catalog rows on the same
+provider id and effective endpoint (a catalog row of that variable on another endpoint is
+ignored: no key, no entry, no warning). A variable that no assigned row uses comes from the
+catalog rows alone: the first keyed row in id order supplies the key and owns the entry, and
+the others are ignored without a warning, because a conflict warning only ever names assigned
+rows. A provider the guest signs in to (a selected subscription row) or stores an OAuth
+profile for (`openai:default`, `xai:default`) is left out of the catalog entirely: no key and no
+entry of it. The allowlist (`modelPolicy.allow`), the alias map
 (`agents.defaults.models`) and the `auth` block stay assigned-only. With a non-empty catalog
 `env.vars` is sorted by variable name (`MARACLAW_API_BASE` last), `models.providers` by
 provider id and each entry's `models[]` by model id, so the same rows give the same text
@@ -752,9 +761,11 @@ spelling of the provider id (`openai-response` and `openai_response` share
 key).
 `_guest_config_fingerprint` includes the effective endpoints with their key variable names,
 so two `write_guest_config` calls that differ only in `base_url` both write. It also covers
-the key digest of every catalog row (in id order, so the order the rows were listed in does
-not matter) and the endpoints of the catalog rows, so adding, removing or rewriting a
-catalog row rewrites the file. Its prefix is `native-gateway-rpc-v4`.
+the key digest of every catalog row the config uses (in id order, so the order the rows were
+listed in does not matter; a row of a provider the guest signs in to or stores a profile for
+is out of the digest as it is out of the file) and the endpoints resolved with those rows, so
+adding, removing or rewriting such a row rewrites the file. Its prefix is
+`native-gateway-rpc-v4`.
 
 OAuth tokens and `baseUrl` (lab, mock provider with sentinel tokens on an `--internal`
 network with a sinkhole for the real hostnames, run on 2026.12.1 and 2026.11.13 with
