@@ -244,7 +244,7 @@ export function LlmModelsPage() {
       <div>
         <h1 className="font-display text-2xl font-semibold tracking-tight">{t('Models')}</h1>
         <p className="mt-2 text-muted-foreground">
-          {t('Add providers and choose the company primary and fallback models. New agents inherit both. The primary model handles every turn. The fallback is used only when the primary fails. Members cannot change these assignments.')}
+          {t('Add providers and choose the company primary and fallback models. Each choice applies to every agent in the company. The primary model handles every turn. The fallback is used only when the primary fails. Members cannot change these assignments.')}
         </p>
       </div>
 

@@ -1251,7 +1251,7 @@ export const vietnamese = {
   'Only an organization admin can configure LLM providers.': 'Chỉ quản trị viên tổ chức mới có thể cấu hình nhà cung cấp LLM.',
   'Could not add this model.': 'Không thêm được mô hình này.',
   'Could not add this model. Check your connection and try again.': 'Không thêm được mô hình này. Kiểm tra kết nối rồi thử lại.',
-  'Add providers and choose the company primary and fallback models. New agents inherit both. The primary model handles every turn. The fallback is used only when the primary fails. Members cannot change these assignments.': 'Thêm nhà cung cấp và chọn mô hình chính và dự phòng cho công ty. Trợ lý mới kế thừa cả hai. Mô hình chính xử lý mọi lượt trao đổi. Mô hình dự phòng chỉ được dùng khi mô hình chính gặp lỗi. Thành viên không thể thay đổi các lựa chọn này.',
+  'Add providers and choose the company primary and fallback models. Each choice applies to every agent in the company. The primary model handles every turn. The fallback is used only when the primary fails. Members cannot change these assignments.': 'Thêm nhà cung cấp và chọn mô hình chính và dự phòng cho công ty. Mỗi lựa chọn được áp dụng cho tất cả trợ lý của công ty. Mô hình chính xử lý mọi lượt trao đổi. Mô hình dự phòng chỉ được dùng khi mô hình chính gặp lỗi. Thành viên không thể thay đổi các lựa chọn này.',
   'A company can connect both subscriptions. Tokens stay on the server for each one.': 'Một công ty có thể kết nối cả hai gói đăng ký. Mã truy cập của mỗi gói đều được giữ trên máy chủ.',
   'Add model': 'Thêm mô hình',
   'The API key is stored encrypted. After save, only the last four characters are shown.': 'Khóa API được mã hóa khi lưu. Sau khi lưu, chỉ bốn ký tự cuối được hiển thị.',
