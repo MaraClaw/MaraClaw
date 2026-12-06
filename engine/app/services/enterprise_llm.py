@@ -185,8 +185,9 @@ def is_replaceable_api_key_row(model: LLMModelRecord | None) -> bool:
 def company_provider_rows(rows: Iterable[LLMModelRecord], tenant_id: uuid.UUID | None) -> tuple[LLMModelRecord, ...]:
     """The company catalog: the enabled API-key rows of ``tenant_id`` that hold a stored key, in id order.
 
-    Every guest of the company carries these rows' provider keys and endpoints, so a switch between their providers
-    never changes the guest's ``env`` or ``models.providers``. A subscription row is an OAuth profile file, not a key.
+    Every guest of the company carries these rows' provider keys and endpoints for the providers no assigned row and no
+    OAuth sign-in already owns (``AgentManager._effective_catalog``), so a switch between such providers never changes
+    the guest's ``env`` or ``models.providers``. A subscription row is an OAuth profile file, not a key.
     """
     return tuple(
         sorted(

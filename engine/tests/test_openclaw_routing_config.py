@@ -614,6 +614,10 @@ def variables_of(config: JsonObject) -> JsonObject:
     return json_object_from(json_object_from(config["env"])["vars"])
 
 
+def sections_of_the_assigned_rows(config: JsonObject) -> str:
+    return json.dumps([config["env"], config.get("models")])
+
+
 def without_the_slot_sections(config: JsonObject) -> str:
     defaults = json_object_from(json_object_from(config["agents"])["defaults"])
     kept = {name: value for name, value in defaults.items() if name not in ("model", "modelPolicy", "models")}
@@ -642,6 +646,8 @@ def test_an_assigned_row_wins_the_key_and_the_endpoint_a_catalog_row_of_its_prov
     manager: AgentManager, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    log = Mock()
+    monkeypatch.setattr(manager_module, "logger", log)
     assigned = replace(model("m1", "custom", "sk-assigned"), base_url="https://one.example/v1")
     sibling = replace(model("m2", "custom", "sk-sibling"), base_url="https://two.example/v1")
 
@@ -649,6 +655,110 @@ def test_an_assigned_row_wins_the_key_and_the_endpoint_a_catalog_row_of_its_prov
 
     assert variables_of(config)["CUSTOM_API_KEY"] == "sk-assigned"
     assert json_object_from(providers_of(config)["custom"])["baseUrl"] == "https://one.example/v1"
+    assert sections_of_the_assigned_rows(config) == sections_of_the_assigned_rows(generated(manager, assigned))
+    log.warning.assert_not_called()
+
+
+def test_a_keyed_catalog_row_never_gives_a_keyless_assigned_row_its_key_or_its_endpoint(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    log = Mock()
+    monkeypatch.setattr(manager_module, "logger", log)
+    internal = replace(model("internal-model", "custom"), api_key_encrypted="", base_url="http://10.0.0.5:8000/v1")
+    saas = replace(model("saas-model", "custom", "sk-saas"), base_url="https://api.saas.example/v1")
+
+    config = generated(manager, internal, catalog=(saas,))
+
+    assert sections_of_the_assigned_rows(config) == sections_of_the_assigned_rows(generated(manager, internal))
+    assert "CUSTOM_API_KEY" not in variables_of(config)
+    assert providers_of(config) == {
+        "custom": {
+            "baseUrl": "http://10.0.0.5:8000/v1",
+            "api": "openai-completions",
+            "models": [{"id": "internal-model", "name": "internal-model"}],
+        }
+    }
+    log.warning.assert_not_called()
+
+
+@pytest.mark.parametrize(("provider", "auth_kind", "name", "keyed_provider", "key"), SUBSCRIPTION_AND_KEYED_ROW)
+def test_an_api_key_catalog_row_of_the_provider_an_assigned_subscription_signs_in_to_is_left_out(
+    manager: AgentManager,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    auth_kind: str,
+    name: str,
+    keyed_provider: str,
+    key: str,
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    signing_in = subscription(provider, auth_kind, name)
+    listed = replace(model("m1", keyed_provider, key), base_url=PROXY)
+
+    config = generated(manager, signing_in, catalog=(listed,))
+
+    assert guest_provider_env_key(keyed_provider) not in variables_of(config)
+    assert providers_of(config) == {}
+
+
+@pytest.mark.parametrize(
+    ("keyed_provider", "key", "profile_id"),
+    [("openai", "sk-proxy-key", OPENAI_OAUTH_PROFILE_ID), ("xai", "xai-console-key-0123456789", XAI_OAUTH_PROFILE_ID)],
+)
+def test_an_api_key_catalog_row_of_a_provider_whose_profile_the_guest_stores_is_left_out(
+    manager: AgentManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    keyed_provider: str,
+    key: str,
+    profile_id: str,
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    store_oauth_profiles(tmp_path, profile_id)
+    assigned = replace(model("m2", "custom", "sk-custom"), base_url="https://llm.example/v1")
+    listed = replace(model("m1", keyed_provider, key), base_url=PROXY)
+
+    config = generated(manager, assigned, catalog=(listed,))
+
+    assert guest_provider_env_key(keyed_provider) not in variables_of(config)
+    assert set(providers_of(config)) == {"custom"}
+
+
+def test_a_catalog_row_on_the_endpoint_of_an_assigned_row_adds_its_model_to_that_entry_and_nothing_else(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    assigned = replace(model("m1", "custom", "sk-one"), base_url="https://one.example/v1")
+    sibling = replace(model("m2", "custom", "sk-two"), base_url="https://one.example/v1")
+    head = generated(manager, assigned)
+
+    config = generated(manager, assigned, catalog=(sibling,))
+
+    entry = json_object_from(providers_of(config)["custom"])
+    assert entry.pop("models") == [{"id": "m1", "name": "m1"}, {"id": "m2", "name": "m2"}]
+    head_entry = json_object_from(providers_of(head)["custom"])
+    _ = head_entry.pop("models")
+    assert entry == head_entry
+    assert json.dumps(config["env"]) == json.dumps(head["env"])
+
+
+def test_two_catalog_rows_of_an_unassigned_variable_on_other_endpoints_give_the_first_keyed_one_the_entry_silently(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    log = Mock()
+    monkeypatch.setattr(manager_module, "logger", log)
+    one = replace(model("m1", "custom", "sk-one"), base_url="https://one.example/v1")
+    two = replace(model("m2", "custom", "sk-two"), base_url="https://two.example/v1")
+    first = {one.id: ("sk-one", "https://one.example/v1"), two.id: ("sk-two", "https://two.example/v1")}
+    key, base_url = first[min(first, key=str)]
+
+    config = generated(manager, model("opus"), catalog=(two, one))
+
+    assert variables_of(config)["CUSTOM_API_KEY"] == key
+    assert json_object_from(providers_of(config)["custom"])["baseUrl"] == base_url
+    log.warning.assert_not_called()
 
 
 def test_a_subscription_row_in_the_catalog_reaches_neither_the_env_nor_the_providers(
@@ -711,6 +821,23 @@ def test_the_fingerprint_ignores_the_order_a_catalog_was_listed_in_and_names_the
 
     assert catalog_fingerprint(manager, second, first) == current
     assert current.split("|")[0] == "native-gateway-rpc-v4"
+
+
+def test_the_fingerprint_ignores_catalog_rows_the_guest_leaves_out(manager: AgentManager) -> None:
+    kept, left_out = model("m1", "custom", "sk-one"), model("m2", "openai", "sk-two")
+    rotated = replace(
+        left_out, api_key_encrypted=seal_credential("sk-new", model_key_context(left_out.tenant_id, left_out.id))
+    )
+    stored = frozenset({"openai"})
+
+    def fingerprint(*catalog: LLMModelRecord, stored_oauth: frozenset[str] = stored) -> str:
+        return manager._guest_config_fingerprint(
+            primary=None, fallback=None, catalog=catalog, stored_oauth=stored_oauth
+        )
+
+    assert fingerprint(kept, left_out) == fingerprint(kept)
+    assert fingerprint(kept, rotated) == fingerprint(kept, left_out)
+    assert fingerprint(kept, left_out, stored_oauth=frozenset()) != fingerprint(kept)
 
 
 def test_a_catalog_change_rewrites_the_written_config(manager: AgentManager) -> None:

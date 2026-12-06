@@ -374,8 +374,25 @@ def test_each_oauth_provider_withholds_only_its_own_entry() -> None:
 
 def catalog_endpoints(assigned: LLMModelRecord, *catalog: LLMModelRecord) -> GuestEndpoints:
     manager = AgentManager.__new__(AgentManager)
-    keys = manager._provider_keys(assigned, catalog=catalog, warn=False)
-    return AgentManager._guest_endpoints(assigned, keys=keys, catalog=catalog)
+    effective = manager._effective_catalog((assigned,), catalog, ())
+    keys = manager._provider_keys(assigned, catalog=effective, warn=False)
+    return AgentManager._guest_endpoints(assigned, keys=keys, catalog=effective)
+
+
+def test_a_catalog_row_cannot_take_the_endpoint_of_a_keyless_assigned_row() -> None:
+    keyless = row("custom", "internal", key="", base_url="http://10.0.0.5:8000/v1")
+    keyed = row("custom", "saas", base_url="https://api.saas.example/v1")
+
+    endpoints = resolve_guest_endpoints(keyless, key_rows=(), catalog=(keyed,))
+
+    assert entries(endpoints) == {
+        "custom": {
+            "baseUrl": "http://10.0.0.5:8000/v1",
+            "api": "openai-completions",
+            "models": [{"id": "internal", "name": "internal"}],
+        }
+    }
+    assert endpoints.conflicts == ()
 
 
 def test_catalog_rows_resolve_into_entries_beside_the_assigned_rows_without_signing_in_to_a_provider() -> None:

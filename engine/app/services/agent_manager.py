@@ -8,7 +8,7 @@ import shutil
 import sqlite3
 import tempfile
 import uuid
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -234,6 +234,12 @@ def _catalog_by_id(catalog: Collection[LLMModelRecord]) -> tuple[LLMModelRecord,
     return tuple(sorted(catalog, key=lambda row: str(row.id)))
 
 
+def _oauth_providers(models: Iterable[LLMModelRecord | None], stored_oauth: Collection[str]) -> frozenset[str]:
+    """The provider ids the guest signs in to (a selected subscription row) or still stores an OAuth profile for."""
+    signing_in = frozenset(provider for row in models if (provider := oauth_profile_provider(row)) is not None)
+    return signing_in.union(stored_oauth)
+
+
 def _clear_runtime(*records: AgentRecord) -> None:
     for record in records:
         record.status = AgentStatus.ERROR
@@ -352,13 +358,31 @@ class AgentManager:
             block["fallbacks"] = [fallback_ref]
         return block
 
+    @staticmethod
+    def _effective_catalog(
+        models: Iterable[LLMModelRecord | None], catalog: Collection[LLMModelRecord], stored_oauth: Collection[str]
+    ) -> tuple[LLMModelRecord, ...]:
+        """The catalog rows a guest config uses, in id order: API-key rows of providers the guest does not sign in to.
+
+        A subscription row is an OAuth profile, not a key. A provider that a selected row signs in to, or whose profile the
+        guest still stores, keeps its own credential, so the catalog leaves it alone. The generated file and its
+        fingerprint both take their catalog from here, so they cannot disagree about which rows count.
+        """
+        left_alone = _oauth_providers(models, stored_oauth)
+        return tuple(
+            row
+            for row in _catalog_by_id(catalog)
+            if oauth_profile_provider(row) is None and guest_provider_id(row.provider) not in left_alone
+        )
+
     def _provider_keys(
         self, *models: LLMModelRecord | None, catalog: Sequence[LLMModelRecord] = (), warn: bool = True
     ) -> dict[str, tuple[LLMModelRecord, str]]:
         """Guest env var name -> the row and key the guest receives under it: the first usable row per name.
 
-        The assigned ``models`` come first. A ``catalog`` row only supplies a name no assigned row does, and its skipped
-        keys are not warned about on every config write.
+        The assigned ``models`` come first and decide their names as without a catalog. A ``catalog`` row only supplies
+        a name that no assigned row maps to, whatever that row's key state, and its skipped keys are not warned about on
+        every config write.
         """
         keys: dict[str, tuple[LLMModelRecord, str]] = {}
         for row in models:
@@ -385,8 +409,9 @@ class AgentManager:
                 continue
             keys[key_name] = (row, secret)
         if catalog:
-            for key_name, supplied in self._provider_keys(*catalog, warn=False).items():
-                _ = keys.setdefault(key_name, supplied)
+            taken = {guest_provider_env_key(row.provider) for row in models if row is not None}
+            free = [row for row in catalog if guest_provider_env_key(row.provider) not in taken]
+            keys.update(self._provider_keys(*free, warn=False))
         return keys
 
     @staticmethod
@@ -396,18 +421,19 @@ class AgentManager:
         catalog: Sequence[LLMModelRecord] = (),
         stored_oauth: Collection[str] = (),
     ) -> GuestEndpoints:
-        """Endpoints of the assigned ``models`` and the company ``catalog``; a subscription row has no pool endpoint.
+        """Endpoints of the assigned ``models``, plus what the company ``catalog`` adds to them; a subscription row has no pool endpoint.
 
-        Catalog rows are API-key rows and never decide which provider the guest signs in to, so they are not ``models``.
+        The catalog (``_effective_catalog``) only adds providers no assigned row uses and models on an assigned
+        endpoint; it never decides which provider the guest signs in to, so its rows are not ``models``.
 
         OpenClaw 2026.11.13 and 2026.12.1 send an OAuth token to the overridden endpoint of the provider it belongs to, so
         a provider a selected row signs in to, or whose profile the guest still stores, keeps its default endpoint.
         """
-        signing_in = {provider for row in models if (provider := oauth_profile_provider(row)) is not None}
         return resolve_guest_endpoints(
-            *(row for row in (*models, *catalog) if oauth_profile_provider(row) is None),
+            *(row for row in models if oauth_profile_provider(row) is None),
             key_rows=[row for row, _ in keys.values()],
-            oauth_providers=signing_in.union(stored_oauth),
+            oauth_providers=_oauth_providers(models, stored_oauth),
+            catalog=catalog,
         )
 
     def _atomic_write_json(self, path: Path, data: JsonObject) -> bool:
@@ -526,7 +552,7 @@ class AgentManager:
         resources_profile: GatewayResourceProfile | None = None,
         stored_oauth: frozenset[str] = frozenset(),
     ) -> str:
-        catalog = _catalog_by_id(catalog)
+        catalog = self._effective_catalog((primary, fallback), catalog, stored_oauth)
         parts: list[str] = ["native-gateway-rpc-v4"]
         parts.extend(self._model_fingerprint(row) for row in (primary, fallback, *catalog))
         keys = self._provider_keys(primary, fallback, catalog=catalog, warn=False)
@@ -557,10 +583,10 @@ class AgentManager:
     ) -> Path | None:
         """Rewrite the bind-mounted ``openclaw.json`` for a running (or staged) guest.
 
-        The model sections depend only on the assigned slots; ``env`` and ``models.providers`` also carry the
-        company ``catalog`` (``enterprise_llm.company_provider_catalog``, read by the async caller). ``selected`` is
-        the model the caller's turn will run; it is only reported, because the turn's model travels in the Gateway RPC
-        ``provider``/``model`` parameters.
+        The model sections depend only on the assigned slots. The company ``catalog``
+        (``enterprise_llm.company_provider_catalog``, read by the async caller) only adds keys and provider entries that
+        no assigned row has. ``selected`` is the model the caller's turn will run; it is only reported, because the
+        turn's model travels in the Gateway RPC ``provider``/``model`` parameters.
         """
         agent_dir = self._agent_dir(agent.id)
         if not agent_dir.exists():
@@ -625,11 +651,12 @@ class AgentManager:
         """Generate openclaw.json config for the agent container.
 
         The default model is the primary slot; assigned models appear in the model aliases and the explicit override
-        policy. ``catalog`` (the company's API-key rows) adds provider keys and ``models.providers`` entries only, so a
-        switch between providers it holds changes none of ``env`` and ``models``. A non-empty catalog also fixes the order
-        of those sections, which would otherwise follow the slots.
+        policy. ``catalog`` (the company's API-key rows) only adds: keys and provider entries of providers no assigned row
+        uses, and the models of rows on an assigned entry's endpoint. What an assigned row gets is what it gets without
+        a catalog, and a provider the guest signs in to or stores a profile for is left out. A switch between providers
+        the catalog holds then changes none of ``env`` and ``models``; a non-empty catalog also fixes the order of those
+        sections, which would otherwise follow the slots.
         """
-        catalog = _catalog_by_id(catalog)
         chosen_ref = guest_model_ref(model) or guest_model_ref(fallback) or "openai/gpt-6.2-sol"
         defaults: JsonObject = {
             "workspace": "${OPENCLAW_STATE_DIR}/workspace",
@@ -675,15 +702,15 @@ class AgentManager:
             gateway_token = ensure_gateway_token(agent_dir) if agent_dir.exists() else secrets.token_urlsafe(24)
         config.update(gateway_config_block(gateway_token, self._resources_profile(agent.id)))
 
+        stored_oauth = self._stored_oauth_providers(agent.id)
+        catalog = self._effective_catalog((model, fallback), catalog, stored_oauth)
         keys = self._provider_keys(model, fallback, catalog=catalog)
         env: JsonObject = {name: secret for name, (_, secret) in keys.items()}
         if catalog:
             env = dict(sorted(env.items()))
         env["MARACLAW_API_BASE"] = guest_engine_base_url()
         config["env"] = {"vars": env}
-        endpoints = self._guest_endpoints(
-            model, fallback, keys=keys, catalog=catalog, stored_oauth=self._stored_oauth_providers(agent.id)
-        )
+        endpoints = self._guest_endpoints(model, fallback, keys=keys, catalog=catalog, stored_oauth=stored_oauth)
         for provider_id in endpoints.conflicts:
             logger.warning(
                 "[OpenClaw] pool rows for {} disagree on the endpoint; the key-supplying row's endpoint is used",

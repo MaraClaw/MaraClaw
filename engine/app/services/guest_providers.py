@@ -1,7 +1,7 @@
 """Pool rows as OpenClaw provider ids, env names and ``models.providers`` entries."""
 
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 
 from app.core.json_types import JsonObject, json_object_from
@@ -80,8 +80,9 @@ class GuestEndpoints:
     def providers(self, env: Mapping[str, object], *, canonical: bool = False) -> JsonObject:
         """The ``models.providers`` object, empty when no row leaves its default endpoint.
 
-        The entries follow the order the rows were given, which changes when the assigned slots do. ``canonical`` sorts
-        the entries by provider id and each entry's ``models`` by model id, so the same rows always give the same text.
+        The entries follow the order the rows were given (assigned rows first, then catalog-only providers), which changes
+        when the assigned slots do. ``canonical`` sorts the entries by provider id and each entry's ``models`` by model
+        id, so the same rows always give the same text.
         """
         endpoints = sorted(self.endpoints, key=lambda endpoint: endpoint.provider_id) if canonical else self.endpoints
         return {
@@ -90,7 +91,10 @@ class GuestEndpoints:
 
 
 def resolve_guest_endpoints(
-    *rows: LLMModelRecord | None, key_rows: Collection[LLMModelRecord], oauth_providers: Collection[str] = ()
+    *rows: LLMModelRecord | None,
+    key_rows: Collection[LLMModelRecord],
+    oauth_providers: Collection[str] = (),
+    catalog: Collection[LLMModelRecord] = (),
 ) -> GuestEndpoints:
     """Endpoints of the rows that use the guest, one per guest key variable.
 
@@ -101,33 +105,63 @@ def resolve_guest_endpoints(
 
     ``oauth_providers`` are the provider ids a subscription row signs in to. OpenClaw sends that OAuth token to an
     overridden endpoint of the same id, so those ids keep the OpenClaw default endpoint and are reported as withheld.
+
+    ``catalog`` rows only add to what ``rows`` give. A variable that a row of ``rows`` uses is resolved from those rows
+    alone, exactly as without a catalog, and its entry then also lists the models of the catalog rows that agree with
+    its owner; the other catalog rows of that variable are ignored. A variable only the catalog uses is resolved like a
+    group of ``rows``, but nothing about it is reported: conflicts and withheld ids describe ``rows`` only.
     """
-    by_variable: dict[str, list[LLMModelRecord]] = {}
-    for row in rows:
-        if row is not None and guest_provider_id(row.provider):
-            by_variable.setdefault(guest_provider_env_key(row.provider), []).append(row)
+    assigned = _by_variable(rows)
+    listed = _by_variable(catalog)
     endpoints: list[GuestEndpoint] = []
     conflicts: list[str] = []
     withheld: list[str] = []
-    for group in by_variable.values():
-        supplier = next((row for row in group if any(row is key_row for key_row in key_rows)), None)
-        owner = supplier or next((row for row in group if row.api_key_encrypted), group[0])
-        provider_id = guest_provider_id(owner.provider)
-        agreeing = [
-            row
-            for row in group
-            if guest_provider_id(row.provider) == provider_id and _effective_base_url(row) == _effective_base_url(owner)
-        ]
-        if len(agreeing) != len(group):
+    for variable, group in assigned.items():
+        provider_id, endpoint, disagrees = _resolve_group(group, listed.get(variable, []), key_rows)
+        if disagrees:
             conflicts.append(provider_id)
-        endpoint = _endpoint(provider_id, owner, agreeing, keyed=supplier is not None)
         if endpoint is None:
             continue
         if endpoint.provider_id in oauth_providers:
             withheld.append(endpoint.provider_id)
         else:
             endpoints.append(endpoint)
+    for variable, group in listed.items():
+        if variable in assigned:
+            continue
+        _, endpoint, _ = _resolve_group(group, [], key_rows)
+        if endpoint is not None and endpoint.provider_id not in oauth_providers:
+            endpoints.append(endpoint)
     return GuestEndpoints(tuple(endpoints), tuple(conflicts), tuple(withheld))
+
+
+def _by_variable(rows: Iterable[LLMModelRecord | None]) -> dict[str, list[LLMModelRecord]]:
+    by_variable: dict[str, list[LLMModelRecord]] = {}
+    for row in rows:
+        if row is not None and guest_provider_id(row.provider):
+            by_variable.setdefault(guest_provider_env_key(row.provider), []).append(row)
+    return by_variable
+
+
+def _resolve_group(
+    group: list[LLMModelRecord], listed: list[LLMModelRecord], key_rows: Collection[LLMModelRecord]
+) -> tuple[str, GuestEndpoint | None, bool]:
+    """The owner's provider id, its endpoint and whether a row of ``group`` disagrees with the owner.
+
+    The owner comes from ``group`` alone. ``listed`` rows that agree with it add their models to the endpoint.
+    """
+    supplier = next((row for row in group if any(row is key_row for key_row in key_rows)), None)
+    owner = supplier or next((row for row in group if row.api_key_encrypted), group[0])
+    provider_id = guest_provider_id(owner.provider)
+    agreeing = [row for row in group if _agrees(row, owner)]
+    models = [*agreeing, *(row for row in listed if _agrees(row, owner))]
+    return provider_id, _endpoint(provider_id, owner, models, keyed=supplier is not None), len(agreeing) != len(group)
+
+
+def _agrees(row: LLMModelRecord, owner: LLMModelRecord) -> bool:
+    return guest_provider_id(row.provider) == guest_provider_id(owner.provider) and _effective_base_url(
+        row
+    ) == _effective_base_url(owner)
 
 
 def _normalize_url(value: str | None) -> str:
