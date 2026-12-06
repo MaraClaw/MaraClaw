@@ -44,8 +44,11 @@ human-lane claim authority; its request names the lane's session. It locks the
 current tenant/owner/agent scope before that canonical `chat_sessions` row,
 refuses while any turn of the lane is delivered, and claims the lane's actual
 earliest ready pending `(created_at, id)` item. An unready
-Personal WhatsApp burst head blocks younger rows. Stored provider/model selections
-must still be eligible; dispatch never substitutes another model. Claims commit
+Personal WhatsApp burst head blocks younger rows. A stored provider/model selection
+that an assigned model still matches runs as stored. One that no assigned model
+matches any more (the company switched or retired the model after the turn was
+queued) is routed like a fresh turn at claim and the new selection is stored on the
+row; a lane stays blocked only while the company has no usable model. Claims commit
 before guest inference, with no database transaction held across RPC.
 
 `openclaw_routing` re-lists pending work after commit and schedules one
