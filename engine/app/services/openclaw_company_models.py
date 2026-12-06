@@ -10,10 +10,19 @@ configuration from the database.
 No explicit gateway restart is needed for a change between models of providers the guest already holds: its config
 carries every catalog provider's key and entry, and the guest's file watcher (``gateway.reload`` defaults to
 ``hybrid``) hot-applies ``agents.defaults.*`` model changes. A provider or API key the guest does not hold yet (a model
-created after it started, a rotated key, two same-provider rows with different keys or base URLs) rewrites
-``env.vars`` or ``models.providers``, which a running guest cannot apply live: its in-process restart preflight
-fails (``gateway restart preparation failed``), the Gateway keeps its previous configuration and refuses turns for the
-new model until the guest container restarts (``docs/guest-containers.md``).
+created after it started, a rotated key, two same-provider rows with different keys) rewrites ``env.vars`` (a key
+added, rotated or removed), the one restart-class path: a running guest cannot apply it live, and where its in-process
+restart preflight fails (``gateway restart preparation failed``) the Gateway drops that whole write and keeps its
+previous configuration. ``models.providers.<id>.baseUrl`` and ``.models`` hot-reload. The next write that touches
+only hot-reload paths applies it together with the pending key, and a turn refused for a model the running
+configuration does not allow yet is retried by the engine (``docs/guest-containers.md``,
+``docs/shared-openclaw-runtime.md``).
+
+A running guest whose state still lacks a selected Grok or ChatGPT login (an admin connected or assigned a subscription)
+cannot take it live: OpenClaw 2026.12.3 imports it only through the doctor, which needs the state database to itself,
+and refuses the whole auth store when the retired hand-off files appear beside a running Gateway. After the loop this
+push therefore hands such guests to ``openclaw_login_import.restart_guests_for_login_import``, which restarts each idle
+one once, one at a time, so its start imports the login; busy guests are retried for 15 minutes.
 """
 
 from __future__ import annotations
@@ -21,7 +30,7 @@ from __future__ import annotations
 from uuid import UUID
 
 from anyio import to_thread
-from fastapi import HTTPException, status
+from fastapi import HTTPException
 
 from app.core.logging import logger
 from app.dao.agent_dao import agent_dao
@@ -31,15 +40,9 @@ from app.services.agent_manager import agent_manager
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.llm.router import load_agent_model_bundle
 from app.services.openclaw_guest_config import GuestConfigWriteError, apply_guest_model
-from app.services.openclaw_update_exclusion import guest_write_section
+from app.services.openclaw_login_import import restart_guests_for_login_import, running_guest_needs_import
+from app.services.openclaw_update_exclusion import guest_busy, guest_write_section
 from app.services.openclaw_update_gate import OpenClawUpdateGateError
-
-
-def _guest_busy(exc: Exception) -> bool:
-    """A start, stop, upgrade or transfer cleanup owns the guest right now: an expected skip, not a failure."""
-    if isinstance(exc, HTTPException):
-        return exc.status_code == status.HTTP_423_LOCKED
-    return isinstance(exc, OpenClawUpdateGateError | WorkspaceLockTimeoutError)
 
 
 def schedule_company_models_push(tenant_id: UUID) -> None:
@@ -54,6 +57,7 @@ async def push_company_models_to_guests(tenant_id: UUID) -> None:
     async with optional_connection_ctx():
         agents = await agent_dao.list_for_tenant(tenant_id)
     pushed = 0
+    importing: list[UUID] = []
     for listed in agents:
         if listed.setup_pending:
             # Setup writes the guest configuration from the database when it completes.
@@ -69,6 +73,8 @@ async def push_company_models_to_guests(tenant_id: UUID) -> None:
                     bundle = await load_agent_model_bundle(agent)
                 await apply_guest_model(agent, bundle, None)
                 pushed += 1
+                if await running_guest_needs_import(agent, bundle):
+                    importing.append(agent.id)
         except (
             OpenClawUpdateGateError,
             WorkspaceLockTimeoutError,
@@ -78,7 +84,7 @@ async def push_company_models_to_guests(tenant_id: UUID) -> None:
             OSError,
         ) as exc:
             # The next claimed turn rewrites this guest's configuration from the database.
-            if _guest_busy(exc):
+            if guest_busy(exc):
                 logger.info(
                     "Company model push deferred to next turn agent_id={} tenant_id={} reason={}",
                     listed.id,
@@ -93,3 +99,5 @@ async def push_company_models_to_guests(tenant_id: UUID) -> None:
                 type(exc).__name__,
             )
     logger.info("Company model push finished tenant_id={} guests={} agents={}", tenant_id, pushed, len(agents))
+    if importing:
+        await restart_guests_for_login_import(tenant_id, importing)

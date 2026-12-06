@@ -140,10 +140,13 @@ async def test_a_lost_member_cancels_the_batch_instead_of_dispatching_a_partial_
     assert lane.guest.written == []
 
 
-async def test_a_stored_model_that_is_no_longer_assigned_is_never_substituted(lane: Lane) -> None:
-    # Given a queued row that names a model the company no longer has.
+async def test_a_stored_model_that_is_no_longer_assigned_blocks_the_lane_only_without_a_usable_model(
+    lane: Lane,
+) -> None:
+    # Given a queued row that names a model the company no longer has, and a company with no usable model.
     gone = guest_model_ref(model_named("retired"))
     queued = await legacy_row(lane, "web", model_ref=gone)
+    lane.guest.bundle.primary = None
     # When dispatch is attempted.
     blocked = await claim(lane)
     # Then it stays pending with no guest write; once the model is assigned again it runs on exactly that model.

@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app.api import background_tasks, enterprise as enterprise_api
+from app.core.domain.agents import AgentStatus
 from app.dao.llm_dao import llm_model_dao
 from app.records.agent import AgentRecord
 from app.records.llm import LLMModelRecord
@@ -106,6 +107,78 @@ async def test_push_rewrites_every_company_guest_and_survives_a_blocked_one(monk
     log.opt.assert_not_called()
     deferred = {call.args[1]: call.args[3] for call in log.info.call_args_list if "deferred" in call.args[0]}
     assert deferred == {blocked.id: "OpenClawUpdateInProgressError", starting.id: "WorkspaceLockTimeoutError"}
+
+
+def _push_world(monkeypatch, tmp_path, agents: list[AgentRecord], needing: set[uuid.UUID]) -> list[uuid.UUID]:
+    """Company guests on an old primary, a push to a new one, and the guests whose state needs a login import.
+
+    Answers the ids the state was asked about.
+    """
+    old, new = _model("old-main"), _model("new-main")
+    models = {row.id: row for row in (old, new)}
+    monkeypatch.setattr(agent_manager, "_agent_dir", lambda agent_id: tmp_path / str(agent_id))
+    for agent in agents:
+        (tmp_path / str(agent.id)).mkdir()
+        _ = agent_manager.write_guest_config(agent, primary=old)
+    rows = {agent.id: replace(agent, primary_model_id=new.id) for agent in agents}
+    asked: list[uuid.UUID] = []
+
+    def import_needed(agent_id: uuid.UUID, _primary: object, _fallback: object) -> bool:
+        asked.append(agent_id)
+        return agent_id in needing
+
+    monkeypatch.setattr(push.agent_dao, "list_for_tenant", AsyncMock(return_value=list(rows.values())))
+    monkeypatch.setattr(push.agent_dao, "get", AsyncMock(side_effect=lambda agent_id: rows[agent_id]))
+    monkeypatch.setattr(llm_model_dao, "get_many", AsyncMock(side_effect=lambda ids: [models[i] for i in ids]))
+    monkeypatch.setattr(enterprise_llm, "company_provider_catalog", AsyncMock(return_value=()))
+    monkeypatch.setattr(openclaw_update_exclusion, "assert_no_active_run", AsyncMock())
+    monkeypatch.setattr(openclaw_update_exclusion, "assert_transfer_ready", AsyncMock())
+    monkeypatch.setattr(agent_manager, "oauth_import_needed", import_needed)
+    return asked
+
+
+@pytest.mark.asyncio
+async def test_push_hands_the_running_guests_that_need_a_login_to_the_import_phase_after_every_rewrite(
+    monkeypatch, tmp_path
+):
+    # Given running guests around one that needs no import, a stopped one, one without a container and one in setup.
+    running = {"status": AgentStatus.RUNNING, "container_id": "container-1"}
+    first, ready, stopped, bare, in_setup, last = (
+        _agent(**running),
+        _agent(**running),
+        _agent(status=AgentStatus.STOPPED, container_id="container-2"),
+        _agent(status=AgentStatus.RUNNING),
+        _agent(setup_pending=True, **running),
+        _agent(**running),
+    )
+    agents = [first, ready, stopped, bare, in_setup, last]
+    asked = _push_world(monkeypatch, tmp_path, agents, needing={first.id, stopped.id, bare.id, in_setup.id, last.id})
+    phases: list[tuple[uuid.UUID, list[uuid.UUID], list[object]]] = []
+
+    async def import_phase(tenant_id: uuid.UUID, agent_ids: list[uuid.UUID]) -> None:
+        phases.append((tenant_id, list(agent_ids), [_defaults_model(tmp_path / str(a.id)) for a in (first, last)]))
+
+    monkeypatch.setattr(push, "restart_guests_for_login_import", import_phase)
+
+    # When the company's models are pushed.
+    await push.push_company_models_to_guests(_TENANT)
+
+    # Then only running guests with a container were asked, and those that need an import go to the import phase
+    # once, after the rewrite of the guests behind them too.
+    assert asked == [first.id, ready.id, last.id]
+    assert phases == [(_TENANT, [first.id, last.id], [{"primary": "anthropic/new-main"}] * 2)]
+
+
+@pytest.mark.asyncio
+async def test_push_without_a_guest_that_needs_a_login_does_not_start_the_import_phase(monkeypatch, tmp_path):
+    guest = _agent(status=AgentStatus.RUNNING, container_id="container-1")
+    _ = _push_world(monkeypatch, tmp_path, [guest], needing=set())
+    import_phase = AsyncMock()
+    monkeypatch.setattr(push, "restart_guests_for_login_import", import_phase)
+
+    await push.push_company_models_to_guests(_TENANT)
+
+    import_phase.assert_not_awaited()
 
 
 @pytest.mark.asyncio
