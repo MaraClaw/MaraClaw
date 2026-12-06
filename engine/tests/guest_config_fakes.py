@@ -6,6 +6,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -17,7 +18,7 @@ from app.core.stored_credentials import seal_credential
 from app.core.thread_lanes import ThreadLane
 from app.dao.credential_contexts import model_key_context
 from app.records.llm import LLMModelRecord
-from app.services import agent_manager as manager_module
+from app.services import agent_manager as manager_module, enterprise_llm
 from app.services.agent_manager import AgentManager
 
 LANE_THREAD_PREFIX = "guest-config-lane"
@@ -83,8 +84,9 @@ def blocking(monkeypatch: pytest.MonkeyPatch) -> BlockingCalls:
 
 @pytest.fixture
 def guest_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """One directory per agent id under `tmp_path`, as the real manager lays them out, and no stale fingerprints."""
+    """One directory per agent id under `tmp_path`, as the real manager lays them out, no stale fingerprints, no catalog."""
     monkeypatch.setattr(manager_module.agent_manager, "_agent_dir", lambda agent_id: tmp_path / str(agent_id))
+    monkeypatch.setattr(enterprise_llm, "company_provider_catalog", AsyncMock(return_value=()))
     manager_module._guest_config_fingerprints.clear()
     return tmp_path
 

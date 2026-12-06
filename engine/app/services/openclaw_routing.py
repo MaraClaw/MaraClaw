@@ -6,6 +6,7 @@ import asyncio
 from typing import TYPE_CHECKING, Literal, assert_never
 from uuid import UUID
 
+import anyio
 from fastapi import HTTPException
 
 from app.core.logging import logger
@@ -138,10 +139,12 @@ async def _run_inbox_wake(agent: AgentRecord, _content: str, message_id: UUID | 
     try:
         from app.services.openclaw_gateway_delivery import publish_report, settle_native_report
         from app.services.openclaw_gateway_rpc import (
+            MODEL_POLICY_RETRY_DELAYS,
             NotAdmittedOutcome,
             TerminalOutcome,
             UncertainOutcome,
             execute_gateway_turn,
+            refused_by_model_policy,
         )
 
         try:
@@ -158,6 +161,17 @@ async def _run_inbox_wake(agent: AgentRecord, _content: str, message_id: UUID | 
         try:
             try:
                 outcome = await execute_gateway_turn(agent, claimed, timing=timeline)
+                for attempt, delay in enumerate(MODEL_POLICY_RETRY_DELAYS, start=2):
+                    # A refusal the gateway gave before it started the turn: nothing ran, so the same claim runs it again.
+                    if not refused_by_model_policy(outcome):
+                        break
+                    logger.info(
+                        "[OpenClaw] message {} refused by the guest model allowlist on attempt {}",
+                        claimed.id,
+                        attempt - 1,
+                    )
+                    await anyio.sleep(delay)
+                    outcome = await execute_gateway_turn(agent, claimed, timing=timeline, attempt=attempt)
             finally:
                 release_turn()
         except WorkspaceLockTimeoutError, GuestConfigWriteError, OpenClawUpdateGateError:

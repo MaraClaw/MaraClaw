@@ -15,6 +15,7 @@ from app.services.agent_credential_capture import CapturePlan, bind_capture, cap
 from app.services.agent_credential_injection import inject_credentials
 from app.services.channels.config import get_channel_config_metadata
 from app.services.channels.redact import channel_config_out
+from app.services.enterprise_llm import company_provider_catalog
 from app.services.llm.utils import get_model_api_key
 from credential_revision_fakes import ScriptClient, idle
 from test_credential_revision_postgres import credential, db
@@ -141,6 +142,54 @@ async def test_model_row_substitution_fails_on_every_secret_read(db: DbConnectio
     replaced = await models.update(db_obj=metadata, obj_in={"api_key_encrypted": "replacement-key"})
     assert get_model_api_key(replaced) == "replacement-key"
     assert await models.delete(record_id=copied.id) is not None
+
+
+async def test_the_readable_enabled_list_skips_a_row_whose_key_does_not_open_and_keeps_the_others(
+    db: DbConnection,
+) -> None:
+    company = await tenant(db)
+    base = {"tenant_id": company, "provider": "openai", "enabled": True}
+    original = await models.create(
+        obj_in={**base, "model": "model-a", "label": "Original", "api_key_encrypted": "key-a"}
+    )
+    copied = await models.create(obj_in={**base, "model": "model-b", "label": "Copied", "api_key_encrypted": "key-b"})
+    intact = await models.create(obj_in={**base, "model": "model-c", "label": "Intact", "api_key_encrypted": "key-c"})
+    await db.execute(
+        "UPDATE llm_models SET api_key_encrypted = %(secret)s WHERE id = %(id)s",
+        {"secret": original.api_key_encrypted, "id": copied.id},
+    )
+
+    with pytest.raises(StoredCredentialError):
+        await models.list_enabled(tenant_id=company)
+
+    assert [row.id for row in await models.list_enabled_readable(tenant_id=company)] == sorted([original.id, intact.id])
+
+
+async def test_the_company_catalog_lists_only_the_enabled_keyed_rows_of_that_company(db: DbConnection) -> None:
+    company, other = await tenant(db), await tenant(db)
+    listed = await models.create(
+        obj_in={
+            "tenant_id": company,
+            "provider": "openai",
+            "model": "listed",
+            "label": "Listed",
+            "api_key_encrypted": "k",
+        }
+    )
+    for tenant_id, enabled in ((company, False), (other, True), (None, True)):
+        _ = await models.create(
+            obj_in={
+                "tenant_id": tenant_id,
+                "provider": "openai",
+                "model": "unlisted",
+                "label": "Unlisted",
+                "api_key_encrypted": "k",
+                "enabled": enabled,
+            }
+        )
+
+    assert [row.id for row in await company_provider_catalog(company)] == [listed.id]
+    assert await company_provider_catalog(None) == ()
 
 
 @pytest.mark.parametrize(

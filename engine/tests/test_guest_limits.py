@@ -46,6 +46,7 @@ def join_organization(monkeypatch, agent: AgentRecord, outcome) -> AsyncMock:
     monkeypatch.setattr(
         "app.services.enterprise_llm.ensure_agent_company_models", AsyncMock(side_effect=lambda candidate: candidate)
     )
+    monkeypatch.setattr("app.services.enterprise_llm.company_provider_catalog", AsyncMock(return_value=()))
     return tier_lookup(monkeypatch, outcome)
 
 

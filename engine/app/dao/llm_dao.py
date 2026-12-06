@@ -8,6 +8,7 @@ from typing import ClassVar, final, override
 from uuid import UUID, uuid4
 
 from app.core.json_types import str_from_row, uuid_from_row, uuid_from_row_opt
+from app.core.logging import logger
 from app.core.stored_credentials import StoredCredentialError, open_credential, seal_credential
 from app.dao.base import BaseDAO
 from app.dao.credential_contexts import model_key_context
@@ -114,6 +115,26 @@ class LLMModelDAO(BaseDAO[LLMModelRecord]):
                 params or None,
             )
             return [self._from_row(row) for row in rows]
+
+    async def list_enabled_readable(self, *, tenant_id: UUID) -> Sequence[LLMModelRecord]:
+        """The company's enabled rows in id order, without a row whose stored key no longer opens.
+
+        `list_enabled` raises `StoredCredentialError` for one tampered row; a caller that cannot let one bad row take
+        every other row down (the guest config catalog) uses this and gets a warning per skipped row instead.
+        """
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT {self._select_list()} FROM llm_models "
+                "WHERE enabled = TRUE AND tenant_id = %(tenant_id)s ORDER BY id ASC",
+                {"tenant_id": tenant_id},
+            )
+        readable: list[LLMModelRecord] = []
+        for row in rows:
+            try:
+                readable.append(self._from_row(row))
+            except StoredCredentialError:
+                logger.warning("[llm] skipping model {}: its stored key cannot be read", row["id"])
+        return readable
 
     async def first_enabled_id_for_tenant(self, tenant_id: UUID) -> UUID | None:
         async with self.session() as db:

@@ -1,9 +1,10 @@
 import json
 import sqlite3
+from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -15,11 +16,12 @@ from app.core.stored_credentials import seal_credential
 from app.dao.credential_contexts import model_key_context
 from app.records.agent import AgentRecord
 from app.records.llm import LLMModelRecord
-from app.services import agent_manager as manager_module, guest_providers as guest_providers_module
+from app.services import agent_manager as manager_module, enterprise_llm, guest_providers as guest_providers_module
 from app.services.agent_manager import (
     OPENAI_OAUTH_PROFILE_ID,
     XAI_OAUTH_PROFILE_ID,
     AgentManager,
+    _GuestModels,
     guest_model_ref,
 )
 from app.services.guest_providers import guest_provider_env_key, guest_provider_id
@@ -265,9 +267,17 @@ def test_alternating_selected_slots_write_the_config_once(
     assert '"primary": "anthropic/opus"' in path.read_text(encoding="utf-8")
 
 
-def generated(manager: AgentManager, primary: LLMModelRecord, fallback: LLMModelRecord | None = None) -> JsonObject:
+def generated(
+    manager: AgentManager,
+    primary: LLMModelRecord,
+    fallback: LLMModelRecord | None = None,
+    *,
+    catalog: Sequence[LLMModelRecord] = (),
+) -> JsonObject:
     agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
-    return manager._generate_openclaw_config(agent, primary, fallback=fallback, gateway_token="test-token")
+    return manager._generate_openclaw_config(
+        agent, primary, fallback=fallback, catalog=catalog, gateway_token="test-token"
+    )
 
 
 @pytest.mark.parametrize(
@@ -598,6 +608,144 @@ def test_a_base_url_the_generated_config_ignores_does_not_rewrite_it(manager: Ag
     assert manager.write_guest_config(agent, primary=replace(first, base_url="https://two.example")) == path
 
     assert path.read_text(encoding="utf-8") == "sentinel-unchanged"
+
+
+def variables_of(config: JsonObject) -> JsonObject:
+    return json_object_from(json_object_from(config["env"])["vars"])
+
+
+def without_the_slot_sections(config: JsonObject) -> str:
+    defaults = json_object_from(json_object_from(config["agents"])["defaults"])
+    kept = {name: value for name, value in defaults.items() if name not in ("model", "modelPolicy", "models")}
+    return json.dumps({**config, "agents": {"defaults": kept}})
+
+
+def test_a_catalog_adds_the_keys_and_entries_of_other_providers_and_leaves_the_slot_sections_assigned_only(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    primary = model("opus", "anthropic", "sk-opus")
+    listed = replace(model("m1", "custom", "sk-custom"), base_url="https://llm.example/v1")
+    catalog = (primary, listed, model("gpt-5.4", "openai", "sk-gpt"))
+
+    config = generated(manager, primary, catalog=catalog)
+
+    keys = {name: value for name, value in variables_of(config).items() if name != "MARACLAW_API_BASE"}
+    assert keys == {"ANTHROPIC_API_KEY": "sk-opus", "CUSTOM_API_KEY": "sk-custom", "OPENAI_API_KEY": "sk-gpt"}
+    assert set(providers_of(config)) == {"custom"}
+    defaults = json_object_from(json_object_from(config["agents"])["defaults"])
+    assert defaults["models"] == {"anthropic/opus": {"alias": "primary"}}
+    assert defaults["modelPolicy"] == {"allow": ["anthropic/opus"]}
+
+
+def test_an_assigned_row_wins_the_key_and_the_endpoint_a_catalog_row_of_its_provider_also_claims(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    assigned = replace(model("m1", "custom", "sk-assigned"), base_url="https://one.example/v1")
+    sibling = replace(model("m2", "custom", "sk-sibling"), base_url="https://two.example/v1")
+
+    config = generated(manager, assigned, catalog=(sibling,))
+
+    assert variables_of(config)["CUSTOM_API_KEY"] == "sk-assigned"
+    assert json_object_from(providers_of(config)["custom"])["baseUrl"] == "https://one.example/v1"
+
+
+def test_a_subscription_row_in_the_catalog_reaches_neither_the_env_nor_the_providers(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    keyed = replace(model("m1", "custom", "sk-custom"), base_url="https://llm.example/v1")
+    signing_in = replace(model("gpt-5.6-terra", "openai", "sk-sub"), auth_kind="chatgpt_subscription", base_url=PROXY)
+
+    config = generated(manager, keyed, catalog=(keyed, signing_in))
+
+    assert "OPENAI_API_KEY" not in variables_of(config)
+    assert set(providers_of(config)) == {"custom"}
+    assert "auth" not in config
+
+
+def test_switching_the_slots_between_catalog_providers_changes_only_the_slot_sections(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    custom = replace(model("m-custom", "custom", "sk-custom"), base_url="https://llm.example/v1")
+    deep_z, deep_a = model("z-chat", "deepseek", "sk-deep"), model("a-chat", "deepseek", "sk-deep")
+    gpt = replace(model("gpt-5.4", "openai", "sk-gpt"), base_url=PROXY)
+    catalog = (custom, deep_z, deep_a, gpt)
+
+    slots = ((custom, deep_z), (deep_z, custom), (gpt, custom), (deep_a, gpt))
+    configs = [generated(manager, primary, fallback, catalog=catalog) for primary, fallback in slots]
+
+    assert len({json.dumps(config["env"]) for config in configs}) == 1
+    assert len({json.dumps(config["models"]) for config in configs}) == 1
+    assert len({without_the_slot_sections(config) for config in configs}) == 1
+    assert set(providers_of(configs[0])) == {"custom", "deepseek", "openai"}
+    assert len({json.dumps(config["agents"]) for config in configs}) == len(slots)
+
+
+def catalog_fingerprint(manager: AgentManager, *catalog: LLMModelRecord) -> str:
+    return manager._guest_config_fingerprint(primary=None, fallback=None, catalog=catalog)
+
+
+def test_the_fingerprint_changes_when_a_catalog_row_is_added_or_removed(manager: AgentManager) -> None:
+    first, second = model("m1", "custom"), model("m2", "openai")
+    both = catalog_fingerprint(manager, first, second)
+
+    assert catalog_fingerprint(manager, first) != both
+    assert catalog_fingerprint(manager, first, second, model("m3", "deepseek")) != both
+
+
+def test_the_fingerprint_changes_when_the_key_of_a_catalog_row_is_rewritten(manager: AgentManager) -> None:
+    row = model("m1", "custom", "sk-old")
+    rotated = replace(row, api_key_encrypted=seal_credential("sk-new", model_key_context(row.tenant_id, row.id)))
+
+    assert catalog_fingerprint(manager, rotated) != catalog_fingerprint(manager, row)
+
+
+def test_the_fingerprint_ignores_the_order_a_catalog_was_listed_in_and_names_the_v4_format(
+    manager: AgentManager,
+) -> None:
+    first, second = model("m1", "custom"), model("m2", "openai")
+    current = catalog_fingerprint(manager, first, second)
+
+    assert catalog_fingerprint(manager, second, first) == current
+    assert current.split("|")[0] == "native-gateway-rpc-v4"
+
+
+def test_a_catalog_change_rewrites_the_written_config(manager: AgentManager) -> None:
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    first, second = model("m1", "custom", "sk-one"), model("m2", "openai", "sk-two")
+    path = manager.write_guest_config(agent, primary=None, catalog=(first,))
+    assert path is not None
+    assert "sk-two" not in path.read_text(encoding="utf-8")
+
+    assert manager.write_guest_config(agent, primary=None, catalog=(first, second)) == path
+
+    assert "sk-two" in path.read_text(encoding="utf-8")
+
+
+async def test_the_async_write_reads_the_catalog_of_the_agents_company(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    company = uuid4()
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4(), tenant_id=company)
+    catalog = AsyncMock(return_value=(model("m1", "custom", "sk-listed"),))
+    monkeypatch.setattr(enterprise_llm, "company_provider_catalog", catalog)
+
+    path = await manager.write_guest_config_async(agent, primary=None)
+
+    catalog.assert_awaited_once_with(company)
+    assert path is not None
+    assert "sk-listed" in path.read_text(encoding="utf-8")
+
+
+def test_a_start_installs_the_catalog_it_loaded_into_the_guest_config(manager: AgentManager, tmp_path: Path) -> None:
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+
+    manager._install_guest_config(agent, _GuestModels(None, None, (model("m1", "custom", "sk-listed"),)), tmp_path)
+
+    assert "sk-listed" in (tmp_path / "openclaw.json").read_text(encoding="utf-8")
 
 
 RESOURCE_PROFILE = "OPENCLAW_GUEST_RESOURCE_PROFILE"

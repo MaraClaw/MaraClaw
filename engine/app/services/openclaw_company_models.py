@@ -1,16 +1,19 @@
 """Push a company's model change to every OpenClaw guest in that company.
 
 Routes update the agent model slots in the database; this runs after that commit and rewrites each guest's
-``openclaw.json`` from its fresh slots, so a running guest picks up the new default and fallback without waiting for
-its next turn. The write is fingerprint-idempotent: guests whose slots did not change are left untouched. A guest
-skipped here (upgrade in progress, transfer cleanup, busy workspace) still gets the fresh config when its next turn
-is claimed, because the claim rewrites the configuration from the database.
+``openclaw.json`` from its fresh slots and the company's provider catalog (every enabled API-key model), so a running
+guest picks up the new default and fallback without waiting for its next turn. The write is fingerprint-idempotent:
+guests whose slots and catalog did not change are left untouched. A guest skipped here (upgrade in progress, transfer
+cleanup, busy workspace) still gets the fresh config when its next turn is claimed, because the claim rewrites the
+configuration from the database.
 
-No explicit gateway restart is needed for a change between models of providers the guest already has: the guest's
-file watcher (``gateway.reload`` defaults to ``hybrid``) hot-applies ``agents.defaults.*`` model changes. A change of
-provider or API key also rewrites ``env.vars``, which a running guest cannot apply live: its in-process restart
-preflight fails (``gateway restart preparation failed``), the Gateway keeps its previous configuration and refuses
-turns for the new model until the guest container restarts (``docs/guest-containers.md``).
+No explicit gateway restart is needed for a change between models of providers the guest already holds: its config
+carries every catalog provider's key and entry, and the guest's file watcher (``gateway.reload`` defaults to
+``hybrid``) hot-applies ``agents.defaults.*`` model changes. A provider or API key the guest does not hold yet (a model
+created after it started, a rotated key, two same-provider rows with different keys or base URLs) rewrites
+``env.vars`` or ``models.providers``, which a running guest cannot apply live: its in-process restart preflight
+fails (``gateway restart preparation failed``), the Gateway keeps its previous configuration and refuses turns for the
+new model until the guest container restarts (``docs/guest-containers.md``).
 """
 
 from __future__ import annotations

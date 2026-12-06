@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Iterable, Mapping
 from contextlib import asynccontextmanager
 
 from fastapi import HTTPException, status
@@ -180,6 +180,31 @@ def subscription_replaces_api_key(subscription: LLMModelRecord, current: LLMMode
 
 def is_replaceable_api_key_row(model: LLMModelRecord | None) -> bool:
     return is_grok_api_key_row(model) or is_openai_api_key_row(model)
+
+
+def company_provider_rows(rows: Iterable[LLMModelRecord], tenant_id: uuid.UUID | None) -> tuple[LLMModelRecord, ...]:
+    """The company catalog: the enabled API-key rows of ``tenant_id`` that hold a stored key, in id order.
+
+    Every guest of the company carries these rows' provider keys and endpoints, so a switch between their providers
+    never changes the guest's ``env`` or ``models.providers``. A subscription row is an OAuth profile file, not a key.
+    """
+    return tuple(
+        sorted(
+            (
+                row
+                for row in rows
+                if model_usable_in_tenant(row, tenant_id) and not is_subscription_row(row) and row.api_key_encrypted
+            ),
+            key=lambda row: str(row.id),
+        )
+    )
+
+
+async def company_provider_catalog(tenant_id: uuid.UUID | None) -> tuple[LLMModelRecord, ...]:
+    """``company_provider_rows`` read fresh from the database; a row whose stored key cannot be read is left out."""
+    if tenant_id is None:
+        return ()
+    return company_provider_rows(await llm_model_dao.list_enabled_readable(tenant_id=tenant_id), tenant_id)
 
 
 def assert_distinct_model_slots(

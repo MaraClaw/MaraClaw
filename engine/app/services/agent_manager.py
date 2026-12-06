@@ -8,7 +8,7 @@ import shutil
 import sqlite3
 import tempfile
 import uuid
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -226,6 +226,12 @@ def openai_oauth_credential(model: LLMModelRecord | None) -> JsonObject | None:
 class _GuestModels:
     primary: LLMModelRecord | None
     fallback: LLMModelRecord | None
+    catalog: tuple[LLMModelRecord, ...] = ()
+
+
+def _catalog_by_id(catalog: Collection[LLMModelRecord]) -> tuple[LLMModelRecord, ...]:
+    """The company catalog in id order, so the file and its fingerprint do not depend on the order it was listed in."""
+    return tuple(sorted(catalog, key=lambda row: str(row.id)))
 
 
 def _clear_runtime(*records: AgentRecord) -> None:
@@ -347,9 +353,13 @@ class AgentManager:
         return block
 
     def _provider_keys(
-        self, *models: LLMModelRecord | None, warn: bool = True
+        self, *models: LLMModelRecord | None, catalog: Sequence[LLMModelRecord] = (), warn: bool = True
     ) -> dict[str, tuple[LLMModelRecord, str]]:
-        """Guest env var name -> the row and key the guest receives under it: the first usable row per name."""
+        """Guest env var name -> the row and key the guest receives under it: the first usable row per name.
+
+        The assigned ``models`` come first. A ``catalog`` row only supplies a name no assigned row does, and its skipped
+        keys are not warned about on every config write.
+        """
         keys: dict[str, tuple[LLMModelRecord, str]] = {}
         for row in models:
             if row is None:
@@ -374,22 +384,28 @@ class AgentManager:
                     )
                 continue
             keys[key_name] = (row, secret)
+        if catalog:
+            for key_name, supplied in self._provider_keys(*catalog, warn=False).items():
+                _ = keys.setdefault(key_name, supplied)
         return keys
 
     @staticmethod
     def _guest_endpoints(
         *models: LLMModelRecord | None,
         keys: Mapping[str, tuple[LLMModelRecord, str]],
+        catalog: Sequence[LLMModelRecord] = (),
         stored_oauth: Collection[str] = (),
     ) -> GuestEndpoints:
-        """Endpoints of the rows the guest can use; a subscription row has no pool endpoint.
+        """Endpoints of the assigned ``models`` and the company ``catalog``; a subscription row has no pool endpoint.
+
+        Catalog rows are API-key rows and never decide which provider the guest signs in to, so they are not ``models``.
 
         OpenClaw 2026.11.13 and 2026.12.1 send an OAuth token to the overridden endpoint of the provider it belongs to, so
         a provider a selected row signs in to, or whose profile the guest still stores, keeps its default endpoint.
         """
         signing_in = {provider for row in models if (provider := oauth_profile_provider(row)) is not None}
         return resolve_guest_endpoints(
-            *(row for row in models if oauth_profile_provider(row) is None),
+            *(row for row in (*models, *catalog) if oauth_profile_provider(row) is None),
             key_rows=[row for row, _ in keys.values()],
             oauth_providers=signing_in.union(stored_oauth),
         )
@@ -492,26 +508,31 @@ class AgentManager:
         written_by = state_version(self._agent_dir(agent_id))
         return profile if written_by is not None and written_by >= _RESOURCES_PROFILE_MIN_STATE_VERSION else None
 
+    @staticmethod
+    def _model_fingerprint(row: LLMModelRecord | None) -> str:
+        ref = guest_model_ref(row) or ""
+        expires = getattr(row, "token_expires_at", None) if row is not None else None
+        kind = getattr(row, "auth_kind", "") if row is not None else ""
+        secret = f"{getattr(row, 'api_key_encrypted', '') or ''}|{getattr(row, 'refresh_token_encrypted', '') or ''}"
+        digest = hashlib.sha256(secret.encode()).hexdigest()[:16] if secret.strip("|") else ""
+        return f"{ref}:{kind}:{expires}:{digest}"
+
     def _guest_config_fingerprint(
         self,
         *,
         primary: LLMModelRecord | None,
         fallback: LLMModelRecord | None,
+        catalog: Sequence[LLMModelRecord] = (),
         resources_profile: GatewayResourceProfile | None = None,
         stored_oauth: frozenset[str] = frozenset(),
     ) -> str:
-        parts: list[str] = ["native-gateway-rpc-v3"]
-        for row in (primary, fallback):
-            ref = guest_model_ref(row) or ""
-            expires = getattr(row, "token_expires_at", None) if row is not None else None
-            kind = getattr(row, "auth_kind", "") if row is not None else ""
-            secret = (
-                f"{getattr(row, 'api_key_encrypted', '') or ''}|{getattr(row, 'refresh_token_encrypted', '') or ''}"
-            )
-            digest = hashlib.sha256(secret.encode()).hexdigest()[:16] if secret.strip("|") else ""
-            parts.append(f"{ref}:{kind}:{expires}:{digest}")
-        keys = self._provider_keys(primary, fallback, warn=False)
-        endpoints = self._guest_endpoints(primary, fallback, keys=keys, stored_oauth=stored_oauth).endpoints
+        catalog = _catalog_by_id(catalog)
+        parts: list[str] = ["native-gateway-rpc-v4"]
+        parts.extend(self._model_fingerprint(row) for row in (primary, fallback, *catalog))
+        keys = self._provider_keys(primary, fallback, catalog=catalog, warn=False)
+        endpoints = self._guest_endpoints(
+            primary, fallback, keys=keys, catalog=catalog, stored_oauth=stored_oauth
+        ).endpoints
         parts.append(hashlib.sha256(repr(endpoints).encode()).hexdigest()[:16] if endpoints else "")
         parts.extend(
             str(value)
@@ -532,11 +553,14 @@ class AgentManager:
         primary: LLMModelRecord | None,
         fallback: LLMModelRecord | None = None,
         selected: LLMModelRecord | None = None,
+        catalog: Sequence[LLMModelRecord] = (),
     ) -> Path | None:
         """Rewrite the bind-mounted ``openclaw.json`` for a running (or staged) guest.
 
-        The file depends only on the assigned slots. ``selected`` is the model the caller's turn will run; it is
-        only reported, because the turn's model travels in the Gateway RPC ``provider``/``model`` parameters.
+        The model sections depend only on the assigned slots; ``env`` and ``models.providers`` also carry the
+        company ``catalog`` (``enterprise_llm.company_provider_catalog``, read by the async caller). ``selected`` is
+        the model the caller's turn will run; it is only reported, because the turn's model travels in the Gateway RPC
+        ``provider``/``model`` parameters.
         """
         agent_dir = self._agent_dir(agent.id)
         if not agent_dir.exists():
@@ -545,6 +569,7 @@ class AgentManager:
         fingerprint = self._guest_config_fingerprint(
             primary=primary,
             fallback=fallback,
+            catalog=catalog,
             resources_profile=self._resources_profile(agent.id),
             stored_oauth=self._stored_oauth_providers(agent.id),
         )
@@ -557,7 +582,7 @@ class AgentManager:
                     guest_model_ref(selected),
                 )
                 return path
-            config = self._generate_openclaw_config(agent, primary, fallback=fallback)
+            config = self._generate_openclaw_config(agent, primary, fallback=fallback, catalog=catalog)
             # A JSON replacement can land before OAuth sync fails. Never let the previous fingerprint hide it.
             _ = _guest_config_fingerprints.pop(str(agent.id), None)
             wrote = self._atomic_write_json(path, preserve_guest_resources(path, config))
@@ -575,9 +600,17 @@ class AgentManager:
         fallback: LLMModelRecord | None = None,
         selected: LLMModelRecord | None = None,
     ) -> Path | None:
-        """`write_guest_config` on the guest-config lane: its file writes, OAuth read and rehearsal leave the loop."""
+        """`write_guest_config` on the guest-config lane: its file writes, OAuth read and rehearsal leave the loop.
+
+        The company catalog is read here, fresh, because the lane threads have no database access.
+        """
+        from app.services.enterprise_llm import company_provider_catalog
+
+        catalog = await company_provider_catalog(agent.tenant_id)
         return await GUEST_CONFIG_LANE.run(
-            partial(self.write_guest_config, agent, primary=primary, fallback=fallback, selected=selected)
+            partial(
+                self.write_guest_config, agent, primary=primary, fallback=fallback, selected=selected, catalog=catalog
+            )
         )
 
     def _generate_openclaw_config(
@@ -586,12 +619,17 @@ class AgentManager:
         model: LLMModelRecord | None,
         *,
         fallback: LLMModelRecord | None = None,
+        catalog: Sequence[LLMModelRecord] = (),
         gateway_token: str | None = None,
     ) -> JsonObject:
         """Generate openclaw.json config for the agent container.
 
-        The default model is the primary slot; assigned models appear in the catalog and the explicit override policy.
+        The default model is the primary slot; assigned models appear in the model aliases and the explicit override
+        policy. ``catalog`` (the company's API-key rows) adds provider keys and ``models.providers`` entries only, so a
+        switch between providers it holds changes none of ``env`` and ``models``. A non-empty catalog also fixes the order
+        of those sections, which would otherwise follow the slots.
         """
+        catalog = _catalog_by_id(catalog)
         chosen_ref = guest_model_ref(model) or guest_model_ref(fallback) or "openai/gpt-6.2-sol"
         defaults: JsonObject = {
             "workspace": "${OPENCLAW_STATE_DIR}/workspace",
@@ -637,12 +675,14 @@ class AgentManager:
             gateway_token = ensure_gateway_token(agent_dir) if agent_dir.exists() else secrets.token_urlsafe(24)
         config.update(gateway_config_block(gateway_token, self._resources_profile(agent.id)))
 
-        keys = self._provider_keys(model, fallback)
+        keys = self._provider_keys(model, fallback, catalog=catalog)
         env: JsonObject = {name: secret for name, (_, secret) in keys.items()}
+        if catalog:
+            env = dict(sorted(env.items()))
         env["MARACLAW_API_BASE"] = guest_engine_base_url()
         config["env"] = {"vars": env}
         endpoints = self._guest_endpoints(
-            model, fallback, keys=keys, stored_oauth=self._stored_oauth_providers(agent.id)
+            model, fallback, keys=keys, catalog=catalog, stored_oauth=self._stored_oauth_providers(agent.id)
         )
         for provider_id in endpoints.conflicts:
             logger.warning(
@@ -654,7 +694,7 @@ class AgentManager:
                 "[OpenClaw] an OAuth profile signs in to {}; the guest keeps its default endpoint, not the pool row's",
                 provider_id,
             )
-        providers = endpoints.providers(env)
+        providers = endpoints.providers(env, canonical=bool(catalog))
         if providers:
             config["models"] = {"providers": providers}
         auth_profiles: JsonObject = {}
@@ -782,7 +822,11 @@ class AgentManager:
             def _uuid_or_none(value: object) -> uuid.UUID | None:
                 return value if isinstance(value, uuid.UUID) else None
 
-            from app.services.enterprise_llm import ensure_agent_company_models, owned_model_or_none
+            from app.services.enterprise_llm import (
+                company_provider_catalog,
+                ensure_agent_company_models,
+                owned_model_or_none,
+            )
 
             agent = await ensure_agent_company_models(agent)
             limits = await resolve_guest_limits(agent)
@@ -799,7 +843,7 @@ class AgentManager:
             if fallback is not None:
                 fallback = await ensure_fresh_access_token(fallback)
 
-            models = _GuestModels(primary, fallback)
+            models = _GuestModels(primary, fallback, await company_provider_catalog(tenant_id))
             await GUEST_CONFIG_LANE.run(partial(self._rehearse_guest_state, agent, models))
             client = self.docker_client
             guest_image = image or getattr(agent, "openclaw_image_id", None) or settings.MARACLAW_OPENCLAW_IMAGE
@@ -952,6 +996,7 @@ class AgentManager:
                 agent,
                 models.primary,
                 fallback=models.fallback,
+                catalog=models.catalog,
                 gateway_token=ensure_gateway_token(stage),
             )
             self._atomic_write_json(stage / "openclaw.json", preserve_guest_resources(stage / "openclaw.json", config))
@@ -993,7 +1038,9 @@ class AgentManager:
 
     def _install_guest_config(self, agent: AgentRecord, models: _GuestModels, agent_dir: Path) -> None:
         with GUEST_CONFIG_SCOPES.hold(agent.id):
-            config = self._generate_openclaw_config(agent, models.primary, fallback=models.fallback)
+            config = self._generate_openclaw_config(
+                agent, models.primary, fallback=models.fallback, catalog=models.catalog
+            )
             (agent_dir / ".openclaw").mkdir(parents=True, exist_ok=True)
             _ = _guest_config_fingerprints.pop(str(agent.id), None)
             self._atomic_write_json(
@@ -1008,6 +1055,7 @@ class AgentManager:
             _guest_config_fingerprints[str(agent.id)] = self._guest_config_fingerprint(
                 primary=models.primary,
                 fallback=models.fallback,
+                catalog=models.catalog,
                 resources_profile=self._resources_profile(agent.id),
                 stored_oauth=self._stored_oauth_providers(agent.id),
             )

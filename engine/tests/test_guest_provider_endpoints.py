@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Collection, Mapping
+from dataclasses import replace
 from uuid import uuid4
 
 import pytest
@@ -11,6 +12,7 @@ from app.core.json_types import JsonObject
 from app.core.stored_credentials import seal_credential
 from app.dao.credential_contexts import model_key_context
 from app.records.llm import LLMModelRecord
+from app.services.agent_manager import AgentManager
 from app.services.guest_providers import GuestEndpoints, guest_provider_env_key, resolve_guest_endpoints
 from app.services.llm.registry import PROVIDER_REGISTRY
 from app.services.service_contracts import OpenClawProviderEntry
@@ -368,3 +370,31 @@ def test_each_oauth_provider_withholds_only_its_own_entry() -> None:
 
     assert entries(endpoints) == {"openai": {"baseUrl": "https://one.example/v1"}}
     assert endpoints.withheld == ("xai",)
+
+
+def catalog_endpoints(assigned: LLMModelRecord, *catalog: LLMModelRecord) -> GuestEndpoints:
+    manager = AgentManager.__new__(AgentManager)
+    keys = manager._provider_keys(assigned, catalog=catalog, warn=False)
+    return AgentManager._guest_endpoints(assigned, keys=keys, catalog=catalog)
+
+
+def test_catalog_rows_resolve_into_entries_beside_the_assigned_rows_without_signing_in_to_a_provider() -> None:
+    assigned = row("custom", base_url="https://one.example/v1")
+    listed = row("deepseek", base_url="https://two.example/v1")
+
+    endpoints = catalog_endpoints(assigned, listed)
+
+    assert set(entries(endpoints, {"CUSTOM_API_KEY": "a", "DEEPSEEK_API_KEY": "b"})) == {"custom", "deepseek"}
+    assert endpoints.withheld == ()
+
+
+def test_a_subscription_row_in_the_catalog_neither_adds_an_entry_nor_withholds_one() -> None:
+    keyed = row("openai", base_url="https://proxy.example/v1")
+    subscription = replace(
+        row("openai", "gpt-5.6-terra", key="", base_url="https://other.example/v1"), auth_kind="chatgpt_subscription"
+    )
+
+    endpoints = catalog_endpoints(keyed, subscription)
+
+    assert entries(endpoints) == {"openai": {"baseUrl": "https://proxy.example/v1"}}
+    assert endpoints.withheld == ()

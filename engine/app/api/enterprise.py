@@ -420,7 +420,9 @@ async def _add_llm_model(data: LLMModelCreate, tenant_id: str | None, current_us
                 _ = await apply_company_slots(tenant, updates)
                 assigned_primary = "default_model_id" in updates
                 assigned_fallback = "default_fallback_model_id" in updates
-                schedule_company_models_push(tenant.id)
+        if model.enabled:
+            # An enabled model that fills no slot still adds its key to the company catalog every guest carries.
+            schedule_company_models_push(tid)
 
     await write_admin_audit(
         actor=current_user,

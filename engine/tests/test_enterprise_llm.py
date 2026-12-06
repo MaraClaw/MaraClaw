@@ -150,6 +150,21 @@ def test_model_usable_in_tenant_is_org_only():
     assert pool.owned_model_or_none(own, _TENANT) is own
 
 
+def test_company_provider_rows_keep_only_the_enabled_keyed_api_key_rows_of_the_company_in_id_order():
+    low, high = sorted((uuid.uuid4(), uuid.uuid4()), key=str)
+    listed = [
+        _model(id=high),
+        _model(id=low),
+        _model(enabled=False),
+        _model(tenant_id=_OTHER),
+        _model(tenant_id=None),
+        _model(api_key_encrypted=""),
+        _model(auth_kind="grok_subscription"),
+    ]
+    assert [row.id for row in pool.company_provider_rows(listed, _TENANT)] == [low, high]
+    assert pool.company_provider_rows(listed, None) == ()
+
+
 def test_member_serialization_strips_secrets():
     model = _model()
     public = pool.serialize_llm_model(model, is_admin=False, default_model_id=model.id)

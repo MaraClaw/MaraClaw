@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,6 +80,7 @@ async def test_push_rewrites_every_company_guest_and_survives_a_blocked_one(monk
     monkeypatch.setattr(push.agent_dao, "list_for_tenant", AsyncMock(return_value=list(rows.values())))
     monkeypatch.setattr(push.agent_dao, "get", AsyncMock(side_effect=lambda agent_id: rows[agent_id]))
     monkeypatch.setattr(llm_model_dao, "get_many", AsyncMock(side_effect=lambda ids: [models[i] for i in ids]))
+    monkeypatch.setattr(enterprise_llm, "company_provider_catalog", AsyncMock(return_value=()))
     monkeypatch.setattr(openclaw_update_exclusion, "assert_no_active_run", no_active_run)
     monkeypatch.setattr(openclaw_update_exclusion, "assert_transfer_ready", AsyncMock())
 
@@ -216,6 +218,53 @@ async def test_adding_the_first_company_model_schedules_the_guest_push(monkeypat
 
     # Then the new slot assignment reaches the guests.
     assert scheduled == [f"push company models tenant={_TENANT}"]
+
+
+def _new_model_request(*, enabled: bool) -> enterprise_api.LLMModelCreate:
+    return enterprise_api.LLMModelCreate(
+        provider="anthropic",
+        model="extra",
+        api_key="sk-key",
+        label="extra",
+        enabled=enabled,
+        temperature=None,
+        reasoning_effort=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_adding_a_company_model_that_fills_no_slot_schedules_the_guest_push(monkeypatch, scheduled):
+    # Given a company whose primary and fallback are both taken.
+    model = _model("extra")
+    tenant = SimpleNamespace(id=_TENANT, default_model_id=uuid.uuid4(), default_fallback_model_id=uuid.uuid4())
+    update = AsyncMock()
+    monkeypatch.setattr(enterprise_api.llm_model_dao, "create", AsyncMock(return_value=model))
+    monkeypatch.setattr(enterprise_api.tenant_dao, "get", AsyncMock(return_value=tenant))
+    monkeypatch.setattr(enterprise_api.tenant_dao, "update", update)
+    monkeypatch.setattr(enterprise_api, "write_admin_audit", AsyncMock())
+
+    # When an enabled model is added.
+    await enterprise_api.add_llm_model(_new_model_request(enabled=True), current_user=_org_admin())
+
+    # Then no slot changed, and the guests still get the new key.
+    update.assert_not_awaited()
+    assert scheduled == [f"push company models tenant={_TENANT}"]
+
+
+@pytest.mark.asyncio
+async def test_adding_a_disabled_company_model_does_not_schedule_the_guest_push(monkeypatch, scheduled):
+    # Given a company whose primary and fallback are both taken.
+    model = replace(_model("extra"), enabled=False)
+    tenant = SimpleNamespace(id=_TENANT, default_model_id=uuid.uuid4(), default_fallback_model_id=uuid.uuid4())
+    monkeypatch.setattr(enterprise_api.llm_model_dao, "create", AsyncMock(return_value=model))
+    monkeypatch.setattr(enterprise_api.tenant_dao, "get", AsyncMock(return_value=tenant))
+    monkeypatch.setattr(enterprise_api, "write_admin_audit", AsyncMock())
+
+    # When a disabled model is added.
+    await enterprise_api.add_llm_model(_new_model_request(enabled=False), current_user=_org_admin())
+
+    # Then no guest has anything new to receive.
+    assert scheduled == []
 
 
 @pytest.mark.asyncio

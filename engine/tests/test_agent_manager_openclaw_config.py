@@ -591,6 +591,7 @@ async def test_replace_container_migrates_xai_oauth_before_gateway(monkeypatch, 
     agent_dir.mkdir()
     monkeypatch.setattr(manager, "_materialize_agent_dir", AsyncMock(return_value=agent_dir))
     monkeypatch.setattr(enterprise_llm, "ensure_agent_company_models", AsyncMock(return_value=agent))
+    monkeypatch.setattr(enterprise_llm, "company_provider_catalog", AsyncMock(return_value=()))
     monkeypatch.setattr(agent_manager_module.llm_model_dao, "get_many", AsyncMock(return_value=[primary]))
     monkeypatch.setattr(agent_manager_module, "ensure_fresh_access_token", AsyncMock(return_value=primary))
     limits = GuestLimits(memory_bytes=5 * 1024**3, cpus=2.5, cpu_shares=None, pids_limit=512, tier=None)

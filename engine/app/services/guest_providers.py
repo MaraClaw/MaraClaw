@@ -60,14 +60,14 @@ class GuestEndpoint:
     keyed: bool
     models: tuple[OpenClawProviderModel, ...]
 
-    def entry(self, env: Mapping[str, object]) -> OpenClawProviderEntry:
+    def entry(self, env: Mapping[str, object], *, canonical: bool = False) -> OpenClawProviderEntry:
         entry: OpenClawProviderEntry = {"baseUrl": self.base_url}
         if self.api is None:
             return entry
         entry["api"] = self.api
         if self.keyed and self.env_key in env and _ENV_REFERENCE_NAME.fullmatch(self.env_key):
             entry["apiKey"] = "${" + self.env_key + "}"
-        entry["models"] = list(self.models)
+        entry["models"] = sorted(self.models, key=lambda model: model["id"]) if canonical else list(self.models)
         return entry
 
 
@@ -77,9 +77,16 @@ class GuestEndpoints:
     conflicts: tuple[str, ...]
     withheld: tuple[str, ...] = ()
 
-    def providers(self, env: Mapping[str, object]) -> JsonObject:
-        """The ``models.providers`` object, empty when no row leaves its default endpoint."""
-        return {endpoint.provider_id: json_object_from(endpoint.entry(env)) for endpoint in self.endpoints}
+    def providers(self, env: Mapping[str, object], *, canonical: bool = False) -> JsonObject:
+        """The ``models.providers`` object, empty when no row leaves its default endpoint.
+
+        The entries follow the order the rows were given, which changes when the assigned slots do. ``canonical`` sorts
+        the entries by provider id and each entry's ``models`` by model id, so the same rows always give the same text.
+        """
+        endpoints = sorted(self.endpoints, key=lambda endpoint: endpoint.provider_id) if canonical else self.endpoints
+        return {
+            endpoint.provider_id: json_object_from(endpoint.entry(env, canonical=canonical)) for endpoint in endpoints
+        }
 
 
 def resolve_guest_endpoints(
