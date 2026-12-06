@@ -1182,85 +1182,34 @@ class AgentDAO(BaseDAO[AgentRecord]):
                 {"model_id": model_id},
             )
 
-    async def clear_other_slots_matching(
-        self,
-        *,
-        tenant_id: UUID,
-        model_id: UUID,
-        keep: str,
-    ) -> None:
-        """Null every slot except ``keep`` that still points at ``model_id``."""
-        async with self.session() as db:
-            if keep != "primary":
-                await db.execute(
-                    "UPDATE agents SET primary_model_id = NULL "
-                    "WHERE tenant_id = %(tenant_id)s AND primary_model_id = %(model_id)s",
-                    {"tenant_id": tenant_id, "model_id": model_id},
-                )
-            if keep != "fallback":
-                await db.execute(
-                    "UPDATE agents SET fallback_model_id = NULL "
-                    "WHERE tenant_id = %(tenant_id)s AND fallback_model_id = %(model_id)s",
-                    {"tenant_id": tenant_id, "model_id": model_id},
-                )
-
-    async def migrate_fallback_model(
-        self,
-        *,
-        tenant_id: UUID,
-        old_model_id: UUID | None,
-        new_model_id: UUID,
-    ) -> int:
-        distinct = "AND primary_model_id IS DISTINCT FROM %(new_model_id)s"
-        async with self.session() as db:
-            if old_model_id is None:
-                rows = await db.fetchall(
-                    "UPDATE agents SET fallback_model_id = %(new_model_id)s "
-                    "WHERE tenant_id = %(tenant_id)s AND fallback_model_id IS NULL " + distinct + " RETURNING id",
-                    {"tenant_id": tenant_id, "new_model_id": new_model_id},
-                )
-            else:
-                rows = await db.fetchall(
-                    "UPDATE agents SET fallback_model_id = %(new_model_id)s "
-                    "WHERE tenant_id = %(tenant_id)s AND fallback_model_id = %(old_model_id)s "
-                    + distinct
-                    + " RETURNING id",
-                    {
-                        "tenant_id": tenant_id,
-                        "old_model_id": old_model_id,
-                        "new_model_id": new_model_id,
-                    },
-                )
-            return len(rows)
-
     async def assign_primary_where_null(self, *, tenant_id: UUID, model_id: UUID) -> int:
         """Give the company model to agents that still have no primary."""
         async with self.session() as db:
             rows = await db.fetchall(
-                "UPDATE agents SET primary_model_id = %(model_id)s "
-                "WHERE tenant_id = %(tenant_id)s AND primary_model_id IS NULL "
-                "RETURNING id",
+                "WITH unassigned AS (SELECT id FROM agents "
+                "WHERE tenant_id = %(tenant_id)s AND primary_model_id IS NULL ORDER BY id FOR NO KEY UPDATE) "
+                "UPDATE agents a SET primary_model_id = %(model_id)s FROM unassigned "
+                "WHERE a.id = unassigned.id RETURNING a.id",
                 {"tenant_id": tenant_id, "model_id": model_id},
             )
             return len(rows)
 
-    async def migrate_primary_model(
-        self,
-        *,
-        tenant_id: UUID,
-        old_model_id: UUID,
-        new_model_id: UUID,
+    async def mirror_company_models(
+        self, *, tenant_id: UUID, primary_model_id: UUID | None, fallback_model_id: UUID | None
     ) -> int:
+        """Write both company slots onto every agent of the company whose slots differ; return how many changed.
+
+        Rows are locked in id order with FOR NO KEY UPDATE, which does not conflict with the FOR KEY SHARE that
+        gateway message inserts take on an agent through their foreign keys.
+        """
         async with self.session() as db:
             rows = await db.fetchall(
-                "UPDATE agents SET primary_model_id = %(new_model_id)s "
-                "WHERE tenant_id = %(tenant_id)s AND primary_model_id = %(old_model_id)s "
-                "RETURNING id",
-                {
-                    "tenant_id": tenant_id,
-                    "old_model_id": old_model_id,
-                    "new_model_id": new_model_id,
-                },
+                "WITH drifted AS (SELECT id FROM agents WHERE tenant_id = %(tenant_id)s "
+                "AND (primary_model_id IS DISTINCT FROM %(primary)s OR fallback_model_id IS DISTINCT FROM %(fallback)s) "
+                "ORDER BY id FOR NO KEY UPDATE) "
+                "UPDATE agents a SET primary_model_id = %(primary)s, fallback_model_id = %(fallback)s "
+                "FROM drifted WHERE a.id = drifted.id RETURNING a.id",
+                {"tenant_id": tenant_id, "primary": primary_model_id, "fallback": fallback_model_id},
             )
             return len(rows)
 

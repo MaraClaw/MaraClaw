@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import asynccontextmanager
 
 from fastapi import HTTPException, status
 
+from app.core.acl_locks import lock_tenants
+from app.core.logging import logger
 from app.dao.agent_dao import agent_dao
 from app.dao.llm_dao import llm_model_dao
 from app.dao.tenant_dao import tenant_dao
+from app.db.session import optional_connection_ctx, run_after_commit
 from app.records.agent import AgentRecord
 from app.records.llm import LLMModelRecord
+from app.records.tenant import TenantRecord
 from app.records.user import UserRecord
 from app.schemas.schemas import LLMModelOut
 from app.services.llm import get_model_api_key
@@ -189,9 +195,69 @@ def assert_distinct_model_slots(
         )
 
 
+async def lock_company_slots(tenant_id: uuid.UUID) -> None:
+    """Lock the company's tenant row in the caller's transaction, ahead of any model or agent row lock.
+
+    Slot writers and subscription refreshes take the tenant row first and the model and agent rows after it; a writer
+    that touches those rows first can deadlock with them.
+    """
+    async with optional_connection_ctx() as db:
+        if db is not None:
+            await lock_tenants(db, (tenant_id,))
+
+
+@asynccontextmanager
+async def company_slots_mutation(tenant_id: uuid.UUID) -> AsyncGenerator[TenantRecord | None]:
+    """Lock the company's tenant row, then yield the tenant read from the database after the lock.
+
+    Reading, validating, the tenant write and the agent mirror of one slot change share this transaction, even for a
+    caller with no surrounding connection context. The read skips the shared Redis tenant snapshot, which can still
+    hold the previous slots right after a writer commits. Take it before any agent row lock and before inserting any
+    row that references the tenant; never from the enqueue path.
+    """
+    async with optional_connection_ctx():
+        await lock_company_slots(tenant_id)
+        yield await tenant_dao.get(tenant_id, fresh=True)
+
+
+async def apply_company_slots(tenant: TenantRecord, updates: Mapping[str, uuid.UUID | None]) -> TenantRecord:
+    """Write ``updates`` onto the locked tenant, then both final slots onto every agent of the company.
+
+    Only agents whose slots differ are written; pinned, empty and stale slots all follow the company. Call it inside
+    :func:`company_slots_mutation`. The guest rewrite stays in the post-commit ``schedule_company_models_push``.
+    """
+    updated = await tenant_dao.update(db_obj=tenant, obj_in=updates)
+    changed = await agent_dao.mirror_company_models(
+        tenant_id=tenant.id,
+        primary_model_id=updates.get("default_model_id", tenant.default_model_id),
+        fallback_model_id=updates.get("default_fallback_model_id", tenant.default_fallback_model_id),
+    )
+    logger.info("[company_slots] tenant {}: {} agent(s) now follow the company slots", tenant.id, changed)
+    return updated
+
+
+def primary_slot_updates(model: LLMModelRecord, tenant: TenantRecord) -> dict[str, uuid.UUID | None]:
+    """Make ``model`` the company primary; a fallback on the same row is cleared in the same update."""
+    updates: dict[str, uuid.UUID | None] = {"default_model_id": model.id}
+    if tenant.default_fallback_model_id == model.id:
+        updates["default_fallback_model_id"] = None
+    return updates
+
+
+async def _activation_slot_updates(model: LLMModelRecord, tenant: TenantRecord) -> dict[str, uuid.UUID | None]:
+    """Slot changes a just-connected pool row earns: a free or replaceable primary, else a free fallback."""
+    if tenant.default_model_id is None:
+        return primary_slot_updates(model, tenant)
+    current_default = await llm_model_dao.get(tenant.default_model_id)
+    if is_subscription_row(model) and subscription_replaces_api_key(model, current_default):
+        return primary_slot_updates(model, tenant)
+    if tenant.default_fallback_model_id is None and tenant.default_model_id != model.id:
+        return {"default_fallback_model_id": model.id}
+    return {}
+
+
 async def activate_pool_model_for_tenant(model: LLMModelRecord) -> None:
-    """If the company has no primary, make this row the default and fill bare agents."""
-    from app.db.session import run_after_commit
+    """Give a connected pool row the company primary or a free fallback and mirror the slots onto every agent."""
     from app.services.openclaw_company_models import schedule_company_models_push
     from app.services.openclaw_hot_cache import drop_model_caches
 
@@ -200,29 +266,12 @@ async def activate_pool_model_for_tenant(model: LLMModelRecord) -> None:
         schedule_company_models_push(model.tenant_id)
     if model.tenant_id is None or not model.enabled:
         return
-    tenant = await tenant_dao.get(model.tenant_id)
-    if tenant is None:
-        return
-    if tenant.default_model_id is None:
-        _ = await tenant_dao.update(db_obj=tenant, obj_in={"default_model_id": model.id})
-        _ = await agent_dao.assign_primary_where_null(tenant_id=model.tenant_id, model_id=model.id)
-        return
-    current_default = await llm_model_dao.get(tenant.default_model_id)
-    if is_subscription_row(model) and subscription_replaces_api_key(model, current_default):
-        _ = await tenant_dao.update(db_obj=tenant, obj_in={"default_model_id": model.id})
-        for row in await llm_model_dao.list_for_tenant(model.tenant_id):
-            if row.id != model.id and (
-                (getattr(model, "auth_kind", "") == "grok_subscription" and is_grok_api_key_row(row))
-                or (getattr(model, "auth_kind", "") == "chatgpt_subscription" and is_openai_api_key_row(row))
-            ):
-                _ = await agent_dao.migrate_primary_model(
-                    tenant_id=model.tenant_id, old_model_id=row.id, new_model_id=model.id
-                )
-        _ = await agent_dao.assign_primary_where_null(tenant_id=model.tenant_id, model_id=model.id)
-        return
-    if getattr(tenant, "default_fallback_model_id", None) is None and tenant.default_model_id != model.id:
-        _ = await tenant_dao.update(db_obj=tenant, obj_in={"default_fallback_model_id": model.id})
-    _ = await agent_dao.assign_primary_where_null(tenant_id=model.tenant_id, model_id=tenant.default_model_id)
+    async with company_slots_mutation(model.tenant_id) as tenant:
+        if tenant is None:
+            return
+        updates = await _activation_slot_updates(model, tenant)
+        if updates:
+            await apply_company_slots(tenant, updates)
 
 
 async def _first_usable_tenant_model(tenant_id: uuid.UUID) -> LLMModelRecord | None:

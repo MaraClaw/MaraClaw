@@ -131,7 +131,16 @@ class TenantDAO(BaseDAO[TenantRecord]):
     record_factory = staticmethod(TenantRecord.from_row)
 
     @override
-    async def get(self, record_id: UUID) -> TenantRecord | None:
+    async def get(self, record_id: UUID, *, fresh: bool = False) -> TenantRecord | None:
+        """Read one tenant; ``fresh`` reads the row past the request memo and the shared Redis snapshot.
+
+        A fresh read refills only the request memo, never the shared snapshot.
+        """
+        if fresh:
+            row = await super().get(record_id)
+            if row is not None:
+                memo_set("tenant", row.id, row)
+            return row
         cached = memo_get("tenant", record_id)
         if isinstance(cached, TenantRecord):
             return cached

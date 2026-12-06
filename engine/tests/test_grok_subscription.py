@@ -238,14 +238,17 @@ async def test_subscription_model_can_fill_primary_then_distinct_fallback(monkey
         return db_obj
 
     monkeypatch.setattr(enterprise_api.tenant_dao, "update", tenant_update)
-    monkeypatch.setattr(enterprise_api.agent_dao, "migrate_primary_model", AsyncMock(return_value=0))
-    monkeypatch.setattr(enterprise_api.agent_dao, "migrate_fallback_model", AsyncMock(return_value=0))
-    monkeypatch.setattr(enterprise_api.agent_dao, "clear_other_slots_matching", AsyncMock())
+    mirror = AsyncMock(return_value=0)
+    monkeypatch.setattr(enterprise_api.agent_dao, "mirror_company_models", mirror)
 
     await enterprise_api.set_default_llm_model(primary.id, current_user=_user())
     await enterprise_api.set_fallback_llm_model(fallback.id, current_user=_user())
     assert tenant.default_model_id == primary.id
     assert tenant.default_fallback_model_id == fallback.id
+    assert [call.kwargs for call in mirror.await_args_list] == [
+        {"tenant_id": _TENANT, "primary_model_id": primary.id, "fallback_model_id": None},
+        {"tenant_id": _TENANT, "primary_model_id": primary.id, "fallback_model_id": fallback.id},
+    ]
 
     with pytest.raises(HTTPException) as same:
         await enterprise_api.set_fallback_llm_model(primary.id, current_user=_user())
@@ -358,15 +361,13 @@ async def test_persist_assigns_company_primary_and_bare_agents(monkeypatch):
     tenant = SimpleNamespace(id=_TENANT, default_model_id=None, default_fallback_model_id=None)
     monkeypatch.setattr(pool.tenant_dao, "get", AsyncMock(return_value=tenant))
     tenant_update = AsyncMock(return_value=tenant)
-    assign = AsyncMock(return_value=2)
+    mirror = AsyncMock(return_value=2)
     monkeypatch.setattr(pool.tenant_dao, "update", tenant_update)
-    monkeypatch.setattr(pool.agent_dao, "assign_primary_where_null", assign)
+    monkeypatch.setattr(pool.agent_dao, "mirror_company_models", mirror)
     await pool.activate_pool_model_for_tenant(created)
     assert tenant_update.await_args is not None
     assert tenant_update.await_args.kwargs["obj_in"]["default_model_id"] == created.id
-    assign.assert_awaited_once()
-    assert assign.await_args is not None
-    assert assign.await_args.kwargs["model_id"] == created.id
+    mirror.assert_awaited_once_with(tenant_id=_TENANT, primary_model_id=created.id, fallback_model_id=None)
 
 
 @pytest.mark.asyncio
@@ -438,19 +439,14 @@ async def test_activate_subscription_replaces_grok_api_key_default(monkeypatch):
     tenant = SimpleNamespace(id=_TENANT, default_model_id=dummy_id, default_fallback_model_id=None)
     monkeypatch.setattr(pool.tenant_dao, "get", AsyncMock(return_value=tenant))
     monkeypatch.setattr(pool.llm_model_dao, "get", AsyncMock(return_value=dummy))
-    monkeypatch.setattr(pool.llm_model_dao, "list_for_tenant", AsyncMock(return_value=[dummy, created]))
     tenant_update = AsyncMock(return_value=tenant)
-    migrate = AsyncMock(return_value=2)
-    assign = AsyncMock(return_value=0)
+    mirror = AsyncMock(return_value=2)
     monkeypatch.setattr(pool.tenant_dao, "update", tenant_update)
-    monkeypatch.setattr(pool.agent_dao, "migrate_primary_model", migrate)
-    monkeypatch.setattr(pool.agent_dao, "assign_primary_where_null", assign)
+    monkeypatch.setattr(pool.agent_dao, "mirror_company_models", mirror)
     await pool.activate_pool_model_for_tenant(created)
     assert tenant_update.await_args is not None
-    assert migrate.await_args is not None
     assert tenant_update.await_args.kwargs["obj_in"]["default_model_id"] == created.id
-    assert migrate.await_args.kwargs["old_model_id"] == dummy_id
-    assert migrate.await_args.kwargs["new_model_id"] == created.id
+    mirror.assert_awaited_once_with(tenant_id=_TENANT, primary_model_id=created.id, fallback_model_id=None)
 
 
 @pytest.mark.asyncio

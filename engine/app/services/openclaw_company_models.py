@@ -6,10 +6,11 @@ its next turn. The write is fingerprint-idempotent: guests whose slots did not c
 skipped here (upgrade in progress, transfer cleanup, busy workspace) still gets the fresh config when its next turn
 is claimed, because the claim rewrites the configuration from the database.
 
-No explicit gateway restart is needed: the guest's file watcher (``gateway.reload`` defaults to ``hybrid``) hot-applies
-``agents.defaults.*`` model changes. A provider or API-key change also rewrites ``env.vars``, which OpenClaw applies
-by draining admitted work and restarting the gateway in-process (PID 1 survives, so Docker sees no exit). A turn that
-reaches the guest during that window is not admitted and is released for retry.
+No explicit gateway restart is needed for a change between models of providers the guest already has: the guest's
+file watcher (``gateway.reload`` defaults to ``hybrid``) hot-applies ``agents.defaults.*`` model changes. A change of
+provider or API key also rewrites ``env.vars``, which a running guest cannot apply live: its in-process restart
+preflight fails (``gateway restart preparation failed``), the Gateway keeps its previous configuration and refuses
+turns for the new model until the guest container restarts (``docs/guest-containers.md``).
 """
 
 from __future__ import annotations

@@ -255,6 +255,8 @@ async def test_add_model_org_admin_own_tenant_only(monkeypatch):
     monkeypatch.setattr(enterprise_api.llm_model_dao, "create", create)
     monkeypatch.setattr(enterprise_api.tenant_dao, "get", AsyncMock(return_value=_tenant()))
     monkeypatch.setattr(enterprise_api.tenant_dao, "update", AsyncMock())
+    mirror = AsyncMock(return_value=0)
+    monkeypatch.setattr(enterprise_api.agent_dao, "mirror_company_models", mirror)
 
     data = LLMModelCreate(
         provider="anthropic",
@@ -281,6 +283,7 @@ async def test_add_model_org_admin_own_tenant_only(monkeypatch):
     assert create.await_args is not None
     create_kwargs = creates[-1]
     assert create_kwargs["tenant_id"] == _TENANT
+    mirror.assert_awaited_once_with(tenant_id=_TENANT, primary_model_id=created.id, fallback_model_id=None)
 
 
 @pytest.mark.asyncio
@@ -326,12 +329,13 @@ async def test_set_fallback_rejects_primary_and_sets_own(monkeypatch):
     monkeypatch.setattr(enterprise_api.llm_model_dao, "get", AsyncMock(return_value=fallback))
     update, updates = _tenant_update_mock()
     monkeypatch.setattr(enterprise_api.tenant_dao, "update", update)
-    monkeypatch.setattr(enterprise_api.agent_dao, "migrate_fallback_model", AsyncMock(return_value=2))
-    monkeypatch.setattr(enterprise_api.agent_dao, "clear_other_slots_matching", AsyncMock())
+    mirror = AsyncMock(return_value=2)
+    monkeypatch.setattr(enterprise_api.agent_dao, "mirror_company_models", mirror)
     await enterprise_api.set_fallback_llm_model(fallback.id, current_user=_user(role="org_admin"))
     assert update.await_args is not None
     update_kwargs = updates[-1]
     assert update_kwargs["default_fallback_model_id"] == fallback.id
+    mirror.assert_awaited_once_with(tenant_id=_TENANT, primary_model_id=primary.id, fallback_model_id=fallback.id)
 
 
 @pytest.mark.asyncio
@@ -342,17 +346,14 @@ async def test_set_default_clears_fallback_collision(monkeypatch):
     monkeypatch.setattr(enterprise_api.tenant_dao, "get", AsyncMock(return_value=tenant))
     update, updates = _tenant_update_mock()
     monkeypatch.setattr(enterprise_api.tenant_dao, "update", update)
-    monkeypatch.setattr(enterprise_api.agent_dao, "migrate_primary_model", AsyncMock(return_value=1))
-    clear = AsyncMock()
-    monkeypatch.setattr(enterprise_api.agent_dao, "clear_other_slots_matching", clear)
+    mirror = AsyncMock(return_value=1)
+    monkeypatch.setattr(enterprise_api.agent_dao, "mirror_company_models", mirror)
     await enterprise_api.set_default_llm_model(chosen.id, current_user=_user(role="org_admin"))
     assert update.await_args is not None
     update_kwargs = updates[-1]
     assert update_kwargs["default_model_id"] == chosen.id
     assert update_kwargs["default_fallback_model_id"] is None
-    clear.assert_awaited_once()
-    assert clear.await_args is not None
-    assert clear.await_args.kwargs["keep"] == "primary"
+    mirror.assert_awaited_once_with(tenant_id=_TENANT, primary_model_id=chosen.id, fallback_model_id=None)
 
 
 @pytest.mark.asyncio
@@ -365,6 +366,8 @@ async def test_disable_model_clears_tenant_fallback(monkeypatch):
     monkeypatch.setattr(enterprise_api.tenant_dao, "get", AsyncMock(return_value=tenant))
     tenant_update = AsyncMock(return_value=replace(tenant, default_fallback_model_id=None))
     monkeypatch.setattr(enterprise_api.tenant_dao, "update", tenant_update)
+    mirror = AsyncMock(return_value=1)
+    monkeypatch.setattr(enterprise_api.agent_dao, "mirror_company_models", mirror)
     out = await enterprise_api.update_llm_model(
         fallback.id,
         LLMModelUpdate(enabled=False, temperature=None, reasoning_effort=None),
@@ -373,6 +376,7 @@ async def test_disable_model_clears_tenant_fallback(monkeypatch):
     assert tenant_update.await_args is not None
     assert tenant_update.await_args.kwargs["obj_in"]["default_fallback_model_id"] is None
     assert out.is_fallback is False
+    mirror.assert_awaited_once_with(tenant_id=_TENANT, primary_model_id=tenant.default_model_id, fallback_model_id=None)
 
 
 def test_assert_distinct_model_slots():

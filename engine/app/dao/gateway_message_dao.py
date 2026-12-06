@@ -211,6 +211,23 @@ class GatewayMessageDAO(GatewayMessageDeliveryDAO):
             )
             return self.record_factory(row) if row is not None else None
 
+    async def reroute_claimed(
+        self, message_id: UUID, agent_id: UUID, slot: str | None, ref: str | None, reason: str
+    ) -> GatewayMessageRecord | None:
+        """Record a new model selection on a row this transaction just claimed (``claim_ordinary_head``).
+
+        Only a ``delivered`` row matches, so a row the claim did not deliver is never touched.
+        """
+        async with self.session() as db:
+            row = await db.fetchone(
+                "UPDATE gateway_messages SET selected_slot = %(slot)s, guest_model_ref = %(ref)s, "
+                "routing_reason = %(reason)s "
+                "WHERE id = %(id)s AND agent_id = %(agent)s AND status = 'delivered' "
+                f"RETURNING {self._select_list()}",
+                {"id": message_id, "agent": agent_id, "slot": slot, "ref": ref, "reason": reason},
+            )
+            return self.record_factory(row) if row is not None else None
+
     async def pending_dispatch_page(
         self, limit: int, *, after: tuple[datetime, UUID] | None = None
     ) -> tuple[list[GatewayMessageRecord], tuple[datetime, UUID] | None]:

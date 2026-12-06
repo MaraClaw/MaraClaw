@@ -52,7 +52,7 @@ async def agent_provisioning(user: UserRecord, tenant_id: UUID | None) -> AsyncG
             raise HTTPException(409, "User organization changed; retry")
         if tenant_id != actor.tenant_id and actor.role not in ("platform_admin", "org_admin"):
             raise HTTPException(403, "Organization access denied")
-        tenant = await tenant_dao.get(tenant_id) if tenant_id else None
+        tenant = await tenant_dao.get(tenant_id, fresh=True) if tenant_id else None
         if tenant is not None and not tenant.is_active:
             raise HTTPException(403, "Organization is inactive")
         yield AgentProvisioning(actor, tenant_id, tenant)

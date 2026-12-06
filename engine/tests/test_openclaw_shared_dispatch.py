@@ -14,7 +14,7 @@ from app.services import openclaw_gateway_delivery as delivery, openclaw_native_
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.llm.turn import ModelBundle
 from app.services.openclaw_guest_config import GuestConfigWriteError
-from app.services.openclaw_model_selection import ResolvedModel
+from app.services.openclaw_model_selection import NoCompanyModelError, ResolvedModel, RouteChoice
 from app.services.openclaw_turns import runtime_session_key
 from test_db_session import _FakeRawConnection, _wrap
 
@@ -115,7 +115,7 @@ async def test_ordinary_claim_uses_locked_scope_and_exact_model(
     apply.assert_awaited_once_with(agent, resolved.bundle, model)
 
 
-@pytest.mark.parametrize("failure", ["missing-model", "config-write"])
+@pytest.mark.parametrize("failure", ["no-usable-model", "missed-reroute", "config-write"])
 async def test_claim_preparation_failure_rolls_back_delivery(
     agent: AgentRecord, lock_order: list[str], monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
@@ -126,14 +126,21 @@ async def test_claim_preparation_failure_rolls_back_delivery(
     monkeypatch.setattr(
         claims,
         "resolve_stored_model",
-        AsyncMock(
-            return_value=None if failure == "missing-model" else ResolvedModel(ModelBundle(primary=model), model)
-        ),
+        AsyncMock(return_value=ResolvedModel(ModelBundle(primary=model), model) if failure == "config-write" else None),
     )
-    monkeypatch.setattr(claims, "apply_guest_model", AsyncMock(side_effect=GuestConfigWriteError()))
+    route = RouteChoice(ModelBundle(primary=model), model, "primary", "primary")
+    monkeypatch.setattr(
+        claims,
+        "choose_route",
+        AsyncMock(side_effect=NoCompanyModelError() if failure == "no-usable-model" else None, return_value=route),
+    )
+    monkeypatch.setattr(claims.gateway_message_dao, "reroute_claimed", AsyncMock(return_value=None))
+    apply = AsyncMock(side_effect=GuestConfigWriteError())
+    monkeypatch.setattr(claims, "apply_guest_model", apply)
     with pytest.raises(GuestConfigWriteError):
         await claims.claim_ordinary_turn(agent, message.id)
     assert lock_order[-1] == "rollback"
+    assert apply.await_count == (1 if failure == "config-write" else 0)
 
 
 async def test_ordinary_claim_refused_by_the_busy_guest_flock_opens_no_transaction_and_delivers_nothing(

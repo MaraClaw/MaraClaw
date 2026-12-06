@@ -114,9 +114,7 @@ async def test_company_slot_change_schedules_the_guest_push(monkeypatch, route):
     monkeypatch.setattr(enterprise_api.llm_model_dao, "get", AsyncMock(return_value=chosen))
     monkeypatch.setattr(enterprise_api.tenant_dao, "get", AsyncMock(return_value=tenant))
     monkeypatch.setattr(enterprise_api.tenant_dao, "update", AsyncMock())
-    monkeypatch.setattr(enterprise_api.agent_dao, "migrate_primary_model", AsyncMock(return_value=1))
-    monkeypatch.setattr(enterprise_api.agent_dao, "migrate_fallback_model", AsyncMock(return_value=1))
-    monkeypatch.setattr(enterprise_api.agent_dao, "clear_other_slots_matching", AsyncMock())
+    monkeypatch.setattr(enterprise_api.agent_dao, "mirror_company_models", AsyncMock(return_value=1))
     monkeypatch.setattr(enterprise_api, "write_admin_audit", AsyncMock())
     scheduled: list[str] = []
 
@@ -200,6 +198,7 @@ async def test_adding_the_first_company_model_schedules_the_guest_push(monkeypat
     tenant = SimpleNamespace(id=_TENANT, default_model_id=None, default_fallback_model_id=None)
     monkeypatch.setattr(enterprise_api.tenant_dao, "get", AsyncMock(return_value=tenant))
     monkeypatch.setattr(enterprise_api.tenant_dao, "update", AsyncMock())
+    monkeypatch.setattr(enterprise_api.agent_dao, "mirror_company_models", AsyncMock(return_value=0))
     monkeypatch.setattr(enterprise_api, "write_admin_audit", AsyncMock())
 
     # When
@@ -226,7 +225,7 @@ async def test_activating_a_subscription_model_schedules_the_guest_push(monkeypa
     tenant = SimpleNamespace(id=_TENANT, default_model_id=None, default_fallback_model_id=None)
     monkeypatch.setattr(enterprise_llm.tenant_dao, "get", AsyncMock(return_value=tenant))
     monkeypatch.setattr(enterprise_llm.tenant_dao, "update", AsyncMock())
-    monkeypatch.setattr(enterprise_llm.agent_dao, "assign_primary_where_null", AsyncMock(return_value=0))
+    monkeypatch.setattr(enterprise_llm.agent_dao, "mirror_company_models", AsyncMock(return_value=0))
 
     # When
     await enterprise_llm.activate_pool_model_for_tenant(model)

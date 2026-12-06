@@ -1,6 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 from uuid import UUID, uuid4
 
 import anyio
@@ -14,8 +14,13 @@ from app.db.errors import LockNotAvailableError
 from app.db.session import get_connection, transaction
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
-from app.services import openclaw_gateway_delivery as delivery, openclaw_native_claims as claims
-from app.services.agent_manager import AgentManager, agent_manager
+from app.records.llm import LLMModelRecord
+from app.services import (
+    openclaw_gateway_delivery as delivery,
+    openclaw_model_selection,
+    openclaw_native_claims as claims,
+)
+from app.services.agent_manager import AgentManager, agent_manager, guest_model_ref
 from app.services.llm.turn import ModelBundle
 from app.services.openclaw_guest_config import GuestConfigWriteError
 from app.services.openclaw_model_selection import ResolvedModel
@@ -299,3 +304,75 @@ async def test_native_settlement_refuses_result_after_owner_changes(pooled_datab
     assert stored is not None
     assert stored.status == "delivered"
     assert stored.result is None
+
+
+RETIRED_REF = "anthropic/retired"
+
+
+async def _pending_on_retired_model(db: ReceiptDatabase) -> GatewayMessageRecord:
+    async with transaction(db.first):
+        return await gateway_message_dao.create(
+            obj_in={
+                "agent_id": db.agent.id,
+                "content": "pinned to a retired model",
+                "status": "pending",
+                "selected_slot": "fallback",
+                "guest_model_ref": RETIRED_REF,
+                "routing_reason": "web",
+            }
+        )
+
+
+def _company_pool(monkeypatch: pytest.MonkeyPatch, bundle: ModelBundle) -> None:
+    async def pool_bundle(_agent: AgentRecord) -> ModelBundle:
+        return bundle
+
+    monkeypatch.setattr(openclaw_model_selection, "load_agent_model_bundle", pool_bundle)
+
+
+async def test_ordinary_claim_of_an_unassigned_model_is_routed_like_a_fresh_turn(
+    pooled_database: ReceiptDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a pending row pinned to a model the company no longer assigns.
+    db = pooled_database
+    assigned = LLMModelRecord(uuid4(), "anthropic", "sonnet", "encrypted", "sonnet")
+    bundle = ModelBundle(primary=assigned)
+    _company_pool(monkeypatch, bundle)
+    apply = AsyncMock()
+    monkeypatch.setattr(claims, "apply_guest_model", apply)
+    message = await _pending_on_retired_model(db)
+    # When it is claimed.
+    claimed = await claims.claim_ordinary_turn(db.agent, message.id)
+    # Then the claim result and the stored row carry the fresh route, whose guest configuration was applied.
+    selection = ("delivered", "primary", guest_model_ref(assigned), "primary")
+    assert claimed is not None
+    assert (claimed.status, claimed.selected_slot, claimed.guest_model_ref, claimed.routing_reason) == selection
+    async with transaction(db.second):
+        stored = await gateway_message_dao.get_for_agent(message.id, db.agent.id)
+    assert stored is not None
+    assert (stored.status, stored.selected_slot, stored.guest_model_ref, stored.routing_reason) == selection
+    assert stored.reply_binding_id == claimed.reply_binding_id
+    apply.assert_awaited_once_with(ANY, bundle, assigned)
+
+
+@pytest.mark.parametrize("failure", ["no-usable-model", "config-write"])
+async def test_ordinary_claim_reroute_failure_rolls_the_claim_back_to_the_stored_selection(
+    pooled_database: ReceiptDatabase, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    # Given a pending row pinned to an unassigned model, and a pool with no model or a guest config that cannot be written.
+    db = pooled_database
+    assigned = LLMModelRecord(uuid4(), "anthropic", "sonnet", "encrypted", "sonnet")
+    _company_pool(monkeypatch, ModelBundle() if failure == "no-usable-model" else ModelBundle(primary=assigned))
+    apply = AsyncMock(side_effect=GuestConfigWriteError())
+    monkeypatch.setattr(claims, "apply_guest_model", apply)
+    message = await _pending_on_retired_model(db)
+    # When it is claimed.
+    with pytest.raises(GuestConfigWriteError):
+        _ = await claims.claim_ordinary_turn(db.agent, message.id)
+    # Then the row is still pending on its stored selection, so neither the delivery nor the re-route committed.
+    async with transaction(db.second):
+        stored = await gateway_message_dao.get_for_agent(message.id, db.agent.id)
+    assert stored is not None
+    assert (stored.status, stored.delivered_at) == ("pending", None)
+    assert (stored.selected_slot, stored.guest_model_ref, stored.routing_reason) == ("fallback", RETIRED_REF, "web")
+    assert apply.await_count == (1 if failure == "config-write" else 0)
