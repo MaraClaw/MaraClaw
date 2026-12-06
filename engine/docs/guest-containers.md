@@ -122,9 +122,11 @@ runs on that state directory: OpenClaw 2026.12.3 refuses the whole auth store
 (`AUTH_PROFILE_MIGRATION_REQUIRED`, every provider) when the files appear beside a
 running gateway, and `openclaw doctor --fix` cannot run beside one. So
 `write_guest_config` (claims, the company push, restore, transfer cleanup) never
-writes them; they exist only at creation and at a resume. If either file exists
-at creation, a one-shot `openclaw doctor --fix --non-interactive` migrates the
-credentials before `openclaw gateway` starts. The canonical store in
+writes them; they exist only at creation and at a resume. If a selected
+subscription row holds a login the guest's store lacks, a one-shot
+`openclaw doctor --fix --non-interactive` migrates the credentials before
+`openclaw gateway` starts at creation; files left over without such a login are deleted
+and no doctor runs. The canonical store in
 `state/openclaw.sqlite` is OpenClaw-owned; the engine never writes it, except that the
 company transfer's credential scrub deletes its `authProfiles.store` row and vacuums the file.
 
@@ -133,13 +135,18 @@ aggregate admission and before `docker start`), the engine checks, without refre
 token or calling Docker, whether a selected Grok or ChatGPT row holds a login that the
 guest's `authProfiles.store` lacks, or whether hand-off files are left behind (an earlier
 engine wrote them to a running guest, whose Gateway then refused every turn). If so it
-refreshes the rows' tokens and writes the files for the missing profiles; when nothing is
-pending and no file exists after that, it runs no doctor. Otherwise it runs the one-shot
-doctor with the guest's own image, state mount, environment and limits, and re-reads the
-store: every pending provider must be in it. A doctor that fails (a Docker error, a
+refreshes the rows' tokens and writes the files for the missing profiles. The doctor runs
+only while a selected row holds a login the store lacks: when none is pending, the
+leftover files are deleted and no doctor runs, so a stale login is never imported
+(OpenClaw refuses the files only while the canonical store holds no credentials, and a
+guest started without them is fine). Otherwise it runs the one-shot
+doctor with the guest's own image (the image its creation tag names now, when that image
+id is gone because the tag was rebuilt), state mount, environment and limits, and
+re-reads the store: every pending provider must be in it. A doctor that fails (a Docker error, a
 timeout) is force-removed first; once nothing of that name is left, and also when it
-leaves a login missing, the engine removes both files, logs an error without secrets and
-starts the guest anyway, without the login, so its API-key models keep working. Other
+leaves a login missing, the engine removes both files, logs an error without secrets (the
+exception type and, for a Docker CLI failure, its exit code; never its command or output)
+and starts the guest anyway, without the login, so its API-key models keep working. Other
 failures fail the start attempt instead, which the reconciler retries: a busy Docker lane,
 a database error, a busy config lane at the check before the import or at the cleanup
 after it, and a failed doctor that cannot be removed (next paragraph).
@@ -158,14 +165,18 @@ any container of that name before each run and again after any failed run. A rem
 fails fails the start with `runtime_failed` and no guest starts beside a doctor that may
 still be running. A doctor left by an engine process that died is removed by the next
 doctor run of that agent. Creation (`replace_container`) runs the doctor through the same
-helper and removes any hand-off file the doctor leaves behind once it returns; after a
-failed doctor the creation fails and the files wait for the next start.
+helper, only while a selected login is missing from the store, and removes any hand-off
+file once it returns or, without such a login, instead of running it; after a failed
+doctor the creation fails and the files wait for the next start, which imports the login
+or deletes them.
 
 **A connect or assignment restarts idle guests once.** A running guest cannot import, so
 after a company model push (a subscription connect or assignment, or any other company
 model change) the engine restarts each running, idle guest of that company that needs an
 import (`openclaw_login_import.py`), one at a time. For each it takes the exclusive
-workspace lock, re-checks, begins a start operation, stops only the container (the agent
+workspace lock, re-checks, asks Docker about the container the row points to (only a
+`running` or `restarting` one is restarted, so a crash-looping guest is still repaired),
+begins a start operation, stops only the container (the agent
 row keeps `running`; `stop_agent_guest` is not used, so personal WhatsApp and Zalo
 connections stay), releases the lock and runs the start at background priority; its resume
 performs the import, on the same container unless that start has to recreate the guest
@@ -175,14 +186,19 @@ claim gets `guest_unavailable` and is released to `pending` with its backoff, an
 pending start operation keeps the runtime-loss notice away. A busy guest (a turn, claim,
 upgrade or transfer cleanup holds it) is retried every 60 seconds for 15 minutes inside the
 same task, then left for the next company model push or its next start. A guest whose
-import failed is not stopped again for the same logins for 15 minutes (in process, no
-setting). One guest's unexpected error is logged and skipped, so the guests after it are
+import failed (its start did not settle, which the start reconciler retries, or the login
+is still missing after it) is not stopped again for the same logins for 15 minutes (in
+process, no setting). The summary line counts the restarted, failed, skipped and left-busy
+guests. One guest's unexpected error is logged and skipped, so the guests after it are
 still restarted; once the engine began to shut down no further guest is stopped, because a
 start that yields leaves its guest stopped until the next process resumes it. A restart ends
 whatever the guest ran on its own, such as cron jobs and sub-agent runs. Stopped,
 setup-pending, expired and ineligible agents are not restarted: a stopped guest imports at
-its next start. This is the one admin-triggered exception to "the engine does not restart
-arbitrary idle agents".
+its next start. Neither is an agent whose row says `running` but whose container is
+missing, `exited` or `created`: a start would create the missing container or bring up
+the stopped one, which nobody asked for, so it too imports at its next start. This is
+the one admin-triggered exception to "the engine does not restart arbitrary idle
+agents".
 
 ### Guest Image Before Admission
 
