@@ -128,3 +128,203 @@ def test_credential_cleanup_refuses_symlinked_secret_root(tmp_path: Path, monkey
         credentials.scrub_credentials(root, free=True, source_tool_names=frozenset())
     # Then the other root's credential remains intact.
     assert secret.read_text() == "outside secret"
+
+
+@pytest.fixture
+def guest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    root = tmp_path / str(uuid4())
+    root.mkdir()
+    monkeypatch.setattr(credentials, "gogcli_secret_file", lambda _id: tmp_path / "_gogcli_secrets" / root.name / "k")
+    return root
+
+
+def state_database(root: Path) -> Path:
+    database = root / "state/openclaw.sqlite"
+    database.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute(
+            "CREATE TABLE config_machine_state(state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)"
+        )
+        db.executemany(
+            "INSERT INTO config_machine_state VALUES (?, ?, 0)",
+            [
+                ("authProfiles.store", '{"profiles":{"xai:default":{"type":"oauth"}}}'),
+                ("authProfiles.state", '{"usage":1}'),
+                ("update.checkState", '{"checked":true}'),
+            ],
+        )
+    return database
+
+
+def agent_database(root: Path) -> Path:
+    database = root / "agents/main/agent/openclaw-agent.sqlite"
+    database.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("CREATE TABLE auth_profile_store(secret TEXT)")
+        db.execute("INSERT INTO auth_profile_store VALUES ('source')")
+    return database
+
+
+def guest_database(root: Path, kind: str) -> Path:
+    return agent_database(root) if kind == "agent" else state_database(root)
+
+
+PROFILE_ROWS = {
+    "agent": "SELECT count(*) FROM auth_profile_store",
+    "state": "SELECT count(*) FROM config_machine_state WHERE state_key = 'authProfiles.store'",
+}
+SIDECARS = ["-wal", "-shm", "-journal"]
+
+
+@pytest.mark.parametrize("free", [True, False])
+def test_credential_scrub_removes_every_backup_and_archive_copy(guest: Path, free: bool) -> None:
+    # Given the copies OpenClaw leaves beside its live files, and look-alikes that are not copies.
+    keys = json.dumps({"env": {"vars": {"SOURCE_API_KEY": "secret"}}, "gateway": {"port": 1}})
+    copies = [
+        "openclaw.json.bak",
+        "openclaw.json.bak.1",
+        "openclaw.json.bak.2",
+        "openclaw.json.last-good",
+        "agents/main/agent/auth-profiles.json.migrated-1",
+        "credentials/oauth.json.migrated-1",
+        "state/openclaw.sqlite.pre-startup-migration-1.bak",
+    ]
+    look_alikes = [
+        "openclaw.jsonl",
+        "workspace/openclaw.json.notes",
+        "agents/main/agent/auth-profiles.jsonl",
+        "state/openclaw.sqlite.seal",
+    ]
+    for relative in ["openclaw.json", *copies, *look_alikes]:
+        path = guest / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(keys, encoding="utf-8")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=free, source_tool_names=frozenset())
+    # Then no copy is left, the look-alikes stay, and the live config keeps today's handling.
+    assert [relative for relative in copies if (guest / relative).exists()] == []
+    assert [relative for relative in look_alikes if not (guest / relative).exists()] == []
+    if free:
+        assert not (guest / "openclaw.json").exists()
+    else:
+        assert json.loads((guest / "openclaw.json").read_text()) == {"gateway": {"port": 1}}
+
+
+@pytest.mark.parametrize("free", [True, False])
+def test_credential_scrub_removes_only_the_auth_profile_store_row(guest: Path, free: bool) -> None:
+    # Given a state database whose OAuth profile store sits beside other state.
+    database = state_database(guest)
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=free, source_tool_names=frozenset())
+    # Then only the profile store row is gone.
+    with closing(sqlite3.connect(database)) as db:
+        keys = db.execute("SELECT state_key FROM config_machine_state ORDER BY state_key").fetchall()
+    assert keys == [("authProfiles.state",), ("update.checkState",)]
+
+
+@pytest.mark.parametrize("free", [True, False])
+def test_credential_scrub_leaves_no_token_bytes_in_the_state_database(guest: Path, free: bool) -> None:
+    # Given a state database whose profile row was rewritten by token refreshes by a writer that never zeroes pages.
+    tokens = [f"refresh-token-generation-{generation}" * (generation + 1) for generation in range(4)]
+    database = state_database(guest)
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("PRAGMA secure_delete=OFF")
+        db.execute("PRAGMA journal_mode=WAL")
+        with db:
+            db.executemany(
+                "INSERT INTO config_machine_state VALUES (?, ?, 0)", [(f"filler-{n}", "v" * 150) for n in range(90)]
+            )
+        for token in tokens:
+            with db:
+                db.execute(
+                    "UPDATE config_machine_state SET value_json = ? WHERE state_key = 'authProfiles.store'",
+                    (json.dumps({"profiles": {"xai:default": {"refresh": token}}}),),
+                )
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=free, source_tool_names=frozenset())
+    # Then no version of the token is readable in any file of the state directory.
+    raw = b"".join(path.read_bytes() for path in database.parent.iterdir() if path.is_file())
+    assert [token for token in tokens if token.encode() in raw] == []
+
+
+@pytest.mark.parametrize("free", [True, False])
+@pytest.mark.parametrize("state", ["no_directory", "no_table"])
+def test_credential_scrub_skips_a_state_database_without_the_profile_table(guest: Path, free: bool, state: str) -> None:
+    # Given no state directory, or a state database without the config table.
+    database = guest / "state/openclaw.sqlite"
+    if state == "no_table":
+        database.parent.mkdir()
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("CREATE TABLE schema_meta(meta_key TEXT)")
+            db.execute("INSERT INTO schema_meta VALUES ('retained')")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=free, source_tool_names=frozenset())
+    # Then nothing is raised and the other state is untouched.
+    if state == "no_table":
+        with closing(sqlite3.connect(database)) as db:
+            assert db.execute("SELECT * FROM schema_meta").fetchall() == [("retained",)]
+    else:
+        assert not (guest / "state").exists()
+
+
+@pytest.mark.parametrize("free", [True, False])
+def test_credential_cleanup_refuses_symlinked_state_database(tmp_path: Path, free: bool) -> None:
+    # Given a state database that is a symlink to someone else's database.
+    outside = state_database(tmp_path / "outside")
+    root = tmp_path / str(uuid4())
+    (root / "state").mkdir(parents=True)
+    (root / "state/openclaw.sqlite").symlink_to(outside)
+    # When cleanup reaches that database.
+    with pytest.raises(OSError, match="symlinked"):
+        credentials.scrub_credentials(root, free=free, source_tool_names=frozenset())
+    # Then the other database keeps its profile store row.
+    with closing(sqlite3.connect(outside)) as db:
+        assert db.execute("SELECT count(*) FROM config_machine_state").fetchone() == (3,)
+
+
+def test_credential_cleanup_refuses_symlinked_state_directory(tmp_path: Path) -> None:
+    # Given a state directory that is a symlink to another guest's state, with a database copy in it.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    copy = outside / "openclaw.sqlite.pre-startup-migration-1.bak"
+    copy.write_text("retained outside copy")
+    root = tmp_path / str(uuid4())
+    root.mkdir()
+    (root / "state").symlink_to(outside, target_is_directory=True)
+    # When cleanup reaches that untrusted descendant.
+    with pytest.raises(OSError, match="symlinked"):
+        credentials.scrub_credentials(root, free=True, source_tool_names=frozenset())
+    # Then it does not delete data outside the owned root.
+    assert copy.read_text() == "retained outside copy"
+
+
+@pytest.mark.parametrize("sidecar", SIDECARS)
+@pytest.mark.parametrize("kind", ["agent", "state"])
+def test_credential_cleanup_refuses_symlinked_database_sidecar(guest: Path, kind: str, sidecar: str) -> None:
+    # Given a guest database whose SQLite sidecar was replaced by a symlink to someone else's file.
+    database = guest_database(guest, kind)
+    outside = guest.parent / "outside.bin"
+    outside.write_bytes(b"retained outside bytes")
+    link = database.with_name(f"{database.name}{sidecar}")
+    link.symlink_to(outside)
+    # When cleanup reaches that database.
+    with pytest.raises(OSError, match="symlinked"):
+        credentials.scrub_credentials(guest, free=True, source_tool_names=frozenset())
+    # Then the file behind the link is byte-identical and the database keeps its rows.
+    assert outside.read_bytes() == b"retained outside bytes"
+    link.unlink()
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute(PROFILE_ROWS[kind]).fetchone() == (1,)
+
+
+@pytest.mark.parametrize("sidecar", SIDECARS)
+@pytest.mark.parametrize("kind", ["agent", "state"])
+def test_credential_scrub_clears_a_database_beside_regular_sidecars(guest: Path, kind: str, sidecar: str) -> None:
+    # Given a guest database with a regular file where its SQLite sidecar would be.
+    database = guest_database(guest, kind)
+    database.with_name(f"{database.name}{sidecar}").touch()
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=True, source_tool_names=frozenset())
+    # Then the profile rows are gone.
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute(PROFILE_ROWS[kind]).fetchone() == (0,)

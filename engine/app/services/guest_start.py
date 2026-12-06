@@ -29,6 +29,7 @@ from app.services.guest_admission import (
     guest_admission,
     start_halt,
 )
+from app.services.guest_config_lane import GUEST_CONFIG_LANE
 from app.services.guest_environment import GUEST_STATE_PATH, guest_environment, guest_environment_missing
 from app.services.guest_identity import (
     GUEST_STOP_TIMEOUT_SECONDS,
@@ -39,6 +40,7 @@ from app.services.guest_identity import (
 from app.services.guest_image import ensure_guest_image
 from app.services.guest_limits import GuestLimits, limits_differ, resolve_guest_limits
 from app.services.guest_readiness import guest_ready
+from app.services.llm.router import load_agent_model_bundle
 from app.services.openclaw_update_floor import image_version, state_version, version_text
 
 if TYPE_CHECKING:
@@ -140,6 +142,23 @@ async def _apply_limits(client: DockerClient, agent: AgentRecord, reference: str
     except DockerException as exc:
         logger.warning("Guest limits update failed for agent {}", agent.id)
         raise GuestStartPreflightError("Guest limits could not be updated", code="runtime_failed") from exc
+
+
+async def _import_guest_oauth(
+    manager: AgentManager, client: DockerClient, agent: AgentRecord, image: str | None
+) -> None:
+    """Import the shared subscription logins a stopped guest's state lacks, before its Gateway starts.
+
+    Hand-off files that a running Gateway received and refused are imported (or removed) here too, so the Gateway
+    never starts beside them. A failed import is logged and the guest starts without the login; a doctor that cannot be
+    proven gone fails the start instead (``GuestStartPreflightError``).
+    """
+    bundle = await load_agent_model_bundle(agent)
+    if not await GUEST_CONFIG_LANE.run(partial(manager.oauth_import_needed, agent.id, bundle.primary, bundle.fallback)):
+        return
+    if image is None or image == "":
+        raise GuestStartPreflightError("Guest image is missing from inspection", code="runtime_failed")
+    _ = await manager.import_guest_oauth(client, agent, image, operation_id=start_operation_id.get())
 
 
 async def _quiesce(client: DockerClient, agent: AgentRecord, reference: str, *, created: bool) -> None:
@@ -261,6 +280,7 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
                     # Stop cancelled the operation, or a later start replaced it, before the resume.
                     raise GuestStartStoppedError("cancelled")
                 if resume:
+                    await _import_guest_oauth(manager, client, agent, inspected.image)
                     guest_resolutions.drop(agent.id)
                     await run_docker(client.container.start, guest.id)
         else:

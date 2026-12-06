@@ -28,6 +28,28 @@ def remove_artifact(root: Path, relative: str) -> None:
         shutil.rmtree(path)
 
 
+_SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+
+
+def _delete_rows(agent_dir: Path, relative: str, table: str, statement: str, *, vacuum: bool = False) -> None:
+    database = credential_path(agent_dir, relative)
+    if not database.exists():
+        return
+    if database.is_symlink():
+        raise OSError("Credential cleanup refuses symlinked guest database")
+    for suffix in _SQLITE_SIDECARS:
+        # SQLite writes through a sidecar symlink the guest planted, so it is refused like the database itself.
+        if database.with_name(f"{database.name}{suffix}").is_symlink():
+            raise OSError("Credential cleanup refuses symlinked guest database sidecar")
+    with closing(sqlite3.connect(database)) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            with db:
+                _ = db.execute(statement)
+            if vacuum:
+                # A DELETE leaves the bytes of earlier versions of the row in the page's free space.
+                _ = db.execute("VACUUM")
+
+
 def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozenset[str]) -> None:
     if agent_dir.is_symlink():
         raise OSError("Credential cleanup refuses symlinked agent storage")
@@ -37,16 +59,26 @@ def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozens
         ".openclaw-gateway-token",
         "agents/main/agent/auth-profiles.json",
         "credentials/oauth.json",
-        "openclaw.json.last-good",
     ):
         remove_artifact(agent_dir, relative)
-    database = credential_path(agent_dir, "agents/main/agent/openclaw-agent.sqlite")
-    if database.exists():
-        if database.is_symlink():
-            raise OSError("Credential cleanup refuses symlinked guest database")
-        with closing(sqlite3.connect(database)) as db, db:
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_profile_store'").fetchone():
-                _ = db.execute("DELETE FROM auth_profile_store")
+    for pattern in (
+        "openclaw.json.*",
+        "agents/main/agent/auth-profiles.json.*",
+        "credentials/oauth.json.*",
+        "state/openclaw.sqlite.pre-startup-migration-*.bak",
+    ):
+        for path in list(agent_dir.glob(pattern)):
+            remove_artifact(agent_dir, path.relative_to(agent_dir).as_posix())
+    _delete_rows(
+        agent_dir, "agents/main/agent/openclaw-agent.sqlite", "auth_profile_store", "DELETE FROM auth_profile_store"
+    )
+    _delete_rows(
+        agent_dir,
+        "state/openclaw.sqlite",
+        "config_machine_state",
+        "DELETE FROM config_machine_state WHERE state_key = 'authProfiles.store'",
+        vacuum=True,
+    )
     config_path = agent_dir / "openclaw.json"
     if free:
         remove_artifact(agent_dir, "openclaw.json")

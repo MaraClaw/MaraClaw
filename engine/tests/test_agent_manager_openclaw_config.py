@@ -3,6 +3,7 @@ import sqlite3
 import sys
 import uuid
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from time import monotonic
@@ -13,7 +14,7 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import ValidationError
 from pywhales import DockerClient
-from pywhales.exceptions import NoSuchContainer
+from pywhales.exceptions import DockerException, DockerTimeout, NoSuchContainer
 
 from app.config import Settings, get_settings
 from app.core.domain.agents import AgentStatus
@@ -21,13 +22,19 @@ from app.core.json_types import JsonObject
 from app.dao.agent_mcp_dao import agent_mcp_server_dao
 from app.records.agent import AgentRecord
 from app.records.llm import LLMModelRecord
-from app.services import agent_manager as agent_manager_module, enterprise_llm
+from app.services import agent_manager as agent_manager_module, enterprise_llm, guest_identity
 from app.services.agent_manager import (
     OPENAI_OAUTH_PROFILE_ID,
     XAI_OAUTH_PROFILE_ID,
     AgentManager,
 )
-from app.services.guest_identity import GUEST_STOP_TIMEOUT_SECONDS
+from app.services.guest_admission import GuestStartPreflightError
+from app.services.guest_identity import (
+    AGENT_LABEL,
+    GUEST_STOP_TIMEOUT_SECONDS,
+    OAUTH_DOCTOR_LABEL,
+    oauth_doctor_container_name,
+)
 from app.services.guest_limits import GuestLimits
 from app.services.tavily.tokens import parse_proxy_token
 
@@ -39,7 +46,7 @@ def fake_token_preparation(monkeypatch):
 
 
 class RecordingContainerApi:
-    def __init__(self, inspect_result=None, inspect_error=None, stop_error=None, remove_error=None):
+    def __init__(self, inspect_result=None, inspect_error=None, stop_error=None, remove_error=None, force_removals=()):
         self.inspect_result = inspect_result
         self.inspect_error = inspect_error
         self.stop_error = stop_error
@@ -47,6 +54,9 @@ class RecordingContainerApi:
         self.inspect_calls = []
         self.stop_calls = []
         self.remove_calls = []
+        # Forced removals (the OAuth doctor's) answer from this queue, then succeed.
+        self.force_removals = list(force_removals)
+        self.force_remove_calls = []
 
     def inspect(self, container_id):
         self.inspect_calls.append(container_id)
@@ -66,7 +76,12 @@ class RecordingContainerApi:
         if self.stop_error is not None:
             raise self.stop_error
 
-    def remove(self, containers):
+    def remove(self, containers, *, force=False):
+        if force:
+            self.force_remove_calls.append(containers)
+            if self.force_removals:
+                raise self.force_removals.pop(0)
+            return
         self.remove_calls.append(containers)
         if self.remove_error is not None:
             raise self.remove_error
@@ -78,12 +93,21 @@ class RecordingImageApi:
 
 
 class RecordingDockerClient:
-    def __init__(self, inspect_result=None, inspect_error=None, stop_error=None, remove_error=None, run_error=None):
+    def __init__(
+        self,
+        inspect_result=None,
+        inspect_error=None,
+        stop_error=None,
+        remove_error=None,
+        run_error=None,
+        force_removals=(),
+    ):
         self.container = RecordingContainerApi(
             inspect_result=inspect_result,
             inspect_error=inspect_error,
             stop_error=stop_error,
             remove_error=remove_error,
+            force_removals=force_removals,
         )
         self.image = RecordingImageApi()
         self.system = SimpleNamespace(info=lambda: SimpleNamespace(logging_driver="json-file"))
@@ -383,7 +407,7 @@ def test_write_guest_config_keeps_the_guest_memory_plugin_with_empty_process_cac
     }
 
 
-def test_write_guest_config_stores_xai_oauth_profile(monkeypatch, tmp_path) -> None:
+def test_xai_oauth_profile_is_declared_live_and_stored_only_by_the_creation_path(monkeypatch, tmp_path) -> None:
     settings = GuestSettings(agent_manager_module.settings, storage_root=str(tmp_path))
     monkeypatch.setattr(agent_manager_module, "settings", settings)
     monkeypatch.setattr(agent_manager_module.settings, "TAVILY_PROXY_ENABLED", False)
@@ -394,7 +418,9 @@ def test_write_guest_config_stores_xai_oauth_profile(monkeypatch, tmp_path) -> N
     agent_id = uuid.uuid4()
     agent_dir = tmp_path / str(agent_id)
     agent_dir.mkdir()
-    agent: Any = SimpleNamespace(id=agent_id, name="Grok Agent", creator_id=uuid.uuid4(), primary_model_id=None)
+    agent: Any = SimpleNamespace(
+        id=agent_id, name="Grok Agent", creator_id=uuid.uuid4(), primary_model_id=None, gogcli_enabled=False
+    )
     expires = datetime.now(UTC) + timedelta(hours=2)
     primary: Any = SimpleNamespace(
         id=uuid.uuid4(),
@@ -414,6 +440,11 @@ def test_write_guest_config_stores_xai_oauth_profile(monkeypatch, tmp_path) -> N
     config = json.loads(path.read_text(encoding="utf-8"))
     assert "XAI_API_KEY" not in config["env"]["vars"]
     assert config["auth"]["profiles"][XAI_OAUTH_PROFILE_ID]["mode"] == "oauth"
+    assert not (agent_dir / "agents/main/agent/auth-profiles.json").exists()
+    assert not (agent_dir / "credentials/oauth.json").exists()
+
+    manager._prepare_guest_state(agent, agent_manager_module._GuestModels(primary, None), agent_dir)
+
     profiles = json.loads((agent_dir / "agents" / "main" / "agent" / "auth-profiles.json").read_text(encoding="utf-8"))
     cred = profiles["profiles"][XAI_OAUTH_PROFILE_ID]
     assert cred["type"] == "oauth"
@@ -459,7 +490,7 @@ def test_generate_openclaw_config_maps_chatgpt_subscription_to_openai_oauth(monk
     assert config["auth"]["order"]["openai"] == [OPENAI_OAUTH_PROFILE_ID]
 
 
-def test_write_guest_config_stores_openai_oauth_profile(monkeypatch, tmp_path) -> None:
+def test_openai_oauth_profile_is_declared_live_and_stored_only_by_the_creation_path(monkeypatch, tmp_path) -> None:
     settings = GuestSettings(agent_manager_module.settings, storage_root=str(tmp_path))
     monkeypatch.setattr(agent_manager_module, "settings", settings)
     monkeypatch.setattr(agent_manager_module.settings, "TAVILY_PROXY_ENABLED", False)
@@ -470,7 +501,9 @@ def test_write_guest_config_stores_openai_oauth_profile(monkeypatch, tmp_path) -
     agent_id = uuid.uuid4()
     agent_dir = tmp_path / str(agent_id)
     agent_dir.mkdir()
-    agent: Any = SimpleNamespace(id=agent_id, name="ChatGPT Agent", creator_id=uuid.uuid4(), primary_model_id=None)
+    agent: Any = SimpleNamespace(
+        id=agent_id, name="ChatGPT Agent", creator_id=uuid.uuid4(), primary_model_id=None, gogcli_enabled=False
+    )
     expires = datetime.now(UTC) + timedelta(hours=2)
     access = "eyJhbGciOiJub25lIn0.eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0LWxpdmUifQ.sig"
     primary: Any = SimpleNamespace(
@@ -492,6 +525,11 @@ def test_write_guest_config_stores_openai_oauth_profile(monkeypatch, tmp_path) -
     config = json.loads(path.read_text(encoding="utf-8"))
     assert "OPENAI_API_KEY" not in config["env"]["vars"]
     assert config["auth"]["profiles"][OPENAI_OAUTH_PROFILE_ID]["mode"] == "oauth"
+    assert not (agent_dir / "agents/main/agent/auth-profiles.json").exists()
+    assert not (agent_dir / "credentials/oauth.json").exists()
+
+    manager._prepare_guest_state(agent, agent_manager_module._GuestModels(primary, None), agent_dir)
+
     profiles = json.loads((agent_dir / "agents" / "main" / "agent" / "auth-profiles.json").read_text(encoding="utf-8"))
     cred = profiles["profiles"][OPENAI_OAUTH_PROFILE_ID]
     assert cred["type"] == "oauth"
@@ -516,7 +554,9 @@ def test_a_chatgpt_row_never_fills_the_xai_profile(monkeypatch, tmp_path) -> Non
     agent_id = uuid.uuid4()
     agent_dir = tmp_path / str(agent_id)
     agent_dir.mkdir()
-    agent: Any = SimpleNamespace(id=agent_id, name="ChatGPT Agent", creator_id=uuid.uuid4(), primary_model_id=None)
+    agent: Any = SimpleNamespace(
+        id=agent_id, name="ChatGPT Agent", creator_id=uuid.uuid4(), primary_model_id=None, gogcli_enabled=False
+    )
     access = ".".join(("a" * 30, "b" * 30, "c" * 30))
     primary: Any = SimpleNamespace(
         id=uuid.uuid4(),
@@ -529,7 +569,7 @@ def test_a_chatgpt_row_never_fills_the_xai_profile(monkeypatch, tmp_path) -> Non
         label="ChatGPT",
     )
 
-    assert manager.write_guest_config(agent, primary=primary, selected=primary) is not None
+    manager._prepare_guest_state(agent, agent_manager_module._GuestModels(primary, None), agent_dir)
 
     profiles = json.loads((agent_dir / "agents" / "main" / "agent" / "auth-profiles.json").read_text(encoding="utf-8"))
     assert set(profiles["profiles"]) == {OPENAI_OAUTH_PROFILE_ID}
@@ -574,13 +614,88 @@ def test_write_guest_config_does_not_recreate_migrated_oauth_files(monkeypatch, 
     assert db_path.read_bytes() == original_db
 
 
-async def test_replace_container_migrates_xai_oauth_before_gateway(monkeypatch, tmp_path) -> None:
+def _chatgpt_subscription_model(tenant_id: uuid.UUID | None = None) -> LLMModelRecord:
+    return LLMModelRecord(
+        id=uuid.uuid4(),
+        tenant_id=tenant_id,
+        provider="openai",
+        model="gpt-5.6-terra",
+        label="ChatGPT",
+        api_key_encrypted="engine-test-access",
+        refresh_token_encrypted="engine-test-refresh",
+        token_expires_at=datetime.now(UTC) + timedelta(hours=2),
+        auth_kind="chatgpt_subscription",
+        oauth_account_id="acct-test",
+    )
+
+
+def _store_oauth_profiles(agent_dir, *profile_ids: str) -> None:
+    db_path = agent_dir / "state" / "openclaw.sqlite"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    store = {"version": 1, "profiles": {profile_id: {"type": "oauth"} for profile_id in profile_ids}}
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT NOT NULL)")
+        conn.execute("INSERT INTO config_machine_state VALUES ('authProfiles.store', ?)", (json.dumps(store),))
+
+
+@pytest.mark.parametrize(
+    ("primary", "fallback", "stored", "leftover", "needed"),
+    [
+        pytest.param("api", None, (), None, False, id="no subscription slot"),
+        pytest.param("grok", None, (XAI_OAUTH_PROFILE_ID,), None, False, id="slot present and profile stored"),
+        pytest.param("grok", None, (), None, True, id="slot present and profile missing"),
+        pytest.param("chatgpt", None, (OPENAI_OAUTH_PROFILE_ID,), None, False, id="chatgpt slot and profile stored"),
+        pytest.param("chatgpt", None, (XAI_OAUTH_PROFILE_ID,), None, True, id="chatgpt profile missing, xai stored"),
+        pytest.param("grok", "chatgpt", (XAI_OAUTH_PROFILE_ID,), None, True, id="fallback profile missing"),
+        pytest.param("api", None, (), "agents/main/agent/auth-profiles.json", True, id="leftover profile store only"),
+        pytest.param("api", None, (), "credentials/oauth.json", True, id="leftover credentials file only"),
+        pytest.param("grok", None, (XAI_OAUTH_PROFILE_ID,), "credentials/oauth.json", True, id="stored and leftover"),
+        pytest.param("grok-without-credential", None, (), None, False, id="row without a credential"),
+    ],
+)
+def test_oauth_import_needed_follows_the_selected_logins_and_the_files_left_behind(
+    monkeypatch, tmp_path, primary, fallback, stored, leftover, needed
+) -> None:
+    settings = GuestSettings(agent_manager_module.settings, storage_root=str(tmp_path))
+    monkeypatch.setattr(agent_manager_module, "settings", settings)
+    monkeypatch.setattr(agent_manager_module, "get_model_api_key", lambda row: row.api_key_encrypted)
+    monkeypatch.setattr(agent_manager_module, "decrypt_data", lambda raw, _key: raw)
+    refresh = AsyncMock()
+    monkeypatch.setattr(agent_manager_module, "ensure_fresh_access_token", refresh)
+    manager = AgentManager.__new__(AgentManager)
+    agent_id = uuid.uuid4()
+    agent_dir = tmp_path / str(agent_id)
+    agent_dir.mkdir()
+    if stored:
+        _store_oauth_profiles(agent_dir, *stored)
+    if leftover is not None:
+        (agent_dir / leftover).parent.mkdir(parents=True, exist_ok=True)
+        (agent_dir / leftover).write_text("{}", encoding="utf-8")
+    rows = {
+        "api": LLMModelRecord(
+            id=uuid.uuid4(), provider="anthropic", model="opus", label="Opus", api_key_encrypted="sk-test"
+        ),
+        "grok": _grok_subscription_model(),
+        "grok-without-credential": replace(_grok_subscription_model(), api_key_encrypted=""),
+        "chatgpt": _chatgpt_subscription_model(),
+    }
+
+    result = manager.oauth_import_needed(agent_id, rows[primary], rows[fallback] if fallback else None)
+
+    assert result is needed
+    refresh.assert_not_awaited()
+
+
+HAND_OFF_FILES = ("agents/main/agent/auth-profiles.json", "credentials/oauth.json")
+
+
+def _grok_creation_world(monkeypatch, tmp_path, docker_client):
+    """A manager that creates the guest of an agent assigned a Grok subscription its state does not hold yet."""
     settings = GuestSettings(agent_manager_module.settings, storage_root=str(tmp_path))
     monkeypatch.setattr(agent_manager_module, "settings", settings)
     monkeypatch.setattr(agent_manager_module, "get_model_api_key", lambda row: row.api_key_encrypted)
     monkeypatch.setattr(agent_manager_module, "decrypt_data", lambda raw, _key: raw)
     manager = AgentManager.__new__(AgentManager)
-    docker_client = RecordingDockerClient()
     monkeypatch.setattr(manager, "docker_client", docker_client, raising=False)
     tenant_id = uuid.uuid4()
     primary = _grok_subscription_model(tenant_id)
@@ -596,15 +711,24 @@ async def test_replace_container_migrates_xai_oauth_before_gateway(monkeypatch, 
     monkeypatch.setattr(agent_manager_module, "ensure_fresh_access_token", AsyncMock(return_value=primary))
     limits = GuestLimits(memory_bytes=5 * 1024**3, cpus=2.5, cpu_shares=None, pids_limit=512, tier=None)
     monkeypatch.setattr(agent_manager_module, "resolve_guest_limits", AsyncMock(return_value=limits))
+    return manager, agent, agent_dir, limits
+
+
+async def test_replace_container_migrates_xai_oauth_before_gateway(monkeypatch, tmp_path) -> None:
+    docker_client = RecordingDockerClient()
+    manager, agent, agent_dir, limits = _grok_creation_world(monkeypatch, tmp_path, docker_client)
+    image = agent_manager_module.settings.MARACLAW_OPENCLAW_IMAGE
 
     assert await manager.replace_container(agent) == "container-1234567890"
 
     (doctor_args, doctor_kwargs), (gateway_args, gateway_kwargs) = docker_client.run_calls
-    assert doctor_args == (settings.MARACLAW_OPENCLAW_IMAGE, ["openclaw", "doctor", "--fix", "--non-interactive"])
-    assert gateway_args == (settings.MARACLAW_OPENCLAW_IMAGE, ["openclaw", "gateway"])
+    assert doctor_args == (image, ["openclaw", "doctor", "--fix", "--non-interactive"])
+    assert gateway_args == (image, ["openclaw", "gateway"])
     assert doctor_kwargs == {
         "pull": "never",
         "remove": True,
+        "name": oauth_doctor_container_name(agent.id),
+        "labels": {OAUTH_DOCTOR_LABEL: str(agent.id)},
         "volumes": gateway_kwargs["volumes"],
         "envs": gateway_kwargs["envs"],
         "memory": limits.memory_bytes,
@@ -614,6 +738,89 @@ async def test_replace_container_migrates_xai_oauth_before_gateway(monkeypatch, 
     }
     assert not (agent_dir / "state/openclaw.sqlite").exists()
     assert not (agent_dir / "agents/main/agent/openclaw-agent.sqlite").exists()
+
+
+async def test_the_oauth_doctor_has_its_own_name_and_a_label_no_ownership_reader_matches(monkeypatch, tmp_path) -> None:
+    # Given a creation that runs the doctor.
+    docker_client = RecordingDockerClient()
+    manager, agent, _agent_dir, _limits = _grok_creation_world(monkeypatch, tmp_path, docker_client)
+    _ = await manager.replace_container(agent)
+    # Then the doctor's name is derived from the agent and is not the guest's, and any old doctor of that name was
+    # force-removed before the run.
+    (_doctor_args, doctor_kwargs), _gateway = docker_client.run_calls
+    name = oauth_doctor_container_name(agent.id)
+    assert doctor_kwargs["name"] == name != guest_identity.guest_container_name(agent.id)
+    assert docker_client.container.force_remove_calls == [[name]]
+    # And the engine's reader of the guest label sees no owner on it, so no guest scan counts it as the agent's guest.
+    labels = doctor_kwargs["labels"]
+    assert isinstance(labels, dict)
+    assert AGENT_LABEL not in labels
+    doctor = SimpleNamespace(id="doctor-1", name=name, config=SimpleNamespace(labels=labels), host_config=None)
+    client: Any = SimpleNamespace(container=SimpleNamespace(inspect=lambda _reference: doctor))
+    identity = guest_identity._inspect(client, name)
+    assert identity is not None
+    assert identity.agent_id is None
+
+
+async def test_replace_container_removes_the_hand_off_files_a_doctor_leaves_behind(monkeypatch, tmp_path) -> None:
+    # Given a doctor that exits 0 without importing, so it archives nothing.
+    docker_client = RecordingDockerClient()
+    manager, agent, agent_dir, _limits = _grok_creation_world(monkeypatch, tmp_path, docker_client)
+    files_when_run: list[list[bool]] = []
+    run = docker_client.run
+
+    def run_recording_the_files(image, command, **kwargs):
+        if command[1] == "doctor":
+            files_when_run.append([(agent_dir / name).exists() for name in HAND_OFF_FILES])
+        return run(image, command, **kwargs)
+
+    monkeypatch.setattr(docker_client, "run", run_recording_the_files)
+    # When the guest is created.
+    assert await manager.replace_container(agent) == "container-1234567890"
+    # Then the files were there for the doctor, and none is left beside the new gateway.
+    assert files_when_run == [[True, True]]
+    assert [(agent_dir / name).exists() for name in HAND_OFF_FILES] == [False, False]
+
+
+FAILED_DOCTOR_RUNS = pytest.mark.parametrize(
+    "run_error",
+    [DockerTimeout(["docker", "run"], -9), DockerException(["docker", "run"], 125)],
+    ids=["timeout", "daemon-error"],
+)
+
+
+@FAILED_DOCTOR_RUNS
+async def test_replace_container_force_removes_a_failed_doctor_and_starts_no_gateway(
+    monkeypatch, tmp_path, run_error
+) -> None:
+    # Given a doctor whose local CLI ended with an error.
+    docker_client = RecordingDockerClient(run_error=run_error)
+    manager, agent, _agent_dir, _limits = _grok_creation_world(monkeypatch, tmp_path, docker_client)
+    # When the guest is created.
+    container_id = await manager.replace_container(agent)
+    # Then the named doctor was force-removed before the run and again after the failure, and the start failed.
+    name = oauth_doctor_container_name(agent.id)
+    assert docker_client.container.force_remove_calls == [[name], [name]]
+    assert container_id is None
+    assert len(docker_client.run_calls) == 1
+
+
+@FAILED_DOCTOR_RUNS
+async def test_replace_container_refuses_to_start_beside_a_failed_doctor_it_cannot_remove(
+    monkeypatch, tmp_path, run_error
+) -> None:
+    # Given a doctor whose CLI ended with an error and whose removal fails (the first removal finds no old doctor).
+    docker_client = RecordingDockerClient(
+        run_error=run_error,
+        force_removals=[NoSuchContainer(["docker", "rm"], 1), DockerException(["docker", "rm"], 1)],
+    )
+    manager, agent, _agent_dir, _limits = _grok_creation_world(monkeypatch, tmp_path, docker_client)
+    # When the guest is created.
+    with pytest.raises(GuestStartPreflightError) as refused:
+        _ = await manager.replace_container(agent)
+    # Then the start fails as a runtime failure and no gateway was run.
+    assert refused.value.code == "runtime_failed"
+    assert len(docker_client.run_calls) == 1
 
 
 @pytest.mark.parametrize(

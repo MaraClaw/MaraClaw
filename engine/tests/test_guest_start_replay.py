@@ -1,16 +1,33 @@
 """Ordinary Start must not be a destructive configuration replacement."""
 
+import json
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
-from unittest.mock import AsyncMock
-from uuid import uuid4
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+from uuid import UUID, uuid4
 
 import pytest
+from pywhales.exceptions import DockerException, DockerTimeout, NoSuchContainer
 
 import test_guest_start_safety as start_fixtures
-from app.services import guest_readiness, guest_start
+from app.records.llm import LLMModelRecord
+from app.services import agent_manager as manager_module, enterprise_llm, guest_identity, guest_readiness, guest_start
 from app.services.agent_start_store import start_store
 from app.services.guest_admission import GuestStartPreflightError, GuestStartStoppedError
-from app.services.guest_identity import AGENT_LABEL, GuestOwnershipError
+from app.services.guest_environment import GATEWAY_AUTH_ENV, GUEST_STATE_PATH
+from app.services.guest_identity import (
+    AGENT_LABEL,
+    OAUTH_DOCTOR_LABEL,
+    GuestOwnershipError,
+    guest_container_name,
+    oauth_doctor_container_name,
+)
+from app.services.guest_limits import GuestLimits
 
 env = start_fixtures.env
 
@@ -277,3 +294,399 @@ async def test_ready_probe_cannot_succeed_after_deadline(env, monkeypatch):
     result = await guest_readiness.guest_ready(docker, "old")
     # Then late completion is not readiness publication permission.
     assert result is False
+
+
+GUEST_IMAGE = "registry.example/openclaw:2026.12.3"
+HAND_OFF_FILES = ("agents/main/agent/auth-profiles.json", "credentials/oauth.json")
+DOCTOR_COMMAND = ["openclaw", "doctor", "--fix", "--non-interactive"]
+
+
+def store_profiles(directory: Path, *profile_ids: str) -> None:
+    """What the doctor leaves in the state database: one auth profile per imported login."""
+    db_path = directory / "state" / "openclaw.sqlite"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    store = {"version": 1, "profiles": {profile_id: {"type": "oauth"} for profile_id in profile_ids}}
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT)")
+        conn.execute(
+            "INSERT OR REPLACE INTO config_machine_state VALUES ('authProfiles.store', ?)", (json.dumps(store),)
+        )
+
+
+class Doctor:
+    """The one-shot `openclaw doctor --fix` container: it reads the hand-off files, imports them and archives them.
+
+    Its container has a name, which Docker allows once. A run whose CLI failed (a timeout or any other error) leaves
+    the container alive on the daemon until it is force-removed, as `docker run` does when only the local CLI ends.
+    """
+
+    def __init__(
+        self,
+        docker,
+        directory: Path,
+        *,
+        imports: bool = True,
+        failure: DockerException | None = None,
+        leftover: bool = False,
+        removal_failure: DockerException | None = None,
+    ) -> None:
+        self.docker = docker
+        self.directory = directory
+        self.imports = imports
+        self.failure = failure
+        self.name = oauth_doctor_container_name(UUID(directory.name))
+        self.exists = leftover
+        self.removal_failure = removal_failure
+        self.removals: list[tuple[list[str], bool]] = []
+        self.calls: list[tuple[str, list[str], dict[str, Any]]] = []
+        self.files_seen: list[bool] = []
+        self.legacy: dict[str, dict[str, str]] = {}
+        # `client.container.remove` of the doctor; the guests are removed through the class method.
+        docker.remove = self.remove
+
+    def remove(self, references: list[str], *, force: bool = False) -> None:
+        self.removals.append((list(references), force))
+        if not self.exists:
+            raise NoSuchContainer(["docker", "container", "rm", *references], 1)
+        if self.removal_failure is not None:
+            raise self.removal_failure
+        self.exists = False
+
+    def __call__(self, image: str, command: list[str], **kwargs: Any) -> str:
+        self.docker.events.append("doctor")
+        self.calls.append((image, command, kwargs))
+        if self.exists:
+            raise DockerException(["docker", "run"], 125, stderr=b"the container name is already in use")
+        self.exists = True
+        files = [self.directory / name for name in HAND_OFF_FILES]
+        self.files_seen = [path.exists() for path in files]
+        if files[1].exists():
+            self.legacy = json.loads(files[1].read_text(encoding="utf-8"))
+        if self.failure is not None:
+            raise self.failure
+        if self.imports:
+            store_profiles(self.directory, *(f"{provider}:default" for provider in self.legacy))
+        for path in files:
+            if path.exists():
+                path.rename(path.with_name(f"{path.name}.migrated-1"))
+        self.exists = False
+        return ""
+
+
+@pytest.fixture
+def login(env, monkeypatch):
+    """A stopped guest whose agent is assigned a Grok subscription that the guest's state does not hold yet."""
+    _manager, docker, agent = env
+    tenant = uuid4()
+    row = LLMModelRecord(
+        id=uuid4(),
+        tenant_id=tenant,
+        provider="grok",
+        model="grok-4.8",
+        label="SuperGrok",
+        api_key_encrypted="engine-test-access",
+        refresh_token_encrypted="engine-test-refresh",
+        token_expires_at=datetime.now(UTC) + timedelta(hours=2),
+        auth_kind="grok_subscription",
+    )
+    agent.tenant_id, agent.primary_model_id = tenant, row.id
+    docker.guests["old"].state.status = "exited"
+    docker.guests["old"].image = GUEST_IMAGE
+    limits = GuestLimits(memory_bytes=20, cpus=1.0, cpu_shares=None, pids_limit=512, tier=None)
+    refresh = AsyncMock(return_value=row)
+    monkeypatch.setattr(manager_module, "get_model_api_key", lambda model: model.api_key_encrypted)
+    monkeypatch.setattr(manager_module, "decrypt_data", lambda raw, _key: raw)
+    monkeypatch.setattr(manager_module.llm_model_dao, "get_many", AsyncMock(return_value=[row]))
+    monkeypatch.setattr(manager_module, "ensure_fresh_access_token", refresh)
+    monkeypatch.setattr(manager_module, "resolve_guest_limits", AsyncMock(return_value=limits))
+    monkeypatch.setattr(guest_start, "resolve_guest_limits", AsyncMock(return_value=limits))
+    monkeypatch.setattr(enterprise_llm, "ensure_agent_company_models", AsyncMock(return_value=agent))
+    monkeypatch.setattr(enterprise_llm, "company_provider_catalog", AsyncMock(return_value=()))
+    start = docker.start
+
+    def recording_start(reference):
+        docker.events.append("start")
+        start(reference)
+
+    monkeypatch.setattr(docker, "start", recording_start)
+    return SimpleNamespace(row=row, refresh=refresh, limits=limits)
+
+
+def handoff_files(manager, agent) -> list[bool]:
+    return [(manager._agent_dir(agent.id) / name).exists() for name in HAND_OFF_FILES]
+
+
+async def test_resume_imports_the_pending_login_with_the_doctor_before_the_gateway_starts(env, login, monkeypatch):
+    # Given a stopped guest whose state lacks the Grok login its agent is assigned.
+    manager, docker, agent = env
+    directory = manager._agent_dir(agent.id)
+    doctor = Doctor(docker, directory)
+    monkeypatch.setattr(docker, "run", doctor)
+    monkeypatch.setattr(start_fixtures.admission.settings, "OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES", 40)
+    # When Start resumes it.
+    result = await manager.start_container(agent)
+    # Then the token was refreshed, the files were there when the doctor ran, and the doctor ran after admission and
+    # before the container started.
+    assert result == "old"
+    login.refresh.assert_awaited_once()
+    assert doctor.files_seen == [True, True]
+    assert doctor.legacy["xai"]["access"] == "engine-test-access"
+    assert docker.events.index("list") < docker.events.index("doctor") < docker.events.index("start")
+    assert docker.events.count("doctor") == 1
+    # And it ran in the guest's own image, state mount, environment and limits.
+    ((image, command, kwargs),) = doctor.calls
+    assert (image, command) == (GUEST_IMAGE, DOCTOR_COMMAND)
+    assert kwargs["volumes"] == [(str(directory), GUEST_STATE_PATH, "rw")]
+    assert kwargs["pull"] == "never"
+    assert kwargs["remove"] is True
+    envs = kwargs["envs"]
+    assert envs["OPENCLAW_STATE_DIR"] == GUEST_STATE_PATH
+    assert envs[GATEWAY_AUTH_ENV]
+    assert (kwargs["memory"], kwargs["memory_swap"], kwargs["cpus"], kwargs["pids_limit"]) == (20, 20, 1.0, 512)
+    # And the login is stored, no hand-off file is left, and the guest runs on its own container.
+    assert manager._stored_oauth_providers(agent.id) == {"xai"}
+    assert handoff_files(manager, agent) == [False, False]
+    assert docker.starts == ["old"]
+    assert (docker.runs, docker.removed) == ([], [])
+
+
+@pytest.mark.parametrize("state", ["login stored", "no subscription slot"])
+async def test_resume_without_a_pending_login_runs_no_doctor_and_refreshes_no_token(env, login, monkeypatch, state):
+    # Given a stopped guest that already holds its login, or whose agent has no subscription slot.
+    manager, docker, agent = env
+    if state == "login stored":
+        store_profiles(manager._agent_dir(agent.id), "xai:default")
+    else:
+        agent.primary_model_id = None
+    monkeypatch.setattr(docker, "run", lambda *_args, **_kwargs: pytest.fail("the doctor ran"))
+    # When Start resumes it.
+    result = await manager.start_container(agent)
+    # Then it starts as before: no doctor, no token refresh, no hand-off file.
+    assert result == "old"
+    login.refresh.assert_not_awaited()
+    assert handoff_files(manager, agent) == [False, False]
+    assert docker.starts == ["old"]
+
+
+@pytest.mark.parametrize("failure", ["doctor fails", "doctor stores nothing"])
+async def test_a_failed_import_removes_the_hand_off_files_and_still_starts_the_guest(env, login, monkeypatch, failure):
+    # Given a doctor that fails, or that returns without storing the login.
+    manager, docker, agent = env
+    doctor = Doctor(
+        docker,
+        manager._agent_dir(agent.id),
+        imports=False,
+        failure=DockerException(["docker", "run"], 1, stderr=b"doctor failed") if failure == "doctor fails" else None,
+    )
+    monkeypatch.setattr(docker, "run", doctor)
+    log = MagicMock()
+    monkeypatch.setattr(manager_module, "logger", log)
+    # When Start resumes the guest.
+    result = await manager.start_container(agent)
+    # Then the files are gone, the error is logged without a secret, and the guest still starts without the login.
+    assert result == "old"
+    assert docker.events.count("doctor") == 1
+    assert handoff_files(manager, agent) == [False, False]
+    assert manager._stored_oauth_providers(agent.id) == frozenset()
+    assert docker.starts == ["old"]
+    log.error.assert_called()
+    logged = repr(log.error.call_args_list)
+    assert "engine-test-access" not in logged
+    assert "engine-test-refresh" not in logged
+
+
+async def test_resume_heals_a_guest_that_carries_hand_off_files_from_the_old_behaviour(env, login, monkeypatch):
+    # Given a stopped guest with leftover hand-off files and no stored login, and no subscription slot to rewrite them.
+    manager, docker, agent = env
+    directory = manager._agent_dir(agent.id)
+    agent.primary_model_id = None
+    for name in HAND_OFF_FILES:
+        (directory / name).parent.mkdir(parents=True, exist_ok=True)
+    (directory / HAND_OFF_FILES[0]).write_text('{"version": 1, "profiles": {}}', encoding="utf-8")
+    (directory / HAND_OFF_FILES[1]).write_text('{"xai": {"access": "leftover-access"}}', encoding="utf-8")
+    doctor = Doctor(docker, directory)
+    monkeypatch.setattr(docker, "run", doctor)
+    # When Start resumes it.
+    result = await manager.start_container(agent)
+    # Then the doctor imported the leftovers before the gateway started.
+    assert result == "old"
+    assert doctor.files_seen == [True, True]
+    assert docker.events.index("doctor") < docker.events.index("start")
+    assert manager._stored_oauth_providers(agent.id) == {"xai"}
+    assert handoff_files(manager, agent) == [False, False]
+
+
+async def test_a_stop_seen_before_the_doctor_removes_the_files_and_never_starts_the_guest(env, login, monkeypatch):
+    # Given a start whose operation is cancelled only once the hand-off files are staged, which no earlier checkpoint sees.
+    manager, docker, agent = env
+    monkeypatch.setattr(docker, "run", lambda *_args, **_kwargs: pytest.fail("the doctor ran"))
+    monkeypatch.setattr(start_store, "observe", AsyncMock(return_value=True))
+
+    async def halted_once_staged(_operation_id):
+        return "cancelled" if handoff_files(manager, agent) == [True, True] else None
+
+    monkeypatch.setattr(start_store, "halted", halted_once_staged)
+    token = guest_start.start_operation_id.set(uuid4())
+    # When the import reaches its checkpoint.
+    try:
+        with pytest.raises(GuestStartStoppedError):
+            await manager.start_container(agent)
+    finally:
+        guest_start.start_operation_id.reset(token)
+    # Then no hand-off file is left behind and the guest stays stopped.
+    assert handoff_files(manager, agent) == [False, False]
+    assert docker.starts == []
+    assert docker.guests["old"].state.status == "exited"
+
+
+async def test_the_doctor_runs_under_the_agents_own_name_and_a_label_no_ownership_reader_matches(
+    env, login, monkeypatch
+):
+    # Given a resume that imports a login.
+    manager, docker, agent = env
+    doctor = Doctor(docker, manager._agent_dir(agent.id))
+    monkeypatch.setattr(docker, "run", doctor)
+    _ = await manager.start_container(agent)
+    # Then the doctor's name is derived from the agent and is not the guest's, and the label key is its own.
+    ((_image, _command, kwargs),) = doctor.calls
+    assert kwargs["name"] == oauth_doctor_container_name(agent.id) != guest_container_name(agent.id)
+    labels = kwargs["labels"]
+    assert labels == {OAUTH_DOCTOR_LABEL: str(agent.id)}
+    assert AGENT_LABEL not in labels
+    # And the engine's reader of the guest label sees no owner on it, so no guest scan counts it as the agent's guest.
+    stranger = SimpleNamespace(
+        id="doctor-1", name=kwargs["name"], config=SimpleNamespace(labels=labels), host_config=None
+    )
+    client: Any = SimpleNamespace(container=SimpleNamespace(inspect=lambda _reference: stranger))
+    identity = guest_identity._inspect(client, kwargs["name"])
+    assert identity is not None
+    assert identity.agent_id is None
+
+
+async def test_a_leftover_doctor_of_that_name_is_force_removed_before_the_next_run(env, login, monkeypatch):
+    # Given a doctor container of the agent's doctor name that an earlier timeout left on the daemon.
+    manager, docker, agent = env
+    doctor = Doctor(docker, manager._agent_dir(agent.id), leftover=True)
+    monkeypatch.setattr(docker, "run", doctor)
+    # When Start resumes the guest.
+    result = await manager.start_container(agent)
+    # Then it was force-removed first, so the new doctor could take the name and import the login.
+    assert result == "old"
+    assert doctor.removals == [([doctor.name], True)]
+    assert manager._stored_oauth_providers(agent.id) == {"xai"}
+    assert docker.starts == ["old"]
+
+
+async def test_a_leftover_doctor_that_cannot_be_removed_runs_no_second_doctor_and_starts_no_guest(
+    env, login, monkeypatch
+):
+    # Given a leftover doctor whose removal fails.
+    manager, docker, agent = env
+    doctor = Doctor(
+        docker,
+        manager._agent_dir(agent.id),
+        leftover=True,
+        removal_failure=DockerException(["docker", "container", "rm"], 1),
+    )
+    monkeypatch.setattr(docker, "run", doctor)
+    # When Start resumes the guest.
+    with pytest.raises(GuestStartPreflightError) as refused:
+        _ = await manager.start_container(agent)
+    # Then the start fails as a runtime failure, no second doctor ran and the guest stays stopped.
+    assert refused.value.code == "runtime_failed"
+    assert docker.events.count("doctor") == 0
+    assert handoff_files(manager, agent) == [False, False]
+    assert docker.starts == []
+    assert docker.guests["old"].state.status == "exited"
+
+
+FAILED_DOCTOR_RUNS = pytest.mark.parametrize(
+    "failure",
+    [DockerTimeout(["docker", "run"], -9), DockerException(["docker", "run"], 125)],
+    ids=["timeout", "daemon-error"],
+)
+
+
+@FAILED_DOCTOR_RUNS
+async def test_a_failed_doctor_run_force_removes_the_named_doctor_and_the_guest_resumes_without_the_login(
+    env, login, monkeypatch, failure
+):
+    # Given a doctor whose local CLI ends with an error and leaves its container running.
+    manager, docker, agent = env
+    doctor = Doctor(docker, manager._agent_dir(agent.id), imports=False, failure=failure)
+    monkeypatch.setattr(docker, "run", doctor)
+    # When Start resumes the guest.
+    result = await manager.start_container(agent)
+    # Then the named doctor was force-removed before the run and again after the failure, nothing of that name is left,
+    # and the guest still starts, without the login.
+    assert result == "old"
+    assert doctor.removals == [([doctor.name], True), ([doctor.name], True)]
+    assert doctor.exists is False
+    assert handoff_files(manager, agent) == [False, False]
+    assert manager._stored_oauth_providers(agent.id) == frozenset()
+    assert docker.starts == ["old"]
+
+
+@FAILED_DOCTOR_RUNS
+async def test_a_failed_doctor_that_cannot_be_removed_never_lets_the_guest_start(env, login, monkeypatch, failure):
+    # Given a doctor whose CLI ended with an error and whose container cannot be removed.
+    manager, docker, agent = env
+    doctor = Doctor(
+        docker,
+        manager._agent_dir(agent.id),
+        imports=False,
+        failure=failure,
+        removal_failure=DockerException(["docker", "container", "rm"], 1),
+    )
+    monkeypatch.setattr(docker, "run", doctor)
+    # When Start resumes the guest.
+    with pytest.raises(GuestStartPreflightError) as refused:
+        _ = await manager.start_container(agent)
+    # Then the start fails as a runtime failure, the hand-off files are gone and no container ever starts beside it.
+    assert refused.value.code == "runtime_failed"
+    assert docker.events.count("doctor") == 1
+    assert doctor.exists is True
+    assert handoff_files(manager, agent) == [False, False]
+    assert docker.starts == []
+    assert docker.guests["old"].state.status == "exited"
+
+
+async def test_resume_runs_no_doctor_when_staging_finds_nothing_to_import(env, login, monkeypatch):
+    # Given a gate that read an unrefreshed row and asks for an import, while the state already holds the login.
+    manager, docker, agent = env
+    store_profiles(manager._agent_dir(agent.id), "xai:default")
+    monkeypatch.setattr(manager, "oauth_import_needed", lambda *_args: True)
+    monkeypatch.setattr(docker, "run", lambda *_args, **_kwargs: pytest.fail("the doctor ran"))
+    # When Start resumes the guest.
+    result = await manager.start_container(agent)
+    # Then staging found no pending login and no hand-off file, so no doctor ran and the guest starts.
+    assert result == "old"
+    assert handoff_files(manager, agent) == [False, False]
+    assert docker.starts == ["old"]
+
+
+async def test_a_stop_seen_while_the_doctor_ran_removes_the_files_and_does_not_resume_the_guest(
+    env, login, monkeypatch
+):
+    # Given a start whose operation is cancelled only once the doctor has run.
+    manager, docker, agent = env
+    doctor = Doctor(docker, manager._agent_dir(agent.id))
+    monkeypatch.setattr(docker, "run", doctor)
+    monkeypatch.setattr(start_store, "observe", AsyncMock(return_value=True))
+
+    async def halted_once_the_doctor_ran(_operation_id):
+        return "cancelled" if doctor.calls else None
+
+    monkeypatch.setattr(start_store, "halted", halted_once_the_doctor_ran)
+    token = guest_start.start_operation_id.set(uuid4())
+    # When the import returns from the doctor.
+    try:
+        with pytest.raises(GuestStartStoppedError):
+            await manager.start_container(agent)
+    finally:
+        guest_start.start_operation_id.reset(token)
+    # Then no hand-off file is left behind, the guest never started and stays stopped.
+    assert docker.events.count("doctor") == 1
+    assert handoff_files(manager, agent) == [False, False]
+    assert docker.starts == []
+    assert docker.guests["old"].state.status == "exited"

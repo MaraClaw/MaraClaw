@@ -143,8 +143,13 @@ def stored_oauth_profiles(root: Path) -> object:
 
 def credential_scrub(root: Path) -> object:
     scrub_credentials(root, free=False, source_tool_names=frozenset())
-    with closing(sqlite3.connect(root / AGENT_DB)) as db:
-        return db.execute("SELECT count(*) FROM auth_profile_store").fetchone()
+    with closing(sqlite3.connect(root / AGENT_DB)) as agent, closing(sqlite3.connect(root / STATE_DB)) as state:
+        return [
+            agent.execute("SELECT count(*) FROM auth_profile_store").fetchone(),
+            state.execute(
+                "SELECT count(*) FROM config_machine_state WHERE state_key = 'authProfiles.store'"
+            ).fetchone(),
+        ]
 
 
 READS = [
@@ -153,7 +158,7 @@ READS = [
     pytest.param(guest_reads, [False, False], id="guest_reads"),
     pytest.param(snapshot_quiescence, None, id="snapshot_quiescence"),
     pytest.param(stored_oauth_profiles, {PROFILE}, id="stored_oauth_profiles"),
-    pytest.param(credential_scrub, (0,), id="credential_scrub"),
+    pytest.param(credential_scrub, [(0,), (0,)], id="credential_scrub"),
     pytest.param(state_version, (2026, 12, 1), id="state_version"),
 ]
 

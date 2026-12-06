@@ -22,11 +22,22 @@ from app.db.session import optional_connection_ctx
 from app.records.agent import AgentRecord
 from app.records.user import UserRecord
 from app.services.agent_manager import agent_manager
-from app.services.agent_setup_lock import LIFECYCLE_LOCK_TIMEOUT_SECONDS, setup_workspace_lock
+from app.services.agent_setup_lock import (
+    LIFECYCLE_LOCK_TIMEOUT_SECONDS,
+    WorkspaceLockTimeoutError,
+    setup_workspace_lock,
+)
 from app.services.company_transfer_runtime_gate import assert_transfer_ready
-from app.services.openclaw_update_gate import assert_no_active_run
+from app.services.openclaw_update_gate import OpenClawUpdateGateError, assert_no_active_run
 
 GUEST_WRITE_LOCK_TIMEOUT_SECONDS = 1.0
+
+
+def guest_busy(exc: Exception) -> bool:
+    """A start, stop, upgrade or transfer cleanup owns the guest right now: an expected skip, not a failure."""
+    if isinstance(exc, HTTPException):
+        return exc.status_code == status.HTTP_423_LOCKED
+    return isinstance(exc, OpenClawUpdateGateError | WorkspaceLockTimeoutError)
 
 
 @asynccontextmanager

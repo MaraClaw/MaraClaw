@@ -360,8 +360,16 @@ field is an optional integer from 1 to 3 (anything else is `not_admitted`/`not_s
 absent and 1 behave exactly alike. For 2 and 3 the adapter submits the `agent` request with `<message UUID>:<attempt>`
 as `idempotencyKey` and correlates that value as the run id (acceptance, lifecycle start, stream events,
 `agent.wait`, `sessions.abort`), while every line it prints still carries the plain message UUID as `messageId` and
-`runId`, so the engine's run-id check and `openclaw_reply_dao.is_native_run` are unchanged. `sessions.create` keeps
-`<message UUID>:session` for every attempt.
+`runId`, so the engine's reading of the adapter's outcome is unchanged. The guest's own records are not: OpenClaw
+records the attempt's run id in the transcript (`__openclaw.runId`), in the session entry (`lastRunId`) and in the
+restart-resume provenance (`runId`), and names the engine's input `<run id>:user`. Every engine reader of those records
+(`openclaw_transcript`, so `openclaw_reply_dao.is_native_run` and the terminal media lookup too,
+`openclaw_recovered_inputs` and `openclaw_interrupted_inputs`) maps `<message UUID>:2` and `<message UUID>:3` back to
+the message through `openclaw_run_ids`, the one place that spells the shape. Any other suffix, an upper-case UUID or a
+foreign prefix stays a different run. `sessions.create` keeps `<message UUID>:session` for every attempt.
+
+An attempt key is unique per attempt number, not per claim: after a release and a re-claim, attempts 1 and 2 may replay
+the gateway's cached refusal (about 150 ms each) before a key the gateway has not seen is used.
 
 `bootId` changes on every gateway start, the in-process restart included, and a restarted gateway no longer knows the
 runs of the old one. A key must therefore not be re-sent once `bootId` differs from the one at admission: a queued key

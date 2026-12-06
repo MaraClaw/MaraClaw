@@ -50,9 +50,11 @@ from app.services.guest_environment import (
 )
 from app.services.guest_identity import (
     GUEST_STOP_TIMEOUT_SECONDS,
+    OAUTH_DOCTOR_LABEL,
     GuestOwnershipError,
     guest_container_name,
     guest_resolutions,
+    oauth_doctor_container_name,
     owned_guest_containers,
     stop_guest_containers,
 )
@@ -257,6 +259,22 @@ def _preparation_failure_code(exc: Exception) -> Literal["runtime_failed", "conf
         if isinstance(exc, AgentStateRestoreError | WorkspaceRestoreError | SlotsBusyError)
         else "configuration_failed"
     )
+
+
+def _remove_oauth_doctor(client: DockerClient, agent_id: uuid.UUID) -> None:
+    """Force-remove the agent's one-shot OAuth doctor container, whatever it is doing; none of that name may remain.
+
+    A removal that fails refuses the start: the doctor may still be writing the state that a Gateway would open.
+    """
+    try:
+        client.container.remove([oauth_doctor_container_name(agent_id)], force=True)
+    except NoSuchContainer:
+        return
+    except (ClientNotFoundError, DockerException) as exc:
+        logger.error("[OpenClaw] OAuth doctor of guest {} could not be removed: {}", agent_id, type(exc).__name__)
+        raise GuestStartPreflightError(
+            "The OAuth doctor container could not be removed", code="runtime_failed"
+        ) from exc
 
 
 class ContainerStatus(TypedDict):
@@ -523,6 +541,31 @@ class AgentManager:
         if wrote_legacy or wrote_store:
             logger.info("[OpenClaw] wrote OAuth profiles for guest {}", agent_dir.name)
 
+    def _pending_oauth_providers(
+        self, agent_id: uuid.UUID, primary: LLMModelRecord | None, fallback: LLMModelRecord | None
+    ) -> frozenset[str]:
+        """The providers a selected subscription row has a login for that the guest's state does not store yet."""
+        stored = self._stored_oauth_providers(agent_id)
+        # A subscription row carries exactly one of the two credentials.
+        return frozenset(
+            provider
+            for row in (primary, fallback)
+            if (provider := oauth_profile_provider(row)) is not None
+            and provider not in stored
+            and (xai_oauth_credential(row) or openai_oauth_credential(row)) is not None
+        )
+
+    def oauth_import_needed(
+        self, agent_id: uuid.UUID, primary: LLMModelRecord | None, fallback: LLMModelRecord | None
+    ) -> bool:
+        """Whether the guest's state needs a doctor import: a selected login it lacks, or hand-off files left behind.
+
+        Reads files and the state database only: no token refresh, no Docker. It belongs on ``GUEST_CONFIG_LANE``.
+        """
+        return bool(self._pending_oauth_providers(agent_id, primary, fallback)) or self._handoff_files_exist(
+            self._agent_dir(agent_id)
+        )
+
     def _resources_profile(self, agent_id: uuid.UUID) -> GatewayResourceProfile | None:
         """The configured gateway resource profile when the agent's state records OpenClaw 2026.12.1 or newer."""
         profile = settings.OPENCLAW_GUEST_RESOURCE_PROFILE
@@ -587,6 +630,10 @@ class AgentManager:
         (``enterprise_llm.company_provider_catalog``, read by the async caller) only adds keys and provider entries that
         no assigned row has. ``selected`` is the model the caller's turn will run; it is only reported, because the
         turn's model travels in the Gateway RPC ``provider``/``model`` parameters.
+
+        This never writes the retired OAuth hand-off files: OpenClaw 2026.12.3 refuses the whole auth store when they
+        appear beside a running Gateway. A subscription login reaches the guest through ``import_guest_oauth``, while it
+        starts.
         """
         agent_dir = self._agent_dir(agent.id)
         if not agent_dir.exists():
@@ -609,10 +656,9 @@ class AgentManager:
                 )
                 return path
             config = self._generate_openclaw_config(agent, primary, fallback=fallback, catalog=catalog)
-            # A JSON replacement can land before OAuth sync fails. Never let the previous fingerprint hide it.
+            # A write that fails part-way can leave a new file behind. Never let the previous fingerprint hide it.
             _ = _guest_config_fingerprints.pop(str(agent.id), None)
             wrote = self._atomic_write_json(path, preserve_guest_resources(path, config))
-            self._sync_guest_oauth(agent_dir, primary, fallback)
             _guest_config_fingerprints[str(agent.id)] = fingerprint
             if not wrote:
                 logger.info("[OpenClaw] skip guest config write; file already current for {}", agent.id)
@@ -815,6 +861,36 @@ class AgentManager:
             return await self.replace_container(agent, image=image, rehydrate=rehydrate)
         return await start_guest(self, agent)
 
+    async def _load_guest_models(self, agent: AgentRecord) -> tuple[AgentRecord, GuestLimits, _GuestModels]:
+        """The agent on its company's slots, its guest limits and the models a guest start reads.
+
+        The assigned rows are the company's own with a fresh subscription token; the company catalog comes with them.
+        """
+
+        def _uuid_or_none(value: object) -> uuid.UUID | None:
+            return value if isinstance(value, uuid.UUID) else None
+
+        from app.services.enterprise_llm import (
+            company_provider_catalog,
+            ensure_agent_company_models,
+            owned_model_or_none,
+        )
+
+        agent = await ensure_agent_company_models(agent)
+        limits = await resolve_guest_limits(agent)
+        fallback_id = _uuid_or_none(getattr(agent, "fallback_model_id", None))
+        model_ids = [mid for mid in (agent.primary_model_id, fallback_id) if mid]
+        loaded = {row.id: row for row in await llm_model_dao.get_many(model_ids)} if model_ids else {}
+        tenant_id = getattr(agent, "tenant_id", None)
+        primary = owned_model_or_none(loaded.get(agent.primary_model_id) if agent.primary_model_id else None, tenant_id)
+        fallback = owned_model_or_none(loaded.get(fallback_id) if fallback_id else None, tenant_id)
+        if primary is not None:
+            primary = await ensure_fresh_access_token(primary)
+        if fallback is not None:
+            fallback = await ensure_fresh_access_token(fallback)
+
+        return agent, limits, _GuestModels(primary, fallback, await company_provider_catalog(tenant_id))
+
     async def replace_container(
         self,
         agent: AgentRecord,
@@ -845,32 +921,7 @@ class AgentManager:
         await self._prepare_tavily_proxy_token(agent.id)
         original = agent
         try:
-
-            def _uuid_or_none(value: object) -> uuid.UUID | None:
-                return value if isinstance(value, uuid.UUID) else None
-
-            from app.services.enterprise_llm import (
-                company_provider_catalog,
-                ensure_agent_company_models,
-                owned_model_or_none,
-            )
-
-            agent = await ensure_agent_company_models(agent)
-            limits = await resolve_guest_limits(agent)
-            fallback_id = _uuid_or_none(getattr(agent, "fallback_model_id", None))
-            model_ids = [mid for mid in (agent.primary_model_id, fallback_id) if mid]
-            loaded = {row.id: row for row in await llm_model_dao.get_many(model_ids)} if model_ids else {}
-            tenant_id = getattr(agent, "tenant_id", None)
-            primary = owned_model_or_none(
-                loaded.get(agent.primary_model_id) if agent.primary_model_id else None, tenant_id
-            )
-            fallback = owned_model_or_none(loaded.get(fallback_id) if fallback_id else None, tenant_id)
-            if primary is not None:
-                primary = await ensure_fresh_access_token(primary)
-            if fallback is not None:
-                fallback = await ensure_fresh_access_token(fallback)
-
-            models = _GuestModels(primary, fallback, await company_provider_catalog(tenant_id))
+            agent, limits, models = await self._load_guest_models(agent)
             await GUEST_CONFIG_LANE.run(partial(self._rehearse_guest_state, agent, models))
             client = self.docker_client
             guest_image = image or getattr(agent, "openclaw_image_id", None) or settings.MARACLAW_OPENCLAW_IMAGE
@@ -915,10 +966,18 @@ class AgentManager:
                     guest_state_volume = (str(agent_dir), GUEST_STATE_PATH, "rw")
                     # A stop seen before Docker creates a container creates nothing.
                     await assert_start_active(operation_id)
-                    if (agent_dir / _LEGACY_AUTH_PROFILES_PATH).exists() or (agent_dir / _LEGACY_OAUTH_PATH).exists():
+                    if self._handoff_files_exist(agent_dir):
                         await run_docker(
-                            self._migrate_guest_oauth, client, guest_image, guest_state_volume, container_envs, limits
+                            self._migrate_guest_oauth,
+                            client,
+                            agent.id,
+                            guest_image,
+                            guest_state_volume,
+                            container_envs,
+                            limits,
                         )
+                        # A doctor that exits without importing archives nothing; the files must not meet the Gateway.
+                        await GUEST_CONFIG_LANE.run(partial(self._remove_oauth_handoff, agent_dir))
                         await assert_start_active(operation_id)
                 except (OSError, ValueError, HTTPError, HTTPException) as exc:
                     if not guests:
@@ -986,18 +1045,29 @@ class AgentManager:
     @staticmethod
     def _migrate_guest_oauth(
         client: DockerClient,
+        agent_id: uuid.UUID,
         guest_image: str,
         state_volume: tuple[str, str, str],
         container_envs: dict[str, str],
         limits: GuestLimits,
     ) -> None:
-        guest_name = Path(state_volume[0]).name
+        """Run the one-shot ``openclaw doctor --fix`` that imports the hand-off files into a stopped guest's state.
+
+        The doctor has a fixed name and a label key of its own, because a CLI that ends early (a timeout, a lost
+        daemon connection, a kill) only stops the local ``docker run`` and leaves the container working on the state.
+        Any container of that name is force-removed before the run and after any failed run; a removal that fails
+        raises ``GuestStartPreflightError`` instead of returning, so no Gateway starts beside a doctor that may still
+        be running.
+        """
+        _remove_oauth_doctor(client, agent_id)
         try:
             _ = client.run(
                 guest_image,
                 ["openclaw", "doctor", "--fix", "--non-interactive"],
                 pull="never",
                 remove=True,
+                name=oauth_doctor_container_name(agent_id),
+                labels={OAUTH_DOCTOR_LABEL: str(agent_id)},
                 volumes=[state_volume],
                 envs=container_envs,
                 memory=limits.memory_bytes,
@@ -1005,12 +1075,86 @@ class AgentManager:
                 cpus=limits.cpus,
                 pids_limit=limits.pids_limit,
             )
-        except (ClientNotFoundError, DockerException) as exc:
-            logger.error(
-                "[OpenClaw] OAuth migration via doctor failed for guest {}: {}", guest_name, type(exc).__name__
-            )
+        except Exception as exc:
+            logger.error("[OpenClaw] OAuth migration via doctor failed for guest {}: {}", agent_id, type(exc).__name__)
+            # Whatever ended the CLI says nothing about the container: it may still be working on the state.
+            _remove_oauth_doctor(client, agent_id)
             raise
-        logger.info("[OpenClaw] Migrated OAuth profiles via doctor for guest {}", guest_name)
+        logger.info("[OpenClaw] Migrated OAuth profiles via doctor for guest {}", agent_id)
+
+    async def import_guest_oauth(
+        self, client: DockerClient, agent: AgentRecord, guest_image: str, *, operation_id: uuid.UUID | None
+    ) -> bool:
+        """Import the shared subscription logins into a stopped guest's state with the doctor.
+
+        The doctor needs the state database to itself, so only a guest whose Gateway is stopped can import, and the
+        retired hand-off files exist only from here until the doctor returns. A state that needs nothing runs no
+        doctor. A failed doctor or a login still missing is logged and answers False: the guest still starts, without
+        the login, so its API-key models keep working. A doctor that cannot be proven gone raises
+        ``GuestStartPreflightError`` instead, and a stopped start raises ``GuestStartStoppedError``; neither resumes the
+        guest.
+        """
+        agent_dir = self._agent_dir(agent.id)
+        try:
+            agent, limits, models = await self._load_guest_models(agent)
+            container_envs, pending, staged = await GUEST_CONFIG_LANE.run(
+                partial(self._stage_oauth_import, agent, models, agent_dir)
+            )
+            if not pending and not staged:
+                return True
+            # A stop seen before Docker creates a container creates nothing.
+            await assert_start_active(operation_id)
+            await run_docker(
+                self._migrate_guest_oauth,
+                client,
+                agent.id,
+                guest_image,
+                (str(agent_dir), GUEST_STATE_PATH, "rw"),
+                container_envs,
+                limits,
+            )
+            # A stop seen while the doctor ran must not resume the guest.
+            await assert_start_active(operation_id)
+            if pending <= await GUEST_CONFIG_LANE.run(partial(self._stored_oauth_providers, agent.id)):
+                return True
+            logger.error("[OpenClaw] guest {} still lacks its subscription login after the doctor ran", agent.id)
+            return False
+        except (ClientNotFoundError, DockerException, OSError, ValueError, HTTPError, HTTPException) as exc:
+            logger.error("[OpenClaw] guest {} starts without its subscription login: {}", agent.id, type(exc).__name__)
+            return False
+        finally:
+            await GUEST_CONFIG_LANE.run(partial(self._remove_oauth_handoff, agent_dir))
+
+    def _stage_oauth_import(
+        self, agent: AgentRecord, models: _GuestModels, agent_dir: Path
+    ) -> tuple[dict[str, str], frozenset[str], bool]:
+        """Write the hand-off files for the logins the state lacks.
+
+        Answers the doctor's environment, those logins, and whether any hand-off file exists once staging is done
+        (leftovers count: the doctor imports or archives them).
+        """
+        container_envs, _ = guest_environment(agent, agent_dir, settings)
+        container_envs[GATEWAY_AUTH_ENV] = ensure_gateway_token(agent_dir)
+        pending = self._pending_oauth_providers(agent.id, models.primary, models.fallback)
+        self._sync_guest_oauth(agent_dir, models.primary, models.fallback)
+        return container_envs, pending, self._handoff_files_exist(agent_dir)
+
+    @staticmethod
+    def _handoff_files_exist(agent_dir: Path) -> bool:
+        return any((agent_dir / path).exists() for path in (_LEGACY_AUTH_PROFILES_PATH, _LEGACY_OAUTH_PATH))
+
+    @staticmethod
+    def _remove_oauth_handoff(agent_dir: Path) -> None:
+        """Delete the retired hand-off files: the doctor archives them when it imports, so any left are stale."""
+        try:
+            for path in (_LEGACY_AUTH_PROFILES_PATH, _LEGACY_OAUTH_PATH):
+                (agent_dir / path).unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "[OpenClaw] could not remove the OAuth hand-off files of guest {}: {}",
+                agent_dir.name,
+                type(exc).__name__,
+            )
 
     def _rehearse_guest_state(self, agent: AgentRecord, models: _GuestModels) -> None:
         """Run the failure-prone state steps in a scratch tree so preparation errors never reach the live one."""

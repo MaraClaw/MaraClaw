@@ -12,6 +12,9 @@ from pywhales.exceptions import NoSuchContainer
 from app.records.agent import AgentRecord
 
 AGENT_LABEL = "maraclaw.agent_id"
+# The one-shot OAuth doctor's own label key. Not `AGENT_LABEL`: owned_guest_containers, the orphan sweep, deletion cleanup
+# and the start reconciler read that key as "this container is the agent's guest".
+OAUTH_DOCTOR_LABEL = "maraclaw.oauth-doctor.agent_id"
 # Docker's SIGTERM-to-SIGKILL window for guests. It stays above the image bootstrap's 20 s gateway grace, so a stopping
 # gateway releases its ownership lease instead of being killed holding it, which would stall the next guest's start.
 GUEST_STOP_TIMEOUT_SECONDS: Final = 30
@@ -47,6 +50,10 @@ class InspectedGuest:
 
 def guest_container_name(agent_id: UUID) -> str:
     return f"maraclaw-agent-{agent_id}"
+
+
+def oauth_doctor_container_name(agent_id: UUID) -> str:
+    return f"maraclaw-oauth-doctor-{agent_id}"
 
 
 def require_guest_owner(agent_id: UUID, reference: str, actual_agent_id: str | None) -> None:

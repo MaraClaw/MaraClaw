@@ -3,8 +3,10 @@
 This describes the implemented engine policy, not live-host validation or a
 capacity recommendation. It never changes a running guest's limits (a stopped
 guest gets its current [limits](#guest-limits) when it resumes) and does not
-restart arbitrary idle or stopped agents; the one automatic start is a new agent's
-first, queued when its required setup succeeds. Runtime recovery uses durable
+restart arbitrary idle or stopped agents; the automatic starts are a new agent's
+first, queued when its required setup succeeds, and the one-time restart of an idle
+running guest that must import a shared Grok or ChatGPT login (see "A connect or
+assignment restarts idle guests once" below). Runtime recovery uses durable
 start intent and deletion cleanup; setup has separate worker-owned queues described
 below. Deployment admission is not documented here.
 
@@ -115,10 +117,72 @@ this check. A legacy guest whose state mount masks skills still requires an expl
 
 For OAuth subscription models (SuperGrok and ChatGPT), the engine hands off
 credentials for profiles not already in the guest's canonical store through
-the retired `auth-profiles.json` and `oauth.json` files. If either file exists
+the retired `auth-profiles.json` and `oauth.json` files, and only while no gateway
+runs on that state directory: OpenClaw 2026.12.3 refuses the whole auth store
+(`AUTH_PROFILE_MIGRATION_REQUIRED`, every provider) when the files appear beside a
+running gateway, and `openclaw doctor --fix` cannot run beside one. So
+`write_guest_config` (claims, the company push, restore, transfer cleanup) never
+writes them; they exist only at creation and at a resume. If either file exists
 at creation, a one-shot `openclaw doctor --fix --non-interactive` migrates the
 credentials before `openclaw gateway` starts. The canonical store in
-`state/openclaw.sqlite` is OpenClaw-owned; the engine never writes it.
+`state/openclaw.sqlite` is OpenClaw-owned; the engine never writes it, except that the
+company transfer's credential scrub deletes its `authProfiles.store` row and vacuums the file.
+
+**Login import at start.** When a stopped guest resumes (`guest_start.py`, inside
+aggregate admission and before `docker start`), the engine checks, without refreshing a
+token or calling Docker, whether a selected Grok or ChatGPT row holds a login that the
+guest's `authProfiles.store` lacks, or whether hand-off files are left behind (an earlier
+engine wrote them to a running guest, whose Gateway then refused every turn). If so it
+refreshes the rows' tokens and writes the files for the missing profiles; when nothing is
+pending and no file exists after that, it runs no doctor. Otherwise it runs the one-shot
+doctor with the guest's own image, state mount, environment and limits, and re-reads the
+store: every pending provider must be in it. A doctor that fails (a Docker error, a
+timeout) is force-removed first; once nothing of that name is left, and also when it
+leaves a login missing, the engine removes both files, logs an error without secrets and
+starts the guest anyway, without the login, so its API-key models keep working. Other
+failures fail the start attempt instead, which the reconciler retries: a busy Docker lane,
+a database error, a busy config lane at the check before the import or at the cleanup
+after it, and a failed doctor that cannot be removed (next paragraph).
+`OPENCLAW_DOCKER_CLI_TIMEOUT_SECONDS` bounds the doctor (about 30 seconds on a fresh
+state); raise it when the doctor times out on a large state directory. A start whose
+operation was stopped before the doctor ran, or while it ran, removes the files again and
+never starts the guest.
+
+**The doctor container.** The doctor runs under the fixed name
+`maraclaw-oauth-doctor-<agent id>` with its own label key,
+`maraclaw.oauth-doctor.agent_id`, never `maraclaw.agent_id`: that label marks the agent's
+guest for the ownership check, the orphan sweep and the start reconciler. A CLI that ends
+early (a timeout, a lost daemon connection, a kill) stops only the local `docker run`, and
+the container would go on running `doctor --fix` on the state, so the engine force-removes
+any container of that name before each run and again after any failed run. A removal that
+fails fails the start with `runtime_failed` and no guest starts beside a doctor that may
+still be running. A doctor left by an engine process that died is removed by the next
+doctor run of that agent. Creation (`replace_container`) runs the doctor through the same
+helper and removes any hand-off file the doctor leaves behind once it returns; after a
+failed doctor the creation fails and the files wait for the next start.
+
+**A connect or assignment restarts idle guests once.** A running guest cannot import, so
+after a company model push (a subscription connect or assignment, or any other company
+model change) the engine restarts each running, idle guest of that company that needs an
+import (`openclaw_login_import.py`), one at a time. For each it takes the exclusive
+workspace lock, re-checks, begins a start operation, stops only the container (the agent
+row keeps `running`; `stop_agent_guest` is not used, so personal WhatsApp and Zalo
+connections stay), releases the lock and runs the start at background priority; its resume
+performs the import, on the same container unless that start has to recreate the guest
+(a writable-layer quota block or a missing engine-managed key), which gives it a new
+container id. While the container is stopped a
+claim gets `guest_unavailable` and is released to `pending` with its backoff, and the
+pending start operation keeps the runtime-loss notice away. A busy guest (a turn, claim,
+upgrade or transfer cleanup holds it) is retried every 60 seconds for 15 minutes inside the
+same task, then left for the next company model push or its next start. A guest whose
+import failed is not stopped again for the same logins for 15 minutes (in process, no
+setting). One guest's unexpected error is logged and skipped, so the guests after it are
+still restarted; once the engine began to shut down no further guest is stopped, because a
+start that yields leaves its guest stopped until the next process resumes it. A restart ends
+whatever the guest ran on its own, such as cron jobs and sub-agent runs. Stopped,
+setup-pending, expired and ineligible agents are not restarted: a stopped guest imports at
+its next start. This is the one admin-triggered exception to "the engine does not restart
+arbitrary idle agents".
 
 ### Guest Image Before Admission
 
@@ -731,10 +795,13 @@ default URL for that provider. Per provider:
   `authProfiles.store`, which survives deselecting the row), the generated config withholds
   that id's `baseUrl` entry: a keyed row of that id on another URL gets no entry and its key
   goes to the default endpoint, as before the row's `base_url` was sent. A warning names the
-  provider id. The engine only reads that entry and never writes or deletes it (the credential
-  cleanup of a company transfer deletes `auth-profiles.json`, `credentials/oauth.json` and the
-  agent database's `auth_profile_store` rows, and does not open `state/openclaw.sqlite`), so
-  the entry stays withheld for that guest until the profile leaves its state some other way.
+  provider id. The engine only reads that profile and never writes it, except that the
+  credential cleanup of a company transfer deletes the source company's login: the
+  `authProfiles.store` row of `state/openclaw.sqlite`, `auth-profiles.json` and
+  `credentials/oauth.json` with their `.migrated-*` archives, the pre-migration copy of the
+  state database and the agent database's `auth_profile_store` rows. After a transfer the
+  entry is withheld again only while the destination company's own selected subscription row
+  signs in to that id (or after its login import).
   The reason: OpenClaw sends an OAuth token to the overridden endpoint of its own provider
   (OAuth tokens and `baseUrl`, below).
 - Every other provider (deepseek, qwen, zhipu, baidu, kimi, custom, openai-response) gets a
@@ -816,21 +883,36 @@ still used the old key, so a rotated key needs a guest restart. The same holds f
 sends OpenClaw's placeholder bearer until its next start, although the engine rewrites the
 config at its next write. The resolved key is not persisted under `agents/main/agent` (only
 `openclaw-agent.sqlite` files, no `models.json`, on 2026.12.1 and 2026.11.13); on disk it
-exists only under `env.vars` in `openclaw.json` and `openclaw.json.last-good`.
+exists only under `env.vars` in `openclaw.json` and in the copies OpenClaw keeps beside it
+(`openclaw.json.last-good`, `openclaw.json.bak`, `.bak.1`, `.bak.2`; the transfer scrub removes
+every `openclaw.json.*` sibling).
 
 With the company catalog, a switch of the company primary or fallback between providers
 the guest's config already holds changes only `agents.defaults.model`,
 `agents.defaults.modelPolicy.allow` and `agents.defaults.models`, which are hot-reload
-paths, so it needs no restart. A change that still reaches `env.vars` or the provider entry
-needs the gateway restart: a provider or key added after the guest started (a new enabled
-company model of a new provider, or a new key), a rotated key, and two same-provider rows
-with different keys or base URLs (one variable and one provider entry hold only the
-assigned row's, so a switch between them rewrites them). Where the in-place restart
-preflight fails (the lab, Docker Desktop for Mac) a pending `env.vars` change keeps the old
-configuration, and later hot changes stay unapplied until the container restarts. Every
-guest holds every enabled company model's key in `openclaw.json` and
-`openclaw.json.last-good`; the company transfer's credential scrub removes both files'
-keys. Subscription rows are OAuth profile files, not catalog rows, and are not covered.
+paths, so it needs no restart; `models.providers.<id>.baseUrl` and
+`models.providers.<id>.models` are hot-reload paths too (lab, 2026.12.3: every observed
+`models.providers` change was applied with `config hot reload applied`). Only a change to
+`env.vars`, a key added, rotated or removed, is restart-class: the Gateway logs
+`config change requires gateway restart (env.vars.<NAME>)`. That covers a provider or
+key added after the guest started (a new enabled company model of a new provider, or a
+new key), a rotated key, and a switch between two same-provider rows with different keys
+(one variable holds only the assigned row's key). Where the in-place restart preflight
+fails (the lab, Docker Desktop for Mac: `gateway restart preparation failed`) the Gateway
+drops the whole write, the model changes in it included, and keeps its previous
+configuration; a write that removed a key and changed the primary was dropped the same
+way. The next write that touches only hot-reload paths is applied and carries the pending
+key and provider entry with it (lab: a model switch after a new key was added reached the
+new provider with that key, no restart). A turn is refused (`Model override "<ref>" is not
+allowed ... agents.defaults.modelPolicy.allow`) only when one write carries both an
+`env.vars` change and the allowlist or primary change, for example a claim-time write
+after a push that was deferred while the guest was busy. The engine retries such a turn
+("A turn refused by the model allowlist" in
+[shared-openclaw-runtime.md](shared-openclaw-runtime.md)); a later hot write or a guest
+restart clears the refusal. Every guest holds every enabled company model's key in
+`openclaw.json` and the copies OpenClaw keeps beside it; the company transfer's credential
+scrub removes them. Subscription rows are not catalog rows (their logins live in the
+guest's OpenClaw auth store, not in `env.vars`), but the scrub removes those logins too.
 
 Proven live on 2026.12.1 against the mock provider: custom (keyed and keyless), deepseek,
 openai-response (keyed), and openai, xai, vllm and sglang (`baseUrl` only; openai and xai also
