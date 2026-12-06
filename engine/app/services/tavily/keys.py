@@ -9,7 +9,7 @@ from uuid import UUID
 from app.config import get_settings
 from app.core.security import decrypt_data, encrypt_data
 from app.dao.tavily_api_key import TavilyApiKeyRecord
-from app.dao.tavily_api_key_dao import tavily_api_key_dao
+from app.dao.tavily_api_key_dao import LABEL_UNIQUE_CONSTRAINT, tavily_api_key_dao
 from app.db.errors import UniqueViolationError
 
 EXHAUSTED_COOLDOWN = timedelta(hours=24)
@@ -17,6 +17,10 @@ EXHAUSTED_COOLDOWN = timedelta(hours=24)
 
 class DuplicateTavilyKeyError(Exception):
     """The same API secret is already stored."""
+
+
+class DuplicateTavilyKeyLabelError(Exception):
+    """A key with the same label, ignoring case, is already stored."""
 
 
 class TavilyKeyNotFoundError(Exception):
@@ -66,6 +70,8 @@ async def add_key(*, label: str, api_key: str) -> TavilyApiKeyRecord:
     existing = await tavily_api_key_dao.get_by_fingerprint(fingerprint)
     if existing is not None:
         raise DuplicateTavilyKeyError("This Tavily API key is already stored")
+    if await tavily_api_key_dao.get_by_label(clean_label) is not None:
+        raise DuplicateTavilyKeyLabelError("A key with the same label, ignoring case, is already stored.")
 
     max_position = await tavily_api_key_dao.max_position()
     position = 0 if max_position is None else max_position + 1
@@ -81,6 +87,8 @@ async def add_key(*, label: str, api_key: str) -> TavilyApiKeyRecord:
             }
         )
     except UniqueViolationError as exc:
+        if exc.constraint == LABEL_UNIQUE_CONSTRAINT:
+            raise DuplicateTavilyKeyLabelError("A key with the same label, ignoring case, is already stored.") from exc
         raise DuplicateTavilyKeyError("This Tavily API key is already stored") from exc
 
     cursor = await tavily_api_key_dao.get_cursor_key_id()

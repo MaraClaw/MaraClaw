@@ -40,6 +40,12 @@ class MemoryKeyDao:
                 return row
         return None
 
+    async def get_by_label(self, label: str) -> TavilyApiKeyRecord | None:
+        for row in self.rows.values():
+            if row.label.lower() == label.lower():
+                return row
+        return None
+
     async def max_position(self) -> int | None:
         if not self.rows:
             return None

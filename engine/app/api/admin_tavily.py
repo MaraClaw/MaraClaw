@@ -15,6 +15,7 @@ from app.services.admin_audit import field_change, write_admin_audit
 from app.services.coded_errors import conflict
 from app.services.tavily.keys import (
     DuplicateTavilyKeyError,
+    DuplicateTavilyKeyLabelError,
     TavilyKeyNotFoundError,
     add_key,
     list_keys,
@@ -68,6 +69,8 @@ async def create_tavily_key(
         record = await add_key(label=data.label, api_key=data.api_key)
     except DuplicateTavilyKeyError as exc:
         raise conflict("tavily_key_already_stored", "This Tavily API key is already stored") from exc
+    except DuplicateTavilyKeyLabelError as exc:
+        raise conflict("tavily_key_label_taken", "A Tavily key with this label already exists") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

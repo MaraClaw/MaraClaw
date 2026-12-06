@@ -30,6 +30,12 @@ class MemoryKeyDao:
                 return row
         return None
 
+    async def get_by_label(self, label: str) -> TavilyApiKeyRecord | None:
+        for row in self.rows.values():
+            if row.label.lower() == label.lower():
+                return row
+        return None
+
     async def max_position(self) -> int | None:
         if not self.rows:
             return None
@@ -113,6 +119,7 @@ async def test_admin_add_list_remove_never_returns_ciphertext(key_store: MemoryK
     ("label", "api_key", "code"),
     [
         ("b", "same", "tavily_key_already_stored"),
+        ("A", "other", "tavily_key_label_taken"),
     ],
 )
 async def test_admin_add_duplicate_returns_coded_409(
