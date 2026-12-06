@@ -9,6 +9,9 @@ import pytest
 
 from app.services.openclaw_transcript import TranscriptRow
 
+NATIVE = "6f1d3a3e-8c0b-4a55-9a53-0d6f3c1b7e42"
+ANOTHER = "0b8a1c7e-52d4-4f0e-9a6b-3e7d5c2a9f10"
+
 
 def transcript(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -85,6 +88,44 @@ def test_terminal_lookup_uses_explicit_run_owner(
                 reply = source.terminal("key", "native-run")
                 assert reply is not None
                 assert reply.text == f"MEDIA:/home/node/custom-state/workspace/result-{expected_seq}.pdf"
+
+
+@pytest.mark.parametrize(
+    ("run", "found"),
+    [
+        pytest.param(f"{NATIVE}:2", True, id="attempt-2"),
+        pytest.param(f"{NATIVE}:3", True, id="attempt-3"),
+        pytest.param(f"{NATIVE}:4", False, id="past-the-last-attempt"),
+        pytest.param(f"{ANOTHER}:2", False, id="attempt-of-another-message"),
+    ],
+)
+def test_terminal_lookup_finds_the_reply_of_a_retried_attempt(tmp_path: Path, run: str, found: bool) -> None:
+    from app.services.openclaw_transcript import open_transcript
+
+    # Given a reply the guest recorded under the run id of a retried attempt.
+    with closing(transcript(tmp_path / "agents/main/agent/openclaw-agent.sqlite")) as db:
+        db.execute("INSERT INTO session_windows VALUES ('s', 'key')")
+        append(db, "s", 1, run=run, text="MEDIA:/home/node/custom-state/workspace/result.pdf")
+
+        # When the engine asks for the terminal reply of the message.
+        with open_transcript(tmp_path) as source:
+            reply = source.terminal("key", NATIVE)
+
+    # Then it finds the attempt's reply and no other message's.
+    assert (reply is not None) == found
+    assert reply is None or reply.run_id == NATIVE
+
+
+def test_terminal_lookup_is_ambiguous_when_two_attempts_of_a_turn_replied(tmp_path: Path) -> None:
+    from app.services.openclaw_transcript import ReplyMediaError, open_transcript
+
+    with closing(transcript(tmp_path / "agents/main/agent/openclaw-agent.sqlite")) as db:
+        db.execute("INSERT INTO session_windows VALUES ('s', 'key')")
+        append(db, "s", 1, run=NATIVE)
+        append(db, "s", 2, run=f"{NATIVE}:2")
+
+        with open_transcript(tmp_path) as source, pytest.raises(ReplyMediaError, match="ambiguous_terminal_media"):
+            source.terminal("key", NATIVE)
 
 
 def test_delayed_reply_reader_sees_live_wal_and_pages_all_physical_sessions(tmp_path: Path) -> None:

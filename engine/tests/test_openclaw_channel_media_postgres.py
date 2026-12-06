@@ -76,7 +76,7 @@ async def test_native_rpc_rematerializes_accepted_bytes_and_uses_real_guest_path
     assert list(world.root.glob(".maraclaw-rpc-*")) == []
 
 
-@pytest.mark.parametrize("source", ["marker", "flattened", "wrong_run", "wrong_session"])
+@pytest.mark.parametrize("source", ["marker", "flattened", "wrong_run", "wrong_session", "attempt_2", "attempt_3"])
 @pytest.mark.parametrize("media_db", ["local", "s3"], indirect=True)
 async def test_normal_terminal_file_only_completion_is_durable_and_visible(media_db, monkeypatch, source):
     world = media_db
@@ -95,7 +95,8 @@ async def test_normal_terminal_file_only_completion_is_durable_and_visible(media
             "INSERT INTO session_windows VALUES (?, ?)",
             ("physical", runtime_session_key(message) if source != "wrong_session" else "different"),
         )
-        append(sqlite, "physical", 1, run=str(message.id) if source != "wrong_run" else str(uuid4()), text=marker)
+        run = {"wrong_run": str(uuid4()), "attempt_2": f"{message.id}:2", "attempt_3": f"{message.id}:3"}
+        append(sqlite, "physical", 1, run=run.get(source, str(message.id)), text=marker)
         monkeypatch.setattr(openclaw_routing, "_claim_wake", AsyncMock(return_value=message))
         monkeypatch.setattr(
             rpc,

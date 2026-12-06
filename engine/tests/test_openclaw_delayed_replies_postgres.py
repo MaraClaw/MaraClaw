@@ -132,6 +132,70 @@ async def test_background_terminal_is_persisted_once_without_settling_native(
     assert case.events[0]["message_id"] == str(messages[0].id)
 
 
+async def published_texts(case: RecoveryCase) -> list[str]:
+    async with transaction(case.db.first):
+        messages = await chat_message_dao.list_recent(
+            agent_id=case.db.agent.id, conversation_id=str(case.db.session_id), limit=10
+        )
+    return sorted(row.content for row in messages)
+
+
+async def another_agents_message(db: ReceiptDatabase) -> UUID:
+    agent, message = uuid4(), uuid4()
+    async with transaction(db.first):
+        await db.first.execute(
+            "INSERT INTO agents (id, name, creator_id, role_description, max_triggers, min_poll_interval_min, "
+            "webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes) "
+            "VALUES (%(id)s, 'Other QA', %(user)s, '', 20, 5, 5, 'private', 'use', 240)",
+            {"id": agent, "user": db.user.id},
+        )
+        await db.first.execute(
+            "INSERT INTO gateway_messages (id, agent_id, content, status) VALUES (%(id)s, %(agent)s, 'other', 'completed')",
+            {"id": message, "agent": agent},
+        )
+    return message
+
+
+@pytest.mark.parametrize("attempt", [2, 3])
+async def test_the_reply_of_a_retried_attempt_is_the_native_turns_own_and_is_not_published_again(
+    recovery_case: RecoveryCase, attempt: int
+) -> None:
+    # Given the native turn's reply recorded under the run id of a retried attempt, next to a background reply.
+    case = recovery_case
+    append(case.sqlite, "physical", 3, run=f"{case.native.id}:{attempt}", text="Retried answer")
+
+    # When the scan reads the transcript through the production decode.
+    published = await DelayedReplyRecovery().scan_once()
+
+    # Then only the background reply is published.
+    assert published == 1
+    assert await published_texts(case) == ["Finished"]
+    assert len(case.events) == 1
+
+
+@pytest.mark.parametrize("owner", ["unknown_message", "another_agent", "past_last_attempt"])
+async def test_a_reply_that_is_no_attempt_of_the_agents_own_turn_is_still_published(
+    recovery_case: RecoveryCase, owner: str
+) -> None:
+    # Given a reply recorded under a retry-shaped run id that is none of this agent's turns.
+    case = recovery_case
+    match owner:
+        case "unknown_message":
+            run = f"{uuid4()}:2"
+        case "another_agent":
+            run = f"{await another_agents_message(case.db)}:2"
+        case _:
+            run = f"{case.native.id}:4"
+    append(case.sqlite, "physical", 3, run=run, text="Foreign answer")
+
+    # When the scan reads the transcript.
+    published = await DelayedReplyRecovery().scan_once()
+
+    # Then it is published next to the background reply.
+    assert published == 2
+    assert await published_texts(case) == ["Finished", "Foreign answer"]
+
+
 async def test_missing_media_enriches_same_message_after_cursor_advanced(recovery_case: RecoveryCase) -> None:
     case = recovery_case
     (case.root / "media/result.jpg").unlink()
