@@ -5,6 +5,7 @@ import os
 from contextlib import asynccontextmanager
 from threading import Event, current_thread
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -381,6 +382,100 @@ async def test_exec_started_is_marked_just_before_the_exec_thread_and_adapter_ti
     assert isinstance(outcome, rpc.TerminalOutcome)
     assert outcome.timing == AdapterTiming(8, 30, 700)
     assert seen_at_exec == [True]
+
+
+ALLOWLIST_REFUSAL = (
+    'Model override "custom/qa-charlie" is not allowed for agent "main" by agents.defaults.modelPolicy.allow. '
+    'Add "custom/qa-charlie" or "custom/*" to agents.defaults.modelPolicy.allow, or remove/empty the list to allow '
+    "any model."
+)
+
+
+def terminal_with(
+    gateway: rpc.GatewayAnswer | None, *, status: Literal["ok", "error", "timeout"] = "error", text: str = ""
+) -> rpc.TerminalOutcome:
+    message_id = str(uuid4())
+    return rpc.TerminalOutcome(message_id, message_id, status, text, None, gateway=gateway)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        pytest.param(
+            terminal_with(
+                rpc.GatewayAnswer(
+                    status="error",
+                    error_code="UNAVAILABLE",
+                    error_message=ALLOWLIST_REFUSAL,
+                    summary=ALLOWLIST_REFUSAL,
+                )
+            ),
+            True,
+            id="recorded-refusal",
+        ),
+        pytest.param(
+            terminal_with(rpc.GatewayAnswer(status="error", error_message=ALLOWLIST_REFUSAL)),
+            True,
+            id="error-message-only",
+        ),
+        pytest.param(
+            terminal_with(rpc.GatewayAnswer(status="error", summary=ALLOWLIST_REFUSAL)), True, id="summary-only"
+        ),
+        pytest.param(
+            terminal_with(rpc.GatewayAnswer(status="error", error_message="Input completion retry conflicts")),
+            False,
+            id="other-error",
+        ),
+        pytest.param(
+            terminal_with(rpc.GatewayAnswer(status="error"), text=ALLOWLIST_REFUSAL), False, id="assistant-text"
+        ),
+        pytest.param(terminal_with(None), False, id="no-gateway-answer"),
+        pytest.param(
+            terminal_with(rpc.GatewayAnswer(True, status="error", error_message=ALLOWLIST_REFUSAL)),
+            False,
+            id="turn-started",
+        ),
+        pytest.param(
+            terminal_with(rpc.GatewayAnswer(status="error", provider_started=True, error_message=ALLOWLIST_REFUSAL)),
+            False,
+            id="provider-started",
+        ),
+        pytest.param(
+            terminal_with(rpc.GatewayAnswer(status="timeout", error_message=ALLOWLIST_REFUSAL), status="timeout"),
+            False,
+            id="timeout",
+        ),
+        pytest.param(
+            terminal_with(rpc.GatewayAnswer(status="ok", error_message=ALLOWLIST_REFUSAL), status="ok"),
+            False,
+            id="ok",
+        ),
+        pytest.param(
+            terminal_with(rpc.GatewayAnswer(status="error", error_message=f"Request failed: {ALLOWLIST_REFUSAL}")),
+            False,
+            id="phrase-mid-string",
+        ),
+        pytest.param(
+            terminal_with(rpc.GatewayAnswer(status="error", error_message="unrelated", summary=ALLOWLIST_REFUSAL)),
+            False,
+            id="error-message-wins-over-summary",
+        ),
+        pytest.param(rpc.NotAdmittedOutcome(str(uuid4()), "rejected", "agent_rejected"), False, id="not-admitted"),
+        pytest.param(
+            rpc.UncertainOutcome(
+                str(uuid4()),
+                "accepted",
+                None,
+                "socket_closed",
+                gateway=rpc.GatewayAnswer(error_message=ALLOWLIST_REFUSAL),
+            ),
+            False,
+            id="uncertain",
+        ),
+    ],
+)
+def test_only_the_gateways_own_model_allowlist_refusal_of_a_turn_it_never_started_is_retried(outcome, expected):
+    assert rpc.refused_by_model_policy(outcome) is expected
 
 
 @pytest.mark.parametrize("admission", ["accepted", "unknown"])
@@ -808,6 +903,25 @@ async def test_staged_payload_asks_the_adapter_for_the_gateway_answer(monkeypatc
     monkeypatch.setattr(rpc, "_execute", execute)
     assert isinstance(await turn.run(), rpc.TerminalOutcome)
     assert staged["reportGateway"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("attempt", "staged_attempt"), [(None, None), (1, None), (2, 2), (3, 3)])
+async def test_staged_payload_names_the_attempt_only_for_a_rerun(monkeypatch, tmp_path, attempt, staged_attempt):
+    turn = _Turn(monkeypatch, tmp_path)
+    staged = {}
+
+    def execute(_container_id, payload_name, _cancel):
+        staged.update(json.loads((tmp_path / payload_name).read_text()))
+        return wire_terminal(turn.message_id)
+
+    monkeypatch.setattr(rpc, "_execute", execute)
+    outcome = await (
+        turn.run() if attempt is None else rpc.execute_gateway_turn(turn.agent, turn.message, attempt=attempt)
+    )
+    assert isinstance(outcome, rpc.TerminalOutcome)
+    assert staged.get("attempt") == staged_attempt
+    assert ("attempt" in staged) is (staged_attempt is not None)
 
 
 @pytest.mark.asyncio

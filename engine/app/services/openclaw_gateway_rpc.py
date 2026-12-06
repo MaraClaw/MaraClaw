@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -110,6 +111,28 @@ class UncertainOutcome:
 
 
 NativeTurnOutcome = TerminalOutcome | NotAdmittedOutcome | UncertainOutcome
+
+# The guest hot-reloads a changed model allowlist 1 to 2.6 s after the engine writes it, and the gateway refuses a turn
+# that reaches it inside that window. Such a turn never started, so it runs again after each of these waits (three
+# attempts in all).
+MODEL_POLICY_RETRY_DELAYS = (2.0, 4.0)
+_MODEL_POLICY_REFUSAL = re.compile(
+    r'^Model override ".+" is not allowed for agent ".+" by agents\.defaults\.modelPolicy\.allow'
+)
+
+
+def refused_by_model_policy(outcome: NativeTurnOutcome) -> bool:
+    """The gateway refused this turn unseen because its model is not in the guest's allowlist yet.
+
+    Only the gateway's own error text counts, never the assistant's: a reply that quotes the phrase is no refusal.
+    """
+    if not isinstance(outcome, TerminalOutcome) or outcome.status != "error" or outcome.gateway is None:
+        return False
+    gateway = outcome.gateway
+    if gateway.start_seen or gateway.provider_started is True:
+        return False
+    text = gateway.error_message or gateway.summary
+    return text is not None and _MODEL_POLICY_REFUSAL.match(text) is not None
 
 
 class _WireTiming(BaseModel):
@@ -281,9 +304,13 @@ def _execute(container_id: str, payload_name: str, cancel: Event) -> str:
 
 
 async def execute_gateway_turn(
-    agent: AgentRecord, message: GatewayMessageRecord, *, timing: TurnTimeline | None = None
+    agent: AgentRecord, message: GatewayMessageRecord, *, timing: TurnTimeline | None = None, attempt: int = 1
 ) -> NativeTurnOutcome:
-    """Execute one claimed turn without settling or replaying the durable message."""
+    """Execute one claimed turn without settling or replaying the durable message.
+
+    ``attempt`` above 1 is a rerun of a turn the gateway refused unseen: the adapter submits it under its own
+    idempotency key because the gateway replays the cached refusal of a duplicate one.
+    """
     from app.services.agent_manager import agent_manager
     from app.services.openclaw_gateway_config import prepare_native_gateway_files
 
@@ -388,6 +415,8 @@ async def execute_gateway_turn(
             }
             if stream_reply:
                 payload["stream"] = True
+            if attempt > 1:
+                payload["attempt"] = attempt
             fd = os.open(payload_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except OSError:
             return NotAdmittedOutcome(message_id, "not_submitted", "filesystem_error")
