@@ -12,6 +12,7 @@ from app.core.client_address import get_client_ip
 from app.core.security import require_role
 from app.records.user import UserRecord
 from app.services.admin_audit import field_change, write_admin_audit
+from app.services.coded_errors import conflict
 from app.services.tavily.keys import (
     DuplicateTavilyKeyError,
     TavilyKeyNotFoundError,
@@ -66,7 +67,7 @@ async def create_tavily_key(
     try:
         record = await add_key(label=data.label, api_key=data.api_key)
     except DuplicateTavilyKeyError as exc:
-        raise HTTPException(status_code=409, detail="This Tavily API key is already stored") from exc
+        raise conflict("tavily_key_already_stored", "This Tavily API key is already stored") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
