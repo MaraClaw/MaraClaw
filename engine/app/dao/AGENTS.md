@@ -17,6 +17,7 @@ Pure-psycopg repositories returning `app.records` dataclasses.
 - Partial JSONB state (e.g. trigger `_last_value` / `_poll_seq`) uses a conditional `config || jsonb_build_object(...)` UPDATE with a `WHERE` on the expected value, not `BaseDAO.update` (whole-row replace loses concurrent writes).
 - Keyset paging over nullable sort keys needs an explicit NULL branch in the cursor predicate (`chat_dao.list_page`); never OFFSET.
 - Activity and audit timestamps are `NOT NULL`, so their keyset bounds use a straight `(created_at, id)` comparison. Keep the single-column cutoff indexes for retention.
+- `tavily_api_key.py` holds `TavilyApiKeyRecord`, the key-ring row type, beside its DAO instead of in `app/records/`.
 - New table: baseline SQL → record → DAO singleton → `dao/__init__.py`. If the table FKs to tenants/agents/users **without** `ON DELETE CASCADE`, add a static delete in `tenant_dao.delete_cascade` **before** the parent row.
 
 ## Row typing (strict)

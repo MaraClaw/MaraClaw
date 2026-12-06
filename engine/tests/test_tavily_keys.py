@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from app.core.security import encrypt_data
-from app.records.tavily_api_key import TavilyApiKeyRecord
+from app.dao.tavily_api_key import TavilyApiKeyRecord
 from app.services.tavily.errors import is_quota_error
 from app.services.tavily.keys import (
     DuplicateTavilyKeyError,

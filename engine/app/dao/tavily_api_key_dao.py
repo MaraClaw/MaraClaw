@@ -9,7 +9,7 @@ from uuid import UUID
 
 from app.core.json_types import int_from_row, uuid_from_row_opt
 from app.dao.base import BaseDAO
-from app.records.tavily_api_key import TavilyApiKeyRecord
+from app.dao.tavily_api_key import TavilyApiKeyRecord
 
 _KEY_COLUMNS = (
     "id",

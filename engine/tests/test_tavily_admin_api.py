@@ -10,7 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.api.admin_tavily import TavilyKeyCreateRequest, create_tavily_key, delete_tavily_key, list_tavily_keys
-from app.records.tavily_api_key import TavilyApiKeyRecord
+from app.dao.tavily_api_key import TavilyApiKeyRecord
 from app.services.tavily.keys import DuplicateTavilyKeyError
 
 

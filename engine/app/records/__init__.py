@@ -24,7 +24,6 @@ from app.records.skill import SkillFileRecord, SkillRecord
 from app.records.sso_scan_session import SSOScanSessionRecord
 from app.records.system_setting import SystemSettingRecord
 from app.records.task import TaskLogRecord, TaskRecord
-from app.records.tavily_api_key import TavilyApiKeyRecord
 from app.records.template import AgentTemplateRecord
 from app.records.tenant import TenantRecord
 from app.records.tenant_email_domain import TenantEmailDomainRecord
@@ -66,7 +65,6 @@ __all__ = [
     "SystemSettingRecord",
     "TaskLogRecord",
     "TaskRecord",
-    "TavilyApiKeyRecord",
     "TenantEmailDomainRecord",
     "TenantRecord",
     "ToolRecord",

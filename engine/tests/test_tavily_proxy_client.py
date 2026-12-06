@@ -16,8 +16,8 @@ import pytest
 from fastapi import FastAPI, Request
 
 from app.api import tavily_proxy
+from app.dao.tavily_api_key import TavilyApiKeyRecord
 from app.dao.tavily_proxy_dao import TavilyAgentAvailability
-from app.records.tavily_api_key import TavilyApiKeyRecord
 from app.services.tavily import client as client_mod, http_client
 from app.services.tavily.client import TavilyProxyError, allowed_upstream_path, proxy_tavily
 from app.services.tavily.errors import TavilyDeadlineExceededError, TavilyLimitError, TavilyResponseTooLargeError

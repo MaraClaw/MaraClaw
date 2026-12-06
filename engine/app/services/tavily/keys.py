@@ -8,9 +8,9 @@ from uuid import UUID
 
 from app.config import get_settings
 from app.core.security import decrypt_data, encrypt_data
+from app.dao.tavily_api_key import TavilyApiKeyRecord
 from app.dao.tavily_api_key_dao import tavily_api_key_dao
 from app.db.errors import UniqueViolationError
-from app.records.tavily_api_key import TavilyApiKeyRecord
 
 EXHAUSTED_COOLDOWN = timedelta(hours=24)
 
