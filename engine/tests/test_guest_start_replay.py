@@ -450,6 +450,47 @@ async def test_resume_imports_the_pending_login_with_the_doctor_before_the_gatew
     assert (docker.runs, docker.removed) == ([], [])
 
 
+GONE_IMAGE = f"sha256:{'a' * 64}"
+
+
+async def test_resume_runs_the_doctor_from_the_creation_tag_when_the_guests_image_id_is_gone(env, login, monkeypatch):
+    # Given a stopped guest whose image id the daemon no longer lists, created from a tag that names a rebuilt image.
+    manager, docker, agent = env
+    docker.guests["old"].image = GONE_IMAGE
+    docker.guests["old"].config.image = GUEST_IMAGE
+    monkeypatch.setattr(docker, "exists", lambda reference: reference == GUEST_IMAGE)
+    doctor = Doctor(docker, manager._agent_dir(agent.id))
+    monkeypatch.setattr(docker, "run", doctor)
+    # When Start resumes it.
+    result = await manager.start_container(agent)
+    # Then the doctor ran from the tag before the gateway started, and the login is stored.
+    assert result == "old"
+    ((image, _command, _kwargs),) = doctor.calls
+    assert image == GUEST_IMAGE
+    assert docker.events.index("doctor") < docker.events.index("start")
+    assert manager._stored_oauth_providers(agent.id) == {"xai"}
+
+
+async def test_resume_keeps_the_guests_own_image_for_the_doctor_when_its_tag_is_gone_too(env, login, monkeypatch):
+    # Given a stopped guest whose image id and creation tag the daemon no longer lists.
+    manager, docker, agent = env
+    docker.guests["old"].image = GONE_IMAGE
+    docker.guests["old"].config.image = GUEST_IMAGE
+    monkeypatch.setattr(docker, "exists", lambda _reference: False)
+    doctor = Doctor(
+        docker, manager._agent_dir(agent.id), imports=False, failure=DockerException(["docker", "run"], 125)
+    )
+    monkeypatch.setattr(docker, "run", doctor)
+    # When Start resumes it.
+    result = await manager.start_container(agent)
+    # Then the doctor was still tried from the guest's own image, and the guest starts without the login.
+    assert result == "old"
+    ((image, _command, _kwargs),) = doctor.calls
+    assert image == GONE_IMAGE
+    assert handoff_files(manager, agent) == [False, False]
+    assert docker.starts == ["old"]
+
+
 @pytest.mark.parametrize("state", ["login stored", "no subscription slot"])
 async def test_resume_without_a_pending_login_runs_no_doctor_and_refreshes_no_token(env, login, monkeypatch, state):
     # Given a stopped guest that already holds its login, or whose agent has no subscription slot.
@@ -495,25 +536,29 @@ async def test_a_failed_import_removes_the_hand_off_files_and_still_starts_the_g
     assert "engine-test-refresh" not in logged
 
 
-async def test_resume_heals_a_guest_that_carries_hand_off_files_from_the_old_behaviour(env, login, monkeypatch):
-    # Given a stopped guest with leftover hand-off files and no stored login, and no subscription slot to rewrite them.
+@pytest.mark.parametrize("state", ["no subscription slot", "login stored"])
+async def test_resume_deletes_hand_off_files_from_the_old_behaviour_without_running_the_doctor(
+    env, login, monkeypatch, state
+):
+    # Given a stopped guest with leftover hand-off files and no login to import: no subscription slot, or it is stored.
     manager, docker, agent = env
     directory = manager._agent_dir(agent.id)
-    agent.primary_model_id = None
+    if state == "login stored":
+        store_profiles(directory, "xai:default")
+    else:
+        agent.primary_model_id = None
     for name in HAND_OFF_FILES:
         (directory / name).parent.mkdir(parents=True, exist_ok=True)
     (directory / HAND_OFF_FILES[0]).write_text('{"version": 1, "profiles": {}}', encoding="utf-8")
     (directory / HAND_OFF_FILES[1]).write_text('{"xai": {"access": "leftover-access"}}', encoding="utf-8")
-    doctor = Doctor(docker, directory)
-    monkeypatch.setattr(docker, "run", doctor)
+    monkeypatch.setattr(docker, "run", lambda *_args, **_kwargs: pytest.fail("the doctor ran"))
     # When Start resumes it.
     result = await manager.start_container(agent)
-    # Then the doctor imported the leftovers before the gateway started.
+    # Then the leftovers were deleted without being imported, and the guest started.
     assert result == "old"
-    assert doctor.files_seen == [True, True]
-    assert docker.events.index("doctor") < docker.events.index("start")
-    assert manager._stored_oauth_providers(agent.id) == {"xai"}
     assert handoff_files(manager, agent) == [False, False]
+    assert manager._stored_oauth_providers(agent.id) == ({"xai"} if state == "login stored" else frozenset())
+    assert docker.starts == ["old"]
 
 
 async def test_a_stop_seen_before_the_doctor_removes_the_files_and_never_starts_the_guest(env, login, monkeypatch):

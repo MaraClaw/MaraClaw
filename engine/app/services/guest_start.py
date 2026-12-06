@@ -144,18 +144,39 @@ async def _apply_limits(client: DockerClient, agent: AgentRecord, reference: str
         raise GuestStartPreflightError("Guest limits could not be updated", code="runtime_failed") from exc
 
 
+async def _doctor_image(client: DockerClient, agent: AgentRecord, inspected: _StartInspection) -> str | None:
+    """The image the one-shot doctor runs from: the guest's own, or what its creation tag names once that is gone.
+
+    A guest created before its image tag was rebuilt keeps an image id the daemon no longer lists, and a doctor cannot
+    run from an id that is gone. The tag then names the rebuilt build of the same release, which imports the same state.
+    """
+    image = inspected.image
+    if image is None or image == "" or await run_docker(client.image.exists, image, abandon_on_cancel=True):
+        return image
+    created_from = inspected.config.image if inspected.config is not None else None
+    if (
+        created_from is not None
+        and created_from not in ("", image)
+        and await run_docker(client.image.exists, created_from, abandon_on_cancel=True)
+    ):
+        logger.info("Guest image {} of agent {} is gone: its login import runs from {}", image, agent.id, created_from)
+        return created_from
+    return image
+
+
 async def _import_guest_oauth(
-    manager: AgentManager, client: DockerClient, agent: AgentRecord, image: str | None
+    manager: AgentManager, client: DockerClient, agent: AgentRecord, inspected: _StartInspection
 ) -> None:
     """Import the shared subscription logins a stopped guest's state lacks, before its Gateway starts.
 
-    Hand-off files that a running Gateway received and refused are imported (or removed) here too, so the Gateway
-    never starts beside them. A failed import is logged and the guest starts without the login; a doctor that cannot be
-    proven gone fails the start instead (``GuestStartPreflightError``).
+    Hand-off files that a running Gateway received and refused are removed here too, so the Gateway never starts beside
+    them; only a selected login the state lacks is imported. A failed import is logged and the guest starts without the
+    login; a doctor that cannot be proven gone fails the start instead (``GuestStartPreflightError``).
     """
     bundle = await load_agent_model_bundle(agent)
     if not await GUEST_CONFIG_LANE.run(partial(manager.oauth_import_needed, agent.id, bundle.primary, bundle.fallback)):
         return
+    image = await _doctor_image(client, agent, inspected)
     if image is None or image == "":
         raise GuestStartPreflightError("Guest image is missing from inspection", code="runtime_failed")
     _ = await manager.import_guest_oauth(client, agent, image, operation_id=start_operation_id.get())
@@ -280,7 +301,7 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
                     # Stop cancelled the operation, or a later start replaced it, before the resume.
                     raise GuestStartStoppedError("cancelled")
                 if resume:
-                    await _import_guest_oauth(manager, client, agent, inspected.image)
+                    await _import_guest_oauth(manager, client, agent, inspected)
                     guest_resolutions.drop(agent.id)
                     await run_docker(client.container.start, guest.id)
         else:
