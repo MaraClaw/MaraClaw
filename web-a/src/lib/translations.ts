@@ -1223,6 +1223,7 @@ export const vietnamese = {
   'This is the last key. Search will stop until you add another. In-flight requests on this key will fail.': 'Đây là khóa cuối cùng. Tìm kiếm sẽ dừng cho đến khi bạn thêm khóa khác. Các yêu cầu đang chạy với khóa này sẽ thất bại.',
   'Agents will fail over to the next key. In-flight requests on this key will fail.': 'Trợ lý sẽ chuyển sang khóa tiếp theo. Các yêu cầu đang chạy với khóa này sẽ thất bại.',
   'Enter a label': 'Nhập nhãn',
+  'Another key already uses this label': 'Đã có khóa khác dùng nhãn này',
   'Label is too long': 'Nhãn quá dài',
   'Enter a Tavily API key': 'Nhập khóa API Tavily',
   'Key is too long': 'Khóa quá dài',
