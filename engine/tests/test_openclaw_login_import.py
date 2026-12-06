@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,8 +21,9 @@ from app.records.agent import AgentRecord
 from app.records.agent_start import AgentStartOperation
 from app.records.llm import LLMModelRecord
 from app.services import agent_lifecycle, openclaw_login_import as login_import
-from app.services.agent_manager import agent_manager
+from app.services.agent_manager import ContainerStatus, agent_manager
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
+from app.services.agent_start_reconciler import StartPass
 from app.services.agent_start_store import start_store
 from app.services.docker_capacity import DockerPriority
 from app.services.llm.turn import ModelBundle
@@ -62,16 +64,28 @@ class World:
     needs: dict[UUID, bool] = field(default_factory=dict)
     imports: dict[UUID, bool] = field(default_factory=dict)
     rows: dict[UUID, LLMModelRecord] = field(default_factory=dict)
+    containers: dict[UUID, str] = field(default_factory=dict)
+    passes: dict[UUID, StartPass] = field(default_factory=dict)
     lock_failures: dict[UUID, list[Exception]] = field(default_factory=dict)
     ineligible: set[UUID] = field(default_factory=set)
     events: list[tuple[Any, ...]] = field(default_factory=list)
     now: float = 1000.0
 
-    def add(self, guest: AgentRecord, *, row: LLMModelRecord | None = None, needs: bool = True) -> AgentRecord:
+    def add(
+        self,
+        guest: AgentRecord,
+        *,
+        row: LLMModelRecord | None = None,
+        needs: bool = True,
+        container: str | None = "running",
+    ) -> AgentRecord:
+        """``container`` is the state Docker reports for the guest's container; None means it does not exist."""
         self.guests[guest.id] = guest
         self.rows[guest.id] = row or _subscription("grok_subscription")
         self.needs[guest.id] = needs
         self.imports[guest.id] = True
+        if container is not None:
+            self.containers[guest.id] = container
         return guest
 
     def seen(self, name: str) -> list[UUID]:
@@ -106,10 +120,13 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
         agent.status = AgentStatus.STOPPED
         return True
 
-    async def run_start_operation(operation: AgentStartOperation, *, due_only: bool, priority: DockerPriority) -> str:
+    async def run_start_operation(
+        operation: AgentStartOperation, *, due_only: bool, priority: DockerPriority
+    ) -> StartPass:
         world.events.append(("run", operation.agent_id, due_only, priority))
+        # Whatever the pass ended in, the hand-off files are gone afterwards, so the state no longer asks for an import.
         world.needs[operation.agent_id] = not world.imports[operation.agent_id]
-        return "settled"
+        return world.passes.get(operation.agent_id, "settled")
 
     async def sleep(seconds: float) -> None:
         world.events.append(("sleep", seconds))
@@ -120,6 +137,10 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
 
     def oauth_import_needed(agent_id: UUID, _primary: object, _fallback: object) -> bool:
         return world.needs[agent_id]
+
+    def get_container_status(agent: AgentRecord) -> ContainerStatus:
+        state = world.containers.get(agent.id)
+        return {"running": state in ("running", "restarting"), "status": state or "not_found"}
 
     def forbidden(*_args: object, **_kwargs: object) -> None:
         pytest.fail("a restart for a login must never persist or stop the agent through the lifecycle")
@@ -133,6 +154,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(start_store, "begin", begin)
     monkeypatch.setattr(agent_manager, "stop_container", stop_container)
     monkeypatch.setattr(agent_manager, "oauth_import_needed", oauth_import_needed)
+    monkeypatch.setattr(agent_manager, "get_container_status", get_container_status)
     monkeypatch.setattr(agent_dao, "get", get)
     monkeypatch.setattr(agent_dao, "update", forbidden)
     monkeypatch.setattr(agent_lifecycle, "stop_agent_guest", forbidden)
@@ -309,6 +331,82 @@ async def test_a_restart_is_reported_as_restarted_only_when_the_login_is_in_plac
     # Then the outcome tells which, and a failed one is the one the cooldown holds back.
     assert result == outcome
     assert (guest.id in login_import._failed_imports) is (not imports)
+
+
+@pytest.mark.parametrize("start_pass", ["failed", "refused"])
+async def test_a_start_that_did_not_settle_is_a_failed_import_and_never_logged_as_restarted(
+    world: World, monkeypatch: pytest.MonkeyPatch, start_pass: StartPass
+) -> None:
+    # Given a restart whose start pass ends unsettled, with the hand-off files gone as a failed doctor leaves them.
+    guest = world.add(_guest())
+    world.passes[guest.id] = start_pass
+    log = MagicMock()
+    monkeypatch.setattr(login_import, "logger", log)
+    # When the guest is restarted.
+    result = await login_import._restart_for_import(guest.id)
+    # Then it is a failed import, held back for fifteen minutes for the logins it was tried for.
+    assert result == "failed"
+    assert login_import._failed_imports == {guest.id: (world.now + _COOLDOWN, frozenset({"xai"}))}
+    # And it is not logged as restarted.
+    assert not [call for call in log.info.call_args_list if call.args[0].startswith("Login import restarted")]
+    # And a later push that still finds the login missing leaves the guest alone until the cooldown is over.
+    world.needs[guest.id] = True
+    await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    assert world.seen("stop") == [guest.id]
+
+
+@pytest.mark.parametrize("container", [None, "exited", "created"])
+async def test_a_guest_whose_container_is_not_up_is_left_for_its_next_start(
+    world: World, container: str | None
+) -> None:
+    # Given a row that says running whose container is missing, exited or only created.
+    guest = world.add(_guest(), container=container)
+    # When the import phase runs.
+    await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    # Then no start operation begins and nothing stops, so no container is created, and the guest is not held back.
+    assert world.events == [("lock", guest.id), ("unlock", guest.id)]
+    assert guest.id not in login_import._failed_imports
+
+
+@pytest.mark.parametrize("container", ["running", "restarting"])
+async def test_a_guest_whose_container_is_up_is_restarted_even_when_it_is_crash_looping(
+    world: World, container: str
+) -> None:
+    # Given a guest whose container is running, or restarting after a crash.
+    guest = world.add(_guest(), container=container)
+    # When the import phase runs.
+    await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    # Then its container is stopped and its start runs.
+    assert world.events == [
+        ("lock", guest.id),
+        ("begin", guest.id),
+        ("stop", guest.id),
+        ("unlock", guest.id),
+        ("run", guest.id, False, DockerPriority.BACKGROUND),
+    ]
+
+
+async def test_the_summary_counts_the_restarted_failed_and_skipped_guests_as_they_ended(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given one guest that restarts, one whose start does not settle, one without a container and one that needs nothing.
+    restarted, unsettled, containerless, imported = (
+        world.add(_guest()),
+        world.add(_guest()),
+        world.add(_guest(), container=None),
+        world.add(_guest(), needs=False),
+    )
+    world.passes[unsettled.id] = "failed"
+    log = MagicMock()
+    monkeypatch.setattr(login_import, "logger", log)
+    # When the import phase runs.
+    ids = [restarted.id, unsettled.id, containerless.id, imported.id]
+    await login_import.restart_guests_for_login_import(_TENANT, ids)
+    # Then the summary line tells what happened to each.
+    summary = log.info.call_args_list[-1]
+    assert summary.args[0].format(*summary.args[1:]) == (
+        f"Login import finished tenant_id={_TENANT} guests=4 restarted=1 failed=1 skipped=2 left_busy=0"
+    )
 
 
 @pytest.mark.parametrize("failing", ["the start store", "the outcome check"])
