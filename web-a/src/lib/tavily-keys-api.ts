@@ -1,4 +1,4 @@
-import { apiRequest } from '@/lib/http'
+import { ApiError, apiRequest } from './http.ts'
 
 export type TavilyKey = {
   id: string
@@ -14,6 +14,20 @@ export type TavilyKey = {
 export type CreateTavilyKeyInput = {
   label: string
   api_key: string
+}
+
+export type TavilyKeyConflict = 'label_taken' | 'already_stored'
+
+/** The engine refuses a duplicate label (any case) or secret with `409 {code, message}`. */
+export function tavilyKeyConflict(error: unknown): TavilyKeyConflict | null {
+  if (!(error instanceof ApiError) || error.status !== 409) return null
+  const detail = error.detail
+  if (typeof detail !== 'object' || detail === null || !('code' in detail)) return null
+  switch (detail.code) {
+    case 'tavily_key_label_taken': return 'label_taken'
+    case 'tavily_key_already_stored': return 'already_stored'
+    default: return null
+  }
 }
 
 export async function listTavilyKeys(signal?: AbortSignal): Promise<TavilyKey[]> {
