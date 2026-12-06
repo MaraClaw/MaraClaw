@@ -9,7 +9,7 @@ from functools import partial
 from time import monotonic
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import ValidationError
@@ -780,6 +780,64 @@ async def test_replace_container_removes_the_hand_off_files_a_doctor_leaves_behi
     # Then the files were there for the doctor, and none is left beside the new gateway.
     assert files_when_run == [[True, True]]
     assert [(agent_dir / name).exists() for name in HAND_OFF_FILES] == [False, False]
+
+
+@pytest.mark.parametrize("state", ["no subscription slot", "login stored"])
+async def test_replace_container_deletes_leftover_hand_off_files_without_running_a_doctor(
+    monkeypatch, tmp_path, state
+) -> None:
+    # Given a guest with leftover hand-off files and no login to import: no subscription slot, or its login stored.
+    docker_client = RecordingDockerClient()
+    manager, agent, agent_dir, _limits = _grok_creation_world(monkeypatch, tmp_path, docker_client)
+    if state == "login stored":
+        _store_oauth_profiles(agent_dir, XAI_OAUTH_PROFILE_ID)
+    else:
+        agent.primary_model_id = None
+    for name in HAND_OFF_FILES:
+        (agent_dir / name).parent.mkdir(parents=True, exist_ok=True)
+        (agent_dir / name).write_text("{}", encoding="utf-8")
+    # When the guest is created.
+    assert await manager.replace_container(agent) == "container-1234567890"
+    # Then only the gateway ran, with no doctor of any name, and none of the files is left beside it.
+    ((gateway_args, _gateway_kwargs),) = docker_client.run_calls
+    assert gateway_args[1] == ["openclaw", "gateway"]
+    assert docker_client.container.force_remove_calls == []
+    assert [(agent_dir / name).exists() for name in HAND_OFF_FILES] == [False, False]
+
+
+@pytest.mark.parametrize(
+    ("failure", "exit_code"),
+    [
+        pytest.param(
+            DockerException(["docker", "run", "-e", "TOKEN=argv-secret"], 125, b"stdout-secret", b"stderr-secret"),
+            125,
+            id="daemon error with captured output",
+        ),
+        pytest.param(
+            DockerTimeout(["docker", "run", "-e", "TOKEN=argv-secret"], -9, b"stdout-secret", b"stderr-secret"),
+            -9,
+            id="timeout",
+        ),
+        pytest.param(RuntimeError("secret detail"), None, id="an error without an exit code"),
+    ],
+)
+def test_a_failed_doctor_logs_its_exit_code_and_nothing_the_cli_captured(
+    monkeypatch, failure: Exception, exit_code: int | None
+) -> None:
+    # Given a doctor whose CLI ends with an error, and an error log to read.
+    client: Any = RecordingDockerClient(run_error=failure)
+    log = MagicMock()
+    monkeypatch.setattr(agent_manager_module, "logger", log)
+    limits = GuestLimits(memory_bytes=5 * 1024**3, cpus=2.5, cpu_shares=None, pids_limit=512, tier=None)
+    # When the migration runs.
+    with pytest.raises(type(failure)):
+        AgentManager._migrate_guest_oauth(
+            client, uuid.uuid4(), "image:1", ("/state", "/state-in-guest", "rw"), {}, limits
+        )
+    # Then the error line carries the exit code when the failure has one, and nothing it captured.
+    message, *args = log.error.call_args.args
+    assert f"exit_code={exit_code}" in message.format(*args)
+    assert "secret" not in repr(log.mock_calls)
 
 
 FAILED_DOCTOR_RUNS = pytest.mark.parametrize(

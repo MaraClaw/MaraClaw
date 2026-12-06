@@ -967,16 +967,21 @@ class AgentManager:
                     # A stop seen before Docker creates a container creates nothing.
                     await assert_start_active(operation_id)
                     if self._handoff_files_exist(agent_dir):
-                        await run_docker(
-                            self._migrate_guest_oauth,
-                            client,
-                            agent.id,
-                            guest_image,
-                            guest_state_volume,
-                            container_envs,
-                            limits,
+                        # Read before the doctor imports: afterwards the store holds every login.
+                        pending = await GUEST_CONFIG_LANE.run(
+                            partial(self._pending_oauth_providers, agent.id, models.primary, models.fallback)
                         )
-                        # A doctor that exits without importing archives nothing; the files must not meet the Gateway.
+                        if pending:
+                            await run_docker(
+                                self._migrate_guest_oauth,
+                                client,
+                                agent.id,
+                                guest_image,
+                                guest_state_volume,
+                                container_envs,
+                                limits,
+                            )
+                        # Files a doctor leaves, or that wait with no login to import, must not meet the Gateway.
                         await GUEST_CONFIG_LANE.run(partial(self._remove_oauth_handoff, agent_dir))
                         await assert_start_active(operation_id)
                 except (OSError, ValueError, HTTPError, HTTPException) as exc:
@@ -1076,7 +1081,14 @@ class AgentManager:
                 pids_limit=limits.pids_limit,
             )
         except Exception as exc:
-            logger.error("[OpenClaw] OAuth migration via doctor failed for guest {}: {}", agent_id, type(exc).__name__)
+            # The exit code only: the command and the captured output can hold the tokens.
+            exit_code = exc.return_code if isinstance(exc, DockerException) else None
+            logger.error(
+                "[OpenClaw] OAuth migration via doctor failed for guest {}: {} exit_code={}",
+                agent_id,
+                type(exc).__name__,
+                exit_code,
+            )
             # Whatever ended the CLI says nothing about the container: it may still be working on the state.
             _remove_oauth_doctor(client, agent_id)
             raise
@@ -1088,8 +1100,9 @@ class AgentManager:
         """Import the shared subscription logins into a stopped guest's state with the doctor.
 
         The doctor needs the state database to itself, so only a guest whose Gateway is stopped can import, and the
-        retired hand-off files exist only from here until the doctor returns. A state that needs nothing runs no
-        doctor. A failed doctor or a login still missing is logged and answers False: the guest still starts, without
+        retired hand-off files exist only from here until the doctor returns. It runs only for a selected subscription
+        login the state lacks: hand-off files left behind without one are stale, so they are deleted and no doctor
+        runs. A failed doctor or a login still missing is logged and answers False: the guest still starts, without
         the login, so its API-key models keep working. A doctor that cannot be proven gone raises
         ``GuestStartPreflightError`` instead, and a stopped start raises ``GuestStartStoppedError``; neither resumes the
         guest.
@@ -1097,10 +1110,10 @@ class AgentManager:
         agent_dir = self._agent_dir(agent.id)
         try:
             agent, limits, models = await self._load_guest_models(agent)
-            container_envs, pending, staged = await GUEST_CONFIG_LANE.run(
+            container_envs, pending = await GUEST_CONFIG_LANE.run(
                 partial(self._stage_oauth_import, agent, models, agent_dir)
             )
-            if not pending and not staged:
+            if not pending:
                 return True
             # A stop seen before Docker creates a container creates nothing.
             await assert_start_active(operation_id)
@@ -1127,17 +1140,16 @@ class AgentManager:
 
     def _stage_oauth_import(
         self, agent: AgentRecord, models: _GuestModels, agent_dir: Path
-    ) -> tuple[dict[str, str], frozenset[str], bool]:
+    ) -> tuple[dict[str, str], frozenset[str]]:
         """Write the hand-off files for the logins the state lacks.
 
-        Answers the doctor's environment, those logins, and whether any hand-off file exists once staging is done
-        (leftovers count: the doctor imports or archives them).
+        Answers the doctor's environment and those logins; there is nothing to import when none is missing.
         """
         container_envs, _ = guest_environment(agent, agent_dir, settings)
         container_envs[GATEWAY_AUTH_ENV] = ensure_gateway_token(agent_dir)
         pending = self._pending_oauth_providers(agent.id, models.primary, models.fallback)
         self._sync_guest_oauth(agent_dir, models.primary, models.fallback)
-        return container_envs, pending, self._handoff_files_exist(agent_dir)
+        return container_envs, pending
 
     @staticmethod
     def _handoff_files_exist(agent_dir: Path) -> bool:
