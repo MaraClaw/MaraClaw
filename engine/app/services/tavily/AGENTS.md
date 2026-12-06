@@ -2,7 +2,7 @@
 
 Engine-side Tavily key ring and HTTP proxy. Guest skills use this proxy; this package does not add function-calling tools.
 
-- `keys.py` - add/remove/list, cursor, quota cooldown. The env `TAVILY_API_KEY` is never written to the ring
+- `keys.py` - add/remove/list, cursor, quota cooldown. Secret (fingerprint) and label (`lower(label)`, index `ux_tavily_api_keys_label`) are each unique: `DuplicateTavilyKeyError` / `DuplicateTavilyKeyLabelError`, answered as 409 `tavily_key_already_stored` / `tavily_key_label_taken`. The env `TAVILY_API_KEY` is never written to the ring
 - `client.py` - forward to api.tavily.com with persistent, bounded key failover; threads `agent_id` into analytics
 - `http_client.py` - the Tavily-only shared `httpx.AsyncClient`: one per event loop, explicit limits, no redirects, a cookie jar that stores and replays nothing. `shutdown_tavily_client()` closes it from lifespan `stop()`. Never `async with` it, and never reuse `outbound_client()` or `llm/http_pool.py` (that one follows redirects)
 - `tokens.py` - guest proxy token (not a real Tavily secret)
