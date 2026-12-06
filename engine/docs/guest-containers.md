@@ -691,10 +691,21 @@ authoritative; retired managed values, such as the former embedding-backed `memo
 rather than merged back in.
 
 The generated `openclaw.json` also carries `models.providers` for the primary and fallback
-pool rows ([`resolve_guest_endpoints`](../app/services/guest_providers.py)), so a pool
-row's `base_url` reaches the guest. A subscription row (SuperGrok, ChatGPT) has no pool
-endpoint and contributes no entry of its own, but it can withhold the entry of the id it
-signs in to (below). The URL is trimmed, a trailing `/` is stripped and the provider is
+pool rows and for the company catalog ([`resolve_guest_endpoints`](../app/services/guest_providers.py)),
+so a pool row's `base_url` reaches the guest. The company catalog is every enabled API-key
+row of the agent's company that holds a stored key
+([`company_provider_catalog`](../app/services/enterprise_llm.py), read from the database at
+each config write and sorted by id; a row whose stored key cannot be read is skipped with a
+warning). Its keys go into `env.vars` as well, so every guest holds every enabled company
+model's key. A variable that an assigned row and a catalog row both supply keeps the
+assigned row's key and endpoint. The allowlist (`modelPolicy.allow`), the alias map
+(`agents.defaults.models`) and the `auth` block stay assigned-only. With a non-empty catalog
+`env.vars` is sorted by variable name (`MARACLAW_API_BASE` last), `models.providers` by
+provider id and each entry's `models[]` by model id, so the same rows give the same text
+whichever slots hold them; an empty catalog keeps the slot-ordered output. A subscription
+row (SuperGrok, ChatGPT) is never in the catalog and has no pool endpoint, so it
+contributes no entry of its own, but it can withhold the entry of the id it signs in to
+(below). The URL is trimmed, a trailing `/` is stripped and the provider is
 resolved through the registry aliases before the URL is compared with the registry's
 default URL for that provider. Per provider:
 
@@ -740,7 +751,10 @@ spelling of the provider id (`openai-response` and `openai_response` share
 `OPENAI_RESPONSE_API_KEY`), are left out and a warning names the provider id (never a
 key).
 `_guest_config_fingerprint` includes the effective endpoints with their key variable names,
-so two `write_guest_config` calls that differ only in `base_url` both write.
+so two `write_guest_config` calls that differ only in `base_url` both write. It also covers
+the key digest of every catalog row (in id order, so the order the rows were listed in does
+not matter) and the endpoints of the catalog rows, so adding, removing or rewriting a
+catalog row rewrites the file. Its prefix is `native-gateway-rpc-v4`.
 
 OAuth tokens and `baseUrl` (lab, mock provider with sentinel tokens on an `--internal`
 network with a sinkhole for the real hostnames, run on 2026.12.1 and 2026.11.13 with
@@ -792,6 +806,20 @@ sends OpenClaw's placeholder bearer until its next start, although the engine re
 config at its next write. The resolved key is not persisted under `agents/main/agent` (only
 `openclaw-agent.sqlite` files, no `models.json`, on 2026.12.1 and 2026.11.13); on disk it
 exists only under `env.vars` in `openclaw.json` and `openclaw.json.last-good`.
+
+With the company catalog, a switch of the company primary or fallback between providers
+the guest's config already holds changes only `agents.defaults.model`,
+`agents.defaults.modelPolicy.allow` and `agents.defaults.models`, which are hot-reload
+paths, so it needs no restart. A change that still reaches `env.vars` or the provider entry
+needs the gateway restart: a provider or key added after the guest started (a new enabled
+company model of a new provider, or a new key), a rotated key, and two same-provider rows
+with different keys or base URLs (one variable and one provider entry hold only the
+assigned row's, so a switch between them rewrites them). Where the in-place restart
+preflight fails (the lab, Docker Desktop for Mac) a pending `env.vars` change keeps the old
+configuration, and later hot changes stay unapplied until the container restarts. Every
+guest holds every enabled company model's key in `openclaw.json` and
+`openclaw.json.last-good`; the company transfer's credential scrub removes both files'
+keys. Subscription rows are OAuth profile files, not catalog rows, and are not covered.
 
 Proven live on 2026.12.1 against the mock provider: custom (keyed and keyless), deepseek,
 openai-response (keyed), and openai, xai, vllm and sglang (`baseUrl` only; openai and xai also
