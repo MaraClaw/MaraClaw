@@ -56,7 +56,13 @@ An organization request is a paid request. The public landing page collects the 
 - `amount_vnd = ceil(amount_usd x usd_vnd_rate / 1000) x 1000`, a whole number of thousands, through the same `round_up_vnd` helper (`app/services/capacity_pricing.py`) capacity orders use. `usd_vnd_rate` and the recipient (bank name, account number, branch name) are the genesis platform administrator's saved [payment settings](#payment-settings), the same row capacity orders read.
 - Example: a Max request at 25 000 VND per USD costs $249 and 6 225 000 VND monthly, or $2,490 and 62 250 000 VND annually.
 - `expires_at` is seven days after the quote. The plan snapshot stored with the request is the catalog entry at submission; the amount, rate, recipient and reference are exactly the quoted ones.
-- Only the first period is collected. Whether the visitor chose a month or a year, nothing renews or bills the organization fee again: there is no recurring base-fee billing in the engine. After approval, only extra accounts and agents are paid for, through [capacity orders](#buying-extra-accounts-and-agents).
+- Admission collects only the first period. A new applicant who explicitly accepts `base-renewal-v1` on the signed quote enrolls on approval. Without that acceptance the organization is not billed again for the base fee. Existing organizations are not back-billed. [Capacity orders](#buying-extra-accounts-and-agents) remain separate.
+
+### Paying an enrolled organization's renewal
+
+An active organization administrator, including a deputy, can read the company's invoices and transfer the VND amount shown to the recipient using the **reference on that invoice**. Changes to bank settings or prices cannot alter an issued invoice. Upload a PNG, JPEG, WebP or PDF receipt (10 MiB maximum); a genesis platform administrator compares it with the payment and approves or rejects that specific submission. Neither lane charges a bank account.
+
+The deadline is seven 24-hour days from the later of paid-through and invoice availability with its in-app notice. A timely first receipt holds suspension pending review. Its first rejection opens one seven-day correction window from the durable rejection notice; later receipts do not reset the clock. A billing block never prevents an active organization administrator from paying. Approval before an effective block extends from the previous paid-through date on the original Vietnam-local anniversary; approval after a block starts a new term at approval and clears only the billing block. It does not restart workloads. See the [ledger](organization-billing-ledger.md) and [HTTP contract](admin-apis.md#organization-base-fee-invoices). This is not authorization to enable production enforcement.
 
 ### Quote token
 

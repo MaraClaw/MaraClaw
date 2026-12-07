@@ -216,6 +216,19 @@ The bank details live in `system_settings` under `capacity_payment_settings`. Th
 
 Unless noted: both `org_admin` and `platform_admin` work. Platform may cross tenants (often via `tenant_id` query/body); org admin is limited to own `tenant_id`.
 
+### Organization base-fee invoices
+
+These are separate from admission and capacity orders. Both lanes require an active bearer session with the first-login password gate cleared. No payer request selects a company; the service rechecks the caller's current membership. A workload billing block does not revoke this access.
+
+| Lane / base path | Endpoints relative to base (all success responses 200) |
+|---|---|
+| Own-company org admins: `/api/organization-billing/invoices` | `GET` lists history; `GET /{invoice_id}` gets detail; `POST` or `GET /{invoice_id}/attempts/{attempt_id}/evidence` submits multipart field `file` or downloads it. |
+| Genesis platform reviewer only: `/api/admin/organization-billing/invoices` | `GET` lists pending receipts (including held); `GET /{tenant_id}/{invoice_id}` gets detail; `GET /{tenant_id}/{invoice_id}/attempts/{attempt_id}/evidence` downloads; `POST /{tenant_id}/{invoice_id}/attempts/{attempt_id}/decision` accepts JSON `{action: "approve" or "reject", note?: string or null}` (≤1,000 characters). |
+
+IDs are UUIDs. Both lists return `{items}` in ascending invoice UUID order. Pass `limit` (1–100, default 50) and `after` (exclusive invoice UUID); a short or empty page ends the walk. Each invoice includes the immutable quote, period and reference, payment time, latest attempt ID, deadline, held/overdue/blocked flags. Detail, upload and decision return `{invoice, attempts}` with submission and review metadata oldest first. Receipt bytes are available only by authorized download, never as a link or storage key.
+
+Generate a new attempt UUID for a new receipt; retry the same upload with the same UUID and bytes. Review must name the latest attempt. Replaying the exact decision does not extend the term twice. Domain errors have `detail: {code, message}`: 403 `forbidden` (reviewer); 404 `not_found` (wrong company, missing invoice/attempt or ineligible payer); 409 `conflict` (changed receipt/decision or stale attempt); 422 `invalid_input`; 413 `too_large`; 415 `unsupported_type`; 503 `unavailable`. Authentication, request validation and the pre-parser body limit retain their shared framework responses.
+
 ### B1. Tenants / company settings - `/api/tenants/*`
 
 **Router:** `app/api/tenants.py`
