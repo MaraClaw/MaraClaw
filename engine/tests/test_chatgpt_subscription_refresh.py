@@ -8,8 +8,12 @@ from tests.test_chatgpt_subscription import _REFRESHED, FakeChatGPTTransport, _m
 from app.config import get_settings
 from app.core.security import decrypt_data, encrypt_data
 from app.services import chatgpt_oauth, chatgpt_subscription as handoff
+from subscription_renewal_fakes import unreachable_redis
+
+__all__ = ["unreachable_redis"]
 
 
+@pytest.mark.usefixtures("unreachable_redis")
 async def test_refresh_preserves_refresh_token_when_response_omits_it(monkeypatch: pytest.MonkeyPatch) -> None:
     # Given an encrypted refresh token and a response without a replacement.
     key = get_settings().SECRET_KEY

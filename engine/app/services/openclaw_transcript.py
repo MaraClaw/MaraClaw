@@ -16,6 +16,7 @@ from typing import ClassVar, override
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, ValidationError
 
 from app.records.chat_attachment import ChatAttachment
+from app.services.openclaw_run_ids import engine_run_id
 
 PAGE_SIZE = 100
 MAX_EVENT_BYTES = 2 * 1024 * 1024
@@ -53,6 +54,7 @@ class _Envelope(BaseModel):
 class TranscriptReply:
     id: str
     run_id: str
+    """The engine message id when the reply belongs to an attempt of a native turn, else the guest's own run id."""
     text: str
     run_terminal: bool = False
 
@@ -230,7 +232,8 @@ def _decode(rows: list[tuple[str, int, str | None, bytes | None]]) -> tuple[Tran
             continue
         content = message.content
         text = content if isinstance(content, str) else "\n".join(part.text for part in content if part.type == "text")
-        reply = TranscriptReply(event.id, message.run.run_id, text, run_terminal=message.run.run_terminal)
+        run_id = engine_run_id(message.run.run_id)
+        reply = TranscriptReply(event.id, run_id, text, run_terminal=message.run.run_terminal)
         replies.append(TranscriptRow(str(physical), int(seq), reply))
     return tuple(replies)
 

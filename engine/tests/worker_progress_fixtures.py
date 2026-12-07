@@ -37,6 +37,7 @@ WORKER_BUDGETED_LOOPS: Final = frozenset(
         "agent_state_snapshot",
         "operational_log_retention",
         "capacity_renewal",
+        "subscription_renewal",
     }
 )
 # Worker loops the runtime never restarts: a restart cannot undo what their owners do at an exit (a cutover never

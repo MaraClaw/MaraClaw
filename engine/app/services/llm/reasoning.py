@@ -7,10 +7,12 @@ not expose). This module is the only place those translations live.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Literal
 
 from app.core.json_types import JsonObject, is_str_dict
 from app.services.llm.registry import normalize_provider
+from app.services.service_contracts import OpenClawModelCompat
 
 ReasoningEffort = Literal["none", "low", "medium", "high", "xhigh", "max", "ultra"]
 
@@ -82,6 +84,49 @@ def normalize_reasoning_effort(value: object) -> ReasoningEffort | None:
     return None
 
 
+def guest_thinking_level(effort: object) -> str | None:
+    """The OpenClaw thinking level for ``effort``, or None when it is unset / unknown.
+
+    OpenClaw names the same ladder and calls ``none`` ``off``. The effort is not clamped here: a guest clamps an
+    inherited default per run by the selected model's own provider profile.
+    """
+    normalized = normalize_reasoning_effort(effort)
+    if normalized is None:
+        return None
+    return "off" if normalized == "none" else normalized
+
+
+# What a guest needs on a model of these providers to send the whole effort ladder: a custom model otherwise offers
+# off to high only, and OpenClaw clamps a level it does not list. Written only where the provider's wire accepts it.
+_GUEST_COMPAT: dict[str, OpenClawModelCompat] = {
+    "deepseek": {"supportedReasoningEfforts": ["low", "medium", "high", "xhigh", "max"]},
+    "qwen": {"thinkingFormat": "qwen"},
+    "openai-response": {
+        "supportsReasoningEffort": True,
+        "supportedReasoningEfforts": ["none", "low", "medium", "high", "xhigh", "max"],
+        "reasoningEffortMap": {"off": "none"},
+    },
+}
+
+
+def guest_model_compat(provider: str) -> OpenClawModelCompat | None:
+    """The ``compat`` block of a guest model of ``provider`` whose row sets an effort, or None when it needs none."""
+    compat = _GUEST_COMPAT.get(normalize_provider(provider))
+    return deepcopy(compat) if compat is not None else None
+
+
+# Where OpenClaw sends the off signal only for a model that declares ``reasoning: true``: the providers with a compat
+# block above and openrouter, which takes the signal on any model but never gets a compat (OpenClaw keeps the
+# catalog's own only for a model that declares none). Anywhere else a declared ``none`` would make it send an effort
+# of ``none``, which the API rejects.
+_GUEST_OFF_NEEDS_REASONING = frozenset({*_GUEST_COMPAT, "openrouter"})
+
+
+def guest_off_needs_reasoning(provider: str) -> bool:
+    """Whether a guest model of ``provider`` whose row sets an effort, ``none`` included, must declare reasoning."""
+    return normalize_provider(provider) in _GUEST_OFF_NEEDS_REASONING
+
+
 def supported_reasoning_efforts(provider: str) -> tuple[str, ...]:
     """Efforts the admin UI should offer for ``provider``."""
     return _PROVIDER_EFFORTS.get(normalize_provider(provider), ())
@@ -125,7 +170,11 @@ def reasoning_effort_fields(provider: str, effort: object) -> JsonObject:
         if normalized == "none":
             return {"enable_thinking": False}
         return {"reasoning_effort": native, "enable_thinking": True}
-    # OpenAI chat, Azure, Grok, OpenRouter: top-level reasoning_effort.
+    if key == "openrouter":
+        # OpenRouter answers 400 when `reasoning_effort` and `reasoning.effort` both arrive; the nested object is its
+        # documented form and takes `none`.
+        return {"reasoning": {"effort": native}}
+    # OpenAI chat, Azure, Grok: top-level reasoning_effort.
     return {"reasoning_effort": native}
 
 

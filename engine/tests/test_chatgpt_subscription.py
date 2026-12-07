@@ -27,8 +27,9 @@ from app.services.chatgpt_oauth import (
     OPENAI_TOKEN_URL,
     set_chatgpt_oauth_transport,
 )
+from subscription_renewal_fakes import unreachable_redis
 
-__all__ = ["_ACCESS", "_REFRESHED", "FakeChatGPTTransport", "_model", "_user"]
+__all__ = ["_ACCESS", "_REFRESHED", "FakeChatGPTTransport", "_model", "_user", "unreachable_redis"]
 
 
 @pytest.fixture(autouse=True)
@@ -63,6 +64,7 @@ def _assert_no_secrets(payload: dict[str, Any]) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("unreachable_redis")
 async def test_refresh_updates_encrypted_access_without_returning_tokens(monkeypatch):
     transport = FakeChatGPTTransport()
     set_chatgpt_oauth_transport(transport)
@@ -115,19 +117,14 @@ async def test_activate_subscription_replaces_openai_api_key_default(monkeypatch
     tenant = SimpleNamespace(id=_TENANT, default_model_id=dummy_id, default_fallback_model_id=None)
     monkeypatch.setattr(pool.tenant_dao, "get", AsyncMock(return_value=tenant))
     monkeypatch.setattr(pool.llm_model_dao, "get", AsyncMock(return_value=dummy))
-    monkeypatch.setattr(pool.llm_model_dao, "list_for_tenant", AsyncMock(return_value=[dummy, created]))
     tenant_update = AsyncMock(return_value=tenant)
-    migrate = AsyncMock(return_value=2)
-    assign = AsyncMock(return_value=0)
+    mirror = AsyncMock(return_value=2)
     monkeypatch.setattr(pool.tenant_dao, "update", tenant_update)
-    monkeypatch.setattr(pool.agent_dao, "migrate_primary_model", migrate)
-    monkeypatch.setattr(pool.agent_dao, "assign_primary_where_null", assign)
+    monkeypatch.setattr(pool.agent_dao, "mirror_company_models", mirror)
     await pool.activate_pool_model_for_tenant(created)
     assert tenant_update.await_args is not None
-    assert migrate.await_args is not None
     assert tenant_update.await_args.kwargs["obj_in"]["default_model_id"] == created.id
-    assert migrate.await_args.kwargs["old_model_id"] == dummy_id
-    assert migrate.await_args.kwargs["new_model_id"] == created.id
+    mirror.assert_awaited_once_with(tenant_id=_TENANT, primary_model_id=created.id, fallback_model_id=None)
 
 
 @pytest.mark.asyncio
@@ -216,12 +213,14 @@ async def test_activate_chatgpt_leaves_grok_primary(monkeypatch):
     monkeypatch.setattr(pool.tenant_dao, "get", AsyncMock(return_value=tenant))
     monkeypatch.setattr(pool.llm_model_dao, "get", AsyncMock(return_value=grok))
     tenant_update = AsyncMock(return_value=tenant)
+    mirror = AsyncMock(return_value=0)
     monkeypatch.setattr(pool.tenant_dao, "update", tenant_update)
-    monkeypatch.setattr(pool.agent_dao, "assign_primary_where_null", AsyncMock(return_value=0))
+    monkeypatch.setattr(pool.agent_dao, "mirror_company_models", mirror)
     await pool.activate_pool_model_for_tenant(created)
     assert tenant_update.await_args is not None
     assert tenant_update.await_args.kwargs["obj_in"]["default_fallback_model_id"] == created.id
     assert tenant.default_model_id == grok_id
+    mirror.assert_awaited_once_with(tenant_id=_TENANT, primary_model_id=grok_id, fallback_model_id=created.id)
 
 
 @pytest.mark.asyncio

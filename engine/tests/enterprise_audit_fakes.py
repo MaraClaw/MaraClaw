@@ -133,12 +133,7 @@ def audit_db(monkeypatch: pytest.MonkeyPatch) -> AuditDatabase:
     async def references(model_id: UUID) -> list[str]:
         return []
 
-    for method in (
-        "migrate_primary_model",
-        "migrate_fallback_model",
-        "clear_other_slots_matching",
-    ):
-        monkeypatch.setattr(enterprise.agent_dao, method, agent_mutation)
+    monkeypatch.setattr(enterprise.agent_dao, "mirror_company_models", agent_mutation)
     monkeypatch.setattr(enterprise.agent_dao, "names_referencing_model", references)
     monkeypatch.setattr(session, "get_pool", lambda: database.pool)
     monkeypatch.setattr(DbConnection, "execute", execute)

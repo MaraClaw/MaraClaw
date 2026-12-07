@@ -15,7 +15,17 @@ import pytest
 from app.services.openclaw_guest_reads import GuestReadError, TurnRead
 from app.services.openclaw_recovered_inputs import MAX_RECOVERY_EVENTS, SuccessfulRecovery
 from app.services.openclaw_transcript import MAX_EVENT_BYTES
-from test_openclaw_interrupted_inputs import MARKER, OTHER_RUN, Event, Session, edited, open_guest, read, seed
+from test_openclaw_interrupted_inputs import (
+    MARKER,
+    OTHER_RUN,
+    Event,
+    Session,
+    as_attempt,
+    edited,
+    open_guest,
+    read,
+    seed,
+)
 
 R_STOPPED = Session(
     dump="L1/stop-none/dump-final",
@@ -740,6 +750,24 @@ def test_real_resumed_runs_read_as_their_lab_verdict(tmp_path: Path, session: Se
         db.close()
 
 
+@pytest.mark.parametrize("attempt", [2, 3])
+def test_the_resume_of_a_retried_attempt_is_a_recovery_of_its_message(tmp_path: Path, attempt: int) -> None:
+    db = open_guest(tmp_path)
+    try:
+        seed(db, as_attempt(R_STOPPED, 0, attempt))
+        assert read(tmp_path, R_STOPPED.turn()) == TurnRead(
+            SuccessfulRecovery(
+                R_STOPPED.message,
+                R_STOPPED.key,
+                "9d355be2-cd8c-4dac-bfcc-1f8355fd6164",
+                "33010f3d-ee3a-4484-988c-fc285c8e6b94",
+            ),
+            None,
+        )
+    finally:
+        db.close()
+
+
 def test_a_2026_11_13_resume_names_no_run_and_is_not_settled(tmp_path: Path) -> None:
     db = open_guest(tmp_path)
     try:
@@ -777,6 +805,7 @@ FOREIGN_REPLY = {"role": "assistant", "stopReason": "toolUse", "__openclaw": {"r
         pytest.param(
             lambda s: s.with_event(10, "message", "provenance", "runId", value=OTHER_RUN), id="resumes-another-run"
         ),
+        pytest.param(lambda s: as_attempt(s, 0, 4), id="resumes-an-unknown-attempt"),
         pytest.param(
             lambda s: s.with_event(10, "message", "provenance", "sourceTool", value="sessions_send"), id="not-a-restart"
         ),

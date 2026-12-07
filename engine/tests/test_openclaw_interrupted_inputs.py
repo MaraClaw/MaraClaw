@@ -222,6 +222,30 @@ def read(root: Path, turn: Turn) -> TurnRead:
     return read_turns(root, [turn])[turn.message_id]
 
 
+def as_attempt(session: Session, index: int, attempt: int) -> Session:
+    """``session`` as the guest wrote it when its turn ``index`` ran as ``attempt``: every run id of the turn carries it."""
+    run = session.messages[index]
+
+    def swap(text: str) -> str:
+        return text.replace(run, f"{run}:{attempt}")
+
+    return replace(
+        session,
+        entry=swap(session.entry),
+        events=tuple(replace(event, text=swap(event.text)) for event in session.events),
+        pending=tuple(
+            replace(
+                row,
+                input_id=swap(row.input_id),
+                idempotency_key=swap(row.idempotency_key),
+                run_id=swap(row.run_id),
+                message_json=swap(row.message_json),
+            )
+            for row in session.pending
+        ),
+    )
+
+
 K_STOPPED = Session(
     dump="L1b-A/graceful-stop/dump-final",
     key="agent:main:hook:maraclaw:eb2eecde-b53b-451a-acab-14f8fb9df67e",
@@ -699,6 +723,47 @@ def test_real_guest_shapes_read_as_their_lab_verdict(
         seed(db, session)
         assert (tmp_path / f"{AGENT_DB}-wal").stat().st_size > 0
         assert read(tmp_path, session.turn(index)) == TurnRead(None, expected)
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    ("session", "index", "expected"),
+    [
+        pytest.param(K_STOPPED, 0, Interruption.WHILE_RUNNING, id="killed-while-running"),
+        pytest.param(QUEUED_CANCELLED, 1, Interruption.BEFORE_START, id="cancelled-before-start"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("attempt", "settled"),
+    [
+        pytest.param(2, True, id="attempt-2"),
+        pytest.param(3, True, id="attempt-3"),
+        pytest.param(4, False, id="attempt-4"),
+    ],
+)
+def test_a_retried_attempt_is_read_as_its_message_and_no_other_attempt_is(
+    tmp_path: Path, session: Session, index: int, expected: Interruption, attempt: int, settled: bool
+) -> None:
+    # Given a guest that ran the turn as a retried attempt and was restarted for good.
+    db = open_guest(tmp_path)
+    try:
+        seed(db, as_attempt(session, index, attempt))
+        # When the engine reads the evidence of its message.
+        answer = read(tmp_path, session.turn(index))
+        another = read(tmp_path, Turn(session.key, uuid4()))
+        # Then an attempt the adapter makes settles the message, and another message stays unsettled.
+        assert answer == TurnRead(None, expected if settled else None)
+        assert another == TurnRead(None, None)
+    finally:
+        db.close()
+
+
+def test_a_retried_run_that_replied_is_not_interrupted(tmp_path: Path) -> None:
+    db = open_guest(tmp_path)
+    try:
+        seed(db, as_attempt(K_STOPPED, 0, 2).with_event(8, "message", "stopReason", value="stop"))
+        assert read(tmp_path, K_STOPPED.turn()) == TurnRead(None, None)
     finally:
         db.close()
 

@@ -3,8 +3,10 @@
 This describes the implemented engine policy, not live-host validation or a
 capacity recommendation. It never changes a running guest's limits (a stopped
 guest gets its current [limits](#guest-limits) when it resumes) and does not
-restart arbitrary idle or stopped agents; the one automatic start is a new agent's
-first, queued when its required setup succeeds. Runtime recovery uses durable
+restart arbitrary idle or stopped agents; the automatic starts are a new agent's
+first, queued when its required setup succeeds, and the one-time restart of an idle
+running guest that must import a shared Grok or ChatGPT login (see "A connect or
+assignment restarts idle guests once" below). Runtime recovery uses durable
 start intent and deletion cleanup; setup has separate worker-owned queues described
 below. Deployment admission is not documented here.
 
@@ -114,11 +116,133 @@ guest is never replaced by Start, and a Docker restart outside the engine does n
 this check. A legacy guest whose state mount masks skills still requires an explicit update.
 
 For OAuth subscription models (SuperGrok and ChatGPT), the engine hands off
-credentials for profiles not already in the guest's canonical store through
-the retired `auth-profiles.json` and `oauth.json` files. If either file exists
-at creation, a one-shot `openclaw doctor --fix --non-interactive` migrates the
-credentials before `openclaw gateway` starts. The canonical store in
-`state/openclaw.sqlite` is OpenClaw-owned; the engine never writes it.
+access tokens, never refresh tokens (`refresh` is empty in both files), for the
+profiles the guest's canonical store lacks or holds stale, through
+the retired `auth-profiles.json` and `oauth.json` files, and only while no gateway
+runs on that state directory: OpenClaw 2026.12.3 refuses the whole auth store
+(`AUTH_PROFILE_MIGRATION_REQUIRED`, every provider) when the files appear beside a
+running gateway, and `openclaw doctor --fix` cannot run beside one. So
+`write_guest_config` (claims, the company push, restore, transfer cleanup) never
+writes them; they exist only at creation and at a resume. If a selected
+subscription row holds a login the guest's store lacks or holds stale, a one-shot
+`openclaw doctor --fix --non-interactive` migrates the credentials before
+`openclaw gateway` starts at creation; files left over without such a login are deleted
+and no doctor runs. The canonical store in
+`state/openclaw.sqlite` is OpenClaw-owned; the engine never writes it, except that the
+company transfer's credential scrub deletes its `authProfiles.store` row and vacuums the file,
+and that a login import removes the stale profiles it is about to replace (below).
+
+**Login import at start.** When a stopped guest resumes (`guest_start.py`, inside
+aggregate admission and before `docker start`), the engine checks, without refreshing a
+token or calling Docker, whether a selected Grok or ChatGPT row holds a login that the
+guest's `authProfiles.store` lacks or holds stale, or whether hand-off files are left behind (an earlier
+engine wrote them to a running guest, whose Gateway then refused every turn). A stored
+login is stale when its access token differs from the row's (compared in constant time) or
+it still keeps a refresh token: guests hold access tokens only and the engine alone renews
+them. If one is pending the engine
+refreshes the rows' tokens and writes the files for the pending profiles only. The doctor runs
+only while a selected row holds a login the store lacks or holds stale: when none is pending, the
+leftover files are deleted and no doctor runs, so a leftover file is never imported as a login
+(OpenClaw refuses the files only while the canonical store holds no credentials, and a
+guest started without them is fine). The doctor never replaces a stored profile, so the
+engine first removes just the stale profiles from the `authProfiles.store` row of
+`state/openclaw.sqlite` (one write transaction with a short lock wait and a new
+`updated_at_ms`, no VACUUM; other profiles, keys and rows are untouched). It opens the
+database with the credential scrub's refusals of a symlinked database or sidecar and without
+trusting its schema; a store that cannot be edited (those refusals, a locked database, a store
+that is not a JSON object with a `profiles` object, one nested too deeply to parse) fails the
+import before the doctor runs and leaves the store untouched. A state database that has no
+`config_machine_state` table has nothing to edit: the import goes on to the doctor as for a state with no
+store row. Then it runs the one-shot
+doctor with the guest's own image (the image its creation tag names now, when that image
+id is gone because the tag was rebuilt; the engine trusts a tag to name one OpenClaw
+release), state mount, environment and limits, and
+checks the store by content: every pending provider must hold the staged access token and
+no refresh token. A doctor that fails (a Docker error, a
+timeout) is force-removed first; once nothing of that name is left, and also when it
+leaves a login missing or stale, the engine puts back the profiles it removed (never over
+one the doctor imported), removes both files, logs an error without secrets (the
+exception type and, for a Docker CLI failure, its exit code; never its command or output)
+and starts the guest anyway, with the login it had (without it when putting it back fails too,
+which is logged), so its API-key models keep working. Other
+failures fail the start attempt instead, which the reconciler retries: a busy Docker lane,
+a database error, a Docker error while the engine checks which image the doctor runs
+from, a busy config lane at the check before the import or at the cleanup after it, and
+a failed doctor that cannot be removed (next paragraph).
+`OPENCLAW_DOCKER_CLI_TIMEOUT_SECONDS` bounds the doctor (about 30 seconds on a fresh
+state); raise it when the doctor times out on a large state directory. A start whose
+operation was stopped before the doctor ran, or while it ran, removes the files again, puts
+back what it removed from the store and never starts the guest. A start that is cancelled
+while the stale profiles are being removed or while the doctor runs does the same before the
+cancellation propagates: the thread that removes the profiles records what it took out in a
+dict its caller owns, so a cancelled caller still knows it, and the restore and the removal of
+the files run shielded from the cancellation, so the previous login is back and no file is left
+even when the config lane has to be waited for.
+
+**The doctor container.** The doctor runs under the fixed name
+`maraclaw-oauth-doctor-<agent id>` with its own label key,
+`maraclaw.oauth-doctor.agent_id`, never `maraclaw.agent_id`: that label marks the agent's
+guest for the ownership check, the orphan sweep and the start reconciler. A CLI that ends
+early (a timeout, a lost daemon connection, a kill) stops only the local `docker run`, and
+the container would go on running `doctor --fix` on the state, so the engine force-removes
+any container of that name before each run and again after any failed run. A removal that
+fails fails the start with `runtime_failed` and no guest starts beside a doctor that may
+still be running. A doctor left by an engine process that died is removed by the next
+doctor run of that agent. Creation (`replace_container`) runs the same import (stale
+profiles out, doctor, check by content, restore on failure), only while a selected login is
+missing or stale, and removes any hand-off file once it returns or, without such a login,
+instead of running it. After a failed doctor (a Docker error or a timeout) the removed
+profiles are back and the creation goes on with the login the guest had, files removed, when
+the guest stored a login for every provider the import was to replace: an OpenClaw upgrade
+(`rehydrate=False`) of a guest that has its login keeps going, as it did before logins were
+replaced. When one of those providers had no stored login (an absent login) the failed doctor
+still fails the creation, with the profiles removed for the others back, and the files wait
+for the next start, which imports the login or deletes them. A doctor that cannot be proven
+gone, a stopped start, a cancellation and a restore that fails too (the gateway would start
+without the login the guest had) fail the creation in every case, after the restore. A
+creation whose import the check does not confirm is logged and goes on with the login the
+guest had.
+
+**A connect or assignment restarts idle guests once.** A running guest cannot import, so
+after a company model push (a subscription connect or assignment, or any other company
+model change) the engine restarts each running, idle guest of that company that needs an
+import (`openclaw_login_import.py`), one at a time. For each it takes the exclusive
+workspace lock, re-checks, asks Docker about the container the row points to (only a
+`running` or `restarting` one is restarted, so a crash-looping guest is still repaired),
+begins a start operation, stops only the container (the agent
+row keeps `running`; `stop_agent_guest` is not used, so personal WhatsApp and Zalo
+connections stay), releases the lock and runs the start at background priority; its resume
+performs the import, on the same container unless that start has to recreate the guest
+(a writable-layer quota block or a missing engine-managed key), which gives it a new
+container id. While the container is stopped a
+claim gets `guest_unavailable` and is released to `pending` with its backoff, and the
+pending start operation keeps the runtime-loss notice away. A busy guest (a turn, claim,
+upgrade or transfer cleanup holds it) is retried every 60 seconds for 15 minutes inside the
+same task, then left for the next company model push or its next start; the renewal
+loop's own waves (`wait_for_busy=False`) never wait: a busy guest counts as left busy at
+once, and the loop pushes the company again on its next pass. A guest whose
+import failed (its start did not settle, which the start reconciler retries, or the login
+is still stale after it) is not stopped again for the same login for 15 minutes, twice as
+long after each further failure up to 4 hours (in process, no setting): the hold is keyed by the selected providers with a digest of each
+access token, never logged, so a renewed token is tried at once. A company has one wave at
+a time in a process (a second one does nothing), and the guests of all companies share one
+restart at a time (a lock per event loop; the busy waits are outside it). The summary line
+counts the restarted, failed, skipped, errored, held-back and left-busy guests. A guest
+that an error leaves with its old login (an expected fault that is not a busy guest, an
+unexpected exception, or a container Docker cannot be asked about) is logged and counted
+as errored, not skipped, because no start is coming to import its login and the wave is
+not settled; the guests after it are still restarted; once the engine began to shut down
+no further guest is stopped, because a
+start that yields leaves its guest stopped until the next process resumes it. A restart ends
+whatever the guest ran on its own, such as cron jobs and sub-agent runs. Stopped,
+setup-pending, expired and ineligible agents are not restarted: a stopped guest imports at
+its next start. Neither is an agent whose row says `running` but whose container is
+missing, `exited` or `created`: a start would create the missing container or bring up
+the stopped one, which nobody asked for, so it too imports at its next start. A wave
+restarts the guests of a company one at a time, a minute or more each, so a company of
+N guests needs N minutes or more. This is the one admin-triggered exception to "the
+engine does not restart arbitrary idle
+agents".
 
 ### Guest Image Before Admission
 
@@ -691,40 +815,121 @@ authoritative; retired managed values, such as the former embedding-backed `memo
 rather than merged back in.
 
 The generated `openclaw.json` also carries `models.providers` for the primary and fallback
-pool rows ([`resolve_guest_endpoints`](../app/services/guest_providers.py)), so a pool
-row's `base_url` reaches the guest. A subscription row (SuperGrok, ChatGPT) has no pool
-endpoint and contributes no entry of its own, but it can withhold the entry of the id it
-signs in to (below). The URL is trimmed, a trailing `/` is stripped and the provider is
+pool rows and for the company catalog ([`resolve_guest_endpoints`](../app/services/guest_providers.py)),
+so a pool row's `base_url` reaches the guest. The company catalog is every enabled API-key
+row of the agent's company that holds a stored key
+([`company_provider_catalog`](../app/services/enterprise_llm.py), read from the database at
+each config write and sorted by id; a row whose stored key cannot be read is skipped with a
+warning). Its keys go into `env.vars` as well, so every guest holds every enabled company
+model's key. The catalog only adds: the assigned rows (primary and fallback) get exactly what
+they get without a catalog, a variable that an assigned row maps to (whatever that row's key
+state) never takes a catalog key, and the entry of an assigned row's provider is resolved from
+the assigned rows alone and then also lists the models of the catalog rows on the same
+provider id and effective endpoint (a catalog row of that variable on another endpoint is
+ignored: no key, no entry, no warning). A variable that no assigned row uses comes from the
+catalog rows alone: the first keyed row in id order supplies the key and owns the entry, and
+the others are ignored without a warning, because a conflict warning only ever names assigned
+rows. A provider the guest signs in to (a selected subscription row) or stores an OAuth
+profile for (`openai:default`, `xai:default`) is left out of the catalog entirely: no key and no
+entry of it. The allowlist (`modelPolicy.allow`), the alias map
+(`agents.defaults.models`) and the `auth` block stay assigned-only. The reasoning effort of
+every assigned row, API-key or subscription alike, is written to its alias entry as
+OpenClaw's default thinking level, beside the entry's `cacheRetention`: `params.thinking`
+from `guest_thinking_level`, where `none` is `off` and an unset effort writes no key. The
+guest clamps an unsupported inherited level per run instead of failing, so an effort edit
+reaches every guest through the company push. When the primary and the fallback resolve to
+one model ref, the primary row owns that ref's alias label and its thinking level. With a
+non-empty catalog
+`env.vars` is sorted by variable name (`MARACLAW_API_BASE` last), `models.providers` by
+provider id and each entry's `models[]` by model id, so the same rows give the same text
+whichever slots hold them; an empty catalog keeps the slot-ordered output. A subscription
+row (SuperGrok, ChatGPT) is never in the catalog and has no pool endpoint, so it
+contributes no entry of its own, but it can withhold the entry of the id it signs in to
+(below). The URL is trimmed, a trailing `/` is stripped and the provider is
 resolved through the registry aliases before the URL is compared with the registry's
-default URL for that provider. Per provider:
+default URL for that provider. Per provider
+([`_POLICIES`](../app/services/guest_providers.py); `compat` comes from
+`llm/reasoning.guest_model_compat` and is written on a model whose row sets any effort,
+`none` included; `reasoning: true` follows `llm/reasoning.guest_off_needs_reasoning`, below):
 
-- No entry for anthropic, gemini, ollama, azure and minimax: their OpenClaw plugin speaks
-  another wire protocol than the engine's client, needs a URL shape the row does not carry
-  or authenticates differently, so their `base_url` never reaches the guest.
-- A bundled OpenAI-compatible id (openai, xai, openrouter, vllm, sglang) gets
-  `{"baseUrl": ...}` only, and only when the row's URL differs from the default. A row at
-  the default URL, which is what the admin form prefills, leaves the config byte-identical
-  to before. The id keeps its image's API path (lab, mock provider, model `gpt-6.2-sol`:
-  `/v1/responses` on 2026.12.1, `/v1/chat/completions` on 2026.11.13). While a selected
-  ChatGPT (openai) or Grok (xai) subscription row signs in to the id, and while the guest's
-  state still stores that id's OAuth profile (`openai:default`, `xai:default` in
-  `authProfiles.store`, which survives deselecting the row), the generated config withholds
-  that id's `baseUrl` entry: a keyed row of that id on another URL gets no entry and its key
-  goes to the default endpoint, as before the row's `base_url` was sent. A warning names the
-  provider id. The engine only reads that entry and never writes or deletes it (the credential
-  cleanup of a company transfer deletes `auth-profiles.json`, `credentials/oauth.json` and the
-  agent database's `auth_profile_store` rows, and does not open `state/openclaw.sqlite`), so
-  the entry stays withheld for that guest until the profile leaves its state some other way.
-  The reason: OpenClaw sends an OAuth token to the overridden endpoint of its own provider
-  (OAuth tokens and `baseUrl`, below).
+| Provider | Guest id | Entry | `models[]` | `compat` |
+|---|---|---|---|---|
+| openai, openrouter, anthropic | same | `baseUrl` only when the URL differs from the default | rows that declare something (below) | none |
+| gemini | `google` | never a `baseUrl` | rows that declare something | none |
+| grok, xai | `xai` | `baseUrl` only when the URL differs from the default | never | none |
+| deepseek | same | full: URL (the registry default when empty), `api`, `apiKey` | every row | `supportedReasoningEfforts` low to max |
+| qwen | same | full | every row | `thinkingFormat: "qwen"` |
+| openai-response | same | full, `openai-responses` | every row | `supportsReasoningEffort`, `supportedReasoningEfforts` none to max, `reasoningEffortMap` off to none |
+| kimi, zhipu, baidu | same | full | every row | none |
+| custom | same | full, plus `auth: "none"` when no key is referenced | every row | none |
+| vllm, sglang | same | full at any URL, the default included | every row | none |
+| ollama | same | full, `api: "ollama"`, the URL without a trailing `/v1` | every row | none |
+| azure | same | full, `openai-responses`, only when the URL ends in `/openai/v1` | every row | none |
+| minimax | same | none | never | none |
+
+An anthropic URL ending in `/v1/messages` loses that suffix before it is compared with the
+default and before it is written, as the engine's own client strips it too, so the full
+endpoint of the default host is no move at all; a trailing `/v1` stays, which the guest's
+anthropic transport accepts.
+
+A model holds only what its row sets: `input: ["text", "image"]` when the row supports
+vision, `maxTokens` when `max_output_tokens` is positive and `reasoning: true` when the
+effort is set and not `none`, or when any effort, `none` included, is set on a provider whose
+off signal needs it (deepseek, qwen, openai-response, and openrouter once the model is declared
+for something else): a declared model replaces the plugin's own reasoning flag, and OpenClaw
+sends an off signal only for a model that declares reasoning. On openai, anthropic and gemini
+a `none` declares nothing, because a reasoning declaration there makes OpenClaw send an effort
+of `none`, which the API rejects. A full entry lists every row as `{id, name, ...}`; a bundled
+entry (openai, openrouter, anthropic, gemini) lists only the rows that declare one of those
+three, so an effort of `none` alone leaves it without an entry. Rows of one model name merge:
+vision on any row, the largest positive max output, an effort on any row.
+
+- Bundled ids (openai, openrouter, anthropic, xai, gemini) keep their plugin's protocol,
+  catalog and key handling. A row at the default URL, which is what the admin form prefills,
+  and without a declaration leaves the config byte-identical to before, except that a gemini
+  row's refs are `google/<model>`: the guest has no plugin called `gemini`, so `gemini/<model>`
+  was an unknown model. The key variable stays `GEMINI_API_KEY`, which the google plugin reads.
+  A declaration on an id the plugin already knows merges field by field over its catalog
+  entry (lab, openai). xai never gets `models`: an explicit xai model replaces the plugin's own
+  and turns its reasoning off unless it says `reasoning: true`. The id keeps its image's API
+  path (lab, mock provider, model `gpt-6.2-sol`: `/v1/responses` on 2026.12.1,
+  `/v1/chat/completions` on 2026.11.13).
+- While a selected ChatGPT (openai) or Grok (xai) subscription row signs in to the id, and
+  while the guest's state still stores that id's OAuth profile (`openai:default`,
+  `xai:default` in `authProfiles.store`, which survives deselecting the row), the generated
+  config withholds that id's whole entry, its `baseUrl` and its declared `models` alike: a
+  keyed row of that id on another URL gets no entry and its key goes to the default endpoint,
+  as before the row's `base_url` was sent. A warning names the provider id. The engine only
+  reads that profile and never writes it, except that the credential cleanup of a company
+  transfer deletes the source company's login: the `authProfiles.store` row of
+  `state/openclaw.sqlite`, `auth-profiles.json` and `credentials/oauth.json` with their
+  `.migrated-*` archives, the pre-migration copy of the state database and the agent
+  database's `auth_profile_store` rows. After a transfer the entry is withheld again only while
+  the destination company's own selected subscription row signs in to that id (or after its
+  login import). The reason: OpenClaw sends an OAuth token to the overridden endpoint of its
+  own provider (OAuth tokens and `baseUrl`, below). The row's effort still reaches the guest
+  as `params.thinking`.
+- vllm and sglang always get a full entry, even at the default URL: a `baseUrl`-only entry
+  makes OpenClaw skip model discovery and loses the row's vision, effort and max tokens.
+  ollama gets the URL without a trailing `/v1` and `api: "ollama"`, because the guest talks
+  Ollama's native `/api/chat` (a `/v1` URL selects the legacy mode). OpenClaw registers all
+  three only while their key variable is set, so a keyless row gets a placeholder as that
+  variable's value (`vllm-local`, `sglang-local`, `ollama-local`).
+- azure gets its entry only when the row's URL ends in `/openai/v1` and the model name is the
+  deployment name; any other URL shape would post to the wrong route, so the row gets none.
 - Every other provider (deepseek, qwen, zhipu, baidu, kimi, custom, openai-response) gets a
   full entry: the row's URL (the registry default when the row has none), an explicit `api`
   (`openai-completions`, `openai-responses` for openai-response), `models[]` from the rows
   of that provider and `apiKey: "${ENV}"`.
+- minimax gets nothing: the bundled plugin ignores the row's URL and vision flag (a known
+  gap).
 
 The `apiKey` reference is written only when the row has a key, the variable is in
 `env.vars` and its name matches `[A-Z][A-Z0-9_]*`. A keyless row gets an entry without
-`apiKey` (lab: it loads and runs a turn), and so does a provider string such as `z.ai`.
+`apiKey` (lab: it loads and runs a turn), and so does a provider string such as `z.ai`. A
+keyless custom entry gets `auth: "none"` instead, which a keyless non-loopback host needs. A
+keyless vllm, sglang or ollama row supplies its variable with the placeholder, so the entry
+references it; a keyed row of the variable always beats the placeholder.
 The variable is `guest_provider_env_key`: the provider id in upper case plus `_API_KEY` with
 `-` replaced by `_`, and `XAI_API_KEY` for `grok`, `xai`, `x-ai` and `x_ai`. Among the
 registry providers only `grok` and `openai-response` (`OPENAI_RESPONSE_API_KEY`) differ
@@ -740,7 +945,55 @@ spelling of the provider id (`openai-response` and `openai_response` share
 `OPENAI_RESPONSE_API_KEY`), are left out and a warning names the provider id (never a
 key).
 `_guest_config_fingerprint` includes the effective endpoints with their key variable names,
-so two `write_guest_config` calls that differ only in `base_url` both write.
+so two `write_guest_config` calls that differ only in `base_url` both write. It also covers
+the key digest of every catalog row the config uses (in id order, so the order the rows were
+listed in does not matter; a row of a provider the guest signs in to or stores a profile for
+is out of the digest as it is out of the file) and the endpoints resolved with those rows, so
+adding, removing or rewriting such a row rewrites the file. The token of each assigned row
+also carries the thinking level its alias entry gets (the primary's when both slots share a
+ref), so an effort edit rewrites the file; the declared models and `compat` blocks are in
+the endpoints, and a catalog-only row has no alias entry and no token. Its prefix is
+`native-gateway-rpc-v4`.
+
+What the guest does with `params.thinking` (OpenClaw 2026.12.3 guest). The engine writes the
+row's level unclamped and the guest clamps a level the model's profile lacks, per run and
+without an error: to the highest listed level below it, else to the lowest level above `off`.
+
+- openrouter: `off` sends `reasoning.enabled: false` on a model that is not declared or
+  declares `reasoning: true`. On the on/off nemotron VL model the default and `high` sent
+  `reasoning.enabled: true`; levels low to max were not captured live. A declared model
+  without `reasoning` is a non-reasoning model for OpenClaw and sends nothing for `off`, which
+  is why the engine declares `reasoning: true` on a declared openrouter model whose row sets an
+  effort.
+- openai (gpt-6 ids): minimal (as low), low, medium, high, xhigh and max, `ultra` as `max`;
+  `off` is clamped to low, so a bundled openai id cannot be switched off; unset is medium.
+- anthropic: opus-5-5 and fable-5 offer low to max with no `off` (`off` and minimal become
+  low; thinking is always adaptive); sonnet-5-5 and haiku-5-5 offer `off` to max (`off`
+  thinks between tools). A non-claude id with a declared `reasoning: true` collapses to an
+  on/off budget (`off` disables it). A claude id keeps image input whatever the row says,
+  and a non-claude id needs an entry or it takes the wrong protocol.
+- gemini (google plugin): off, minimal (as low), low, medium, adaptive and high; Gemini 3
+  cannot be switched off (`off` becomes thinking level low); xhigh and max become high.
+- xai: frontier ids from 4.6 offer low to xhigh with no `off` (`none` becomes low, max
+  becomes xhigh); grok-4.5 offers low to high; grok-4.3 offers `off` and minimal to high;
+  grok-3-mini, 4.20 and build take no effort.
+- deepseek (ids deepseek-flash, deepseek-v4-flash, deepseek-v4-pro): `off` disables
+  thinking, minimal to high send `reasoning_effort: high` with thinking enabled, xhigh and
+  max send `max` (offered only through the compat list). Three wire states: off, high, max.
+- qwen: without compat only `reasoning_effort` goes out; with `thinkingFormat: "qwen"` the
+  level is a binary `enable_thinking`, and `none` goes out as `enable_thinking: false` on a
+  model that declares `reasoning: true` (a `none` without it sends nothing).
+- openai-response and azure (`openai-responses`): `reasoning: true` alone offers low to high,
+  `off` omits the field and xhigh and max become high; with the openai-response compat on a
+  model that declares `reasoning: true`, `off` goes out as `reasoning: {"effort": "none"}` and
+  xhigh passes (the compat without `reasoning: true` omits the field).
+- vllm, sglang and custom: `reasoning: true` sends `reasoning_effort`, `off` is omitted and
+  xhigh and max become high. ollama sends the native `think`: `off` is false, low, medium and
+  high as such, xhigh and max become high.
+- kimi: K3 always reasons and documents only low, high and max (medium as high would need a
+  `thinkingLevelMap`, which the engine never writes). zhipu: on the real zai host an effort
+  is a no-op except `off`, which disables thinking. baidu: not known whether an effort
+  reaches Qianfan. minimax: M3 offers `off` and adaptive only, and gets no entry.
 
 OAuth tokens and `baseUrl` (lab, mock provider with sentinel tokens on an `--internal`
 network with a sinkhole for the real hostnames, run on 2026.12.1 and 2026.11.13 with
@@ -791,7 +1044,36 @@ still used the old key, so a rotated key needs a guest restart. The same holds f
 sends OpenClaw's placeholder bearer until its next start, although the engine rewrites the
 config at its next write. The resolved key is not persisted under `agents/main/agent` (only
 `openclaw-agent.sqlite` files, no `models.json`, on 2026.12.1 and 2026.11.13); on disk it
-exists only under `env.vars` in `openclaw.json` and `openclaw.json.last-good`.
+exists only under `env.vars` in `openclaw.json` and in the copies OpenClaw keeps beside it
+(`openclaw.json.last-good`, `openclaw.json.bak`, `.bak.1`, `.bak.2`; the transfer scrub removes
+every `openclaw.json.*` sibling).
+
+With the company catalog, a switch of the company primary or fallback between providers
+the guest's config already holds changes only `agents.defaults.model`,
+`agents.defaults.modelPolicy.allow` and `agents.defaults.models`, which are hot-reload
+paths, so it needs no restart; `models.providers.<id>.baseUrl` and
+`models.providers.<id>.models` are hot-reload paths too (lab, 2026.12.3: every observed
+`models.providers` change was applied with `config hot reload applied`). Only a change to
+`env.vars`, a key added, rotated or removed, is restart-class: the Gateway logs
+`config change requires gateway restart (env.vars.<NAME>)`. That covers a provider or
+key added after the guest started (a new enabled company model of a new provider, or a
+new key), a rotated key, and a switch between two same-provider rows with different keys
+(one variable holds only the assigned row's key). Where the in-place restart preflight
+fails (the lab, Docker Desktop for Mac: `gateway restart preparation failed`) the Gateway
+drops the whole write, the model changes in it included, and keeps its previous
+configuration; a write that removed a key and changed the primary was dropped the same
+way. The next write that touches only hot-reload paths is applied and carries the pending
+key and provider entry with it (lab: a model switch after a new key was added reached the
+new provider with that key, no restart). A turn is refused (`Model override "<ref>" is not
+allowed ... agents.defaults.modelPolicy.allow`) only when one write carries both an
+`env.vars` change and the allowlist or primary change, for example a claim-time write
+after a push that was deferred while the guest was busy. The engine retries such a turn
+("A turn refused by the model allowlist" in
+[shared-openclaw-runtime.md](shared-openclaw-runtime.md)); a later hot write or a guest
+restart clears the refusal. Every guest holds every enabled company model's key in
+`openclaw.json` and the copies OpenClaw keeps beside it; the company transfer's credential
+scrub removes them. Subscription rows are not catalog rows (their logins live in the
+guest's OpenClaw auth store, not in `env.vars`), but the scrub removes those logins too.
 
 Proven live on 2026.12.1 against the mock provider: custom (keyed and keyless), deepseek,
 openai-response (keyed), and openai, xai, vllm and sglang (`baseUrl` only; openai and xai also
@@ -799,6 +1081,34 @@ on 2026.11.13: the keyed-only control sent the row's key to the mock). Not prove
 openrouter with `baseUrl` only, and qwen, zhipu, baidu and kimi (the same entry shape as
 deepseek). A keyless vllm row (no `VLLM_API_KEY`) does not run in the bundled vllm provider
 (turn error, no request); the entry is not the cause.
+
+Proven and not proven for the effort and declaration policy above. Live, with a real free
+OpenRouter vision model on a 2026.12.3 guest: `params.thinking` reached the wire (`off` as
+`reasoning.enabled: false`, the default and `high` as `true`), and an `openrouter` entry with
+`models: [{id, name, input: ["text", "image"], reasoning: true, maxTokens}]` beside its
+`baseUrl` applied the max tokens and the image input. On the real OpenRouter catalog route
+(nvidia/nemotron-3.5-super-vl:free, thinking `off`) a declared model without `reasoning` spent
+190 of 204 output tokens on reasoning, with `reasoning: true` 0 and with no entry 0; with the
+engine's declaration a turn at `high` spent 136 of 155 output tokens on reasoning and a turn at
+`none` 0 on both of its requests. Through a capture proxy on a custom base URL `high` sent
+`reasoning: {"enabled": true}`, `max_completion_tokens: 2048` and an image part, and `none` sent
+`reasoning: {"enabled": false}`; an offline mock capture of the same row sent no reasoning field
+and logged a failed catalog fetch. Everything else was validated
+offline only (`openclaw config validate`, `models list` and request captures from a mock
+server for most providers), never against the real provider. The `none` captures on a
+2026.12.3 guest: qwen sent no `enable_thinking` without `reasoning: true` and `false` with
+it; openai-response sent no `reasoning` field without it and `{"effort": "none"}` with it;
+deepseek sent `thinking: {"type": "disabled"}` either way. Open points: whether an Azure
+deployment accepts the `compat` `none` and xhigh levels; a gemini row on a non-default URL
+(the google plugin gets no `baseUrl`, so the guest sends the row's key to Google's own
+endpoint: a key meant for a gateway goes to Google); minimax (URL and vision ignored); the
+levels of kimi, zhipu and baidu (documented, not sent); `max` in the openai-response compat
+list (the audit validated none to xhigh); an effort-only declaration on an OpenRouter model id
+the plugin resolves dynamically, which writes an entry without `input`; and an
+openai-response, qwen or deepseek row saved with effort `none` on a model that does not
+support reasoning (the guest now sends the explicit off signal, `reasoning: {"effort": "none"}`,
+`enable_thinking: false` or `thinking: {"type": "disabled"}`, which such a model may reject;
+the engine's own client sends the same fields).
 
 Generated keys pin three OpenClaw 2026.12.1 defaults. `tools.codeMode` is `false` because Code Mode defaults to
 `auto` for models whose catalog entry prefers it and ignores `tools.toolSearch.exclude`, which would hide

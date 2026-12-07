@@ -21,6 +21,8 @@ from tests.burst_dispatch_fixtures import (
 from tests.personal_burst_fixtures import age_batch, only_batch, scalar, submit
 
 from app.dao.agent_dao import agent_dao
+from app.dao.gateway_message_dao import gateway_message_dao
+from app.db.session import connection_ctx
 from app.records.openclaw_dispatch import SharedDispatchRequest
 from app.services import openclaw_routing
 from app.services.agent_manager import guest_model_ref
@@ -122,6 +124,32 @@ async def test_claimed_membership_and_model_are_stable_while_new_originals_wait(
     assert await scalar(lane.linked, "SELECT count(*) FROM personal_burst_batches") == 2
     assert (await claim(lane)).blocked == "active"
     assert lane.guest.written == [guest_model_ref(model_named("opus"))]
+
+
+async def test_a_released_batch_is_rerouted_when_its_model_is_no_longer_assigned_and_keeps_its_body(
+    lane: Lane,
+) -> None:
+    # Given a claimed batch released back to pending after the company switched its primary model.
+    gateway_id = await due_batch(lane, "one", "two")
+    first = (await claim(lane)).message
+    assert first is not None
+    async with connection_ctx():
+        assert await gateway_message_dao.release_delivery(first) is not None
+    switched = model_named("sonnet")
+    lane.guest.bundle.primary = switched
+    # When the released head is claimed again.
+    again = (await claim(lane)).message
+    # Then it runs its frozen body on the fresh route, which the row records and the guest configuration follows.
+    assert again is not None
+    assert again.id == gateway_id
+    assert (again.status, again.content, again.guest_model_ref) == (
+        "delivered",
+        "one\n\ntwo",
+        guest_model_ref(switched),
+    )
+    assert (await gateway(lane, gateway_id)).guest_model_ref == guest_model_ref(switched)
+    assert await batch_state(lane, gateway_id) == "claimed"
+    assert lane.guest.written == [guest_model_ref(model_named("opus")), guest_model_ref(switched)]
 
 
 async def test_first_report_completes_the_batch_and_the_next_turn_runs_on_its_own_model(lane: Lane) -> None:

@@ -7,6 +7,7 @@ from tests.burst_dispatch_fixtures import (
     Lane,
     channel_db,
     claim,
+    gateway,
     lane,
     legacy_row,
     linked,
@@ -113,12 +114,14 @@ async def _join_wakes() -> None:
 async def test_model_unavailable_blocks_the_canonical_lane_without_a_retry_storm(
     lane: Lane, wakes: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Given a canonical lane whose head is pinned to a model the pool no longer has, and a routable turn behind it.
+    # Given a canonical lane whose head is pinned to a model the pool no longer has, the company having no usable
+    # model left to route it to, and a turn behind it.
     head = await legacy_row(lane, "pinned", model_ref=guest_model_ref(model_named("retired")))
     behind = await legacy_row(lane, "routable", model_ref=guest_model_ref(lane.guest.bundle.primary))
     agent = await agent_dao.get(lane.agent_id)
     assert agent is not None
     attempts: list[tuple[SharedBlock | None, SharedDispatchRequest]] = []
+    lane.guest.bundle.primary = None
     clock = Clock()
     pacing = ReleaseBackoff(clock)
 
@@ -151,3 +154,25 @@ async def test_model_unavailable_blocks_the_canonical_lane_without_a_retry_storm
             {"agent": lane.agent_id},
         )
     assert [(row["id"], row["status"]) for row in statuses] == [(head, "pending"), (behind, "pending")]
+
+
+async def test_a_head_pinned_to_an_unassigned_model_is_routed_like_a_fresh_turn(lane: Lane) -> None:
+    # Given a canonical lane whose head is pinned to the retired primary, the fallback now the only assigned model,
+    # and a turn behind the head.
+    fallback = model_named("haiku")
+    fallback_ref = guest_model_ref(fallback)
+    head = await legacy_row(lane, "pinned", model_ref=guest_model_ref(lane.guest.bundle.primary))
+    behind = await legacy_row(lane, "waiting", model_ref=fallback_ref)
+    lane.guest.bundle.primary, lane.guest.bundle.fallback = None, fallback
+    # When the lane is claimed.
+    claimed = (await claim(lane)).message
+    # Then the head is delivered on the fresh route, the row and the guest configuration both carry it,
+    assert claimed is not None
+    assert claimed.id == head
+    selection = ("delivered", "fallback", fallback_ref, "primary_unavailable")
+    assert (claimed.status, claimed.selected_slot, claimed.guest_model_ref, claimed.routing_reason) == selection
+    stored = await gateway(lane, head)
+    assert (stored.status, stored.selected_slot, stored.guest_model_ref, stored.routing_reason) == selection
+    assert lane.guest.written == [fallback_ref]
+    # and the turn behind it keeps waiting.
+    assert (await gateway(lane, behind)).status == "pending"

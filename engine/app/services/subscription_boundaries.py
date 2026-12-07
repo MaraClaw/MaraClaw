@@ -11,6 +11,21 @@ from app.records.user import UserRecord
 from app.services.enterprise_llm import assert_can_manage_model, assert_llm_pool_admin
 
 
+class SubscriptionRefreshError(HTTPException):
+    """A refresh the stored login or the identity provider refused (409); ``terminal`` says retrying cannot fix it.
+
+    Terminal: the provider reports the grant invalid, revoked or expired, or the row has no refresh token, so only a
+    new sign-in helps. Any other failure of the refresh (the "Model changed" 409 included) is not an instance of
+    this class or has ``terminal`` false: it may succeed on the next attempt.
+    """
+
+    terminal: bool
+
+    def __init__(self, detail: str, *, terminal: bool) -> None:
+        super().__init__(status_code=409, detail=detail)
+        self.terminal = terminal
+
+
 async def fresh_subscription_actor(user: UserRecord) -> UserRecord:
     db = get_connection()
     if db is None:

@@ -4,7 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Literal
-from unittest.mock import ANY, AsyncMock
+from unittest.mock import ANY, AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -337,3 +337,129 @@ async def test_unclaimed_wake_emits_no_timeline(
     monkeypatch.setattr(rpc, "execute_gateway_turn", AsyncMock())
     await queue.run()
     assert timing_lines == []
+
+
+ALLOWLIST_REFUSAL = 'Model override "custom/qa" is not allowed for agent "main" by agents.defaults.modelPolicy.allow'
+
+
+def allowlist_refusal(queue: NativeQueue) -> rpc.TerminalOutcome:
+    message_id = str(queue.row.id)
+    gateway = rpc.GatewayAnswer(status="error", error_code="UNAVAILABLE", error_message=ALLOWLIST_REFUSAL)
+    return rpc.TerminalOutcome(message_id, message_id, "error", "", None, gateway=gateway)
+
+
+@pytest.fixture
+def sleeps(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    waited = AsyncMock()
+    monkeypatch.setattr(routing.anyio, "sleep", waited)
+    return waited
+
+
+async def test_a_turn_the_guest_allowlist_refused_runs_again_in_the_same_claim(
+    queue: NativeQueue, monkeypatch: pytest.MonkeyPatch, sleeps: AsyncMock
+) -> None:
+    message_id = str(queue.row.id)
+    execute = AsyncMock(
+        side_effect=[allowlist_refusal(queue), rpc.TerminalOutcome(message_id, message_id, "ok", "answer", None)]
+    )
+    settle = AsyncMock(return_value=None)
+    monkeypatch.setattr(rpc, "execute_gateway_turn", execute)
+    monkeypatch.setattr(delivery, "settle_native_report", settle)
+    await queue.run()
+    assert [call.kwargs.get("attempt", 1) for call in execute.await_args_list] == [1, 2]
+    assert [call.args[1] for call in execute.await_args_list] == queue.claims * 2
+    assert [call.args[0] for call in sleeps.await_args_list] == [2.0]
+    assert queue.releases == []
+    assert queue.row.status == "delivered"
+    settle.assert_awaited_once()
+    assert settle.await_args is not None
+    assert settle.await_args.args[2] == "answer"
+
+
+async def test_a_refusal_that_persists_is_settled_after_three_attempts_like_any_other_error(
+    queue: NativeQueue, monkeypatch: pytest.MonkeyPatch, sleeps: AsyncMock
+) -> None:
+    refusal = allowlist_refusal(queue)
+    execute = AsyncMock(return_value=refusal)
+    settle = AsyncMock(return_value=None)
+    monkeypatch.setattr(rpc, "execute_gateway_turn", execute)
+    monkeypatch.setattr(delivery, "settle_native_report", settle)
+    await queue.run()
+    assert [call.kwargs.get("attempt", 1) for call in execute.await_args_list] == [1, 2, 3]
+    assert [call.args[0] for call in sleeps.await_args_list] == [2.0, 4.0]
+    assert queue.releases == []
+    assert queue.row.status == "delivered"
+    settle.assert_awaited_once_with(queue.agent, queue.row.id, routing._unanswered_notice("error", refusal.gateway))
+
+
+@pytest.mark.parametrize("variant", ["other-error", "turn-started", "timeout"])
+async def test_only_the_allowlist_refusal_of_an_unstarted_turn_is_run_again(
+    queue: NativeQueue, monkeypatch: pytest.MonkeyPatch, sleeps: AsyncMock, variant: str
+) -> None:
+    message_id = str(queue.row.id)
+    cases: dict[str, tuple[Literal["error", "timeout"], rpc.GatewayAnswer]] = {
+        "other-error": ("error", rpc.GatewayAnswer(status="error", error_message="Input completion retry conflicts")),
+        "turn-started": ("error", rpc.GatewayAnswer(True, status="error", error_message=ALLOWLIST_REFUSAL)),
+        "timeout": ("timeout", rpc.GatewayAnswer(status="timeout", error_message=ALLOWLIST_REFUSAL)),
+    }
+    status, gateway = cases[variant]
+    execute = AsyncMock(return_value=rpc.TerminalOutcome(message_id, message_id, status, "", None, gateway=gateway))
+    monkeypatch.setattr(rpc, "execute_gateway_turn", execute)
+    await queue.run()
+    execute.assert_awaited_once()
+    sleeps.assert_not_awaited()
+    assert queue.releases == []
+    assert queue.row.status == "delivered"
+
+
+async def test_the_capacity_slot_is_held_until_the_last_attempt_returns(
+    queue: NativeQueue, monkeypatch: pytest.MonkeyPatch, sleeps: AsyncMock
+) -> None:
+    release_turn = Mock()
+    released_before_attempt: list[int] = []
+
+    async def execute(_agent: AgentRecord, _message: GatewayMessageRecord, **_kwargs: object) -> rpc.TerminalOutcome:
+        released_before_attempt.append(release_turn.call_count)
+        return allowlist_refusal(queue)
+
+    monkeypatch.setattr(routing, "release_turn", release_turn)
+    monkeypatch.setattr(rpc, "execute_gateway_turn", execute)
+    await queue.run()
+    assert released_before_attempt == [0, 0, 0]
+    assert release_turn.call_count >= 1
+
+
+async def test_a_refusal_before_any_request_on_a_later_attempt_releases_the_claim_once(
+    queue: NativeQueue, monkeypatch: pytest.MonkeyPatch, sleeps: AsyncMock
+) -> None:
+    execute = AsyncMock(side_effect=[allowlist_refusal(queue), WorkspaceLockTimeoutError()])
+    monkeypatch.setattr(rpc, "execute_gateway_turn", execute)
+    await queue.run()
+    assert execute.await_count == 2
+    assert queue.releases == queue.claims
+    assert queue.row.status == "pending"
+
+
+async def test_cancellation_while_waiting_to_run_again_keeps_the_claim_delivered(
+    queue: NativeQueue, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waiting = asyncio.Event()
+
+    async def blocked(_delay: float) -> None:
+        waiting.set()
+        await asyncio.Event().wait()
+
+    execute = AsyncMock(return_value=allowlist_refusal(queue))
+    settle = AsyncMock(return_value=None)
+    monkeypatch.setattr(routing.anyio, "sleep", blocked)
+    monkeypatch.setattr(rpc, "execute_gateway_turn", execute)
+    monkeypatch.setattr(delivery, "settle_native_report", settle)
+    task = asyncio.create_task(queue.run())
+    await asyncio.wait_for(waiting.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    execute.assert_awaited_once()
+    settle.assert_not_awaited()
+    assert queue.releases == []
+    assert queue.row.status == "delivered"

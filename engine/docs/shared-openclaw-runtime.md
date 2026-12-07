@@ -44,8 +44,11 @@ human-lane claim authority; its request names the lane's session. It locks the
 current tenant/owner/agent scope before that canonical `chat_sessions` row,
 refuses while any turn of the lane is delivered, and claims the lane's actual
 earliest ready pending `(created_at, id)` item. An unready
-Personal WhatsApp burst head blocks younger rows. Stored provider/model selections
-must still be eligible; dispatch never substitutes another model. Claims commit
+Personal WhatsApp burst head blocks younger rows. A stored provider/model selection
+that an assigned model still matches runs as stored. One that no assigned model
+matches any more (the company switched or retired the model after the turn was
+queued) is routed like a fresh turn at claim and the new selection is stored on the
+row; a lane stays blocked only while the company has no usable model. Claims commit
 before guest inference, with no database transaction held across RPC.
 
 `openclaw_routing` re-lists pending work after commit and schedules one
@@ -110,7 +113,9 @@ The completion notification closes the original turn using that existing assista
 The independent delayed-reply worker never settles native input;
 incomplete receipts wait for that worker and a later dispatch scan.
 Delivered input is never released or resubmitted, whatever the evidence;
-absent, ambiguous, malformed, unreadable or pre-restart evidence leaves it `delivered`. Ordinary conversations use
+absent, ambiguous, malformed, unreadable or pre-restart evidence leaves it `delivered`. The one rerun is the live
+wake's own, inside the claim it still holds, of a turn the gateway refused unseen because its model was not yet in
+the guest's allowlist ("A turn refused by the model allowlist" below); it is not a release. Ordinary conversations use
 `openclaw_native_claims.claim_ordinary_turn` under shared tenant/owner locks plus
 the exclusive agent lock and retain their own FIFO lanes; a delivered predecessor
 blocks its lane. Sharing tenant and owner lets claims and settlements of sibling
@@ -223,12 +228,13 @@ which Knowledge never reads; with `deep_research` deferred, a live turn had to b
 first also put `sources` beside `request`); the last three, sent after `tool_describe` returned the
 full schema, were `args` strings missing the `}` that closes `sources`. The guest image's
 `knowledge-soul.md` and `tavily-soul.md` give the matching guidance. The config fingerprint prefix
-is `native-gateway-rpc-v3`; a different fingerprint rewrites the file.
+is `native-gateway-rpc-v4`; a different fingerprint rewrites the file.
 
 The `hook:maraclaw` segment is an opaque, preserved transcript namespace, not a
 requirement to use the retired HTTP hook transport. Native `agent` requests pass
 this explicit `sessionKey`, `deliver: false` and the gateway message UUID as
-`idempotencyKey`. Gateway session state supplies conversation continuity.
+`idempotencyKey` (`<UUID>:2` or `<UUID>:3` when a model allowlist refusal is run again, see below). Gateway session
+state supplies conversation continuity.
 
 `openclaw_gateway_rpc.execute_gateway_turn` stages a unique mode-0600 payload and
 runs the staged `.maraclaw-rpc.mjs` with Node in the label-proven guest, through
@@ -317,7 +323,7 @@ adapter that ends the call at once returned uncertain, admission `accepted`, cod
 while the first turn was not aborted and ended terminal `ok`. The mock saw exactly one provider turn request
 for the message id in each run.
 
-`openclaw_routing._unanswered_notice` settles a terminal `error` or `timeout` from these fields only, never from message
+`openclaw_routing._unanswered_notice` settles a terminal `error` or `timeout` from these fields only, never from the assistant's
 text. A terminal `timeout` with `timeoutPhase` `queue` and `providerStarted` `false` (`GatewayAnswer.never_started`)
 means the gateway withdrew the input while it waited behind another run, so nothing ran. `stopReason` `timeout`, the
 gateway's own queue deadline while the session stayed busy, settles with `QUEUE_TIMEOUT_NOTICE` ("The agent was busy
@@ -325,9 +331,45 @@ with other work and could not start this request in time. Please send it again."
 `sessions.abort`, `restart` for a gateway restart) settles with the reconciler's `INTERRUPTED_NOTICE` ("The agent was
 interrupted before it could start this request. Please send it again."). Any other timeout keeps "The agent timed out
 before completing this request.", an `error` keeps "The agent could not complete this request." and a turn without a
-gateway answer settles as before. The turn is settled, not released: the engine never re-sends it. Uncertain outcomes (a
+gateway answer settles as before. The turn is settled, not released: the engine never re-sends it, except the model allowlist refusal below, which runs
+again inside the same claim. Uncertain outcomes (a
 closed socket the adapter could not resume, a Docker exec failure) stay with their lane head until a conclusive completion or one of the exact
 restart shapes above settles them.
+
+A turn refused by the model allowlist. The engine writes a changed model into the guest's `openclaw.json` (the
+claim-time write or a company push) and the guest hot-reloads it 1 to 2.6 s later. A turn whose `agent` request
+reaches the gateway inside that window is refused: a terminal `error` with `startSeen` false, no `providerStarted`
+and the gateway's own message `Model override "<provider/model>" is not allowed for agent "main" by
+agents.defaults.modelPolicy.allow. Add ...` in `gateway.error.message` and `gateway.summary`. Nothing ran, so
+`openclaw_gateway_rpc.refused_by_model_policy` recognises exactly this refusal (a terminal `error`, no start seen, no
+provider start, and that anchored message in `error.message`, else `summary`; never the assistant's text, and no
+`ok`, `timeout`, not-admitted or uncertain outcome) and `_run_inbox_wake` runs the turn again inside the same claim:
+three attempts in all, after waits of 2 s and 4 s (`MODEL_POLICY_RETRY_DELAYS`, a cancellable `anyio.sleep`). It is
+not a release: the row stays `delivered`, no database write happens and no counter exists outside the loop. The capacity
+slot is held across the attempts and released once after the last, every exception path and a cancellation (also
+during a wait, which keeps the claim for the reconcilers) end the wake as they do for a first attempt, and each rerun
+logs one line with the message id and the attempt number, never the refusal text. The last attempt settles as any
+outcome does: the reply on success, the generic `error` notice when the refusal persists (a guest whose gateway
+cannot apply a pending provider or key change, for example).
+
+The gateway replays the cached terminal of an idempotency key it already answered, even after the allowlist was fixed:
+on a live 2026.12.3 guest (2026-12-06) the same message UUID returned the cached refusal in about 150 ms with no
+`accepted` answer, while the same model under a new key was evaluated afresh and answered. Each attempt therefore has
+its own key. `execute_gateway_turn(..., attempt=n)` adds `attempt` to the adapter request only for `n` above 1; the
+field is an optional integer from 1 to 3 (anything else is `not_admitted`/`not_submitted` with `invalid_request`),
+absent and 1 behave exactly alike. For 2 and 3 the adapter submits the `agent` request with `<message UUID>:<attempt>`
+as `idempotencyKey` and correlates that value as the run id (acceptance, lifecycle start, stream events,
+`agent.wait`, `sessions.abort`), while every line it prints still carries the plain message UUID as `messageId` and
+`runId`, so the engine's reading of the adapter's outcome is unchanged. The guest's own records are not: OpenClaw
+records the attempt's run id in the transcript (`__openclaw.runId`), in the session entry (`lastRunId`) and in the
+restart-resume provenance (`runId`), and names the engine's input `<run id>:user`. Every engine reader of those records
+(`openclaw_transcript`, so `openclaw_reply_dao.is_native_run` and the terminal media lookup too,
+`openclaw_recovered_inputs` and `openclaw_interrupted_inputs`) maps `<message UUID>:2` and `<message UUID>:3` back to
+the message through `openclaw_run_ids`, the one place that spells the shape. Any other suffix, an upper-case UUID or a
+foreign prefix stays a different run. `sessions.create` keeps `<message UUID>:session` for every attempt.
+
+An attempt key is unique per attempt number, not per claim: after a release and a re-claim, attempts 1 and 2 may replay
+the gateway's cached refusal (about 150 ms each) before a key the gateway has not seen is used.
 
 `bootId` changes on every gateway start, the in-process restart included, and a restarted gateway no longer knows the
 runs of the old one. A key must therefore not be re-sent once `bootId` differs from the one at admission: a queued key

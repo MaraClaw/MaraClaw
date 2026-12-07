@@ -8,10 +8,11 @@ from typing import ClassVar, final, override
 from uuid import UUID, uuid4
 
 from app.core.json_types import str_from_row, uuid_from_row, uuid_from_row_opt
+from app.core.logging import logger
 from app.core.stored_credentials import StoredCredentialError, open_credential, seal_credential
 from app.dao.base import BaseDAO
 from app.dao.credential_contexts import model_key_context
-from app.records.llm import LLMModelRecord
+from app.records.llm import LLMModelRecord, SubscriptionRenewalCandidate
 
 _LLM_COLUMNS = (
     "id",
@@ -115,6 +116,26 @@ class LLMModelDAO(BaseDAO[LLMModelRecord]):
             )
             return [self._from_row(row) for row in rows]
 
+    async def list_enabled_readable(self, *, tenant_id: UUID) -> Sequence[LLMModelRecord]:
+        """The company's enabled rows in id order, without a row whose stored key no longer opens.
+
+        `list_enabled` raises `StoredCredentialError` for one tampered row; a caller that cannot let one bad row take
+        every other row down (the guest config catalog) uses this and gets a warning per skipped row instead.
+        """
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT {self._select_list()} FROM llm_models "
+                "WHERE enabled = TRUE AND tenant_id = %(tenant_id)s ORDER BY id ASC",
+                {"tenant_id": tenant_id},
+            )
+        readable: list[LLMModelRecord] = []
+        for row in rows:
+            try:
+                readable.append(self._from_row(row))
+            except StoredCredentialError:
+                logger.warning("[llm] skipping model {}: its stored key cannot be read", row["id"])
+        return readable
+
     async def first_enabled_id_for_tenant(self, tenant_id: UUID) -> UUID | None:
         async with self.session() as db:
             return uuid_from_row_opt(
@@ -153,6 +174,27 @@ class LLMModelDAO(BaseDAO[LLMModelRecord]):
                 {"tenant_id": tenant_id, "auth_kind": auth_kind},
             )
             return self._from_row(row) if row is not None else None
+
+    async def list_subscription_renewal_candidates(self) -> Sequence[SubscriptionRenewalCandidate]:
+        """The enabled company subscription rows an active company really uses, as metadata only.
+
+        Used means: a company default or fallback slot, or the primary or fallback model of any of its agents. A
+        disabled row is never returned (persisting a refresh would enable it again) and no credential is selected.
+        """
+        async with self.session() as db:
+            rows = await db.fetchall(
+                "SELECT m.id, m.tenant_id, m.label, m.auth_kind, m.token_expires_at, m.updated_at, "
+                "COALESCE(m.refresh_token_encrypted, '') <> '' AS has_refresh_token, "
+                "md5(m.api_key_encrypted) AS access_marker "
+                "FROM llm_models m JOIN tenants t ON t.id = m.tenant_id "
+                "WHERE m.enabled IS TRUE AND t.is_active IS TRUE "
+                "AND m.auth_kind IN ('grok_subscription', 'chatgpt_subscription') "
+                "AND (t.default_model_id = m.id OR t.default_fallback_model_id = m.id OR m.id IN ("
+                "SELECT primary_model_id FROM agents WHERE primary_model_id IS NOT NULL "
+                "UNION SELECT fallback_model_id FROM agents WHERE fallback_model_id IS NOT NULL)) "
+                "ORDER BY m.tenant_id, m.id"
+            )
+            return [SubscriptionRenewalCandidate.from_row(row) for row in rows]
 
 
 llm_model_dao = LLMModelDAO()

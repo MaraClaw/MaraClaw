@@ -1,6 +1,7 @@
 """Agent lifecycle manager - Docker container management for OpenClaw Gateway instances."""
 
 import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -8,7 +9,7 @@ import shutil
 import sqlite3
 import tempfile
 import uuid
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,7 @@ from functools import partial
 from pathlib import Path
 from typing import Literal, TypedDict
 
+from anyio import CancelScope
 from fastapi import HTTPException
 from httpx import HTTPError
 from pywhales import ClientNotFoundError, Container, DockerClient
@@ -23,9 +25,15 @@ from pywhales.exceptions import DockerException, NoSuchContainer
 
 from app.config import get_settings
 from app.core.domain.agents import AgentStatus
-from app.core.json_types import JsonObject, is_str_dict, json_loads_value, json_object_from, object_call
+from app.core.json_types import (
+    JsonObject,
+    is_str_dict,
+    json_as_str_or,
+    json_loads_value,
+    json_object_from,
+    object_call,
+)
 from app.core.logging import logger
-from app.core.security import decrypt_data
 from app.core.thread_slots import SlotsBusyError
 from app.dao import llm_model_dao
 from app.records.agent import AgentRecord
@@ -36,6 +44,7 @@ from app.services.chatgpt_subscription import (
     AUTH_KIND_CHATGPT_SUBSCRIPTION,
     ensure_fresh_access_token as ensure_chatgpt_token,
 )
+from app.services.company_transfer_credentials import guest_database
 from app.services.docker_capacity import DockerBusyError, run_docker
 from app.services.gogcli_persistence import restore_gogcli_state
 from app.services.grok_oauth import XAI_OAUTH_CLIENT_ID
@@ -50,9 +59,11 @@ from app.services.guest_environment import (
 )
 from app.services.guest_identity import (
     GUEST_STOP_TIMEOUT_SECONDS,
+    OAUTH_DOCTOR_LABEL,
     GuestOwnershipError,
     guest_container_name,
     guest_resolutions,
+    oauth_doctor_container_name,
     owned_guest_containers,
     stop_guest_containers,
 )
@@ -64,10 +75,12 @@ from app.services.guest_providers import (
     GuestEndpoints,
     guest_provider_env_key,
     guest_provider_id,
+    guest_provider_placeholder,
     resolve_guest_endpoints,
 )
 from app.services.guest_resource_config import preserve_guest_resources
 from app.services.llm import get_model_api_key
+from app.services.llm.reasoning import guest_thinking_level
 from app.services.openclaw_gateway_config import (
     ensure_gateway_token,
     forget_native_retirement,
@@ -95,6 +108,7 @@ __all__ = [
     "looks_like_xai_console_key",
     "oauth_profile_provider",
     "openai_oauth_credential",
+    "selected_logins",
     "xai_oauth_credential",
 ]
 
@@ -107,6 +121,9 @@ OPENAI_OAUTH_PROFILE_ID = "openai:default"
 _OAUTH_PROFILE_IDS = {"xai": XAI_OAUTH_PROFILE_ID, "openai": OPENAI_OAUTH_PROFILE_ID}
 _LEGACY_AUTH_PROFILES_PATH = Path("agents/main/agent/auth-profiles.json")
 _LEGACY_OAUTH_PATH = Path("credentials/oauth.json")
+_STATE_DATABASE = "state/openclaw.sqlite"
+# A stopped guest's state database has no other writer, so a wait this long means something else holds it.
+_AUTH_STORE_LOCK_SECONDS = 5.0
 _guest_config_fingerprints: dict[str, str] = {}
 # Bundled OpenClaw skills that no guest can use, so they only cost catalog characters on every turn: the dashboard is
 # off (`gateway.controlUi`), and create-template needs a person in the Control UI to review its draft. 2026.11.13 and
@@ -160,16 +177,6 @@ async def ensure_fresh_access_token(model: LLMModelRecord) -> LLMModelRecord:
     return await ensure_grok_token(model)
 
 
-def _decrypt_model_secret(raw: object) -> str:
-    text = str(raw or "").strip()
-    if not text:
-        return ""
-    try:
-        return decrypt_data(text, settings.SECRET_KEY)
-    except ValueError:
-        return text
-
-
 def _token_expires_ms(model: LLMModelRecord) -> int:
     expires = getattr(model, "token_expires_at", None)
     if isinstance(expires, datetime):
@@ -180,7 +187,7 @@ def _token_expires_ms(model: LLMModelRecord) -> int:
 
 
 def xai_oauth_credential(model: LLMModelRecord | None) -> JsonObject | None:
-    """OpenClaw auth-profile payload for a SuperGrok / X Premium row."""
+    """OpenClaw auth-profile payload for a SuperGrok / X Premium row: the access token only, ``refresh`` stays empty."""
     # A ChatGPT access token is a JWT, so it passes looks_like_oauth_access_token, but it is not an xAI token.
     if model is None or is_chatgpt_subscription(model):
         return None
@@ -189,31 +196,29 @@ def xai_oauth_credential(model: LLMModelRecord | None) -> JsonObject | None:
         return None
     if not is_grok_subscription(model) and not looks_like_oauth_access_token(access):
         return None
-    refresh = _decrypt_model_secret(getattr(model, "refresh_token_encrypted", None))
     return {
         "type": "oauth",
         "provider": "xai",
         "access": access,
-        "refresh": refresh,
+        "refresh": "",
         "expires": _token_expires_ms(model),
         "clientId": XAI_OAUTH_CLIENT_ID,
     }
 
 
 def openai_oauth_credential(model: LLMModelRecord | None) -> JsonObject | None:
-    """OpenClaw auth-profile payload for a ChatGPT subscription row."""
+    """OpenClaw auth-profile payload for a ChatGPT subscription row: the access token only, ``refresh`` stays empty."""
     if model is None or not is_chatgpt_subscription(model):
         return None
     access = get_model_api_key(model).strip()
     if not access:
         return None
-    refresh = _decrypt_model_secret(getattr(model, "refresh_token_encrypted", None))
     account_id = (getattr(model, "oauth_account_id", None) or "").strip() or account_id_from_jwt(access)
     payload: JsonObject = {
         "type": "oauth",
         "provider": "openai",
         "access": access,
-        "refresh": refresh,
+        "refresh": "",
         "expires": _token_expires_ms(model),
         "clientId": get_settings().CHATGPT_OAUTH_CLIENT_ID,
     }
@@ -222,10 +227,49 @@ def openai_oauth_credential(model: LLMModelRecord | None) -> JsonObject | None:
     return payload
 
 
+def selected_logins(*models: LLMModelRecord | None) -> dict[str, JsonObject]:
+    """The login payload of each provider the selected subscription rows hold one for; a provider's first row wins."""
+    logins: dict[str, JsonObject] = {}
+    for row in models:
+        provider = oauth_profile_provider(row)
+        credential = xai_oauth_credential(row) or openai_oauth_credential(row)
+        if provider is not None and credential is not None:
+            _ = logins.setdefault(provider, credential)
+    return logins
+
+
+@dataclass(frozen=True, slots=True)
+class _StoredLogin:
+    """What a guest's state holds for one auth profile: its access token and whether it still keeps a refresh token."""
+
+    access: str
+    has_refresh: bool
+
+
+def _is_stale(stored: _StoredLogin | None, credential: JsonObject) -> bool:
+    """Whether the state must (re)import ``credential``: it has no such login, another access token, or a refresh token."""
+    if stored is None or stored.has_refresh:
+        return True
+    access = json_as_str_or(credential.get("access"))
+    return not hmac.compare_digest(stored.access.encode(), access.encode())
+
+
 @dataclass(frozen=True, slots=True)
 class _GuestModels:
     primary: LLMModelRecord | None
     fallback: LLMModelRecord | None
+    catalog: tuple[LLMModelRecord, ...] = ()
+
+
+def _catalog_by_id(catalog: Collection[LLMModelRecord]) -> tuple[LLMModelRecord, ...]:
+    """The company catalog in id order, so the file and its fingerprint do not depend on the order it was listed in."""
+    return tuple(sorted(catalog, key=lambda row: str(row.id)))
+
+
+def _oauth_providers(models: Iterable[LLMModelRecord | None], stored_oauth: Collection[str]) -> frozenset[str]:
+    """The provider ids the guest signs in to (a selected subscription row) or still stores an OAuth profile for."""
+    signing_in = frozenset(provider for row in models if (provider := oauth_profile_provider(row)) is not None)
+    return signing_in.union(stored_oauth)
 
 
 def _clear_runtime(*records: AgentRecord) -> None:
@@ -245,6 +289,22 @@ def _preparation_failure_code(exc: Exception) -> Literal["runtime_failed", "conf
         if isinstance(exc, AgentStateRestoreError | WorkspaceRestoreError | SlotsBusyError)
         else "configuration_failed"
     )
+
+
+def _remove_oauth_doctor(client: DockerClient, agent_id: uuid.UUID) -> None:
+    """Force-remove the agent's one-shot OAuth doctor container, whatever it is doing; none of that name may remain.
+
+    A removal that fails refuses the start: the doctor may still be writing the state that a Gateway would open.
+    """
+    try:
+        client.container.remove([oauth_doctor_container_name(agent_id)], force=True)
+    except NoSuchContainer:
+        return
+    except (ClientNotFoundError, DockerException) as exc:
+        logger.error("[OpenClaw] OAuth doctor of guest {} could not be removed: {}", agent_id, type(exc).__name__)
+        raise GuestStartPreflightError(
+            "The OAuth doctor container could not be removed", code="runtime_failed"
+        ) from exc
 
 
 class ContainerStatus(TypedDict):
@@ -327,17 +387,36 @@ class AgentManager:
 
         await drain_on_cancel(initialize())
 
+    @staticmethod
+    def _slot_owners(
+        primary: LLMModelRecord | None, fallback: LLMModelRecord | None
+    ) -> dict[str, tuple[str, LLMModelRecord]]:
+        """Guest ref -> the slot and row that own it: the primary wins when both slots resolve to one ref."""
+        owners: dict[str, tuple[str, LLMModelRecord]] = {}
+        for slot, row in (("primary", primary), ("fallback", fallback)):
+            ref = guest_model_ref(row)
+            if row is not None and ref is not None:
+                owners.setdefault(ref, (slot, row))
+        return owners
+
     def _model_aliases(
         self,
         primary: LLMModelRecord | None,
         fallback: LLMModelRecord | None,
     ) -> JsonObject:
         aliases: JsonObject = {}
-        for slot, row in (("primary", primary), ("fallback", fallback)):
-            ref = guest_model_ref(row)
-            if ref not in (None, ""):
-                aliases[ref] = {"alias": slot}
+        for ref, (slot, _) in self._slot_owners(primary, fallback).items():
+            aliases[ref] = {"alias": slot}
         return aliases
+
+    def _thinking_levels(self, primary: LLMModelRecord | None, fallback: LLMModelRecord | None) -> dict[str, str]:
+        """OpenClaw's default thinking level per guest ref, from the effort of the row that owns the ref."""
+        levels: dict[str, str] = {}
+        for ref, (_, row) in self._slot_owners(primary, fallback).items():
+            thinking = guest_thinking_level(getattr(row, "reasoning_effort", None))
+            if thinking is not None:
+                levels[ref] = thinking
+        return levels
 
     def _defaults_model_block(self, primary_ref: str, fallback: LLMModelRecord | None) -> JsonObject:
         block: JsonObject = {"primary": primary_ref}
@@ -346,10 +425,33 @@ class AgentManager:
             block["fallbacks"] = [fallback_ref]
         return block
 
+    @staticmethod
+    def _effective_catalog(
+        models: Iterable[LLMModelRecord | None], catalog: Collection[LLMModelRecord], stored_oauth: Collection[str]
+    ) -> tuple[LLMModelRecord, ...]:
+        """The catalog rows a guest config uses, in id order: API-key rows of providers the guest does not sign in to.
+
+        A subscription row is an OAuth profile, not a key. A provider that a selected row signs in to, or whose profile the
+        guest still stores, keeps its own credential, so the catalog leaves it alone. The generated file and its
+        fingerprint both take their catalog from here, so they cannot disagree about which rows count.
+        """
+        left_alone = _oauth_providers(models, stored_oauth)
+        return tuple(
+            row
+            for row in _catalog_by_id(catalog)
+            if oauth_profile_provider(row) is None and guest_provider_id(row.provider) not in left_alone
+        )
+
     def _provider_keys(
-        self, *models: LLMModelRecord | None, warn: bool = True
+        self, *models: LLMModelRecord | None, catalog: Sequence[LLMModelRecord] = (), warn: bool = True
     ) -> dict[str, tuple[LLMModelRecord, str]]:
-        """Guest env var name -> the row and key the guest receives under it: the first usable row per name."""
+        """Guest env var name -> the row and key the guest receives under it: the first usable row per name.
+
+        The assigned ``models`` come first and decide their names as without a catalog. A ``catalog`` row only supplies
+        a name that no assigned row maps to, whatever that row's key state, and its skipped keys are not warned about on
+        every config write. A name nothing supplies a key for gets the placeholder of the first keyless row whose
+        provider has one (a local server OpenClaw registers only while the variable is set).
+        """
         keys: dict[str, tuple[LLMModelRecord, str]] = {}
         for row in models:
             if row is None:
@@ -374,24 +476,38 @@ class AgentManager:
                     )
                 continue
             keys[key_name] = (row, secret)
+        for row in models:
+            provider = (getattr(row, "provider", None) or "").strip()
+            key_name = guest_provider_env_key(provider)
+            placeholder = guest_provider_placeholder(provider)
+            if row is not None and placeholder and key_name not in keys:
+                keys[key_name] = (row, placeholder)
+        if catalog:
+            taken = {guest_provider_env_key(row.provider) for row in models if row is not None}
+            free = [row for row in catalog if guest_provider_env_key(row.provider) not in taken]
+            keys.update(self._provider_keys(*free, warn=False))
         return keys
 
     @staticmethod
     def _guest_endpoints(
         *models: LLMModelRecord | None,
         keys: Mapping[str, tuple[LLMModelRecord, str]],
+        catalog: Sequence[LLMModelRecord] = (),
         stored_oauth: Collection[str] = (),
     ) -> GuestEndpoints:
-        """Endpoints of the rows the guest can use; a subscription row has no pool endpoint.
+        """Endpoints of the assigned ``models``, plus what the company ``catalog`` adds to them; a subscription row has no pool endpoint.
+
+        The catalog (``_effective_catalog``) only adds providers no assigned row uses and models on an assigned
+        endpoint; it never decides which provider the guest signs in to, so its rows are not ``models``.
 
         OpenClaw 2026.11.13 and 2026.12.1 send an OAuth token to the overridden endpoint of the provider it belongs to, so
         a provider a selected row signs in to, or whose profile the guest still stores, keeps its default endpoint.
         """
-        signing_in = {provider for row in models if (provider := oauth_profile_provider(row)) is not None}
         return resolve_guest_endpoints(
             *(row for row in models if oauth_profile_provider(row) is None),
             key_rows=[row for row, _ in keys.values()],
-            oauth_providers=signing_in.union(stored_oauth),
+            oauth_providers=_oauth_providers(models, stored_oauth),
+            catalog=catalog,
         )
 
     def _atomic_write_json(self, path: Path, data: JsonObject) -> bool:
@@ -411,8 +527,12 @@ class AgentManager:
         return True
 
     @staticmethod
-    def _stored_oauth_profile_ids(agent_dir: Path) -> set[str]:
-        db_uri = (agent_dir / "state" / "openclaw.sqlite").absolute().as_uri()
+    def _stored_logins(agent_dir: Path) -> dict[str, _StoredLogin]:
+        """The auth profiles the guest's state stores, by profile id; empty when the store cannot be read.
+
+        A profile that is not a JSON object is not a stored login.
+        """
+        db_uri = (agent_dir / _STATE_DATABASE).absolute().as_uri()
         try:
             with closing(sqlite3.connect(f"{db_uri}?mode=ro", uri=True)) as conn:
                 _ = conn.execute("PRAGMA query_only=ON")
@@ -425,54 +545,37 @@ class AgentManager:
                 case (str() as value,):
                     store = json_loads_value(value)
                     profiles = store.get("profiles") if is_str_dict(store) else None
-                    return set(profiles) if is_str_dict(profiles) else set()
+                    if not is_str_dict(profiles):
+                        return {}
+                    return {
+                        profile_id: _StoredLogin(
+                            access=json_as_str_or(profile.get("access")), has_refresh=bool(profile.get("refresh"))
+                        )
+                        for profile_id, profile in profiles.items()
+                        if is_str_dict(profile)
+                    }
                 case _:
-                    return set()
+                    return {}
         except sqlite3.Error, ValueError, RecursionError:
-            return set()
+            return {}
+
+    @staticmethod
+    def _stored_oauth_profile_ids(agent_dir: Path) -> set[str]:
+        return set(AgentManager._stored_logins(agent_dir))
 
     def _stored_oauth_providers(self, agent_id: uuid.UUID) -> frozenset[str]:
         """The providers whose OAuth profile the guest's state stores, whether or not a row selects it now."""
         stored = self._stored_oauth_profile_ids(self._agent_dir(agent_id))
         return frozenset(provider for provider, profile_id in _OAUTH_PROFILE_IDS.items() if profile_id in stored)
 
-    def _sync_guest_oauth(
-        self,
-        agent_dir: Path,
-        *models: LLMModelRecord | None,
-    ) -> None:
+    def _sync_guest_oauth(self, agent_dir: Path, pending: Collection[str], *models: LLMModelRecord | None) -> None:
+        """Write the retired hand-off files for the ``pending`` providers: access tokens only, whatever the guest stores."""
         profiles: JsonObject = {}
         legacy: JsonObject = {}
-        for row in models:
-            xai = xai_oauth_credential(row)
-            if xai is not None and XAI_OAUTH_PROFILE_ID not in profiles:
-                profiles[XAI_OAUTH_PROFILE_ID] = xai
-                legacy["xai"] = {
-                    "access": xai["access"],
-                    "refresh": xai["refresh"],
-                    "expires": xai["expires"],
-                    "clientId": xai["clientId"],
-                }
-            openai = openai_oauth_credential(row)
-            if openai is not None and OPENAI_OAUTH_PROFILE_ID not in profiles:
-                profiles[OPENAI_OAUTH_PROFILE_ID] = openai
-                openai_legacy: JsonObject = {
-                    "access": openai["access"],
-                    "refresh": openai["refresh"],
-                    "expires": openai["expires"],
-                    "clientId": openai["clientId"],
-                }
-                account_id = openai.get("accountId")
-                if account_id is not None and account_id:
-                    openai_legacy["accountId"] = account_id
-                legacy["openai"] = openai_legacy
-        if not profiles:
-            return
-        stored_ids = self._stored_oauth_profile_ids(agent_dir)
-        for profile_id, provider in ((XAI_OAUTH_PROFILE_ID, "xai"), (OPENAI_OAUTH_PROFILE_ID, "openai")):
-            if profile_id in stored_ids:
-                _ = profiles.pop(profile_id, None)
-                _ = legacy.pop(provider, None)
+        for provider, credential in selected_logins(*models).items():
+            if provider in pending:
+                profiles[_OAUTH_PROFILE_IDS[provider]] = credential
+                legacy[provider] = {key: value for key, value in credential.items() if key not in ("type", "provider")}
         if not profiles:
             return
         store: JsonObject = {"version": 1, "profiles": profiles}
@@ -480,6 +583,32 @@ class AgentManager:
         wrote_store = self._atomic_write_json(agent_dir / _LEGACY_AUTH_PROFILES_PATH, store)
         if wrote_legacy or wrote_store:
             logger.info("[OpenClaw] wrote OAuth profiles for guest {}", agent_dir.name)
+
+    def _pending_oauth_providers(
+        self, agent_id: uuid.UUID, primary: LLMModelRecord | None, fallback: LLMModelRecord | None
+    ) -> frozenset[str]:
+        """The providers a selected subscription row has a login for that the guest's state must (re)import.
+
+        The state is stale for a provider when it stores no login, another access token than the row's, or a refresh
+        token: guests hold access tokens only, and the engine alone renews them.
+        """
+        stored = self._stored_logins(self._agent_dir(agent_id))
+        return frozenset(
+            provider
+            for provider, credential in selected_logins(primary, fallback).items()
+            if _is_stale(stored.get(_OAUTH_PROFILE_IDS[provider]), credential)
+        )
+
+    def oauth_import_needed(
+        self, agent_id: uuid.UUID, primary: LLMModelRecord | None, fallback: LLMModelRecord | None
+    ) -> bool:
+        """Whether the guest's state needs a doctor import: a selected login it lacks or holds stale, or hand-off files left behind.
+
+        Reads files and the state database only: no token refresh, no Docker. It belongs on ``GUEST_CONFIG_LANE``.
+        """
+        return bool(self._pending_oauth_providers(agent_id, primary, fallback)) or self._handoff_files_exist(
+            self._agent_dir(agent_id)
+        )
 
     def _resources_profile(self, agent_id: uuid.UUID) -> GatewayResourceProfile | None:
         """The configured gateway resource profile when the agent's state records OpenClaw 2026.12.1 or newer."""
@@ -492,26 +621,35 @@ class AgentManager:
         written_by = state_version(self._agent_dir(agent_id))
         return profile if written_by is not None and written_by >= _RESOURCES_PROFILE_MIN_STATE_VERSION else None
 
+    @staticmethod
+    def _model_fingerprint(row: LLMModelRecord | None, thinking: str | None = None) -> str:
+        ref = guest_model_ref(row) or ""
+        expires = getattr(row, "token_expires_at", None) if row is not None else None
+        kind = getattr(row, "auth_kind", "") if row is not None else ""
+        secret = f"{getattr(row, 'api_key_encrypted', '') or ''}|{getattr(row, 'refresh_token_encrypted', '') or ''}"
+        digest = hashlib.sha256(secret.encode()).hexdigest()[:16] if secret.strip("|") else ""
+        return f"{ref}:{kind}:{expires}:{digest}:{thinking}"
+
     def _guest_config_fingerprint(
         self,
         *,
         primary: LLMModelRecord | None,
         fallback: LLMModelRecord | None,
+        catalog: Sequence[LLMModelRecord] = (),
         resources_profile: GatewayResourceProfile | None = None,
         stored_oauth: frozenset[str] = frozenset(),
     ) -> str:
-        parts: list[str] = ["native-gateway-rpc-v3"]
-        for row in (primary, fallback):
-            ref = guest_model_ref(row) or ""
-            expires = getattr(row, "token_expires_at", None) if row is not None else None
-            kind = getattr(row, "auth_kind", "") if row is not None else ""
-            secret = (
-                f"{getattr(row, 'api_key_encrypted', '') or ''}|{getattr(row, 'refresh_token_encrypted', '') or ''}"
-            )
-            digest = hashlib.sha256(secret.encode()).hexdigest()[:16] if secret.strip("|") else ""
-            parts.append(f"{ref}:{kind}:{expires}:{digest}")
-        keys = self._provider_keys(primary, fallback, warn=False)
-        endpoints = self._guest_endpoints(primary, fallback, keys=keys, stored_oauth=stored_oauth).endpoints
+        catalog = self._effective_catalog((primary, fallback), catalog, stored_oauth)
+        parts: list[str] = ["native-gateway-rpc-v4"]
+        levels = self._thinking_levels(primary, fallback)
+        parts.extend(
+            self._model_fingerprint(row, levels.get(guest_model_ref(row) or "")) for row in (primary, fallback)
+        )
+        parts.extend(self._model_fingerprint(row) for row in catalog)
+        keys = self._provider_keys(primary, fallback, catalog=catalog, warn=False)
+        endpoints = self._guest_endpoints(
+            primary, fallback, keys=keys, catalog=catalog, stored_oauth=stored_oauth
+        ).endpoints
         parts.append(hashlib.sha256(repr(endpoints).encode()).hexdigest()[:16] if endpoints else "")
         parts.extend(
             str(value)
@@ -532,11 +670,18 @@ class AgentManager:
         primary: LLMModelRecord | None,
         fallback: LLMModelRecord | None = None,
         selected: LLMModelRecord | None = None,
+        catalog: Sequence[LLMModelRecord] = (),
     ) -> Path | None:
         """Rewrite the bind-mounted ``openclaw.json`` for a running (or staged) guest.
 
-        The file depends only on the assigned slots. ``selected`` is the model the caller's turn will run; it is
-        only reported, because the turn's model travels in the Gateway RPC ``provider``/``model`` parameters.
+        The model sections depend only on the assigned slots. The company ``catalog``
+        (``enterprise_llm.company_provider_catalog``, read by the async caller) only adds keys and provider entries that
+        no assigned row has. ``selected`` is the model the caller's turn will run; it is only reported, because the
+        turn's model travels in the Gateway RPC ``provider``/``model`` parameters.
+
+        This never writes the retired OAuth hand-off files: OpenClaw 2026.12.3 refuses the whole auth store when they
+        appear beside a running Gateway. A subscription login reaches the guest through ``import_guest_oauth``, while it
+        starts.
         """
         agent_dir = self._agent_dir(agent.id)
         if not agent_dir.exists():
@@ -545,6 +690,7 @@ class AgentManager:
         fingerprint = self._guest_config_fingerprint(
             primary=primary,
             fallback=fallback,
+            catalog=catalog,
             resources_profile=self._resources_profile(agent.id),
             stored_oauth=self._stored_oauth_providers(agent.id),
         )
@@ -557,11 +703,10 @@ class AgentManager:
                     guest_model_ref(selected),
                 )
                 return path
-            config = self._generate_openclaw_config(agent, primary, fallback=fallback)
-            # A JSON replacement can land before OAuth sync fails. Never let the previous fingerprint hide it.
+            config = self._generate_openclaw_config(agent, primary, fallback=fallback, catalog=catalog)
+            # A write that fails part-way can leave a new file behind. Never let the previous fingerprint hide it.
             _ = _guest_config_fingerprints.pop(str(agent.id), None)
             wrote = self._atomic_write_json(path, preserve_guest_resources(path, config))
-            self._sync_guest_oauth(agent_dir, primary, fallback)
             _guest_config_fingerprints[str(agent.id)] = fingerprint
             if not wrote:
                 logger.info("[OpenClaw] skip guest config write; file already current for {}", agent.id)
@@ -575,9 +720,17 @@ class AgentManager:
         fallback: LLMModelRecord | None = None,
         selected: LLMModelRecord | None = None,
     ) -> Path | None:
-        """`write_guest_config` on the guest-config lane: its file writes, OAuth read and rehearsal leave the loop."""
+        """`write_guest_config` on the guest-config lane: its file writes, OAuth read and rehearsal leave the loop.
+
+        The company catalog is read here, fresh, because the lane threads have no database access.
+        """
+        from app.services.enterprise_llm import company_provider_catalog
+
+        catalog = await company_provider_catalog(agent.tenant_id)
         return await GUEST_CONFIG_LANE.run(
-            partial(self.write_guest_config, agent, primary=primary, fallback=fallback, selected=selected)
+            partial(
+                self.write_guest_config, agent, primary=primary, fallback=fallback, selected=selected, catalog=catalog
+            )
         )
 
     def _generate_openclaw_config(
@@ -586,11 +739,22 @@ class AgentManager:
         model: LLMModelRecord | None,
         *,
         fallback: LLMModelRecord | None = None,
+        catalog: Sequence[LLMModelRecord] = (),
         gateway_token: str | None = None,
     ) -> JsonObject:
         """Generate openclaw.json config for the agent container.
 
-        The default model is the primary slot; assigned models appear in the catalog and the explicit override policy.
+        The default model is the primary slot; assigned models appear in the model aliases and the explicit override
+        policy. ``catalog`` (the company's API-key rows) only adds: keys and provider entries of providers no assigned row
+        uses, and the models of rows on an assigned entry's endpoint. What an assigned row gets is what it gets without
+        a catalog, and a provider the guest signs in to or stores a profile for is left out. A switch between providers
+        the catalog holds then changes none of ``env`` and ``models``; a non-empty catalog also fixes the order of those
+        sections, which would otherwise follow the slots.
+
+        An assigned row's reasoning effort, API-key or subscription alike, becomes OpenClaw's default thinking level for
+        its model (``params.thinking`` on the alias entry; ``none`` is ``off``, an unset effort writes nothing), so an
+        effort edit reaches every guest through the company push. When both slots resolve to one ref the primary row
+        owns the alias label and the level.
         """
         chosen_ref = guest_model_ref(model) or guest_model_ref(fallback) or "openai/gpt-6.2-sol"
         defaults: JsonObject = {
@@ -614,6 +778,10 @@ class AgentManager:
             for ref, entry in aliases.items():
                 if ref.startswith(("anthropic/", "anthropic-vertex/")) and isinstance(entry, dict):
                     entry["params"] = {"cacheRetention": settings.OPENCLAW_ANTHROPIC_CACHE_RETENTION}
+        for ref, thinking in self._thinking_levels(model, fallback).items():
+            entry = aliases.get(ref)
+            if isinstance(entry, dict):
+                entry["params"] = {**json_object_from(entry.get("params")), "thinking": thinking}
         if settings.OPENCLAW_THINKING_DEFAULT is not None:
             defaults["thinkingDefault"] = settings.OPENCLAW_THINKING_DEFAULT
         if settings.OPENCLAW_BOOTSTRAP_MAX_CHARS is not None:
@@ -637,13 +805,15 @@ class AgentManager:
             gateway_token = ensure_gateway_token(agent_dir) if agent_dir.exists() else secrets.token_urlsafe(24)
         config.update(gateway_config_block(gateway_token, self._resources_profile(agent.id)))
 
-        keys = self._provider_keys(model, fallback)
+        stored_oauth = self._stored_oauth_providers(agent.id)
+        catalog = self._effective_catalog((model, fallback), catalog, stored_oauth)
+        keys = self._provider_keys(model, fallback, catalog=catalog)
         env: JsonObject = {name: secret for name, (_, secret) in keys.items()}
+        if catalog:
+            env = dict(sorted(env.items()))
         env["MARACLAW_API_BASE"] = guest_engine_base_url()
         config["env"] = {"vars": env}
-        endpoints = self._guest_endpoints(
-            model, fallback, keys=keys, stored_oauth=self._stored_oauth_providers(agent.id)
-        )
+        endpoints = self._guest_endpoints(model, fallback, keys=keys, catalog=catalog, stored_oauth=stored_oauth)
         for provider_id in endpoints.conflicts:
             logger.warning(
                 "[OpenClaw] pool rows for {} disagree on the endpoint; the key-supplying row's endpoint is used",
@@ -654,7 +824,7 @@ class AgentManager:
                 "[OpenClaw] an OAuth profile signs in to {}; the guest keeps its default endpoint, not the pool row's",
                 provider_id,
             )
-        providers = endpoints.providers(env)
+        providers = endpoints.providers(env, canonical=bool(catalog))
         if providers:
             config["models"] = {"providers": providers}
         auth_profiles: JsonObject = {}
@@ -748,6 +918,36 @@ class AgentManager:
             return await self.replace_container(agent, image=image, rehydrate=rehydrate)
         return await start_guest(self, agent)
 
+    async def _load_guest_models(self, agent: AgentRecord) -> tuple[AgentRecord, GuestLimits, _GuestModels]:
+        """The agent on its company's slots, its guest limits and the models a guest start reads.
+
+        The assigned rows are the company's own with a fresh subscription token; the company catalog comes with them.
+        """
+
+        def _uuid_or_none(value: object) -> uuid.UUID | None:
+            return value if isinstance(value, uuid.UUID) else None
+
+        from app.services.enterprise_llm import (
+            company_provider_catalog,
+            ensure_agent_company_models,
+            owned_model_or_none,
+        )
+
+        agent = await ensure_agent_company_models(agent)
+        limits = await resolve_guest_limits(agent)
+        fallback_id = _uuid_or_none(getattr(agent, "fallback_model_id", None))
+        model_ids = [mid for mid in (agent.primary_model_id, fallback_id) if mid]
+        loaded = {row.id: row for row in await llm_model_dao.get_many(model_ids)} if model_ids else {}
+        tenant_id = getattr(agent, "tenant_id", None)
+        primary = owned_model_or_none(loaded.get(agent.primary_model_id) if agent.primary_model_id else None, tenant_id)
+        fallback = owned_model_or_none(loaded.get(fallback_id) if fallback_id else None, tenant_id)
+        if primary is not None:
+            primary = await ensure_fresh_access_token(primary)
+        if fallback is not None:
+            fallback = await ensure_fresh_access_token(fallback)
+
+        return agent, limits, _GuestModels(primary, fallback, await company_provider_catalog(tenant_id))
+
     async def replace_container(
         self,
         agent: AgentRecord,
@@ -764,6 +964,9 @@ class AgentManager:
         ``rehydrate=False`` reuses the on-disk state as-is (no storage materialization or
         gogcli restore); the OpenClaw upgrade executor needs that to keep its snapshot exact.
         An environment-only restart reconciles saved MCP config even without rehydration.
+        A subscription login the state holds stale is replaced by the doctor (see ``_replace_stale_logins``); a doctor
+        that fails while the guest had a login for every provider it should replace leaves it the login it had and the
+        start goes on, but a login the state lacked still fails the start.
         Returns container_id or None if Docker not available. The new guest is only ``creating``: its caller
         publishes ``running`` once the current boot's bootstrap event and readiness are proven.
         """
@@ -778,28 +981,7 @@ class AgentManager:
         await self._prepare_tavily_proxy_token(agent.id)
         original = agent
         try:
-
-            def _uuid_or_none(value: object) -> uuid.UUID | None:
-                return value if isinstance(value, uuid.UUID) else None
-
-            from app.services.enterprise_llm import ensure_agent_company_models, owned_model_or_none
-
-            agent = await ensure_agent_company_models(agent)
-            limits = await resolve_guest_limits(agent)
-            fallback_id = _uuid_or_none(getattr(agent, "fallback_model_id", None))
-            model_ids = [mid for mid in (agent.primary_model_id, fallback_id) if mid]
-            loaded = {row.id: row for row in await llm_model_dao.get_many(model_ids)} if model_ids else {}
-            tenant_id = getattr(agent, "tenant_id", None)
-            primary = owned_model_or_none(
-                loaded.get(agent.primary_model_id) if agent.primary_model_id else None, tenant_id
-            )
-            fallback = owned_model_or_none(loaded.get(fallback_id) if fallback_id else None, tenant_id)
-            if primary is not None:
-                primary = await ensure_fresh_access_token(primary)
-            if fallback is not None:
-                fallback = await ensure_fresh_access_token(fallback)
-
-            models = _GuestModels(primary, fallback)
+            agent, limits, models = await self._load_guest_models(agent)
             await GUEST_CONFIG_LANE.run(partial(self._rehearse_guest_state, agent, models))
             client = self.docker_client
             guest_image = image or getattr(agent, "openclaw_image_id", None) or settings.MARACLAW_OPENCLAW_IMAGE
@@ -844,10 +1026,25 @@ class AgentManager:
                     guest_state_volume = (str(agent_dir), GUEST_STATE_PATH, "rw")
                     # A stop seen before Docker creates a container creates nothing.
                     await assert_start_active(operation_id)
-                    if (agent_dir / _LEGACY_AUTH_PROFILES_PATH).exists() or (agent_dir / _LEGACY_OAUTH_PATH).exists():
-                        await run_docker(
-                            self._migrate_guest_oauth, client, guest_image, guest_state_volume, container_envs, limits
+                    if self._handoff_files_exist(agent_dir):
+                        # Read before the import: afterwards the store holds every current login.
+                        pending = await GUEST_CONFIG_LANE.run(
+                            partial(self._pending_oauth_providers, agent.id, models.primary, models.fallback)
                         )
+                        if pending:
+                            _ = await self._replace_stale_logins(
+                                client,
+                                agent,
+                                models,
+                                pending,
+                                guest_image=guest_image,
+                                agent_dir=agent_dir,
+                                container_envs=container_envs,
+                                limits=limits,
+                                operation_id=operation_id,
+                            )
+                        # Files a doctor leaves, or that wait with no login to import, must not meet the Gateway.
+                        await GUEST_CONFIG_LANE.run(partial(self._remove_oauth_handoff, agent_dir))
                         await assert_start_active(operation_id)
                 except (OSError, ValueError, HTTPError, HTTPException) as exc:
                     if not guests:
@@ -915,18 +1112,29 @@ class AgentManager:
     @staticmethod
     def _migrate_guest_oauth(
         client: DockerClient,
+        agent_id: uuid.UUID,
         guest_image: str,
         state_volume: tuple[str, str, str],
         container_envs: dict[str, str],
         limits: GuestLimits,
     ) -> None:
-        guest_name = Path(state_volume[0]).name
+        """Run the one-shot ``openclaw doctor --fix`` that imports the hand-off files into a stopped guest's state.
+
+        The doctor has a fixed name and a label key of its own, because a CLI that ends early (a timeout, a lost
+        daemon connection, a kill) only stops the local ``docker run`` and leaves the container working on the state.
+        Any container of that name is force-removed before the run and after any failed run; a removal that fails
+        raises ``GuestStartPreflightError`` instead of returning, so no Gateway starts beside a doctor that may still
+        be running.
+        """
+        _remove_oauth_doctor(client, agent_id)
         try:
             _ = client.run(
                 guest_image,
                 ["openclaw", "doctor", "--fix", "--non-interactive"],
                 pull="never",
                 remove=True,
+                name=oauth_doctor_container_name(agent_id),
+                labels={OAUTH_DOCTOR_LABEL: str(agent_id)},
                 volumes=[state_volume],
                 envs=container_envs,
                 memory=limits.memory_bytes,
@@ -934,12 +1142,251 @@ class AgentManager:
                 cpus=limits.cpus,
                 pids_limit=limits.pids_limit,
             )
-        except (ClientNotFoundError, DockerException) as exc:
+        except Exception as exc:
+            # The exit code only: the command and the captured output can hold the tokens.
+            exit_code = exc.return_code if isinstance(exc, DockerException) else None
             logger.error(
-                "[OpenClaw] OAuth migration via doctor failed for guest {}: {}", guest_name, type(exc).__name__
+                "[OpenClaw] OAuth migration via doctor failed for guest {}: {} exit_code={}",
+                agent_id,
+                type(exc).__name__,
+                exit_code,
             )
+            # Whatever ended the CLI says nothing about the container: it may still be working on the state.
+            _remove_oauth_doctor(client, agent_id)
             raise
-        logger.info("[OpenClaw] Migrated OAuth profiles via doctor for guest {}", guest_name)
+        logger.info("[OpenClaw] Migrated OAuth profiles via doctor for guest {}", agent_id)
+
+    async def import_guest_oauth(
+        self, client: DockerClient, agent: AgentRecord, guest_image: str, *, operation_id: uuid.UUID | None
+    ) -> bool:
+        """Import the shared subscription logins into a stopped guest's state with the doctor.
+
+        The doctor needs the state database to itself, so only a guest whose Gateway is stopped can import, and the
+        retired hand-off files exist only from here until the doctor returns. It runs only for a selected subscription
+        login the state lacks or holds stale (see ``_replace_stale_logins``): hand-off files left behind without one
+        are stale, so they are deleted and no doctor runs. A failed doctor, or a login still stale afterwards, is
+        logged and answers False: the guest still starts with the login it had, so its API-key models keep working (or
+        without it when putting it back failed too, which is logged). A doctor that cannot be proven gone raises
+        ``GuestStartPreflightError`` instead, and a stopped start raises ``GuestStartStoppedError``; neither resumes the
+        guest. A cancelled import puts the removed login back first and deletes the files before it propagates.
+        """
+        agent_dir = self._agent_dir(agent.id)
+        try:
+            agent, limits, models = await self._load_guest_models(agent)
+            container_envs, pending = await GUEST_CONFIG_LANE.run(
+                partial(self._stage_oauth_import, agent, models, agent_dir)
+            )
+            if not pending:
+                return True
+            # A stop seen before Docker creates a container creates nothing.
+            await assert_start_active(operation_id)
+            return await self._replace_stale_logins(
+                client,
+                agent,
+                models,
+                pending,
+                guest_image=guest_image,
+                agent_dir=agent_dir,
+                container_envs=container_envs,
+                limits=limits,
+                operation_id=operation_id,
+            )
+        except (ClientNotFoundError, DockerException, OSError, ValueError, HTTPError, HTTPException) as exc:
+            logger.error("[OpenClaw] guest {} starts without its subscription login: {}", agent.id, type(exc).__name__)
+            return False
+        finally:
+            # Shielded like the restore: a cancelled start still deletes the files when it has to wait for a lane slot.
+            with CancelScope(shield=True):
+                await GUEST_CONFIG_LANE.run(partial(self._remove_oauth_handoff, agent_dir))
+
+    def _stage_oauth_import(
+        self, agent: AgentRecord, models: _GuestModels, agent_dir: Path
+    ) -> tuple[dict[str, str], frozenset[str]]:
+        """Write the hand-off files for the logins the state lacks or holds stale.
+
+        Answers the doctor's environment and those logins; there is nothing to import when none is stale.
+        """
+        container_envs, _ = guest_environment(agent, agent_dir, settings)
+        container_envs[GATEWAY_AUTH_ENV] = ensure_gateway_token(agent_dir)
+        pending = self._pending_oauth_providers(agent.id, models.primary, models.fallback)
+        self._sync_guest_oauth(agent_dir, pending, models.primary, models.fallback)
+        return container_envs, pending
+
+    async def _replace_stale_logins(
+        self,
+        client: DockerClient,
+        agent: AgentRecord,
+        models: _GuestModels,
+        pending: Collection[str],
+        *,
+        guest_image: str,
+        agent_dir: Path,
+        container_envs: dict[str, str],
+        limits: GuestLimits,
+        operation_id: uuid.UUID | None,
+    ) -> bool:
+        """Replace the stored logins of the ``pending`` providers with the staged hand-off, and answer whether they were.
+
+        The doctor never replaces a stored profile, so the stale ones are removed from the state's auth profile store
+        first, and only those. The import is verified by content: every pending provider must hold the staged access
+        token and no refresh token. A failure of the doctor or of the check puts the removed profiles back (never over
+        one the doctor imported), so the guest keeps its previous login; so does a cancellation, which then propagates.
+        A store that cannot be edited (or parsed) fails the import before the doctor runs, with the store untouched. A
+        Docker failure of the doctor answers False when the guest had a stored login for every pending provider and
+        those logins are back (it keeps the ones it had) and raises otherwise, after the restore: an absent login, or a
+        restore that failed too, which leaves the guest without the login it had. A doctor that cannot be proven gone,
+        a stopped start and a cancellation always raise.
+        """
+        profile_ids = [_OAUTH_PROFILE_IDS[provider] for provider in pending]
+        # The thread fills it as it removes, so a caller cancelled while the thread runs still knows what to put back.
+        removed: dict[str, object] = {}
+        try:
+            try:
+                _ = await GUEST_CONFIG_LANE.run(partial(self._remove_stored_logins, agent_dir, profile_ids, removed))
+            except (OSError, ValueError, RecursionError, sqlite3.Error) as exc:
+                logger.error(
+                    "[OpenClaw] guest {} keeps its stored subscription login: {}", agent.id, type(exc).__name__
+                )
+                return False
+            await run_docker(
+                self._migrate_guest_oauth,
+                client,
+                agent.id,
+                guest_image,
+                (str(agent_dir), GUEST_STATE_PATH, "rw"),
+                container_envs,
+                limits,
+            )
+            # A stop seen while the doctor ran must not resume the guest.
+            await assert_start_active(operation_id)
+            replaced = not await GUEST_CONFIG_LANE.run(
+                partial(self._pending_oauth_providers, agent.id, models.primary, models.fallback)
+            )
+        except DockerException as exc:
+            restored = await self._restore_logins(agent, agent_dir, removed)
+            if not restored or set(removed) != set(profile_ids):
+                raise
+            logger.error("[OpenClaw] guest {} keeps its previous subscription login: {}", agent.id, type(exc).__name__)
+            return False
+        except BaseException:
+            _ = await self._restore_logins(agent, agent_dir, removed)
+            raise
+        if not replaced:
+            logger.error("[OpenClaw] guest {} still holds a stale subscription login after the doctor ran", agent.id)
+            _ = await self._restore_logins(agent, agent_dir, removed)
+        return replaced
+
+    async def _restore_logins(self, agent: AgentRecord, agent_dir: Path, removed: Mapping[str, object]) -> bool:
+        """Put the removed profiles back and answer whether they are back (nothing removed counts as back).
+
+        Shielded, because a cancelled start restores while its cancellation lands.
+        """
+        if not removed:
+            return True
+        with CancelScope(shield=True):
+            try:
+                await GUEST_CONFIG_LANE.run(partial(self._restore_stored_logins, agent_dir, removed))
+            except (OSError, ValueError, RecursionError, sqlite3.Error) as exc:
+                logger.error(
+                    "[OpenClaw] guest {} did not get its previous subscription login back: {}",
+                    agent.id,
+                    type(exc).__name__,
+                )
+                return False
+        return True
+
+    @staticmethod
+    def _edit_stored_profiles(agent_dir: Path, edit: Callable[[dict[str, object]], bool]) -> None:
+        """Rewrite a stopped guest's stored auth profiles in one write transaction of its state database.
+
+        The database is opened with the refusals of the credential scrub (a symlinked database or sidecar) and without
+        trusting its schema. ``edit`` changes the profiles in place and answers whether it did; only then is the row
+        written back, with a new ``updated_at_ms``. A store that is not a JSON object with a ``profiles`` object is
+        left untouched and raises ``ValueError`` (``RecursionError`` for one nested too deeply to parse). No database,
+        no auth store table in it, or no store row, leaves nothing to edit.
+        """
+        database = guest_database(agent_dir, _STATE_DATABASE)
+        if database is None:
+            return
+        with closing(sqlite3.connect(database, timeout=_AUTH_STORE_LOCK_SECONDS)) as conn:
+            _ = conn.execute("PRAGMA trusted_schema=OFF")
+            _ = conn.execute("BEGIN IMMEDIATE")
+            with conn:
+                has_table = object_call(
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'config_machine_state'"
+                    ).fetchone
+                )
+                if has_table is None:
+                    return
+                cursor = conn.execute(
+                    "SELECT value_json FROM config_machine_state WHERE state_key = 'authProfiles.store'"
+                )
+                row = object_call(cursor.fetchone)
+                match row:
+                    case None:
+                        return
+                    case (str() as value,):
+                        store = json_loads_value(value)
+                    case _:
+                        raise ValueError("The guest's auth profile store is not text")
+                profiles = store.get("profiles") if is_str_dict(store) else None
+                if not is_str_dict(store) or not is_str_dict(profiles):
+                    raise ValueError("The guest's auth profile store has no profiles object")
+                if edit(profiles):
+                    _ = conn.execute(
+                        "UPDATE config_machine_state SET value_json = ?, updated_at_ms = ? "
+                        "WHERE state_key = 'authProfiles.store'",
+                        (json.dumps(store), int(datetime.now(UTC).timestamp() * 1000)),
+                    )
+
+    @staticmethod
+    def _remove_stored_logins(
+        agent_dir: Path, profile_ids: Collection[str], removed: dict[str, object] | None = None
+    ) -> dict[str, object]:
+        """Remove the stored auth profiles among ``profile_ids``, and answer the ones removed.
+
+        ``removed`` is the dict they are put into as they are taken out, for a caller that may be cancelled while this
+        runs on a thread and still has to know what to put back.
+        """
+        removed = {} if removed is None else removed
+
+        def remove(profiles: dict[str, object]) -> bool:
+            for profile_id in profile_ids:
+                if profile_id in profiles:
+                    removed[profile_id] = profiles.pop(profile_id)
+            return bool(removed)
+
+        AgentManager._edit_stored_profiles(agent_dir, remove)
+        return removed
+
+    @staticmethod
+    def _restore_stored_logins(agent_dir: Path, removed: Mapping[str, object]) -> None:
+        """Put back the removed profiles whose id the store lacks; a profile the doctor imported stays."""
+
+        def restore(profiles: dict[str, object]) -> bool:
+            absent = {profile_id: profile for profile_id, profile in removed.items() if profile_id not in profiles}
+            profiles.update(absent)
+            return bool(absent)
+
+        AgentManager._edit_stored_profiles(agent_dir, restore)
+
+    @staticmethod
+    def _handoff_files_exist(agent_dir: Path) -> bool:
+        return any((agent_dir / path).exists() for path in (_LEGACY_AUTH_PROFILES_PATH, _LEGACY_OAUTH_PATH))
+
+    @staticmethod
+    def _remove_oauth_handoff(agent_dir: Path) -> None:
+        """Delete the retired hand-off files: the doctor archives them when it imports, so any left are stale."""
+        try:
+            for path in (_LEGACY_AUTH_PROFILES_PATH, _LEGACY_OAUTH_PATH):
+                (agent_dir / path).unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "[OpenClaw] could not remove the OAuth hand-off files of guest {}: {}",
+                agent_dir.name,
+                type(exc).__name__,
+            )
 
     def _rehearse_guest_state(self, agent: AgentRecord, models: _GuestModels) -> None:
         """Run the failure-prone state steps in a scratch tree so preparation errors never reach the live one."""
@@ -952,6 +1399,7 @@ class AgentManager:
                 agent,
                 models.primary,
                 fallback=models.fallback,
+                catalog=models.catalog,
                 gateway_token=ensure_gateway_token(stage),
             )
             self._atomic_write_json(stage / "openclaw.json", preserve_guest_resources(stage / "openclaw.json", config))
@@ -993,7 +1441,9 @@ class AgentManager:
 
     def _install_guest_config(self, agent: AgentRecord, models: _GuestModels, agent_dir: Path) -> None:
         with GUEST_CONFIG_SCOPES.hold(agent.id):
-            config = self._generate_openclaw_config(agent, models.primary, fallback=models.fallback)
+            config = self._generate_openclaw_config(
+                agent, models.primary, fallback=models.fallback, catalog=models.catalog
+            )
             (agent_dir / ".openclaw").mkdir(parents=True, exist_ok=True)
             _ = _guest_config_fingerprints.pop(str(agent.id), None)
             self._atomic_write_json(
@@ -1004,10 +1454,12 @@ class AgentManager:
         self, agent: AgentRecord, models: _GuestModels, agent_dir: Path
     ) -> tuple[Path, dict[str, str], list[tuple[str, str, str]]]:
         with GUEST_CONFIG_SCOPES.hold(agent.id):
-            self._sync_guest_oauth(agent_dir, models.primary, models.fallback)
+            pending = self._pending_oauth_providers(agent.id, models.primary, models.fallback)
+            self._sync_guest_oauth(agent_dir, pending, models.primary, models.fallback)
             _guest_config_fingerprints[str(agent.id)] = self._guest_config_fingerprint(
                 primary=models.primary,
                 fallback=models.fallback,
+                catalog=models.catalog,
                 resources_profile=self._resources_profile(agent.id),
                 stored_oauth=self._stored_oauth_providers(agent.id),
             )

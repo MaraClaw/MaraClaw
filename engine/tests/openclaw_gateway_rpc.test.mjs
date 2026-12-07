@@ -8,6 +8,10 @@ import test from "node:test";
 
 const source = join(dirname(fileURLToPath(import.meta.url)), "../connectors/openclaw-dispatcher/gateway-rpc.mjs");
 const messageId = "72561c0a-7b00-4ea3-a89b-37f06f93c334";
+// A retry (attempt 2 or 3) of a turn the gateway refused unseen runs under its own idempotency key and run id.
+const runKeyOf = (request) => (request.attempt > 1 ? `${messageId}:${request.attempt}` : messageId);
+const allowlistRefusal = "Model override \"custom/qa-charlie\" is not allowed for agent \"main\" by agents.defaults.modelPolicy.allow. " +
+  "Add \"custom/qa-charlie\" or \"custom/*\" to agents.defaults.modelPolicy.allow, or remove/empty the list to allow any model.";
 const fixturePath = join(dirname(fileURLToPath(import.meta.url)), "fixtures/openclaw_agent_events_2026_11_1.jsonl");
 const preload = `
 import { readFileSync } from "node:fs";
@@ -106,7 +110,7 @@ class FakeSocket {
     if (frame.method === "agent" && ["session_close", "session_timeout", "session_send_error"].includes(process.env.SCENARIO))
       process.stderr.write("agent sent");
     if (frame.method !== "agent" || JSON.stringify(this.methods) !== JSON.stringify(["connect", "sessions.create", "agent"]) ||
-        frame.params.idempotencyKey !== process.env.MESSAGE_ID ||
+        frame.params.idempotencyKey !== process.env.EXPECTED_KEY ||
         frame.params.sessionKey !== "agent:main:hook:maraclaw:session" || frame.params.deliver !== false ||
         frame.params.provider !== "provider" || frame.params.model !== "model/sub" || frame.params.timeout !== 900)
       throw Error("bad agent request");
@@ -156,7 +160,7 @@ class FakeSocket {
         send({runId:process.env.MESSAGE_ID,status:"ok",result:{payloads:[{text:frame.params.message}]}});
         return;
       }
-      if (process.env.SCENARIO !== "cached") send({runId:process.env.MESSAGE_ID,status:"accepted"});
+      if (process.env.SCENARIO !== "cached") send({runId:process.env.EXPECTED_KEY,status:"accepted"});
       if (process.env.SCENARIO.startsWith("abort_")) return;
       if (process.env.SCENARIO === "accepted_disconnect") { this.listeners.close({code:1006, reason:""}); return; }
       if (process.env.SCENARIO === "handler_throws") { this.listeners.message({get data() { throw new RangeError("boom"); }}); return; }
@@ -168,7 +172,7 @@ class FakeSocket {
         const { events, gapMs, terminalText } = JSON.parse(readFileSync(process.env.STREAM_FILE, "utf8"));
         const emitAll = (index) => {
           if (index === events.length) {
-            send({runId:process.env.MESSAGE_ID,status:"ok",result:{payloads:[{text:terminalText}]}});
+            send({runId:process.env.EXPECTED_KEY,status:"ok",result:{payloads:[{text:terminalText}]}});
             return;
           }
           this.emit(events[index]);
@@ -199,7 +203,8 @@ function spawnAdapter(scenario, requestOverrides, streamScript = null, tokenFile
     const child = spawnSync(process.execPath, ["--import", join(directory, "preload.mjs"),
       join(directory, "gateway-rpc.mjs"), join(directory, "request.json")], {
       encoding:"utf8", timeout:5000, maxBuffer:16 * 1024 * 1024,
-      env:{...process.env, SCENARIO:scenario, MESSAGE_ID:messageId, STREAM_FILE:join(directory, "stream.json")},
+      env:{...process.env, SCENARIO:scenario, MESSAGE_ID:messageId, EXPECTED_KEY:runKeyOf(requestOverrides),
+        STREAM_FILE:join(directory, "stream.json")},
     });
     return child;
   } finally {
@@ -444,10 +449,19 @@ const recordedTurns = [
   gateway:{startSeen:false, bootId:"c5efb629-09c1-476f-a3e5-453991d23c23", status:"error",
     summary:"Input completion retry conflicts with the committed input", acceptedAt:1796293379285,
     error:{code:"UNAVAILABLE", message:"Input completion retry conflicts with the committed input"}}},
+  // The refusal of a turn whose model the guest's allowlist did not hold yet, shaped like the answer a live 2026.12.3 guest
+  // gave (evidence exp-f2.out); the gateway never started the turn. Its ids are synthetic.
+  {source:"live model allowlist refusal (accepted, then error without a start)", recordedRunId:"3d8a1c52-9b1e-4f6e-8f43-5a8b1d0e7c11",
+    bootId:"6143ce38-93cc-4ba0-9f88-4fe810655c33", steps:[
+    {"ok":true,"payload":{"runId":"3d8a1c52-9b1e-4f6e-8f43-5a8b1d0e7c11","agentId":"main","status":"accepted","acceptedAt":1796536289751}},
+    {"ok":false,"payload":{"runId":"3d8a1c52-9b1e-4f6e-8f43-5a8b1d0e7c11","status":"error","summary":allowlistRefusal},"error":{"code":"UNAVAILABLE","message":allowlistRefusal}},
+  ], outcome:{kind:"terminal", admission:"accepted", status:"error", text:"", code:null},
+  gateway:{startSeen:false, bootId:"6143ce38-93cc-4ba0-9f88-4fe810655c33", status:"error", summary:allowlistRefusal,
+    acceptedAt:1796536289751, error:{code:"UNAVAILABLE", message:allowlistRefusal}}},
 ];
 
 function replayTurn({ recordedRunId, bootId, steps }, request) {
-  const retarget = (step) => JSON.parse(JSON.stringify(step).replaceAll(recordedRunId, messageId));
+  const retarget = (step) => JSON.parse(JSON.stringify(step).replaceAll(recordedRunId, runKeyOf(request)));
   const child = spawnAdapter("replay", request, {server:{version:"2026.12.1", bootId}, steps:steps.map(retarget)});
   assert.equal(child.status, 0, `${child.error ?? ""}${child.stderr}`);
   const { timing, ...outcome } = JSON.parse(child.stdout);
@@ -473,6 +487,28 @@ test("reportGateway must be a boolean and a turn that was not admitted carries n
     assert.equal(outcome.kind, "not_admitted", scenario);
     assert.ok(!("gateway" in outcome), scenario);
   }
+});
+
+test("a retry runs under its own idempotency key and run id while every printed outcome reports the message id", () => {
+  for (const attempt of [2, 3]) {
+    for (const turn of recordedTurns) {
+      assert.deepEqual(replayTurn(turn, {reportGateway:true, attempt}),
+        {version:1, messageId, runId:messageId, ...turn.outcome, gateway:turn.gateway}, `${turn.source}, attempt ${attempt}`);
+    }
+  }
+});
+
+test("attempt 1 and an absent attempt keep the message id as idempotency key and run id", () => {
+  for (const turn of recordedTurns) {
+    for (const request of [{}, {attempt:1}]) {
+      assert.deepEqual(replayTurn(turn, {reportGateway:true, ...request}),
+        {version:1, messageId, runId:messageId, ...turn.outcome, gateway:turn.gateway}, turn.source);
+    }
+  }
+});
+
+test("an attempt that is not an integer from 1 to 3 is conclusively not submitted", () => {
+  for (const invalid of [0, 4, 1.5, "2", null, true]) assertNotSubmitted(spawnAdapter("accepted", {attempt:invalid}), "invalid_request");
 });
 
 // The fake gateway logs each sessions.abort request to stderr as one "ABORT <params>" line.
@@ -564,10 +600,10 @@ const agentDelta = (delta, extra = {}, runId = messageId) =>
 const chatDelta = (deltaText, extra = {}, runId = messageId) =>
   ({type:"event", event:"chat", payload:{runId, state:"delta", deltaText, ...extra}});
 
-function fixtureReplay() {
+function fixtureReplay(runId = messageId) {
   const frames = readFileSync(fixturePath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
   const recordedRunId = frames.find((frame) => frame.id === "agent").payload.runId;
-  const retarget = (frame) => JSON.parse(JSON.stringify(frame).replaceAll(recordedRunId, messageId));
+  const retarget = (frame) => JSON.parse(JSON.stringify(frame).replaceAll(recordedRunId, runId));
   const events = frames.filter((frame) => frame.type === "event" && frame.event !== "connect.challenge").map(retarget);
   const terminal = frames.filter((frame) => frame.type === "res" && frame.id === "agent").at(-1);
   return { events, text: terminal.payload.result.payloads[0].text };
@@ -667,6 +703,15 @@ test("without v2 stream:true the output is the single unchanged outcome line", (
   }
 });
 
+test("a retry streams the live text of its own run id under the plain message id", () => {
+  const { events, text } = fixtureReplay(`${messageId}:2`);
+  const { deltas, outcome } = runStream(events, text, {request:{...streamRequest, attempt:2}});
+  assert.ok(deltas.length >= 1);
+  assert.ok(deltas.every((delta) => delta.messageId === messageId));
+  assert.equal(applyDeltas(deltas), text);
+  assert.equal(outcome.runId, messageId);
+});
+
 test("a version 2 request must say whether it streams", () => {
   for (const request of [{version:2}, {version:2, stream:"yes"}, {version:3, stream:true}]) {
     assertNotSubmitted(spawnAdapter("accepted", request), "invalid_request");
@@ -684,7 +729,7 @@ const waitAnswers = {
   error: {line:753, recordedRunId:"65165f79-85fd-4d2b-abbd-ff32bbac50fb", payload:{"runId":"65165f79-85fd-4d2b-abbd-ff32bbac50fb","status":"error","error":"Input completion retry conflicts with the committed input","startedAt":1796293525802,"endedAt":1796293526908}},
 };
 
-const retargeted = (recordedRunId, value) => JSON.parse(JSON.stringify(value).replaceAll(recordedRunId, messageId));
+const retargeted = (recordedRunId, value, runId = messageId) => JSON.parse(JSON.stringify(value).replaceAll(recordedRunId, runId));
 const sessionKey = "agent:main:hook:maraclaw:session";
 
 // Runs the adapter against the fake with tracing and returns the outcome next to what each socket carried.
@@ -707,9 +752,9 @@ function traced(scenario, request, script) {
 // The first socket carries the recorded start of `turn` and then drops; the adapter reconnects and asks agent.wait.
 function settle(turn, answers, { request = {reportGateway:true}, steps = turn.steps.slice(0, 2),
   drop = [{close:{code:1006, reason:""}}], server = {version:"2026.12.1", bootId:turn.bootId}, resume = {} } = {}) {
-  return traced("replay", request, {server, steps:[...steps, ...drop].map((step) => retargeted(turn.recordedRunId, step)),
+  return traced("replay", request, {server, steps:[...steps, ...drop].map((step) => retargeted(turn.recordedRunId, step, runKeyOf(request))),
     resume:{server:{version:"2026.12.1", bootId:turn.bootId},
-      waits:answers.map(({ recordedRunId, payload, ...rest }) => ({...rest, payload:retargeted(recordedRunId, payload)})),
+      waits:answers.map(({ recordedRunId, payload, ...rest }) => ({...rest, payload:retargeted(recordedRunId, payload, runKeyOf(request))})),
       ...resume}});
 }
 
@@ -729,6 +774,15 @@ test("a socket lost after acceptance is settled by agent.wait on one new connect
   const plain = settle(recordedTurns[0], [waitAnswers.ok], {request:{}});
   assert.deepEqual(plain.outcome, {version:1, messageId, kind:"terminal", admission:"accepted", runId:messageId, status:"ok",
     text:"lab4 E1 norm", code:null});
+});
+
+test("a retry settled by agent.wait asks for the gateway's own run id and still reports the message id", () => {
+  const run = settle(recordedTurns[0], [waitAnswers.ok], {request:{reportGateway:true, attempt:2}});
+  assert.deepEqual(run.waits, [{runId:`${messageId}:2`, timeoutMs:20000}]);
+  assert.deepEqual(run.sentOn(2), ["connect", "agent.wait"]);
+  assert.equal(run.outcome.kind, "terminal");
+  assert.equal(run.outcome.runId, messageId);
+  assert.equal(run.outcome.text, "lab4 E1 norm");
 });
 
 test("a provider timeout or a queue withdrawal answered with an end is a terminal timeout without text", () => {

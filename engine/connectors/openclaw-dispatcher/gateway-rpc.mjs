@@ -21,7 +21,8 @@ if ((request.version !== 1 && request.version !== 2) || (request.version === 2 &
     !Number.isInteger(request.timeoutSeconds) || request.timeoutSeconds <= 0 ||
     !(request.modelRef === null || (typeof request.modelRef === "string" && /^[^/]+\/.+/.test(request.modelRef))) ||
     (request.extraSystemPrompt !== undefined && (typeof request.extraSystemPrompt !== "string" || !request.extraSystemPrompt)) ||
-    (request.reportGateway !== undefined && typeof request.reportGateway !== "boolean")) {
+    (request.reportGateway !== undefined && typeof request.reportGateway !== "boolean") ||
+    (request.attempt !== undefined && !(Number.isInteger(request.attempt) && request.attempt >= 1 && request.attempt <= 3))) {
   process.stderr.write("invalid request\n");
   early = notAdmitted("invalid_request");
 } else {
@@ -41,6 +42,10 @@ const streaming = request.version === 2 && request.stream === true;
 // `reportGateway: true` adds a `gateway` object with the gateway's own answer to terminal and uncertain outcomes. It is
 // opt-in because an older engine rejects unknown outcome keys and can still run turns through this file mid-deploy.
 const reportGateway = request.reportGateway === true;
+// The gateway replays the cached terminal of a duplicate idempotency key, so a retry (`attempt` 2 or 3) of a turn it refused
+// unseen runs under its own key and run id. Attempt 1 and an absent `attempt` keep the message id. Everything this adapter
+// prints still reports the message id as the run id.
+const runKey = request.attempt > 1 ? `${request.messageId}:${request.attempt}` : request.messageId;
 // Copied verbatim from each answer correlated to this turn, the last one winning, so the engine classifies on them.
 const answerFields = ["status", "summary", "stopReason", "timeoutPhase", "providerStarted", "reason", "pendingInputId",
   "replaySafe", "acceptedAt"];
@@ -149,7 +154,7 @@ const result = early ?? await new Promise((resolve) => {
   // with `replace: true` and non-empty text is an explicit snapshot (the empty one before final is ignored).
   function onStreamEvent(frame) {
     const body = frame.payload;
-    if (!body || typeof body !== "object" || body.runId !== request.messageId) return;
+    if (!body || typeof body !== "object" || body.runId !== runKey) return;
     if (frame.event === "agent") {
       const data = body.data;
       if (body.stream !== "assistant" || !data || typeof data !== "object") return;
@@ -175,7 +180,8 @@ const result = early ?? await new Promise((resolve) => {
     }
     // A copy, so a close after the answer cannot change what is reported.
     const answer = reportGateway && outcome.kind !== "not_admitted" ? { gateway: { ...gateway } } : {};
-    resolve({ version: 1, messageId: request.messageId, ...outcome, ...answer, timing });
+    const reported = outcome.runId === runKey ? { ...outcome, runId: request.messageId } : outcome;
+    resolve({ version: 1, messageId: request.messageId, ...reported, ...answer, timing });
   }
 
   function fail(code) {
@@ -217,7 +223,7 @@ const result = early ?? await new Promise((resolve) => {
   // A lifecycle start for this run shows the gateway began executing it. Its absence proves nothing: events can be lost.
   function noteStart(frame) {
     const body = frame.payload;
-    if ((phase === "submitted" || phase === "accepted") && frame.event === "agent" && body?.runId === request.messageId &&
+    if ((phase === "submitted" || phase === "accepted") && frame.event === "agent" && body?.runId === runKey &&
         body.stream === "lifecycle" && body.data?.phase === "start") gateway.startSeen = true;
   }
 
@@ -229,7 +235,7 @@ const result = early ?? await new Promise((resolve) => {
 
   function submitAgent() {
     const params = { message: neutralizeResetCommand(request.message), sessionKey: request.sessionKey,
-      idempotencyKey: request.messageId, deliver: false, timeout: request.timeoutSeconds };
+      idempotencyKey: runKey, deliver: false, timeout: request.timeoutSeconds };
     if (request.extraSystemPrompt !== undefined) params.extraSystemPrompt = request.extraSystemPrompt;
     if (request.modelRef !== null) {
       const separator = request.modelRef.indexOf("/");
@@ -451,7 +457,7 @@ const result = early ?? await new Promise((resolve) => {
       return;
     }
     if (!payload || typeof payload !== "object" || Array.isArray(payload) ||
-        payload.runId !== request.messageId || typeof payload.status !== "string") {
+        payload.runId !== runKey || typeof payload.status !== "string") {
       fail("invalid_agent_response");
       return;
     }

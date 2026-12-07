@@ -32,6 +32,7 @@ from app.services.openclaw_guest_config import GuestConfigWriteError, apply_gues
 from app.services.openclaw_model_selection import (
     NoCompanyModelError,
     ResolvedModel,
+    RouteChoice,
     choose_route,
     resolve_stored_model,
 )
@@ -173,7 +174,15 @@ async def _claim_joined(
         route = await choose_route(agent, fresh=True)
     except NoCompanyModelError:
         return _model_unavailable(message, agent)
-    claim = SharedClaim(
+    claim = _routed_claim(request, agent, message, body, route)
+    return await _deliver(agent, claim, ResolvedModel(route.bundle, route.model), sealed)
+
+
+def _routed_claim(
+    request: SharedDispatchRequest, agent: AgentRecord, message: GatewayMessageRecord, body: str, route: RouteChoice
+) -> SharedClaim:
+    """``body`` delivered on ``route``: the selection ``claim_head`` writes onto the row."""
+    return SharedClaim(
         message.id,
         agent.id,
         message.conversation_id or "",
@@ -183,13 +192,16 @@ async def _claim_joined(
         route.reason,
         request.now,
     )
-    return await _deliver(agent, claim, ResolvedModel(route.bundle, route.model), sealed)
 
 
 async def _claim_stored(
     request: SharedDispatchRequest, access: LaneAccess, message: GatewayMessageRecord
 ) -> SharedClaimResult:
-    """Legacy/other-entry rows (and a released, already frozen batch) run on EXACTLY their stored selection."""
+    """Legacy/other-entry rows (and a released, already frozen batch) keep their stored selection while it is assigned.
+
+    A stored model the agent no longer has assigned (the company switched or retired it) is never substituted by
+    ``resolve_stored_model``; the turn is routed like a fresh one instead (``_claim_rerouted``).
+    """
     agent = access.agent
     if agent is None:
         return _blocked("agent_unavailable")
@@ -197,7 +209,7 @@ async def _claim_stored(
     if message.guest_model_ref is not None:
         resolved = await resolve_stored_model(agent, message.guest_model_ref)
         if resolved is None:
-            return _model_unavailable(message, agent)
+            return await _claim_rerouted(request, agent, message)
     claim = SharedClaim(
         message.id,
         agent.id,
@@ -209,6 +221,31 @@ async def _claim_stored(
         request.now,
     )
     return await _deliver(agent, claim, resolved, None)
+
+
+async def _claim_rerouted(
+    request: SharedDispatchRequest, agent: AgentRecord, message: GatewayMessageRecord
+) -> SharedClaimResult:
+    """Route a turn whose stored model is no longer assigned like a fresh one; blocked only without any usable model.
+
+    ``_deliver`` applies the guest configuration of the fresh route before the delivery, and ``claim_head`` records
+    its slot, model and reason on the row, so the dispatcher and the response-identity guard see the new selection.
+    """
+    try:
+        route = await choose_route(agent, fresh=True)
+    except NoCompanyModelError:
+        return _model_unavailable(message, agent)
+    claim = _routed_claim(request, agent, message, message.content, route)
+    result = await _deliver(agent, claim, ResolvedModel(route.bundle, route.model), None)
+    if result.message is not None:
+        logger.info(
+            "[OpenClaw] human lane turn {} for {} re-routed from unassigned model {} to {}",
+            message.id,
+            agent.id,
+            message.guest_model_ref,
+            route.ref,
+        )
+    return result
 
 
 def _model_unavailable(message: GatewayMessageRecord, agent: AgentRecord) -> SharedClaimResult:

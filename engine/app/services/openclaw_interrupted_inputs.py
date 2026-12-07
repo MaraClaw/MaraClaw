@@ -16,6 +16,7 @@ from uuid import UUID
 from pydantic import TypeAdapter, ValidationError
 
 from app.services.openclaw_recovered_inputs import READ_SECONDS, read_session
+from app.services.openclaw_run_ids import message_run_ids
 from app.services.openclaw_transcript import _deadline_handler
 
 _names = TypeAdapter(list[tuple[str]])
@@ -27,20 +28,24 @@ class Interruption(StrEnum):
     WHILE_RUNNING = "while_running"
 
 
-def _cancelled_before_start(db: sqlite3.Connection, session_key: str, run_id: str) -> bool:
+def _cancelled_before_start(db: sqlite3.Connection, session_key: str, message_id: UUID) -> bool:
     columns = _names.validate_python(
         db.execute("SELECT name FROM pragma_table_info('session_pending_inputs')").fetchall()
     )
     # Agent schema 42 (2026.11.13) records no end cause, so a cancelled row there does not say why.
     if ("end_cause",) not in columns:
         return False
-    rows = _pending.validate_python(
-        db.execute(
-            "SELECT state, end_cause, consumed_event_id FROM session_pending_inputs "
-            "WHERE session_key = ? AND run_id = ? AND idempotency_key = ? LIMIT 2",
-            (session_key, run_id, f"{run_id}:user"),
-        ).fetchall()
-    )
+    rows = [
+        row
+        for run_id in message_run_ids(message_id)
+        for row in _pending.validate_python(
+            db.execute(
+                "SELECT state, end_cause, consumed_event_id FROM session_pending_inputs "
+                "WHERE session_key = ? AND run_id = ? AND idempotency_key = ? LIMIT 2",
+                (session_key, run_id, f"{run_id}:user"),
+            ).fetchall()
+        )
+    ]
     return len(rows) == 1 and rows[0] == ("cancelled", "restart-unrecoverable", None)
 
 
@@ -71,10 +76,9 @@ def interruption(db: sqlite3.Connection, session_key: str, message_id: UUID) -> 
     Evidence of both kinds at once contradicts itself and is ``None`` too. SQLite failures propagate.
     """
     db.set_progress_handler(_deadline_handler(READ_SECONDS), 1000)
-    run_id = str(message_id)
     try:
-        before = _cancelled_before_start(db, session_key, run_id)
-        during = _killed_while_running(db, session_key, run_id)
+        before = _cancelled_before_start(db, session_key, message_id)
+        during = _killed_while_running(db, session_key, str(message_id))
     except ValidationError:
         return None
     if before == during:

@@ -22,6 +22,7 @@ from app.services.agent_state_snapshot import SnapshotBusyError, SnapshotDeleteE
 from app.services.company_transfer_connectors import stop_free_transfer_connectors
 from app.services.company_transfer_credentials import scrub_credentials
 from app.services.docker_capacity import DockerBusyError, background_docker
+from app.services.enterprise_llm import company_provider_rows
 from app.services.openclaw_update_gate import OpenClawUpdateGateError, assert_no_active_run
 
 PROGRESS_BUDGET_SECONDS: Final = 300.0
@@ -64,6 +65,7 @@ async def complete_cleanup(item: TransferCleanupRecord) -> str | None:
                 primary = next((model for model in models if model.id == agent.primary_model_id), None)
                 primary = primary or next(iter(models), None)
                 fallback = next((model for model in models if model.id == agent.fallback_model_id), None)
+                catalog = company_provider_rows(models, transfer.target_tenant_id)
                 await to_thread.run_sync(
                     lambda: scrub_credentials(
                         agent_manager._agent_dir(agent.id), free=False, source_tool_names=source_names
@@ -71,7 +73,7 @@ async def complete_cleanup(item: TransferCleanupRecord) -> str | None:
                 )
                 _guest_config_fingerprints.pop(str(agent.id), None)
                 _ = await to_thread.run_sync(
-                    lambda: agent_manager.write_guest_config(agent, primary=primary, fallback=fallback)
+                    lambda: agent_manager.write_guest_config(agent, primary=primary, fallback=fallback, catalog=catalog)
                 )
             case _:
                 assert_never(item.choice)

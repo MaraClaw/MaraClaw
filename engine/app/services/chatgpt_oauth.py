@@ -18,6 +18,7 @@ from app.core.json_types import (
     json_object_from,
     json_value_from_response,
 )
+from app.services.oauth_errors import REFRESH_TOKEN_ERRORS, is_terminal_grant_error, token_error_code
 
 OPENAI_OAUTH_ISSUER = "https://auth.openai.com"
 OPENAI_TOKEN_URL = f"{OPENAI_OAUTH_ISSUER}/oauth/token"
@@ -60,11 +61,12 @@ class ChatGPTOAuthTokens:
 
 @dataclass(frozen=True, slots=True)
 class TokenPoll:
-    """Outcome of one code exchange or refresh call; name retained for refresh consumers."""
+    """Outcome of one code exchange or refresh call; ``terminal`` means the grant is dead, so retrying is futile."""
 
     status: Literal["authorized", "expired", "denied", "error"]
     tokens: ChatGPTOAuthTokens | None = None
     error: str | None = None
+    terminal: bool = False
 
 
 class HttpxChatGPTOAuthTransport:
@@ -158,12 +160,13 @@ def interpret_token_response(status: int, payload: JsonObject) -> TokenPoll:
         except ValueError:
             return TokenPoll(status="error", error="Invalid ChatGPT token response")
 
-    error = json_as_str(payload.get("error")) or ""
+    error = token_error_code(payload)
+    terminal = is_terminal_grant_error(status, error)
     if error == "access_denied":
-        return TokenPoll(status="denied", error="ChatGPT authorization was denied")
-    if error in {"expired_token", "invalid_grant"}:
-        return TokenPoll(status="expired", error="ChatGPT authorization expired; connect again")
-    return TokenPoll(status="error", error="ChatGPT token request failed")
+        return TokenPoll(status="denied", error="ChatGPT authorization was denied", terminal=terminal)
+    if error in {"expired_token", "invalid_grant", *REFRESH_TOKEN_ERRORS}:
+        return TokenPoll(status="expired", error="ChatGPT authorization expired; connect again", terminal=terminal)
+    return TokenPoll(status="error", error="ChatGPT token request failed", terminal=terminal)
 
 
 async def exchange_authorization_code(

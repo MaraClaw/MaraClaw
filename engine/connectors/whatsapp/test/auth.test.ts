@@ -200,12 +200,12 @@ test('restores non-empty SDK sessions and exchanges messages after parent-store 
     const encrypted = await restoredRepo.encryptMessage({ jid: receiverJid, data: plaintext });
     const decrypted = await receiverRepo.decryptMessage({ jid: senderJid,
       type: encrypted.type, ciphertext: encrypted.ciphertext });
-    assert.deepEqual(decrypted, plaintext);
+    assert.deepEqual(Buffer.from(decrypted), plaintext);
     const reply = Buffer.from('synthetic encrypted reply');
     const encryptedReply = await receiverRepo.encryptMessage({ jid: senderJid, data: reply });
     const decryptedReply = await restoredRepo.decryptMessage({ jid: receiverJid,
       type: encryptedReply.type, ciphertext: encryptedReply.ciphertext });
-    assert.deepEqual(decryptedReply, reply);
+    assert.deepEqual(Buffer.from(decryptedReply), reply);
     assert.equal(failures, 0);
   } finally {
     senderRepo.close?.(); receiverRepo.close?.(); restoredRepo?.close?.();
@@ -230,7 +230,7 @@ test('keeps SDK sender-key serialization as bytes through the parent store', asy
       groupId: group, axolotlSenderKeyDistributionMessage: encrypted.senderKeyDistributionMessage,
     } });
     const decrypted = await receiverRepo.decryptGroupMessage({ group, authorJid, msg: encrypted.ciphertext });
-    assert.deepEqual(decrypted, plaintext);
+    assert.deepEqual(Buffer.from(decrypted), plaintext);
     assert.throws(() => parseKey('session', Buffer.from([1, 2])), z.ZodError);
     assert.throws(() => parseKey('session', { version: 'v1', _sessions: { broken: null } }), z.ZodError);
     assert.throws(() => parseKey('session', { version: 'v1', _sessions: { broken: {} } }), z.ZodError);

@@ -12,9 +12,20 @@ from dataclasses import dataclass
 from typing import Annotated, ClassVar, Final
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, TypeAdapter, ValidationError
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+)
 
 from app.core.json_types import JsonValue
+from app.services.openclaw_run_ids import engine_run_id
 from app.services.openclaw_transcript import MAX_EVENT_BYTES, _deadline_handler
 
 MAX_ENTRY_CHARS: Final = 1024 * 1024
@@ -23,6 +34,8 @@ READ_SECONDS: Final = 2.0
 _nodes = TypeAdapter(list[tuple[str, str]])
 _rows = TypeAdapter(list[tuple[int, str | None, bytes | None]])
 type _Id = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=512)]
+# The run ids of the engine's own turns are read as the message id, whichever attempt ran (``openclaw_run_ids``).
+type _EngineRunId = Annotated[str, AfterValidator(engine_run_id)]
 
 
 class _Flags(BaseModel):
@@ -41,7 +54,7 @@ class _Flags(BaseModel):
 
 
 class _Run(_Flags):
-    run_id: _Id | None = Field(default=None, alias="runId")
+    run_id: Annotated[_Id, AfterValidator(engine_run_id)] | None = Field(default=None, alias="runId")
     run_terminal: StrictBool = Field(default=False, alias="runTerminal")
 
 
@@ -49,7 +62,7 @@ class _Provenance(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
     kind: str
     source_tool: str | None = Field(default=None, alias="sourceTool")
-    run_id: str | None = Field(default=None, alias="runId")
+    run_id: _EngineRunId | None = Field(default=None, alias="runId")
 
 
 class _Message(BaseModel):
@@ -77,7 +90,14 @@ class SessionEvent(BaseModel):
     def input_of(self, run_id: str) -> bool:
         """The engine's own input of ``run_id``: the adapter submits it with idempotency key ``<run id>:user``."""
         said = self.said
-        return said is not None and said.role == "user" and said.idempotency_key == f"{run_id}:user"
+        key = None if said is None else said.idempotency_key
+        return (
+            said is not None
+            and said.role == "user"
+            and key is not None
+            and key.endswith(":user")
+            and engine_run_id(key.removesuffix(":user")) == run_id
+        )
 
     def reply_of(self, run_id: str) -> bool:
         """A completed assistant reply of ``run_id``, with the stop reasons the reply reader accepts."""
@@ -110,6 +130,11 @@ class SessionEntry(BaseModel):
     lifecycle_run_id: JsonValue = Field(default=None, alias="lifecycleRunId")
     resume_after_restart: JsonValue = Field(default=None, alias="resumeAfterRestart")
     main_restart_recovery: JsonValue = Field(default=None, alias="mainRestartRecovery")
+
+    @field_validator("last_run_id")
+    @classmethod
+    def _engine_last_run(cls, run_id: JsonValue) -> JsonValue:
+        return engine_run_id(run_id) if isinstance(run_id, str) else run_id
 
     @property
     def at_rest(self) -> bool:

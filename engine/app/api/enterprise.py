@@ -87,9 +87,13 @@ from app.services.chatgpt_subscription_types import (
 )
 from app.services.company_capacity import require_account_slot
 from app.services.enterprise_llm import (
+    apply_company_slots,
     assert_can_manage_model,
     assert_llm_pool_admin,
+    company_slots_mutation,
     is_llm_pool_admin,
+    lock_company_slots,
+    primary_slot_updates,
     require_llm_pool_tenant_id,
     resolve_llm_pool_tenant_id,
     serialize_llm_model,
@@ -382,40 +386,43 @@ async def add_llm_model(
 async def _add_llm_model(data: LLMModelCreate, tenant_id: str | None, current_user: UserRecord) -> LLMModelOut:
     """Add a new LLM model to the tenant's pool (org/platform admin)."""
     tid = require_llm_pool_tenant_id(current_user, tenant_id)
-    model = await llm_model_dao.create(
-        obj_in={
-            "provider": data.provider,
-            "model": data.model,
-            "api_key_encrypted": data.api_key,
-            "base_url": data.base_url,
-            "label": data.label,
-            "temperature": data.temperature,
-            "max_tokens_per_day": data.max_tokens_per_day,
-            "enabled": data.enabled,
-            "supports_vision": data.supports_vision,
-            "max_output_tokens": data.max_output_tokens,
-            "request_timeout": data.request_timeout,
-            "reasoning_effort": data.reasoning_effort,
-            "tenant_id": tid,
-        }
-    )
-
     assigned_primary = False
     assigned_fallback = False
     changes: dict[str, object] = {"created": field_change(False, True)}
-    if model.tenant_id and model.enabled:
-        tenant = await tenant_dao.get(model.tenant_id)
-        if tenant:
+    # The tenant lock comes before the INSERT: its foreign key takes FOR KEY SHARE on the tenant row, and two admins
+    # holding that share would deadlock waiting to upgrade it.
+    async with company_slots_mutation(tid) as tenant:
+        model = await llm_model_dao.create(
+            obj_in={
+                "provider": data.provider,
+                "model": data.model,
+                "api_key_encrypted": data.api_key,
+                "base_url": data.base_url,
+                "label": data.label,
+                "temperature": data.temperature,
+                "max_tokens_per_day": data.max_tokens_per_day,
+                "enabled": data.enabled,
+                "supports_vision": data.supports_vision,
+                "max_output_tokens": data.max_output_tokens,
+                "request_timeout": data.request_timeout,
+                "reasoning_effort": data.reasoning_effort,
+                "tenant_id": tid,
+            }
+        )
+        if tenant and model.enabled:
+            updates: dict[str, uuid.UUID | None] = {}
             if tenant.default_model_id is None:
-                changes.update(_llm_slot_changes(tenant, {"default_model_id": model.id}))
-                _ = await tenant_dao.update(db_obj=tenant, obj_in={"default_model_id": model.id})
-                assigned_primary = True
+                updates["default_model_id"] = model.id
             elif getattr(tenant, "default_fallback_model_id", None) is None:
-                changes.update(_llm_slot_changes(tenant, {"default_fallback_model_id": model.id}))
-                _ = await tenant_dao.update(db_obj=tenant, obj_in={"default_fallback_model_id": model.id})
-                assigned_fallback = True
-            if assigned_primary or assigned_fallback:
-                schedule_company_models_push(tenant.id)
+                updates["default_fallback_model_id"] = model.id
+            if updates:
+                changes.update(_llm_slot_changes(tenant, updates))
+                _ = await apply_company_slots(tenant, updates)
+                assigned_primary = "default_model_id" in updates
+                assigned_fallback = "default_fallback_model_id" in updates
+        if model.enabled:
+            # An enabled model that fills no slot still adds its key to the company catalog every guest carries.
+            schedule_company_models_push(tid)
 
     await write_admin_audit(
         actor=current_user,
@@ -441,7 +448,7 @@ async def set_default_llm_model(model_id: uuid.UUID, current_user: UserRecord = 
 
 
 async def _set_default_llm_model(model_id: uuid.UUID, current_user: UserRecord) -> None:
-    """Mark this model as the tenant's default for new agents."""
+    """Make this model the company primary; every agent of the company follows it."""
     model = await llm_model_dao.get(model_id)
     if not model:
         raise HTTPException(status_code=404, detail="Model not found")
@@ -451,37 +458,22 @@ async def _set_default_llm_model(model_id: uuid.UUID, current_user: UserRecord) 
     if not model.enabled:
         raise HTTPException(status_code=400, detail="Model is disabled")
 
-    tenant = await tenant_dao.get(model.tenant_id)
-    if not tenant:
-        raise HTTPException(status_code=404, detail="Tenant not found")
-
-    previous_default = tenant.default_model_id
-    updates: dict[str, uuid.UUID | None] = {"default_model_id": model.id}
-    if getattr(tenant, "default_fallback_model_id", None) == model.id:
-        updates["default_fallback_model_id"] = None
-    changes = _llm_slot_changes(tenant, updates)
-    _ = await tenant_dao.update(db_obj=tenant, obj_in=updates)
-
-    if previous_default and previous_default != model.id:
-        _ = await agent_dao.migrate_primary_model(
-            tenant_id=tenant.id,
-            old_model_id=previous_default,
-            new_model_id=model.id,
+    async with company_slots_mutation(model.tenant_id) as tenant:
+        if not tenant:
+            raise HTTPException(status_code=404, detail="Tenant not found")
+        updates = primary_slot_updates(model, tenant)
+        changes = _llm_slot_changes(tenant, updates)
+        _ = await apply_company_slots(tenant, updates)
+        schedule_company_models_push(tenant.id)
+        await write_admin_audit(
+            actor=current_user,
+            action="llm_model_set_default",
+            target_type="llm_model",
+            target_id=model.id,
+            tenant_id=model.tenant_id,
+            changes=changes,
+            details=_llm_audit_metadata(model),
         )
-        logger.info(
-            f"[set_default_llm_model] Migrated agents in tenant {tenant.id} from {previous_default} -> {model.id}"
-        )
-    await agent_dao.clear_other_slots_matching(tenant_id=tenant.id, model_id=model.id, keep="primary")
-    schedule_company_models_push(tenant.id)
-    await write_admin_audit(
-        actor=current_user,
-        action="llm_model_set_default",
-        target_type="llm_model",
-        target_id=model.id,
-        tenant_id=model.tenant_id,
-        changes=changes,
-        details=_llm_audit_metadata(model),
-    )
 
 
 @router.post("/llm-models/{model_id}/set-fallback", status_code=status.HTTP_204_NO_CONTENT)
@@ -491,7 +483,7 @@ async def set_fallback_llm_model(model_id: uuid.UUID, current_user: UserRecord =
 
 
 async def _set_fallback_llm_model(model_id: uuid.UUID, current_user: UserRecord) -> None:
-    """Mark this model as the tenant's fallback for agents."""
+    """Make this model the company fallback; every agent of the company follows it."""
     model = await llm_model_dao.get(model_id)
     if not model:
         raise HTTPException(status_code=404, detail="Model not found")
@@ -501,35 +493,29 @@ async def _set_fallback_llm_model(model_id: uuid.UUID, current_user: UserRecord)
     if not model.enabled:
         raise HTTPException(status_code=400, detail="Model is disabled")
 
-    tenant = await tenant_dao.get(model.tenant_id)
-    if not tenant:
-        raise HTTPException(status_code=404, detail="Tenant not found")
-    if tenant.default_model_id == model.id:
-        raise HTTPException(
-            status_code=400,
-            detail="Fallback must be different from the primary model",
-        )
+    async with company_slots_mutation(model.tenant_id) as tenant:
+        if not tenant:
+            raise HTTPException(status_code=404, detail="Tenant not found")
+        if tenant.default_model_id == model.id:
+            raise HTTPException(
+                status_code=400,
+                detail="Fallback must be different from the primary model",
+            )
 
-    previous_fallback = getattr(tenant, "default_fallback_model_id", None)
-    changes = _llm_slot_changes(tenant, {"default_fallback_model_id": model.id})
-    _ = await tenant_dao.update(db_obj=tenant, obj_in={"default_fallback_model_id": model.id})
-    _ = await agent_dao.migrate_fallback_model(
-        tenant_id=tenant.id,
-        old_model_id=previous_fallback,
-        new_model_id=model.id,
-    )
-    await agent_dao.clear_other_slots_matching(tenant_id=tenant.id, model_id=model.id, keep="fallback")
-    schedule_company_models_push(tenant.id)
-    logger.info(f"[set_fallback_llm_model] Set fallback for tenant {tenant.id} to {model.id}")
-    await write_admin_audit(
-        actor=current_user,
-        action="llm_model_set_fallback",
-        target_type="llm_model",
-        target_id=model.id,
-        tenant_id=model.tenant_id,
-        changes=changes,
-        details=_llm_audit_metadata(model),
-    )
+        updates: dict[str, uuid.UUID | None] = {"default_fallback_model_id": model.id}
+        changes = _llm_slot_changes(tenant, updates)
+        _ = await apply_company_slots(tenant, updates)
+        schedule_company_models_push(tenant.id)
+        logger.info(f"[set_fallback_llm_model] Set fallback for tenant {tenant.id} to {model.id}")
+        await write_admin_audit(
+            actor=current_user,
+            action="llm_model_set_fallback",
+            target_type="llm_model",
+            target_id=model.id,
+            tenant_id=model.tenant_id,
+            changes=changes,
+            details=_llm_audit_metadata(model),
+        )
 
 
 @router.delete("/llm-models/{model_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -550,6 +536,8 @@ async def _remove_llm_model(model_id: uuid.UUID, force: bool, current_user: User
         raise HTTPException(status_code=404, detail="Model not found")
     assert_can_manage_model(current_user, model)
 
+    if model.tenant_id:
+        await lock_company_slots(model.tenant_id)
     agent_names = await agent_dao.names_referencing_model(model_id)
     if agent_names and not force:
         raise HTTPException(
@@ -562,7 +550,7 @@ async def _remove_llm_model(model_id: uuid.UUID, force: bool, current_user: User
 
     changes: dict[str, object] = {"deleted": field_change(False, True)}
     if model.tenant_id:
-        tenant = await tenant_dao.get(model.tenant_id)
+        tenant = await tenant_dao.get(model.tenant_id, fresh=True)
         if tenant:
             # The existing FK deletion policy clears these slots, without a separate tenant write.
             changes.update(
@@ -645,6 +633,8 @@ async def _update_llm_model(model_id: uuid.UUID, data: LLMModelUpdate, current_u
 
     endpoint_changed = "base_url" in updates and model.base_url != updates["base_url"]
     try:
+        if updates.get("enabled") is False and model.tenant_id:
+            await lock_company_slots(model.tenant_id)
         model = await llm_model_dao.update(db_obj=model, obj_in=updates)
         from app.services.openclaw_hot_cache import drop_model_caches
 
@@ -659,16 +649,19 @@ async def _update_llm_model(model_id: uuid.UUID, data: LLMModelUpdate, current_u
             if before[field] != after
         }
         if model.tenant_id:
-            tenant = await tenant_dao.get(model.tenant_id)
-            if tenant and updates.get("enabled") is False:
-                slot_clears: dict[str, uuid.UUID | None] = {}
-                if tenant.default_model_id == model.id:
-                    slot_clears["default_model_id"] = None
-                if getattr(tenant, "default_fallback_model_id", None) == model.id:
-                    slot_clears["default_fallback_model_id"] = None
-                if slot_clears:
-                    changes.update(_llm_slot_changes(tenant, slot_clears))
-                    tenant = await tenant_dao.update(db_obj=tenant, obj_in=slot_clears) or tenant
+            if updates.get("enabled") is False:
+                async with company_slots_mutation(model.tenant_id) as tenant:
+                    if tenant:
+                        slot_clears: dict[str, uuid.UUID | None] = {}
+                        if tenant.default_model_id == model.id:
+                            slot_clears["default_model_id"] = None
+                        if getattr(tenant, "default_fallback_model_id", None) == model.id:
+                            slot_clears["default_fallback_model_id"] = None
+                        if slot_clears:
+                            changes.update(_llm_slot_changes(tenant, slot_clears))
+                            tenant = await apply_company_slots(tenant, slot_clears)
+            else:
+                tenant = await tenant_dao.get(model.tenant_id)
             if tenant:
                 default_model_id = tenant.default_model_id
                 fallback_model_id = getattr(tenant, "default_fallback_model_id", None)

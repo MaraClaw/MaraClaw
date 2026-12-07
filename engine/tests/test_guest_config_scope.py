@@ -14,7 +14,6 @@ import pytest
 from app.core.json_types import JsonObject
 from app.core.thread_lanes import ThreadLane
 from app.records.agent import AgentRecord
-from app.records.llm import LLMModelRecord
 from app.services import agent_manager as manager_module
 from app.services.agent_manager import AgentManager, agent_manager
 from app.services.guest_config_lane import GUEST_CONFIG_SCOPES, AgentScopes
@@ -59,25 +58,25 @@ def primary_of(path: Path) -> str:
     return primary
 
 
-async def test_a_failed_oauth_sync_does_not_leave_a_fingerprint_that_hides_the_new_file(
+async def test_a_write_that_fails_after_replacing_the_file_does_not_leave_a_fingerprint_that_hides_it(
     guest_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     guest = AgentRecord(id=uuid4(), name="A", creator_id=uuid4())
     path = guest_dir(guest_root, guest.id) / "openclaw.json"
     original, attempted = api_key_model("opus"), api_key_model("haiku")
     _ = await agent_manager.write_guest_config_async(guest, primary=original)
-    sync_oauth = agent_manager._sync_guest_oauth
+    write = AgentManager._atomic_write_json
 
-    def fail_attempt(_directory: Path, *models: LLMModelRecord | None) -> None:
-        if attempted in models:
-            raise OSError("OAuth profile store unavailable")
-        sync_oauth(_directory, *models)
+    def replace_then_fail(self: AgentManager, target: Path, data: JsonObject) -> bool:
+        _ = write(self, target, data)
+        raise OSError("write failed after the replace")
 
-    monkeypatch.setattr(agent_manager, "_sync_guest_oauth", fail_attempt)
-    with pytest.raises(OSError, match="OAuth profile store unavailable"):
+    monkeypatch.setattr(AgentManager, "_atomic_write_json", replace_then_fail)
+    with pytest.raises(OSError, match="write failed after the replace"):
         _ = await agent_manager.write_guest_config_async(guest, primary=attempted)
     assert primary_of(path) == "anthropic/haiku"
 
+    monkeypatch.setattr(AgentManager, "_atomic_write_json", write)
     _ = await agent_manager.write_guest_config_async(guest, primary=original)
     assert primary_of(path) == "anthropic/opus"
 
@@ -90,21 +89,18 @@ async def test_overlapping_writes_for_one_agent_run_one_after_the_other_on_the_l
     first, second = api_key_model("opus"), api_key_model("haiku")
     in_first_write, first_may_finish, second_parked = Event(), Event(), Event()
     overlapped: list[Path] = []
-    write, sync_oauth = AgentManager._atomic_write_json, AgentManager._sync_guest_oauth
+    write = AgentManager._atomic_write_json
 
     def watched_write(self: AgentManager, target: Path, data: JsonObject) -> bool:
         if in_first_write.is_set() and not first_may_finish.is_set():
             overlapped.append(target)
-        return write(self, target, data)
-
-    def held_after_the_file_write(self: AgentManager, agent_dir: Path, *models: LLMModelRecord | None) -> None:
+        wrote = write(self, target, data)
         if not in_first_write.is_set():
             in_first_write.set()
             assert first_may_finish.wait(10)
-        sync_oauth(self, agent_dir, *models)
+        return wrote
 
     monkeypatch.setattr(AgentManager, "_atomic_write_json", watched_write)
-    monkeypatch.setattr(AgentManager, "_sync_guest_oauth", held_after_the_file_write)
     monkeypatch.setattr(GUEST_CONFIG_SCOPES, "_free", ObservedCondition(second_parked))
     first_write = asyncio.create_task(agent_manager.write_guest_config_async(guest, primary=first))
     assert await asyncio.to_thread(in_first_write.wait, 10)

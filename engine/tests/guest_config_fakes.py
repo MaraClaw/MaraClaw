@@ -1,11 +1,16 @@
 """Seams for the guest-config lane tests: a detector of blocking calls, a guest root, and models to write."""
 
 import asyncio
+import json
 import sqlite3
 import threading
+from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -17,11 +22,23 @@ from app.core.stored_credentials import seal_credential
 from app.core.thread_lanes import ThreadLane
 from app.dao.credential_contexts import model_key_context
 from app.records.llm import LLMModelRecord
-from app.services import agent_manager as manager_module
+from app.services import agent_manager as manager_module, enterprise_llm
 from app.services.agent_manager import AgentManager
 
 LANE_THREAD_PREFIX = "guest-config-lane"
 BLOCKING_CALLS = frozenset({"_atomic_write_json", "sqlite3.connect"})
+STATE_DATABASE = "state/openclaw.sqlite"
+HAND_OFF_FILES = ("agents/main/agent/auth-profiles.json", "credentials/oauth.json")
+ROW_ACCESS = "engine-test-access"
+# What a guest holds after an import before access-only logins: an older access token, with the refresh token it kept.
+STALE_XAI = {
+    "type": "oauth",
+    "provider": "xai",
+    "access": "older-access",
+    "refresh": "older-refresh",
+    "expires": 1,
+    "clientId": "client",
+}
 
 
 @dataclass(slots=True)
@@ -83,8 +100,9 @@ def blocking(monkeypatch: pytest.MonkeyPatch) -> BlockingCalls:
 
 @pytest.fixture
 def guest_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """One directory per agent id under `tmp_path`, as the real manager lays them out, and no stale fingerprints."""
+    """One directory per agent id under `tmp_path`, as the real manager lays them out, no stale fingerprints, no catalog."""
     monkeypatch.setattr(manager_module.agent_manager, "_agent_dir", lambda agent_id: tmp_path / str(agent_id))
+    monkeypatch.setattr(enterprise_llm, "company_provider_catalog", AsyncMock(return_value=()))
     manager_module._guest_config_fingerprints.clear()
     return tmp_path
 
@@ -115,6 +133,80 @@ def saturate(lane: ThreadLane, places: int) -> Saturation:
         return Saturation(parked, [asyncio.create_task(lane.run(stay)) for _ in range(places)])
     finally:
         loop.set_task_factory(previous)
+
+
+def write_auth_store(agent_dir: Path, store: Mapping[str, object] | str) -> None:
+    """Replace the guest's ``authProfiles.store`` row; a string is stored as it is, so it can be broken JSON.
+
+    The table is OpenClaw 2026.12.1's own DDL, so a column the engine writes has to exist in it.
+    """
+    database = agent_dir / STATE_DATABASE
+    database.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(database)) as db, db:
+        _ = db.execute(
+            "CREATE TABLE IF NOT EXISTS config_machine_state ("
+            "state_key TEXT NOT NULL PRIMARY KEY, value_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL) STRICT"
+        )
+        _ = db.execute(
+            "INSERT OR REPLACE INTO config_machine_state VALUES ('authProfiles.store', ?, 1)",
+            (store if isinstance(store, str) else json.dumps(store),),
+        )
+
+
+def store_profiles(agent_dir: Path, *profile_ids: str, access: str = ROW_ACCESS) -> None:
+    """The state database of a guest that holds the current, access-only login of each profile id."""
+    profiles = {
+        profile_id: {
+            "type": "oauth",
+            "provider": profile_id.split(":")[0],
+            "access": access,
+            "expires": 1,
+            "clientId": "client",
+        }
+        for profile_id in profile_ids
+    }
+    write_auth_store(agent_dir, {"version": 1, "profiles": profiles})
+
+
+def auth_store_row(agent_dir: Path) -> tuple[str, int]:
+    """The store row's JSON text and ``updated_at_ms``."""
+    with closing(sqlite3.connect(agent_dir / STATE_DATABASE)) as db:
+        row = db.execute(
+            "SELECT value_json, updated_at_ms FROM config_machine_state WHERE state_key = 'authProfiles.store'"
+        ).fetchone()
+    assert row is not None
+    return str(row[0]), int(row[1])
+
+
+def stored_profiles(agent_dir: Path) -> dict[str, dict[str, Any]]:
+    """The profiles the guest stores; none when it has no state database, or one without the auth store table."""
+    if not (agent_dir / STATE_DATABASE).exists():
+        return {}
+    try:
+        return json.loads(auth_store_row(agent_dir)[0])["profiles"]
+    except sqlite3.OperationalError:
+        return {}
+
+
+def archive_hand_off(agent_dir: Path) -> None:
+    for relative in HAND_OFF_FILES:
+        if (agent_dir / relative).exists():
+            (agent_dir / relative).rename(agent_dir / f"{relative}.migrated-1")
+
+
+def import_hand_off(agent_dir: Path) -> None:
+    """What ``openclaw doctor --fix`` does with the hand-off files, as a real 2026.12.3 doctor did in its lab.
+
+    It imports only the profiles whose id the store lacks and never replaces a stored one; an empty ``refresh`` leaves
+    no ``refresh`` key; both files are archived.
+    """
+    hand_off = json.loads((agent_dir / HAND_OFF_FILES[0]).read_text(encoding="utf-8"))
+    profiles = stored_profiles(agent_dir)
+    for profile_id, profile in hand_off["profiles"].items():
+        if profile_id not in profiles:
+            profiles[profile_id] = {key: value for key, value in profile.items() if key != "refresh" or value}
+    write_auth_store(agent_dir, {"version": 1, "profiles": profiles})
+    archive_hand_off(agent_dir)
 
 
 def guest_dir(root: Path, agent_id: UUID) -> Path:

@@ -13,6 +13,8 @@ from app.services.llm.providers.openai_compatible import OpenAICompatibleClient
 from app.services.llm.providers.openai_responses import OpenAIResponsesClient
 from app.services.llm.reasoning import (
     apply_reasoning_effort,
+    guest_model_compat,
+    guest_thinking_level,
     native_reasoning_effort,
     normalize_reasoning_effort,
     reasoning_effort_fields,
@@ -37,6 +39,31 @@ def test_normalize_accepts_highest_presets(value: str, expected: str) -> None:
     # When the runtime normalizes it.
     result = normalize_reasoning_effort(value)
     # Then the canonical preset survives normalization.
+    assert result == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, None),
+        ("", None),
+        ("unknown", None),
+        ("none", "off"),
+        (" NONE ", "off"),
+        ("  HIGH ", "high"),
+        ("low", "low"),
+        ("medium", "medium"),
+        ("high", "high"),
+        ("xhigh", "xhigh"),
+        ("max", "max"),
+        ("ultra", "ultra"),
+    ],
+)
+def test_guest_thinking_level_renames_none_and_clamps_nothing(value: object, expected: str | None) -> None:
+    # Given a stored effort, canonical or not.
+    # When the guest config derives OpenClaw's thinking level from it.
+    result = guest_thinking_level(value)
+    # Then none becomes off, the other canonical efforts pass through unclamped, and anything else is unset.
     assert result == expected
 
 
@@ -77,6 +104,38 @@ def test_model_schemas_reject_noncanonical_effort(schema: type[LLMModelCreate | 
     assert error.value.errors()[0]["loc"] == ("reasoning_effort",)
 
 
+@pytest.mark.parametrize(
+    ("provider", "expected"),
+    [
+        ("deepseek", {"supportedReasoningEfforts": ["low", "medium", "high", "xhigh", "max"]}),
+        ("qwen", {"thinkingFormat": "qwen"}),
+        (
+            "openai-response",
+            {
+                "supportsReasoningEffort": True,
+                "supportedReasoningEfforts": ["none", "low", "medium", "high", "xhigh", "max"],
+                "reasoningEffortMap": {"off": "none"},
+            },
+        ),
+        ("openai", None),
+        ("openrouter", None),
+        ("custom", None),
+    ],
+)
+def test_guest_model_compat_is_written_only_for_the_providers_that_need_it(
+    provider: str, expected: JsonObject | None
+) -> None:
+    assert guest_model_compat(provider) == expected
+
+
+def test_guest_model_compat_hands_out_a_copy():
+    compat = guest_model_compat("deepseek")
+    assert compat is not None
+    compat["supportedReasoningEfforts"] = []
+
+    assert guest_model_compat("deepseek") == {"supportedReasoningEfforts": ["low", "medium", "high", "xhigh", "max"]}
+
+
 def test_supported_efforts_per_provider():
     assert supported_reasoning_efforts("grok") == ("none", "low", "medium", "high", "xhigh")
     assert supported_reasoning_efforts("xai") == ("none", "low", "medium", "high", "xhigh")
@@ -101,6 +160,10 @@ def test_payload_shapes():
     assert reasoning_effort_fields("grok", "high") == {"reasoning_effort": "high"}
     assert reasoning_effort_fields("grok", "none") == {"reasoning_effort": "low"}
     assert reasoning_effort_fields("openai", "none") == {"reasoning_effort": "none"}
+    assert reasoning_effort_fields("openrouter", "high") == {"reasoning": {"effort": "high"}}
+    assert reasoning_effort_fields("openrouter", "none") == {"reasoning": {"effort": "none"}}
+    assert reasoning_effort_fields("openrouter", "ultra") == {"reasoning": {"effort": "max"}}
+    assert reasoning_effort_fields("openrouter", None) == {}
     assert reasoning_effort_fields("openai-response", "none") == {"reasoning": {"effort": "none"}}
     assert reasoning_effort_fields("openai-response", "xhigh") == {"reasoning": {"effort": "xhigh"}}
     assert reasoning_effort_fields("anthropic", "medium") == {"output_config": {"effort": "medium"}}
@@ -149,6 +212,15 @@ def test_apply_preserves_arbitrary_nested_options_when_merging_effort():
     assert config["effort"] == "high"
 
 
+def test_openrouter_effort_joins_the_reasoning_options_a_payload_already_has():
+    config: dict[str, object] = {"max_tokens": 2048, "effort": "low"}
+    payload: dict[str, object] = {"reasoning": config}
+
+    apply_reasoning_effort(payload, provider="openrouter", effort="high")
+
+    assert payload == {"reasoning": {"max_tokens": 2048, "effort": "high"}}
+
+
 def test_anthropic_preserves_arbitrary_kwargs_when_applying_reasoning():
     client = AnthropicClient("secret", model="claude")
     option = object()
@@ -166,7 +238,7 @@ def test_anthropic_preserves_arbitrary_kwargs_when_applying_reasoning():
     [
         ("openai", {"reasoning_effort": "max"}),
         ("azure", {"reasoning_effort": "max"}),
-        ("openrouter", {"reasoning_effort": "max"}),
+        ("openrouter", {"reasoning": {"effort": "max"}}),
         ("deepseek", {"reasoning_effort": "max", "thinking": {"type": "enabled"}}),
         ("grok", {"reasoning_effort": "xhigh"}),
         ("xai", {"reasoning_effort": "xhigh"}),
@@ -180,6 +252,7 @@ def test_compatible_payload_uses_provider_ceiling(provider: str, effort: str, ex
     payload = client._build_payload([], None, None, None, llm_provider=provider, reasoning_effort=effort)
     # Then the wire fields contain only the provider's native ceiling.
     assert {key: payload[key] for key in expected} == expected
+    assert ("reasoning_effort" in payload) == ("reasoning_effort" in expected)
     assert "llm_provider" not in payload
 
 

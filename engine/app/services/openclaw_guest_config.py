@@ -13,7 +13,7 @@ class GuestConfigWriteError(RuntimeError):
 
 
 async def apply_guest_model(agent: AgentRecord, bundle: ModelBundle, selected: LLMModelRecord | None) -> None:
-    """Write the assigned model slots to ``openclaw.json`` on the guest-config lane.
+    """Write the assigned model slots and the company catalog's keys to ``openclaw.json`` on the guest-config lane.
 
     The caller must already be inside ``guest_write_section``: this never takes the workspace flock again
     (it is not recursive) and holds no database row lock of its own. It returns once the file is written, so a caller

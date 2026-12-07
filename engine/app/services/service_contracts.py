@@ -33,7 +33,14 @@ class OpenClawGateway(TypedDict, closed=True):
     resources: NotRequired[OpenClawGatewayResources]
 
 
-type OpenClawProviderApi = Literal["openai-completions", "openai-responses"]
+type OpenClawProviderApi = Literal["openai-completions", "openai-responses", "ollama"]
+
+
+class OpenClawModelCompat(TypedDict, closed=True):
+    thinkingFormat: NotRequired[str]
+    supportsReasoningEffort: NotRequired[bool]
+    supportedReasoningEfforts: NotRequired[list[str]]
+    reasoningEffortMap: NotRequired[dict[str, str]]
 
 
 class OpenClawProviderModel(TypedDict, closed=True):
@@ -42,12 +49,14 @@ class OpenClawProviderModel(TypedDict, closed=True):
     maxTokens: NotRequired[int]
     input: NotRequired[list[Literal["text", "image"]]]
     reasoning: NotRequired[bool]
+    compat: NotRequired[OpenClawModelCompat]
 
 
 class OpenClawProviderEntry(TypedDict, closed=True):
-    baseUrl: str
+    baseUrl: NotRequired[str]
     api: NotRequired[OpenClawProviderApi]
     apiKey: NotRequired[str]
+    auth: NotRequired[Literal["none"]]
     models: NotRequired[list[OpenClawProviderModel]]
 
 
