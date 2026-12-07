@@ -17,10 +17,12 @@ import pytest
 from app.api import background_tasks, enterprise as enterprise_api
 from app.core.domain.agents import AgentStatus
 from app.dao.llm_dao import llm_model_dao
+from app.db.errors import DbError
 from app.records.agent import AgentRecord
 from app.records.llm import LLMModelRecord
 from app.services import enterprise_llm, openclaw_company_models as push, openclaw_update_exclusion
 from app.services.agent_manager import agent_manager
+from app.services.openclaw_login_import import LoginImportWave
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
 
 _TENANT = uuid.uuid4()
@@ -155,7 +157,7 @@ async def test_push_hands_the_running_guests_that_need_a_login_to_the_import_pha
     asked = _push_world(monkeypatch, tmp_path, agents, needing={first.id, stopped.id, bare.id, in_setup.id, last.id})
     phases: list[tuple[uuid.UUID, list[uuid.UUID], list[object]]] = []
 
-    async def import_phase(tenant_id: uuid.UUID, agent_ids: list[uuid.UUID]) -> None:
+    async def import_phase(tenant_id: uuid.UUID, agent_ids: list[uuid.UUID], *, wait_for_busy: bool) -> None:
         phases.append((tenant_id, list(agent_ids), [_defaults_model(tmp_path / str(a.id)) for a in (first, last)]))
 
     monkeypatch.setattr(push, "restart_guests_for_login_import", import_phase)
@@ -170,6 +172,123 @@ async def test_push_hands_the_running_guests_that_need_a_login_to_the_import_pha
 
 
 @pytest.mark.asyncio
+async def test_push_hands_a_guest_it_had_to_defer_to_the_import_phase_when_that_guest_needs_a_login(
+    monkeypatch, tmp_path
+):
+    # Given running guests, two of which a start holds exclusively, and only one of those needs a login.
+    running = {"status": AgentStatus.RUNNING, "container_id": "container-1"}
+    free, starting_needing, starting_ready = _agent(**running), _agent(**running), _agent(**running)
+    _ = _push_world(
+        monkeypatch, tmp_path, [free, starting_needing, starting_ready], needing={free.id, starting_needing.id}
+    )
+    (tmp_path / "_setup_locks").mkdir()
+    start_locks = [(tmp_path / "_setup_locks" / f"{a.id}.lock").open("a+b") for a in (starting_needing, starting_ready)]
+    for start_lock in start_locks:
+        fcntl.flock(start_lock, fcntl.LOCK_EX)
+    monkeypatch.setattr(openclaw_update_exclusion, "GUEST_WRITE_LOCK_TIMEOUT_SECONDS", 0)
+    phases: list[list[uuid.UUID]] = []
+
+    async def import_phase(_tenant_id: uuid.UUID, agent_ids: list[uuid.UUID], *, wait_for_busy: bool) -> None:
+        phases.append(list(agent_ids))
+
+    monkeypatch.setattr(push, "restart_guests_for_login_import", import_phase)
+
+    # When the company's models are pushed.
+    try:
+        await push.push_company_models_to_guests(_TENANT)
+    finally:
+        for start_lock in start_locks:
+            start_lock.close()
+
+    # Then the deferred guest that needs a login is handed over after the guest that was written, so the wave waits
+    # for it, and the deferred guest that needs none is not.
+    assert phases == [[free.id, starting_needing.id]]
+
+
+@pytest.mark.asyncio
+async def test_push_hands_a_guest_whose_write_failed_for_another_reason_to_the_import_phase_when_it_needs_a_login(
+    monkeypatch, tmp_path
+):
+    # Given running guests, two of which cannot be written (the disk fails), and only one of those needs a login.
+    running = {"status": AgentStatus.RUNNING, "container_id": "container-1"}
+    free, broken_needing, broken_ready = _agent(**running), _agent(**running), _agent(**running)
+    _ = _push_world(monkeypatch, tmp_path, [free, broken_needing, broken_ready], needing={free.id, broken_needing.id})
+    unwritable = {broken_needing.id, broken_ready.id}
+    write = agent_manager.write_guest_config_async
+
+    async def write_unless_broken(agent: AgentRecord, **slots: Any) -> Any:
+        if agent.id in unwritable:
+            raise OSError("disk full")
+        return await write(agent, **slots)
+
+    monkeypatch.setattr(agent_manager, "write_guest_config_async", write_unless_broken)
+    phases: list[list[uuid.UUID]] = []
+
+    async def import_phase(_tenant_id: uuid.UUID, agent_ids: list[uuid.UUID], *, wait_for_busy: bool) -> None:
+        phases.append(list(agent_ids))
+
+    monkeypatch.setattr(push, "restart_guests_for_login_import", import_phase)
+
+    # When the company's models are pushed.
+    await push.push_company_models_to_guests(_TENANT)
+
+    # Then the guest that needs a login is handed over although its write failed, so the company is not settled
+    # without it, and the one that needs none is not.
+    assert phases == [[free.id, broken_needing.id]]
+
+
+@pytest.mark.asyncio
+async def test_push_hands_a_guest_to_the_import_phase_when_it_cannot_tell_whether_it_needs_a_login(
+    monkeypatch, tmp_path
+):
+    # Given a running guest a start holds exclusively, whose state cannot be read (the database fails).
+    running = {"status": AgentStatus.RUNNING, "container_id": "container-1"}
+    starting = _agent(**running)
+    _ = _push_world(monkeypatch, tmp_path, [starting], needing=set())
+    (tmp_path / "_setup_locks").mkdir()
+    start_lock = (tmp_path / "_setup_locks" / f"{starting.id}.lock").open("a+b")
+    fcntl.flock(start_lock, fcntl.LOCK_EX)
+    monkeypatch.setattr(openclaw_update_exclusion, "GUEST_WRITE_LOCK_TIMEOUT_SECONDS", 0)
+
+    def unreadable(_agent_id: uuid.UUID, _primary: object, _fallback: object) -> bool:
+        raise DbError("pool-SECRET")
+
+    monkeypatch.setattr(agent_manager, "oauth_import_needed", unreadable)
+    phases: list[list[uuid.UUID]] = []
+
+    async def import_phase(_tenant_id: uuid.UUID, agent_ids: list[uuid.UUID], *, wait_for_busy: bool) -> None:
+        phases.append(list(agent_ids))
+
+    monkeypatch.setattr(push, "restart_guests_for_login_import", import_phase)
+
+    # When the company's models are pushed.
+    try:
+        await push.push_company_models_to_guests(_TENANT)
+    finally:
+        start_lock.close()
+
+    # Then the guest goes to the wave anyway, which re-checks it under its own lock, instead of the company being
+    # settled on a guess.
+    assert phases == [[starting.id]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kwargs", "expected"), [({}, True), ({"wait_for_busy": False}, False)])
+async def test_push_tells_the_import_phase_whether_to_wait_for_busy_guests(monkeypatch, tmp_path, kwargs, expected):
+    # Given a running guest that needs a login.
+    guest = _agent(status=AgentStatus.RUNNING, container_id="container-1")
+    _ = _push_world(monkeypatch, tmp_path, [guest], needing={guest.id})
+    import_phase = AsyncMock(return_value=None)
+    monkeypatch.setattr(push, "restart_guests_for_login_import", import_phase)
+
+    # When the company's models are pushed, by an admin route (the default) or by the renewal loop.
+    await push.push_company_models_to_guests(_TENANT, **kwargs)
+
+    # Then the wave waits for busy guests only when asked to, and by default it does.
+    import_phase.assert_awaited_once_with(_TENANT, [guest.id], wait_for_busy=expected)
+
+
+@pytest.mark.asyncio
 async def test_push_without_a_guest_that_needs_a_login_does_not_start_the_import_phase(monkeypatch, tmp_path):
     guest = _agent(status=AgentStatus.RUNNING, container_id="container-1")
     _ = _push_world(monkeypatch, tmp_path, [guest], needing=set())
@@ -179,6 +298,24 @@ async def test_push_without_a_guest_that_needs_a_login_does_not_start_the_import
     await push.push_company_models_to_guests(_TENANT)
 
     import_phase.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("needs_import", [True, False])
+async def test_push_answers_the_login_import_wave_or_none_when_no_guest_needs_an_import(
+    monkeypatch, tmp_path, needs_import
+):
+    # Given a running guest that does, or does not, need a login import.
+    guest = _agent(status=AgentStatus.RUNNING, container_id="container-1")
+    _ = _push_world(monkeypatch, tmp_path, [guest], needing={guest.id} if needs_import else set())
+    wave = LoginImportWave(guests=1, restarted=1)
+    monkeypatch.setattr(push, "restart_guests_for_login_import", AsyncMock(return_value=wave))
+
+    # When the company's models are pushed.
+    answer = await push.push_company_models_to_guests(_TENANT)
+
+    # Then the push answers how the import wave ended, or None when no guest needed one.
+    assert answer == (wave if needs_import else None)
 
 
 @pytest.mark.asyncio

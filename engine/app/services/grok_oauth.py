@@ -20,6 +20,7 @@ from app.core.json_types import (
     json_object_from,
     json_value_from_response,
 )
+from app.services.oauth_errors import is_terminal_grant_error, token_error_code
 
 # Shared Grok CLI / OpenClaw public client. xAI decides which subscriptions
 # can receive OAuth API tokens; ineligible accounts get 403 after login.
@@ -64,12 +65,13 @@ class GrokOAuthTokens:
 
 @dataclass(frozen=True, slots=True)
 class TokenPoll:
-    """Outcome of one token-endpoint poll or refresh call."""
+    """Outcome of one token-endpoint poll or refresh call; ``terminal`` means the grant is dead, so retrying is futile."""
 
     status: str
     tokens: GrokOAuthTokens | None = None
     error: str | None = None
     interval: int | None = None
+    terminal: bool = False
 
 
 class HttpxGrokOAuthTransport:
@@ -156,19 +158,20 @@ def interpret_token_response(status: int, payload: JsonObject, *, default_interv
         except ValueError as exc:
             return TokenPoll(status="error", error=str(exc))
 
-    error = json_as_str(payload.get("error")) or ""
+    error = token_error_code(payload)
     description = json_as_str(payload.get("error_description")) or error or "token request failed"
+    terminal = is_terminal_grant_error(status, error)
     if error == "authorization_pending":
         return TokenPoll(status="pending", interval=default_interval)
     if error == "slow_down":
         return TokenPoll(status="pending", interval=default_interval + 5)
     if error == "access_denied":
-        return TokenPoll(status="denied", error=description)
+        return TokenPoll(status="denied", error=description, terminal=terminal)
     if error == "expired_token":
-        return TokenPoll(status="expired", error=description)
+        return TokenPoll(status="expired", error=description, terminal=terminal)
     if error == "invalid_grant":
-        return TokenPoll(status="expired", error=description)
-    return TokenPoll(status="error", error=description)
+        return TokenPoll(status="expired", error=description, terminal=terminal)
+    return TokenPoll(status="error", error=description, terminal=terminal)
 
 
 async def request_device_code(transport: GrokOAuthTransport | None = None) -> DeviceCodeChallenge:

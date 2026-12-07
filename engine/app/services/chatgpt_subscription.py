@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Final
 
 from fastapi import HTTPException, status
@@ -19,7 +20,8 @@ from app.services.chatgpt_oauth import CHATGPT_CODEX_BASE_URL, ChatGPTOAuthToken
 from app.services.chatgpt_subscription_types import ChatGPTSubscriptionRefreshOut
 from app.services.enterprise_llm import activate_pool_model_for_tenant, assert_can_manage_model
 from app.services.llm import get_model_api_key
-from app.services.subscription_boundaries import unchanged_subscription_model
+from app.services.subscription_boundaries import SubscriptionRefreshError, unchanged_subscription_model
+from app.services.subscription_refresh_lock import refresh_single_flight
 
 AUTH_KIND_API_KEY: Final = "api_key"
 AUTH_KIND_CHATGPT_SUBSCRIPTION: Final = "chatgpt_subscription"
@@ -87,22 +89,23 @@ async def _persist_subscription_tokens(
 
 
 async def refresh_subscription_model(model: LLMModelRecord, *, actor: UserRecord | None = None) -> LLMModelRecord:
-    """Refresh outside the DB checkout; recheck authority and the row before writing."""
+    """Refresh outside the DB checkout; recheck authority and the row before writing.
+
+    Single flight per row: a caller that finds the row already refreshed under the lock returns it untouched.
+    """
     kind = getattr(model, "auth_kind", AUTH_KIND_API_KEY) or AUTH_KIND_API_KEY
     if kind != AUTH_KIND_CHATGPT_SUBSCRIPTION:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Not a ChatGPT subscription model")
+    return await refresh_single_flight(model, partial(_refresh_row, actor=actor))
+
+
+async def _refresh_row(model: LLMModelRecord, *, actor: UserRecord | None) -> LLMModelRecord:
     refresh = _decrypt(getattr(model, "refresh_token_encrypted", None))
     if not refresh:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="ChatGPT subscription has no refresh token; connect again",
-        )
+        raise SubscriptionRefreshError("ChatGPT subscription has no refresh token; connect again", terminal=True)
     poll = await refresh_access_token(refresh)
     if poll.status != "authorized" or poll.tokens is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=poll.error or "ChatGPT subscription refresh failed",
-        )
+        raise SubscriptionRefreshError(poll.error or "ChatGPT subscription refresh failed", terminal=poll.terminal)
     tokens = poll.tokens
     if not tokens.refresh_token:
         tokens = replace(tokens, refresh_token=refresh)

@@ -22,7 +22,10 @@ A running guest whose state still lacks a selected Grok or ChatGPT login (an adm
 cannot take it live: OpenClaw 2026.12.3 imports it only through the doctor, which needs the state database to itself,
 and refuses the whole auth store when the retired hand-off files appear beside a running Gateway. After the loop this
 push therefore hands such guests to ``openclaw_login_import.restart_guests_for_login_import``, which restarts each idle
-one once, one at a time, so its start imports the login; busy guests are retried for 15 minutes.
+one once, one at a time, so its start imports the login; busy guests are retried for 15 minutes, unless the caller is
+the renewal loop (``wait_for_busy=False``), whose next pass pushes the company again. A guest the push could not write
+to, busy or not, is handed over too when it needs a login or when that cannot be told: the wave re-checks it under the
+guest's lock.
 """
 
 from __future__ import annotations
@@ -36,11 +39,16 @@ from app.core.logging import logger
 from app.dao.agent_dao import agent_dao
 from app.db.errors import DbError
 from app.db.session import optional_connection_ctx
+from app.records.agent import AgentRecord
 from app.services.agent_manager import agent_manager
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.llm.router import load_agent_model_bundle
 from app.services.openclaw_guest_config import GuestConfigWriteError, apply_guest_model
-from app.services.openclaw_login_import import restart_guests_for_login_import, running_guest_needs_import
+from app.services.openclaw_login_import import (
+    LoginImportWave,
+    restart_guests_for_login_import,
+    running_guest_needs_import,
+)
 from app.services.openclaw_update_exclusion import guest_busy, guest_write_section
 from app.services.openclaw_update_gate import OpenClawUpdateGateError
 
@@ -52,12 +60,39 @@ def schedule_company_models_push(tenant_id: UUID) -> None:
     schedule_background_task(push_company_models_to_guests(tenant_id), f"push company models tenant={tenant_id}")
 
 
-async def push_company_models_to_guests(tenant_id: UUID) -> None:
-    """Rewrite ``openclaw.json`` for every agent of ``tenant_id`` from its current model slots."""
+async def _awaits_login(agent: AgentRecord) -> bool:
+    """Whether a guest the push could not write to (a start, stop, upgrade or transfer holds it) still needs a login.
+
+    The wave retries a busy guest, so the push never answers that a company is settled with such a guest behind. When
+    the check itself fails the answer is True: the wave re-checks the guest under its exclusive lock and counts its own
+    failure as errored, so the company is never settled on a guess.
+    """
+    try:
+        async with optional_connection_ctx():
+            bundle = await load_agent_model_bundle(agent)
+        return await running_guest_needs_import(agent, bundle)
+    except (DbError, OSError, HTTPException) as exc:
+        logger.warning(
+            "Company model push could not tell whether agent_id={} needs a login: {}", agent.id, type(exc).__name__
+        )
+        return True
+
+
+async def push_company_models_to_guests(tenant_id: UUID, *, wait_for_busy: bool = True) -> LoginImportWave | None:
+    """Rewrite ``openclaw.json`` for every agent of ``tenant_id`` from its current model slots.
+
+    Answers how the login-import wave of the guests that still needed one ended, or None when none did. A guest the
+    push had to defer because a start, stop, upgrade or transfer holds it counts when it needs a login: the wave waits
+    for it. So does a guest whose write failed for any other reason, and one whose need for a login cannot be checked.
+    The wave retries busy guests for 15 minutes; the renewal loop passes ``wait_for_busy=False`` so that a busy guest is
+    counted unsettled at once and its next pass pushes again.
+    """
     async with optional_connection_ctx():
         agents = await agent_dao.list_for_tenant(tenant_id)
     pushed = 0
     importing: list[UUID] = []
+    deferred: list[AgentRecord] = []
+    unwritten: list[AgentRecord] = []
     for listed in agents:
         if listed.setup_pending:
             # Setup writes the guest configuration from the database when it completes.
@@ -91,6 +126,7 @@ async def push_company_models_to_guests(tenant_id: UUID) -> None:
                     tenant_id,
                     type(exc).__name__,
                 )
+                deferred.append(listed)
                 continue
             logger.opt(exception=exc).warning(
                 "Company model push skipped agent_id={} tenant_id={} error={}",
@@ -98,6 +134,9 @@ async def push_company_models_to_guests(tenant_id: UUID) -> None:
                 tenant_id,
                 type(exc).__name__,
             )
+            unwritten.append(listed)
     logger.info("Company model push finished tenant_id={} guests={} agents={}", tenant_id, pushed, len(agents))
+    importing.extend([listed.id for listed in (*deferred, *unwritten) if await _awaits_login(listed)])
     if importing:
-        await restart_guests_for_login_import(tenant_id, importing)
+        return await restart_guests_for_login_import(tenant_id, importing, wait_for_busy=wait_for_busy)
+    return None

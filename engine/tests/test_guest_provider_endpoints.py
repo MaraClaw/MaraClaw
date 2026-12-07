@@ -13,7 +13,12 @@ from app.core.stored_credentials import seal_credential
 from app.dao.credential_contexts import model_key_context
 from app.records.llm import LLMModelRecord
 from app.services.agent_manager import AgentManager
-from app.services.guest_providers import GuestEndpoints, guest_provider_env_key, resolve_guest_endpoints
+from app.services.guest_providers import (
+    GuestEndpoints,
+    guest_provider_env_key,
+    guest_provider_id,
+    resolve_guest_endpoints,
+)
 from app.services.llm.registry import PROVIDER_REGISTRY
 from app.services.service_contracts import OpenClawProviderEntry
 
@@ -79,8 +84,6 @@ def providers(*rows: LLMModelRecord | None) -> dict[str, OpenClawProviderEntry]:
         ("grok", "https://api.x.ai/v1"),
         ("xai", "https://api.x.ai/v1"),
         ("openrouter", "https://openrouter.ai/api/v1"),
-        ("vllm", "http://localhost:8000/v1"),
-        ("sglang", "http://localhost:30000/v1"),
     ],
 )
 @pytest.mark.parametrize("spelling", ["{}", "{}/", " {}/ ", None])
@@ -97,8 +100,6 @@ def test_a_bundled_id_at_its_default_endpoint_gets_no_entry(provider: str, defau
         ("grok", "xai"),
         ("x-ai", "xai"),
         ("openrouter", "openrouter"),
-        ("vllm", "vllm"),
-        ("sglang", "sglang"),
     ],
 )
 def test_a_bundled_id_moved_off_its_default_gets_only_a_base_url(provider: str, guest_id: str) -> None:
@@ -107,7 +108,30 @@ def test_a_bundled_id_moved_off_its_default_gets_only_a_base_url(provider: str, 
     }
 
 
-@pytest.mark.parametrize("provider", ["anthropic", "gemini", "ollama", "azure", "minimax"])
+@pytest.mark.parametrize(
+    ("provider", "base_url", "expected"),
+    [
+        ("anthropic", "https://api.anthropic.com/v1/messages", {}),
+        (
+            "anthropic",
+            "https://gateway.example/anthropic/v1/messages",
+            {"anthropic": {"baseUrl": "https://gateway.example/anthropic"}},
+        ),
+        (
+            "anthropic",
+            "https://gateway.example/anthropic/v1",
+            {"anthropic": {"baseUrl": "https://gateway.example/anthropic/v1"}},
+        ),
+        ("openai", "https://llm.example/v1/messages", {"openai": {"baseUrl": "https://llm.example/v1/messages"}}),
+    ],
+)
+def test_only_an_anthropic_url_loses_its_messages_suffix(
+    provider: str, base_url: str, expected: dict[str, OpenClawProviderEntry]
+) -> None:
+    assert providers(row(provider, base_url=base_url)) == expected
+
+
+@pytest.mark.parametrize("provider", ["gemini", "azure", "minimax"])
 def test_providers_the_guest_cannot_reach_through_an_openai_compatible_entry_get_none(provider: str) -> None:
     assert providers(row(provider, base_url="https://llm.example/v1")) == {}
 
@@ -148,7 +172,7 @@ def test_a_provider_without_a_bundled_id_keeps_its_entry_at_the_registry_default
 
 
 def test_a_row_with_no_base_url_uses_the_registry_default_when_the_provider_has_no_bundled_id() -> None:
-    assert providers(row("qwen"))["qwen"]["baseUrl"] == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    assert providers(row("qwen"))["qwen"].get("baseUrl") == "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 
 def test_a_provider_with_no_default_and_no_base_url_gets_no_entry() -> None:
@@ -265,7 +289,7 @@ def test_rows_of_one_provider_on_different_endpoints_keep_the_first_and_report_t
 
     assert endpoints.conflicts == ("custom",)
     result = entries(endpoints)
-    assert result["custom"]["baseUrl"] == "https://one.example/v1"
+    assert result["custom"].get("baseUrl") == "https://one.example/v1"
     assert model_ids(result["custom"]) == ["a"]
 
 
@@ -285,7 +309,7 @@ def test_the_row_that_supplies_the_key_owns_the_endpoint() -> None:
 
     endpoints = resolve(keyless, keyed)
 
-    assert entries(endpoints, {"CUSTOM_API_KEY": "secret"})["custom"]["baseUrl"] == "https://two.example/v1"
+    assert entries(endpoints, {"CUSTOM_API_KEY": "secret"})["custom"].get("baseUrl") == "https://two.example/v1"
     assert endpoints.conflicts == ("custom",)
 
 
@@ -389,6 +413,7 @@ def test_a_catalog_row_cannot_take_the_endpoint_of_a_keyless_assigned_row() -> N
         "custom": {
             "baseUrl": "http://10.0.0.5:8000/v1",
             "api": "openai-completions",
+            "auth": "none",
             "models": [{"id": "internal", "name": "internal"}],
         }
     }
@@ -415,3 +440,158 @@ def test_a_subscription_row_in_the_catalog_neither_adds_an_entry_nor_withholds_o
 
     assert entries(endpoints) == {"openai": {"baseUrl": "https://proxy.example/v1"}}
     assert endpoints.withheld == ()
+
+
+def test_a_catalog_row_adds_its_declared_model_to_the_bundled_entry_of_an_assigned_row() -> None:
+    assigned = row("openai", "a", supports_vision=True)
+    listed = row("openai", "b", max_output_tokens=2048)
+
+    result = entries(catalog_endpoints(assigned, listed), {"OPENAI_API_KEY": "secret"})
+
+    assert result == {
+        "openai": {
+            "models": [
+                {"id": "a", "name": "a", "input": ["text", "image"]},
+                {"id": "b", "name": "b", "maxTokens": 2048},
+            ]
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("provider", "default"), [("vllm", "http://localhost:8000/v1"), ("sglang", "http://localhost:30000/v1")]
+)
+def test_a_self_hosted_row_gets_a_full_entry_even_at_its_default_endpoint(provider: str, default: str) -> None:
+    variable = guest_provider_env_key(provider)
+
+    result = entries(resolve(row(provider)), {variable: "secret"})
+
+    assert result == {
+        provider: {
+            "baseUrl": default,
+            "api": "openai-completions",
+            "apiKey": "${" + variable + "}",
+            "models": [{"id": "m1", "name": "m1"}],
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        (None, "http://localhost:11434"),
+        ("http://gpu.example:11434/v1", "http://gpu.example:11434"),
+        ("http://gpu.example:11434/v1/", "http://gpu.example:11434"),
+        ("http://gpu.example:11434", "http://gpu.example:11434"),
+    ],
+)
+def test_an_ollama_row_reaches_the_guest_at_its_native_url_without_the_v1_suffix(
+    configured: str | None, expected: str
+) -> None:
+    entry = providers(row("ollama", base_url=configured))["ollama"]
+
+    assert entry.get("baseUrl") == expected
+    assert entry.get("api") == "ollama"
+
+
+@pytest.mark.parametrize(
+    ("configured", "has_entry"),
+    [
+        ("https://res.openai.azure.com/openai/v1", True),
+        (" https://res.openai.azure.com/openai/v1/ ", True),
+        ("https://res.openai.azure.com", False),
+        ("https://res.openai.azure.com/openai", False),
+        ("https://llm.example/v1", False),
+        (None, False),
+    ],
+)
+def test_an_azure_row_gets_an_entry_only_for_a_responses_v1_url(configured: str | None, has_entry: bool) -> None:
+    result = providers(row("azure", base_url=configured))
+
+    assert set(result) == ({"azure"} if has_entry else set())
+    if has_entry:
+        assert result["azure"].get("baseUrl") == "https://res.openai.azure.com/openai/v1"
+        assert result["azure"].get("api") == "openai-responses"
+
+
+def test_a_keyless_custom_row_authenticates_with_none_and_a_keyed_one_does_not() -> None:
+    keyless = providers(row("custom", key="", base_url="https://llm.example/v1"))["custom"]
+    keyed = providers(row("custom", base_url="https://llm.example/v1"))["custom"]
+
+    assert keyless.get("auth") == "none"
+    assert "auth" not in keyed
+
+
+@pytest.mark.parametrize("flip", [False, True], ids=["listed", "reversed"])
+def test_rows_of_one_model_name_merge_into_one_declaration_whatever_their_order(flip: bool) -> None:
+    rows = [
+        row("custom", "m1", base_url="https://llm.example/v1", supports_vision=True, max_output_tokens=2048),
+        row("custom", "m1", base_url="https://llm.example/v1", max_output_tokens=4096, reasoning_effort="none"),
+        row("custom", "m1", base_url="https://llm.example/v1", reasoning_effort="high"),
+    ]
+
+    result = providers(*(reversed(rows) if flip else rows))
+
+    assert result["custom"].get("models") == [
+        {"id": "m1", "name": "m1", "maxTokens": 4096, "input": ["text", "image"], "reasoning": True}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("efforts", "reasoning", "compat"),
+    [
+        ((None, None), False, False),
+        (("none", None), True, True),
+        (("none", "high"), True, True),
+        (("low", "none"), True, True),
+    ],
+)
+def test_a_models_compat_follows_any_row_that_sets_an_effort(
+    efforts: tuple[str | None, str | None], reasoning: bool, compat: bool
+) -> None:
+    result = providers(*(row("deepseek", "m1", reasoning_effort=effort) for effort in efforts))
+
+    model = (result["deepseek"].get("models") or [])[0]
+    assert ("reasoning" in model) is reasoning
+    assert ("compat" in model) is compat
+
+
+@pytest.mark.parametrize(
+    ("provider", "vision", "effort", "declared"),
+    [
+        ("openrouter", True, "none", [{"id": "m1", "name": "m1", "input": ["text", "image"], "reasoning": True}]),
+        ("openrouter", False, "none", None),
+        ("openrouter", True, None, [{"id": "m1", "name": "m1", "input": ["text", "image"]}]),
+        ("openai", True, "none", [{"id": "m1", "name": "m1", "input": ["text", "image"]}]),
+    ],
+    ids=["openrouter-vision-none", "openrouter-none-only", "openrouter-vision-only", "openai-vision-none"],
+)
+def test_a_none_effort_declares_reasoning_only_where_the_off_signal_needs_it_and_never_alone(
+    provider: str, vision: bool, effort: str | None, declared: list[dict[str, object]] | None
+) -> None:
+    result = providers(row(provider, supports_vision=vision, reasoning_effort=effort))
+
+    assert result == ({provider: {"models": declared}} if declared is not None else {})
+
+
+def test_a_subscription_provider_withholds_the_declared_models_of_its_api_key_row_with_its_endpoint() -> None:
+    declared = row("openai", supports_vision=True)
+
+    endpoints = resolve_guest_endpoints(declared, key_rows=(declared,), oauth_providers={"openai"})
+
+    assert entries(endpoints) == {}
+    assert endpoints.withheld == ("openai",)
+
+
+def test_gemini_rows_use_the_google_plugin_id_and_declare_models_without_a_base_url() -> None:
+    declared = row("gemini", supports_vision=True, base_url="https://proxy.example/v1beta")
+
+    assert guest_provider_id(" Gemini ") == "google"
+    assert guest_provider_env_key("gemini") == "GEMINI_API_KEY"
+    assert providers(declared) == {"google": {"models": [{"id": "m1", "name": "m1", "input": ["text", "image"]}]}}
+
+
+def test_a_grok_row_never_declares_a_model_because_an_xai_entry_replaces_the_plugin_model() -> None:
+    declared = row("grok", supports_vision=True, max_output_tokens=2048, reasoning_effort="high")
+
+    assert providers(declared) == {}

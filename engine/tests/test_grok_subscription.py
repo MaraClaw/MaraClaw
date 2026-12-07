@@ -21,6 +21,9 @@ from app.services.grok_oauth import (
     XAI_TOKEN_URL,
     set_grok_oauth_transport,
 )
+from subscription_renewal_fakes import unreachable_redis
+
+__all__ = ["unreachable_redis"]
 
 _NOW = datetime.now(UTC)
 _TENANT = uuid.uuid4()
@@ -256,6 +259,7 @@ async def test_subscription_model_can_fill_primary_then_distinct_fallback(monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("unreachable_redis")
 async def test_refresh_updates_encrypted_access_without_returning_tokens(monkeypatch):
     transport = FakeXaiTransport()
     set_grok_oauth_transport(transport)

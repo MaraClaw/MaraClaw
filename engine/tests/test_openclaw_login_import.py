@@ -7,6 +7,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Any
 from unittest.mock import MagicMock
 from uuid import UUID, uuid4
@@ -20,7 +21,7 @@ from app.db.errors import DbError
 from app.records.agent import AgentRecord
 from app.records.agent_start import AgentStartOperation
 from app.records.llm import LLMModelRecord
-from app.services import agent_lifecycle, openclaw_login_import as login_import
+from app.services import agent_lifecycle, agent_manager as agent_manager_module, openclaw_login_import as login_import
 from app.services.agent_manager import ContainerStatus, agent_manager
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.agent_start_reconciler import StartPass
@@ -36,13 +37,20 @@ _RETRY = login_import.BUSY_RETRY_SECONDS
 _WINDOW = login_import.BUSY_WINDOW_SECONDS
 
 
+_ACCESS = {"grok_subscription": "xai-access", "chatgpt_subscription": "openai-access"}
+
+
+def _digest(access: str) -> str:
+    return sha256(access.encode()).hexdigest()[:16]
+
+
 def _subscription(auth_kind: str) -> LLMModelRecord:
     return LLMModelRecord(
         id=uuid4(),
         provider="grok" if auth_kind == "grok_subscription" else "openai",
         model="subscription",
         label=auth_kind,
-        api_key_encrypted="",
+        api_key_encrypted=_ACCESS[auth_kind],
         tenant_id=_TENANT,
         enabled=True,
         auth_kind=auth_kind,
@@ -54,6 +62,11 @@ def _subscription(auth_kind: str) -> LLMModelRecord:
 def _guest(**kwargs: Any) -> AgentRecord:
     values: dict[str, Any] = {"status": AgentStatus.RUNNING, "container_id": "container-1", **kwargs}
     return AgentRecord(id=uuid4(), creator_id=uuid4(), name="A", tenant_id=_TENANT, **values)
+
+
+async def _until(event: asyncio.Event) -> None:
+    async with asyncio.timeout(10):
+        _ = await event.wait()
 
 
 @dataclass
@@ -68,6 +81,9 @@ class World:
     passes: dict[UUID, StartPass] = field(default_factory=dict)
     lock_failures: dict[UUID, list[Exception]] = field(default_factory=dict)
     ineligible: set[UUID] = field(default_factory=set)
+    blocked: dict[UUID, tuple[asyncio.Event, asyncio.Event]] = field(default_factory=dict)
+    in_flight: set[UUID] = field(default_factory=set)
+    crowded: list[UUID] = field(default_factory=list)
     events: list[tuple[Any, ...]] = field(default_factory=list)
     now: float = 1000.0
 
@@ -113,6 +129,9 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
         world.events.append(("begin", agent_id))
         if agent_id in world.ineligible:
             return None
+        if world.in_flight:
+            world.crowded.append(agent_id)
+        world.in_flight.add(agent_id)
         return AgentStartOperation(agent_id, uuid4(), "pending"), world.guests[agent_id]
 
     async def stop_container(agent: AgentRecord) -> bool:
@@ -124,8 +143,13 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
         operation: AgentStartOperation, *, due_only: bool, priority: DockerPriority
     ) -> StartPass:
         world.events.append(("run", operation.agent_id, due_only, priority))
+        if operation.agent_id in world.blocked:
+            reached, release = world.blocked[operation.agent_id]
+            reached.set()
+            await _until(release)
         # Whatever the pass ended in, the hand-off files are gone afterwards, so the state no longer asks for an import.
         world.needs[operation.agent_id] = not world.imports[operation.agent_id]
+        world.in_flight.discard(operation.agent_id)
         return world.passes.get(operation.agent_id, "settled")
 
     async def sleep(seconds: float) -> None:
@@ -151,6 +175,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(login_import, "sleep", sleep)
     monkeypatch.setattr(login_import, "current_time", lambda: world.now)
     monkeypatch.setattr(login_import, "_failed_imports", {})
+    monkeypatch.setattr(login_import, "_failed_attempts", {})
+    monkeypatch.setattr(agent_manager_module, "get_model_api_key", lambda row: row.api_key_encrypted)
     monkeypatch.setattr(start_store, "begin", begin)
     monkeypatch.setattr(agent_manager, "stop_container", stop_container)
     monkeypatch.setattr(agent_manager, "oauth_import_needed", oauth_import_needed)
@@ -257,22 +283,39 @@ async def test_a_guest_that_stays_busy_is_left_for_the_next_trigger_after_the_wi
     world.lock_failures[stuck.id] = [WorkspaceLockTimeoutError() for _ in range(100)]
     started = world.now
     # When the import phase runs.
-    await login_import.restart_guests_for_login_import(_TENANT, [stuck.id, idle.id])
+    wave = await login_import.restart_guests_for_login_import(_TENANT, [stuck.id, idle.id])
     # Then it gives up once the window is spent, never stopped, and the idle guest was not held up.
+    assert (wave.restarted, wave.left_busy, wave.settled) == (1, 1, False)
     assert world.seen("sleep") == [_RETRY] * int(_WINDOW / _RETRY)
     assert world.now - started == _WINDOW
     assert world.seen("lock").count(stuck.id) == int(_WINDOW / _RETRY) + 1
     assert world.seen("stop") == world.seen("run") == [idle.id]
 
 
-async def test_a_guest_that_is_gone_is_skipped_without_a_retry(world: World) -> None:
+async def test_a_guest_that_is_gone_is_counted_as_errored_without_a_retry(world: World) -> None:
     guest = world.add(_guest())
     world.lock_failures[guest.id] = [HTTPException(status_code=404)]
 
-    await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    wave = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
 
     assert world.seen("sleep") == world.seen("stop") == []
     assert world.seen("lock") == [guest.id]
+    assert wave == login_import.LoginImportWave(guests=1, errored=1)
+
+
+async def test_a_busy_guest_is_left_busy_at_once_when_the_wave_does_not_wait_for_it(world: World) -> None:
+    # Given a guest that is busy once and an idle one behind it, in a wave that must not wait (the renewal loop's own).
+    busy, idle = world.add(_guest()), world.add(_guest())
+    world.lock_failures[busy.id] = [WorkspaceLockTimeoutError()]
+    started = world.now
+    # When the wave runs.
+    wave = await login_import.restart_guests_for_login_import(_TENANT, [busy.id, idle.id], wait_for_busy=False)
+    # Then the busy guest is left busy at once, with no sleep and no second try, and the idle guest is restarted.
+    assert (wave.restarted, wave.left_busy, wave.settled) == (1, 1, False)
+    assert world.seen("sleep") == []
+    assert world.now == started
+    assert world.seen("lock").count(busy.id) == 1
+    assert world.seen("stop") == world.seen("run") == [idle.id]
 
 
 async def test_a_guest_whose_import_failed_is_not_stopped_again_for_the_same_logins_for_fifteen_minutes(
@@ -293,6 +336,53 @@ async def test_a_guest_whose_import_failed_is_not_stopped_again_for_the_same_log
     world.now += 2.0
     await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
     assert world.seen("stop") == [guest.id, guest.id]
+
+
+async def test_each_further_failure_for_the_same_login_doubles_the_wait_up_to_four_hours(world: World) -> None:
+    # Given a guest whose import keeps failing for the same login.
+    guest = world.add(_guest())
+    world.imports[guest.id] = False
+    _ = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    stops = 1
+    # When it is tried again each time its hold is over.
+    for wait in (_COOLDOWN, 2 * _COOLDOWN, 4 * _COOLDOWN, 8 * _COOLDOWN, 16 * _COOLDOWN, 16 * _COOLDOWN):
+        # Then it is left alone until the doubled hold is over, and restarted right after.
+        world.now += wait - 1.0
+        _ = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+        assert len(world.seen("stop")) == stops
+        world.now += 2.0
+        _ = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+        stops += 1
+        assert len(world.seen("stop")) == stops
+    assert 16 * _COOLDOWN == login_import.MAX_FAILED_IMPORT_COOLDOWN_SECONDS
+
+
+async def test_a_renewed_token_and_a_success_start_the_waits_over(world: World) -> None:
+    # Given a guest whose import failed twice for its row's token, so its next hold is double.
+    guest = world.add(_guest())
+    world.imports[guest.id] = False
+    _ = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    world.now += _COOLDOWN + 1.0
+    _ = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    # When the row's token is renewed and its import fails once, the first wait applies to it again.
+    world.rows[guest.id] = replace(world.rows[guest.id], api_key_encrypted="renewed-access")
+    _ = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    stops = len(world.seen("stop"))
+    world.now += _COOLDOWN + 1.0
+    _ = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    assert len(world.seen("stop")) == stops + 1
+    # And once an import succeeds, a later failure starts at the first wait again.
+    world.now += 2 * _COOLDOWN + 1.0
+    world.imports[guest.id] = True
+    wave = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    assert wave.restarted == 1
+    world.needs[guest.id] = True
+    world.imports[guest.id] = False
+    _ = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    stops = len(world.seen("stop"))
+    world.now += _COOLDOWN + 1.0
+    _ = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    assert len(world.seen("stop")) == stops + 1
 
 
 async def test_a_different_missing_login_is_not_held_back_by_an_earlier_failure(world: World) -> None:
@@ -346,7 +436,9 @@ async def test_a_start_that_did_not_settle_is_a_failed_import_and_never_logged_a
     result = await login_import._restart_for_import(guest.id)
     # Then it is a failed import, held back for fifteen minutes for the logins it was tried for.
     assert result == "failed"
-    assert login_import._failed_imports == {guest.id: (world.now + _COOLDOWN, frozenset({"xai"}))}
+    assert login_import._failed_imports == {
+        guest.id: (world.now + _COOLDOWN, frozenset({("xai", _digest(_ACCESS["grok_subscription"]))}))
+    }
     # And it is not logged as restarted.
     assert not [call for call in log.info.call_args_list if call.args[0].startswith("Login import restarted")]
     # And a later push that still finds the login missing leaves the guest alone until the cooldown is over.
@@ -401,12 +493,73 @@ async def test_the_summary_counts_the_restarted_failed_and_skipped_guests_as_the
     monkeypatch.setattr(login_import, "logger", log)
     # When the import phase runs.
     ids = [restarted.id, unsettled.id, containerless.id, imported.id]
-    await login_import.restart_guests_for_login_import(_TENANT, ids)
-    # Then the summary line tells what happened to each.
+    wave = await login_import.restart_guests_for_login_import(_TENANT, ids)
+    # Then the summary line and the wave tell what happened to each, and the wave is not settled.
     summary = log.info.call_args_list[-1]
     assert summary.args[0].format(*summary.args[1:]) == (
-        f"Login import finished tenant_id={_TENANT} guests=4 restarted=1 failed=1 skipped=2 left_busy=0"
+        f"Login import finished tenant_id={_TENANT} guests=4 restarted=1 failed=1 skipped=2 errored=0 held_back=0 "
+        "left_busy=0"
     )
+    assert wave == login_import.LoginImportWave(guests=4, restarted=1, failed=1, skipped=2)
+    assert wave.settled is False
+
+
+@pytest.mark.parametrize(
+    ("container", "failure"),
+    [
+        pytest.param("running", DbError("pool-SECRET"), id="an expected fault that is not a busy guest"),
+        pytest.param("running", RuntimeError("boom-SECRET"), id="an unexpected exception"),
+        pytest.param("error", None, id="a container Docker cannot be asked about"),
+    ],
+)
+async def test_a_guest_an_error_leaves_with_its_old_login_is_errored_and_the_wave_is_not_settled(
+    world: World, monkeypatch: pytest.MonkeyPatch, container: str, failure: Exception | None
+) -> None:
+    # Given a guest that needs a login and an error that keeps its restart from happening.
+    guest = world.add(_guest(), container=container)
+    if failure is not None:
+        world.lock_failures[guest.id] = [failure]
+    log = MagicMock()
+    monkeypatch.setattr(login_import, "logger", log)
+    # When the import phase runs.
+    wave = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    # Then the guest counts as errored, not skipped, so the wave is not settled, and the summary line says so.
+    assert wave == login_import.LoginImportWave(guests=1, errored=1)
+    assert wave.settled is False
+    summary = log.info.call_args_list[-1]
+    assert "errored=1" in summary.args[0].format(*summary.args[1:])
+    # And the guest was left running, and no log line carries the error's text.
+    assert world.seen("stop") == []
+    assert "SECRET" not in repr(log.mock_calls)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "a shutdown",
+        "nothing to import",
+        "no container",
+        "an exited container",
+        "a container only created",
+        "a guest not eligible to start",
+    ],
+)
+async def test_a_guest_left_alone_because_nothing_needs_doing_is_skipped_and_the_wave_stays_settled(
+    world: World, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    # Given a guest left alone for a reason that is no error: its next start imports the login, or there is nothing to do.
+    containers = {"no container": None, "an exited container": "exited", "a container only created": "created"}
+    guest = world.add(_guest(), needs=case != "nothing to import", container=containers.get(case, "running"))
+    if case == "a guest not eligible to start":
+        world.ineligible.add(guest.id)
+    if case == "a shutdown":
+        monkeypatch.setattr(login_import, "guest_starts_yielding", lambda: True)
+    # When the import phase runs.
+    wave = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    # Then it is skipped, not errored, and nothing waits for the login.
+    assert wave == login_import.LoginImportWave(guests=1, skipped=1)
+    assert wave.settled
+    assert world.seen("stop") == []
 
 
 @pytest.mark.parametrize("failing", ["the start store", "the outcome check"])
@@ -463,3 +616,136 @@ async def test_a_cancellation_during_one_guests_restart_still_propagates(
     with pytest.raises(asyncio.CancelledError):
         await login_import.restart_guests_for_login_import(_TENANT, [first.id, second.id])
     assert world.seen("lock") == [first.id]
+
+
+async def test_a_wave_of_idle_guests_that_all_restart_is_settled(world: World) -> None:
+    guests = [world.add(_guest()), world.add(_guest())]
+
+    wave = await login_import.restart_guests_for_login_import(_TENANT, [guest.id for guest in guests])
+
+    assert wave == login_import.LoginImportWave(guests=2, restarted=2)
+    assert wave.settled
+
+
+async def test_a_guest_left_alone_by_the_cooldown_is_counted_as_held_back(world: World) -> None:
+    # Given a restart after which the guest still holds a stale login.
+    guest = world.add(_guest())
+    world.imports[guest.id] = False
+    failed = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    assert failed == login_import.LoginImportWave(guests=1, failed=1)
+    # When the next wave finds the same login still stale.
+    held = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    # Then the guest was left alone and counted as held back, not as skipped, and the wave is not settled.
+    assert held == login_import.LoginImportWave(guests=1, held_back=1)
+    assert held.settled is False
+    assert world.seen("stop") == [guest.id]
+
+
+async def test_a_renewed_token_is_not_held_back_by_the_failure_of_the_token_before_it(world: World) -> None:
+    # Given a guest whose import failed for its row's current token.
+    guest = world.add(_guest())
+    world.imports[guest.id] = False
+    _ = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    # When the engine renews the row's token and the next wave runs.
+    world.rows[guest.id] = replace(world.rows[guest.id], api_key_encrypted="renewed-access")
+    world.imports[guest.id] = True
+    wave = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    # Then the guest is restarted for the new token at once, and nothing is held back.
+    assert world.seen("stop") == [guest.id, guest.id]
+    assert wave == login_import.LoginImportWave(guests=1, restarted=1)
+    # And a failure of the renewed token holds that token back, not the one before.
+    world.needs[guest.id] = True
+    world.imports[guest.id] = False
+    _ = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    held = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    assert held.held_back == 1
+    assert world.seen("stop") == [guest.id] * 3
+
+
+async def test_the_cooldown_logs_neither_a_token_nor_its_digest(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a failed import, a wave that holds the guest back, and a log to read.
+    guest = world.add(_guest())
+    world.imports[guest.id] = False
+    log = MagicMock()
+    monkeypatch.setattr(login_import, "logger", log)
+    # When the guest fails and is then held back.
+    _ = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    _ = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    # Then no log line holds the access token or its digest.
+    logged = repr(log.mock_calls)
+    assert _ACCESS["grok_subscription"] not in logged
+    assert _digest(_ACCESS["grok_subscription"]) not in logged
+
+
+async def test_a_second_wave_of_a_company_does_nothing_while_its_first_wave_runs(world: World) -> None:
+    # Given a wave of the company whose guest's start has not ended.
+    first, other = world.add(_guest()), world.add(_guest())
+    reached, release = asyncio.Event(), asyncio.Event()
+    world.blocked[first.id] = (reached, release)
+    running = asyncio.create_task(login_import.restart_guests_for_login_import(_TENANT, [first.id]))
+    await _until(reached)
+    events = list(world.events)
+    # When another wave of the same company is asked for.
+    overlapped = await login_import.restart_guests_for_login_import(_TENANT, [other.id])
+    # Then it did nothing and says so.
+    assert overlapped == login_import.LoginImportWave(guests=1, overlapped=True)
+    assert overlapped.settled is False
+    assert world.events == events
+    # And the first wave ends as it would have, and the company's next wave runs again.
+    release.set()
+    assert await running == login_import.LoginImportWave(guests=1, restarted=1)
+    assert await login_import.restart_guests_for_login_import(_TENANT, [other.id]) == login_import.LoginImportWave(
+        guests=1, restarted=1
+    )
+
+
+async def test_a_wave_that_is_cancelled_releases_its_company(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a wave that is cancelled on its first guest.
+    guest = world.add(_guest())
+    begin = start_store.begin
+
+    async def cancelled(_agent_id: UUID) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(start_store, "begin", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    monkeypatch.setattr(start_store, "begin", begin)
+    # When the company's next wave is asked for.
+    wave = await login_import.restart_guests_for_login_import(_TENANT, [guest.id])
+    # Then it ran instead of finding the cancelled wave still registered.
+    assert wave == login_import.LoginImportWave(guests=1, restarted=1)
+
+
+async def _two_companies_with_the_first_start_unfinished(world: World) -> list[login_import.LoginImportWave]:
+    first, second = world.add(_guest()), world.add(_guest())
+    reached, release = asyncio.Event(), asyncio.Event()
+    world.blocked[first.id] = (reached, release)
+    wave_of_first = asyncio.create_task(login_import.restart_guests_for_login_import(_TENANT, [first.id]))
+    await _until(reached)
+    wave_of_second = asyncio.create_task(login_import.restart_guests_for_login_import(uuid4(), [second.id]))
+    # Let the second company's wave go as far as it can while the first guest's start is unfinished.
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert world.seen("begin") == [first.id]
+    release.set()
+    return list(await asyncio.gather(wave_of_first, wave_of_second))
+
+
+async def test_two_companies_never_restart_two_guests_at_once(world: World) -> None:
+    waves = await _two_companies_with_the_first_start_unfinished(world)
+
+    assert waves == [login_import.LoginImportWave(guests=1, restarted=1)] * 2
+    assert world.crowded == []
+    assert world.seen("begin") == world.seen("run") == [world.seen("stop")[0], world.seen("stop")[1]]
+
+
+def test_the_restart_limiter_never_binds_to_the_loop_of_an_earlier_wave(world: World) -> None:
+    # Given two event loops that each have two companies wait for the limiter.
+    for _ in range(2):
+        # When the waves of both companies run on the loop.
+        waves = asyncio.run(_two_companies_with_the_first_start_unfinished(world))
+        # Then both finish, so the limiter of the first loop is not the one the second loop waits on.
+        assert waves == [login_import.LoginImportWave(guests=1, restarted=1)] * 2
+        world.guests.clear()
+        world.events.clear()

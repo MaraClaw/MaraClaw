@@ -9,6 +9,7 @@ import secrets
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import ClassVar, Final, Literal, cast
 
 from fastapi import HTTPException, status
@@ -35,10 +36,12 @@ from app.services.grok_oauth import (
 )
 from app.services.llm import get_model_api_key
 from app.services.subscription_boundaries import (
+    SubscriptionRefreshError,
     active_subscription_tenant,
     fresh_subscription_actor,
     unchanged_subscription_model,
 )
+from app.services.subscription_refresh_lock import refresh_single_flight
 
 AUTH_KIND_API_KEY: Final = "api_key"
 AUTH_KIND_GROK_SUBSCRIPTION: Final = "grok_subscription"
@@ -306,22 +309,23 @@ async def _finish_grok_subscription_status(session: GrokOAuthSession, poll: Toke
 
 
 async def refresh_subscription_model(model: LLMModelRecord, *, actor: UserRecord | None = None) -> LLMModelRecord:
-    """Refresh a stored subscription without a new browser login. Shipped refresh path."""
+    """Refresh a stored subscription without a new browser login. Shipped refresh path.
+
+    Single flight per row: a caller that finds the row already refreshed under the lock returns it untouched.
+    """
     kind = getattr(model, "auth_kind", AUTH_KIND_API_KEY) or AUTH_KIND_API_KEY
     if kind != AUTH_KIND_GROK_SUBSCRIPTION:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Not a Grok subscription model")
+    return await refresh_single_flight(model, partial(_refresh_row, actor=actor))
+
+
+async def _refresh_row(model: LLMModelRecord, *, actor: UserRecord | None) -> LLMModelRecord:
     refresh = _decrypt(getattr(model, "refresh_token_encrypted", None))
     if not refresh:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Grok subscription has no refresh token; connect again",
-        )
+        raise SubscriptionRefreshError("Grok subscription has no refresh token; connect again", terminal=True)
     poll = await refresh_access_token(refresh)
     if poll.status != "authorized" or poll.tokens is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=poll.error or "Grok subscription refresh failed",
-        )
+        raise SubscriptionRefreshError(poll.error or "Grok subscription refresh failed", terminal=poll.terminal)
     tokens = poll.tokens
     if not tokens.refresh_token:
         tokens = GrokOAuthTokens(

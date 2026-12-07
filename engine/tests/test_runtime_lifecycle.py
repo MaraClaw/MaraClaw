@@ -356,6 +356,7 @@ async def test_runtime_role_matrix(monkeypatch: pytest.MonkeyPatch, role: str, b
         organization_admission_email_worker,
         scheduler,
         scheduler_tasks,
+        subscription_renewal_worker,
         task_lease,
         trigger_daemon,
         workspace_mirror_worker,
@@ -481,6 +482,7 @@ async def test_runtime_role_matrix(monkeypatch: pytest.MonkeyPatch, role: str, b
     monkeypatch.setattr(agent_resource_pressure_worker, "start_agent_resource_pressure_worker", loop)
     monkeypatch.setattr(operational_log_retention_worker, "start_operational_log_retention_worker", loop)
     monkeypatch.setattr(capacity_renewal_worker, "start_capacity_renewal_worker", loop)
+    monkeypatch.setattr(subscription_renewal_worker, "start_subscription_renewal_worker", loop)
     monkeypatch.setattr(gateway_report_relay, "start_gateway_report_relay", loop)
     monkeypatch.setattr(openclaw_update_worker, "start_openclaw_update_worker", loop)
     monkeypatch.setattr(openclaw_dispatch_reconciler, "openclaw_dispatch_reconciler_loop", reconcile_bursts)
@@ -592,6 +594,7 @@ async def test_runtime_role_matrix(monkeypatch: pytest.MonkeyPatch, role: str, b
     assert ("agent_resource_pressure" in names) == role_enabled(roles, "worker")
     assert ("operational_log_retention" in names) == role_enabled(roles, "worker")
     assert ("capacity_renewal" in names) == role_enabled(roles, "worker")
+    assert ("subscription_renewal" in names) == role_enabled(roles, "worker")
     assert ("whatsapp_personal" in names) == role_enabled(roles, "connector")
     assert ("zalo_personal" in names) == role_enabled(roles, "connector")
     assert ("transfer_cleanup" in names) == role_enabled(roles, "connector")
@@ -966,6 +969,7 @@ async def test_worker_start_registers_progress_budgets_through_the_injected_cloc
         operational_log_retention_worker,
         organization_admission_email_worker,
         scheduler,
+        subscription_renewal_worker,
         task_lease,
         trigger_daemon,
         workspace_mirror_worker,
@@ -1012,6 +1016,7 @@ async def test_worker_start_registers_progress_budgets_through_the_injected_cloc
         (agent_state_snapshot_worker, "start_agent_state_snapshot_worker", "agent_state_snapshot"),
         (operational_log_retention_worker, "start_operational_log_retention_worker", "operational_log_retention"),
         (capacity_renewal_worker, "start_capacity_renewal_worker", "capacity_renewal"),
+        (subscription_renewal_worker, "start_subscription_renewal_worker", "subscription_renewal"),
     ):
         monkeypatch.setattr(module, attribute, budgeted(name))
     monkeypatch.setattr(lifecycle, "sample_event_loop_lag", lambda _interval: budgeted("event_loop_lag")())
@@ -1062,6 +1067,9 @@ async def test_worker_start_registers_progress_budgets_through_the_injected_cloc
         assert runtime.tasks.progress["capacity_renewal"].budget_seconds == (
             capacity_renewal_worker.progress_budget_seconds()
         )
+        assert runtime.tasks.progress["subscription_renewal"].budget_seconds == (
+            subscription_renewal_worker.progress_budget_seconds()
+        )
         assert runtime.tasks.progress["workspace_mirror"].budget_seconds == (
             workspace_mirror_worker.progress_budget_seconds()
         )
@@ -1072,6 +1080,7 @@ async def test_worker_start_registers_progress_budgets_through_the_injected_cloc
             "agent_workspace_quota",
             "agent_resource_pressure",
             "capacity_renewal",
+            "subscription_renewal",
             "workspace_mirror",
             "agent_state_snapshot",
         }
@@ -1088,6 +1097,7 @@ async def test_worker_start_registers_progress_budgets_through_the_injected_cloc
         assert not runtime.tasks.progress["agent_workspace_quota"].stale()
         assert not runtime.tasks.progress["agent_resource_pressure"].stale()
         assert not runtime.tasks.progress["capacity_renewal"].stale()
+        assert not runtime.tasks.progress["subscription_renewal"].stale()
         assert runtime.tasks.progress["workspace_mirror"].stale() == (
             now > workspace_mirror_worker.progress_budget_seconds()
         )
@@ -1428,6 +1438,7 @@ WORKER_LOOP_STARTS: Final = (
     ("app.services.operational_log_retention_worker", "start_operational_log_retention_worker"),
     ("app.services.organization_admission_email_worker", "start_organization_admission_email_worker"),
     ("app.services.scheduler", "start_scheduler"),
+    ("app.services.subscription_renewal_worker", "start_subscription_renewal_worker"),
     ("app.services.task_lease", "task_lease_recovery_loop"),
     ("app.services.tavily.export", "start_web_search_export_daemon"),
     ("app.services.trigger_daemon", "start_trigger_daemon"),

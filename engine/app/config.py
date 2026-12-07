@@ -569,6 +569,15 @@ class Settings(BaseSettings):
     # Seconds between passes of the worker that expires stale capacity orders and creates each company's monthly
     # renewal of paid extra accounts and agents (idempotent, so a shorter interval only retries sooner).
     CAPACITY_RENEWAL_INTERVAL_SECONDS: float = Field(default=3600.0, ge=30, le=86400, allow_inf_nan=False)
+    # Seconds between passes of the worker that renews the shared Grok and ChatGPT subscription logins before they
+    # expire and re-runs a company's guest push until its login-import wave has settled. A login is renewed once its
+    # remaining life is at most the provider's RENEW_AHEAD seconds, clamped to a quarter of the lifetime of the last
+    # persisted token (at least ten minutes). A login the provider refuses to renew stays blocked, with one sign-in
+    # alert to the company's org admins, for BLOCK seconds or until it is connected again.
+    SUBSCRIPTION_RENEWAL_INTERVAL_SECONDS: float = Field(default=300.0, ge=30, le=86400, allow_inf_nan=False)
+    GROK_SUBSCRIPTION_RENEW_AHEAD_SECONDS: int = Field(default=3600, ge=300, le=2592000)
+    CHATGPT_SUBSCRIPTION_RENEW_AHEAD_SECONDS: int = Field(default=86400, ge=300, le=2592000)
+    SUBSCRIPTION_RENEWAL_BLOCK_SECONDS: int = Field(default=43200, ge=300, le=2592000)
     # Personal WhatsApp burst batching: originals join one turn after a quiet window, bounded by the max window.
     # Pending limits exclude the one in-flight batch; the body limit is the joined UTF-8 size of one batch.
     WHATSAPP_PERSONAL_BURST_QUIET_SECONDS: float = Field(default=2.0, gt=0, le=3600, allow_inf_nan=False)

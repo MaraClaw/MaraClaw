@@ -199,6 +199,10 @@ class Runtime:
                 start_organization_admission_email_worker,
             )
             from app.services.scheduler import PROGRESS_BUDGET_SECONDS as SCHEDULER_BUDGET_SECONDS, start_scheduler
+            from app.services.subscription_renewal_worker import (
+                progress_budget_seconds as subscription_renewal_budget_seconds,
+                start_subscription_renewal_worker,
+            )
             from app.services.system_email_service import wait_for_abandoned_sends
             from app.services.task_lease import (
                 PROGRESS_BUDGET_SECONDS as TASK_LEASE_RECOVERY_BUDGET_SECONDS,
@@ -306,6 +310,12 @@ class Runtime:
                 "capacity_renewal",
                 start_capacity_renewal_worker,
                 progress_budget_seconds=capacity_renewal_budget_seconds(),
+                policy=restarts,
+            )
+            self.tasks.start_supervised(
+                "subscription_renewal",
+                start_subscription_renewal_worker,
+                progress_budget_seconds=subscription_renewal_budget_seconds(),
                 policy=restarts,
             )
             self.tasks.start_supervised(

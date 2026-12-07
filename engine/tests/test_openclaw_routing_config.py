@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from typing import NamedTuple
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -11,7 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.config import get_settings
-from app.core.json_types import JsonObject, json_loads_value, json_object_from
+from app.core.json_types import JsonObject, JsonValue, json_loads_value, json_object_from
 from app.core.stored_credentials import seal_credential
 from app.dao.credential_contexts import model_key_context
 from app.records.agent import AgentRecord
@@ -286,7 +287,6 @@ def generated(
         ("openai", "https://api.openai.com/v1/"),
         ("grok", "https://api.x.ai/v1"),
         ("openrouter", "https://openrouter.ai/api/v1"),
-        ("vllm", "http://localhost:8000/v1"),
     ],
 )
 def test_a_bundled_provider_at_its_default_endpoint_leaves_the_generated_config_byte_identical(
@@ -366,6 +366,243 @@ def test_a_keyless_responses_row_gets_neither_the_env_var_nor_the_reference(
     assert "OPENAI_RESPONSE_API_KEY" not in json_object_from(json_object_from(config["env"])["vars"])
 
 
+URL = "https://llm.example/v1"
+AZURE_URL = "https://res.openai.azure.com/openai/v1"
+XAI_KEY = "xai-console-key-0123456789"
+POLICY_CASES: dict[str, dict[str, object]] = {
+    "untouched": {},
+    "vision": {"supports_vision": True},
+    "effort-none": {"reasoning_effort": "none"},
+    "vision-effort-none": {"supports_vision": True, "reasoning_effort": "none"},
+    "effort-high": {"reasoning_effort": "high"},
+    "max-tokens": {"max_output_tokens": 4096},
+    "custom-url": {"base_url": URL},
+    "keyless": {"api_key_encrypted": ""},
+}
+DEEPSEEK_COMPAT: JsonObject = {"supportedReasoningEfforts": ["low", "medium", "high", "xhigh", "max"]}
+QWEN_COMPAT: JsonObject = {"thinkingFormat": "qwen"}
+RESPONSES_COMPAT: JsonObject = {
+    "supportsReasoningEffort": True,
+    "supportedReasoningEfforts": ["none", "low", "medium", "high", "xhigh", "max"],
+    "reasoningEffortMap": {"off": "none"},
+}
+
+
+class Shape(NamedTuple):
+    guest: str
+    var: str
+    form: str
+    key: str = "sk-test"
+    url: str = ""
+    api: str = "openai-completions"
+    compat: JsonObject | None = None
+    placeholder: str = ""
+    keyless_auth: bool = False
+    url_required: bool = False
+    redirect: bool = True
+    off_reasoning: bool = False
+
+
+SHAPES = {
+    "openai": Shape("openai", "OPENAI_API_KEY", "declare"),
+    "openrouter": Shape("openrouter", "OPENROUTER_API_KEY", "declare", off_reasoning=True),
+    "anthropic": Shape("anthropic", "ANTHROPIC_API_KEY", "declare"),
+    "gemini": Shape("google", "GEMINI_API_KEY", "declare", redirect=False),
+    "grok": Shape("xai", "XAI_API_KEY", "redirect", key=XAI_KEY),
+    "minimax": Shape("minimax", "MINIMAX_API_KEY", "none"),
+    "deepseek": Shape(
+        "deepseek",
+        "DEEPSEEK_API_KEY",
+        "full",
+        url="https://api.deepseek.com/v1",
+        compat=DEEPSEEK_COMPAT,
+        off_reasoning=True,
+    ),
+    "qwen": Shape(
+        "qwen",
+        "QWEN_API_KEY",
+        "full",
+        url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        compat=QWEN_COMPAT,
+        off_reasoning=True,
+    ),
+    "openai-response": Shape(
+        "openai-response",
+        "OPENAI_RESPONSE_API_KEY",
+        "full",
+        url="https://api.openai.com/v1",
+        api="openai-responses",
+        compat=RESPONSES_COMPAT,
+        off_reasoning=True,
+    ),
+    "kimi": Shape("kimi", "KIMI_API_KEY", "full", url="https://api.moonshot.cn/v1"),
+    "zhipu": Shape("zhipu", "ZHIPU_API_KEY", "full", url="https://api.z.ai/api/paas/v4"),
+    "baidu": Shape("baidu", "BAIDU_API_KEY", "full", url="https://qianfan.baidubce.com/v2"),
+    "custom": Shape("custom", "CUSTOM_API_KEY", "full", url=URL, keyless_auth=True, url_required=True),
+    "vllm": Shape("vllm", "VLLM_API_KEY", "full", url="http://localhost:8000/v1", placeholder="vllm-local"),
+    "sglang": Shape("sglang", "SGLANG_API_KEY", "full", url="http://localhost:30000/v1", placeholder="sglang-local"),
+    "ollama": Shape(
+        "ollama", "OLLAMA_API_KEY", "full", url="http://localhost:11434", api="ollama", placeholder="ollama-local"
+    ),
+    "azure": Shape("azure", "AZURE_API_KEY", "full", url=AZURE_URL, api="openai-responses", url_required=True),
+}
+
+
+def expected_policy(provider: str, case: str) -> tuple[dict[str, object], JsonObject, JsonObject]:
+    """The row fields, the ``models.providers`` object and the key variables the policy table gives for one case."""
+    shape = SHAPES[provider]
+    fields = dict(POLICY_CASES[case])
+    if shape.url_required:
+        fields["base_url"] = None if case == "untouched" else shape.url
+    keyed = case != "keyless"
+    env: JsonObject = {shape.var: shape.key} if keyed else ({shape.var: shape.placeholder} if shape.placeholder else {})
+    effort = fields.get("reasoning_effort")
+    above_none = effort is not None and effort != "none"
+    declared = case in ("max-tokens", "vision", "vision-effort-none") or above_none
+    model: JsonObject = {"id": "m1", "name": "m1"}
+    if case == "max-tokens":
+        model["maxTokens"] = 4096
+    if case in ("vision", "vision-effort-none"):
+        model["input"] = ["text", "image"]
+    if above_none or (effort is not None and shape.off_reasoning):
+        model["reasoning"] = True
+    if effort is not None and shape.compat is not None:
+        model["compat"] = shape.compat
+    models: list[JsonValue] = [model]
+    moved = case == "custom-url"
+    if shape.form == "none" or (shape.form == "redirect" and not moved):
+        return fields, {}, env
+    if shape.form == "redirect":
+        return fields, {shape.guest: {"baseUrl": URL}}, env
+    if shape.form == "declare":
+        entry: JsonObject = {"baseUrl": URL} if moved and shape.redirect else {}
+        if declared:
+            entry["models"] = models
+        return fields, {shape.guest: entry} if entry else {}, env
+    if shape.url_required and case == "untouched":
+        return fields, {}, env
+    url = URL if moved and not shape.url_required else shape.url
+    entry = {"baseUrl": url.removesuffix("/v1") if shape.api == "ollama" else url, "api": shape.api}
+    if keyed or shape.placeholder:
+        entry["apiKey"] = "${" + shape.var + "}"
+    elif shape.keyless_auth:
+        entry["auth"] = "none"
+    entry["models"] = models
+    return fields, {shape.guest: entry}, env
+
+
+@pytest.mark.parametrize("case", list(POLICY_CASES))
+@pytest.mark.parametrize("provider", list(SHAPES))
+def test_every_policy_row_writes_exactly_its_entry_and_its_keys(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch, provider: str, case: str
+) -> None:
+    # Given one row of a provider, touched in one way.
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    fields, providers, env = expected_policy(provider, case)
+    row = replace(model("m1", provider, SHAPES[provider].key), **fields)
+
+    # When the guest config is generated.
+    config = generated(manager, row)
+
+    # Then ``models.providers`` and the key variables are exactly what the policy table says.
+    assert providers_of(config) == providers
+    assert {name: value for name, value in variables_of(config).items() if name != "MARACLAW_API_BASE"} == env
+
+
+def test_a_gemini_row_is_a_google_model_in_the_refs_the_policy_and_the_key(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a Gemini row.
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    row = model("gemini-3.7-flash", "gemini", "sk-gemini")
+
+    # When the guest config is generated.
+    config = generated(manager, row)
+
+    # Then OpenClaw's google plugin id prefixes every ref, and the key keeps its GEMINI_API_KEY name.
+    defaults = json_object_from(json_object_from(config["agents"])["defaults"])
+    assert guest_model_ref(row) == "google/gemini-3.7-flash"
+    assert defaults["model"] == {"primary": "google/gemini-3.7-flash"}
+    assert defaults["modelPolicy"] == {"allow": ["google/gemini-3.7-flash"]}
+    assert alias_entries(config) == {"google/gemini-3.7-flash": {"alias": "primary"}}
+    assert variables_of(config)["GEMINI_API_KEY"] == "sk-gemini"
+    assert "models" not in config
+
+
+def test_a_keyed_row_of_a_local_server_beats_the_placeholder_of_a_keyless_one(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    keyless = model("a", "vllm", "")
+    keyed = model("b", "vllm", "sk-real")
+
+    config = generated(manager, keyless, keyed)
+
+    assert variables_of(config)["VLLM_API_KEY"] == "sk-real"
+    assert json_object_from(providers_of(config)["vllm"])["apiKey"] == "${VLLM_API_KEY}"
+
+
+def test_a_keyless_catalog_row_of_a_local_server_gets_its_placeholder_and_entry(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    primary = model("opus", "anthropic", "sk-opus")
+    listed = model("m1", "ollama", "")
+
+    config = generated(manager, primary, catalog=(listed,))
+
+    assert variables_of(config)["OLLAMA_API_KEY"] == "ollama-local"
+    assert providers_of(config) == {
+        "ollama": {
+            "baseUrl": "http://localhost:11434",
+            "api": "ollama",
+            "apiKey": "${OLLAMA_API_KEY}",
+            "models": [{"id": "m1", "name": "m1"}],
+        }
+    }
+
+
+def test_the_declarations_of_a_provider_a_subscription_signs_in_to_are_withheld_with_its_endpoint(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a ChatGPT subscription primary and an API-key fallback of the same provider that declares vision.
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    chatgpt = subscription("openai", "chatgpt_subscription", "gpt-5.6-terra")
+    keyed = replace(model("gpt-6.2-sol", "openai", "sk-key"), supports_vision=True)
+
+    # When the guest config is generated.
+    config = generated(manager, chatgpt, keyed)
+
+    # Then the guest keeps OpenClaw's own openai entry and still receives the key.
+    assert "models" not in config
+    assert variables_of(config)["OPENAI_API_KEY"] == "sk-key"
+
+
+def test_a_catalog_of_declarations_gives_the_same_text_and_fingerprint_in_any_order(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a catalog whose rows declare vision, efforts and max tokens, two of them under one model name.
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    primary = model("opus", "anthropic", "sk-opus")
+    catalog = [
+        replace(model("a", "openai", "sk-a"), supports_vision=True, reasoning_effort="high"),
+        replace(model("a", "openai", "sk-a"), max_output_tokens=4096),
+        replace(model("b", "deepseek", "sk-b"), reasoning_effort="none", max_output_tokens=2048),
+        replace(model("c", "vllm", ""), supports_vision=True),
+        replace(model("d", "ollama", "sk-d"), base_url=URL),
+    ]
+
+    # When it is listed in three orders.
+    orders = [catalog, list(reversed(catalog)), catalog[2:] + catalog[:2]]
+
+    # Then the generated text and the fingerprint are the same for all of them.
+    assert len({json.dumps(generated(manager, primary, catalog=order), indent=2) for order in orders}) == 1
+    fingerprints = {
+        manager._guest_config_fingerprint(primary=primary, fallback=None, catalog=order) for order in orders
+    }
+    assert len(fingerprints) == 1
+
+
 def test_changing_only_the_guest_env_name_changes_the_fingerprint(
     manager: AgentManager, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -439,6 +676,11 @@ def store_oauth_profiles(agent_dir: Path, *profile_ids: str) -> None:
 def providers_of(config: JsonObject) -> JsonObject:
     models = config.get("models")
     return json_object_from(json_object_from(models)["providers"]) if models is not None else {}
+
+
+def alias_entries(config: JsonObject) -> JsonObject:
+    defaults = json_object_from(json_object_from(config["agents"])["defaults"])
+    return json_object_from(defaults.get("models"))
 
 
 @pytest.mark.parametrize(("provider", "auth_kind", "name", "keyed_provider", "key"), SUBSCRIPTION_AND_KEYED_ROW)
@@ -555,6 +797,278 @@ def test_flipping_the_auth_kind_of_a_row_changes_the_fingerprint(manager: AgentM
     assert keyed_row != subscription_row
 
 
+def test_each_assigned_subscription_row_carries_its_effort_as_the_thinking_default_of_its_model(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a Grok subscription primary at xhigh and a ChatGPT subscription fallback at high.
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    grok = replace(subscription("grok", "grok_subscription", "grok-4.7"), reasoning_effort="xhigh")
+    chatgpt = replace(subscription("openai", "chatgpt_subscription", "gpt-6.2-sol"), reasoning_effort="high")
+
+    # When the guest config is generated.
+    config = generated(manager, grok, chatgpt)
+
+    # Then each alias entry names its own level, and nothing else differs from a config without efforts.
+    entries = alias_entries(config)
+    assert entries == {
+        "xai/grok-4.7": {"alias": "primary", "params": {"thinking": "xhigh"}},
+        "openai/gpt-6.2-sol": {"alias": "fallback", "params": {"thinking": "high"}},
+    }
+    for entry in entries.values():
+        _ = json_object_from(entry).pop("params")
+    assert config == generated(manager, replace(grok, reasoning_effort=None), replace(chatgpt, reasoning_effort=None))
+
+
+@pytest.mark.parametrize(
+    ("effort", "expected"),
+    [("none", {"alias": "primary", "params": {"thinking": "off"}}), (None, {"alias": "primary"})],
+)
+def test_a_subscription_row_without_an_effort_gets_no_params_and_none_means_off(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch, effort: str | None, expected: JsonObject
+) -> None:
+    # Given a Grok subscription row whose effort is none or unset.
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    row = replace(subscription("grok", "grok_subscription", "grok-4.7"), reasoning_effort=effort)
+
+    # When the guest config is generated.
+    entries = alias_entries(generated(manager, row))
+
+    # Then none becomes OpenClaw's off, and an unset effort leaves the entry bare.
+    assert entries == {"xai/grok-4.7": expected}
+
+
+def test_an_api_key_rows_effort_becomes_the_thinking_default_of_its_model(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a subscription primary and an API-key fallback, both with an effort.
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    grok = replace(subscription("grok", "grok_subscription", "grok-4.7"), reasoning_effort="xhigh")
+    keyed = replace(model("gpt-6.2-sol", "openai", "sk-test"), reasoning_effort="high")
+
+    # When the guest config is generated.
+    entries = alias_entries(generated(manager, grok, keyed))
+
+    # Then both entries carry their own thinking default.
+    assert entries == {
+        "xai/grok-4.7": {"alias": "primary", "params": {"thinking": "xhigh"}},
+        "openai/gpt-6.2-sol": {"alias": "fallback", "params": {"thinking": "high"}},
+    }
+
+
+@pytest.mark.parametrize(
+    ("effort", "expected"),
+    [("none", {"alias": "primary", "params": {"thinking": "off"}}), (None, {"alias": "primary"})],
+)
+def test_an_api_key_row_without_an_effort_gets_no_params_and_none_means_off(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch, effort: str | None, expected: JsonObject
+) -> None:
+    # Given an API-key row whose effort is none or unset.
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    row = replace(model("gpt-6.2-sol", "openai", "sk-test"), reasoning_effort=effort)
+
+    # When the guest config is generated.
+    entries = alias_entries(generated(manager, row))
+
+    # Then none becomes OpenClaw's off, and an unset effort leaves the entry bare.
+    assert entries == {"openai/gpt-6.2-sol": expected}
+
+
+def test_an_api_key_rows_thinking_default_joins_the_cache_retention_of_its_entry(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an Anthropic API-key row with an effort while cache retention is configured.
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    monkeypatch.setattr(manager_module.settings, "OPENCLAW_ANTHROPIC_CACHE_RETENTION", "long")
+    row = replace(model("opus", "anthropic", "sk-test"), reasoning_effort="high")
+
+    # When the guest config is generated.
+    entries = alias_entries(generated(manager, row))
+
+    # Then the entry keeps both params.
+    assert entries == {"anthropic/opus": {"alias": "primary", "params": {"cacheRetention": "long", "thinking": "high"}}}
+
+
+@pytest.mark.parametrize(
+    ("primary_effort", "fallback_effort", "expected"),
+    [
+        ("high", "low", {"alias": "primary", "params": {"thinking": "high"}}),
+        (None, "low", {"alias": "primary"}),
+        ("none", "high", {"alias": "primary", "params": {"thinking": "off"}}),
+    ],
+)
+def test_primary_and_fallback_on_one_ref_give_one_entry_owned_by_the_primary(
+    manager: AgentManager,
+    monkeypatch: pytest.MonkeyPatch,
+    primary_effort: str | None,
+    fallback_effort: str,
+    expected: JsonObject,
+) -> None:
+    # Given two rows of one provider and model, each with its own effort.
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    primary = replace(model("gpt-6.2-sol", "openai", "sk-primary"), reasoning_effort=primary_effort)
+    fallback = replace(model("gpt-6.2-sol", "openai", "sk-fallback"), reasoning_effort=fallback_effort)
+
+    # When the guest config is generated.
+    config = generated(manager, primary, fallback)
+
+    # Then one entry exists, and its alias label and thinking level are the primary's.
+    assert alias_entries(config) == {"openai/gpt-6.2-sol": expected}
+    defaults = json_object_from(json_object_from(config["agents"])["defaults"])
+    assert defaults["modelPolicy"] == {"allow": ["openai/gpt-6.2-sol"]}
+
+
+def test_a_fallback_effort_the_primary_shadows_leaves_the_fingerprint_alone(manager: AgentManager) -> None:
+    # Given two rows on one ref, the primary without an effort.
+    primary = model("gpt-6.2-sol", "openai", "sk-primary")
+    fallback = replace(model("gpt-6.2-sol", "openai", "sk-fallback"), reasoning_effort="low")
+
+    # When only the shadowed fallback's effort changes.
+    changed = replace(fallback, reasoning_effort="high")
+
+    # Then the file would not change, so neither does the fingerprint.
+    assert manager._guest_config_fingerprint(primary=primary, fallback=changed) == manager._guest_config_fingerprint(
+        primary=primary, fallback=fallback
+    )
+
+
+def test_a_subscription_row_and_an_anthropic_row_keep_their_own_params(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a subscription primary at xhigh and an Anthropic fallback while cache retention is configured.
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    monkeypatch.setattr(manager_module.settings, "OPENCLAW_ANTHROPIC_CACHE_RETENTION", "long")
+    grok = replace(subscription("grok", "grok_subscription", "grok-4.7"), reasoning_effort="xhigh")
+
+    # When the guest config is generated.
+    entries = alias_entries(generated(manager, grok, model("opus")))
+
+    # Then each entry carries only its own params.
+    assert entries == {
+        "xai/grok-4.7": {"alias": "primary", "params": {"thinking": "xhigh"}},
+        "anthropic/opus": {"alias": "fallback", "params": {"cacheRetention": "long"}},
+    }
+
+
+def test_the_thinking_default_joins_the_params_an_entry_already_has(
+    manager: AgentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a subscription row whose alias entry also gets cache retention (not a state the API creates).
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    monkeypatch.setattr(manager_module.settings, "OPENCLAW_ANTHROPIC_CACHE_RETENTION", "long")
+    row = replace(subscription("anthropic", "chatgpt_subscription", "opus"), reasoning_effort="high")
+
+    # When the guest config is generated.
+    entries = alias_entries(generated(manager, row))
+
+    # Then the thinking level is merged into the existing params, not written over them.
+    assert entries == {"anthropic/opus": {"alias": "primary", "params": {"cacheRetention": "long", "thinking": "high"}}}
+
+
+def test_changing_only_a_subscription_rows_effort_changes_the_fingerprint(manager: AgentManager) -> None:
+    # Given a Grok subscription row at xhigh.
+    row = replace(subscription("grok", "grok_subscription", "grok-4.7"), reasoning_effort="xhigh")
+    current = manager._guest_config_fingerprint(primary=row, fallback=None)
+
+    # When only its effort, or only an unrelated field, changes.
+    # Then the effort moves the fingerprint and the unrelated field does not.
+    assert manager._guest_config_fingerprint(primary=replace(row, reasoning_effort="high"), fallback=None) != current
+    assert manager._guest_config_fingerprint(primary=replace(row, reasoning_effort="none"), fallback=None) != current
+    assert manager._guest_config_fingerprint(primary=replace(row, label="renamed"), fallback=None) == current
+
+
+def test_changing_only_an_api_key_rows_effort_changes_the_fingerprint(manager: AgentManager) -> None:
+    # Given an API-key row at high.
+    row = replace(model("gpt-6.2-sol", "openai", "sk-test"), reasoning_effort="high")
+    current = manager._guest_config_fingerprint(primary=row, fallback=None)
+
+    # When only its effort, or only an unrelated field, changes.
+    # Then the effort moves the fingerprint and the unrelated field does not.
+    assert manager._guest_config_fingerprint(primary=replace(row, reasoning_effort="low"), fallback=None) != current
+    assert manager._guest_config_fingerprint(primary=replace(row, reasoning_effort="none"), fallback=None) != current
+    assert manager._guest_config_fingerprint(primary=replace(row, reasoning_effort=None), fallback=None) != current
+    assert manager._guest_config_fingerprint(primary=replace(row, label="renamed"), fallback=None) == current
+
+
+TOGGLES = [
+    pytest.param({"reasoning_effort": None}, {"reasoning_effort": "high"}, id="effort-set"),
+    pytest.param({"reasoning_effort": "high"}, {"reasoning_effort": "xhigh"}, id="effort-raised"),
+    pytest.param({"reasoning_effort": "high"}, {"reasoning_effort": "none"}, id="effort-none"),
+    pytest.param({"reasoning_effort": "none"}, {"reasoning_effort": None}, id="effort-cleared"),
+    pytest.param({"supports_vision": False}, {"supports_vision": True}, id="vision"),
+    pytest.param({"max_output_tokens": None}, {"max_output_tokens": 4096}, id="max-tokens-set"),
+    pytest.param({"max_output_tokens": 4096}, {"max_output_tokens": 8192}, id="max-tokens-changed"),
+    pytest.param({"max_output_tokens": None}, {"max_output_tokens": 0}, id="max-tokens-zero"),
+]
+TOGGLED_PROVIDERS = [
+    "openai",
+    "openrouter",
+    "anthropic",
+    "gemini",
+    "grok",
+    "deepseek",
+    "qwen",
+    "openai-response",
+    "kimi",
+    "zhipu",
+    "baidu",
+    "vllm",
+    "sglang",
+    "ollama",
+    "azure",
+    "custom",
+    "minimax",
+]
+TOGGLED_URLS = {"custom": "https://llm.example/v1", "azure": "https://res.openai.azure.com/openai/v1"}
+
+
+@pytest.mark.parametrize("placement", ["assigned", "catalog"])
+@pytest.mark.parametrize(("before", "after"), TOGGLES)
+@pytest.mark.parametrize("provider", TOGGLED_PROVIDERS)
+def test_the_fingerprint_changes_exactly_when_the_generated_config_does(
+    manager: AgentManager,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    before: dict[str, object],
+    after: dict[str, object],
+    placement: str,
+) -> None:
+    # Given one row of each provider, assigned to the primary slot or only listed in the company catalog.
+    monkeypatch.setattr(manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    key = "xai-console-key-0123456789" if provider == "grok" else "sk-test"
+    row = replace(model("m1", provider, key), base_url=TOGGLED_URLS.get(provider))
+    anchor = model("anchor", "minimax" if provider != "minimax" else "custom", "sk-anchor")
+
+    def state(fields: dict[str, object]) -> tuple[str, str]:
+        toggled = replace(row, **fields)
+        primary, catalog = (toggled, ()) if placement == "assigned" else (anchor, (toggled,))
+        text = json.dumps(generated(manager, primary, None, catalog=catalog))
+        return text, manager._guest_config_fingerprint(primary=primary, fallback=None, catalog=catalog)
+
+    # When one of effort, vision or max_output_tokens is toggled.
+    text_before, fingerprint_before = state(before)
+    text_after, fingerprint_after = state(after)
+
+    # Then the fingerprint moves if and only if the generated config text moves.
+    assert (fingerprint_before != fingerprint_after) == (text_before != text_after)
+
+
+def test_changing_only_a_subscription_rows_effort_rewrites_the_written_config(manager: AgentManager) -> None:
+    # Given a written config for a Grok subscription row at xhigh.
+    agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
+    first = replace(subscription("grok", "grok_subscription", "grok-4.7"), reasoning_effort="xhigh")
+    path = manager.write_guest_config(agent, primary=first)
+    assert path is not None
+    written = alias_entries(json_object_from(json_loads_value(path.read_text(encoding="utf-8"))))
+    assert written["xai/grok-4.7"] == {"alias": "primary", "params": {"thinking": "xhigh"}}
+
+    # When only the effort is edited and the same guest is written again.
+    assert manager.write_guest_config(agent, primary=replace(first, reasoning_effort="high")) == path
+
+    # Then the file carries the new level.
+    written = alias_entries(json_object_from(json_loads_value(path.read_text(encoding="utf-8"))))
+    assert written["xai/grok-4.7"] == {"alias": "primary", "params": {"thinking": "high"}}
+
+
 def test_a_stored_profile_changes_the_fingerprint_of_a_keyed_row_on_a_proxy(manager: AgentManager) -> None:
     keyed = replace(model("m1", "xai", "xai-console-key-0123456789"), base_url=PROXY)
 
@@ -600,7 +1114,7 @@ def test_changing_only_the_base_url_rewrites_the_written_config(manager: AgentMa
 
 def test_a_base_url_the_generated_config_ignores_does_not_rewrite_it(manager: AgentManager) -> None:
     agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
-    first = replace(model("opus", "anthropic", "sk-test"), base_url="https://one.example")
+    first = replace(model("gemini-3.7-flash", "gemini", "sk-test"), base_url="https://one.example")
     path = manager.write_guest_config(agent, primary=first)
     assert path is not None
     path.write_text("sentinel-unchanged", encoding="utf-8")
@@ -676,6 +1190,7 @@ def test_a_keyed_catalog_row_never_gives_a_keyless_assigned_row_its_key_or_its_e
         "custom": {
             "baseUrl": "http://10.0.0.5:8000/v1",
             "api": "openai-completions",
+            "auth": "none",
             "models": [{"id": "internal-model", "name": "internal-model"}],
         }
     }

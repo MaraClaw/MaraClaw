@@ -23,11 +23,13 @@ from app.records.identity import IdentityRecord
 from app.records.user import UserRecord
 from app.schemas.schemas import LLMModelCreate, LLMModelUpdate
 from app.services import chatgpt_subscription, grok_subscription
+from subscription_renewal_fakes import unreachable_redis
 
 if TYPE_CHECKING:
     from tests.enterprise_audit_fakes import AuditDatabase
 
 pytest_plugins = ("tests.enterprise_audit_fakes",)
+__all__ = ["unreachable_redis"]
 
 
 @pytest.fixture
@@ -128,6 +130,7 @@ async def test_model_mutation_and_audit_share_transaction_and_recover_savepoint(
     assert "RELEASE SAVEPOINT admin_audit_write" in audit_db.statements
 
 
+@pytest.mark.usefixtures("unreachable_redis")
 @pytest.mark.parametrize("service", [grok_subscription, chatgpt_subscription])
 async def test_admin_refresh_rechecks_revoked_actor_even_when_credentials_changed(monkeypatch, owned_pool, service):
     kind = "grok_subscription" if service is grok_subscription else "chatgpt_subscription"
@@ -170,6 +173,7 @@ def _actor(model):
     )
 
 
+@pytest.mark.usefixtures("unreachable_redis")
 @pytest.mark.parametrize("service", [grok_subscription, chatgpt_subscription])
 @pytest.mark.parametrize("change", ["identity", "membership", "role", "tenant", "password", "model", "credential"])
 async def test_refresh_rejects_changed_authority_or_snapshot(monkeypatch, owned_pool, service, change):

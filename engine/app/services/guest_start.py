@@ -149,6 +149,7 @@ async def _doctor_image(client: DockerClient, agent: AgentRecord, inspected: _St
 
     A guest created before its image tag was rebuilt keeps an image id the daemon no longer lists, and a doctor cannot
     run from an id that is gone. The tag then names the rebuilt build of the same release, which imports the same state.
+    A tag is trusted to name one release: nothing checks that a retagged image runs the OpenClaw that wrote the state.
     """
     image = inspected.image
     if image is None or image == "" or await run_docker(client.image.exists, image, abandon_on_cancel=True):
@@ -167,11 +168,12 @@ async def _doctor_image(client: DockerClient, agent: AgentRecord, inspected: _St
 async def _import_guest_oauth(
     manager: AgentManager, client: DockerClient, agent: AgentRecord, inspected: _StartInspection
 ) -> None:
-    """Import the shared subscription logins a stopped guest's state lacks, before its Gateway starts.
+    """Import the shared subscription logins a stopped guest's state lacks or holds stale, before its Gateway starts.
 
     Hand-off files that a running Gateway received and refused are removed here too, so the Gateway never starts beside
-    them; only a selected login the state lacks is imported. A failed import is logged and the guest starts without the
-    login; a doctor that cannot be proven gone fails the start instead (``GuestStartPreflightError``).
+    them; only a selected login the state lacks or holds stale is imported. A failed import is logged and the guest
+    starts with the login it had; a doctor that cannot be proven gone fails the start instead
+    (``GuestStartPreflightError``).
     """
     bundle = await load_agent_model_bundle(agent)
     if not await GUEST_CONFIG_LANE.run(partial(manager.oauth_import_needed, agent.id, bundle.primary, bundle.fallback)):

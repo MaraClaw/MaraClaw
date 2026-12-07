@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from time import monotonic
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, override
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -37,6 +37,17 @@ from app.services.guest_identity import (
 )
 from app.services.guest_limits import GuestLimits
 from app.services.tavily.tokens import parse_proxy_token
+from guest_config_fakes import (
+    HAND_OFF_FILES,
+    ROW_ACCESS,
+    STALE_XAI,
+    STATE_DATABASE,
+    auth_store_row,
+    import_hand_off,
+    store_profiles,
+    stored_profiles,
+    write_auth_store,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -413,7 +424,6 @@ def test_xai_oauth_profile_is_declared_live_and_stored_only_by_the_creation_path
     monkeypatch.setattr(agent_manager_module.settings, "TAVILY_PROXY_ENABLED", False)
     monkeypatch.setattr(agent_manager_module.settings, "TAVILY_API_KEY", "")
     monkeypatch.setattr(agent_manager_module, "get_model_api_key", lambda row: row.api_key_encrypted)
-    monkeypatch.setattr(agent_manager_module, "decrypt_data", lambda raw, _key: raw)
     manager = AgentManager.__new__(AgentManager)
     agent_id = uuid.uuid4()
     agent_dir = tmp_path / str(agent_id)
@@ -450,7 +460,7 @@ def test_xai_oauth_profile_is_declared_live_and_stored_only_by_the_creation_path
     assert cred["type"] == "oauth"
     assert cred["provider"] == "xai"
     assert cred["access"] == "xai-sub-access-token"
-    assert cred["refresh"] == "xai-sub-refresh-token"
+    assert cred["refresh"] == ""
     assert cred["expires"] == int(expires.timestamp() * 1000)
     legacy = json.loads((agent_dir / "credentials" / "oauth.json").read_text(encoding="utf-8"))
     assert legacy["xai"]["access"] == "xai-sub-access-token"
@@ -496,7 +506,6 @@ def test_openai_oauth_profile_is_declared_live_and_stored_only_by_the_creation_p
     monkeypatch.setattr(agent_manager_module.settings, "TAVILY_PROXY_ENABLED", False)
     monkeypatch.setattr(agent_manager_module.settings, "TAVILY_API_KEY", "")
     monkeypatch.setattr(agent_manager_module, "get_model_api_key", lambda row: row.api_key_encrypted)
-    monkeypatch.setattr(agent_manager_module, "decrypt_data", lambda raw, _key: raw)
     manager = AgentManager.__new__(AgentManager)
     agent_id = uuid.uuid4()
     agent_dir = tmp_path / str(agent_id)
@@ -535,7 +544,7 @@ def test_openai_oauth_profile_is_declared_live_and_stored_only_by_the_creation_p
     assert cred["type"] == "oauth"
     assert cred["provider"] == "openai"
     assert cred["access"] == access
-    assert cred["refresh"] == "oa-sub-refresh-token"
+    assert cred["refresh"] == ""
     assert cred["accountId"] == "acct-from-row"
     assert cred["expires"] == int(expires.timestamp() * 1000)
     legacy = json.loads((agent_dir / "credentials" / "oauth.json").read_text(encoding="utf-8"))
@@ -549,7 +558,6 @@ def test_a_chatgpt_row_never_fills_the_xai_profile(monkeypatch, tmp_path) -> Non
     monkeypatch.setattr(agent_manager_module.settings, "TAVILY_PROXY_ENABLED", False)
     monkeypatch.setattr(agent_manager_module.settings, "TAVILY_API_KEY", "")
     monkeypatch.setattr(agent_manager_module, "get_model_api_key", lambda row: row.api_key_encrypted)
-    monkeypatch.setattr(agent_manager_module, "decrypt_data", lambda raw, _key: raw)
     manager = AgentManager.__new__(AgentManager)
     agent_id = uuid.uuid4()
     agent_dir = tmp_path / str(agent_id)
@@ -595,7 +603,6 @@ def test_write_guest_config_does_not_recreate_migrated_oauth_files(monkeypatch, 
     settings = GuestSettings(agent_manager_module.settings, storage_root=str(tmp_path))
     monkeypatch.setattr(agent_manager_module, "settings", settings)
     monkeypatch.setattr(agent_manager_module, "get_model_api_key", lambda row: row.api_key_encrypted)
-    monkeypatch.setattr(agent_manager_module, "decrypt_data", lambda raw, _key: raw)
     manager = AgentManager.__new__(AgentManager)
     agent = AgentRecord(id=uuid.uuid4(), name="Grok Agent", creator_id=uuid.uuid4())
     agent_dir = tmp_path / str(agent.id)
@@ -629,15 +636,6 @@ def _chatgpt_subscription_model(tenant_id: uuid.UUID | None = None) -> LLMModelR
     )
 
 
-def _store_oauth_profiles(agent_dir, *profile_ids: str) -> None:
-    db_path = agent_dir / "state" / "openclaw.sqlite"
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    store = {"version": 1, "profiles": {profile_id: {"type": "oauth"} for profile_id in profile_ids}}
-    with closing(sqlite3.connect(db_path)) as conn, conn:
-        conn.execute("CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT NOT NULL)")
-        conn.execute("INSERT INTO config_machine_state VALUES ('authProfiles.store', ?)", (json.dumps(store),))
-
-
 @pytest.mark.parametrize(
     ("primary", "fallback", "stored", "leftover", "needed"),
     [
@@ -659,7 +657,6 @@ def test_oauth_import_needed_follows_the_selected_logins_and_the_files_left_behi
     settings = GuestSettings(agent_manager_module.settings, storage_root=str(tmp_path))
     monkeypatch.setattr(agent_manager_module, "settings", settings)
     monkeypatch.setattr(agent_manager_module, "get_model_api_key", lambda row: row.api_key_encrypted)
-    monkeypatch.setattr(agent_manager_module, "decrypt_data", lambda raw, _key: raw)
     refresh = AsyncMock()
     monkeypatch.setattr(agent_manager_module, "ensure_fresh_access_token", refresh)
     manager = AgentManager.__new__(AgentManager)
@@ -667,7 +664,7 @@ def test_oauth_import_needed_follows_the_selected_logins_and_the_files_left_behi
     agent_dir = tmp_path / str(agent_id)
     agent_dir.mkdir()
     if stored:
-        _store_oauth_profiles(agent_dir, *stored)
+        store_profiles(agent_dir, *stored)
     if leftover is not None:
         (agent_dir / leftover).parent.mkdir(parents=True, exist_ok=True)
         (agent_dir / leftover).write_text("{}", encoding="utf-8")
@@ -686,7 +683,256 @@ def test_oauth_import_needed_follows_the_selected_logins_and_the_files_left_behi
     refresh.assert_not_awaited()
 
 
-HAND_OFF_FILES = ("agents/main/agent/auth-profiles.json", "credentials/oauth.json")
+@pytest.mark.parametrize(("kind", "provider"), [("grok", "xai"), ("chatgpt", "openai")])
+def test_the_hand_off_files_carry_the_access_token_and_never_the_refresh_token(
+    monkeypatch, tmp_path, kind: str, provider: str
+) -> None:
+    # Given a subscription row that holds a refresh token, and a guest whose state stores no login.
+    settings = GuestSettings(agent_manager_module.settings, storage_root=str(tmp_path))
+    monkeypatch.setattr(agent_manager_module, "settings", settings)
+    monkeypatch.setattr(agent_manager_module.settings, "TAVILY_PROXY_ENABLED", False)
+    monkeypatch.setattr(agent_manager_module.settings, "TAVILY_API_KEY", "")
+    monkeypatch.setattr(agent_manager_module, "get_model_api_key", lambda row: row.api_key_encrypted)
+    manager = AgentManager.__new__(AgentManager)
+    agent_id = uuid.uuid4()
+    agent_dir = tmp_path / str(agent_id)
+    agent_dir.mkdir()
+    agent: Any = SimpleNamespace(
+        id=agent_id, name="Subscription Agent", creator_id=uuid.uuid4(), primary_model_id=None, gogcli_enabled=False
+    )
+    row = _grok_subscription_model() if kind == "grok" else _chatgpt_subscription_model()
+    assert row.token_expires_at is not None
+    # When the guest's state is prepared.
+    manager._prepare_guest_state(agent, agent_manager_module._GuestModels(row, None), agent_dir)
+    # Then both files hold the access token, its expiry and client id, an empty refresh token, and no trace of the real one.
+    texts = [(agent_dir / name).read_text(encoding="utf-8") for name in HAND_OFF_FILES]
+    assert all("engine-test-refresh" not in text for text in texts)
+    entries = [json.loads(texts[0])["profiles"][f"{provider}:default"], json.loads(texts[1])[provider]]
+    for entry in entries:
+        assert entry["access"] == ROW_ACCESS
+        assert entry["refresh"] == ""
+        assert entry["expires"] == int(row.token_expires_at.timestamp() * 1000)
+        assert entry["clientId"]
+        assert entry.get("accountId") == ("acct-test" if provider == "openai" else None)
+
+
+@pytest.mark.parametrize(
+    "breakage",
+    [
+        "no state database",
+        "not a database",
+        "no store row",
+        "unparsable JSON",
+        "no profiles object",
+        "profiles not an object",
+    ],
+)
+def test_the_stored_login_reader_answers_nothing_for_a_store_it_cannot_read(tmp_path, breakage) -> None:
+    # Given a state that cannot be read as a store of auth profiles.
+    if breakage == "not a database":
+        (tmp_path / STATE_DATABASE).parent.mkdir(parents=True)
+        (tmp_path / STATE_DATABASE).write_bytes(b"this is not an SQLite database" * 8)
+    elif breakage == "no store row":
+        write_auth_store(tmp_path, {})
+        with closing(sqlite3.connect(tmp_path / STATE_DATABASE)) as db, db:
+            _ = db.execute("DELETE FROM config_machine_state")
+    elif breakage == "unparsable JSON":
+        write_auth_store(tmp_path, "{not json")
+    elif breakage == "no profiles object":
+        write_auth_store(tmp_path, {"version": 1})
+    elif breakage == "profiles not an object":
+        write_auth_store(tmp_path, {"version": 1, "profiles": ["xai:default"]})
+    # When the profiles are read, then there are none, whichever way they are asked for.
+    assert AgentManager._stored_logins(tmp_path) == {}
+    assert AgentManager._stored_oauth_profile_ids(tmp_path) == set()
+
+
+def test_the_stored_login_reader_answers_the_access_token_and_whether_a_refresh_token_is_kept(tmp_path) -> None:
+    # Given a store with a login that keeps a refresh token, one that does not, an empty refresh key and a non-object.
+    write_auth_store(
+        tmp_path,
+        {
+            "version": 1,
+            "profiles": {
+                "xai:default": {"type": "oauth", "access": "xai-access"},
+                "openai:default": {"type": "oauth", "access": "oa-access", "refresh": "oa-refresh"},
+                "other:default": {"refresh": "", "access": 7},
+                "broken:default": "not an object",
+            },
+        },
+    )
+    # When the logins are read.
+    stored = AgentManager._stored_logins(tmp_path)
+    # Then each profile that is an object answers its access token and whether it holds a refresh token.
+    login = agent_manager_module._StoredLogin
+    assert stored == {
+        "xai:default": login("xai-access", False),
+        "openai:default": login("oa-access", True),
+        "other:default": login("", False),
+    }
+    assert AgentManager._stored_oauth_profile_ids(tmp_path) == set(stored)
+
+
+def test_removing_stored_logins_leaves_every_other_profile_key_and_row_alone(tmp_path) -> None:
+    # Given a store with two logins and an extra key, beside another state row.
+    openai = {"type": "oauth", "provider": "openai", "access": "oa-access"}
+    write_auth_store(
+        tmp_path,
+        {"version": 1, "profiles": {"xai:default": STALE_XAI, "openai:default": openai}, "order": {"xai": ["x"]}},
+    )
+    with closing(sqlite3.connect(tmp_path / STATE_DATABASE)) as db, db:
+        _ = db.execute("INSERT INTO config_machine_state VALUES ('config.lastTouchedAt', '{\"at\": 1}', 5)")
+    # When one stored login and one the store lacks are removed.
+    removed = AgentManager._remove_stored_logins(tmp_path, ["xai:default", "other:default"])
+    # Then only the stored one is answered and gone; the other profile, the other keys and the other row are as before.
+    assert removed == {"xai:default": STALE_XAI}
+    text, stamp = auth_store_row(tmp_path)
+    assert json.loads(text) == {"version": 1, "profiles": {"openai:default": openai}, "order": {"xai": ["x"]}}
+    assert stamp > 1
+    with closing(sqlite3.connect(tmp_path / STATE_DATABASE)) as db:
+        other = db.execute("SELECT * FROM config_machine_state WHERE state_key = 'config.lastTouchedAt'").fetchone()
+    assert other == ("config.lastTouchedAt", '{"at": 1}', 5)
+
+
+def test_removing_a_login_the_store_does_not_hold_writes_nothing(tmp_path) -> None:
+    write_auth_store(tmp_path, {"version": 1, "profiles": {"openai:default": {"access": "oa-access"}}})
+    before = auth_store_row(tmp_path)
+
+    removed = AgentManager._remove_stored_logins(tmp_path, ["xai:default"])
+
+    assert removed == {}
+    assert auth_store_row(tmp_path) == before
+
+
+def test_a_state_database_without_the_auth_store_table_has_nothing_to_edit(tmp_path) -> None:
+    # Given a state database that has other tables but not the one that holds the auth profile store.
+    (tmp_path / STATE_DATABASE).parent.mkdir(parents=True)
+    with closing(sqlite3.connect(tmp_path / STATE_DATABASE)) as db, db:
+        _ = db.execute("CREATE TABLE schema_meta (name TEXT PRIMARY KEY)")
+    # When logins are removed from it and put back.
+    removed = AgentManager._remove_stored_logins(tmp_path, ["xai:default"])
+    AgentManager._restore_stored_logins(tmp_path, {"xai:default": STALE_XAI})
+    # Then there was nothing to edit: no error, and no table was created.
+    assert removed == {}
+    with closing(sqlite3.connect(tmp_path / STATE_DATABASE)) as db:
+        assert db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall() == [("schema_meta",)]
+
+
+def test_removed_logins_are_put_into_the_dict_the_caller_passes_as_they_are_taken_out(tmp_path) -> None:
+    # Given a store with two logins, and a dict the caller keeps for a thread it may stop awaiting.
+    write_auth_store(
+        tmp_path, {"version": 1, "profiles": {"xai:default": STALE_XAI, "openai:default": {"access": "a"}}}
+    )
+    taken: dict[str, object] = {}
+    # When one stored login and one the store lacks are removed.
+    answered = AgentManager._remove_stored_logins(tmp_path, ["xai:default", "other:default"], taken)
+    # Then the caller's own dict holds the removed login (and is the answer), so a cancelled caller can restore it.
+    assert taken == {"xai:default": STALE_XAI}
+    assert answered is taken
+
+
+def test_stored_profiles_are_edited_under_a_write_lock_no_other_writer_can_take(tmp_path) -> None:
+    # Given a store, and an edit that tries to take a write lock from another connection while it runs.
+    write_auth_store(tmp_path, {"version": 1, "profiles": {"xai:default": STALE_XAI}})
+    contenders: list[str] = []
+
+    def edit(_profiles: dict[str, object]) -> bool:
+        other = sqlite3.connect(tmp_path / STATE_DATABASE, timeout=0, isolation_level=None)
+        try:
+            _ = other.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            contenders.append(str(exc))
+        finally:
+            other.close()
+        return False
+
+    # When the stored profiles are edited.
+    AgentManager._edit_stored_profiles(tmp_path, edit)
+    # Then the other writer was refused: the store is read and written back in one transaction.
+    assert contenders == ["database is locked"]
+
+
+def test_the_edit_of_the_stored_profiles_distrusts_the_guests_schema(tmp_path, monkeypatch) -> None:
+    # Given a store, and a spy on the connection the edit opens.
+    write_auth_store(tmp_path, {"version": 1, "profiles": {"xai:default": STALE_XAI}})
+    seen: list[int] = []
+    connect = sqlite3.connect
+
+    class Spy(sqlite3.Connection):
+        @override
+        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+            if sql.startswith("SELECT"):
+                seen.append(int(super().execute("PRAGMA trusted_schema").fetchone()[0]))
+            return super().execute(sql, parameters)
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(*args, factory=Spy, **kwargs))
+    # When the stored profiles are edited.
+    AgentManager._edit_stored_profiles(tmp_path, lambda _profiles: False)
+    # Then the schema was not trusted for either read: the check that the table exists, and the row.
+    assert seen == [0, 0]
+
+
+_CURRENT_XAI = {"type": "oauth", "provider": "xai", "access": ROW_ACCESS}
+_CURRENT_OPENAI = {"type": "oauth", "provider": "openai", "access": ROW_ACCESS}
+
+
+@pytest.mark.parametrize(
+    ("primary", "fallback", "stored", "pending"),
+    [
+        pytest.param("grok", None, {}, {"xai"}, id="login absent"),
+        pytest.param("grok", None, {"xai:default": _CURRENT_XAI}, set(), id="same access, no refresh token"),
+        pytest.param(
+            "grok", None, {"xai:default": {**_CURRENT_XAI, "access": "older-access"}}, {"xai"}, id="different access"
+        ),
+        pytest.param(
+            "grok",
+            None,
+            {"xai:default": {**_CURRENT_XAI, "refresh": "older-refresh"}},
+            {"xai"},
+            id="same access, refresh token kept",
+        ),
+        pytest.param("grok-without-credential", None, {}, set(), id="row without a credential"),
+        pytest.param(
+            "api", None, {"xai:default": {**_CURRENT_XAI, "access": "older-access"}}, set(), id="not selected"
+        ),
+        pytest.param("api", "chatgpt", {}, {"openai"}, id="fallback row"),
+        pytest.param(
+            "grok", "grok-other-access", {"xai:default": _CURRENT_XAI}, set(), id="the first row of a provider wins"
+        ),
+        pytest.param(
+            "grok",
+            "chatgpt",
+            {"xai:default": _CURRENT_XAI, "openai:default": {**_CURRENT_OPENAI, "access": "older-access"}},
+            {"openai"},
+            id="both providers, one stale",
+        ),
+        pytest.param("grok", "chatgpt", {}, {"xai", "openai"}, id="both providers absent"),
+    ],
+)
+def test_pending_logins_are_the_selected_ones_the_state_lacks_or_holds_stale(
+    monkeypatch, tmp_path, primary, fallback, stored, pending
+) -> None:
+    monkeypatch.setattr(agent_manager_module, "get_model_api_key", lambda row: row.api_key_encrypted)
+    refresh = AsyncMock()
+    monkeypatch.setattr(agent_manager_module, "ensure_fresh_access_token", refresh)
+    manager = AgentManager.__new__(AgentManager)
+    monkeypatch.setattr(manager, "_agent_dir", lambda _agent_id: tmp_path)
+    if stored:
+        write_auth_store(tmp_path, {"version": 1, "profiles": stored})
+    rows = {
+        "api": LLMModelRecord(
+            id=uuid.uuid4(), provider="anthropic", model="opus", label="Opus", api_key_encrypted="sk-test"
+        ),
+        "grok": _grok_subscription_model(),
+        "grok-other-access": replace(_grok_subscription_model(), api_key_encrypted="other-access"),
+        "grok-without-credential": replace(_grok_subscription_model(), api_key_encrypted=""),
+        "chatgpt": _chatgpt_subscription_model(),
+    }
+
+    result = manager._pending_oauth_providers(uuid.uuid4(), rows[primary], rows[fallback] if fallback else None)
+
+    assert result == pending
+    refresh.assert_not_awaited()
 
 
 def _grok_creation_world(monkeypatch, tmp_path, docker_client):
@@ -694,7 +940,6 @@ def _grok_creation_world(monkeypatch, tmp_path, docker_client):
     settings = GuestSettings(agent_manager_module.settings, storage_root=str(tmp_path))
     monkeypatch.setattr(agent_manager_module, "settings", settings)
     monkeypatch.setattr(agent_manager_module, "get_model_api_key", lambda row: row.api_key_encrypted)
-    monkeypatch.setattr(agent_manager_module, "decrypt_data", lambda raw, _key: raw)
     manager = AgentManager.__new__(AgentManager)
     monkeypatch.setattr(manager, "docker_client", docker_client, raising=False)
     tenant_id = uuid.uuid4()
@@ -790,7 +1035,7 @@ async def test_replace_container_deletes_leftover_hand_off_files_without_running
     docker_client = RecordingDockerClient()
     manager, agent, agent_dir, _limits = _grok_creation_world(monkeypatch, tmp_path, docker_client)
     if state == "login stored":
-        _store_oauth_profiles(agent_dir, XAI_OAUTH_PROFILE_ID)
+        store_profiles(agent_dir, XAI_OAUTH_PROFILE_ID)
     else:
         agent.primary_model_id = None
     for name in HAND_OFF_FILES:
@@ -802,6 +1047,112 @@ async def test_replace_container_deletes_leftover_hand_off_files_without_running
     ((gateway_args, _gateway_kwargs),) = docker_client.run_calls
     assert gateway_args[1] == ["openclaw", "gateway"]
     assert docker_client.container.force_remove_calls == []
+    assert [(agent_dir / name).exists() for name in HAND_OFF_FILES] == [False, False]
+
+
+def _importing_doctor(monkeypatch, docker_client, agent_dir) -> list[set[str]]:
+    """Make the fake client's doctor import like the real one; answers the profiles the store held at each run."""
+    stored_at_run: list[set[str]] = []
+    run = docker_client.run
+
+    def run_importing(image, command, **kwargs):
+        if command[1] == "doctor":
+            stored_at_run.append(set(stored_profiles(agent_dir)))
+            import_hand_off(agent_dir)
+        return run(image, command, **kwargs)
+
+    monkeypatch.setattr(docker_client, "run", run_importing)
+    return stored_at_run
+
+
+def _fail_the_doctor(monkeypatch, docker_client, failure: Exception) -> None:
+    """Make only the doctor's run of the fake client fail with ``failure``; the gateway's run succeeds."""
+    run = docker_client.run
+
+    def run_failing_the_doctor(image, command, **kwargs):
+        docker_client.run_error = failure if command[1] == "doctor" else None
+        return run(image, command, **kwargs)
+
+    monkeypatch.setattr(docker_client, "run", run_failing_the_doctor)
+
+
+async def test_replace_container_replaces_a_stale_login_before_the_gateway(monkeypatch, tmp_path) -> None:
+    # Given a guest that stores a stale Grok login, and a doctor that imports like the real one.
+    docker_client = RecordingDockerClient()
+    manager, agent, agent_dir, _limits = _grok_creation_world(monkeypatch, tmp_path, docker_client)
+    write_auth_store(agent_dir, {"version": 1, "profiles": {XAI_OAUTH_PROFILE_ID: STALE_XAI}})
+    stored_at_run = _importing_doctor(monkeypatch, docker_client, agent_dir)
+    # When the guest is created.
+    assert await manager.replace_container(agent) == "container-1234567890"
+    # Then the doctor ran once the stale profile was out of the store, and before the gateway.
+    assert stored_at_run == [set()]
+    assert [args[1] for args, _kwargs in docker_client.run_calls] == [
+        ["openclaw", "doctor", "--fix", "--non-interactive"],
+        ["openclaw", "gateway"],
+    ]
+    # And the login is the row's current one without a refresh token, and no hand-off file is left.
+    profile = stored_profiles(agent_dir)[XAI_OAUTH_PROFILE_ID]
+    assert profile["access"] == ROW_ACCESS
+    assert "refresh" not in profile
+    assert [(agent_dir / name).exists() for name in HAND_OFF_FILES] == [False, False]
+
+
+async def test_replace_container_gives_the_stale_login_back_when_the_doctor_fails_and_still_starts_the_gateway(
+    monkeypatch, tmp_path
+) -> None:
+    # Given a guest that stores a stale login (an upgrade of a guest that has one), and a doctor whose run fails.
+    docker_client = RecordingDockerClient()
+    manager, agent, agent_dir, _limits = _grok_creation_world(monkeypatch, tmp_path, docker_client)
+    write_auth_store(agent_dir, {"version": 1, "profiles": {XAI_OAUTH_PROFILE_ID: STALE_XAI}})
+    _fail_the_doctor(monkeypatch, docker_client, DockerException(["docker", "run"], 125))
+    # When the guest is created.
+    container_id = await manager.replace_container(agent)
+    # Then the stale login is back as it was, the doctor was removed after its failure, no hand-off file is left, and
+    # the gateway started after the failed doctor.
+    assert container_id == "container-1234567890"
+    assert stored_profiles(agent_dir) == {XAI_OAUTH_PROFILE_ID: STALE_XAI}
+    assert docker_client.container.force_remove_calls == [[oauth_doctor_container_name(agent.id)]] * 2
+    assert [(agent_dir / name).exists() for name in HAND_OFF_FILES] == [False, False]
+    assert [args[1] for args, _kwargs in docker_client.run_calls] == [
+        ["openclaw", "doctor", "--fix", "--non-interactive"],
+        ["openclaw", "gateway"],
+    ]
+
+
+async def test_replace_container_fails_when_the_doctor_fails_and_the_stale_login_cannot_be_put_back(
+    monkeypatch, tmp_path
+) -> None:
+    # Given a guest that stores a stale login, a doctor whose run fails, and a restore of the store that fails too.
+    docker_client = RecordingDockerClient()
+    manager, agent, agent_dir, _limits = _grok_creation_world(monkeypatch, tmp_path, docker_client)
+    write_auth_store(agent_dir, {"version": 1, "profiles": {XAI_OAUTH_PROFILE_ID: STALE_XAI}})
+    _fail_the_doctor(monkeypatch, docker_client, DockerException(["docker", "run"], 125))
+
+    def cannot_restore(_agent_dir, _removed):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(AgentManager, "_restore_stored_logins", staticmethod(cannot_restore))
+    # When the guest is created.
+    container_id = await manager.replace_container(agent)
+    # Then the start failed and no gateway ran: it must not start on a store that lost the login the guest had.
+    assert container_id is None
+    assert [args[1] for args, _kwargs in docker_client.run_calls] == [
+        ["openclaw", "doctor", "--fix", "--non-interactive"]
+    ]
+    assert stored_profiles(agent_dir) == {}
+
+
+async def test_replace_container_gives_the_stale_login_back_when_the_doctor_imports_nothing(
+    monkeypatch, tmp_path
+) -> None:
+    # Given a guest that stores a stale login, and a doctor that exits 0 without importing.
+    docker_client = RecordingDockerClient()
+    manager, agent, agent_dir, _limits = _grok_creation_world(monkeypatch, tmp_path, docker_client)
+    write_auth_store(agent_dir, {"version": 1, "profiles": {XAI_OAUTH_PROFILE_ID: STALE_XAI}})
+    # When the guest is created.
+    assert await manager.replace_container(agent) == "container-1234567890"
+    # Then the gateway still started on the login the guest had, and no hand-off file is left beside it.
+    assert stored_profiles(agent_dir) == {XAI_OAUTH_PROFILE_ID: STALE_XAI}
     assert [(agent_dir / name).exists() for name in HAND_OFF_FILES] == [False, False]
 
 
@@ -879,6 +1230,48 @@ async def test_replace_container_refuses_to_start_beside_a_failed_doctor_it_cann
     # Then the start fails as a runtime failure and no gateway was run.
     assert refused.value.code == "runtime_failed"
     assert len(docker_client.run_calls) == 1
+
+
+@FAILED_DOCTOR_RUNS
+async def test_replace_container_restores_the_stale_login_and_still_refuses_a_doctor_it_cannot_prove_gone(
+    monkeypatch, tmp_path, run_error
+) -> None:
+    # Given a guest that stores a stale login, and a doctor that failed and cannot be removed.
+    docker_client = RecordingDockerClient(
+        run_error=run_error,
+        force_removals=[NoSuchContainer(["docker", "rm"], 1), DockerException(["docker", "rm"], 1)],
+    )
+    manager, agent, agent_dir, _limits = _grok_creation_world(monkeypatch, tmp_path, docker_client)
+    write_auth_store(agent_dir, {"version": 1, "profiles": {XAI_OAUTH_PROFILE_ID: STALE_XAI}})
+    # When the guest is created.
+    with pytest.raises(GuestStartPreflightError) as refused:
+        _ = await manager.replace_container(agent)
+    # Then the start still fails, because a doctor that may still write the state is never ignored, but the stale
+    # login was put back first.
+    assert refused.value.code == "runtime_failed"
+    assert len(docker_client.run_calls) == 1
+    assert stored_profiles(agent_dir) == {XAI_OAUTH_PROFILE_ID: STALE_XAI}
+
+
+async def test_replace_container_fails_when_the_doctor_fails_and_a_login_it_should_import_was_absent(
+    monkeypatch, tmp_path
+) -> None:
+    # Given a guest that stores a stale Grok login and lacks the ChatGPT login its agent is also assigned.
+    docker_client = RecordingDockerClient()
+    manager, agent, agent_dir, _limits = _grok_creation_world(monkeypatch, tmp_path, docker_client)
+    primary = replace(_grok_subscription_model(agent.tenant_id), id=agent.primary_model_id)
+    chatgpt = _chatgpt_subscription_model(agent.tenant_id)
+    agent.fallback_model_id = chatgpt.id
+    monkeypatch.setattr(agent_manager_module.llm_model_dao, "get_many", AsyncMock(return_value=[primary, chatgpt]))
+    monkeypatch.setattr(agent_manager_module, "ensure_fresh_access_token", AsyncMock(side_effect=lambda model: model))
+    write_auth_store(agent_dir, {"version": 1, "profiles": {XAI_OAUTH_PROFILE_ID: STALE_XAI}})
+    _fail_the_doctor(monkeypatch, docker_client, DockerException(["docker", "run"], 125))
+    # When the guest is created.
+    container_id = await manager.replace_container(agent)
+    # Then the start failed as it did before logins were replaced, with the stale login back as it was.
+    assert container_id is None
+    assert len(docker_client.run_calls) == 1
+    assert stored_profiles(agent_dir) == {XAI_OAUTH_PROFILE_ID: STALE_XAI}
 
 
 @pytest.mark.parametrize(
