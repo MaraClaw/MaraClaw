@@ -8,7 +8,9 @@ import {
   OrganizationAdmissionQuoteRequestSchema,
   OrganizationAdmissionQuoteSchema,
 } from './engine-contracts.generated.ts'
-import type { OrganizationAdmissionQuote as EngineOrganizationQuote } from './engine-contracts.generated.ts'
+import type { OrganizationAdmissionQuote as EngineOrganizationQuote, RenewalTermsVersion } from './engine-contracts.generated.ts'
+
+export const BASE_RENEWAL_TERMS_VERSION = 'base-renewal-v1' satisfies RenewalTermsVersion
 
 const organizationQuoteFields = {
   organization_name: z.string().trim().min(1, 'Enter your organization name.').max(200, 'Enter an organization name with at most 200 characters.'),
@@ -16,22 +18,30 @@ const organizationQuoteFields = {
 }
 
 export const organizationQuoteRequestSchema = OrganizationAdmissionQuoteRequestSchema.extend(organizationQuoteFields)
+export type OrganizationQuoteRequest = z.infer<typeof organizationQuoteRequestSchema>
 
-export const organizationQuoteFormSchema = OrganizationAdmissionQuoteRequestSchema.omit({ phone: true }).extend({
+export const organizationQuoteFormSchema = OrganizationAdmissionQuoteRequestSchema.omit({
+  phone: true,
+  accepted_renewal_terms_version: true,
+}).extend({
   ...organizationQuoteFields,
   phone_country: z.enum(getCountries()).default(DEFAULT_PHONE_COUNTRY),
   phone_number: z.string().trim().min(1, 'Enter your phone number.'),
-}).transform(({ phone_country, phone_number, ...values }, context) => {
+  accept_renewal_terms: z.boolean().default(false),
+}).transform(({ phone_country, phone_number, accept_renewal_terms, ...values }, context): OrganizationQuoteRequest => {
   const phone = toE164(phone_country, phone_number)
   if (phone === null) {
     context.addIssue({ code: 'custom', path: ['phone_number'], message: 'Enter a valid phone number.' })
     return z.NEVER
   }
-  return { ...values, phone }
+  return {
+    ...values,
+    phone,
+    ...(accept_renewal_terms ? { accepted_renewal_terms_version: BASE_RENEWAL_TERMS_VERSION } : {}),
+  }
 })
 
 export type OrganizationQuote = Readonly<EngineOrganizationQuote>
-export type OrganizationQuoteRequest = z.infer<typeof organizationQuoteRequestSchema>
 
 const refusalSchema = z.object({ code: z.string() })
 
