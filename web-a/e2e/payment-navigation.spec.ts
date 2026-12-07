@@ -40,13 +40,13 @@ for (const alias of paymentAliases) {
 test.describe('genesis platform admin payment sections', () => {
   test.use({ actor: 'genesis_platform_admin' })
 
-  test('all four sections stay under Payments and only the selected panel loads', async ({ page, api }) => {
+  test('eligible sections stay under Payments and only the selected panel loads', async ({ page, api }) => {
     await page.goto('/payments')
     const sections = page.getByRole('tablist', { name: 'Payment sections', exact: true })
-    await expect(sections.getByRole('tab')).toHaveText(['Organization transfers', 'Extra accounts and agents', 'Organization admissions', 'Payment settings'])
+    await expect(sections.getByRole('tab')).toHaveText(['Organization transfers', 'Extra accounts and agents', 'Organization admissions', 'Organization renewals', 'Payment settings'])
     await expect(page.getByRole('tabpanel', { name: 'Organization transfers', exact: true })).toBeVisible()
     await expect(page.getByRole('link', { name: 'Org admissions', exact: true })).toHaveCount(0)
-    expect(api.requests.filter((request) => request.path.startsWith('/api/admin/organization-admissions') || request.path === '/api/admin/capacity-payment-settings')).toEqual([])
+    expect(api.requests.filter((request) => request.path.startsWith('/api/admin/organization-admissions') || request.path.startsWith('/api/admin/organization-billing') || request.path === '/api/admin/capacity-payment-settings')).toEqual([])
 
     await sections.getByRole('tab', { name: 'Extra accounts and agents', exact: true }).click()
     await expect(page).toHaveURL('/payments?tab=capacity')
@@ -109,7 +109,7 @@ test.describe('genesis platform admin payment sections', () => {
 })
 
 test('regular platform admins fall back from forbidden query tabs without restricted reads', async ({ page, api }) => {
-  for (const tab of ['admissions', 'settings', 'unknown']) {
+  for (const tab of ['admissions', 'renewals', 'settings', 'unknown']) {
     await page.goto(`/payments?tab=${tab}`)
     await expect(page.getByRole('tab')).toHaveText(['Organization transfers', 'Extra accounts and agents'])
     await expect(page.getByRole('tab', { name: 'Organization transfers', exact: true })).toHaveAttribute('aria-selected', 'true')
@@ -118,7 +118,7 @@ test('regular platform admins fall back from forbidden query tabs without restri
     await expect(page.getByLabel('Bank name', { exact: true })).toHaveCount(0)
     await expect(page.getByRole('button', { name: 'Review request from founder@example.test', exact: true })).toHaveCount(0)
   }
-  expect(api.requests.filter((request) => request.path.startsWith('/api/admin/organization-admissions') || request.path === '/api/admin/capacity-payment-settings')).toEqual([])
+  expect(api.requests.filter((request) => request.path.startsWith('/api/admin/organization-admissions') || request.path.startsWith('/api/admin/organization-billing') || request.path === '/api/admin/capacity-payment-settings')).toEqual([])
 })
 
 for (const actor of ['platform_admin', 'genesis_platform_admin'] as const) test.describe(`${actor} keyboard traversal`, () => {
@@ -126,7 +126,7 @@ for (const actor of ['platform_admin', 'genesis_platform_admin'] as const) test.
   test('arrow keys wrap and Home/End select only eligible sections without losing focus', async ({ page }) => {
     await page.goto('/payments')
     const labels = actor === 'genesis_platform_admin'
-      ? ['Organization transfers', 'Extra accounts and agents', 'Organization admissions', 'Payment settings']
+      ? ['Organization transfers', 'Extra accounts and agents', 'Organization admissions', 'Organization renewals', 'Payment settings']
       : ['Organization transfers', 'Extra accounts and agents']
     const first = page.getByRole('tab', { name: labels[0], exact: true })
     await first.focus()

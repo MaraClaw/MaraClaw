@@ -102,6 +102,8 @@ export async function installSyntheticApi(context: BrowserContext, baseURL: stri
         ...capacityPaymentSettingsRequestSchema.parse(request.postDataJSON()), configured: true,
       })
       body = state.paymentSettings
+    } else if (method === 'GET' && path === '/api/admin/organization-billing/invoices' && state.actor === 'genesis_platform_admin') {
+      body = { items: [] }
     } else if (method === 'GET' && path === '/api/admin/organization-admissions' && state.actor === 'genesis_platform_admin') {
       body = { items: state.admission.status === url.searchParams.get('status') ? [state.admission] : [], has_more: false }
     } else if (method === 'POST' && path === `/api/admin/organization-admissions/${state.admission.id}/decision` && state.actor === 'genesis_platform_admin') {

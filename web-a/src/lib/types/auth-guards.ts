@@ -73,6 +73,14 @@ export function canBuyCapacity(user: UserOut | null | undefined): boolean {
   return user?.role === 'org_admin' && !isPlatformAdminUser(user) && user.tenant_id != null && user.is_active === true
 }
 
+export function canPayOrganizationRenewals(user: UserOut | null | undefined): boolean {
+  return user?.role === 'org_admin' && !isPlatformAdminUser(user) && user.tenant_id != null && user.is_active === true
+}
+
+export function canReviewOrganizationRenewals(user: UserOut | null | undefined): boolean {
+  return user?.role === 'platform_admin' && user.is_genesis === true && user.is_active === true
+}
+
 export function canReviewCapacityPayments(user: UserOut | null | undefined): boolean {
   return user?.is_active === true && isPlatformAdminUser(user)
 }

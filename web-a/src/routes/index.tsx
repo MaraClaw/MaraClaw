@@ -5,7 +5,7 @@ import { RouteErrorBoundary } from '@/components/route-error-boundary'
 import { useAuth } from '@/hooks/use-auth'
 import { useTranslation } from '@/hooks/use-translation'
 import { retryingLazy } from '@/lib/retrying-import'
-import { canManageInvitations, canReviewAdmissions, canReviewAgentDeletions, canReviewCapacityPayments, canReviewOrganizationAdmissions, canSendBroadcast, canViewCapacityOrders, canViewClawbook } from '@/lib/types/auth-guards'
+import { canManageInvitations, canPayOrganizationRenewals, canReviewAdmissions, canReviewAgentDeletions, canReviewCapacityPayments, canReviewOrganizationAdmissions, canReviewOrganizationRenewals, canSendBroadcast, canViewCapacityOrders, canViewClawbook } from '@/lib/types/auth-guards'
 import { PlatformAdminRoute } from '@/routes/platform-admin'
 import { ProtectedRoute } from '@/routes/protected'
 
@@ -41,6 +41,20 @@ const AgentDeletionRequestDetailPage = retryingLazy(() => import('@/pages/agent-
 const ClawbookPage = retryingLazy(() => import('@/pages/clawbook').then((module) => module.ClawbookPage))
 const CapacityOrderPage = retryingLazy(() => import('@/pages/capacity-order').then((module) => module.CapacityOrderPage))
 const CapacityPaymentDetailPage = retryingLazy(() => import('@/pages/capacity-payment-detail').then((module) => module.CapacityPaymentDetailPage))
+
+const RenewalHistoryPage = retryingLazy(() => import('@/pages/organization-renewal-list').then((module) => module.RenewalHistoryPage))
+const RenewalPayerDetailPage = retryingLazy(() => import('@/pages/organization-renewal-detail').then((module) => module.RenewalPayerDetailPage))
+const RenewalReviewDetailPage = retryingLazy(() => import('@/pages/organization-renewal-detail').then((module) => module.RenewalReviewDetailPage))
+
+function RenewalPayerRoute() {
+  const { user } = useAuth()
+  return canPayOrganizationRenewals(user) ? <Outlet /> : <Navigate to="/" replace />
+}
+
+function RenewalReviewRoute() {
+  const { user } = useAuth()
+  return canReviewOrganizationRenewals(user) ? <Outlet /> : <Navigate to="/" replace />
+}
 
 function BroadcastRoute() {
   const { user } = useAuth()
@@ -107,6 +121,13 @@ export function AppRouter() {
                   <Route path="payments" element={<PaymentsPage />} />
                   <Route path="transfer-payments" element={<Navigate to="/payments" replace />} />
                   <Route path="transfer-payments/:id" element={<TransferPaymentDetailPage />} />
+                </Route>
+                <Route element={<RenewalPayerRoute />}>
+                  <Route path="organization-billing/invoices" element={<RenewalHistoryPage />} />
+                  <Route path="organization-billing/invoices/:invoiceId" element={<RenewalPayerDetailPage />} />
+                </Route>
+                <Route element={<RenewalReviewRoute />}>
+                  <Route path="organization-billing/review/:tenantId/:invoiceId" element={<RenewalReviewDetailPage />} />
                 </Route>
                 <Route element={<CapacityReviewRoute />}>
                   <Route path="capacity-payments" element={<Navigate to="/payments?tab=capacity" replace />} />
