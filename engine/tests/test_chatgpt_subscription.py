@@ -27,8 +27,9 @@ from app.services.chatgpt_oauth import (
     OPENAI_TOKEN_URL,
     set_chatgpt_oauth_transport,
 )
+from subscription_renewal_fakes import unreachable_redis
 
-__all__ = ["_ACCESS", "_REFRESHED", "FakeChatGPTTransport", "_model", "_user"]
+__all__ = ["_ACCESS", "_REFRESHED", "FakeChatGPTTransport", "_model", "_user", "unreachable_redis"]
 
 
 @pytest.fixture(autouse=True)
@@ -63,6 +64,7 @@ def _assert_no_secrets(payload: dict[str, Any]) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("unreachable_redis")
 async def test_refresh_updates_encrypted_access_without_returning_tokens(monkeypatch):
     transport = FakeChatGPTTransport()
     set_chatgpt_oauth_transport(transport)
