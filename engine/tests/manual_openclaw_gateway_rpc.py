@@ -1,7 +1,9 @@
-"""Disposable real-gateway smoke: python tests/manual_openclaw_gateway_rpc.py.
+"""Disposable real-gateway smoke: run ``python -m tests.manual_openclaw_gateway_rpc`` from ``engine/``.
 
-Requires the already-present arm64-openclaw:2026.12.3 image and Docker. No pull,
-existing guest, engine services, or database is used. The container has no network.
+Requires Docker and the engine's default guest image already present on the daemon.
+Set ``MARACLAW_OPENCLAW_IMAGE`` in the environment to use a different local image.
+Dotenv files are ignored. No pull, existing guest, engine services, or database is
+used. The container has no network.
 """
 
 import asyncio
@@ -12,11 +14,22 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import ClassVar
 from uuid import uuid4
 
 from pydantic import JsonValue
+from pydantic_settings import SettingsConfigDict
+
+from app.config import Settings
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class _ProbeSettings(Settings):
+    """Keep the engine's defaults and shell overrides, without developer dotenv files."""
+
+    model_config: ClassVar[SettingsConfigDict] = SettingsConfigDict(env_file=None)
+
 
 DRIVER = r"""
 import { spawn } from "node:child_process";
@@ -145,6 +158,7 @@ async def main() -> None:
     docker_path = shutil.which("docker")
     if docker_path is None:
         raise RuntimeError("docker executable not found")
+    image = _ProbeSettings().MARACLAW_OPENCLAW_IMAGE
 
     async def docker(*args: str, deadline: float, capture_output: bool = False) -> bytes:
         command = (docker_path, *args)
@@ -217,7 +231,8 @@ async def main() -> None:
             "node",
             "--mount",
             f"type=bind,src={state},dst=/qa",
-            "sha256:209e49153975f4c567f21888edcf8b990dbb836755cf7238552ec8c888080456",
+            "--",
+            image,
             "/qa/driver.mjs",
             capture_output=True,
             deadline=30,
