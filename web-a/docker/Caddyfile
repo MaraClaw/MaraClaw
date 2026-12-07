@@ -92,85 +92,101 @@ http://:8080 {
 		}
 	}
 
-	# Capacity payment evidence upload: multipart, up to 10 MiB in the UI and the engine, so the body limit and the body
-	# idle timeout are raised for this path and nowhere else (11MiB leaves room for the multipart framing).
+	@renewal_receipt {
+		method POST
+		path_regexp renewal ^/api/organization-billing/invoices/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/attempts/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/evidence$
+	}
 	@evidence path_regexp evidence ^/api/capacity/orders/[0-9a-f-]+/evidence$
 	@not_evidence not path_regexp ^/api/capacity/orders/[0-9a-f-]+/evidence$
-	request_body @not_evidence {
-		max_size 2MiB
-	}
 
 	@hidden path_regexp /\.
 	@static path_regexp (?i)\.(svg|ico|png|jpe?g|gif|webp|woff2?)$
 	@early path /theme-init.js /fonts/fonts.css
 
-	# Health probe for container orchestrators.
-	handle /healthz {
-		log_skip
-		respond "ok" 200
-	}
-
-	# Deny hidden files.
-	handle @hidden {
-		log_skip
-		respond 403
-	}
-
-	handle @evidence {
-		request_body {
-			max_size 11MiB
+	# Dispatch the exact renewal upload before applying the normal limit to all non-capacity requests.
+	route {
+		handle @renewal_receipt {
+			request_body {
+				max_size 11MiB
+			}
+			timeouts {
+				read_timeout 60s
+			}
+			import engine_proxy api 120s
 		}
-		timeouts {
-			read_timeout 60s
+
+		request_body @not_evidence {
+			max_size 2MiB
 		}
-		import engine_proxy api 120s
-	}
 
-	# Same-origin engine proxy (docker DNS). Override the host via extra_hosts if needed.
-	handle /api/* {
-		import engine_proxy api 120s
-	}
-
-	# Immutable hashed build assets (Vite: /assets/*).
-	handle /assets/* {
-		log_skip
-		header Cache-Control "public, max-age=31536000, immutable"
-		header X-Content-Type-Options nosniff
-		file_server
-	}
-
-	# Public static files (favicon, brand marks).
-	handle @static {
-		log_skip
-		header Cache-Control "public, max-age=604800"
-		header X-Content-Type-Options nosniff
-		file_server
-	}
-
-	# Render-blocking files with fixed names (the pre-paint theme script, the font faces): browsers keep a copy and
-	# revalidate it with the ETag / Last-Modified that file_server sends, so a deploy reaches the next page load.
-	handle @early {
-		log_skip
-		header Cache-Control no-cache
-		header X-Content-Type-Options nosniff
-		file_server
-	}
-
-	# HTML entry + client routes: never long-cache index.html.
-	# connect-src allows same-origin API (/api via this proxy) and optional absolute VITE_API_BASE_URL hosts (https:).
-	handle {
-		log_append route spa
-		header {
-			Cache-Control "no-cache, no-store, must-revalidate"
-			Pragma no-cache
-			X-Content-Type-Options nosniff
-			X-Frame-Options SAMEORIGIN
-			Referrer-Policy strict-origin-when-cross-origin
-			Permissions-Policy "camera=(), microphone=(), geolocation=()"
-			Content-Security-Policy "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'self'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https:"
+		# Health probe for container orchestrators.
+		handle /healthz {
+			log_skip
+			respond "ok" 200
 		}
-		try_files {path} {path}/ /index.html
-		file_server
+
+		# Deny hidden files.
+		handle @hidden {
+			log_skip
+			respond 403
+		}
+
+		handle @evidence {
+			request_body {
+				max_size 11MiB
+			}
+			timeouts {
+				read_timeout 60s
+			}
+			import engine_proxy api 120s
+		}
+
+		# Same-origin engine proxy (docker DNS). Override the host via extra_hosts if needed.
+		handle /api/* {
+			import engine_proxy api 120s
+		}
+
+		# Immutable hashed build assets (Vite: /assets/*).
+		handle /assets/* {
+			log_skip
+			header Cache-Control "public, max-age=31536000, immutable"
+			header X-Content-Type-Options nosniff
+			file_server
+		}
+
+		# Public static files (favicon, brand marks).
+		handle @static {
+			log_skip
+			header Cache-Control "public, max-age=604800"
+			header X-Content-Type-Options nosniff
+			file_server
+		}
+
+		# Render-blocking files with fixed names (the pre-paint theme script, the font faces): browsers keep a copy and
+		# revalidate it with the ETag / Last-Modified that file_server sends, so a deploy reaches the next page load.
+		handle @early {
+			log_skip
+			header Cache-Control no-cache
+			header X-Content-Type-Options nosniff
+			file_server
+		}
+
+		# HTML entry + client routes: never long-cache index.html.
+		# connect-src allows same-origin API (/api via this proxy) and optional absolute VITE_API_BASE_URL hosts (https:).
+		handle {
+			log_append route spa
+			header {
+				Cache-Control "no-cache, no-store, must-revalidate"
+				Pragma no-cache
+				X-Content-Type-Options nosniff
+				X-Frame-Options SAMEORIGIN
+				Referrer-Policy strict-origin-when-cross-origin
+				Permissions-Policy "camera=(), microphone=(), geolocation=()"
+				Content-Security-Policy "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'self'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https:"
+			}
+			try_files {path} {path}/ /index.html
+			file_server
+		}
 	}
 
 	# Errors Caddy raises itself (missing file, body too large, engine unreachable) answer with the bare status, without
