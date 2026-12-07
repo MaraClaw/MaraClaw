@@ -70,3 +70,34 @@ class LLMModelRecord:
             created_at=datetime_from_row(row.get("created_at")),
             updated_at=datetime_from_row(row.get("updated_at")),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class SubscriptionRenewalCandidate:
+    """What the renewal loop reads about a company subscription row; no credential is selected or decrypted.
+
+    ``access_marker`` is a digest of the stored access token: it changes exactly when the row is persisted with a new
+    token, which is how the loop notices a renewal or a new sign-in. It is never logged.
+    """
+
+    id: UUID
+    tenant_id: UUID
+    label: str
+    auth_kind: str
+    token_expires_at: datetime | None
+    updated_at: datetime | None
+    has_refresh_token: bool
+    access_marker: str
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, object]) -> SubscriptionRenewalCandidate:
+        return cls(
+            id=uuid_from_row(row["id"]),
+            tenant_id=uuid_from_row(row["tenant_id"]),
+            label=str_from_row(row.get("label")),
+            auth_kind=str_from_row(row.get("auth_kind")),
+            token_expires_at=datetime_from_row(row.get("token_expires_at")),
+            updated_at=datetime_from_row(row.get("updated_at")),
+            has_refresh_token=bool(row.get("has_refresh_token")),
+            access_marker=str_from_row(row.get("access_marker")),
+        )

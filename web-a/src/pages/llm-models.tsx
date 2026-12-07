@@ -361,9 +361,17 @@ export function LlmModelsPage() {
                 {t('Enabled')}
               </label>
               <label className="flex items-center gap-2 text-sm">
-                <input type="checkbox" className="size-4 rounded border-input" {...register('supports_vision')} />
+                <input
+                  type="checkbox"
+                  className="size-4 rounded border-input"
+                  aria-describedby={`${formId}-vision-help`}
+                  {...register('supports_vision')}
+                />
                 {t('Supports vision')}
               </label>
+              <p id={`${formId}-vision-help`} className="text-xs text-muted-foreground">
+                {t('Check this box if the model can read images. If unchecked, the provider’s own model list decides where it has one.')}
+              </p>
             </div>
             <details className="min-w-0 border-t border-border pt-1 sm:col-span-2">
               <summary className="min-h-11 cursor-pointer content-center rounded-md py-2 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
@@ -726,9 +734,13 @@ function ModelCard({ item, efforts }: { item: LlmModel; efforts: readonly string
                 className="size-4 rounded border-input"
                 checked={supportsVision}
                 onChange={(event) => setSupportsVision(event.target.checked)}
+                aria-describedby={`${formId}-vision-help`}
               />
               {t('Supports vision')}
             </label>
+            <p id={`${formId}-vision-help`} className="text-xs text-muted-foreground sm:col-span-2">
+              {t('Check this box if the model can read images. If unchecked, the provider’s own model list decides where it has one.')}
+            </p>
           </div>
         ) : (
           <p className="text-sm text-muted-foreground">

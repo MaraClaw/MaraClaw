@@ -12,7 +12,7 @@ from app.core.logging import logger
 from app.core.stored_credentials import StoredCredentialError, open_credential, seal_credential
 from app.dao.base import BaseDAO
 from app.dao.credential_contexts import model_key_context
-from app.records.llm import LLMModelRecord
+from app.records.llm import LLMModelRecord, SubscriptionRenewalCandidate
 
 _LLM_COLUMNS = (
     "id",
@@ -174,6 +174,27 @@ class LLMModelDAO(BaseDAO[LLMModelRecord]):
                 {"tenant_id": tenant_id, "auth_kind": auth_kind},
             )
             return self._from_row(row) if row is not None else None
+
+    async def list_subscription_renewal_candidates(self) -> Sequence[SubscriptionRenewalCandidate]:
+        """The enabled company subscription rows an active company really uses, as metadata only.
+
+        Used means: a company default or fallback slot, or the primary or fallback model of any of its agents. A
+        disabled row is never returned (persisting a refresh would enable it again) and no credential is selected.
+        """
+        async with self.session() as db:
+            rows = await db.fetchall(
+                "SELECT m.id, m.tenant_id, m.label, m.auth_kind, m.token_expires_at, m.updated_at, "
+                "COALESCE(m.refresh_token_encrypted, '') <> '' AS has_refresh_token, "
+                "md5(m.api_key_encrypted) AS access_marker "
+                "FROM llm_models m JOIN tenants t ON t.id = m.tenant_id "
+                "WHERE m.enabled IS TRUE AND t.is_active IS TRUE "
+                "AND m.auth_kind IN ('grok_subscription', 'chatgpt_subscription') "
+                "AND (t.default_model_id = m.id OR t.default_fallback_model_id = m.id OR m.id IN ("
+                "SELECT primary_model_id FROM agents WHERE primary_model_id IS NOT NULL "
+                "UNION SELECT fallback_model_id FROM agents WHERE fallback_model_id IS NOT NULL)) "
+                "ORDER BY m.tenant_id, m.id"
+            )
+            return [SubscriptionRenewalCandidate.from_row(row) for row in rows]
 
 
 llm_model_dao = LLMModelDAO()

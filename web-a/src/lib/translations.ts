@@ -1261,6 +1261,7 @@ export const vietnamese = {
   'Reasoning effort': 'Mức độ suy luận',
   'How much the model thinks before answering. None skips extra reasoning. Extra High is slower and more expensive.': 'Mức độ mô hình suy nghĩ trước khi trả lời. Không có sẽ bỏ qua suy luận bổ sung. Rất cao sẽ chậm hơn và tốn phí hơn.',
   'Supports vision': 'Hỗ trợ hình ảnh',
+  'Check this box if the model can read images. If unchecked, the provider’s own model list decides where it has one.': 'Chọn ô này nếu mô hình đọc được hình ảnh. Nếu bỏ chọn, danh sách mô hình riêng của nhà cung cấp sẽ quyết định, nếu nhà cung cấp có danh sách đó.',
   'Advanced settings': 'Cài đặt nâng cao',
   'Temperature (optional)': 'Temperature (không bắt buộc)',
   'Provider default': 'Mặc định của nhà cung cấp',
