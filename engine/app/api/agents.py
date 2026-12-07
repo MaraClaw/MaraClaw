@@ -812,7 +812,7 @@ async def start_agent(agent_id: uuid.UUID, current_user: UserRecord = Depends(ge
     if agent.setup_pending:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Agent setup is incomplete")
 
-    outcome = await start_agent_guest(agent_id)
+    outcome = await start_agent_guest(agent_id, manager_id=current_user.id)
     match outcome:
         case LifecycleSuccess(agent=agent):
             return await _agent_to_out(agent, current_user)

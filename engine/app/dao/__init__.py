@@ -53,6 +53,7 @@ from app.dao.org_department_dao import org_department_dao
 from app.dao.org_member_dao import org_member_dao
 from app.dao.organization_admission_dao import organization_admission_dao
 from app.dao.organization_admission_email_dao import organization_admission_email_dao
+from app.dao.organization_billing_dao import organization_billing_dao
 from app.dao.participant_dao import participant_dao
 from app.dao.personal_burst_dao import personal_burst_dao
 from app.dao.personal_burst_dispatch_dao import personal_burst_dispatch_dao
@@ -137,6 +138,7 @@ __all__ = [
     "org_member_dao",
     "organization_admission_dao",
     "organization_admission_email_dao",
+    "organization_billing_dao",
     "participant_dao",
     "personal_burst_dao",
     "personal_burst_dispatch_dao",

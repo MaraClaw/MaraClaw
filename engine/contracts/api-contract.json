@@ -3954,6 +3954,28 @@
         "title": "AuthUser",
         "type": "object"
       },
+      "BillingCode": {
+        "enum": [
+          "not_found",
+          "forbidden",
+          "conflict",
+          "invalid_input",
+          "too_large",
+          "unsupported_type",
+          "unavailable"
+        ],
+        "title": "BillingCode",
+        "type": "string",
+        "x-enum-varnames": [
+          "NOT_FOUND",
+          "FORBIDDEN",
+          "CONFLICT",
+          "INVALID_INPUT",
+          "TOO_LARGE",
+          "UNSUPPORTED_TYPE",
+          "UNAVAILABLE"
+        ]
+      },
       "Body_submit_organization_admission_api_organization_admissions_post": {
         "properties": {
           "file": {
@@ -4037,6 +4059,21 @@
           "file"
         ],
         "title": "Body_upload_file_to_workspace_api_agents__agent_id__files_upload_post",
+        "type": "object"
+      },
+      "Body_upload_organization_invoice_receipt_api_organization_billing_invoices__invoice_id__attempts__attempt_id__evidence_post": {
+        "properties": {
+          "file": {
+            "contentMediaType": "application/octet-stream",
+            "format": "binary",
+            "title": "File",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "title": "Body_upload_organization_invoice_receipt_api_organization_billing_invoices__invoice_id__attempts__attempt_id__evidence_post",
         "type": "object"
       },
       "Body_upload_tenant_logo_api_tenants__tenant_id__logo_post": {
@@ -12779,6 +12816,10 @@
           "capacity_payment_approved",
           "capacity_payment_rejected",
           "capacity_renewal_due",
+          "organization_renewal_due",
+          "organization_renewal_submitted",
+          "organization_renewal_approved",
+          "organization_renewal_rejected",
           "system_alert",
           "system",
           "openclaw_update"
@@ -12805,6 +12846,10 @@
           "CAPACITY_PAYMENT_APPROVED",
           "CAPACITY_PAYMENT_REJECTED",
           "CAPACITY_RENEWAL_DUE",
+          "ORGANIZATION_RENEWAL_DUE",
+          "ORGANIZATION_RENEWAL_SUBMITTED",
+          "ORGANIZATION_RENEWAL_APPROVED",
+          "ORGANIZATION_RENEWAL_REJECTED",
           "SYSTEM_ALERT",
           "SYSTEM",
           "OPENCLAW_UPDATE"
@@ -14133,6 +14178,16 @@
         "additionalProperties": false,
         "description": "What the visitor pays and where, plus the plan snapshot and the token that submits the request.",
         "properties": {
+          "accepted_renewal_terms_version": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RenewalTermsVersion"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "amount_usd": {
             "title": "Amount Usd",
             "type": "integer"
@@ -14204,6 +14259,16 @@
       "OrganizationAdmissionQuoteRequest": {
         "additionalProperties": false,
         "properties": {
+          "accepted_renewal_terms_version": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RenewalTermsVersion"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "billing": {
             "$ref": "#/components/schemas/OrganizationBillingCycle"
           },
@@ -14254,7 +14319,7 @@
         ]
       },
       "OrganizationAnnualPriceUsd": {
-        "description": "Whole USD per year when billed annually, per tier: ten times the monthly price (\"two months free\"); the amount an annual admission quote collects once for the first year (the engine has no recurring base-fee billing); the only place the numbers live.",
+        "description": "Whole USD per year when billed annually, per tier: ten times the monthly price (\"two months free\").",
         "enum": [
           790,
           2490,
@@ -14268,8 +14333,103 @@
           "ULTRA"
         ]
       },
+      "OrganizationBillingAttempt": {
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "content_type": {
+            "title": "Content Type",
+            "type": "string"
+          },
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "reviewed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reviewed At"
+          },
+          "reviewed_by": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reviewed By"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "submitted_at": {
+            "format": "date-time",
+            "title": "Submitted At",
+            "type": "string"
+          },
+          "submitted_by": {
+            "format": "uuid",
+            "title": "Submitted By",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "number",
+          "submitted_by",
+          "submitted_at",
+          "filename",
+          "content_type",
+          "size_bytes",
+          "action",
+          "reviewed_by",
+          "reviewed_at",
+          "note"
+        ],
+        "title": "OrganizationBillingAttempt",
+        "type": "object"
+      },
       "OrganizationBillingCycle": {
-        "description": "What the one payment of an admission request covers: the first month or the first year of the plan.\n\nOnly this first period is collected. There is no recurring base-fee billing after it.",
+        "description": "The paid first period of an admission and, only for explicit enrollment, the renewal period.",
         "enum": [
           "monthly",
           "annual"
@@ -14280,6 +14440,225 @@
           "MONTHLY",
           "ANNUAL"
         ]
+      },
+      "OrganizationBillingDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ApprovalAction"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "OrganizationBillingDecision",
+        "type": "object"
+      },
+      "OrganizationBillingErrorResponse": {
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/OrganizationBillingFailure"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "OrganizationBillingErrorResponse",
+        "type": "object"
+      },
+      "OrganizationBillingFailure": {
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/BillingCode"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "OrganizationBillingFailure",
+        "type": "object"
+      },
+      "OrganizationBillingInvoice": {
+        "properties": {
+          "amount_usd": {
+            "title": "Amount Usd",
+            "type": "integer"
+          },
+          "amount_vnd": {
+            "title": "Amount Vnd",
+            "type": "integer"
+          },
+          "available_at": {
+            "format": "date-time",
+            "title": "Available At",
+            "type": "string"
+          },
+          "billing": {
+            "$ref": "#/components/schemas/OrganizationBillingCycle"
+          },
+          "blocked": {
+            "title": "Blocked",
+            "type": "boolean"
+          },
+          "deadline": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deadline"
+          },
+          "held": {
+            "title": "Held",
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "latest_attempt_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Attempt Id"
+          },
+          "overdue": {
+            "title": "Overdue",
+            "type": "boolean"
+          },
+          "paid_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paid At"
+          },
+          "period_end": {
+            "format": "date-time",
+            "title": "Period End",
+            "type": "string"
+          },
+          "period_start": {
+            "format": "date-time",
+            "title": "Period Start",
+            "type": "string"
+          },
+          "recipient": {
+            "$ref": "#/components/schemas/CapacityRecipientOut"
+          },
+          "reference": {
+            "title": "Reference",
+            "type": "string"
+          },
+          "tenant_id": {
+            "format": "uuid",
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "term_sequence": {
+            "title": "Term Sequence",
+            "type": "integer"
+          },
+          "tier": {
+            "$ref": "#/components/schemas/OrganizationPlanId"
+          },
+          "usd_vnd_rate": {
+            "title": "Usd Vnd Rate",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "tenant_id",
+          "term_sequence",
+          "tier",
+          "billing",
+          "period_start",
+          "period_end",
+          "amount_usd",
+          "usd_vnd_rate",
+          "amount_vnd",
+          "recipient",
+          "reference",
+          "available_at",
+          "paid_at",
+          "latest_attempt_id",
+          "deadline",
+          "held",
+          "overdue",
+          "blocked"
+        ],
+        "title": "OrganizationBillingInvoice",
+        "type": "object"
+      },
+      "OrganizationBillingInvoiceDetail": {
+        "properties": {
+          "attempts": {
+            "items": {
+              "$ref": "#/components/schemas/OrganizationBillingAttempt"
+            },
+            "title": "Attempts",
+            "type": "array"
+          },
+          "invoice": {
+            "$ref": "#/components/schemas/OrganizationBillingInvoice"
+          }
+        },
+        "required": [
+          "invoice",
+          "attempts"
+        ],
+        "title": "OrganizationBillingInvoiceDetail",
+        "type": "object"
+      },
+      "OrganizationBillingInvoicePage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/OrganizationBillingInvoice"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "OrganizationBillingInvoicePage",
+        "type": "object"
       },
       "OrganizationCurrency": {
         "description": "ISO currency codes supported by organization pricing plans.",
@@ -15866,6 +16245,10 @@
         ],
         "title": "RelationshipMemberSummary",
         "type": "object"
+      },
+      "RenewalTermsVersion": {
+        "const": "base-renewal-v1",
+        "type": "string"
       },
       "RequestDetail": {
         "properties": {
@@ -23349,6 +23732,270 @@
         "summary": "Retry Admission Email",
         "tags": [
           "organization-admissions"
+        ]
+      }
+    },
+    "/api/admin/organization-billing/invoices": {
+      "get": {
+        "operationId": "get_2f6170692f61646d696e2f6f7267616e697a6174696f6e2d62696c6c696e672f696e766f69636573",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationBillingInvoicePage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Organization Invoice Reviews",
+        "tags": [
+          "organization-billing"
+        ]
+      }
+    },
+    "/api/admin/organization-billing/invoices/{tenant_id}/{invoice_id}": {
+      "get": {
+        "operationId": "get_2f6170692f61646d696e2f6f7267616e697a6174696f6e2d62696c6c696e672f696e766f696365732f7b74656e616e745f69647d2f7b696e766f6963655f69647d",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Tenant Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "invoice_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Invoice Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationBillingInvoiceDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Review Organization Invoice",
+        "tags": [
+          "organization-billing"
+        ]
+      }
+    },
+    "/api/admin/organization-billing/invoices/{tenant_id}/{invoice_id}/attempts/{attempt_id}/decision": {
+      "post": {
+        "operationId": "post_2f6170692f61646d696e2f6f7267616e697a6174696f6e2d62696c6c696e672f696e766f696365732f7b74656e616e745f69647d2f7b696e766f6963655f69647d2f617474656d7074732f7b617474656d70745f69647d2f6465636973696f6e",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Tenant Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "invoice_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Invoice Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "attempt_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Attempt Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrganizationBillingDecision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationBillingInvoiceDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Decide Organization Invoice",
+        "tags": [
+          "organization-billing"
+        ]
+      }
+    },
+    "/api/admin/organization-billing/invoices/{tenant_id}/{invoice_id}/attempts/{attempt_id}/evidence": {
+      "get": {
+        "operationId": "get_2f6170692f61646d696e2f6f7267616e697a6174696f6e2d62696c6c696e672f696e766f696365732f7b74656e616e745f69647d2f7b696e766f6963655f69647d2f617474656d7074732f7b617474656d70745f69647d2f65766964656e6365",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Tenant Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "invoice_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Invoice Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "attempt_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Attempt Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Download Organization Invoice Review Receipt",
+        "tags": [
+          "organization-billing"
         ]
       }
     },
@@ -44727,6 +45374,238 @@
         ]
       }
     },
+    "/api/organization-billing/invoices": {
+      "get": {
+        "operationId": "get_2f6170692f6f7267616e697a6174696f6e2d62696c6c696e672f696e766f69636573",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationBillingInvoicePage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Organization Invoices",
+        "tags": [
+          "organization-billing"
+        ]
+      }
+    },
+    "/api/organization-billing/invoices/{invoice_id}": {
+      "get": {
+        "operationId": "get_2f6170692f6f7267616e697a6174696f6e2d62696c6c696e672f696e766f696365732f7b696e766f6963655f69647d",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "invoice_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Invoice Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationBillingInvoiceDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Organization Invoice",
+        "tags": [
+          "organization-billing"
+        ]
+      }
+    },
+    "/api/organization-billing/invoices/{invoice_id}/attempts/{attempt_id}/evidence": {
+      "get": {
+        "operationId": "get_2f6170692f6f7267616e697a6174696f6e2d62696c6c696e672f696e766f696365732f7b696e766f6963655f69647d2f617474656d7074732f7b617474656d70745f69647d2f65766964656e6365",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "invoice_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Invoice Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "attempt_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Attempt Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Download Organization Invoice Receipt",
+        "tags": [
+          "organization-billing"
+        ]
+      },
+      "post": {
+        "operationId": "post_2f6170692f6f7267616e697a6174696f6e2d62696c6c696e672f696e766f696365732f7b696e766f6963655f69647d2f617474656d7074732f7b617474656d70745f69647d2f65766964656e6365",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "invoice_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Invoice Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "attempt_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Attempt Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_upload_organization_invoice_receipt_api_organization_billing_invoices__invoice_id__attempts__attempt_id__evidence_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationBillingInvoiceDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Upload Organization Invoice Receipt",
+        "tags": [
+          "organization-billing"
+        ]
+      }
+    },
     "/api/organization-plans": {
       "get": {
         "operationId": "get_2f6170692f6f7267616e697a6174696f6e2d706c616e73",
@@ -50302,6 +51181,7 @@
       "AssignmentOut",
       "AssignmentsOut",
       "AuthUser",
+      "BillingCode",
       "BroadcastJobStatus",
       "BroadcastRequest",
       "BulkToolUpdateItem",
@@ -50460,6 +51340,10 @@
       "OrganizationAgentLimit",
       "OrganizationAnnualPriceUsd",
       "OrganizationBillingCycle",
+      "OrganizationBillingDecision",
+      "OrganizationBillingErrorResponse",
+      "OrganizationBillingInvoiceDetail",
+      "OrganizationBillingInvoicePage",
       "OrganizationCurrency",
       "OrganizationDailyAgentMessageLimit",
       "OrganizationFileLimitBytes",
@@ -50641,6 +51525,7 @@
       "AtlassianToolPreview",
       "AttachmentRef",
       "AuthUser",
+      "BillingCode",
       "BroadcastJobStatus",
       "BroadcastRequest",
       "BulkToolUpdateItem",
@@ -50857,7 +51742,14 @@
       "OrganizationAdmissionQuoteRequest",
       "OrganizationAgentLimit",
       "OrganizationAnnualPriceUsd",
+      "OrganizationBillingAttempt",
       "OrganizationBillingCycle",
+      "OrganizationBillingDecision",
+      "OrganizationBillingErrorResponse",
+      "OrganizationBillingFailure",
+      "OrganizationBillingInvoice",
+      "OrganizationBillingInvoiceDetail",
+      "OrganizationBillingInvoicePage",
       "OrganizationCurrency",
       "OrganizationDailyAgentMessageLimit",
       "OrganizationFileLimitBytes",
@@ -50903,6 +51795,7 @@
       "RelationshipBatchIn",
       "RelationshipIn",
       "RelationshipMemberSummary",
+      "RenewalTermsVersion",
       "RequestDetail",
       "RequestSummary",
       "ResendVerificationRequest",

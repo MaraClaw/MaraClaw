@@ -198,6 +198,10 @@ class Runtime:
                 PROGRESS_BUDGET_SECONDS as ADMISSION_EMAIL_BUDGET_SECONDS,
                 start_organization_admission_email_worker,
             )
+            from app.services.organization_billing_worker import (
+                PROGRESS_BUDGET_SECONDS as BILLING_BUDGET_SECONDS,
+                start_organization_billing_worker,
+            )
             from app.services.scheduler import PROGRESS_BUDGET_SECONDS as SCHEDULER_BUDGET_SECONDS, start_scheduler
             from app.services.subscription_renewal_worker import (
                 progress_budget_seconds as subscription_renewal_budget_seconds,
@@ -310,6 +314,12 @@ class Runtime:
                 "capacity_renewal",
                 start_capacity_renewal_worker,
                 progress_budget_seconds=capacity_renewal_budget_seconds(),
+                policy=restarts,
+            )
+            self.tasks.start_supervised(
+                "organization_billing",
+                start_organization_billing_worker,
+                progress_budget_seconds=BILLING_BUDGET_SECONDS,
                 policy=restarts,
             )
             self.tasks.start_supervised(

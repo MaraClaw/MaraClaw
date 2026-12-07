@@ -2,11 +2,31 @@ from datetime import datetime, timedelta
 from typing import ClassVar, final
 from uuid import UUID, uuid4
 
+from app.core.json_types import uuid_from_row
+from app.dao.agent_billing_gate import (
+    agent_work_sql,
+    billing_refusal,
+    claim_candidate_sql,
+    lock_work_tenant,
+    work_allowed,
+)
 from app.dao.base import BaseDAO
+from app.db.connection import DbConnection
 from app.records.schedule_manual_run import ScheduleManualRunRecord
 
 _LEASE_DURATION = timedelta(minutes=5)
 _OWNER = "id = %(id)s AND finished_at IS NULL AND lease_token = %(token)s AND lease_expires_at > %(now)s"
+_WORK_OWNER = f"{_OWNER} AND agent_id = %(agent)s"
+
+
+async def _lock_billable_run_agent(db: DbConnection, run_id: UUID) -> UUID | None:
+    """Lock the tenant before the queue row, then read billing in a fresh statement."""
+    owner = await db.fetchval("SELECT agent_id FROM agent_schedule_manual_runs WHERE id = %(id)s", {"id": run_id})
+    if owner is None:
+        return None
+    agent_id = uuid_from_row(owner)
+    tenant_id = await lock_work_tenant(db, agent_id)
+    return agent_id if await work_allowed(db, agent_id, tenant_id) else None
 
 
 @final
@@ -52,6 +72,13 @@ class ScheduleManualRunDAO(BaseDAO[ScheduleManualRunRecord]):
         self, schedule_id: UUID, requester_id: UUID, idempotency_key: str | None
     ) -> ScheduleManualRunRecord | None:
         async with self.session() as db:
+            owner = await db.fetchval("SELECT agent_id FROM agent_schedules WHERE id=%(id)s", {"id": schedule_id})
+            if owner is None:
+                return None
+            agent_id = uuid_from_row(owner)
+            tenant_id = await lock_work_tenant(db, agent_id)
+            if not await work_allowed(db, agent_id, tenant_id):
+                raise billing_refusal()
             row = await db.fetchone(
                 "INSERT INTO agent_schedule_manual_runs "
                 "(id, schedule_id, agent_id, requester_id, instruction, idempotency_key) "
@@ -67,7 +94,7 @@ class ScheduleManualRunDAO(BaseDAO[ScheduleManualRunRecord]):
     async def claim_pending(self, now: datetime, limit: int = 100) -> list[ScheduleManualRunRecord]:
         async with self.session() as db:
             rows = await db.fetchall(
-                "SELECT id FROM agent_schedule_manual_runs WHERE finished_at IS NULL "
+                f"SELECT id FROM agent_schedule_manual_runs WHERE finished_at IS NULL AND {claim_candidate_sql('agent_schedule_manual_runs.agent_id')} "
                 "AND (lease_token IS NULL OR lease_expires_at <= %(now)s) "
                 "ORDER BY created_at, id LIMIT %(limit)s FOR UPDATE SKIP LOCKED",
                 {"now": now, "limit": limit},
@@ -76,7 +103,7 @@ class ScheduleManualRunDAO(BaseDAO[ScheduleManualRunRecord]):
             for candidate in rows:
                 row = await db.fetchone(
                     "UPDATE agent_schedule_manual_runs SET lease_token = %(token)s, "
-                    f"lease_expires_at = %(expires)s WHERE id = %(id)s RETURNING {self._select_list()}",
+                    f"lease_expires_at = %(expires)s WHERE id = %(id)s AND {agent_work_sql('agent_schedule_manual_runs.agent_id')} RETURNING {self._select_list()}",
                     {"id": candidate["id"], "token": uuid4(), "expires": now + _LEASE_DURATION},
                 )
                 if row is not None:
@@ -96,24 +123,29 @@ class ScheduleManualRunDAO(BaseDAO[ScheduleManualRunRecord]):
 
     async def renew(self, run_id: UUID, token: UUID, now: datetime) -> bool:
         async with self.session() as db:
+            agent_id = await _lock_billable_run_agent(db, run_id)
+            if agent_id is None:
+                return False
             row = await db.fetchone(
-                f"UPDATE agent_schedule_manual_runs SET lease_expires_at = %(expires)s WHERE {_OWNER} RETURNING id",
-                {"id": run_id, "token": token, "now": now, "expires": now + _LEASE_DURATION},
+                f"UPDATE agent_schedule_manual_runs SET lease_expires_at = %(expires)s WHERE {_WORK_OWNER} RETURNING id",
+                {"id": run_id, "agent": agent_id, "token": token, "now": now, "expires": now + _LEASE_DURATION},
             )
             return row is not None
 
     async def start(self, run_id: UUID, token: UUID, now: datetime) -> bool:
         async with self.session() as db:
+            agent_id = await _lock_billable_run_agent(db, run_id)
+            if agent_id is None:
+                return False
+            params = {"id": run_id, "agent": agent_id, "token": token, "now": now}
             row = await db.fetchone(
-                f"SELECT schedule_id, started_at FROM agent_schedule_manual_runs WHERE {_OWNER} FOR UPDATE",
-                {"id": run_id, "token": token, "now": now},
+                f"SELECT schedule_id, started_at FROM agent_schedule_manual_runs WHERE {_WORK_OWNER} FOR UPDATE", params
             )
             if row is None:
                 return False
             if row["started_at"] is None:
                 await db.execute(
-                    "UPDATE agent_schedule_manual_runs SET started_at = %(now)s WHERE id = %(id)s",
-                    {"id": run_id, "now": now},
+                    f"UPDATE agent_schedule_manual_runs SET started_at = %(now)s WHERE {_WORK_OWNER}", params
                 )
                 await db.execute(
                     "UPDATE agent_schedules SET run_count = COALESCE(run_count, 0) + 1, last_run_at = %(now)s "

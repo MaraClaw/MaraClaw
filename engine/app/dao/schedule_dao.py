@@ -8,6 +8,7 @@ from typing import ClassVar, final, override
 from uuid import UUID, uuid4
 
 from app.core.logging import logger
+from app.dao.agent_billing_gate import agent_work_sql, claim_candidate_sql
 from app.dao.base import BaseDAO
 from app.records.schedule import AgentScheduleRecord
 
@@ -108,7 +109,7 @@ class AgentScheduleDAO(BaseDAO[AgentScheduleRecord]):
                 wanted = None if limit is None else limit - len(claimed)
                 rows = await db.fetchall(
                     f"SELECT {self._select_list()} FROM agent_schedules "
-                    "WHERE is_enabled IS TRUE AND ("
+                    f"WHERE is_enabled IS TRUE AND {claim_candidate_sql('agent_schedules.agent_id')} AND ("
                     "(pending_due_at IS NULL AND next_run_at <= %(now)s "
                     "AND (ends_at IS NULL OR next_run_at < ends_at)) OR "
                     "(pending_due_at IS NOT NULL AND lease_expires_at <= %(now)s)) "
@@ -144,7 +145,8 @@ class AgentScheduleDAO(BaseDAO[AgentScheduleRecord]):
                             next_run if schedule.ends_at is None or next_run < schedule.ends_at else None
                         )
                     claimed_row = await db.fetchone(
-                        f"UPDATE agent_schedules SET {assignments} WHERE id = %(id)s RETURNING {self._select_list()}",
+                        f"UPDATE agent_schedules SET {assignments} WHERE id = %(id)s "
+                        f"AND {agent_work_sql('agent_schedules.agent_id')} RETURNING {self._select_list()}",
                         values,
                     )
                     if claimed_row is not None:
@@ -168,7 +170,7 @@ class AgentScheduleDAO(BaseDAO[AgentScheduleRecord]):
         async with self.session() as db:
             row = await db.fetchone(
                 "UPDATE agent_schedules SET lease_expires_at = %(lease_expires_at)s "
-                f"WHERE {_OWNER_PREDICATE} RETURNING id",
+                f"WHERE {_OWNER_PREDICATE} AND {agent_work_sql('agent_schedules.agent_id')} RETURNING id",
                 {"id": schedule_id, "token": token, "now": now, "lease_expires_at": now + _LEASE_DURATION},
             )
             return row is not None
@@ -181,7 +183,7 @@ class AgentScheduleDAO(BaseDAO[AgentScheduleRecord]):
                 "run_count = CASE WHEN pending_started_at IS NULL THEN COALESCE(run_count, 0) + 1 ELSE run_count END, "
                 "last_run_at = CASE WHEN pending_started_at IS NULL THEN %(now)s ELSE last_run_at END, "
                 "pending_started_at = COALESCE(pending_started_at, %(now)s) "
-                f"WHERE {_OWNER_PREDICATE} RETURNING id",
+                f"WHERE {_OWNER_PREDICATE} AND {agent_work_sql('agent_schedules.agent_id')} RETURNING id",
                 {"id": schedule_id, "token": token, "now": now},
             )
             return row is not None

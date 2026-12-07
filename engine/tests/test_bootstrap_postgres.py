@@ -463,7 +463,7 @@ async def test_legacy_organization_admissions_are_upgraded_in_place(schema_db: D
     await schema_db.execute(
         "ALTER TABLE organization_admission_requests DROP CONSTRAINT ck_organization_admission_provisioned, "
         "DROP CONSTRAINT ck_organization_admission_name, DROP COLUMN organization_name, DROP COLUMN provisioned_at, "
-        "DROP COLUMN provisioned_tenant_id, DROP COLUMN provisioned_admin_user_id"
+        "DROP COLUMN provisioned_tenant_id, DROP COLUMN provisioned_admin_user_id, DROP COLUMN accepted_renewal_terms_version"
     )
     for email, status, reviewed_at in (
         ("pending@example.com", "pending", None),
@@ -491,6 +491,11 @@ async def test_legacy_organization_admissions_are_upgraded_in_place(schema_db: D
     ]
     assert await schema_db.fetchall(_ADMISSION_CONSTRAINTS) == fresh_constraints
     assert await schema_db.fetchall(_ADMISSION_COLUMNS) == fresh_columns
+    assert (
+        await schema_db.fetchval("SELECT count(accepted_renewal_terms_version) FROM organization_admission_requests")
+        == 0
+    )
+    assert await schema_db.fetchval("SELECT count(*) FROM organization_billing_enrollments") == 0
     with pytest.raises(CheckViolationError):
         await schema_db.execute(
             "UPDATE organization_admission_requests SET organization_name = 'Named', status = 'approved', "

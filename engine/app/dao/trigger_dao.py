@@ -11,6 +11,13 @@ from uuid import UUID
 from app.core.domain.triggers import TRIGGER_DISABLED_ERROR, TriggerExecutionStatus
 from app.core.json_types import int_from_row, is_str_dict, str_from_row, uuid_from_row
 from app.core.trigger_schedule import next_due_at
+from app.dao.agent_billing_gate import (
+    agent_work_sql,
+    billing_refusal,
+    claim_candidate_sql,
+    lock_work_tenant,
+    work_allowed,
+)
 from app.dao.base import BaseDAO
 from app.db.errors import LockNotAvailableError, UniqueViolationError
 from app.records.trigger import AgentTriggerRecord, DueTrigger, TriggerExecutionRecord
@@ -342,6 +349,7 @@ class AgentTriggerDAO(BaseDAO[AgentTriggerRecord]):
                 f"SELECT {self._select_list('t')}, {_AGENT_ZONE_SQL} AS agent_timezone FROM agent_triggers t "
                 "JOIN agents a ON a.id = t.agent_id LEFT JOIN tenants x ON x.id = a.tenant_id "
                 "WHERE t.is_enabled IS TRUE AND t.next_due_at IS NOT NULL AND t.next_due_at <= %(now)s"
+                f" AND {agent_work_sql('t.agent_id')}"
                 f"{keyset_sql} ORDER BY t.next_due_at, t.id LIMIT %(limit)s",
                 params,
             )
@@ -630,6 +638,10 @@ class TriggerExecutionDAO(BaseDAO[TriggerExecutionRecord]):
         sql = f"INSERT INTO {self.table} ({col_sql}) VALUES ({val_sql}) RETURNING {self._select_list()}"
 
         async with self.session() as db:
+            agent_id = uuid_from_row(params["agent_id"])
+            tenant_id = await lock_work_tenant(db, agent_id)
+            if not await work_allowed(db, agent_id, tenant_id):
+                raise billing_refusal()
             for attempt in range(ENQUEUE_LOCK_ATTEMPTS):
                 try:
                     async with db.raw.transaction():
@@ -698,7 +710,7 @@ class TriggerExecutionDAO(BaseDAO[TriggerExecutionRecord]):
                     SELECT t.agent_id
                     FROM trigger_executions e
                     JOIN agent_triggers t ON t.id = e.trigger_id
-                    WHERE {ready} AND t.agent_id <> ALL(%(chosen)s::uuid[])
+                    WHERE {ready} AND t.agent_id <> ALL(%(chosen)s::uuid[]) AND {claim_candidate_sql("t.agent_id")}
                     ORDER BY e.scheduled_at ASC, e.id ASC
                     FOR UPDATE OF e SKIP LOCKED FOR NO KEY UPDATE OF t SKIP LOCKED
                     LIMIT 1
@@ -714,7 +726,7 @@ class TriggerExecutionDAO(BaseDAO[TriggerExecutionRecord]):
                     SELECT {exec_cols}, {trig_cols}
                     FROM trigger_executions e
                     JOIN agent_triggers t ON t.id = e.trigger_id
-                    WHERE {ready} AND t.agent_id = %(agent_id)s
+                    WHERE {ready} AND t.agent_id = %(agent_id)s AND {agent_work_sql("t.agent_id")}
                     ORDER BY e.scheduled_at ASC, e.id ASC
                     FOR UPDATE OF e SKIP LOCKED FOR NO KEY UPDATE OF t SKIP LOCKED
                     LIMIT %(limit)s

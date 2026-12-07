@@ -3,6 +3,7 @@
 import shutil
 import subprocess
 from pathlib import Path
+from typing import assert_never
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,8 +19,10 @@ from app.core.thread_slots import SlotsBusyError
 from app.db.errors import DbError, overload_error
 from app.db.session import bind_crud_connection
 from app.process_roles import parse_process_roles, role_enabled
+from app.records.organization_billing_settlement import BillingCode, BillingError
 from app.runtime.lifecycle import lifespan
 from app.runtime.readiness import router as readiness_router
+from app.schemas.organization_billing import OrganizationBillingErrorResponse, OrganizationBillingFailure
 from app.schemas.schemas import HealthResponse
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.agent_workspace_quota import WorkspaceDiskQuotaExceeded
@@ -93,6 +96,29 @@ async def workspace_disk_quota(_request: Request, exc: WorkspaceDiskQuotaExceede
 @app.exception_handler(CompanyAccountLimitReachedError)
 async def company_account_limit(_request: Request, exc: CompanyAccountLimitReachedError) -> JSONResponse:
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+
+@app.exception_handler(BillingError)
+async def billing_error_response(_request: Request, exc: BillingError) -> JSONResponse:
+    match exc.code:
+        case BillingCode.NOT_FOUND:
+            status, message = 404, "Invoice or receipt not found."
+        case BillingCode.FORBIDDEN:
+            status, message = 403, "Genesis platform administrator required."
+        case BillingCode.CONFLICT:
+            status, message = 409, "The receipt or its review has changed. Refresh the invoice."
+        case BillingCode.INVALID_INPUT:
+            status, message = 422, "Invalid settlement request."
+        case BillingCode.TOO_LARGE:
+            status, message = 413, "Payment evidence must be 10 MiB or smaller."
+        case BillingCode.UNSUPPORTED_TYPE:
+            status, message = 415, "Use a PNG, JPEG, WebP or PDF receipt."
+        case BillingCode.UNAVAILABLE:
+            status, message = 503, "Settlement is temporarily unavailable."
+        case _:
+            assert_never(exc.code)
+    error = OrganizationBillingErrorResponse(detail=OrganizationBillingFailure(code=exc.code, message=message))
+    return JSONResponse(status_code=status, content=error.model_dump(mode="json"))
 
 
 @app.exception_handler(DbError)
@@ -187,6 +213,8 @@ from app.api.openclaw_updates import router as openclaw_updates_router
 from app.api.organization import router as org_router
 from app.api.organization_admission_evidence import router as organization_admission_evidence_router
 from app.api.organization_admissions import router as organization_admissions_router
+from app.api.organization_billing import router as organization_billing_router
+from app.api.organization_billing_evidence import router as organization_billing_evidence_router
 from app.api.pages import (
     public_router as pages_public_router,
     publish_router as pages_publish_router,
@@ -249,6 +277,8 @@ app.include_router(tenants_logo_router, prefix=settings.API_PREFIX)
 app.include_router(company_admissions_router, prefix=settings.API_PREFIX, dependencies=_CRUD_DB)
 app.include_router(organization_admissions_router, prefix=settings.API_PREFIX, dependencies=_CRUD_DB)
 app.include_router(organization_admission_evidence_router, prefix=settings.API_PREFIX)
+app.include_router(organization_billing_router, prefix=settings.API_PREFIX)
+app.include_router(organization_billing_evidence_router, prefix=settings.API_PREFIX)
 app.include_router(capacity_router, prefix=settings.API_PREFIX)
 app.include_router(capacity_evidence_router, prefix=settings.API_PREFIX)
 app.include_router(schedules_router, prefix=settings.API_PREFIX, dependencies=_CRUD_DB)

@@ -37,6 +37,7 @@ WORKER_BUDGETED_LOOPS: Final = frozenset(
         "agent_state_snapshot",
         "operational_log_retention",
         "capacity_renewal",
+        "organization_billing",
         "subscription_renewal",
     }
 )

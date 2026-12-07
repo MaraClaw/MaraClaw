@@ -569,6 +569,8 @@ class Settings(BaseSettings):
     # Seconds between passes of the worker that expires stale capacity orders and creates each company's monthly
     # renewal of paid extra accounts and agents (idempotent, so a shorter interval only retries sooner).
     CAPACITY_RENEWAL_INTERVAL_SECONDS: float = Field(default=3600.0, ge=30, le=86400, allow_inf_nan=False)
+    ORGANIZATION_BILLING_ENROLLMENT_ENABLED: bool = True
+    ORGANIZATION_BILLING_ENFORCEMENT_ENABLED: bool = True
     # Seconds between passes of the worker that renews the shared Grok and ChatGPT subscription logins before they
     # expire and re-runs a company's guest push until its login-import wave has settled. A login is renewed once its
     # remaining life is at most the provider's RENEW_AHEAD seconds, clamped to a quarter of the lifetime of the last

@@ -6,10 +6,12 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from app.core.row_memo import memo_drop
+from app.dao.agent_billing_gate import billing_refusal, work_allowed
 from app.dao.agent_dao import agent_dao
 from app.dao.company_admission_dao import company_admission_dao
 from app.dao.company_transfer_cleanup_dao import company_transfer_cleanup_dao
 from app.dao.user_dao import user_dao
+from app.db.session import connection_ctx
 from app.records.agent import AgentRecord
 from app.records.tenant import TenantRecord
 from app.records.user import UserRecord
@@ -65,6 +67,9 @@ async def load_agent_for_new_work(agent_id: UUID) -> AgentRecord:
     agent = await agent_dao.get(agent_id)
     if agent is None or agent.setup_pending:
         raise HTTPException(403, "Agent is unavailable")
+    async with connection_ctx() as db:
+        if not await work_allowed(db, agent.id, agent.tenant_id):
+            raise billing_refusal()
     codes = await agent_work_blocking_codes(agent)
     if "expired" in codes:
         raise AgentExpired(agent.name)

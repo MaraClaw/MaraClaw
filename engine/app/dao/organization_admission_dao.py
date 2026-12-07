@@ -41,6 +41,7 @@ class OrganizationAdmissionDAO(BaseDAO[OrganizationAdmissionRecord]):
         "provisioned_at",
         "provisioned_tenant_id",
         "provisioned_admin_user_id",
+        "accepted_renewal_terms_version",
     )
     record_factory = staticmethod(OrganizationAdmissionRecord.from_row)
 
@@ -64,10 +65,10 @@ class OrganizationAdmissionDAO(BaseDAO[OrganizationAdmissionRecord]):
             row = await db.fetchone(
                 f"INSERT INTO {self.table} (id,organization_name,email,phone,tier,plan,billing,amount_usd,"
                 "usd_vnd_rate,amount_vnd,recipient,payment_reference,evidence_storage_key,evidence_content_type,"
-                "evidence_filename,evidence_size_bytes,evidence_sha256) "
+                "evidence_filename,evidence_size_bytes,evidence_sha256,accepted_renewal_terms_version) "
                 "VALUES (%(id)s,%(name)s,%(email)s,%(phone)s,%(tier)s,%(plan)s,%(billing)s,%(amount_usd)s,"
                 "%(usd_vnd_rate)s,%(amount_vnd)s,%(recipient)s,%(reference)s,%(storage_key)s,%(content_type)s,"
-                "%(filename)s,%(size_bytes)s,%(sha256)s) "
+                "%(filename)s,%(size_bytes)s,%(sha256)s,%(terms)s) "
                 f"ON CONFLICT (email) WHERE status='pending' DO NOTHING RETURNING {self._select_list()}",
                 {
                     "id": request_id,
@@ -77,6 +78,7 @@ class OrganizationAdmissionDAO(BaseDAO[OrganizationAdmissionRecord]):
                     "tier": plan.id.value,
                     "plan": as_jsonb(plan.model_dump(mode="json")),
                     "billing": payment.billing.value,
+                    "terms": payment.accepted_renewal_terms_version,
                     "amount_usd": payment.amount_usd,
                     "usd_vnd_rate": payment.usd_vnd_rate,
                     "amount_vnd": payment.amount_vnd,

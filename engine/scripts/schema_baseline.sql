@@ -634,6 +634,136 @@ END $$;
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_organization_admission_pending_email
     ON organization_admission_requests(email) WHERE status='pending'$ddl$);
+
+-- NULL is the legacy first-period-only contract. Never populate it for an existing request.
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='organization_admission_requests'::regclass
+        AND attname='accepted_renewal_terms_version' AND NOT attisdropped) THEN
+        ALTER TABLE organization_admission_requests ADD COLUMN accepted_renewal_terms_version TEXT
+            CHECK (accepted_renewal_terms_version = 'base-renewal-v1');
+    END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION protect_admission_billing_terms() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.accepted_renewal_terms_version IS DISTINCT FROM OLD.accepted_renewal_terms_version
+        OR NEW.billing IS DISTINCT FROM OLD.billing THEN
+        RAISE EXCEPTION 'Admission billing terms are immutable' USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+SELECT pg_temp.baseline_ensure_trigger('organization_admission_requests','admission_billing_terms_immutable',
+    $ddl$BEFORE UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION protect_admission_billing_terms()$ddl$);
+
+CREATE TABLE IF NOT EXISTS organization_billing_enrollments (
+    tenant_id UUID PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+    admission_id UUID NOT NULL UNIQUE REFERENCES organization_admission_requests(id),
+    terms_version TEXT NOT NULL CHECK (terms_version = 'base-renewal-v1'),
+    billing TEXT NOT NULL CHECK (billing IN ('monthly','annual')),
+    anchor_at TIMESTAMPTZ NOT NULL,
+    anchor_sequence INTEGER NOT NULL DEFAULT 1 CHECK (anchor_sequence > 0),
+    paid_sequence INTEGER NOT NULL DEFAULT 1 CHECK (paid_sequence >= anchor_sequence),
+    paid_through TIMESTAMPTZ NOT NULL CHECK (paid_through > anchor_at)
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_organization_billing_due
+    ON organization_billing_enrollments(paid_through,tenant_id)$ddl$);
+
+CREATE TABLE IF NOT EXISTS organization_billing_invoices (
+    id UUID PRIMARY KEY,
+    tenant_id UUID NOT NULL REFERENCES organization_billing_enrollments(tenant_id) ON DELETE CASCADE,
+    term_sequence INTEGER NOT NULL CHECK (term_sequence >= 2),
+    tier TEXT NOT NULL CHECK (tier IN ('pro','max','ultra')),
+    billing TEXT NOT NULL CHECK (billing IN ('monthly','annual')),
+    period_start TIMESTAMPTZ NOT NULL,
+    period_end TIMESTAMPTZ NOT NULL CHECK (period_end > period_start),
+    amount_usd INTEGER NOT NULL CHECK (amount_usd > 0),
+    usd_vnd_rate INTEGER NOT NULL CHECK (usd_vnd_rate > 0),
+    amount_vnd BIGINT NOT NULL CHECK (amount_vnd > 0),
+    recipient JSONB NOT NULL CHECK (jsonb_typeof(recipient)='object'),
+    reference VARCHAR(10) NOT NULL UNIQUE CHECK (reference ~ '^MB[A-Z2-7]{8}$'),
+    available_at TIMESTAMPTZ NOT NULL,
+    -- No FK: inbox cleanup must not erase the quote or prevent historical invoice reads.
+    -- Enforcement reads only the join to the still-available due notice.
+    due_notice_id UUID NOT NULL UNIQUE,
+    paid_at TIMESTAMPTZ CHECK (paid_at >= available_at),
+    UNIQUE(tenant_id,term_sequence)
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_organization_billing_open
+    ON organization_billing_invoices(tenant_id) WHERE paid_at IS NULL$ddl$);
+
+CREATE OR REPLACE FUNCTION protect_organization_billing_invoice() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP='DELETE' THEN
+        IF EXISTS (SELECT FROM tenants WHERE id=OLD.tenant_id) THEN
+            RAISE EXCEPTION 'A base-plan invoice cannot be removed independently' USING ERRCODE='23514';
+        END IF;
+        RETURN OLD;
+    END IF;
+    IF (to_jsonb(NEW) - 'paid_at') IS DISTINCT FROM (to_jsonb(OLD) - 'paid_at')
+        OR (OLD.paid_at IS NOT NULL AND NEW.paid_at IS DISTINCT FROM OLD.paid_at) THEN
+        RAISE EXCEPTION 'A base-plan invoice cannot be rewritten' USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+SELECT pg_temp.baseline_ensure_trigger('organization_billing_invoices','organization_billing_invoice_immutable',
+    $ddl$BEFORE DELETE OR UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION protect_organization_billing_invoice()$ddl$);
+-- The client attempt UUID is scoped to the invoice (an idempotency key, not a capability).
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_billing_invoice_scope
+    ON organization_billing_invoices(tenant_id,id)$ddl$);
+CREATE TABLE IF NOT EXISTS organization_billing_attempts (
+    tenant_id UUID NOT NULL,
+    invoice_id UUID NOT NULL,
+    id UUID NOT NULL,
+    number INTEGER NOT NULL CHECK (number > 0),
+    submitted_by UUID NOT NULL,
+    submitted_at TIMESTAMPTZ NOT NULL,
+    filename VARCHAR(255) NOT NULL,
+    content_type TEXT NOT NULL CHECK (content_type IN ('image/png','image/jpeg','image/webp','application/pdf')),
+    size_bytes INTEGER NOT NULL CHECK (size_bytes BETWEEN 1 AND 10485760),
+    sha256 TEXT NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+    storage_key TEXT NOT NULL CHECK (
+        storage_key ~ ('^_organization_renewals/' || tenant_id || '/' || invoice_id || '/' || id ||
+                       '/[0-9a-f-]{36}[.](png|jpg|webp|pdf)$')),
+    action TEXT CHECK (action IN ('approve','reject')),
+    reviewed_by UUID,
+    reviewed_at TIMESTAMPTZ CHECK (reviewed_at >= submitted_at),
+    note VARCHAR(1000),
+    decision_notice_id UUID UNIQUE,
+    PRIMARY KEY(invoice_id,id),
+    UNIQUE(invoice_id,number),
+    FOREIGN KEY(tenant_id,invoice_id) REFERENCES organization_billing_invoices(tenant_id,id) ON DELETE CASCADE,
+    CHECK ((action IS NULL AND reviewed_by IS NULL AND reviewed_at IS NULL AND note IS NULL AND decision_notice_id IS NULL)
+        OR (action IS NOT NULL AND reviewed_by IS NOT NULL AND reviewed_at IS NOT NULL AND decision_notice_id IS NOT NULL))
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_billing_attempt_pending
+    ON organization_billing_attempts(invoice_id) WHERE action IS NULL$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_billing_attempt_approved
+    ON organization_billing_attempts(invoice_id) WHERE action='approve'$ddl$);
+
+CREATE OR REPLACE FUNCTION protect_billing_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP='DELETE' THEN
+        IF NOT EXISTS (SELECT FROM tenants WHERE id=OLD.tenant_id) THEN RETURN OLD; END IF;
+    ELSIF OLD.action IS NULL AND NEW.action IS NOT NULL AND
+        (to_jsonb(NEW) - ARRAY['action','reviewed_by','reviewed_at','note','decision_notice_id']) =
+        (to_jsonb(OLD) - ARRAY['action','reviewed_by','reviewed_at','note','decision_notice_id']) THEN
+        RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'Billing evidence and its decision are write-once' USING ERRCODE='23514';
+END;
+$$;
+SELECT pg_temp.baseline_ensure_trigger('organization_billing_attempts','billing_attempt_write_once',
+    $ddl$BEFORE DELETE OR UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION protect_billing_attempt()$ddl$);
+
+CREATE TABLE IF NOT EXISTS organization_billing_blocks (
+    tenant_id UUID PRIMARY KEY,
+    invoice_id UUID NOT NULL,
+    blocked_at TIMESTAMPTZ NOT NULL,
+    FOREIGN KEY(tenant_id,invoice_id) REFERENCES organization_billing_invoices(tenant_id,id) ON DELETE CASCADE
+);
+
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_organization_admission_status
     ON organization_admission_requests(status,created_at DESC,id DESC)$ddl$);
 
@@ -903,6 +1033,17 @@ CREATE TABLE IF NOT EXISTS agents (
 	FOREIGN KEY(template_id) REFERENCES agent_templates (id)
 );
 
+-- A checkpoint outlives payment. Only the runtime records an observed stop or explicitly resumes an agent.
+CREATE TABLE IF NOT EXISTS agent_billing_suspensions (
+    agent_id UUID PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+    tenant_id UUID NOT NULL,
+    invoice_id UUID NOT NULL,
+    stopped_at TIMESTAMPTZ,
+    FOREIGN KEY (tenant_id,invoice_id) REFERENCES organization_billing_invoices(tenant_id,id) ON DELETE CASCADE
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_billing_suspensions_pending
+    ON agent_billing_suspensions(agent_id) WHERE stopped_at IS NULL$ddl$);
+
 -- Explicit legacy upgrade: assign each existing agent its own workspace ID once.
 DO $$ BEGIN
     IF NOT EXISTS (
@@ -1168,8 +1309,15 @@ CREATE TABLE IF NOT EXISTS agent_start_operations (
     candidate_id text,
     candidate_port integer,
     cleanup_complete boolean NOT NULL DEFAULT false,
+    billing_resume boolean NOT NULL DEFAULT false,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='agent_start_operations'::regclass
+                   AND attname='billing_resume' AND NOT attisdropped) THEN
+        ALTER TABLE agent_start_operations ADD COLUMN billing_resume boolean NOT NULL DEFAULT false;
+    END IF;
+END $$;
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS agent_start_operations_pending_idx
     ON agent_start_operations(updated_at) WHERE state = 'pending'$ddl$);
 
@@ -3093,5 +3241,38 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_per
     ON zalo_personal_media_sends (finished_at) WHERE finished_at IS NOT NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_zalo_personal_media_sends_message
     ON zalo_personal_media_sends(account_id,message_id) WHERE message_id IS NOT NULL$ddl$);
+
+-- An absent/invalid due or correction receipt yields NULL, never a deadline inferred from the decision.
+-- A SQL function keeps the legacy admissions upgrade independent of rule/view column dependencies.
+CREATE OR REPLACE FUNCTION organization_billing_clocks()
+RETURNS TABLE(tenant_id uuid, invoice_id uuid, base_deadline timestamptz, deadline timestamptz, held boolean)
+LANGUAGE sql STABLE AS $clock$
+SELECT c.tenant_id,c.invoice_id,c.base_deadline,
+    CASE WHEN c.base_deadline IS NOT NULL THEN
+        CASE WHEN f.action='reject' THEN
+            CASE WHEN cn.id IS NOT NULL THEN greatest(c.base_deadline,cn.created_at + interval '168 hours') END
+        ELSE c.base_deadline END
+    END AS deadline,
+    coalesce(f.action IS NULL AND f.submitted_at < c.base_deadline,false) AS held
+FROM (
+    SELECT e.tenant_id,i.id AS invoice_id,
+        CASE WHEN n.id IS NOT NULL THEN greatest(e.paid_through,i.available_at,n.created_at) + interval '168 hours' END AS base_deadline
+    FROM organization_billing_enrollments e
+    JOIN tenants t ON t.id=e.tenant_id AND t.is_active AND NOT t.is_system AND NOT t.is_default_end_user_org
+    JOIN organization_admission_requests ar ON ar.id=e.admission_id AND ar.provisioned_tenant_id=e.tenant_id
+        AND ar.accepted_renewal_terms_version=e.terms_version AND ar.status='approved' AND ar.billing=e.billing
+    JOIN organization_billing_invoices i ON i.tenant_id=e.tenant_id AND i.term_sequence=e.paid_sequence+1
+        AND i.period_start=e.paid_through AND i.billing=e.billing AND i.paid_at IS NULL
+    LEFT JOIN (notifications n JOIN users u ON u.id=n.user_id AND u.role='org_admin' AND u.is_active
+               JOIN identities a ON a.id=u.identity_id AND a.is_active)
+      ON n.id=i.due_notice_id AND n.ref_id=i.id AND u.tenant_id=e.tenant_id AND n.archived_at IS NULL
+         AND n.type IN ('system','organization_renewal_due')
+) c
+LEFT JOIN organization_billing_attempts f ON f.invoice_id=c.invoice_id AND f.number=1
+LEFT JOIN (notifications cn JOIN users cu ON cu.id=cn.user_id AND cu.role='org_admin' AND cu.is_active
+           JOIN identities ca ON ca.id=cu.identity_id AND ca.is_active)
+    ON cn.id=f.decision_notice_id AND cn.ref_id=c.invoice_id AND cu.tenant_id=c.tenant_id
+       AND cn.archived_at IS NULL AND cn.type='organization_renewal_rejected';
+$clock$;
 
 COMMIT;

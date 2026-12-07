@@ -104,10 +104,17 @@ class AgentSetupDAO(BaseDAO[AgentSetupRecord]):
             )
 
     async def finish(self, claim: AgentSetupRecord, failure_code: str | None = None) -> bool:
+        from app.dao.agent_billing_gate import lock_work_tenant
+
         async with self.session() as db:
+            tenant_id = await lock_work_tenant(db, claim.agent_id)
             agent = await db.fetchone(
-                "SELECT status, container_id FROM agents WHERE id = %(id)s FOR UPDATE", {"id": claim.agent_id}
+                "SELECT status, container_id FROM agents WHERE id = %(id)s "
+                "AND tenant_id IS NOT DISTINCT FROM %(tenant)s::uuid FOR UPDATE",
+                {"id": claim.agent_id, "tenant": tenant_id},
             )
+            if agent is None:
+                return False
             row = await db.fetchone(
                 """UPDATE agent_setups SET state = %(state)s, failure_code = %(failure)s,
                     claim_token = NULL, lease_until = NULL,
@@ -136,7 +143,7 @@ class AgentSetupDAO(BaseDAO[AgentSetupRecord]):
                 )
                 # A never-started agent (`idle` from creation, `creating` after a setup retry) gets its first start
                 # queued here, after setup_pending clears (eligibility requires it). Stopped during setup: no start.
-                if agent is not None and agent["status"] in ("idle", "creating") and agent["container_id"] is None:
+                if agent["status"] in ("idle", "creating") and agent["container_id"] is None:
                     _ = await agent_start_dao.enqueue_if_eligible(db, claim.agent_id)
             memo_drop("agent", claim.agent_id)
             return True

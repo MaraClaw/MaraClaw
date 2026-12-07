@@ -34,6 +34,7 @@ from app.records.agent_resource_pressure_episode import PressureKind, PressureRe
 from app.records.capacity_order import CapacityOrderKind, CapacityOrderStatus
 from app.records.company_admission import AdmissionMethod, AdmissionStatus
 from app.records.company_transfer import TransferChoice, TransferStatus
+from app.records.organization_billing_settlement import BillingCode
 from app.records.organization_plan import (
     OrganizationAdditionalAccountMonthlyUsd,
     OrganizationAdditionalAgentMonthlyUsd,
@@ -56,6 +57,7 @@ from app.records.organization_plan import (
 )
 from app.schemas.chat_wire import CHAT_SERVER_EVENT_ADAPTER, ChatEventType, ChatRejectionReason
 from app.schemas.organization_admission import OrganizationAdmissionAcknowledgment
+from app.schemas.organization_billing import OrganizationBillingErrorResponse, OrganizationBillingInvoiceDetail
 from app.schemas.schemas import ApprovalDecisionRequest
 
 AUDITED_HTTP_MODULES = frozenset(
@@ -92,6 +94,7 @@ AUDITED_HTTP_MODULES = frozenset(
         "onboarding",
         "organization",
         "organization_admissions",
+        "organization_billing",
         "relationships",
         "schedules",
         "tasks",
@@ -128,6 +131,7 @@ ENUM_TYPES: tuple[type[StrEnum | IntEnum], ...] = (
     PermissionGrantScope,
     ApprovalAction,
     ApprovalStatus,
+    BillingCode,
     BroadcastJobStatus,
     ChannelType,
     ControlEnvironment,
@@ -211,4 +215,7 @@ def explicit_schemas() -> dict[str, JsonValue]:
     schemas["OrganizationAdmissionAcknowledgment"] = OrganizationAdmissionAcknowledgment.model_json_schema(
         ref_template="#/components/schemas/{model}"
     )
+    # Multipart upload (unaudited) and the app-level domain exception handler.
+    for model in (OrganizationBillingInvoiceDetail, OrganizationBillingErrorResponse):
+        schemas[model.__name__] = model.model_json_schema(ref_template="#/components/schemas/{model}")
     return schemas

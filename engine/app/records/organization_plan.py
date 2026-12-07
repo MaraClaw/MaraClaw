@@ -35,10 +35,7 @@ class OrganizationPlanName(StrEnum):
 
 
 class OrganizationBillingCycle(StrEnum):
-    """What the one payment of an admission request covers: the first month or the first year of the plan.
-
-    Only this first period is collected. There is no recurring base-fee billing after it.
-    """
+    """The paid first period of an admission and, only for explicit enrollment, the renewal period."""
 
     MONTHLY = "monthly"
     ANNUAL = "annual"
@@ -51,7 +48,7 @@ class OrganizationCurrency(StrEnum):
 
 
 class OrganizationAnnualPriceUsd(IntEnum):
-    """Whole USD per year when billed annually, per tier: ten times the monthly price ("two months free"); the amount an annual admission quote collects once for the first year (the engine has no recurring base-fee billing); the only place the numbers live."""
+    """Whole USD per year when billed annually, per tier: ten times the monthly price ("two months free")."""
 
     PRO = 790
     MAX = 2490

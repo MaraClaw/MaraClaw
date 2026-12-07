@@ -292,6 +292,7 @@ async def test_platform_admin_creation_stores_the_chosen_tier_and_a_failure_leav
     assert caps is not None
     assert (caps.tier, caps.account_limit, caps.agent_limit) == (OrganizationPlanId.MAX, 15, 5)
     assert created.company.tier is OrganizationPlanId.MAX
+    assert await scenario.db.fetchval("SELECT count(*) FROM organization_billing_enrollments") == 0
     audit = await scenario.db.fetchval(
         "SELECT changes->'tier' FROM admin_audit_logs WHERE action='tenant_create' AND target_id=%(id)s",
         {"id": tenant_id},

@@ -5,11 +5,13 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
+from app.core.acl_locks import lock_tenants
 from app.core.logging import logger
 from app.dao.chat_dao import chat_session_dao
 from app.dao.gateway_message_dao import PendingDuplicateProbe, gateway_message_dao
 from app.dao.gateway_report_delivery_dao import gateway_report_delivery_dao
 from app.dao.personal_burst_dao import personal_burst_dao
+from app.db.session import connection_ctx
 from app.records.gateway_message import GatewayMessageRecord
 from app.services.agent_work_eligibility import load_agent_for_new_work
 from app.services.channels.types import CHANNEL_TYPES, normalize_channel_type
@@ -28,6 +30,9 @@ async def insert_prepared_message(
     deduplicate: bool = True,
     reply_session_id: UUID | None = None,
 ) -> GatewayMessageRecord:
+    if prepared.agent.tenant_id is not None:
+        async with connection_ctx() as db:
+            await lock_tenants(db, (prepared.agent.tenant_id,), shared=True)
     agent = await load_agent_for_new_work(prepared.agent.id)
     if agent.tenant_id != prepared.agent.tenant_id:
         raise HTTPException(403, "Agent tenant changed during preparation")
