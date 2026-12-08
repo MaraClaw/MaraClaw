@@ -158,7 +158,6 @@ def test_wire_rejects_payload_when_no_variant_matches(payload: JsonObject) -> No
         {"type": "status", "content": "thinking"},
         {"type": "info", "content": "notice"},
         {"type": "tool_call", "name": "tool", "arguments": {"nested": [1, None]}, "result": None},
-        {"type": "agentbay_live", "env": "browser", "live_preview": {"screenshot_url": "/preview", "output": None}},
         {"type": "workspace_draft", "name": "note.txt", "patch": {"content": "draft"}},
         {"type": "done", "role": "assistant", "content": "reply", "attachments": [{"path": "a.txt", "name": "a"}]},
         {"type": "done", "content": "", "attachments": None},

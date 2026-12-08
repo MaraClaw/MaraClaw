@@ -20,7 +20,6 @@ class ChatEventType(StrEnum):
     CHUNK = "chunk"
     THINKING = "thinking"
     TOOL_CALL = "tool_call"
-    AGENTBAY_LIVE = "agentbay_live"
     WORKSPACE_DRAFT = "workspace_draft"
     STATUS = "status"
     INFO = "info"
@@ -179,24 +178,11 @@ class ChunkEvent(_ProgressEvent[Literal[ChatEventType.CHUNK]]):
     replace: bool | None = None
 
 
-class LivePreview(_WireModel):
-    env: str | None = None
-    screenshot_url: str | None = None
-    output: str | None = None
-
-
 class ToolCallEvent(_ProgressEvent[Literal[ChatEventType.TOOL_CALL]]):
     name: str | None = None
     status: str | None = None
     arguments: JsonValue = None
     result: JsonValue = None
-    live_preview: LivePreview | None = None
-
-
-class AgentBayLiveEvent(_ProgressEvent[Literal[ChatEventType.AGENTBAY_LIVE]]):
-    env: str | None = None
-    output: str | None = None
-    live_preview: LivePreview | None = None
 
 
 class WorkspaceDraftEvent(_ProgressEvent[Literal[ChatEventType.WORKSPACE_DRAFT]]):
@@ -234,7 +220,6 @@ type ChatServerEvent = Annotated[
     | Annotated[ChunkEvent, Tag(ChatEventType.CHUNK)]
     | Annotated[TextProgressEvent, Tag("text_progress")]
     | Annotated[ToolCallEvent, Tag(ChatEventType.TOOL_CALL)]
-    | Annotated[AgentBayLiveEvent, Tag(ChatEventType.AGENTBAY_LIVE)]
     | Annotated[WorkspaceDraftEvent, Tag(ChatEventType.WORKSPACE_DRAFT)],
     Discriminator(_event_tag),
 ]

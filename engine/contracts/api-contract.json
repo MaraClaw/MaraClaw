@@ -959,68 +959,6 @@
         "title": "AgentApprovalResolveRequest",
         "type": "object"
       },
-      "AgentBayLiveEvent": {
-        "additionalProperties": true,
-        "properties": {
-          "content": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Content"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Env"
-          },
-          "live_preview": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/LivePreview"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "output": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Output"
-          },
-          "type": {
-            "const": "agentbay_live",
-            "title": "Type",
-            "type": "string"
-          }
-        },
-        "required": [
-          "type"
-        ],
-        "title": "AgentBayLiveEvent",
-        "type": "object"
-      },
       "AgentConversationResponse": {
         "properties": {
           "conv_id": {
@@ -5094,7 +5032,6 @@
           "chunk",
           "thinking",
           "tool_call",
-          "agentbay_live",
           "workspace_draft",
           "status",
           "info",
@@ -5113,7 +5050,6 @@
           "CHUNK",
           "THINKING",
           "TOOL_CALL",
-          "AGENTBAY_LIVE",
           "WORKSPACE_DRAFT",
           "STATUS",
           "INFO",
@@ -5497,9 +5433,6 @@
           },
           {
             "$ref": "#/components/schemas/ToolCallEvent"
-          },
-          {
-            "$ref": "#/components/schemas/AgentBayLiveEvent"
           },
           {
             "$ref": "#/components/schemas/WorkspaceDraftEvent"
@@ -10731,49 +10664,6 @@
           "zalo"
         ],
         "type": "string"
-      },
-      "LivePreview": {
-        "additionalProperties": false,
-        "properties": {
-          "env": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Env"
-          },
-          "output": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Output"
-          },
-          "screenshot_url": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Screenshot Url"
-          }
-        },
-        "title": "LivePreview",
-        "type": "object"
       },
       "LiveResponse": {
         "properties": {
@@ -19090,17 +18980,6 @@
             ],
             "default": null,
             "title": "Content"
-          },
-          "live_preview": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/LivePreview"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
           },
           "name": {
             "anyOf": [
@@ -50111,7 +49990,6 @@
       "AgentActivityTimelineItem",
       "AgentActivityTimelinePage",
       "AgentApprovalResolveRequest",
-      "AgentBayLiveEvent",
       "AgentConversationResponse",
       "AgentCreate",
       "AgentDailyMessagesOut",
@@ -50294,7 +50172,6 @@
       "LifecycleBlockCode",
       "LifecycleOperationalBlockCode",
       "LinkChannel",
-      "LivePreview",
       "MCPCatalogDiscovery",
       "MCPCatalogImport",
       "MCPCatalogImportResponse",
