@@ -17,11 +17,11 @@ RUN npm ci
 COPY connectors/zalo_personal/ ./
 RUN npm test && npm prune --omit=dev
 
-FROM node:26.14.0-trixie-slim AS zalo-bot
+FROM node:26.14.0-trixie-slim AS zalo_bot
 WORKDIR /bridge
-COPY connectors/zalo-bot/package.json connectors/zalo-bot/package-lock.json ./
+COPY connectors/zalo_bot/package.json connectors/zalo_bot/package-lock.json ./
 RUN npm ci --ignore-scripts
-COPY connectors/zalo-bot/ ./
+COPY connectors/zalo_bot/ ./
 RUN npm test && npm prune --omit=dev --ignore-scripts
 
 FROM python:3.15.2-slim-trixie AS deps
@@ -134,9 +134,9 @@ COPY --from=whatsapp --chown=maraclaw:maraclaw /bridge/node_modules/ /app/connec
 COPY --from=zalo_personal --chown=maraclaw:maraclaw /bridge/package.json /app/connectors/zalo_personal/package.json
 COPY --from=zalo_personal --chown=maraclaw:maraclaw /bridge/dist/ /app/connectors/zalo_personal/dist/
 COPY --from=zalo_personal --chown=maraclaw:maraclaw /bridge/node_modules/ /app/connectors/zalo_personal/node_modules/
-COPY --from=zalo-bot --chown=maraclaw:maraclaw /bridge/package.json /app/connectors/zalo-bot/package.json
-COPY --from=zalo-bot --chown=maraclaw:maraclaw /bridge/dist/src/ /app/connectors/zalo-bot/dist/src/
-COPY --from=zalo-bot --chown=maraclaw:maraclaw /bridge/node_modules/ /app/connectors/zalo-bot/node_modules/
+COPY --from=zalo_bot --chown=maraclaw:maraclaw /bridge/package.json /app/connectors/zalo_bot/package.json
+COPY --from=zalo_bot --chown=maraclaw:maraclaw /bridge/dist/src/ /app/connectors/zalo_bot/dist/src/
+COPY --from=zalo_bot --chown=maraclaw:maraclaw /bridge/node_modules/ /app/connectors/zalo_bot/node_modules/
 RUN test "$(node --version)" = "v26.14.0"
 
 # Prove docling converts in this image, offline from the baked weights (not host-only).

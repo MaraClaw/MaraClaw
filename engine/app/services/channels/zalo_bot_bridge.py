@@ -20,7 +20,7 @@ from app.services.channels.outbound_errors import (
 )
 from app.services.channels.zalo_bot import valid_zalo_bot_id
 
-_BRIDGE: Final = Path(__file__).resolve().parents[3] / "connectors/zalo-bot/dist/src/bridge.js"
+_BRIDGE: Final = Path(__file__).resolve().parents[3] / "connectors/zalo_bot/dist/src/bridge.js"
 _SLOTS: Final = anyio.CapacityLimiter(8)
 _TOKEN: Final = TypeAdapter(ZaloBotToken)
 type _ErrorCode = Literal[

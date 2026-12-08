@@ -60,7 +60,7 @@ for (const dependency of Object.keys(dependencies)) {
 ' || fail "a production dependency of the Zalo Personal bridge does not load in the image"
 
 log "checking the Zalo Bot bridge in $image"
-zalo_bot_reply="$(printf '{}\n' | docker run --rm -i --network none --workdir /app/connectors/zalo-bot \
+zalo_bot_reply="$(printf '{}\n' | docker run --rm -i --network none --workdir /app/connectors/zalo_bot \
     --entrypoint node "$image" dist/src/bridge.js)" || fail "the Zalo Bot bridge could not start"
 [ "$zalo_bot_reply" = '{"ok":false,"code":"invalid_request"}' ] || fail "the Zalo Bot bridge returned an invalid frame"
 
@@ -155,4 +155,4 @@ case "$logs" in
     *) fail "'$shutdown_line' is not in docker logs after the stop: the last log lines were lost" ;;
 esac
 
-log "OK: $image is healthy, ready, carries the Zalo bridge, flushes its logs and stops cleanly"
+log "OK: $image is healthy, ready, carries both Zalo bridges, flushes its logs and stops cleanly"
