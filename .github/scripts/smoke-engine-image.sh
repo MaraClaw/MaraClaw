@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boots an engine image the way a deploy does (the image's own entrypoint and HEALTHCHECK, no launcher, no extra
 # environment beyond what a fresh database needs) and fails when it does not become healthy, answer /api/ready, carry the
-# Zalo bridge, write its log lines through at once, or stop inside its stop timeout.
+# Zalo bridges, write its log lines through at once, or stop inside its stop timeout.
 # Usage: smoke-engine-image.sh <image>
 # Environment (required): SMOKE_DATABASE_URL and SMOKE_REDIS_URL, a blank PostgreSQL database and a Redis as the engine
 #   container reaches them (the entrypoint bootstraps the schema). Services published on the Docker host are reachable at
@@ -58,6 +58,11 @@ for (const dependency of Object.keys(dependencies)) {
     console.log("zalo dependency loads: " + dependency);
 }
 ' || fail "a production dependency of the Zalo bridge does not load in the image"
+
+log "checking the Zalo Bot bridge in $image"
+zalo_bot_reply="$(printf '{}\n' | docker run --rm -i --network none --workdir /app/connectors/zalo-bot \
+    --entrypoint node "$image" dist/src/bridge.js)" || fail "the Zalo Bot bridge could not start"
+[ "$zalo_bot_reply" = '{"ok":false,"code":"invalid_request"}' ] || fail "the Zalo Bot bridge returned an invalid frame"
 
 # --- Timeouts come from the image: the stop timeout is what start-from-docker.sh configures (HTTP grace + cleanup budget + margin) ---
 stop_timeout="$(docker run --rm --entrypoint python "$image" -c '
