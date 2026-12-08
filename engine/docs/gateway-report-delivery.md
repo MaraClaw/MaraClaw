@@ -60,7 +60,7 @@ caps nothing once it reaches the 20 slots of a process. It is read at claim time
   batch limit apply as before. A row another relay holds still counts toward its provider's allowance for that batch,
   as it does toward its tenant's.
 - **Not limited.** Agent destinations, IM intents whose session is gone, and sessions whose channel cannot take a
-  report (`web`, `agent`, the skill-only `atlassian` and `agentbay`, anything unregistered) belong to no provider
+  report (`web`, `agent`, the skill-only `atlassian`, anything unregistered) belong to no provider
   and are never held back; they retry or end as before.
 - **Release follows the lease.** The claim returns the bucket it charged as `provider_key` on the leased record,
   and the process gives that provider's slot back when the delivery finishes, even if the session was pointed at

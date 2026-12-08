@@ -336,7 +336,6 @@ Stored on `channel_configs.channel_type` (`channel_type_enum`):
 | `telegram` | Telegram bot | Bot API webhook | `api/telegram.py`, `channels/telegram.py` |
 | `zalo` | Zalo personal | QR login / live listener | `api/zalo_personal.py`, `channels/zalo_personal_supervisor.py` |
 | `atlassian` | Atlassian tools | not chat inbound | `api/atlassian.py` |
-| `agentbay` | AgentBay | not chat inbound | AgentBay APIs |
 
 Aliases (`teams` → `microsoft_teams`, `gchat` → `google_chat`, …) live in
 `app/services/channels/types.py`.
