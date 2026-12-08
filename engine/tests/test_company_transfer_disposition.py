@@ -99,11 +99,11 @@ async def test_final_disposition_stops_runtime_without_rewriting_history_ownersh
         assert result.creator_id != agent.creator_id
         assert result.tenant_id == fixture.source.id
         assert result.is_expired
-        assert {"agent_credentials", "agent_schedules", "published_pages"} <= deleted_tables
+        assert {"gogcli_credential_states", "agent_schedules", "published_pages"} <= deleted_tables
     else:
         assert result.creator_id == agent.creator_id
         assert result.tenant_id == fixture.target.id
-        assert "agent_credentials" not in deleted_tables
+        assert "gogcli_credential_states" not in deleted_tables
         assert "agent_schedules" not in deleted_tables
 
 

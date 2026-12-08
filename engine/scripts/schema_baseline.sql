@@ -1451,26 +1451,6 @@ CREATE TABLE IF NOT EXISTS agent_agent_relationships (
 	FOREIGN KEY(updated_by_user_id) REFERENCES users (id)
 );
 
-CREATE TABLE IF NOT EXISTS agent_credentials (
-	id UUID NOT NULL, 
-	agent_id UUID NOT NULL, 
-	revision BIGINT DEFAULT 1 NOT NULL CONSTRAINT ck_agent_credentials_revision_positive CHECK (revision > 0),
-	credential_type VARCHAR(20) NOT NULL, 
-	platform VARCHAR(100) NOT NULL, 
-	display_name VARCHAR(200) NOT NULL, 
-	cookies_json TEXT, 
-	cookies_updated_at TIMESTAMP WITH TIME ZONE, 
-	status VARCHAR(20) NOT NULL, 
-	last_login_at TIMESTAMP WITH TIME ZONE, 
-	last_injected_at TIMESTAMP WITH TIME ZONE, 
-	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
-	updated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
-	PRIMARY KEY (id), 
-	FOREIGN KEY(agent_id) REFERENCES agents (id) ON DELETE CASCADE
-);
-
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_credentials_agent_id ON agent_credentials (agent_id)$ddl$);
-
 CREATE TABLE IF NOT EXISTS agent_focus_items (
 	id UUID NOT NULL, 
 	agent_id UUID NOT NULL, 

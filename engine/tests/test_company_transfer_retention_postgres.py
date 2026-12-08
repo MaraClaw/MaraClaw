@@ -58,10 +58,6 @@ async def seed_retained_data(scenario: AdmissionScenario) -> UUID:
             "VALUES(gen_random_uuid(),%(agent)s,'agent','Retained','retained',%(tenant)s,0,0)"
         ),
         (
-            "INSERT INTO agent_credentials(id,agent_id,credential_type,platform,display_name,status,cookies_json) "
-            "VALUES(gen_random_uuid(),%(agent)s,'cookies','personal','User-owned','active','secret')"
-        ),
-        (
             "INSERT INTO published_pages(id,short_id,agent_id,user_id,tenant_id,source_path,title,view_count) "
             "VALUES(gen_random_uuid(),'retained',%(agent)s,%(user)s,%(tenant)s,'report.html','Retained',0)"
         ),
@@ -73,10 +69,17 @@ async def seed_retained_data(scenario: AdmissionScenario) -> UUID:
 
 @pytest.mark.parametrize("choice", ["paid", "free"])
 async def test_final_approval_retains_history_and_seals_or_migrates_agents(
-    transfer_scenario: AdmissionScenario, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, choice: str
+    transfer_scenario: AdmissionScenario,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    choice: str,
 ) -> None:
     scenario = transfer_scenario
     agent_id = await seed_retained_data(scenario)
+    await scenario.db.execute(
+        "INSERT INTO gogcli_credential_states (agent_id, account_hint) VALUES (%(agent)s, 'owner@example.test')",
+        {"agent": agent_id},
+    )
 
     async def no_runtime() -> None:
         return None
@@ -131,11 +134,10 @@ async def test_final_approval_retains_history_and_seals_or_migrates_agents(
         assert await scenario.db.fetchone(
             "SELECT identity_id,tenant_id,is_active FROM users WHERE id=%(id)s", {"id": agent.creator_id}
         ) == {"identity_id": None, "tenant_id": None, "is_active": False}
-        for query in (
-            "SELECT count(*) FROM agent_credentials WHERE agent_id=%(id)s",
-            "SELECT count(*) FROM published_pages WHERE agent_id=%(id)s",
-        ):
-            assert await scenario.db.fetchval(query, {"id": agent_id}) == 0
+        assert (
+            await scenario.db.fetchval("SELECT count(*) FROM published_pages WHERE agent_id=%(id)s", {"id": agent_id})
+            == 0
+        )
         assert (
             await scenario.db.fetchval("SELECT remind_schedule FROM tasks WHERE agent_id=%(id)s", {"id": agent_id})
             is None
@@ -162,13 +164,12 @@ async def test_final_approval_retains_history_and_seals_or_migrates_agents(
         assert agent.creator_id == scenario.applicant.id
         assert agent.tenant_id == scenario.target_id
         assert (
-            await scenario.db.fetchval("SELECT count(*) FROM agent_credentials WHERE agent_id=%(id)s", {"id": agent_id})
-            == 1
-        )
-        assert (
             await scenario.db.fetchval("SELECT tenant_id FROM published_pages WHERE agent_id=%(id)s", {"id": agent_id})
             == scenario.target_id
         )
+    assert await scenario.db.fetchone(
+        "SELECT account_hint FROM gogcli_credential_states WHERE agent_id=%(id)s", {"id": agent_id}
+    ) == ({"account_hint": "owner@example.test"} if choice == "paid" else None)
     assert (
         await scenario.db.fetchval(
             "SELECT state FROM company_transfer_runtime_cleanup WHERE agent_id=%(id)s", {"id": agent_id}

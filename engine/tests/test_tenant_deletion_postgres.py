@@ -41,6 +41,10 @@ async def test_delete_removes_owned_rows_and_retains_audit_when_http_request_com
     content = await seed_deletion_content(deletion_pg)
     async with connection_ctx() as db:
         await db.execute(
+            "INSERT INTO gogcli_credential_states (agent_id) VALUES (%(owned)s), (%(peer)s)",
+            {"owned": deletion_pg.agent_id, "peer": content.peer_id},
+        )
+        await db.execute(
             "INSERT INTO tenant_suspended_memberships (tenant_id, user_id) VALUES (%(tenant)s, %(user)s), (%(other_tenant)s, %(other_user)s)",
             {
                 "tenant": deletion_pg.tenant_id,
@@ -68,6 +72,7 @@ async def test_delete_removes_owned_rows_and_retains_audit_when_http_request_com
         {"tenant_id": deletion_pg.other_tenant_id, "user_id": deletion_pg.other_user_id}
     ]
     assert [row["id"] for row in rows["agents"]] == [content.peer_id]
+    assert await deletion_pg.rows("SELECT agent_id FROM gogcli_credential_states") == [{"agent_id": content.peer_id}]
     assert {row["name"] for row in rows["skills"]} == {"Unrelated", "Global"}
     assert {row["content"] for row in rows["skill_files"]} == {"Unrelated", "Global"}
     assert len(rows["admin_audit_logs"]) == 1

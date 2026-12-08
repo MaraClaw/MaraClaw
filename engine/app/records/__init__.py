@@ -3,7 +3,6 @@
 from app.records.activity_log import AgentActivityLogRecord
 from app.records.agent import AgentPermissionRecord, AgentRecord
 from app.records.agent_agent_relationship import AgentAgentRelationshipRecord
-from app.records.agent_credential import AgentCredentialRecord
 from app.records.agent_relationship import AgentRelationshipRecord
 from app.records.channel_config import ChannelConfigRecord
 from app.records.channel_event_receipt import ChannelEventReceiptRecord
@@ -34,7 +33,6 @@ from app.records.user import UserRecord
 __all__ = [
     "AgentActivityLogRecord",
     "AgentAgentRelationshipRecord",
-    "AgentCredentialRecord",
     "AgentFocusItemRecord",
     "AgentPermissionRecord",
     "AgentRecord",
