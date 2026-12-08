@@ -5,7 +5,7 @@ import json
 import math
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Literal, override
 from uuid import UUID, uuid4
@@ -52,6 +52,8 @@ from app.services.quota_guard import charge_conversation_quota
 from app.services.shared_chat import ensure_canonical_session
 
 if TYPE_CHECKING:
+    from pydantic import SecretStr
+
     from app.records.zalo_personal import ZaloSource
 
 
@@ -78,6 +80,7 @@ class ChannelEvent:
     zalo_source: ZaloSource | None = None
     attachments: tuple[ChatAttachment, ...] = ()
     media: tuple[StoredFile, ...] = ()
+    provider_webhook_secret: SecretStr | None = field(default=None, repr=False)
 
     def fingerprint(self) -> str:
         payload: list[str | bool | tuple[str, ...] | None] = [
