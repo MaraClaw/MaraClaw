@@ -18,7 +18,6 @@ Domain modules import only the standard library; `__init__.py` contains only a d
 | `triggers.py` | `TriggerExecutionStatus` | `trigger_executions.status` |
 | `focus.py` | `FocusStatus`, `FocusKind` | `agent_focus_items.status` / `kind` |
 | `okr.py` | `PeriodFrequency`, `KeyResultStatus` | OKR period and key-result rows |
-| `control.py` | `ControlEnvironment`, `ControlStatus` | Take Control wire results in `api/agentbay_control.py`; not stored |
 | `documents.py` | `DocumentScope`, `DocumentType`, `DocumentOcrState` | `document_ocr_jobs.scope` and `state` checks in `scripts/schema_baseline.sql`; `DocumentType` is also the `kind` of the document previews returned by `api/files.py`; not registered in the API contract |
 | `agent_sections.py` | `AGENT_SECTION_IDS`, `DEFAULT_HIDDEN_AGENT_SECTIONS` (used until a company saves a choice), `canonical_agent_sections` | Member agent page sections a platform admin can hide per company; stored in `tenants.im_config["hidden_agent_sections"]`, not an enum |
 
@@ -27,7 +26,7 @@ Domain modules import only the standard library; `__init__.py` contains only a d
 - `UserRole` is the one role vocabulary. Records (`UserRecord.role`), `permissions.py`, the access and session caches, `UserDAO` role queries and several schema families all import it; do not redeclare role strings or a second role enum in a layer. `security.ROLE_HIERARCHY` repeats the same four role strings in privilege order, so keep them aligned.
 - `AgentPermissionScope` is a legacy HTTP sharing selector (`company` / `user` / `custom`, where `user` means private). `AgentSharingMode` (`company` / `private` / `custom`) is the stored `access_mode`. `PermissionGrantScope` (`company` / `department` / `user`) is the permission-row grant scope. Convert at the boundary; never substitute one for another.
 - `CompanyAccessLevel` is `PermissionAccessLevel | ""`. The empty string is the sealed-transfer sentinel that means no company access; do not collapse it to `use` or `manage`.
-- `ChannelType` is the persisted `channel_configs.channel_type`. The provider registry (`services/channels/types.py` `ChannelKind`) wraps it with an `outbound_key` (for example `teams` for `microsoft_teams`), aliases and transport flags; those are not enum values. `atlassian` and `agentbay` are stored types too, but are `skill_only` channels.
+- `ChannelType` is the persisted `channel_configs.channel_type`. The provider registry (`services/channels/types.py` `ChannelKind`) wraps it with an `outbound_key` (for example `teams` for `microsoft_teams`), aliases and transport flags; those are not enum values. `atlassian` is a stored type too, but is a `skill_only` channel.
 - `ActivityAction` is a closed set, distinct from open-ended audit action names (`audit_logger`, `admin_audit`).
 - `FocusKind` is closed, but focus `source` stays a free string by design.
 - `AgentType` has one member (`openclaw`); the column defaults to the same value.

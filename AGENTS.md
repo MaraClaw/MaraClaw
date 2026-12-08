@@ -20,7 +20,7 @@ Three independently configured packages: FastAPI `engine/` plus two Vite apps, w
 | Directory | Role | Audience | Stack | Status |
 |-----------|------|----------|-------|--------|
 | **`engine/`** | Platform API, workers, connectors | Server | FastAPI, psycopg3, Redis, Python 3.14.10 | Mature |
-| **`web-e/`** | End-user web UI (landing + members) | Anonymous + members | React 19, Vite 8 :5173, RR, Query, RHF+Zod | Landing + auth + `/app` workspace (agents, chat, Clawbook, OKR, directory, admissions, notifications, Take Control, OpenClaw update notices) |
+| **`web-e/`** | End-user web UI (landing + members) | Anonymous + members | React 19, Vite 8 :5173, RR, Query, RHF+Zod | Landing + auth + `/app` workspace (agents, chat, Clawbook, OKR, directory, admissions, notifications, OpenClaw update notices) |
 | **`web-a/`** | Admin console | platform_admin / org_admin | React 19, Vite 8 :5174, RR, TanStack Query, RHF+Zod | Live: login, force-change, companies + domains, Users (org departments), models, tools, broadcast, notifications, activity, admission approvals, OpenClaw updates, Tavily keys + search analytics |
 
 **Rule:** one concern → one package. No admin screens in `web-e`, no marketing in `web-a`, no HTML marketing in `engine`.
@@ -89,7 +89,7 @@ cd engine && ./start-from-docker.sh
 cd engine && uv run --extra dev pytest
 ```
 
-**`web-e/`** - end-user web UI: public landing plus member workspace. JWT `maraclaw-enduser-token`. Live: landing, register / login / verify / reset / SSO, org join/transfer, `/app` agents + live chat + files/tools/channels/schedules + Clawbook/OKR/directory + admissions + notifications + OpenClaw update notices + Take Control. Role/channel copy must match engine truth when it claims product facts. Brand source for the monorepo (`MaraClawLogo`, `public/maraclaw-mark.svg`). Guide: **`web-e/AGENTS.md`**. `cd web-e && npm run dev` (:5173, `/api`, `/ws`, and `/p` → engine).
+**`web-e/`** - end-user web UI: public landing plus member workspace. JWT `maraclaw-enduser-token`. Live: landing, register / login / verify / reset / SSO, org join/transfer, `/app` agents + live chat + files/tools/channels/schedules + Clawbook/OKR/directory + admissions + notifications + OpenClaw update notices. Role/channel copy must match engine truth when it claims product facts. Brand source for the monorepo (`MaraClawLogo`, `public/maraclaw-mark.svg`). Guide: **`web-e/AGENTS.md`**. `cd web-e && npm run dev` (:5173, `/api`, `/ws`, and `/p` → engine).
 
 **`web-a/`** - operator console. JWT `maraclaw-admin-token`. Live: login, force-password-change (`must_change_password` → `/settings`; `/account` redirects there), companies + claimed email domains, Users (activate members, additional admins, org departments), org-admin LLM pool (`/models`), Tools catalog/MCP/configuration (`/tools`), platform-admin Tavily keys + search analytics (`/search-engine`), broadcast (`/broadcast`), activity log, admission approvals, notifications, OpenClaw updates (`/openclaw-updates`). Guide: **`web-a/AGENTS.md`**. Admin HTTP: `engine/docs/admin-apis.md`. `cd web-a && npm run dev` (:5174, `/api` → engine).
 
