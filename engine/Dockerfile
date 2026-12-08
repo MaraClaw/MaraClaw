@@ -17,6 +17,13 @@ RUN npm ci
 COPY connectors/zalo/ ./
 RUN npm test && npm prune --omit=dev
 
+FROM node:26.14.0-trixie-slim AS zalo-bot
+WORKDIR /bridge
+COPY connectors/zalo-bot/package.json connectors/zalo-bot/package-lock.json ./
+RUN npm ci --ignore-scripts
+COPY connectors/zalo-bot/ ./
+RUN npm test && npm prune --omit=dev --ignore-scripts
+
 FROM python:3.15.2-slim-trixie AS deps
 
 ARG APT_MIRROR=deb.debian.org
@@ -127,6 +134,9 @@ COPY --from=whatsapp --chown=maraclaw:maraclaw /bridge/node_modules/ /app/connec
 COPY --from=zalo --chown=maraclaw:maraclaw /bridge/package.json /app/connectors/zalo/package.json
 COPY --from=zalo --chown=maraclaw:maraclaw /bridge/dist/ /app/connectors/zalo/dist/
 COPY --from=zalo --chown=maraclaw:maraclaw /bridge/node_modules/ /app/connectors/zalo/node_modules/
+COPY --from=zalo-bot --chown=maraclaw:maraclaw /bridge/package.json /app/connectors/zalo-bot/package.json
+COPY --from=zalo-bot --chown=maraclaw:maraclaw /bridge/dist/src/ /app/connectors/zalo-bot/dist/src/
+COPY --from=zalo-bot --chown=maraclaw:maraclaw /bridge/node_modules/ /app/connectors/zalo-bot/node_modules/
 RUN test "$(node --version)" = "v26.14.0"
 
 # Prove docling converts in this image, offline from the baked weights (not host-only).

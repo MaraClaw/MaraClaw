@@ -117,6 +117,8 @@ EXCLUDED_BRIDGE_OUTPUTS: Final = (
     "connectors/whatsapp/dist",
     "connectors/zalo/node_modules",
     "connectors/zalo/dist",
+    "connectors/zalo-bot/node_modules",
+    "connectors/zalo-bot/dist",
 )
 REQUIRED_INPUTS: Final = (
     "app/main.py",
@@ -135,6 +137,9 @@ REQUIRED_INPUTS: Final = (
     "connectors/zalo/package.json",
     "connectors/zalo/package-lock.json",
     "connectors/zalo/src/bridge.ts",
+    "connectors/zalo-bot/package.json",
+    "connectors/zalo-bot/package-lock.json",
+    "connectors/zalo-bot/src/bridge.ts",
 )
 
 
