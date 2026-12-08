@@ -55,33 +55,33 @@ export async function fetchRenewalInvoice(invoice: RenewalInvoice, signal?: Abor
   return checkDetailScope(invoice, detail)
 }
 
-export async function uploadRenewalReceipt({ invoice, attemptId }: RenewalReceipt, file: File) {
+export async function uploadRenewalReceipt({ invoice, attemptId: rawAttemptId }: RenewalReceipt, file: File) {
   if (invoice.kind !== 'payer') throw new ApiError(403, null)
   const invoiceId = renewalIdSchema.parse(invoice.invoiceId)
-  const attempt = renewalIdSchema.parse(attemptId)
+  const attemptId = renewalIdSchema.parse(rawAttemptId)
   const form = new FormData()
   form.append('file', file)
-  const detail = await apiFormRequest<unknown>(`/api/organization-billing/invoices/${invoiceId}/attempts/${attempt}/evidence`, form, {
+  const detail = await apiFormRequest<unknown>(`/api/organization-billing/invoices/${invoiceId}/attempts/${attemptId}/evidence`, form, {
     timeoutMs: transferTimeoutMs(file.size),
   })
   return checkDetailScope(invoice, OrganizationBillingInvoiceDetailSchema.parse(detail))
 }
 
-export function downloadRenewalReceipt({ invoice, attemptId }: RenewalReceipt, signal: AbortSignal) {
+export function downloadRenewalReceipt({ invoice, attemptId: rawAttemptId }: RenewalReceipt, signal: AbortSignal) {
   const invoiceId = renewalIdSchema.parse(invoice.invoiceId)
-  const attempt = renewalIdSchema.parse(attemptId)
+  const attemptId = renewalIdSchema.parse(rawAttemptId)
   const tenantId = renewalIdSchema.parse(invoice.tenantId)
   return invoice.kind === 'payer'
-    ? apiBinaryRequest(`/api/organization-billing/invoices/${invoiceId}/attempts/${attempt}/evidence`, { signal })
-    : apiBinaryRequest(`/api/admin/organization-billing/invoices/${tenantId}/${invoiceId}/attempts/${attempt}/evidence`, { signal })
+    ? apiBinaryRequest(`/api/organization-billing/invoices/${invoiceId}/attempts/${attemptId}/evidence`, { signal })
+    : apiBinaryRequest(`/api/admin/organization-billing/invoices/${tenantId}/${invoiceId}/attempts/${attemptId}/evidence`, { signal })
 }
 
-export async function decideRenewalReceipt({ invoice, attemptId }: RenewalReceipt, decision: OrganizationBillingDecision) {
+export async function decideRenewalReceipt({ invoice, attemptId: rawAttemptId }: RenewalReceipt, decision: OrganizationBillingDecision) {
   if (invoice.kind !== 'review') throw new ApiError(403, null)
   const invoiceId = renewalIdSchema.parse(invoice.invoiceId)
   const tenantId = renewalIdSchema.parse(invoice.tenantId)
-  const attempt = renewalIdSchema.parse(attemptId)
-  const detail = await apiRequest(`/api/admin/organization-billing/invoices/${tenantId}/${invoiceId}/attempts/${attempt}/decision`, {
+  const attemptId = renewalIdSchema.parse(rawAttemptId)
+  const detail = await apiRequest(`/api/admin/organization-billing/invoices/${tenantId}/${invoiceId}/attempts/${attemptId}/decision`, {
     method: 'POST', body: OrganizationBillingDecisionSchema.parse(decision), schema: OrganizationBillingInvoiceDetailSchema,
   })
   return checkDetailScope(invoice, detail)
