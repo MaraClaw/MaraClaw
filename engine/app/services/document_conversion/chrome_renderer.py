@@ -313,7 +313,7 @@ roots = [body];
 """
 
         async with (
-            websockets.connect(ws_url, max_size=20_000_000) as ws_conn,
+            websockets.connect(ws_url, proxy=None, max_size=20_000_000) as ws_conn,
             PolicedCdpSession(ws_conn, policy, reply_timeout=8) as session,
         ):
             send = session.send
