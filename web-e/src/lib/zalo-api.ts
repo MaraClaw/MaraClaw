@@ -28,7 +28,7 @@ export type ZaloPersonalStatus = z.infer<typeof zaloPersonalStatusSchema>
 type PersonalContext = Required<Pick<RequestOptions, 'owner' | 'signal'>>
 
 export function getZaloPersonalStatus(agentId: string, context: PersonalContext): Promise<ZaloPersonalStatus> {
-  return apiRequest(`/api/agents/${agentId}/zalo-channel/personal`, {
+  return apiRequest(`/api/agents/${agentId}/zalo_personal-channel`, {
     owner: context.owner, signal: context.signal, cache: 'no-store', schema: zaloPersonalStatusSchema,
   })
 }
@@ -36,17 +36,17 @@ export function getZaloPersonalStatus(agentId: string, context: PersonalContext)
 export function changeZaloPersonalConnection(agentId: string, command: PersonalCommand, context: PersonalContext): Promise<ZaloPersonalStatus> {
   switch (command.kind) {
     case 'start':
-      return apiRequest(`/api/agents/${agentId}/zalo-channel/personal/start`, {
+      return apiRequest(`/api/agents/${agentId}/zalo_personal-channel/start`, {
         owner: context.owner, signal: context.signal, method: 'POST', cache: 'no-store', schema: zaloPersonalStatusSchema,
         body: { expected_generation: generationSchema.nullable().parse(command.generation) },
       })
     case 'relink':
-      return apiRequest(`/api/agents/${agentId}/zalo-channel/personal/relink`, {
+      return apiRequest(`/api/agents/${agentId}/zalo_personal-channel/relink`, {
         owner: context.owner, signal: context.signal, method: 'POST', cache: 'no-store', schema: zaloPersonalStatusSchema,
         body: { expected_generation: generationSchema.parse(command.generation) },
       })
     case 'disconnect':
-      return apiRequest(`/api/agents/${agentId}/zalo-channel/personal?expected_generation=${encodeURIComponent(generationSchema.parse(command.generation))}`, {
+      return apiRequest(`/api/agents/${agentId}/zalo_personal-channel?expected_generation=${encodeURIComponent(generationSchema.parse(command.generation))}`, {
         owner: context.owner, signal: context.signal, method: 'DELETE', cache: 'no-store', schema: zaloPersonalStatusSchema,
       })
     default: return assertNever(command)

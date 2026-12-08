@@ -15,4 +15,16 @@ class ChannelType(StrEnum):
     MICROSOFT_TEAMS = "microsoft_teams"
     GOOGLE_CHAT = "google_chat"
     TELEGRAM = "telegram"
-    ZALO = "zalo"
+    ZALO_PERSONAL = "zalo_personal"
+    ZALO_BOT = "zalo_bot"
+
+
+def channel_identity_namespace(channel: str) -> str:
+    """Keep the namespace of existing credentials, link codes and native event identities stable."""
+    match channel:
+        case ChannelType.ZALO_PERSONAL:
+            return "zalo"
+        case ChannelType.ZALO_BOT:
+            return "zalo-bot"
+        case _:
+            return channel

@@ -48,7 +48,7 @@ export function AgentChannelsPage() {
             })}
           </p>
           <ChannelSetup key={`${agent.id}:${creator}`} agentId={agent.id} channel={channel} creator={creator} />
-          {channel.channel_type === 'telegram' || channel.channel_type === 'zalo' ? <ChannelAccountLink key={`${agent.id}:${channel.channel_type}`} agentId={agent.id} channel={channel.channel_type} /> : null}
+          {channel.channel_type === 'telegram' || channel.channel_type === 'zalo_personal' ? <ChannelAccountLink key={`${agent.id}:${channel.channel_type}`} agentId={agent.id} channel={channel.channel_type} /> : null}
         </article>
       ))}
       {catalog.isSuccess && catalog.data.length === 0 ? <p>{translate("No channel integrations are available.")}</p> : null}
@@ -61,7 +61,7 @@ function ChannelSetup({ agentId, channel, creator }: { readonly agentId: string;
   if (channel.transport === 'skill_only') return <p className="text-sm text-muted-foreground">{translate("This integration works through skills, not channel configuration.")}</p>
   if (!channel.supports_inbound && !channel.supports_proactive) return <p className="text-sm text-muted-foreground">{translate("Channel setup is not supported for this integration.")}</p>
   if (!creator) return null
-  if (channel.channel_type === 'zalo') return <ZaloPersonalCard agentId={agentId} />
+  if (channel.channel_type === 'zalo_personal') return <ZaloPersonalCard agentId={agentId} />
   if (channel.channel_type === 'wechat') return <WechatCard agentId={agentId} />
   const provider = CHANNELS.find((item) => item.key === channel.channel_type)
   if (!provider) return <p className="text-sm text-muted-foreground">{translate("This integration has no setup form in this client.")}</p>

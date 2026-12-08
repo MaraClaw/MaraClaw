@@ -51,7 +51,8 @@ Full-stack: engine first (API + schema + tests), then the matching UI. Landing n
 |--------|---------|-----------|
 | REST/WS endpoint | `engine` | `engine/AGENTS.md`, `engine/app/api/` |
 | Personal QR WhatsApp bridge | `engine` | `engine/connectors/whatsapp/AGENTS.md`; separate Node package and CI job |
-| Personal QR Zalo bridge | `engine` | `engine/connectors/zalo/AGENTS.md`; separate Node package, worker-isolated SDK and CI job |
+| Personal QR Zalo bridge | `engine` | `engine/connectors/zalo_personal/AGENTS.md`; separate Node package, worker-isolated SDK and CI job |
+| Zalo Bot Platform | `engine` | `engine/docs/zalo-bot.md`; `engine/connectors/zalo_bot/` SDK bridge, distinct from Personal QR |
 | Generated API contracts | `engine` + clients | `engine/contracts/README.md`; export in engine, generate/check validators in each frontend |
 | Agent role catalog | `engine` | `engine/agent_templates/` ≠ `engine/agent_template/` |
 | Tool / sandbox / LLM / web search | `engine` | `engine/app/services/` nested AGENTS; Tavily proxy is `tavily/`; bundled skills live in the sibling guest image project (not a function-calling tool) |

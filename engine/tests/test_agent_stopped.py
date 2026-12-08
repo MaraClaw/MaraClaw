@@ -67,6 +67,7 @@ async def test_stop_publishes_after_commit_and_before_unlock(docker, monkeypatch
     [payload] = events_of(runtime)
     stopped_at = datetime.fromisoformat(payload.pop("stopped_at"))
     assert payload == {"version": 1, "event": "AgentStopped", "agent_id": str(agent.id), "container_id": "old"}
+    assert stopped_at.tzinfo is not None
     assert stopped_at.utcoffset() == timedelta(0)
     assert before <= stopped_at <= after
     assert runtime.committed.status == "stopped"

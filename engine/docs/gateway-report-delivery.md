@@ -47,8 +47,8 @@ caps nothing once it reaches the 20 slots of a process. It is read at claim time
   `channels/types.py`. That table and `configured_outbound` both come from `im_provider_key`, the one test of
   whether a channel can take a report and which `OutboundProvider` carries it, over every registered channel name
   and alias (`teams`, `ms_teams`, `msteams` and `microsoft_teams` are the one provider `microsoft_teams`; `zalo`
-  and `zalo_personal` are `zalo_personal`), so the claim and the delivery cannot disagree about an alias. Nothing is
-  stored on the intent, so there is no schema change.
+  and `zalo_personal` are `zalo_personal`; `zalo-bot` and `zalo_bot` are `zalo_bot`), so the claim and the
+  delivery cannot disagree about an alias. A pending plan with the old Bot provider name also remains readable.
 - **The channel is read as Python reads it.** The statement trims the characters `str.strip()` removes
   and normalizes the ASCII channel keys without relying on the database's locale. Tabs, no-break and ideographic
   spaces, mixed case and the Kelvin sign resolve to the same provider at claim and delivery time.

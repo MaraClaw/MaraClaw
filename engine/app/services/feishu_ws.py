@@ -6,11 +6,12 @@ import asyncio
 import json
 import random
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, suppress
+from collections.abc import Awaitable, Callable
 from typing import Protocol, TypeIs
-from unittest.mock import patch
 from weakref import WeakValueDictionary
+
+from websockets.asyncio.client import ClientConnection
+from websockets.protocol import State
 
 from app.core.domain.channels import ChannelType
 from app.core.json_types import JsonObject, json_as_str_or, json_loads_object
@@ -82,10 +83,6 @@ def _is_event_builder(value: object) -> TypeIs[_EventHandlerBuilder]:
     return callable(getattr(value, "register_p2_customized_event", None)) and callable(getattr(value, "build", None))
 
 
-def _is_awaitable(value: object) -> TypeIs[Awaitable[object]]:
-    return hasattr(value, "__await__")
-
-
 def _construct_ws_client(client_cls: object, *args: object, **kwargs: object) -> object:
     if not callable(client_cls):
         raise TypeError("lark-oapi ws Client is unavailable")
@@ -142,68 +139,6 @@ def _feishu_event_body(data: object) -> JsonObject | None:
         text = text_obj if isinstance(text_obj, str) else str(text_obj)
         return json_loads_object(text)
     return {}
-
-
-_orig_websockets_connect: Callable[..., object] | None = None
-if _HAS_LARK:
-    with suppress(ImportError):
-        import websockets as _websockets
-
-        # Keep a reference to the original connect so we can restore it if needed.
-        _orig_websockets_connect = _websockets.connect
-_PROXY_PATCH_AVAILABLE = _orig_websockets_connect is not None
-
-
-def _make_no_proxy_connect(orig_connect: Callable[..., object]) -> Callable[[], AbstractAsyncContextManager[None]]:
-    """Return a drop-in replacement for websockets.connect that forces proxy=None.
-
-    This is intentionally NOT applied at module import time to avoid polluting
-    the global websockets namespace for other modules in the process.  Instead
-    it is applied as a scoped context manager around lark-oapi's _connect() call.
-    """
-    import contextlib
-
-    class _NoProxyConnect:
-        """Wraps websockets.connect to inject proxy=None, preventing macOS
-        system-proxy interference with long-lived SSE / WebSocket connections."""
-
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            _ = kwargs.setdefault("proxy", None)
-            started: object = orig_connect(*args, **kwargs)
-            if not _is_awaitable(started):
-                raise TypeError("websockets.connect did not return an awaitable")
-            self._coro: Awaitable[object] = started
-            self._ws: object = None
-
-        def __await__(self) -> object:
-            return self._coro.__await__()
-
-        async def __aenter__(self) -> object:
-            self._ws = await self._coro
-            return self._ws
-
-        async def __aexit__(self, *exc: object) -> None:
-            closer = getattr(self._ws, "close", None)
-            if callable(closer):
-                closed: object = closer()
-                if _is_awaitable(closed):
-                    await closed
-
-    @contextlib.asynccontextmanager
-    async def _scoped_no_proxy() -> AsyncGenerator[None]:
-        """Context manager that temporarily replaces websockets.connect for
-        the duration of the lark-oapi connection handshake only."""
-        if not _PROXY_PATCH_AVAILABLE:
-            yield
-            return
-        import websockets
-
-        with patch.object(websockets, "connect", _NoProxyConnect):
-            logger.debug("[Feishu WS] Scoped websockets proxy bypass: active")
-            yield
-            logger.debug("[Feishu WS] Scoped websockets proxy bypass: restored")
-
-    return _scoped_no_proxy
 
 
 if not _HAS_LARK:
@@ -364,21 +299,6 @@ class FeishuWSManager:
             if is_async_callback(callback):
                 setattr(client, name, callbacks.wrap(callback))
 
-        # Build scoped proxy bypass: active only during _connect() to avoid
-        # permanently replacing websockets.connect for the whole process.
-        _no_proxy_ctx = (
-            _make_no_proxy_connect(_orig_websockets_connect)
-            if _PROXY_PATCH_AVAILABLE and _orig_websockets_connect is not None
-            else None
-        )
-
-        async def _connect_once() -> None:
-            if _no_proxy_ctx:
-                async with _no_proxy_ctx():
-                    await client._connect()
-            else:
-                await client._connect()
-
         async def _run_async_client() -> None:
             attempt = 0
             try:
@@ -387,7 +307,8 @@ class FeishuWSManager:
                 while True:
                     logger.info(f"[Feishu WS] Connecting for agent {agent_id}")
                     try:
-                        await _connect_once()
+                        # Lark 1.9.0 already passes proxy=None when supported.
+                        await client._connect()
                         break
                     except Exception as e:
                         delay = _initial_connect_delay(attempt)
@@ -432,7 +353,7 @@ class FeishuWSManager:
                                 "waiting for SDK auto-reconnect..."
                             )
                             _was_disconnected = True
-                    elif bool(getattr(conn, "closed", False)):
+                    elif isinstance(conn, ClientConnection) and conn.state is State.CLOSED:
                         if not _was_disconnected:
                             logger.warning(
                                 f"[Feishu WS] WebSocket closed for agent {agent_id}, waiting for SDK auto-reconnect..."

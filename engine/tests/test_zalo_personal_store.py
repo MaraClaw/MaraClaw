@@ -28,7 +28,7 @@ async def test_creator_api_is_no_store_and_fences_mutations(channel_db):
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[get_current_user] = lambda: f.db.user
-    path = f"/agents/{f.db.agent.id}/zalo-channel/personal"
+    path = f"/agents/{f.db.agent.id}/zalo_personal-channel"
     async with (
         transaction(f.db.first),
         httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://qa") as client,

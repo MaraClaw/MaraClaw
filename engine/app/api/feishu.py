@@ -80,6 +80,8 @@ async def configure_channel(
     agent, _access = await check_agent_access(current_user, agent_id)
     if not is_agent_creator(current_user, agent):
         raise HTTPException(status_code=403, detail="Only creator can configure channel")
+    if data.channel_type is ChannelType.ZALO_BOT:
+        raise HTTPException(status_code=422, detail="Use the Zalo Bot configuration endpoint")
 
     extra_config = data.extra_config or {}
     if extra_config.get("connection_mode", "webhook") != "websocket" and not (data.verification_token or "").strip():

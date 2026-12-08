@@ -22,7 +22,7 @@ from app.services.channels.outbound_plan import build_plan, split_chunks
 def test_zalo_prefers_readable_boundaries_without_changing_content(expected: tuple[str, ...]) -> None:
     text = "".join(expected)
 
-    chunks = split_chunks(text, OutboundProvider.ZALO)
+    chunks = split_chunks(text, OutboundProvider.ZALO_PERSONAL)
 
     assert chunks == expected
     assert "".join(chunks) == text
@@ -40,7 +40,7 @@ def test_zalo_prefers_readable_boundaries_without_changing_content(expected: tup
     ],
 )
 def test_zalo_preserves_feasible_whitespace_without_blank_chunks(text: str) -> None:
-    chunks = split_chunks(text, OutboundProvider.ZALO)
+    chunks = split_chunks(text, OutboundProvider.ZALO_PERSONAL)
 
     assert "".join(chunks) == text
     assert all(chunk.strip() and len(chunk) <= 2000 for chunk in chunks)
@@ -59,7 +59,7 @@ def test_zalo_preserves_feasible_whitespace_without_blank_chunks(text: str) -> N
 )
 def test_zalo_rejects_content_that_cannot_form_lossless_nonblank_chunks(text: str) -> None:
     with pytest.raises(ValueError):
-        split_chunks(text, OutboundProvider.ZALO)
+        split_chunks(text, OutboundProvider.ZALO_PERSONAL)
 
 
 @pytest.mark.parametrize(
@@ -77,7 +77,7 @@ def test_other_providers_keep_hard_cuts_despite_readable_boundaries(provider: Ou
 def test_zalo_plan_keeps_stable_chunk_keys_and_frozen_persisted_text() -> None:
     delivery_id = UUID("00000000-0000-0000-0000-000000000001")
     target = OutboundTarget(
-        provider=OutboundProvider.ZALO,
+        provider=OutboundProvider.ZALO_PERSONAL,
         mode="personal_qr",
         config_id=UUID("00000000-0000-0000-0000-000000000002"),
         account=("account", "epoch", "generation"),

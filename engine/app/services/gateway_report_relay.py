@@ -152,6 +152,9 @@ async def _im_destination(claim: GatewayReportDeliveryRecord, message: GatewayMe
         raise InvalidReportDestinationError("IM session no longer has a usable reply channel")
     if provider != claim.provider_key:
         raise InvalidReportDestinationError("IM provider changed after the claim")
+    # A private reply session can be re-attributed after a sender links to a different member.
+    if provider is OutboundProvider.ZALO_BOT and message.sender_user_id != session.user_id:
+        raise _IdentityError("destination_relationship_changed")
     return session
 
 
@@ -211,7 +214,7 @@ async def _deliver_im(claim: GatewayReportDeliveryRecord, clock: Callable[[], da
             pass
         else:
             prepared = await preflight_outbound(await configured_outbound(agent, session))
-            if claim.im_plan is None and prepared.target.provider == OutboundProvider.ZALO:
+            if claim.im_plan is None and prepared.target.provider == OutboundProvider.ZALO_PERSONAL:
                 from app.services.channels.channel_media import ChannelMediaError, snapshot_reply_media
                 from app.services.openclaw_transcript import ReplyMediaError
                 from app.services.storage_runtime.base import StorageReadLimitExceededError
@@ -243,7 +246,7 @@ async def _deliver_im(claim: GatewayReportDeliveryRecord, clock: Callable[[], da
         outbound = replace(prepared.snapshot, target=prepared.target)
         plan = (
             await gateway_report_delivery_dao.stored_plan(claim)
-            if outbound.target.provider == OutboundProvider.ZALO
+            if outbound.target.provider == OutboundProvider.ZALO_PERSONAL
             else claim.im_plan
         )
         if plan is None:

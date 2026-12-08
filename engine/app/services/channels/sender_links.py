@@ -7,14 +7,14 @@ import re
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Final, Literal
 from uuid import UUID
 
 from fastapi import HTTPException
 
 from app.config import get_settings
 from app.core.acl_locks import lock_tenants, lock_user
-from app.core.domain.channels import ChannelType
+from app.core.domain.channels import ChannelType, channel_identity_namespace
 from app.core.permissions import compute_agent_access_level
 from app.core.row_memo import clear_entity_memo
 from app.core.security import load_user_principal
@@ -29,11 +29,15 @@ from app.records.channel_config import ChannelConfigRecord
 from app.records.user import UserRecord
 from app.schemas.channel_links import ChannelLinkCodeResponse, ChannelLinkStatus, LinkChannel
 from app.services.channel_user_service import ChannelUserResolutionError
+from app.services.channels.zalo_bot import matches_zalo_bot_secret, valid_zalo_bot_id
 
 if TYPE_CHECKING:
     from app.services.channels.submissions import ChannelEvent
 
 _ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+EXPLICIT_LINK_CHANNELS: Final = frozenset(
+    {ChannelType.TELEGRAM.value, ChannelType.ZALO_PERSONAL.value, ChannelType.ZALO_BOT.value}
+)
 type LinkResult = Literal["linked", "already_linked", "invalid", "conflict", "replayed"]
 
 
@@ -43,7 +47,7 @@ class LinkCommand:
 
 
 def parse_link_command(provider: str, text: str) -> LinkCommand | None:
-    if provider not in {"telegram", "zalo", ChannelType.ZALO.value}:
+    if provider not in EXPLICIT_LINK_CHANNELS:
         return None
     match = re.fullmatch(r"/(?:start|link)(?:\s+(.*))?", text.strip(), re.IGNORECASE | re.DOTALL)
     return LinkCommand(match[1].strip() if match[1] else None) if match else None
@@ -58,8 +62,14 @@ def _numeric(value: str | None) -> bool:
     return value is not None and re.fullmatch(r"[0-9]{1,64}", value) is not None
 
 
+def _valid_link_id(channel_type: ChannelType, value: str | None) -> bool:
+    return valid_zalo_bot_id(value) if channel_type is ChannelType.ZALO_BOT else _numeric(value)
+
+
 def _hash(config: ChannelConfigRecord, code: str) -> str:
-    payload = json.dumps(["channel-link-v1", str(config.id), config.channel_type.value, config.app_id, code])
+    payload = json.dumps(
+        ["channel-link-v1", str(config.id), channel_identity_namespace(config.channel_type), config.app_id, code]
+    )
     return hmac.new(get_settings().JWT_SECRET_KEY.encode(), payload.encode(), hashlib.sha256).hexdigest()
 
 
@@ -67,10 +77,10 @@ def _available(config: ChannelConfigRecord | None) -> bool:
     return bool(
         config is not None
         and config.is_configured
-        and _numeric(config.app_id)
+        and _valid_link_id(config.channel_type, config.app_id)
         and (
-            config.channel_type == ChannelType.TELEGRAM
-            or (config.channel_type == ChannelType.ZALO and config.is_connected)
+            config.channel_type in {ChannelType.TELEGRAM, ChannelType.ZALO_BOT}
+            or (config.channel_type == ChannelType.ZALO_PERSONAL and config.is_connected)
         )
     )
 
@@ -99,14 +109,10 @@ async def _member_config(
     if agent is None:
         raise HTTPException(404, "Agent not found")
     principal = await authorize_member(agent, user.id)
-    found = await channel_config_dao.get_metadata_for_agent(
-        agent_id=agent_id, channel_type=ChannelType.TELEGRAM if channel == "telegram" else ChannelType.ZALO
-    )
+    channel_type = ChannelType(channel)
+    found = await channel_config_dao.get_metadata_for_agent(agent_id=agent_id, channel_type=channel_type)
     config = await lock_channel_source(found.id) if found is not None else None
-    if config is not None and (
-        config.agent_id != agent_id
-        or config.channel_type != (ChannelType.TELEGRAM if channel == "telegram" else ChannelType.ZALO)
-    ):
+    if config is not None and (config.agent_id != agent_id or config.channel_type != channel_type):
         raise HTTPException(409, "Channel configuration changed")
     return agent, principal, config
 
@@ -173,7 +179,11 @@ async def is_bound(config_id: UUID, provider_account_id: str, external_user_id: 
 async def resolve_explicit_sender(
     config: ChannelConfigRecord, agent: AgentRecord, provider_account_id: str, external_user_id: str
 ) -> UserRecord:
-    if not _numeric(provider_account_id) or not _numeric(external_user_id) or config.app_id != provider_account_id:
+    if (
+        config.app_id != provider_account_id
+        or not _valid_link_id(config.channel_type, provider_account_id)
+        or not _valid_link_id(config.channel_type, external_user_id)
+    ):
         raise ChannelUserResolutionError("Channel sender is unavailable")
     binding = await channel_sender_link_dao.binding(config.id, provider_account_id, external_user_id=external_user_id)
     if binding is None or binding.tenant_id != agent.tenant_id:
@@ -182,11 +192,7 @@ async def resolve_explicit_sender(
 
 
 async def authorize_link_source(event: ChannelEvent) -> tuple[ChannelConfigRecord, AgentRecord]:
-    if (
-        event.provider not in {"telegram", "zalo", ChannelType.ZALO.value}
-        or event.is_group
-        or event.personal_source is not None
-    ):
+    if event.provider not in EXPLICIT_LINK_CHANNELS or event.is_group or event.personal_source is not None:
         raise HTTPException(403, "Invalid sender link source")
     clear_entity_memo()
     agent = await agent_dao.get(event.agent_id)
@@ -198,25 +204,30 @@ async def authorize_link_source(event: ChannelEvent) -> tuple[ChannelConfigRecor
         from app.services.channels.zalo_personal_source import authorize_zalo_source
 
         if (
-            event.provider not in {"zalo", ChannelType.ZALO.value}
+            event.provider != ChannelType.ZALO_PERSONAL
             or event.zalo_source.config_id != event.config_id
             or event.zalo_source.account_id != event.provider_account_id
         ):
             raise HTTPException(403, "Invalid Zalo source")
         await authorize_zalo_source(event.zalo_source, event.agent_id)
-    elif event.provider in {"zalo", ChannelType.ZALO.value}:
+    elif event.provider == ChannelType.ZALO_PERSONAL:
         raise HTTPException(403, "Zalo source is required")
     config = await lock_channel_source(event.config_id)
     if (
         config is None
         or not _available(config)
         or config.agent_id != event.agent_id
-        or config.channel_type != (ChannelType.TELEGRAM if event.provider == "telegram" else ChannelType.ZALO)
+        or config.channel_type != event.provider
         or config.app_id != event.provider_account_id
-        or not _numeric(event.sender_id)
+        or not _valid_link_id(config.channel_type, event.sender_id)
         or event.stream_source is not None
     ):
         raise HTTPException(403, "Channel configuration is unavailable")
+    if config.channel_type is ChannelType.ZALO_BOT and (
+        event.provider_webhook_secret is None
+        or not matches_zalo_bot_secret(config.verification_token, event.provider_webhook_secret.get_secret_value())
+    ):
+        raise HTTPException(403, "Zalo Bot webhook authorization changed")
     clear_entity_memo()
     agent = await agent_dao.get(event.agent_id)
     if agent is None or agent.tenant_id is None:
@@ -267,7 +278,7 @@ async def consume_link_command(event: ChannelEvent, code: str) -> LinkResult:
             return "already_linked"
         await channel_sender_link_dao.bind(
             config_id=config.id,
-            provider="telegram" if event.provider == "telegram" else "zalo",
+            provider=config.channel_type.value,
             account_id=config.app_id,
             external_user_id=event.sender_id,
             user_id=issued.user_id,

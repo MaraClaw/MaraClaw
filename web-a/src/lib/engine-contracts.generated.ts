@@ -329,9 +329,9 @@ export type ChangePasswordRequest = z.infer<typeof ChangePasswordRequestSchema>;
 export const ChangePasswordResponseSchema = z.looseObject({ ["access_token"]: z.string().optional(), ["must_change_password"]: z.boolean(), ["ok"]: z.boolean() });
 export type ChangePasswordResponse = z.infer<typeof ChangePasswordResponseSchema>;
 
-export const ChannelTypeValues = ["feishu","wecom","wechat","whatsapp","dingtalk","slack","discord","atlassian","microsoft_teams","google_chat","telegram","zalo"] as const;
-export const ChannelType = { FEISHU: "feishu", WECOM: "wecom", WECHAT: "wechat", WHATSAPP: "whatsapp", DINGTALK: "dingtalk", SLACK: "slack", DISCORD: "discord", ATLASSIAN: "atlassian", MICROSOFT_TEAMS: "microsoft_teams", GOOGLE_CHAT: "google_chat", TELEGRAM: "telegram", ZALO: "zalo" } as const;
-export const ChannelTypeSchema = z.intersection(z.union([z.literal("feishu"), z.literal("wecom"), z.literal("wechat"), z.literal("whatsapp"), z.literal("dingtalk"), z.literal("slack"), z.literal("discord"), z.literal("atlassian"), z.literal("microsoft_teams"), z.literal("google_chat"), z.literal("telegram"), z.literal("zalo")]), z.string());
+export const ChannelTypeValues = ["feishu","wecom","wechat","whatsapp","dingtalk","slack","discord","atlassian","microsoft_teams","google_chat","telegram","zalo_personal","zalo_bot"] as const;
+export const ChannelType = { FEISHU: "feishu", WECOM: "wecom", WECHAT: "wechat", WHATSAPP: "whatsapp", DINGTALK: "dingtalk", SLACK: "slack", DISCORD: "discord", ATLASSIAN: "atlassian", MICROSOFT_TEAMS: "microsoft_teams", GOOGLE_CHAT: "google_chat", TELEGRAM: "telegram", ZALO_PERSONAL: "zalo_personal", ZALO_BOT: "zalo_bot" } as const;
+export const ChannelTypeSchema = z.intersection(z.union([z.literal("feishu"), z.literal("wecom"), z.literal("wechat"), z.literal("whatsapp"), z.literal("dingtalk"), z.literal("slack"), z.literal("discord"), z.literal("atlassian"), z.literal("microsoft_teams"), z.literal("google_chat"), z.literal("telegram"), z.literal("zalo_personal"), z.literal("zalo_bot")]), z.string());
 export type ChannelType = z.infer<typeof ChannelTypeSchema>;
 
 export const ChannelCatalogEntrySchema = z.looseObject({ ["channel_type"]: ChannelTypeSchema, ["display_name"]: z.string(), ["supports_inbound"]: z.boolean(), ["supports_proactive"]: z.boolean(), ["transport"]: z.string() });
@@ -343,8 +343,8 @@ export type ChannelConfigCreate = z.infer<typeof ChannelConfigCreateSchema>;
 export const ChannelConfigOutSchema = z.looseObject({ ["agent_id"]: z.guid(), ["app_id"]: z.union([z.string(), z.null()]).optional(), ["app_secret"]: z.union([z.string(), z.null()]).optional(), ["channel_type"]: ChannelTypeSchema, ["created_at"]: z.union([z.iso.datetime({ offset: true, local: true }), z.null()]).optional(), ["encrypt_key"]: z.union([z.string(), z.null()]).optional(), ["extra_config"]: z.union([JsonOutputObjectSchema, z.null()]).optional(), ["id"]: z.guid(), ["is_configured"]: z.boolean(), ["is_connected"]: z.boolean(), ["last_tested_at"]: z.union([z.iso.datetime({ offset: true, local: true }), z.null()]).optional(), ["verification_token"]: z.union([z.string(), z.null()]).optional() });
 export type ChannelConfigOut = z.infer<typeof ChannelConfigOutSchema>;
 
-export const LinkChannelValues = ["telegram","zalo"] as const;
-export const LinkChannelSchema = z.intersection(z.union([z.literal("telegram"), z.literal("zalo")]), z.string());
+export const LinkChannelValues = ["telegram","zalo_personal","zalo_bot"] as const;
+export const LinkChannelSchema = z.intersection(z.union([z.literal("telegram"), z.literal("zalo_personal"), z.literal("zalo_bot")]), z.string());
 export type LinkChannel = z.infer<typeof LinkChannelSchema>;
 
 export const ChannelLinkCodeResponseSchema = z.strictObject({ ["account_hint"]: z.union([z.string(), z.null()]), ["channel"]: LinkChannelSchema, ["code"]: z.string(), ["deep_link"]: z.union([z.string(), z.null()]), ["expires_at"]: z.iso.datetime({ offset: true, local: true }) });
@@ -1362,6 +1362,15 @@ export type WhatsAppChannelPayload = z.infer<typeof WhatsAppChannelPayloadSchema
 
 export const WorkReportOutSchema = z.looseObject({ ["author_id"]: z.string(), ["author_type"]: z.string(), ["content"]: z.string(), ["created_at"]: z.string(), ["id"]: z.string(), ["period_date"]: z.string(), ["report_type"]: z.string(), ["source"]: z.string() });
 export type WorkReportOut = z.infer<typeof WorkReportOutSchema>;
+
+export const ZaloBotTokenSchema = z.string().regex(new RegExp("^[A-Za-z0-9._:-]{1,256}$", "u"));
+export type ZaloBotToken = z.infer<typeof ZaloBotTokenSchema>;
+
+export const ZaloBotWebhookSecretSchema = z.string().regex(new RegExp("^[A-Za-z0-9_-]{8,256}$", "u"));
+export type ZaloBotWebhookSecret = z.infer<typeof ZaloBotWebhookSecretSchema>;
+
+export const ZaloBotChannelConfigUpdateSchema = z.strictObject({ ["bot_token"]: ZaloBotTokenSchema, ["webhook_secret"]: ZaloBotWebhookSecretSchema });
+export type ZaloBotChannelConfigUpdate = z.infer<typeof ZaloBotChannelConfigUpdateSchema>;
 
 export const ZaloPersonalRelinkSchema = z.strictObject({ ["expected_generation"]: z.guid() });
 export type ZaloPersonalRelink = z.infer<typeof ZaloPersonalRelinkSchema>;

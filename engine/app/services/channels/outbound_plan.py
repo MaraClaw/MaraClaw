@@ -14,7 +14,9 @@ from app.records.channel_config import ChannelConfigRecord
 from app.records.channel_media import StoredFile
 from app.records.chat import ChatSessionRecord
 from app.records.outbound_plan import OutboundChunk, OutboundFileChunk, OutboundPlan, OutboundProvider, OutboundTarget
+from app.schemas.zalo_bot import ZALO_BOT_TEXT_LIMIT
 from app.services.channels.google_chat import _service_account_info, parse_external_conv_id
+from app.services.channels.outbound_errors import ProviderPermanentError
 from app.services.channels.types import im_provider_key
 from app.services.wechat_channel import WECHAT_ILINK_BASE_URL
 
@@ -29,7 +31,8 @@ _LIMITS: dict[OutboundProvider, int] = {
     OutboundProvider.WECHAT: 2000,
     OutboundProvider.DISCORD: 2000,
     OutboundProvider.TELEGRAM: 4096,
-    OutboundProvider.ZALO: 2000,
+    OutboundProvider.ZALO_PERSONAL: 2000,
+    OutboundProvider.ZALO_BOT: ZALO_BOT_TEXT_LIMIT,
 }
 
 
@@ -44,13 +47,15 @@ async def configured_outbound(agent: AgentRecord, session: ChatSessionRecord) ->
     provider = im_provider_key(session.source_channel)
     if provider is None:
         raise ValueError("IM provider is unavailable")
-    channel_type = ChannelType.ZALO if provider == OutboundProvider.ZALO else ChannelType(provider)
+    channel_type = ChannelType(provider)
     config = await channel_config_dao.get_configured_for_agent(agent.id, channel_type=channel_type)
     if config is None and provider == OutboundProvider.FEISHU and agent.tenant_id is not None:
         config = await channel_config_dao.get_for_tenant_channel(tenant_id=agent.tenant_id, channel_type=channel_type)
     external = (session.external_conv_id or "").strip()
     if config is None:
-        if provider == OutboundProvider.ZALO or (
+        if provider is OutboundProvider.ZALO_BOT:
+            raise ProviderPermanentError(provider, "configuration_removed")
+        if provider == OutboundProvider.ZALO_PERSONAL or (
             provider == OutboundProvider.WHATSAPP and external.startswith("whatsapp_personal:")
         ):
             from app.services.channels.whatsapp_personal_journal import PersonalSendTerminalError
@@ -87,7 +92,7 @@ async def configured_outbound(agent: AgentRecord, session: ChatSessionRecord) ->
     destination, thread, recipient_type, endpoint, enterprise_agent_id = external, None, "", "", ""
     account: tuple[str, ...] = (config.app_id or "",)
     match provider:
-        case OutboundProvider.ZALO:
+        case OutboundProvider.ZALO_PERSONAL:
             from app.dao.zalo_personal_dao import get_personal as get_zalo_personal
             from app.records.zalo_personal import ZaloRoute
             from app.services.channels.whatsapp_personal_journal import (
@@ -133,6 +138,10 @@ async def configured_outbound(agent: AgentRecord, session: ChatSessionRecord) ->
             if re.fullmatch(r"telegram_[1-9][0-9]*", external) is None:
                 raise ValueError("Telegram private destination is invalid")
             destination = external.removeprefix("telegram_")
+        case OutboundProvider.ZALO_BOT:
+            from app.services.channels.zalo_bot import private_reply_destination
+
+            destination = await private_reply_destination(agent, config, session)
         case OutboundProvider.SLACK | OutboundProvider.DISCORD:
             token = (config.app_secret or "").strip()
             if not token:
@@ -241,7 +250,7 @@ def split_chunks(content: str, provider: OutboundProvider) -> tuple[str, ...]:
     if not content.strip():
         raise ValueError("Cannot plan empty IM content")
     limit = _LIMITS[provider]
-    if provider == OutboundProvider.ZALO:
+    if provider in {OutboundProvider.ZALO_PERSONAL, OutboundProvider.ZALO_BOT}:
         return _split_zalo_chunks(content, limit)
     chunks: list[str] = []
     start, size = 0, 0

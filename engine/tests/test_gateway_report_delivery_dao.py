@@ -309,6 +309,8 @@ async def test_claim_ships_the_provider_each_channel_name_is_planned_for(raw: _F
         "gchat": "google_chat",
         "zalo": "zalo_personal",
         "zalo_personal": "zalo_personal",
+        "zalo-bot": "zalo_bot",
+        "zalo_bot": "zalo_bot",
     }
 
 

@@ -54,7 +54,8 @@ async def preflight_outbound(outbound: ConfiguredOutbound) -> OutboundPreflight:
             | OutboundProvider.WHATSAPP
             | OutboundProvider.WECHAT
             | OutboundProvider.TELEGRAM
-            | OutboundProvider.ZALO
+            | OutboundProvider.ZALO_PERSONAL
+            | OutboundProvider.ZALO_BOT
         ):
             pass
         case _:

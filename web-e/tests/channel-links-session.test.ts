@@ -5,8 +5,8 @@ import type { ChannelLinkCode, ChannelLinkStatus } from '../src/lib/channel-link
 import { createChannelLinkSession } from '../src/lib/channel-links-session.ts'
 import { signal } from './socket-fixture.ts'
 
-const initial: ChannelLinkStatus = { channel: 'zalo', available: true, linked: false, linked_at: null, external_hint: null }
-const code: ChannelLinkCode = { channel: 'zalo', code: 'ABCDE-12345', expires_at: '2030-01-01T00:10:00Z', deep_link: null, account_hint: 'Synthetic agent' }
+const initial: ChannelLinkStatus = { channel: 'zalo_personal', available: true, linked: false, linked_at: null, external_hint: null }
+const code: ChannelLinkCode = { channel: 'zalo_personal', code: 'ABCDE-12345', expires_at: '2030-01-01T00:10:00Z', deep_link: null, account_hint: 'Synthetic agent' }
 
 function harness(t: TestContext) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2030-01-01T00:00:00Z') })

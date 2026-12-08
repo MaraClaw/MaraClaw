@@ -160,8 +160,8 @@ async def typing_db(
         "UPDATE gateway_report_deliveries SET delivered_at=now()",
         "UPDATE gateway_report_deliveries SET terminal_at=now(),terminal_reason='payload_rejected'",
         "UPDATE gateway_report_deliveries SET destination_kind='agent'",
-        "UPDATE chat_sessions SET is_group=TRUE WHERE source_channel='zalo'",
-        "UPDATE chat_sessions SET external_conv_id=external_conv_id || ':group' WHERE source_channel='zalo'",
+        "UPDATE chat_sessions SET is_group=TRUE WHERE source_channel='zalo_personal'",
+        "UPDATE chat_sessions SET external_conv_id=external_conv_id || ':group' WHERE source_channel='zalo_personal'",
         "DELETE FROM channel_sender_bindings",
         "UPDATE agents SET status='stopped'",
         "UPDATE tenants SET is_active=FALSE",
@@ -204,7 +204,7 @@ async def test_real_stale_route_fences_never_pulse(
     stale = route.model_copy(update={field: "999" if field == "account_id" else uuid4()})
     async with transaction(f.db.first):
         await f.db.first.execute(
-            "UPDATE chat_sessions SET external_conv_id=%(route)s WHERE source_channel='zalo'",
+            "UPDATE chat_sessions SET external_conv_id=%(route)s WHERE source_channel='zalo_personal'",
             {"route": stale.external_id()},
         )
         assert await typing.TypingPump().due(owned) == []
@@ -235,7 +235,7 @@ async def test_real_valid_peers_not_starved_by_unbound_or_stale_destinations(
                 await f.db.first.execute(
                     "INSERT INTO channel_sender_bindings"
                     "(config_id,provider,provider_account_id,external_user_id,user_id,tenant_id) "
-                    "VALUES(%(config)s,'zalo',%(account)s,%(peer)s,%(member)s,%(tenant)s)",
+                    "VALUES(%(config)s,'zalo_personal',%(account)s,%(peer)s,%(member)s,%(tenant)s)",
                     {
                         "config": owned.config_id,
                         "account": owned.account_id,
@@ -246,7 +246,7 @@ async def test_real_valid_peers_not_starved_by_unbound_or_stale_destinations(
                 )
             await f.db.first.execute(
                 "INSERT INTO chat_sessions(id,agent_id,user_id,title,source_channel,external_conv_id) "
-                "VALUES(%(id)s,%(agent)s,%(member)s,'typing','zalo',%(route)s)",
+                "VALUES(%(id)s,%(agent)s,%(member)s,'typing','zalo_personal',%(route)s)",
                 {"id": session, "agent": owned.agent_id, "member": member, "route": route.external_id()},
             )
             await f.db.first.execute(

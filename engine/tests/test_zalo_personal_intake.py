@@ -101,7 +101,7 @@ async def test_real_member_link_code_consumes_without_llm_work(channel_db):
     async with transaction(f.db.first):
         owned = await connected(f)
         user = await load_user_principal(f.sender_id, fresh=True)
-        code = await sender_links.issue_link_code(owned.agent_id, "zalo", user)
+        code = await sender_links.issue_link_code(owned.agent_id, "zalo_personal", user)
         await intake(owned, message_for().model_copy(update={"text": "/link " + code.code}))
         assert await sender_links.is_bound(owned.config_id, "123456789", "987654321")
         assert await f.db.first.fetchval("SELECT purpose FROM zalo_personal_sends") == "link_notice"

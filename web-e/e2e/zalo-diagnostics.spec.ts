@@ -43,7 +43,7 @@ for (const width of [390, 1440]) for (const theme of ['light', 'dark'] as const)
         await expect(value('Heartbeat failures')).toHaveText('0')
         await expect(value('Last problem')).toHaveCount(0)
         await expect(card.getByRole('img')).toHaveCount(0)
-        expect(fixture.requests.filter((request) => request.startsWith('POST /zalo'))).toEqual(['POST /zalo-channel/personal/start'])
+        expect(fixture.requests.filter((request) => request.startsWith('POST /zalo'))).toEqual(['POST /zalo_personal-channel/start'])
       }
     })
   }
@@ -70,7 +70,7 @@ test('Zalo diagnostics and resume stay creator-only while member linking remains
   await expect(card.getByRole('button', { name: 'Issue link code', exact: true })).toBeEnabled()
   await expect(card.locator('dl')).toHaveCount(0)
   await expect(card.getByRole('button', { name: 'Reconnect Zalo account', exact: true })).toHaveCount(0)
-  expect(fixture.requests.some((request) => request.includes('/zalo-channel/'))).toBe(false)
+  expect(fixture.requests.some((request) => request.includes('/zalo_personal-channel'))).toBe(false)
 })
 
 test('Zalo explicit relink replaces the saved login through its own endpoint', async ({ page }) => {
@@ -79,14 +79,14 @@ test('Zalo explicit relink replaces the saved login through its own endpoint', a
   const card = page.getByRole('region', { name: 'Zalo personal connection', exact: true })
   await card.getByRole('button', { name: 'Relink Zalo account', exact: true }).click()
   await expect(card.getByRole('img', { name: 'Zalo pairing QR', exact: true })).toBeVisible()
-  expect(fixture.requests.filter((request) => request.startsWith('POST /zalo'))).toEqual(['POST /zalo-channel/personal/relink'])
+  expect(fixture.requests.filter((request) => request.startsWith('POST /zalo'))).toEqual(['POST /zalo_personal-channel/relink'])
 })
 
 test('a late Zalo resume response cannot enter the replacement owner view', async ({ page }) => {
   await prepareLinkedChannels(page, { status: diagnosticCases.exhausted })
   const requested = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
-  await page.route(`**${channelApiRoot}/zalo-channel/personal/start`, async (route) => {
+  await page.route(`**${channelApiRoot}/zalo_personal-channel/start`, async (route) => {
     expect(route.request().headers().authorization).toBe(`Bearer ${originalToken}`)
     expect(route.request().postDataJSON()).toEqual({ expected_generation: generation })
     requested.resolve()

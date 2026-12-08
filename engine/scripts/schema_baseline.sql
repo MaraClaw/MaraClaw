@@ -50,9 +50,8 @@ DO $$ BEGIN CREATE TYPE agent_status_enum AS ENUM ('creating', 'running', 'idle'
 DO $$ BEGIN CREATE TYPE activity_action_enum AS ENUM ('chat_reply', 'tool_call', 'feishu_msg_sent', 'agent_msg_sent', 'web_msg_sent', 'task_created', 'task_updated', 'file_written', 'error', 'schedule_run', 'heartbeat', 'clawbook_post'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE TYPE permission_scope_enum AS ENUM ('company', 'department', 'user'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE TYPE approval_status_enum AS ENUM ('pending', 'approved', 'rejected'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-DO $$ BEGIN CREATE TYPE channel_type_enum AS ENUM ('feishu', 'wecom', 'wechat', 'whatsapp', 'dingtalk', 'slack', 'discord', 'atlassian', 'microsoft_teams', 'google_chat', 'telegram', 'zalo'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE channel_type_enum AS ENUM ('feishu', 'wecom', 'wechat', 'whatsapp', 'dingtalk', 'slack', 'discord', 'atlassian', 'microsoft_teams', 'google_chat', 'telegram', 'zalo_personal', 'zalo_bot'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 ALTER TYPE channel_type_enum ADD VALUE IF NOT EXISTS 'telegram';
-ALTER TYPE channel_type_enum ADD VALUE IF NOT EXISTS 'zalo';
 DO $$ BEGIN CREATE TYPE chat_role_enum AS ENUM ('user', 'assistant', 'system', 'tool_call'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE TYPE task_type_enum AS ENUM ('todo', 'supervision'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE TYPE task_status_enum AS ENUM ('pending', 'doing', 'done'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
@@ -1880,12 +1879,12 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_per
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_zalo_personal_sent_message ON zalo_personal_sends(account_id,message_id)
     WHERE message_id IS NOT NULL$ddl$);
 
--- Explicit member sender linking (Telegram and Zalo). Fresh schema only.
+-- Explicit member sender linking. Provider and identity checks are installed together below.
 CREATE TABLE IF NOT EXISTS channel_sender_bindings (
     config_id UUID NOT NULL REFERENCES channel_configs(id) ON DELETE CASCADE,
-    provider TEXT NOT NULL CHECK (provider IN ('telegram', 'zalo')),
-    provider_account_id VARCHAR(64) NOT NULL CHECK (provider_account_id ~ '^[0-9]{1,64}$'),
-    external_user_id VARCHAR(64) NOT NULL CHECK (external_user_id ~ '^[0-9]{1,64}$'),
+    provider TEXT NOT NULL,
+    provider_account_id VARCHAR(64) NOT NULL,
+    external_user_id VARCHAR(64) NOT NULL,
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     linked_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -1896,8 +1895,8 @@ CREATE TABLE IF NOT EXISTS channel_sender_bindings (
 CREATE TABLE IF NOT EXISTS channel_link_codes (
     code_hash TEXT PRIMARY KEY CHECK (code_hash ~ '^[0-9a-f]{64}$'),
     config_id UUID NOT NULL REFERENCES channel_configs(id) ON DELETE CASCADE,
-    provider TEXT NOT NULL CHECK (provider IN ('telegram', 'zalo')),
-    provider_account_id VARCHAR(64) NOT NULL CHECK (provider_account_id ~ '^[0-9]{1,64}$'),
+    provider TEXT NOT NULL,
+    provider_account_id VARCHAR(64) NOT NULL,
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     expires_at TIMESTAMPTZ NOT NULL,
@@ -1906,6 +1905,41 @@ CREATE TABLE IF NOT EXISTS channel_link_codes (
 );
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_channel_link_codes_open_member
     ON channel_link_codes(config_id, provider_account_id, user_id) WHERE consumed_at IS NULL$ddl$);
+
+DO $$
+DECLARE
+    relation REGCLASS;
+    name TEXT;
+    old_check RECORD;
+    id_pattern CONSTANT TEXT := $rule$CASE WHEN provider = 'zalo_bot' THEN '^[A-Za-z0-9._-]{1,64}$' ELSE '^[0-9]{1,64}$' END$rule$;
+BEGIN
+    FOREACH relation IN ARRAY ARRAY['channel_sender_bindings'::regclass, 'channel_link_codes'::regclass] LOOP
+        SELECT relname || '_provider_identity_check' INTO name FROM pg_class WHERE oid = relation;
+        IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = relation AND conname = name) THEN
+            CONTINUE;
+        END IF;
+        -- Match the complete historical expressions, including the pre-Bot numeric-only checks.
+        FOR old_check IN
+            SELECT conname FROM pg_constraint WHERE conrelid = relation AND contype = 'c'
+            AND regexp_replace(pg_get_constraintdef(oid), '\s+', ' ', 'g') IN (
+                $old$CHECK ((provider = ANY (ARRAY['telegram'::text, 'zalo'::text])))$old$,
+                $old$CHECK ((provider = ANY (ARRAY['telegram'::text, 'zalo'::text, 'zalo-bot'::text])))$old$,
+                $old$CHECK (((provider_account_id)::text ~ '^[0-9]{1,64}$'::text))$old$,
+                $old$CHECK (((external_user_id)::text ~ '^[0-9]{1,64}$'::text))$old$,
+                $old$CHECK (((provider_account_id)::text ~ CASE WHEN (provider = 'zalo-bot'::text) THEN '^[A-Za-z0-9._-]{1,64}$'::text ELSE '^[0-9]{1,64}$'::text END))$old$,
+                $old$CHECK (((external_user_id)::text ~ CASE WHEN (provider = 'zalo-bot'::text) THEN '^[A-Za-z0-9._-]{1,64}$'::text ELSE '^[0-9]{1,64}$'::text END))$old$
+            )
+        LOOP
+            EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', relation, old_check.conname);
+        END LOOP;
+        EXECUTE format($ddl$UPDATE %s SET provider = CASE provider WHEN 'zalo' THEN 'zalo_personal' ELSE 'zalo_bot' END
+            WHERE provider IN ('zalo', 'zalo-bot')$ddl$, relation);
+        EXECUTE format($ddl$ALTER TABLE %s ADD CONSTRAINT %I CHECK (
+            provider IN ('telegram', 'zalo_personal', 'zalo_bot') AND provider_account_id ~ (%s)%s
+        )$ddl$, relation, name, id_pattern, CASE WHEN relation = 'channel_sender_bindings'::regclass
+            THEN format(' AND external_user_id ~ (%s)', id_pattern) ELSE '' END);
+    END LOOP;
+END $$;
 
 CREATE TABLE IF NOT EXISTS channel_event_receipts (
     config_id UUID NOT NULL REFERENCES channel_configs (id) ON DELETE CASCADE,
@@ -3254,5 +3288,36 @@ LEFT JOIN (notifications cn JOIN users cu ON cu.id=cn.user_id AND cu.role='org_a
     ON cn.id=f.decision_notice_id AND cn.ref_id=c.invoice_id AND cu.tenant_id=c.tenant_id
        AND cn.archived_at IS NULL AND cn.type='organization_renewal_rejected';
 $clock$;
+
+-- Rename existing enum values in place: the configured Bot account index follows the value's OID.
+-- A database predating Bot must add its label in a committed transaction before enabling it.
+DO $$
+DECLARE
+    personal_legacy BOOLEAN := pg_input_is_valid('zalo', 'channel_type_enum');
+    bot_legacy BOOLEAN := pg_input_is_valid('zalo-bot', 'channel_type_enum');
+BEGIN
+    IF personal_legacy THEN
+        ALTER TYPE channel_type_enum RENAME VALUE 'zalo' TO 'zalo_personal';
+    ELSIF NOT pg_input_is_valid('zalo_personal', 'channel_type_enum') THEN
+        ALTER TYPE channel_type_enum ADD VALUE 'zalo_personal';
+    END IF;
+    IF bot_legacy THEN
+        ALTER TYPE channel_type_enum RENAME VALUE 'zalo-bot' TO 'zalo_bot';
+    END IF;
+    IF pg_input_is_valid('zalo_bot', 'channel_type_enum') THEN
+        PERFORM pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_channel_configs_zalo_bot_account
+            ON channel_configs (app_id) WHERE channel_type = 'zalo_bot' AND is_configured$ddl$);
+    END IF;
+    IF personal_legacy OR bot_legacy THEN
+        -- Only web sessions may have OpenClaw reply bindings. Don't silently revoke an unexpected binding.
+        IF EXISTS (SELECT 1 FROM chat_sessions s JOIN openclaw_reply_bindings b ON b.session_id = s.id
+                   WHERE s.source_channel IN ('zalo', 'zalo-bot')) THEN
+            RAISE EXCEPTION 'A Zalo session has an unexpected OpenClaw reply binding' USING ERRCODE = '23514';
+        END IF;
+        UPDATE chat_sessions
+        SET source_channel = CASE source_channel WHEN 'zalo' THEN 'zalo_personal' ELSE 'zalo_bot' END
+        WHERE source_channel IN ('zalo', 'zalo-bot');
+    END IF;
+END $$;
 
 COMMIT;

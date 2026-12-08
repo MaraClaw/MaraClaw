@@ -56,7 +56,7 @@ async def test_creator_status_redacts_storage_and_only_creator_can_read(channel_
             },
         )
         await handle_frame(owned, Heartbeat(type="heartbeat", id="failed", token="test", ok=False))
-        response = await client.get(f"/agents/{owned.agent_id}/zalo-channel/personal")
+        response = await client.get(f"/agents/{owned.agent_id}/zalo_personal-channel")
         assert response.status_code == 200
         assert response.headers["cache-control"] == "no-store, private"
         public = response.json()
@@ -77,7 +77,7 @@ async def test_creator_status_redacts_storage_and_only_creator_can_read(channel_
         )
         assert unrelated == {"keep": True}
         app.dependency_overrides[get_current_user] = lambda: replace(f.db.user, id=f.sender_id)
-        assert (await client.get(f"/agents/{owned.agent_id}/zalo-channel/personal")).status_code == 403
+        assert (await client.get(f"/agents/{owned.agent_id}/zalo_personal-channel")).status_code == 403
     app.dependency_overrides.clear()
 
 

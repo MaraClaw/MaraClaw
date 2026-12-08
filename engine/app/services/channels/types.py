@@ -28,7 +28,8 @@ class ChannelKind:
 
 # Aliases map alternate / legacy names onto the stored channel_type.
 _ALIASES: Final[dict[str, str]] = {
-    "zalo_personal": "zalo",
+    "zalo": ChannelType.ZALO_PERSONAL.value,
+    "zalo-bot": ChannelType.ZALO_BOT.value,
     "teams": "microsoft_teams",
     "ms_teams": "microsoft_teams",
     "msteams": "microsoft_teams",
@@ -56,7 +57,10 @@ CHANNEL_TYPES: Final[dict[str, ChannelKind]] = {
     "microsoft_teams": ChannelKind(ChannelType.MICROSOFT_TEAMS, "teams", "MS Teams", "webhook"),
     "google_chat": ChannelKind(ChannelType.GOOGLE_CHAT, "google_chat", "Google Chat", "webhook"),
     "telegram": ChannelKind(ChannelType.TELEGRAM, "telegram", "Telegram Bot", "webhook", supports_proactive=False),
-    "zalo": ChannelKind(ChannelType.ZALO, "zalo_personal", "Zalo Personal", "gateway", supports_proactive=False),
+    "zalo_personal": ChannelKind(
+        ChannelType.ZALO_PERSONAL, "zalo_personal", "Zalo Personal", "gateway", supports_proactive=False
+    ),
+    "zalo_bot": ChannelKind(ChannelType.ZALO_BOT, "zalo_bot", "Zalo Bot", "webhook", supports_proactive=False),
     "atlassian": ChannelKind(
         ChannelType.ATLASSIAN,
         "atlassian",
@@ -108,7 +112,7 @@ def im_provider_key(value: str | None) -> OutboundProvider | None:
     kind = CHANNEL_TYPES.get(normalize_channel_type(value) or "")
     if kind is None or not kind.supports_inbound:
         return None
-    return OutboundProvider.ZALO if kind.channel_type is ChannelType.ZALO else OutboundProvider(kind.channel_type)
+    return OutboundProvider(kind.channel_type)
 
 
 # Every stored channel name and alias a report can reach a provider through, with the key delivery resolves it to.

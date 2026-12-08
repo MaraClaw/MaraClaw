@@ -9,11 +9,15 @@ import inspect
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from functools import wraps
+from functools import partial, wraps
+from importlib import import_module
 from random import random as system_random
+from types import ModuleType
 from typing import Final, cast
-from unittest.mock import patch
 from weakref import WeakValueDictionary
+
+import websockets
+from websockets.asyncio.client import connect
 
 from app.core.domain.channels import ChannelType
 from app.core.json_types import JsonObject, is_json_value
@@ -33,10 +37,11 @@ from app.services.channels.stream_source import (
 )
 from app.services.im_sdk_types import is_object_dict
 
-_wecom_sdk_proxy_disabled = False
 CONNECT_RETRY_BASE_SECONDS: Final = 5.0
 CONNECT_RETRY_CAP_SECONDS: Final = 120.0
 _random_source: Callable[[], float] = system_random
+_WECOM_WEBSOCKETS: Final = ModuleType("wecom_aibot_sdk.ws.websockets")
+vars(_WECOM_WEBSOCKETS).update(connect=partial(connect, proxy=None), __getattr__=partial(getattr, websockets))
 
 # SDK WsFrame is too narrow for tests/mocks; keep these names for call sites.
 type _WeComFrame = object
@@ -55,25 +60,10 @@ def _json_object(value: object) -> JsonObject:
 
 
 def _disable_wecom_sdk_proxy() -> None:
-    """Force the WeCom SDK websocket path to bypass system proxies."""
-    global _wecom_sdk_proxy_disabled
-
-    import wecom_aibot_sdk.ws as sdk_ws
-
-    if _wecom_sdk_proxy_disabled:
-        return
-
-    original_connect = sdk_ws.websockets.connect
-
-    def without_proxy[**P, R](original: Callable[P, R]) -> Callable[P, R]:
-        def connect_no_proxy(*args: P.args, **kwargs: P.kwargs) -> R:
-            _ = cast("dict[str, object]", kwargs).setdefault("proxy", None)
-            return original(*args, **kwargs)
-
-        return connect_no_proxy
-
-    _ = patch.object(sdk_ws.websockets, "connect", without_proxy(original_connect)).start()
-    _wecom_sdk_proxy_disabled = True
+    """Bypass system proxies only for the WeCom SDK's connections."""
+    sdk_ws = import_module("wecom_aibot_sdk.ws")
+    # Rebind the SDK's import, leaving the shared websockets module untouched.
+    vars(sdk_ws)["websockets"] = _WECOM_WEBSOCKETS
 
 
 async def _await_maybe(value: object) -> object:

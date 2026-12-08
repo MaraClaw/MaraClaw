@@ -5,6 +5,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from app.config import get_settings
+from app.core.domain.channels import ChannelType, channel_identity_namespace
 from app.dao.zalo_personal_auth_dao import PURPOSE, write_auth
 from app.dao.zalo_personal_dao import fail, fenced
 from app.dao.zalo_personal_runtime_dao import interrupted, observe
@@ -40,11 +41,12 @@ async def handle_frame(
                 return
             async with connection_ctx() as db:
                 receipt_query = (
-                    "SELECT TRUE FROM channel_event_receipts WHERE config_id=%(config)s AND provider='zalo' "
+                    "SELECT TRUE FROM channel_event_receipts WHERE config_id=%(config)s AND provider=%(provider)s "
                     "AND event_key=%(event)s"
                 )
                 receipt_key = {
                     "config": connection.config_id,
+                    "provider": channel_identity_namespace(ChannelType.ZALO_PERSONAL),
                     "event": f"personal:{connection.auth_epoch}:{frame.message_id}",
                 }
                 existed = await db.fetchval(receipt_query, receipt_key)
@@ -134,7 +136,7 @@ async def handle_frame(
                 )
                 changed = await db.fetchval(
                     "UPDATE channel_configs SET app_id=%(account)s,is_connected=TRUE,updated_at=now() "
-                    "WHERE id=%(id)s AND agent_id=%(agent)s AND channel_type='zalo' RETURNING TRUE",
+                    "WHERE id=%(id)s AND agent_id=%(agent)s AND channel_type='zalo_personal' RETURNING TRUE",
                     {"id": current.config_id, "agent": current.agent_id, "account": current.account_id},
                 )
                 if not changed:

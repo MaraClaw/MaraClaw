@@ -43,7 +43,9 @@ def at(monkeypatch: pytest.MonkeyPatch, instant: datetime) -> None:
         @classmethod
         @override
         def now(cls, tz: tzinfo | None = None) -> Self:
-            return cls.fromtimestamp(instant.timestamp(), tz)
+            frozen = cls.fromtimestamp(instant.timestamp(), tz)
+            assert isinstance(frozen, cls)
+            return frozen
 
     for module in (organization_admissions, organization_billing_evidence, organization_billing_settlement):
         monkeypatch.setattr(module, "datetime", Clock)

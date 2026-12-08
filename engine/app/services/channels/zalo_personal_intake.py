@@ -6,6 +6,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import anyio
 
+from app.core.domain.channels import ChannelType
 from app.dao import agent_dao, channel_event_media_dao
 from app.dao.zalo_personal_dao import fenced
 from app.db.session import connection_ctx, get_connection
@@ -62,7 +63,7 @@ async def intake(
         event = ChannelEvent(
             config_id=current.config_id,
             agent_id=current.agent_id,
-            provider="zalo",
+            provider=ChannelType.ZALO_PERSONAL.value,
             event_key=f"personal:{current.auth_epoch}:{frame.message_id}",
             sender_id=frame.sender_id,
             conversation_id=route.external_id(),
@@ -74,7 +75,7 @@ async def intake(
             provider_timestamp_source="zalo_message",
             zalo_source=source,
         )
-        command = sender_links.parse_link_command("zalo", frame.text)
+        command = sender_links.parse_link_command(event.provider, frame.text)
         if command is not None:
             result = await sender_links.consume_link_command(event, command.code or "")
             match result:

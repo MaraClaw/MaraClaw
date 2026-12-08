@@ -1,4 +1,4 @@
-# Zalo personal subprocess bridge
+# Zalo Personal subprocess bridge
 
 Node 26 ESM bridge pinned to `zca-js` **2.4.0**, upstream commit
 `602ff32d8b1f352631aa99f53a9fa206d896c3e1`. This uses personal Zalo QR login, not an OA API.
@@ -6,12 +6,13 @@ One subprocess owns one account and one live listener. Python owns durable crede
 the exclusive account lease, sender authorization, inbox deduplication and retry policy.
 
 ```sh
+cd engine/connectors/zalo_personal
 npm ci --ignore-scripts
 npm test
 npm start
 ```
 
-Invoke `node engine/connectors/zalo/dist/src/bridge.js` after building, with dedicated
+From the repository root, invoke `node engine/connectors/zalo_personal/dist/src/bridge.js` after building, with dedicated
 stdin/stdout pipes. The main thread owns framing, authentication, lease enforcement and
 worker termination. Only the worker imports the SDK. Worker stdout/stderr are captured
 and discarded, including unexpected SDK console output and errors. Neither QR images

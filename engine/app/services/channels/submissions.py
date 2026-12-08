@@ -5,7 +5,7 @@ import json
 import math
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Literal, override
 from uuid import UUID, uuid4
@@ -14,6 +14,7 @@ import anyio
 from fastapi import HTTPException
 
 from app.config import get_settings
+from app.core.domain.channels import ChannelType, channel_identity_namespace
 from app.core.events import get_cache_redis
 from app.core.json_types import JsonObject
 from app.core.logging import logger
@@ -52,6 +53,8 @@ from app.services.quota_guard import charge_conversation_quota
 from app.services.shared_chat import ensure_canonical_session
 
 if TYPE_CHECKING:
+    from pydantic import SecretStr
+
     from app.records.zalo_personal import ZaloSource
 
 
@@ -78,6 +81,7 @@ class ChannelEvent:
     zalo_source: ZaloSource | None = None
     attachments: tuple[ChatAttachment, ...] = ()
     media: tuple[StoredFile, ...] = ()
+    provider_webhook_secret: SecretStr | None = field(default=None, repr=False)
 
     def fingerprint(self) -> str:
         payload: list[str | bool | tuple[str, ...] | None] = [
@@ -135,12 +139,17 @@ class AcceptedChannelEvent:
 
 
 async def _authorize(event: ChannelEvent) -> tuple[AgentRecord, UserRecord]:
-    clear_entity_memo()
-    if event.zalo_source is not None and normalize_channel_type(event.provider) != normalize_channel_type("zalo"):
-        raise HTTPException(403, "Invalid Zalo source")
-    if event.provider in {"telegram", "zalo", "zalo_personal"}:
-        from app.services.channels.sender_links import authorize_link_source, resolve_explicit_sender
+    from app.services.channels.sender_links import (
+        EXPLICIT_LINK_CHANNELS,
+        authorize_link_source,
+        resolve_explicit_sender,
+    )
 
+    clear_entity_memo()
+    provider = normalize_channel_type(event.provider)
+    if event.zalo_source is not None and provider != ChannelType.ZALO_PERSONAL:
+        raise HTTPException(403, "Invalid Zalo source")
+    if provider is not None and provider in EXPLICIT_LINK_CHANNELS:
         config, agent = await authorize_link_source(event)
         if event.provider_account_id is None:
             raise HTTPException(403, "Provider account is required")
@@ -161,7 +170,7 @@ async def _authorize(event: ChannelEvent) -> tuple[AgentRecord, UserRecord]:
         config is None
         or not config.is_configured
         or config.agent_id != event.agent_id
-        or normalize_channel_type(config.channel_type) != normalize_channel_type(event.provider)
+        or normalize_channel_type(config.channel_type) != provider
         or (event.provider == "whatsapp" and (config.extra_config or {}).get("mode") == "personal_qr")
     ):
         raise HTTPException(403, "Channel configuration is unavailable")
@@ -190,7 +199,7 @@ async def _authorize(event: ChannelEvent) -> tuple[AgentRecord, UserRecord]:
 
 
 def _receipt_provider(event: ChannelEvent) -> str:
-    return "zalo" if event.zalo_source is not None else event.provider
+    return channel_identity_namespace(event.provider)
 
 
 def _receipt(event: ChannelEvent, agent: AgentRecord) -> ChannelEventReceiptRecord:

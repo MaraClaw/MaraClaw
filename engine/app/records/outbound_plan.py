@@ -1,7 +1,7 @@
 """Versioned, credential-free provider payloads persisted before the first send."""
 
 from enum import StrEnum
-from typing import Literal, Self, final
+from typing import Literal, Self, final, override
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -22,7 +22,14 @@ class OutboundProvider(StrEnum):
     WECHAT = "wechat"
     DISCORD = "discord"
     TELEGRAM = "telegram"
-    ZALO = "zalo_personal"
+    ZALO_PERSONAL = "zalo_personal"
+    ZALO_BOT = "zalo_bot"
+
+    @classmethod
+    @override
+    def _missing_(cls, value: object) -> OutboundProvider | None:
+        # Plans checkpointed under the old Bot identifier remain deliverable.
+        return cls.ZALO_BOT if value == "zalo-bot" else None
 
 
 @final
@@ -68,7 +75,9 @@ class OutboundPlan(BaseModel):
     @model_validator(mode="after")
     def file_version(self) -> Self:
         if any(isinstance(chunk, OutboundFileChunk) for chunk in self.chunks) and (
-            self.version != 2 or self.target.provider != OutboundProvider.ZALO or self.target.mode != "personal_qr"
+            self.version != 2
+            or self.target.provider != OutboundProvider.ZALO_PERSONAL
+            or self.target.mode != "personal_qr"
         ):
             raise ValueError("File chunks require a version 2 personal Zalo plan")
         return self

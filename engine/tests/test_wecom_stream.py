@@ -7,8 +7,12 @@ from typing import override
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
+import websockets
+from websockets.asyncio.server import ServerConnection, serve
+from websockets.exceptions import InvalidProxyStatus
+from wecom_aibot_sdk import WSClient, WSClientOptions, ws as sdk_ws
 
-from app.core.json_types import JsonObject
+from app.core.json_types import JsonObject, json_loads_object
 from app.services import wecom_stream
 from app.services.channel_user_service import ChannelUserResolutionError
 from app.services.channels import submissions, wecom_media
@@ -176,6 +180,43 @@ class RecordingLogger:
 
 async def wait_forever() -> None:
     await asyncio.Event().wait()
+
+
+async def test_wecom_connects_directly_without_disabling_other_clients_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    subscriptions: asyncio.Queue[JsonObject] = asyncio.Queue(maxsize=1)
+
+    async def endpoint(connection: ServerConnection) -> None:
+        async for frame in connection:
+            subscriptions.put_nowait(json_loads_object(frame))
+
+    async def reject_proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            _ = await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    proxy = await asyncio.start_server(reject_proxy, "127.0.0.1", 0)
+    async with proxy, serve(endpoint, "127.0.0.1", 0) as server, asyncio.timeout(5):
+        assert proxy.sockets
+        monkeypatch.setenv("ws_proxy", f"http://127.0.0.1:{proxy.sockets[0].getsockname()[1]}")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        monkeypatch.setattr(sdk_ws, "websockets", sdk_ws.websockets)
+        wecom_stream._disable_wecom_sdk_proxy()
+
+        url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        client = WSClient(WSClientOptions(bot_id="bot", secret="secret", ws_url=url))
+        try:
+            await client.connect_async()
+            assert (await subscriptions.get())["cmd"] == "aibot_subscribe"
+            with pytest.raises(InvalidProxyStatus):
+                async with websockets.connect(url):
+                    pass
+        finally:
+            await client.disconnect()
 
 
 @pytest.mark.asyncio

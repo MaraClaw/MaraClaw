@@ -65,13 +65,13 @@ async def _feishu_send(
 async def send_chunk(
     outbound: ConfiguredOutbound, chunk: OutboundChunk | OutboundFileChunk, *, clock: Callable[[], datetime] = utcnow
 ) -> str | None:
-    """Send one chunk; return the native message id for WhatsApp and Telegram acknowledgments."""
+    """Send one chunk; return the native message id when the transport exposes one."""
     target, config = outbound.target, outbound.config
     if isinstance(chunk, OutboundFileChunk):
         from app.services.channels.whatsapp_personal_journal import PersonalSendTerminalError
         from app.services.channels.zalo_personal_media_journal import enqueue_media
 
-        if target.provider != OutboundProvider.ZALO or target.mode != "personal_qr":
+        if target.provider != OutboundProvider.ZALO_PERSONAL or target.mode != "personal_qr":
             raise PersonalSendTerminalError("media_provider_forbidden")
         await enqueue_media(target.destination, chunk)
         return None
@@ -82,7 +82,7 @@ async def send_chunk(
                 from app.services.channels.whatsapp_personal_journal import enqueue
 
                 await enqueue(target, chunk)
-            case OutboundProvider.ZALO:
+            case OutboundProvider.ZALO_PERSONAL:
                 from app.services.channels.zalo_personal_journal import enqueue as enqueue_zalo
 
                 await enqueue_zalo(target.destination, chunk)
@@ -96,6 +96,7 @@ async def send_chunk(
                 | OutboundProvider.WECHAT
                 | OutboundProvider.DISCORD
                 | OutboundProvider.TELEGRAM
+                | OutboundProvider.ZALO_BOT
             ):
                 from app.services.channels.whatsapp_personal_journal import PersonalSendTerminalError
 
@@ -108,7 +109,7 @@ async def send_chunk(
     client = outbound_client()
     provider = target.provider
     match provider:
-        case OutboundProvider.ZALO:
+        case OutboundProvider.ZALO_PERSONAL:
             from app.services.channels.whatsapp_personal_journal import PersonalSendTerminalError
 
             raise PersonalSendTerminalError("personal_cloud_route_forbidden")
@@ -116,6 +117,10 @@ async def send_chunk(
             from app.services.channels.telegram_outbound import send_telegram_text
 
             return await send_telegram_text(config, target.destination, chunk.text)
+        case OutboundProvider.ZALO_BOT:
+            from app.services.channels.zalo_bot_bridge import send_zalo_bot_text
+
+            return await send_zalo_bot_text(config, target.destination, chunk.text)
         case OutboundProvider.SLACK:
             response = await client.post(
                 "https://slack.com/api/chat.postMessage",

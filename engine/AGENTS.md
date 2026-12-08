@@ -34,7 +34,7 @@ FastAPI multi-tenant digital employees: pure psycopg3/Postgres, Redis Pub/Sub, w
 | Templates / scripts | `agent_template/` is the create-if-absent workspace scaffold (`app/services/agent_workspace.py`); `agent_templates/` is the 22-role DB-seeded catalog (`app/services/template_seeder.py`). `app/scripts/` holds bootstrap/one-offs; `scripts/` holds schema/freeze/lint/contract helpers; `docs/` holds operations/refactoring. |
 | API contracts | `contracts/api-contract.json` is the checked offline artifact from `scripts/export_api_contracts.py` (+ `api_contract_registry.py`, `api_contract_document.py`); `scripts/contract_codegen/` (Node) generates the `web-a` / `web-e` Zod validators. Read `contracts/README.md`. |
 | Personal QR WhatsApp bridge | `connectors/whatsapp/`: separate Node 26 package with its own lockfile and `AGENTS.md`. Python parent: `app/services/channels/whatsapp_personal_*.py` (supervisor spawns `dist/src/bridge.js`). Cloud API webhook is `app/api/whatsapp.py`. |
-| Personal QR Zalo bridge | `connectors/zalo/AGENTS.md`: independent Node package and worker-isolated SDK. Python supervisor/control: `app/services/channels/zalo_personal_*.py`, `app/api/zalo_personal.py`; personal accounts are separate from the Official Account API. |
+| Personal QR Zalo bridge | `connectors/zalo_personal/AGENTS.md`: independent Node package and worker-isolated SDK. Python supervisor/control: `app/services/channels/zalo_personal_*.py`, `app/api/zalo_personal.py`; personal accounts are separate from the Official Account API. |
 | Tests | `tests/AGENTS.md`: root-level pytest, no shared `conftest.py`, local fakes/monkeypatch; most API tests call handlers directly, with a separate live-PostgreSQL lifecycle CI job and a Node bridge job. |
 
 ## Engine-Wide Rules
@@ -83,7 +83,7 @@ bash scripts/test.sh                          # whole suite; 90% branch gate on 
 uv run pytest --cov=app --cov-fail-under=0       # optional full-app report, not the scoped gate
 uv run python -m app.scripts.bootstrap_db
 (cd connectors/whatsapp && npm ci && npm test && npm run build)   # Node 26.14.0 bridge
-(cd connectors/zalo && npm ci && npm test)                      # npm test also builds
+(cd connectors/zalo_personal && npm ci && npm test)                      # npm test also builds
 ```
 
 ## Static Typing

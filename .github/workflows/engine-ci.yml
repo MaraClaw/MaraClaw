@@ -56,12 +56,12 @@ jobs:
       - name: Build bridge
         run: npm run build
 
-  zalo-bridge:
+  zalo_personal-bridge:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
       run:
-        working-directory: engine/connectors/zalo
+        working-directory: engine/connectors/zalo_personal
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,10 +70,30 @@ jobs:
         with:
           node-version: "26.14.0"
           cache: npm
-          cache-dependency-path: engine/connectors/zalo/package-lock.json
+          cache-dependency-path: engine/connectors/zalo_personal/package-lock.json
       - name: Install locked bridge dependencies
         run: npm ci
       - name: Test bridge contracts and image metadata
+        run: npm test
+
+  zalo_bot-bridge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: engine/connectors/zalo_bot
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.14.0"
+          cache: npm
+          cache-dependency-path: engine/connectors/zalo_bot/package-lock.json
+      - name: Install locked bridge dependencies
+        run: npm ci --ignore-scripts
+      - name: Test bridge contracts
         run: npm test
 
   image:
@@ -206,8 +226,8 @@ jobs:
         run: |
           npm ci --prefix connectors/whatsapp
           npm run build --prefix connectors/whatsapp
-          npm ci --prefix connectors/zalo
-          npm run build --prefix connectors/zalo
+          npm ci --prefix connectors/zalo_personal
+          npm run build --prefix connectors/zalo_personal
       - name: Test with scoped coverage gate
         id: tests
         if: ${{ !cancelled() && steps.sync.outcome == 'success' }}
@@ -301,8 +321,10 @@ jobs:
         run: |
           npm ci --prefix connectors/whatsapp
           npm run build --prefix connectors/whatsapp
-          npm ci --prefix connectors/zalo
-          npm run build --prefix connectors/zalo
+          npm ci --prefix connectors/zalo_personal
+          npm run build --prefix connectors/zalo_personal
+          npm ci --prefix connectors/zalo_bot --ignore-scripts
+          npm run build --prefix connectors/zalo_bot
       - name: Test full suite with PostgreSQL and Redis
         run: >-
           uv run --no-sync python -m pytest -p scripts.pytest_shard

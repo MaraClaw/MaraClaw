@@ -1,11 +1,11 @@
 [project]
 name = "maraclaw"
-version = "1.1.32"
+version = "1.1.35"
 description = "Backend workspace for the MaraClaw enterprise digital employee platform."
 requires-python = ">=3.14.10"
 dependencies = [
     "fastapi[standard]>=0.165.2",
-    "uvicorn[standard]>=0.55.0",
+    "uvicorn[standard]>=0.56.0",
     "asyncpg>=0.32.0",
     "redis[hiredis]>=8.2.0",
     "pydantic>=2.14.4",
@@ -13,10 +13,10 @@ dependencies = [
     "python-jose[cryptography]>=3.5.0",
     "passlib[bcrypt]>=1.9.6",
     "python-multipart>=0.0.34",
-    "httpx[http2,socks]>=0.28.1",
-    "pywhales>=1.4.2",
-    "websockets>=15.0.1",
-    "aiofiles>=24.1.0,<25.0.0",
+    "httpx[http2,socks]>=0.29.0",
+    "pywhales>=1.4.3",
+    "websockets>=17.4",
+    "aiofiles>=25.1.0",
     "croniter>=7.0.0",
     "pyyaml>=6.0.4",
     "trafilatura>=2.4.0",
@@ -30,7 +30,7 @@ dependencies = [
     "dingtalk-stream>=0.24.3",
     "wecom-aibot-sdk-python>=0.1.7",
     "pycryptodome>=4.7.0",
-    "loguru>=0.7.3",
+    "loguru>=0.8.0",
     "discord.py>=2.7.1",
     "pypinyin>=0.55.0",
     "anyascii>=0.3.3",
@@ -38,7 +38,7 @@ dependencies = [
     "weasyprint>=70.0",
     "markdown>=3.11.4",
     "beautifulsoup4>=4.15.0",
-    "boto3>=1.44.19",
+    "boto3>=1.44.20",
     "s3transfer>=0.19.3",
     "uvloop>=0.23.0",
     "httptools>=0.9.0",
@@ -58,11 +58,11 @@ dependencies = [
     "orjson>=3.13.0",
     "tenacity>=9.2.1",
     "phonenumbers>=9.0.45",
-    "docling>=2.156.0",
-    "doclang>=0.10.1",
-    "docling-core>=2.109.0",
+    "docling>=2.157.0",
+    "doclang>=0.11.0",
+    "docling-core>=2.110.0",
     "docling-parse>=7.28.0",
-    "docling-slim[format-opendocument]>=2.156.0",
+    "docling-slim[format-opendocument]>=2.157.0",
     "torch>=2.15.0",
     "torchvision>=0.29.2",
     "pypdfium2>=5.15.2",
@@ -77,7 +77,7 @@ dev = [
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
-    "ty>=1.2.0",
+    "ty>=1.3.0",
     "basedpyright>=1.40.2",
 ]
 
@@ -287,12 +287,34 @@ exclude_lines = [
 ]
 
 [build-system]
-requires = ["setuptools>=82.0.1", "wheel"]
+requires = ["setuptools>=84.2.1", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [dependency-groups]
 dev = [
-    "pytest-asyncio>=1.4.1",
+    "pytest-asyncio>=1.5.0",
+]
+
+# lark-oapi 1.9.0 declares websockets <16, but its Feishu handshake and event
+# ACK path work with 17.4. Widen only this release's metadata; remove when
+# upstream publishes support for websockets 17.
+[[tool.uv.dependency-metadata]]
+name = "lark-oapi"
+version = "1.9.0"
+requires-python = ">=3.8"
+provides-extra = ["aiohttp", "fastapi", "flask", "test"]
+requires-dist = [
+    "requests>=2.25",
+    "requests-toolbelt>=0.9",
+    "pycryptodome>=3.9",
+    "websockets>=11,<18",
+    "httpx>=0.24,<1.0",
+    "aiohttp>=3.8; extra == 'aiohttp'",
+    "fastapi>=0.100; extra == 'fastapi'",
+    "uvicorn>=0.23; extra == 'fastapi'",
+    "Flask>=2; extra == 'flask'",
+    "pytest>=7; extra == 'test'",
+    "pytest-asyncio>=0.21; extra == 'test'",
 ]
 
 # Linux (the production image) takes CPU-only torch wheels; macOS keeps the PyPI builds.

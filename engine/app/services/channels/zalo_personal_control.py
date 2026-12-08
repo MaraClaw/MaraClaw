@@ -122,9 +122,11 @@ async def start(agent_id: UUID, actor_id: UUID, expected: UUID | None, *, relink
             )
             await reset_runtime(row.config_id)
             return await public_status(await get_personal(agent_id))
-        config = await channel_config_dao.get_for_agent(agent_id=agent_id, channel_type=ChannelType.ZALO)
+        config = await channel_config_dao.get_for_agent(agent_id=agent_id, channel_type=ChannelType.ZALO_PERSONAL)
         if config is None:
-            config = await channel_config_dao.create(obj_in={"agent_id": agent_id, "channel_type": "zalo"})
+            config = await channel_config_dao.create(
+                obj_in={"agent_id": agent_id, "channel_type": ChannelType.ZALO_PERSONAL}
+            )
         if row is not None and row.config_id != config.id:
             await db.execute(
                 "DELETE FROM zalo_personal_connections WHERE config_id=%(id)s AND claim_token IS NULL",
