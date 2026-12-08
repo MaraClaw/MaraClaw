@@ -15,7 +15,7 @@ from app.records.zalo_personal import ZaloConnection
 from app.runtime.tasks import ReconnectBackoff, loop_progress
 from app.services.channels.zalo_personal_child import run_child
 
-_COMMAND = ("node", str(Path(__file__).resolve().parents[3] / "connectors/zalo/dist/src/bridge.js"))
+_COMMAND = ("node", str(Path(__file__).resolve().parents[3] / "connectors/zalo_personal/dist/src/bridge.js"))
 _COOLDOWN_BASE_SECONDS: Final = 30.0
 _COOLDOWN_CAP_SECONDS: Final = 300.0
 _HEALTHY_CHILD_SECONDS: Final = 120.0

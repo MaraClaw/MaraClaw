@@ -10,11 +10,11 @@ RUN npm ci
 COPY connectors/whatsapp/ ./
 RUN npm test && npm run build && npm prune --omit=dev
 
-FROM node:26.14.0-trixie-slim AS zalo
+FROM node:26.14.0-trixie-slim AS zalo_personal
 WORKDIR /bridge
-COPY connectors/zalo/package.json connectors/zalo/package-lock.json ./
+COPY connectors/zalo_personal/package.json connectors/zalo_personal/package-lock.json ./
 RUN npm ci
-COPY connectors/zalo/ ./
+COPY connectors/zalo_personal/ ./
 RUN npm test && npm prune --omit=dev
 
 FROM node:26.14.0-trixie-slim AS zalo-bot
@@ -131,9 +131,9 @@ COPY --chown=maraclaw:maraclaw . .
 COPY --from=whatsapp --chown=maraclaw:maraclaw /bridge/package.json /app/connectors/whatsapp/package.json
 COPY --from=whatsapp --chown=maraclaw:maraclaw /bridge/dist/ /app/connectors/whatsapp/dist/
 COPY --from=whatsapp --chown=maraclaw:maraclaw /bridge/node_modules/ /app/connectors/whatsapp/node_modules/
-COPY --from=zalo --chown=maraclaw:maraclaw /bridge/package.json /app/connectors/zalo/package.json
-COPY --from=zalo --chown=maraclaw:maraclaw /bridge/dist/ /app/connectors/zalo/dist/
-COPY --from=zalo --chown=maraclaw:maraclaw /bridge/node_modules/ /app/connectors/zalo/node_modules/
+COPY --from=zalo_personal --chown=maraclaw:maraclaw /bridge/package.json /app/connectors/zalo_personal/package.json
+COPY --from=zalo_personal --chown=maraclaw:maraclaw /bridge/dist/ /app/connectors/zalo_personal/dist/
+COPY --from=zalo_personal --chown=maraclaw:maraclaw /bridge/node_modules/ /app/connectors/zalo_personal/node_modules/
 COPY --from=zalo-bot --chown=maraclaw:maraclaw /bridge/package.json /app/connectors/zalo-bot/package.json
 COPY --from=zalo-bot --chown=maraclaw:maraclaw /bridge/dist/src/ /app/connectors/zalo-bot/dist/src/
 COPY --from=zalo-bot --chown=maraclaw:maraclaw /bridge/node_modules/ /app/connectors/zalo-bot/node_modules/

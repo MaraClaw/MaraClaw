@@ -50,7 +50,7 @@ def connection() -> ZaloConnection:
 async def test_real_node_media_pipe_demultiplexes_control_and_authorizes_only_after_staging(monkeypatch):
     node = shutil.which("node")
     assert node is not None
-    fixture = Path(__file__).parents[1] / "connectors/zalo/dist/test/media_child.js"
+    fixture = Path(__file__).parents[1] / "connectors/zalo_personal/dist/test/media_child.js"
     assert fixture.is_file(), "Build the Zalo bridge before running its controlled-child tests"
     data = bytes([37]) * (1024 * 1024 + 333)
     child = ZaloChild(connection())

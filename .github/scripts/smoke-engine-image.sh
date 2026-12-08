@@ -46,18 +46,18 @@ exec_in_container() {
     docker exec "$name" "$@"
 }
 
-# --- The Zalo bridge is in the image: built entry point and the production dependencies that load on this platform ---
-log "checking the Zalo bridge in $image"
-docker run --rm --entrypoint test "$image" -f /app/connectors/zalo/dist/src/bridge.js \
-    || fail "/app/connectors/zalo/dist/src/bridge.js is missing from the image"
-docker run --rm --workdir /app/connectors/zalo --entrypoint node "$image" --input-type=module --eval '
+# --- The Zalo Personal bridge is in the image: built entry point and production dependencies ---
+log "checking the Zalo Personal bridge in $image"
+docker run --rm --entrypoint test "$image" -f /app/connectors/zalo_personal/dist/src/bridge.js \
+    || fail "/app/connectors/zalo_personal/dist/src/bridge.js is missing from the image"
+docker run --rm --workdir /app/connectors/zalo_personal --entrypoint node "$image" --input-type=module --eval '
 import { readFileSync } from "node:fs";
 const { dependencies } = JSON.parse(readFileSync("package.json", "utf8"));
 for (const dependency of Object.keys(dependencies)) {
     await import(dependency);
     console.log("zalo dependency loads: " + dependency);
 }
-' || fail "a production dependency of the Zalo bridge does not load in the image"
+' || fail "a production dependency of the Zalo Personal bridge does not load in the image"
 
 log "checking the Zalo Bot bridge in $image"
 zalo_bot_reply="$(printf '{}\n' | docker run --rm -i --network none --workdir /app/connectors/zalo-bot \

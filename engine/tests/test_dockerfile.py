@@ -115,8 +115,8 @@ EXCLUDED_INPUTS: Final = (
 EXCLUDED_BRIDGE_OUTPUTS: Final = (
     "connectors/whatsapp/node_modules",
     "connectors/whatsapp/dist",
-    "connectors/zalo/node_modules",
-    "connectors/zalo/dist",
+    "connectors/zalo_personal/node_modules",
+    "connectors/zalo_personal/dist",
     "connectors/zalo-bot/node_modules",
     "connectors/zalo-bot/dist",
 )
@@ -134,9 +134,9 @@ REQUIRED_INPUTS: Final = (
     "tests/fixtures/documents/supported.docx",
     "tests/fixtures/documents/supported.pdf",
     "docker/openclaw/entrypoint.sh",
-    "connectors/zalo/package.json",
-    "connectors/zalo/package-lock.json",
-    "connectors/zalo/src/bridge.ts",
+    "connectors/zalo_personal/package.json",
+    "connectors/zalo_personal/package-lock.json",
+    "connectors/zalo_personal/src/bridge.ts",
     "connectors/zalo-bot/package.json",
     "connectors/zalo-bot/package-lock.json",
     "connectors/zalo-bot/src/bridge.ts",
