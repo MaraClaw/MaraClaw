@@ -18,10 +18,7 @@ AGENT_SECTION_IDS: Final[tuple[str, ...]] = (
     "channels",
     "people",
     "access",
-    "control",
-    "vault",
     "pages",
-    "browser",
     "settings",
 )
 
@@ -31,10 +28,7 @@ DEFAULT_HIDDEN_AGENT_SECTIONS: Final[tuple[str, ...]] = (
     "channels",
     "people",
     "access",
-    "control",
-    "vault",
     "pages",
-    "browser",
 )
 
 
