@@ -4,8 +4,6 @@ MaraClaw's `zalo_bot` connector uses a **Zalo Bot Platform token** to receive an
 
 ## SDK source and compatibility
 
-MaraClaw builds its [own copy of the MIT-licensed SDK](../connectors/zalo_bot/vendor/zalo-bot-js/UPSTREAM.md) from the complete KaiyoDev `src/` tree. The pinned `main` commit is also the commit named by the [npm 0.2.3 release](https://registry.npmjs.org/zalo-bot-js/0.2.3); the engine no longer installs that package. The connector's runtime has no npm dependencies. The supported wire contract was checked against [Zalo's official API documentation](https://bot.zaloplatforms.com/en/docs/call-api/) on December 8, 2026 without a real bot token.
-
 | Finding | Integration decision |
 | --- | --- |
 | The SDK targets CommonJS. | Compile the vendored source and the connector with the engine's Node toolchain. |
