@@ -23,6 +23,7 @@ class OutboundProvider(StrEnum):
     DISCORD = "discord"
     TELEGRAM = "telegram"
     ZALO = "zalo_personal"
+    ZALO_BOT = "zalo-bot"
 
 
 @final

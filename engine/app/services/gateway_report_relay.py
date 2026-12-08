@@ -152,6 +152,9 @@ async def _im_destination(claim: GatewayReportDeliveryRecord, message: GatewayMe
         raise InvalidReportDestinationError("IM session no longer has a usable reply channel")
     if provider != claim.provider_key:
         raise InvalidReportDestinationError("IM provider changed after the claim")
+    # A private reply session can be re-attributed after a sender links to a different member.
+    if provider is OutboundProvider.ZALO_BOT and message.sender_user_id != session.user_id:
+        raise _IdentityError("destination_relationship_changed")
     return session
 
 

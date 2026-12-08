@@ -65,7 +65,7 @@ async def _feishu_send(
 async def send_chunk(
     outbound: ConfiguredOutbound, chunk: OutboundChunk | OutboundFileChunk, *, clock: Callable[[], datetime] = utcnow
 ) -> str | None:
-    """Send one chunk; return the native message id for WhatsApp and Telegram acknowledgments."""
+    """Send one chunk; return the native message id when the transport exposes one."""
     target, config = outbound.target, outbound.config
     if isinstance(chunk, OutboundFileChunk):
         from app.services.channels.whatsapp_personal_journal import PersonalSendTerminalError
@@ -96,6 +96,7 @@ async def send_chunk(
                 | OutboundProvider.WECHAT
                 | OutboundProvider.DISCORD
                 | OutboundProvider.TELEGRAM
+                | OutboundProvider.ZALO_BOT
             ):
                 from app.services.channels.whatsapp_personal_journal import PersonalSendTerminalError
 
@@ -116,6 +117,10 @@ async def send_chunk(
             from app.services.channels.telegram_outbound import send_telegram_text
 
             return await send_telegram_text(config, target.destination, chunk.text)
+        case OutboundProvider.ZALO_BOT:
+            from app.services.channels.zalo_bot_bridge import send_zalo_bot_text
+
+            return await send_zalo_bot_text(config, target.destination, chunk.text)
         case OutboundProvider.SLACK:
             response = await client.post(
                 "https://slack.com/api/chat.postMessage",

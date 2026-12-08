@@ -8,11 +8,19 @@ from datetime import UTC, datetime, timedelta
 from typing import Final, Self
 from uuid import UUID
 
+from fastapi import HTTPException
 from pydantic import SecretStr
 
 from app.core.domain.channels import ChannelType
+from app.core.permissions import compute_agent_access_level
+from app.core.security import load_user_principal
+from app.dao.channel_sender_link_dao import channel_sender_link_dao
+from app.records.agent import AgentRecord
 from app.records.channel_config import ChannelConfigRecord
+from app.records.chat import ChatSessionRecord
+from app.records.outbound_plan import OutboundProvider
 from app.schemas.zalo_bot import ZALO_BOT_ID_PATTERN, ZaloBotTextMessage
+from app.services.channels.outbound_errors import ProviderPermanentError
 from app.services.channels.submissions import ChannelEvent
 
 _ROUTE = re.compile(
@@ -79,3 +87,29 @@ def zalo_bot_event(config: ChannelConfigRecord, message: ZaloBotTextMessage, sec
         provider_timestamp=_EPOCH + timedelta(milliseconds=message.date) if message.date is not None else None,
         provider_webhook_secret=secret,
     )
+
+
+async def private_reply_destination(agent: AgentRecord, config: ChannelConfigRecord, session: ChatSessionRecord) -> str:
+    """Recheck the Bot account and membership immediately before planning or sending."""
+    provider = OutboundProvider.ZALO_BOT
+    try:
+        route = ZaloBotRoute.parse(session.external_conv_id or "")
+    except ZaloBotRouteError:
+        raise ProviderPermanentError(provider, "invalid_private_route") from None
+    if session.is_group or route.config_id != config.id or route.account_id != config.app_id:
+        raise ProviderPermanentError(provider, "private_route_revoked")
+    binding = await channel_sender_link_dao.binding(config.id, route.account_id, external_user_id=route.sender_id)
+    if binding is None or binding.user_id != session.user_id or binding.tenant_id != agent.tenant_id:
+        raise ProviderPermanentError(provider, "sender_binding_revoked")
+    try:
+        principal = await load_user_principal(binding.user_id, fresh=True)
+    except HTTPException as error:
+        if error.status_code not in {401, 403}:
+            raise
+        raise ProviderPermanentError(provider, "sender_access_revoked") from None
+    if principal.tenant_id != agent.tenant_id or await compute_agent_access_level(principal, agent) not in {
+        "manage",
+        "use",
+    }:
+        raise ProviderPermanentError(provider, "sender_access_revoked")
+    return route.chat_id
