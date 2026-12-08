@@ -57,6 +57,7 @@ CHANNEL_TYPES: Final[dict[str, ChannelKind]] = {
     "google_chat": ChannelKind(ChannelType.GOOGLE_CHAT, "google_chat", "Google Chat", "webhook"),
     "telegram": ChannelKind(ChannelType.TELEGRAM, "telegram", "Telegram Bot", "webhook", supports_proactive=False),
     "zalo": ChannelKind(ChannelType.ZALO, "zalo_personal", "Zalo Personal", "gateway", supports_proactive=False),
+    "zalo-bot": ChannelKind(ChannelType.ZALO_BOT, "zalo-bot", "Zalo Bot", "webhook", supports_proactive=False),
     "atlassian": ChannelKind(
         ChannelType.ATLASSIAN,
         "atlassian",

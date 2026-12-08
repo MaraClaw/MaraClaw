@@ -108,6 +108,7 @@ AUDITED_HTTP_MODULES = frozenset(
         "slack",
         "teams",
         "telegram",
+        "zalo_bot",
         "zalo_personal",
         "discord_bot",
         "google_chat",

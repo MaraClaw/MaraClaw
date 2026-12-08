@@ -1363,6 +1363,15 @@ export type WhatsAppChannelPayload = z.infer<typeof WhatsAppChannelPayloadSchema
 export const WorkReportOutSchema = z.looseObject({ ["author_id"]: z.string(), ["author_type"]: z.string(), ["content"]: z.string(), ["created_at"]: z.string(), ["id"]: z.string(), ["period_date"]: z.string(), ["report_type"]: z.string(), ["source"]: z.string() });
 export type WorkReportOut = z.infer<typeof WorkReportOutSchema>;
 
+export const ZaloBotTokenSchema = z.string().regex(new RegExp("^[A-Za-z0-9._:-]{1,256}$", "u"));
+export type ZaloBotToken = z.infer<typeof ZaloBotTokenSchema>;
+
+export const ZaloBotWebhookSecretSchema = z.string().regex(new RegExp("^[A-Za-z0-9_-]{8,256}$", "u"));
+export type ZaloBotWebhookSecret = z.infer<typeof ZaloBotWebhookSecretSchema>;
+
+export const ZaloBotChannelConfigUpdateSchema = z.strictObject({ ["bot_token"]: ZaloBotTokenSchema, ["webhook_secret"]: ZaloBotWebhookSecretSchema });
+export type ZaloBotChannelConfigUpdate = z.infer<typeof ZaloBotChannelConfigUpdateSchema>;
+
 export const ZaloPersonalRelinkSchema = z.strictObject({ ["expected_generation"]: z.guid() });
 export type ZaloPersonalRelink = z.infer<typeof ZaloPersonalRelinkSchema>;
 
