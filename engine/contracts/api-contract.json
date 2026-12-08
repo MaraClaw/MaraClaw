@@ -4984,8 +4984,8 @@
           "microsoft_teams",
           "google_chat",
           "telegram",
-          "zalo",
-          "zalo-bot"
+          "zalo_personal",
+          "zalo_bot"
         ],
         "title": "ChannelType",
         "type": "string",
@@ -5001,7 +5001,7 @@
           "MICROSOFT_TEAMS",
           "GOOGLE_CHAT",
           "TELEGRAM",
-          "ZALO",
+          "ZALO_PERSONAL",
           "ZALO_BOT"
         ]
       },
@@ -10663,8 +10663,8 @@
       "LinkChannel": {
         "enum": [
           "telegram",
-          "zalo",
-          "zalo-bot"
+          "zalo_personal",
+          "zalo_bot"
         ],
         "type": "string"
       },
@@ -26074,8 +26074,8 @@
             "schema": {
               "enum": [
                 "telegram",
-                "zalo",
-                "zalo-bot"
+                "zalo_personal",
+                "zalo_bot"
               ],
               "title": "Channel",
               "type": "string"
@@ -26127,8 +26127,8 @@
             "schema": {
               "enum": [
                 "telegram",
-                "zalo",
-                "zalo-bot"
+                "zalo_personal",
+                "zalo_bot"
               ],
               "title": "Channel",
               "type": "string"
@@ -26189,8 +26189,8 @@
             "schema": {
               "enum": [
                 "telegram",
-                "zalo",
-                "zalo-bot"
+                "zalo_personal",
+                "zalo_bot"
               ],
               "title": "Channel",
               "type": "string"
@@ -33843,9 +33843,9 @@
         ]
       }
     },
-    "/api/agents/{agent_id}/zalo-bot-channel": {
+    "/api/agents/{agent_id}/zalo_bot-channel": {
       "delete": {
-        "operationId": "delete_2f6170692f6167656e74732f7b6167656e745f69647d2f7a616c6f2d626f742d6368616e6e656c",
+        "operationId": "delete_2f6170692f6167656e74732f7b6167656e745f69647d2f7a616c6f5f626f742d6368616e6e656c",
         "parameters": [
           {
             "in": "path",
@@ -33880,11 +33880,11 @@
         ],
         "summary": "Delete Zalo Bot Channel",
         "tags": [
-          "zalo-bot"
+          "zalo_bot"
         ]
       },
       "get": {
-        "operationId": "get_2f6170692f6167656e74732f7b6167656e745f69647d2f7a616c6f2d626f742d6368616e6e656c",
+        "operationId": "get_2f6170692f6167656e74732f7b6167656e745f69647d2f7a616c6f5f626f742d6368616e6e656c",
         "parameters": [
           {
             "in": "path",
@@ -33926,11 +33926,11 @@
         ],
         "summary": "Get Zalo Bot Channel",
         "tags": [
-          "zalo-bot"
+          "zalo_bot"
         ]
       },
       "post": {
-        "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f7a616c6f2d626f742d6368616e6e656c",
+        "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f7a616c6f5f626f742d6368616e6e656c",
         "parameters": [
           {
             "in": "path",
@@ -33982,13 +33982,13 @@
         ],
         "summary": "Configure Zalo Bot Channel",
         "tags": [
-          "zalo-bot"
+          "zalo_bot"
         ]
       }
     },
-    "/api/agents/{agent_id}/zalo-bot-channel/webhook-url": {
+    "/api/agents/{agent_id}/zalo_bot-channel/webhook-url": {
       "get": {
-        "operationId": "get_2f6170692f6167656e74732f7b6167656e745f69647d2f7a616c6f2d626f742d6368616e6e656c2f776562686f6f6b2d75726c",
+        "operationId": "get_2f6170692f6167656e74732f7b6167656e745f69647d2f7a616c6f5f626f742d6368616e6e656c2f776562686f6f6b2d75726c",
         "parameters": [
           {
             "in": "path",
@@ -34028,13 +34028,13 @@
         ],
         "summary": "Get Zalo Bot Webhook Url",
         "tags": [
-          "zalo-bot"
+          "zalo_bot"
         ]
       }
     },
-    "/api/agents/{agent_id}/zalo-channel/personal": {
+    "/api/agents/{agent_id}/zalo_personal-channel": {
       "delete": {
-        "operationId": "delete_2f6170692f6167656e74732f7b6167656e745f69647d2f7a616c6f2d6368616e6e656c2f706572736f6e616c",
+        "operationId": "delete_2f6170692f6167656e74732f7b6167656e745f69647d2f7a616c6f5f706572736f6e616c2d6368616e6e656c",
         "parameters": [
           {
             "in": "path",
@@ -34086,11 +34086,11 @@
         ],
         "summary": "Disconnect Personal",
         "tags": [
-          "zalo"
+          "zalo_personal"
         ]
       },
       "get": {
-        "operationId": "get_2f6170692f6167656e74732f7b6167656e745f69647d2f7a616c6f2d6368616e6e656c2f706572736f6e616c",
+        "operationId": "get_2f6170692f6167656e74732f7b6167656e745f69647d2f7a616c6f5f706572736f6e616c2d6368616e6e656c",
         "parameters": [
           {
             "in": "path",
@@ -34132,13 +34132,13 @@
         ],
         "summary": "Get Personal",
         "tags": [
-          "zalo"
+          "zalo_personal"
         ]
       }
     },
-    "/api/agents/{agent_id}/zalo-channel/personal/relink": {
+    "/api/agents/{agent_id}/zalo_personal-channel/relink": {
       "post": {
-        "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f7a616c6f2d6368616e6e656c2f706572736f6e616c2f72656c696e6b",
+        "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f7a616c6f5f706572736f6e616c2d6368616e6e656c2f72656c696e6b",
         "parameters": [
           {
             "in": "path",
@@ -34190,13 +34190,13 @@
         ],
         "summary": "Relink Personal",
         "tags": [
-          "zalo"
+          "zalo_personal"
         ]
       }
     },
-    "/api/agents/{agent_id}/zalo-channel/personal/start": {
+    "/api/agents/{agent_id}/zalo_personal-channel/start": {
       "post": {
-        "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f7a616c6f2d6368616e6e656c2f706572736f6e616c2f7374617274",
+        "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f7a616c6f5f706572736f6e616c2d6368616e6e656c2f7374617274",
         "parameters": [
           {
             "in": "path",
@@ -34248,7 +34248,7 @@
         ],
         "summary": "Start Personal",
         "tags": [
-          "zalo"
+          "zalo_personal"
         ]
       }
     },
@@ -36295,9 +36295,9 @@
         ]
       }
     },
-    "/api/channel/zalo-bot/{config_id}/bot-{account_id}/webhook": {
+    "/api/channel/zalo_bot/{config_id}/bot-{account_id}/webhook": {
       "post": {
-        "operationId": "post_2f6170692f6368616e6e656c2f7a616c6f2d626f742f7b636f6e6669675f69647d2f626f742d7b6163636f756e745f69647d2f776562686f6f6b",
+        "operationId": "post_2f6170692f6368616e6e656c2f7a616c6f5f626f742f7b636f6e6669675f69647d2f626f742d7b6163636f756e745f69647d2f776562686f6f6b",
         "parameters": [
           {
             "in": "path",
@@ -36341,7 +36341,7 @@
         },
         "summary": "Zalo Bot Event Webhook",
         "tags": [
-          "zalo-bot"
+          "zalo_bot"
         ]
       }
     },

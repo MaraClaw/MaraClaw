@@ -71,7 +71,7 @@ async def send_chunk(
         from app.services.channels.whatsapp_personal_journal import PersonalSendTerminalError
         from app.services.channels.zalo_personal_media_journal import enqueue_media
 
-        if target.provider != OutboundProvider.ZALO or target.mode != "personal_qr":
+        if target.provider != OutboundProvider.ZALO_PERSONAL or target.mode != "personal_qr":
             raise PersonalSendTerminalError("media_provider_forbidden")
         await enqueue_media(target.destination, chunk)
         return None
@@ -82,7 +82,7 @@ async def send_chunk(
                 from app.services.channels.whatsapp_personal_journal import enqueue
 
                 await enqueue(target, chunk)
-            case OutboundProvider.ZALO:
+            case OutboundProvider.ZALO_PERSONAL:
                 from app.services.channels.zalo_personal_journal import enqueue as enqueue_zalo
 
                 await enqueue_zalo(target.destination, chunk)
@@ -109,7 +109,7 @@ async def send_chunk(
     client = outbound_client()
     provider = target.provider
     match provider:
-        case OutboundProvider.ZALO:
+        case OutboundProvider.ZALO_PERSONAL:
             from app.services.channels.whatsapp_personal_journal import PersonalSendTerminalError
 
             raise PersonalSendTerminalError("personal_cloud_route_forbidden")

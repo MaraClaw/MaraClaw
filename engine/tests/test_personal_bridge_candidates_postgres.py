@@ -90,7 +90,7 @@ BRIDGES = [
             "%(state)s, %(desired)s, %(claim)s, %(lease)s, %(created)s, %(updated)s)",
             "SELECT config_id FROM zalo_personal_connections "
             "WHERE desired AND claim_token IS NULL AND state IN ('pending','reconnecting')",
-            "zalo",
+            "zalo_personal",
             "zalo_runtime",
             True,
             zalo_personal_dao.candidates,
@@ -100,7 +100,7 @@ BRIDGES = [
             "SELECT TRUE FROM zalo_personal_connections WHERE config_id=%(id)s FOR UPDATE",
             "UPDATE zalo_personal_connections SET lease_until=now()-interval '1 second' WHERE config_id=%(id)s",
         ),
-        id="zalo",
+        id="zalo_personal",
     ),
 ]
 
@@ -284,7 +284,11 @@ async def test_claim_rechecks_the_retry_gate_after_a_connection_was_listed_as_du
 
 
 def fleet_ceiling(monkeypatch: pytest.MonkeyPatch, bridge: Bridge, ceiling: int) -> None:
-    monkeypatch.setattr(get_settings(), f"{bridge.channel.upper()}_PERSONAL_MAX_RUNNING_CHILDREN", ceiling)
+    setting = {
+        "whatsapp": "WHATSAPP_PERSONAL_MAX_RUNNING_CHILDREN",
+        "zalo_personal": "ZALO_PERSONAL_MAX_RUNNING_CHILDREN",
+    }[bridge.channel]
+    monkeypatch.setattr(get_settings(), setting, ceiling)
 
 
 async def unclaimed(bridge: Bridge) -> set[UUID]:

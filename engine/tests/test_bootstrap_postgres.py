@@ -135,7 +135,7 @@ async def test_existing_channel_enum_accepts_new_integrations_without_replacing_
         await schema_db.fetchone("SELECT %(channel)s::channel_type_enum", {"channel": "telegram"})
 
     await bootstrap_db.main()
-    for channel in ("telegram", "zalo"):
+    for channel in ("telegram", "zalo_personal"):
         row = await schema_db.fetchone("SELECT %(channel)s::channel_type_enum::text AS channel", {"channel": channel})
         assert row == {"channel": channel}
     company = await insert_tenant(schema_db)
@@ -734,7 +734,11 @@ async def test_legacy_gateway_report_plans_accept_files_without_changing_rows_or
         {"id": message_id, "agent": agent_id},
     )
     target = OutboundTarget(
-        provider=OutboundProvider.ZALO, mode="personal_qr", config_id=uuid4(), account=("account",), destination="peer"
+        provider=OutboundProvider.ZALO_PERSONAL,
+        mode="personal_qr",
+        config_id=uuid4(),
+        account=("account",),
+        destination="peer",
     )
     text = OutboundChunk(text="Legacy text", key=uuid4())
     v1 = OutboundPlan(target=target, chunks=(text,)).model_dump_json()

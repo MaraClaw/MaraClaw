@@ -60,11 +60,12 @@ async def test_catalog_keeps_canonical_ids_and_unregistered_proactive_senders(cl
     assert entries["discord"]["supports_proactive"] is False
     assert entries["whatsapp"]["supports_proactive"] is True
     assert entries["whatsapp"]["supports_inbound"] is True
-    for linked_channel in ("telegram", "zalo", "zalo-bot"):
+    assert {"zalo", "zalo-bot"}.isdisjoint(entries)
+    for linked_channel in ("telegram", "zalo_personal", "zalo_bot"):
         assert entries[linked_channel]["supports_inbound"] is True
         assert entries[linked_channel]["supports_proactive"] is False
-    assert entries["zalo"]["transport"] == "gateway"
-    assert entries["zalo-bot"]["transport"] == "webhook"
+    assert entries["zalo_personal"]["transport"] == "gateway"
+    assert entries["zalo_bot"]["transport"] == "webhook"
     assert entries["atlassian"]["transport"] == "skill_only"
     assert entries["atlassian"]["supports_inbound"] is False
     assert entries["atlassian"]["supports_proactive"] is False

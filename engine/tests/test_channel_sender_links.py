@@ -12,7 +12,7 @@ from app.schemas.channel_links import ChannelLinkCodeResponse, ChannelLinkStatus
 from app.services.channels import sender_links
 
 
-@pytest.mark.parametrize("provider", ["telegram", "zalo"])
+@pytest.mark.parametrize("provider", ["telegram", "zalo_personal"])
 @pytest.mark.parametrize(
     ("text", "code"), [("/start", None), ("/link", None), (" /link abc-def ", "abc-def"), ("/start ABC", "ABC")]
 )

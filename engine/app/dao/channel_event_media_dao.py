@@ -53,7 +53,7 @@ class ChannelEventMediaDAO:
                     "SELECT EXISTS (SELECT 1 FROM gateway_report_deliveries d JOIN chat_sessions s "
                     "ON s.id = d.destination_id WHERE d.message_id = %(message)s "
                     "AND d.destination_kind = 'im' AND s.agent_id = %(agent)s "
-                    "AND s.source_channel = 'zalo' AND s.external_conv_id LIKE 'zalo_personal:1:%%')",
+                    "AND s.source_channel = 'zalo_personal' AND s.external_conv_id LIKE 'zalo_personal:1:%%')",
                     {"message": message_id, "agent": agent_id},
                 )
             )

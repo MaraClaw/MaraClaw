@@ -439,6 +439,7 @@ async def test_claim_resolves_every_channel_spelling_to_the_provider_delivery_re
         assert buckets[row.id] == im_provider_key(raw), raw
     assert buckets[sessions["teams"].id] == buckets[sessions["microsoft_teams"].id] == "microsoft_teams"
     assert buckets[sessions["zalo"].id] == buckets[sessions["zalo_personal"].id] == "zalo_personal"
+    assert buckets[sessions["zalo-bot"].id] == buckets[sessions["zalo_bot"].id] == "zalo_bot"
     assert buckets[sessions["gchat"].id] == buckets[sessions["google_chat"].id] == "google_chat"
     for raw, provider in PADDED_SPELLINGS.items():
         assert buckets[sessions[raw].id] == provider, raw

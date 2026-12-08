@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 import anyio
 import httpx
@@ -24,6 +25,7 @@ from app.dao import channel_config_dao
 from app.dao.gateway_report_delivery_dao import gateway_report_delivery_dao
 from app.db import session as db_session
 from app.db.session import get_connection, transaction
+from app.db.types import as_jsonb
 from app.main import app
 from app.records.user import UserRecord
 from app.services.channels import zalo_bot_setup
@@ -86,11 +88,11 @@ class _BotApi:
 
     @property
     def path(self) -> str:
-        return f"/api/agents/{self.fixture.db.agent.id}/zalo-bot-channel"
+        return f"/api/agents/{self.fixture.db.agent.id}/zalo_bot-channel"
 
     @property
     def links(self) -> str:
-        return f"/api/agents/{self.fixture.db.agent.id}/channel-links/zalo-bot"
+        return f"/api/agents/{self.fixture.db.agent.id}/channel-links/zalo_bot"
 
 
 @pytest.fixture
@@ -151,13 +153,14 @@ async def _relay_one(bot: _BotApi, text: str) -> str | None:
             {"text": text},
         )
         (claim,) = await gateway_report_delivery_dao.claim_batch(limit=1, lease_seconds=60, now=datetime.now(UTC))
-    assert claim.provider_key == "zalo-bot"
+    assert claim.provider_key == "zalo_bot"
     await deliver_claim(claim)
     stored = await gateway_report_delivery_dao.get(claim.id)
     assert stored is not None
     if stored.delivered_at is not None:
         assert stored.next_chunk == 1
         assert stored.im_plan is not None
+        assert stored.im_plan.target.provider.value == "zalo_bot"
         assert stored.im_plan.target.destination == _CHAT
         assert _TOKEN not in stored.im_plan.model_dump_json()
         return None
@@ -169,19 +172,25 @@ async def _provider_calls(log: Path) -> list[JsonObject]:
     return [json_object_from(json.loads(line)) for line in (await anyio.Path(log).read_text()).splitlines()]
 
 
+@pytest.mark.parametrize("legacy_plan", [False, True])
 async def test_linked_private_text_delivers_once_and_unlink_revokes_queued_reply(
-    bot_api: _BotApi, wire_log: Path
+    bot_api: _BotApi, wire_log: Path, legacy_plan: bool
 ) -> None:
     bot = bot_api
     db = bot.fixture.db
     personal = await channel_config_dao.create(
-        obj_in={"agent_id": db.agent.id, "channel_type": ChannelType.ZALO, "app_id": "123", "is_configured": True}
+        obj_in={
+            "agent_id": db.agent.id,
+            "channel_type": ChannelType.ZALO_PERSONAL,
+            "app_id": "123",
+            "is_configured": True,
+        }
     )
     configured = await bot.client.post(bot.path, json={"bot_token": _TOKEN, "webhook_secret": _SECRET})
     assert configured.status_code == 201, configured.text
     body = configured.json()
     assert (body["channel_type"], body["app_id"], body["app_secret"], body["verification_token"]) == (
-        "zalo-bot",
+        "zalo_bot",
         _ACCOUNT,
         "***",
         "***",
@@ -194,10 +203,12 @@ async def test_linked_private_text_delivers_once_and_unlink_revokes_queued_reply
     assert _TOKEN not in str(row["app_secret"])
     assert _SECRET not in str(row["verification_token"])
     assert await channel_config_dao.get(personal.id) == personal
-    hook = f"/api/channel/zalo-bot/{body['id']}/bot-{_ACCOUNT}/webhook"
+    hook = f"/api/channel/zalo_bot/{body['id']}/bot-{_ACCOUNT}/webhook"
+    legacy_hook = hook.replace("/zalo_bot/", "/zalo-bot/")
     assert (await bot.client.get(bot.path + "/webhook-url")).json() == {"webhook_url": f"https://engine.example{hook}"}
     assert (await bot.client.post(hook, json={}, headers=_HEADERS)).status_code == 200
     assert (await bot.client.post(hook, content=b"not-json")).status_code == 401
+    assert (await bot.client.post(legacy_hook, content=b"not-json")).status_code == 401
     assert (await bot.client.post(hook, json=_message("unlinked", "Hello"), headers=_HEADERS)).status_code == 200
     assert (await counts(bot.fixture))["enqueued"] == 0
 
@@ -210,18 +221,37 @@ async def test_linked_private_text_delivers_once_and_unlink_revokes_queued_reply
     del fields["from"]
     incomplete["message"] = fields
     assert (await bot.client.post(hook, json=incomplete, headers=_HEADERS)).status_code == 400
-    for _ in range(2):
-        accepted = await bot.client.post(hook, json=_message("text.1", "Xin chào"), headers=_HEADERS)
+    for delivery_hook in (legacy_hook, hook):
+        accepted = await bot.client.post(delivery_hook, json=_message("text.1", "Xin chào"), headers=_HEADERS)
         assert accepted.status_code == 200, accepted.text
     state = await counts(bot.fixture)
     assert (state["receipts"], state["charged"], state["enqueued"], state["intents"]) == (2, 1, 1, 1)
+    if legacy_plan:
+        async with transaction(db.first):
+            await db.first.execute(
+                "UPDATE gateway_report_deliveries SET im_plan = %(plan)s",
+                {
+                    "plan": as_jsonb(
+                        {
+                            "version": 1,
+                            "target": {
+                                "provider": "zalo-bot",
+                                "config_id": body["id"],
+                                "account": [_ACCOUNT],
+                                "destination": _CHAT,
+                            },
+                            "chunks": [{"key": str(uuid4()), "text": "Chào bạn"}],
+                        }
+                    )
+                },
+            )
     assert await _relay_one(bot, "Chào bạn") is None
 
     assert (
         await bot.client.post(hook, json=_message("text.2", "Another question"), headers=_HEADERS)
     ).status_code == 200
     assert (await bot.client.delete(bot.links, headers={"X-Bot-QA-Actor": "member"})).status_code == 204
-    assert await _relay_one(bot, "This must not be sent") == "zalo-bot: sender_binding_revoked"
+    assert await _relay_one(bot, "This must not be sent") == "zalo_bot: sender_binding_revoked"
     assert await _provider_calls(wire_log) == [
         {"method": "getMe", "body": {}, "language": "vi", "leaked": False},
         {"method": "sendMessage", "body": {"chat_id": _CHAT, "text": "Chào bạn"}, "language": "vi", "leaked": False},
@@ -247,14 +277,14 @@ async def test_config_validation_and_other_config_paths_cannot_install_bot_crede
     feishu = await bot.client.post(
         base + "/channel",
         json={
-            "channel_type": "zalo-bot",
+            "channel_type": "zalo_bot",
             "app_id": "wrong",
             "app_secret": _TOKEN,
             "verification_token": _SECRET,
         },
     )
     assert feishu.status_code == 422
-    category = await bot.client.post(base + "/category-config/zalo-bot", json={"config": {"api_key": _TOKEN}})
+    category = await bot.client.post(base + "/category-config/zalo_bot", json={"config": {"api_key": _TOKEN}})
     assert category.status_code == 404
     assert (
         await channel_config_dao.get_for_agent(agent_id=bot.fixture.db.agent.id, channel_type=ChannelType.ZALO_BOT)
@@ -266,7 +296,7 @@ async def test_config_validation_and_other_config_paths_cannot_install_bot_crede
 async def test_relinked_chat_cannot_receive_previous_members_pending_reply(bot_api: _BotApi, wire_log: Path) -> None:
     configured = await bot_api.client.post(bot_api.path, json={"bot_token": _TOKEN, "webhook_secret": _SECRET})
     assert configured.status_code == 201, configured.text
-    hook = f"/api/channel/zalo-bot/{configured.json()['id']}/bot-{_ACCOUNT}/webhook"
+    hook = f"/api/channel/zalo_bot/{configured.json()['id']}/bot-{_ACCOUNT}/webhook"
     await _link(bot_api, hook)
     assert (await bot_api.client.post(hook, json=_message("old", "Old member"), headers=_HEADERS)).status_code == 200
     assert (await bot_api.client.delete(bot_api.links, headers={"X-Bot-QA-Actor": "member"})).status_code == 204
@@ -285,7 +315,7 @@ async def test_replacement_bot_refuses_old_webhook_even_when_the_secret_is_uncha
     configured = await bot_api.client.post(bot_api.path, json={"bot_token": _TOKEN, "webhook_secret": _SECRET})
     assert configured.status_code == 201, configured.text
     config_id = configured.json()["id"]
-    old_hook = f"/api/channel/zalo-bot/{config_id}/bot-{_ACCOUNT}/webhook"
+    old_hook = f"/api/channel/zalo_bot/{config_id}/bot-{_ACCOUNT}/webhook"
     await _link(bot_api, old_hook)
 
     replaced = await bot_api.client.post(
@@ -293,7 +323,7 @@ async def test_replacement_bot_refuses_old_webhook_even_when_the_secret_is_uncha
     )
     assert replaced.status_code == 201, replaced.text
     assert replaced.json()["id"] == config_id
-    hook = f"/api/channel/zalo-bot/{config_id}/bot-bot.replacement/webhook"
+    hook = f"/api/channel/zalo_bot/{config_id}/bot-bot.replacement/webhook"
     assert (await bot_api.client.get(bot_api.path + "/webhook-url")).json() == {
         "webhook_url": f"https://engine.example{hook}"
     }

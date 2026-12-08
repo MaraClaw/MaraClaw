@@ -137,8 +137,8 @@ async def test_telegram_send_chunk_uses_provider_helper_and_acknowledgment(
 @pytest.fixture
 def zalo_state(telegram_store: RelayStore, monkeypatch: pytest.MonkeyPatch) -> tuple[RelayStore, ZaloConnection]:
     store = telegram_store
-    store.session.source_channel = ChannelType.ZALO
-    store.config.channel_type = ChannelType.ZALO
+    store.session.source_channel = ChannelType.ZALO_PERSONAL
+    store.config.channel_type = ChannelType.ZALO_PERSONAL
     store.config.extra_config = {"mode": "personal_qr"}
     connection = ZaloConnection(
         config_id=store.config.id,
@@ -291,13 +291,13 @@ async def test_zalo_send_chunk_uses_its_durable_journal(
     assert journal == {chunk.key: (store.session.external_conv_id, chunk.text)}
 
 
-@pytest.mark.parametrize("provider", [OutboundProvider.ZALO, OutboundProvider.TELEGRAM])
+@pytest.mark.parametrize("provider", [OutboundProvider.ZALO_PERSONAL, OutboundProvider.TELEGRAM])
 async def test_transport_forbids_zalo_cloud_and_other_personal_providers(
     telegram_store: RelayStore, provider: OutboundProvider
 ) -> None:
     configured = await outbound_plan.configured_outbound(telegram_store.source, telegram_store.session)
     target = configured.target.model_copy(
-        update={"provider": provider, "mode": "cloud" if provider == OutboundProvider.ZALO else "personal_qr"}
+        update={"provider": provider, "mode": "cloud" if provider == OutboundProvider.ZALO_PERSONAL else "personal_qr"}
     )
 
     with pytest.raises(PersonalSendTerminalError):

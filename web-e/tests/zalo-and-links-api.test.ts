@@ -20,7 +20,7 @@ for (const command of [{ kind: 'start', generation: null }, { kind: 'start', gen
     const ctx = context(caller)
     const forwarded: (AbortSignal | null | undefined)[] = []
     t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
-      assert.equal(String(input), `/api/agents/${id}/zalo-channel/personal${command.kind === 'disconnect' ? `?expected_generation=${id}` : `/${command.kind}`}`)
+      assert.equal(String(input), `/api/agents/${id}/zalo_personal-channel${command.kind === 'disconnect' ? `?expected_generation=${id}` : `/${command.kind}`}`)
       assert.equal(init?.method, command.kind === 'disconnect' ? 'DELETE' : 'POST')
       assert.equal(init?.body, command.kind === 'disconnect' ? undefined : JSON.stringify({ expected_generation: command.generation }))
       assert.equal(init?.cache, 'no-store')
@@ -38,7 +38,7 @@ test('Zalo PNG boundary accepts the agreed size and string errors without weaken
   const forwarded: (AbortSignal | null | undefined)[] = []
   const large = { ...status, error_code: 'qr_generation_failed', qr: { value: `iVBORw0KGgo${'A'.repeat(768000 - 11)}`, expires_at: '2030-01-01T00:01:00Z' } }
   t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
-    assert.equal(String(input), `/api/agents/${id}/zalo-channel/personal`)
+    assert.equal(String(input), `/api/agents/${id}/zalo_personal-channel`)
     assert.equal(init?.cache, 'no-store')
     forwarded.push(init?.signal)
     return Response.json(large)
@@ -49,7 +49,7 @@ test('Zalo PNG boundary accepts the agreed size and string errors without weaken
   assert.throws(() => zaloPersonalStatusSchema.parse({ ...large, qr: { ...large.qr, value: 'https://remote.test/qr.png' } }), ZodError)
 })
 
-for (const channel of ['telegram', 'zalo'] as const) {
+for (const channel of ['telegram', 'zalo_personal'] as const) {
   for (const operation of ['read', 'issue', 'unlink'] as const) {
     test(`${channel} member link ${operation} uses its authenticated no-store endpoint`, async (t) => {
       const caller = new AbortController()
@@ -66,7 +66,12 @@ for (const channel of ['telegram', 'zalo'] as const) {
       const target = { agentId: id, channel }
       switch (operation) {
         case 'read': assert.equal((await getChannelLink(target, ctx)).channel, channel); break
-        case 'issue': assert.equal((await issueChannelLinkCode(target, ctx)).code, code.code); break
+        case 'issue': {
+          const issued = await issueChannelLinkCode(target, ctx)
+          assert.equal(issued.channel, channel)
+          assert.equal(issued.code, code.code)
+          break
+        }
         case 'unlink': assert.equal(await unlinkChannelAccount(target, ctx), undefined); break
       }
       assertForwardsCancellation(forwarded, caller)
@@ -74,7 +79,7 @@ for (const channel of ['telegram', 'zalo'] as const) {
   }
 }
 
-for (const invalid of [{ ...code, channel: 'zalo' }, { ...code, code: 'short' }, { ...code, expires_at: 'tomorrow' }, { ...code, deep_link: 'javascript:alert(1)' }]) {
+for (const invalid of [{ ...code, channel: 'zalo_personal' }, { ...code, code: 'short' }, { ...code, expires_at: 'tomorrow' }, { ...code, deep_link: 'javascript:alert(1)' }]) {
   test('link code rejects wrong provider malformed expiry and unsafe deep links', async (t) => {
     t.mock.method(globalThis, 'fetch', async () => Response.json(invalid))
     await assert.rejects(issueChannelLinkCode({ agentId: id, channel: 'telegram' }, context()), ZodError)

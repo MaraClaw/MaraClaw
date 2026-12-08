@@ -18,17 +18,17 @@ from pydantic import BaseModel
 
 from app.db.connection import DbConnection
 
-type Bridge = Literal["whatsapp", "zalo"]
+type Bridge = Literal["whatsapp", "zalo_personal"]
 
 LOCK_KEYS: Final[Mapping[Bridge, str]] = {
     "whatsapp": "personal_bridge_fleet:whatsapp",
-    "zalo": "personal_bridge_fleet:zalo",
+    "zalo_personal": "personal_bridge_fleet:zalo",
 }
 _LOCK_SQL: Final = "SELECT pg_advisory_xact_lock(hashtextextended(%(key)s, 0))"
 _LIVE_SQL: Final[Mapping[Bridge, str]] = {
     "whatsapp": "SELECT count(*) AS live FROM whatsapp_personal_connections "
     "WHERE claim_token IS NOT NULL AND lease_until>clock_timestamp()",
-    "zalo": "SELECT count(*) AS live FROM zalo_personal_connections "
+    "zalo_personal": "SELECT count(*) AS live FROM zalo_personal_connections "
     "WHERE claim_token IS NOT NULL AND lease_until>clock_timestamp()",
 }
 

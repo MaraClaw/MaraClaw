@@ -69,7 +69,7 @@ async def media_relay(channel_db: ChannelDatabase, monkeypatch: pytest.MonkeyPat
         owned = await connected(f)
         await bind(f, owned)
         await f.db.first.execute(
-            "UPDATE chat_sessions SET source_channel='zalo',external_conv_id=%(route)s WHERE id=%(id)s",
+            "UPDATE chat_sessions SET source_channel='zalo_personal',external_conv_id=%(route)s WHERE id=%(id)s",
             {"route": route_for(owned).external_id(), "id": f.db.session_id},
         )
         message_id = uuid4()

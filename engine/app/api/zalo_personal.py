@@ -7,7 +7,7 @@ from app.records.user import UserRecord
 from app.schemas.zalo_personal import ZaloPersonalRelink, ZaloPersonalStart, ZaloPersonalStatus
 from app.services.channels import zalo_personal_control as control
 
-router = APIRouter(prefix="/agents/{agent_id}/zalo-channel/personal", tags=["zalo"])
+router = APIRouter(prefix="/agents/{agent_id}/zalo_personal-channel", tags=["zalo_personal"])
 
 
 @router.get("", response_model=ZaloPersonalStatus)

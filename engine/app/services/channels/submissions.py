@@ -14,6 +14,7 @@ import anyio
 from fastapi import HTTPException
 
 from app.config import get_settings
+from app.core.domain.channels import ChannelType, channel_identity_namespace
 from app.core.events import get_cache_redis
 from app.core.json_types import JsonObject
 from app.core.logging import logger
@@ -145,9 +146,10 @@ async def _authorize(event: ChannelEvent) -> tuple[AgentRecord, UserRecord]:
     )
 
     clear_entity_memo()
-    if event.zalo_source is not None and normalize_channel_type(event.provider) != normalize_channel_type("zalo"):
+    provider = normalize_channel_type(event.provider)
+    if event.zalo_source is not None and provider != ChannelType.ZALO_PERSONAL:
         raise HTTPException(403, "Invalid Zalo source")
-    if event.provider in EXPLICIT_LINK_CHANNELS or event.provider == "zalo_personal":
+    if provider is not None and provider in EXPLICIT_LINK_CHANNELS:
         config, agent = await authorize_link_source(event)
         if event.provider_account_id is None:
             raise HTTPException(403, "Provider account is required")
@@ -168,7 +170,7 @@ async def _authorize(event: ChannelEvent) -> tuple[AgentRecord, UserRecord]:
         config is None
         or not config.is_configured
         or config.agent_id != event.agent_id
-        or normalize_channel_type(config.channel_type) != normalize_channel_type(event.provider)
+        or normalize_channel_type(config.channel_type) != provider
         or (event.provider == "whatsapp" and (config.extra_config or {}).get("mode") == "personal_qr")
     ):
         raise HTTPException(403, "Channel configuration is unavailable")
@@ -197,7 +199,7 @@ async def _authorize(event: ChannelEvent) -> tuple[AgentRecord, UserRecord]:
 
 
 def _receipt_provider(event: ChannelEvent) -> str:
-    return "zalo" if event.zalo_source is not None else event.provider
+    return channel_identity_namespace(event.provider)
 
 
 def _receipt(event: ChannelEvent, agent: AgentRecord) -> ChannelEventReceiptRecord:

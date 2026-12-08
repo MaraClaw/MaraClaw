@@ -48,7 +48,7 @@ async def _public_webhook_base() -> str:
     else:
         if not address.is_global:
             raise HTTPException(503, "Zalo Bot requires a public HTTPS engine URL")
-    return f"{str(url).rstrip('/')}{get_settings().API_PREFIX}/channel/zalo-bot"
+    return f"{str(url).rstrip('/')}{get_settings().API_PREFIX}/channel/zalo_bot"
 
 
 async def zalo_bot_webhook_url(config: ChannelConfigRecord) -> str:

@@ -3,7 +3,7 @@ from typing import ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-type LinkChannel = Literal["telegram", "zalo", "zalo-bot"]
+type LinkChannel = Literal["telegram", "zalo_personal", "zalo_bot"]
 
 
 class ChannelLinkStatus(BaseModel):

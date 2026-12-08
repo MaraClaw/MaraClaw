@@ -210,7 +210,7 @@ async def test_codes_cannot_cross_source_scopes(linked_channel, scope):
             with pytest.raises(HTTPException):
                 await sender_links.consume_link_command(event, issued.code)
         else:
-            event = replace(event, is_group=True) if scope == "group" else replace(event, provider="zalo")
+            event = replace(event, is_group=True) if scope == "group" else replace(event, provider="zalo_personal")
             with pytest.raises(HTTPException):
                 await sender_links.consume_link_command(event, issued.code)
         assert await fixture.db.first.fetchval("SELECT count(*) FROM channel_sender_bindings") == 0
@@ -397,13 +397,13 @@ async def test_unbound_sender_cannot_use_legacy_org_member_mapping(linked_channe
             await submissions._authorize(fixture.event)
 
 
-async def test_zalo_provider_aliases_share_one_native_receipt(linked_channel):
+async def test_zalo_personal_replays_native_receipt_from_before_the_rename(linked_channel):
     fixture = linked_channel
     source = ZaloSource(fixture.config.id, uuid4(), uuid4(), uuid4(), "123456", "message-1")
-    event = replace(fixture.event, provider="zalo", zalo_source=source, conversation_id="first-generation")
-    canonical = replace(event, provider="zalo_personal", conversation_id="next-generation")
-    first = submissions._receipt(event, fixture.db.agent)
-    repeated = submissions._receipt(canonical, fixture.db.agent)
+    original = replace(fixture.event, provider="zalo", zalo_source=source, conversation_id="first-generation")
+    renamed = replace(original, provider="zalo_personal", conversation_id="next-generation")
+    first = replace(submissions._receipt(original, fixture.db.agent), provider="zalo")
+    repeated = submissions._receipt(renamed, fixture.db.agent)
     async with transaction(fixture.db.first):
         assert await submissions.channel_event_receipt_dao.reserve(first)
         assert not await submissions.channel_event_receipt_dao.reserve(repeated)

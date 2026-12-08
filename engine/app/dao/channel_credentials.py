@@ -2,6 +2,7 @@ import json
 from collections.abc import Mapping
 from typing import Literal
 
+from app.core.domain.channels import channel_identity_namespace
 from app.core.json_types import JsonValue, json_loads_value, json_object_from, str_from_row, uuid_from_row
 from app.core.stored_credentials import (
     CredentialContext,
@@ -30,7 +31,7 @@ def _secret(value: str, context: CredentialContext, operation: CredentialOperati
 def channel_credentials(row: Mapping[str, object], operation: CredentialOperation) -> dict[str, object]:
     agent = str(uuid_from_row(row["agent_id"]))
     record = str(uuid_from_row(row["id"]))
-    channel = str_from_row(row["channel_type"])
+    channel = channel_identity_namespace(str_from_row(row["channel_type"]))
 
     def context(path: tuple[str, ...]) -> CredentialContext:
         return CredentialContext("channel", agent, record, path, channel)

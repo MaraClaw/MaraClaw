@@ -24,7 +24,7 @@ export function ChannelAccountLink({ agentId, channel }: { readonly agentId: str
   return <section aria-label={translate('Your account link')} className="min-w-0 space-y-3 border-t border-border pt-4">
     <h3 className="text-base font-semibold">{translate('Link your account')}</h3>
     <p className="max-w-prose text-lg text-muted-foreground sm:text-sm">{translate('Link your own account to use this agent in private messages. Unlinked messages do not run the agent.')}</p>
-    {channel === 'zalo' ? <p className="max-w-prose text-lg text-muted-foreground sm:text-sm">{translate('Message the Zalo agent account from a different account. The agent account cannot link through self-chat.')}</p> : null}
+    {channel === 'zalo_personal' ? <p className="max-w-prose text-lg text-muted-foreground sm:text-sm">{translate('Message the Zalo agent account from a different account. The agent account cannot link through self-chat.')}</p> : null}
     <p role="status" aria-atomic="true" className="text-lg sm:text-sm">{view.loading ? translate('Loading your account link…') : view.busy ? translate('Updating your account link…') : view.status?.linked ? translate('Your account is linked.') : view.status?.available ? translate('Your account is not linked.') : view.status ? translate('The creator must configure this channel before you can link your account.') : ''}</p>
     {view.status?.linked && view.status.external_hint ? <p className="break-all text-lg sm:text-sm">{translate('Linked account:')} {view.status.external_hint}</p> : null}
     {view.status?.linked_at ? <p className="text-base text-muted-foreground sm:text-sm">{translate('Linked at')}{' '}{formatDate(view.status.linked_at, { dateStyle: 'medium', timeStyle: 'short' })}</p> : null}

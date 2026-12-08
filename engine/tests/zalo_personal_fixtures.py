@@ -34,7 +34,7 @@ async def connected(f: ChannelDatabase) -> ZaloConnection:
 async def bind(f: ChannelDatabase, owned: ZaloConnection) -> None:
     await f.db.first.execute(
         "INSERT INTO channel_sender_bindings(config_id,provider,provider_account_id,external_user_id,user_id,tenant_id) "
-        "VALUES(%(config)s,'zalo',%(account)s,'987654321',%(user)s,%(tenant)s)",
+        "VALUES(%(config)s,'zalo_personal',%(account)s,'987654321',%(user)s,%(tenant)s)",
         {"config": owned.config_id, "account": owned.account_id, "user": f.sender_id, "tenant": f.tenant_id},
     )
 

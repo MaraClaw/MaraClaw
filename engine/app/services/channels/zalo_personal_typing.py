@@ -35,7 +35,7 @@ async def busy_peers(current: ZaloConnection) -> list[str]:
             "SELECT s.external_conv_id FROM gateway_report_deliveries d "
             "JOIN gateway_messages g ON g.id=d.message_id "
             "JOIN chat_sessions s ON s.id=d.destination_id AND s.agent_id=g.agent_id "
-            "JOIN channel_sender_bindings b ON b.config_id=%(config)s AND b.provider='zalo' "
+            "JOIN channel_sender_bindings b ON b.config_id=%(config)s AND b.provider='zalo_personal' "
             "AND b.provider_account_id=%(account)s AND b.tenant_id=%(tenant)s "
             "AND s.external_conv_id=%(prefix)s || b.external_user_id "
             "WHERE d.destination_kind='im' AND d.delivered_at IS NULL AND d.terminal_at IS NULL "

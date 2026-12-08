@@ -54,15 +54,15 @@ test('Zalo starts local PNG pairing expires relinks and disconnects with the cur
   await expect(qr).toHaveCount(0)
   await zalo.getByRole('button', { name: 'Disconnect Zalo account' }).click()
   await expect(zalo).toContainText('No Zalo agent account connected.')
-  expect(fixture.requests).toContain('POST /zalo-channel/personal/relink')
-  expect(fixture.requests).toContain('DELETE /zalo-channel/personal')
+  expect(fixture.requests).toContain('POST /zalo_personal-channel/relink')
+  expect(fixture.requests).toContain('DELETE /zalo_personal-channel')
 })
 
 test('a use-only noncreator links and unlinks both accounts without reading agent credentials', async ({ page }) => {
   await page.clock.install()
   const fixture = await prepareLinkedChannels(page, { creator: false })
   await page.goto(channelsPath)
-  for (const [channel, name, code] of [['telegram', 'Telegram bot', 'ABCDE12345'], ['zalo', 'Zalo personal', 'FGHJK67890']] as const) {
+  for (const [channel, name, code] of [['telegram', 'Telegram bot', 'ABCDE12345'], ['zalo_personal', 'Zalo personal', 'FGHJK67890']] as const) {
     const card = page.getByRole('article', { name, exact: true })
     await card.getByRole('button', { name: 'Issue link code', exact: true }).click()
     await expect(card.locator('code')).toHaveText(`/link ${code}`)

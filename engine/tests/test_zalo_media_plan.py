@@ -17,7 +17,11 @@ def stored_file() -> StoredFile:
 
 def target() -> OutboundTarget:
     return OutboundTarget(
-        provider=OutboundProvider.ZALO, mode="personal_qr", config_id=uuid4(), account=("1",), destination="route"
+        provider=OutboundProvider.ZALO_PERSONAL,
+        mode="personal_qr",
+        config_id=uuid4(),
+        account=("1",),
+        destination="route",
     )
 
 
@@ -39,7 +43,7 @@ def test_file_only_and_mixed_plans_round_trip_with_stable_text_first_steps() -> 
         OutboundPlan.model_validate({**mixed.model_dump(), "version": 1})
 
 
-@pytest.mark.parametrize("provider", [p for p in OutboundProvider if p != OutboundProvider.ZALO])
+@pytest.mark.parametrize("provider", [p for p in OutboundProvider if p != OutboundProvider.ZALO_PERSONAL])
 def test_other_providers_cannot_parse_file_plans(provider: OutboundProvider) -> None:
     outbound = target().model_copy(update={"provider": provider})
     with pytest.raises(ValidationError):

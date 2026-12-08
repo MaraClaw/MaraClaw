@@ -41,10 +41,10 @@ class _SecretSafeRoute(APIRoute):
         return secret_safe
 
 
-router = APIRouter(tags=["zalo-bot"], route_class=_SecretSafeRoute)
+router = APIRouter(tags=["zalo_bot"], route_class=_SecretSafeRoute)
 
 
-@router.post("/agents/{agent_id}/zalo-bot-channel", response_model=ChannelConfigOut, status_code=201)
+@router.post("/agents/{agent_id}/zalo_bot-channel", response_model=ChannelConfigOut, status_code=201)
 async def configure_zalo_bot_channel(
     agent_id: UUID, data: ZaloBotChannelConfigUpdate, current_user: UserRecord = Depends(get_current_user)
 ) -> ChannelConfigOut:
@@ -52,7 +52,7 @@ async def configure_zalo_bot_channel(
     return channel_config_out(await configure_zalo_bot(agent, current_user.id, data))
 
 
-@router.get("/agents/{agent_id}/zalo-bot-channel", response_model=ChannelConfigOut)
+@router.get("/agents/{agent_id}/zalo_bot-channel", response_model=ChannelConfigOut)
 async def get_zalo_bot_channel(
     agent_id: UUID, current_user: UserRecord = Depends(get_current_user)
 ) -> ChannelConfigOut:
@@ -60,7 +60,7 @@ async def get_zalo_bot_channel(
     return channel_config_out(await require_channel_config_metadata(agent_id, ChannelType.ZALO_BOT))
 
 
-@router.get("/agents/{agent_id}/zalo-bot-channel/webhook-url", response_model=None)
+@router.get("/agents/{agent_id}/zalo_bot-channel/webhook-url", response_model=None)
 async def get_zalo_bot_webhook_url(
     agent_id: UUID, current_user: UserRecord = Depends(get_current_user)
 ) -> WebhookUrlResponse:
@@ -69,13 +69,15 @@ async def get_zalo_bot_webhook_url(
     return {"webhook_url": await zalo_bot_webhook_url(config)}
 
 
-@router.delete("/agents/{agent_id}/zalo-bot-channel", status_code=204, response_model=None)
+@router.delete("/agents/{agent_id}/zalo_bot-channel", status_code=204, response_model=None)
 async def delete_zalo_bot_channel(agent_id: UUID, current_user: UserRecord = Depends(get_current_user)) -> None:
     agent = await require_channel_creator(current_user, agent_id)
     await remove_zalo_bot(agent, current_user.id)
 
 
-@router.post("/channel/zalo-bot/{config_id}/bot-{account_id}/webhook", response_model=None)
+# Existing registrations use the old URL; both paths apply the same authentication and deduplication.
+@router.post("/channel/zalo-bot/{config_id}/bot-{account_id}/webhook", response_model=None, include_in_schema=False)
+@router.post("/channel/zalo_bot/{config_id}/bot-{account_id}/webhook", response_model=None)
 async def zalo_bot_event_webhook(config_id: UUID, account_id: str, request: Request) -> OkAcknowledgement:
     config = await channel_config_dao.get(config_id)
     if (

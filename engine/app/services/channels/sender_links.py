@@ -14,7 +14,7 @@ from fastapi import HTTPException
 
 from app.config import get_settings
 from app.core.acl_locks import lock_tenants, lock_user
-from app.core.domain.channels import ChannelType
+from app.core.domain.channels import ChannelType, channel_identity_namespace
 from app.core.permissions import compute_agent_access_level
 from app.core.row_memo import clear_entity_memo
 from app.core.security import load_user_principal
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 _ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 EXPLICIT_LINK_CHANNELS: Final = frozenset(
-    {ChannelType.TELEGRAM.value, ChannelType.ZALO.value, ChannelType.ZALO_BOT.value}
+    {ChannelType.TELEGRAM.value, ChannelType.ZALO_PERSONAL.value, ChannelType.ZALO_BOT.value}
 )
 type LinkResult = Literal["linked", "already_linked", "invalid", "conflict", "replayed"]
 
@@ -67,7 +67,9 @@ def _valid_link_id(channel_type: ChannelType, value: str | None) -> bool:
 
 
 def _hash(config: ChannelConfigRecord, code: str) -> str:
-    payload = json.dumps(["channel-link-v1", str(config.id), config.channel_type.value, config.app_id, code])
+    payload = json.dumps(
+        ["channel-link-v1", str(config.id), channel_identity_namespace(config.channel_type), config.app_id, code]
+    )
     return hmac.new(get_settings().JWT_SECRET_KEY.encode(), payload.encode(), hashlib.sha256).hexdigest()
 
 
@@ -78,7 +80,7 @@ def _available(config: ChannelConfigRecord | None) -> bool:
         and _valid_link_id(config.channel_type, config.app_id)
         and (
             config.channel_type in {ChannelType.TELEGRAM, ChannelType.ZALO_BOT}
-            or (config.channel_type == ChannelType.ZALO and config.is_connected)
+            or (config.channel_type == ChannelType.ZALO_PERSONAL and config.is_connected)
         )
     )
 
@@ -202,13 +204,13 @@ async def authorize_link_source(event: ChannelEvent) -> tuple[ChannelConfigRecor
         from app.services.channels.zalo_personal_source import authorize_zalo_source
 
         if (
-            event.provider != ChannelType.ZALO
+            event.provider != ChannelType.ZALO_PERSONAL
             or event.zalo_source.config_id != event.config_id
             or event.zalo_source.account_id != event.provider_account_id
         ):
             raise HTTPException(403, "Invalid Zalo source")
         await authorize_zalo_source(event.zalo_source, event.agent_id)
-    elif event.provider == ChannelType.ZALO:
+    elif event.provider == ChannelType.ZALO_PERSONAL:
         raise HTTPException(403, "Zalo source is required")
     config = await lock_channel_source(event.config_id)
     if (

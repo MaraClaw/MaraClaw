@@ -69,7 +69,7 @@ async def claim(config_id: UUID) -> ZaloConnection | None:
         runtime = await runtime_for(config_id, lock=True)
         if runtime.retry_at is not None and runtime.retry_at > datetime.now(UTC):
             return None
-        await admit(db, "zalo", get_settings().ZALO_PERSONAL_MAX_RUNNING_CHILDREN)
+        await admit(db, "zalo_personal", get_settings().ZALO_PERSONAL_MAX_RUNNING_CHILDREN)
         row = await db.fetchone(
             "UPDATE zalo_personal_connections SET claim_token=%(claim)s,"
             "state=CASE WHEN account_id IS NULL THEN 'pending' ELSE 'reconnecting' END,"
@@ -136,7 +136,7 @@ async def renew(connection: ZaloConnection, current: ZaloConnection | None = Non
 async def revoke(agent_id: UUID, *, purge: bool) -> None:
     async with connection_ctx() as db:
         await db.execute(
-            "UPDATE channel_configs SET is_connected=FALSE WHERE agent_id=%(id)s AND channel_type='zalo'",
+            "UPDATE channel_configs SET is_connected=FALSE WHERE agent_id=%(id)s AND channel_type='zalo_personal'",
             {"id": agent_id},
         )
         await db.execute(

@@ -329,9 +329,9 @@ export type ChangePasswordRequest = z.infer<typeof ChangePasswordRequestSchema>;
 export const ChangePasswordResponseSchema = z.looseObject({ ["access_token"]: z.string().optional(), ["must_change_password"]: z.boolean(), ["ok"]: z.boolean() });
 export type ChangePasswordResponse = z.infer<typeof ChangePasswordResponseSchema>;
 
-export const ChannelTypeValues = ["feishu","wecom","wechat","whatsapp","dingtalk","slack","discord","atlassian","microsoft_teams","google_chat","telegram","zalo","zalo-bot"] as const;
-export const ChannelType = { FEISHU: "feishu", WECOM: "wecom", WECHAT: "wechat", WHATSAPP: "whatsapp", DINGTALK: "dingtalk", SLACK: "slack", DISCORD: "discord", ATLASSIAN: "atlassian", MICROSOFT_TEAMS: "microsoft_teams", GOOGLE_CHAT: "google_chat", TELEGRAM: "telegram", ZALO: "zalo", ZALO_BOT: "zalo-bot" } as const;
-export const ChannelTypeSchema = z.intersection(z.union([z.literal("feishu"), z.literal("wecom"), z.literal("wechat"), z.literal("whatsapp"), z.literal("dingtalk"), z.literal("slack"), z.literal("discord"), z.literal("atlassian"), z.literal("microsoft_teams"), z.literal("google_chat"), z.literal("telegram"), z.literal("zalo"), z.literal("zalo-bot")]), z.string());
+export const ChannelTypeValues = ["feishu","wecom","wechat","whatsapp","dingtalk","slack","discord","atlassian","microsoft_teams","google_chat","telegram","zalo_personal","zalo_bot"] as const;
+export const ChannelType = { FEISHU: "feishu", WECOM: "wecom", WECHAT: "wechat", WHATSAPP: "whatsapp", DINGTALK: "dingtalk", SLACK: "slack", DISCORD: "discord", ATLASSIAN: "atlassian", MICROSOFT_TEAMS: "microsoft_teams", GOOGLE_CHAT: "google_chat", TELEGRAM: "telegram", ZALO_PERSONAL: "zalo_personal", ZALO_BOT: "zalo_bot" } as const;
+export const ChannelTypeSchema = z.intersection(z.union([z.literal("feishu"), z.literal("wecom"), z.literal("wechat"), z.literal("whatsapp"), z.literal("dingtalk"), z.literal("slack"), z.literal("discord"), z.literal("atlassian"), z.literal("microsoft_teams"), z.literal("google_chat"), z.literal("telegram"), z.literal("zalo_personal"), z.literal("zalo_bot")]), z.string());
 export type ChannelType = z.infer<typeof ChannelTypeSchema>;
 
 export const ChannelCatalogEntrySchema = z.looseObject({ ["channel_type"]: ChannelTypeSchema, ["display_name"]: z.string(), ["supports_inbound"]: z.boolean(), ["supports_proactive"]: z.boolean(), ["transport"]: z.string() });
@@ -343,8 +343,8 @@ export type ChannelConfigCreate = z.infer<typeof ChannelConfigCreateSchema>;
 export const ChannelConfigOutSchema = z.looseObject({ ["agent_id"]: z.guid(), ["app_id"]: z.union([z.string(), z.null()]).optional(), ["app_secret"]: z.union([z.string(), z.null()]).optional(), ["channel_type"]: ChannelTypeSchema, ["created_at"]: z.union([z.iso.datetime({ offset: true, local: true }), z.null()]).optional(), ["encrypt_key"]: z.union([z.string(), z.null()]).optional(), ["extra_config"]: z.union([JsonOutputObjectSchema, z.null()]).optional(), ["id"]: z.guid(), ["is_configured"]: z.boolean(), ["is_connected"]: z.boolean(), ["last_tested_at"]: z.union([z.iso.datetime({ offset: true, local: true }), z.null()]).optional(), ["verification_token"]: z.union([z.string(), z.null()]).optional() });
 export type ChannelConfigOut = z.infer<typeof ChannelConfigOutSchema>;
 
-export const LinkChannelValues = ["telegram","zalo","zalo-bot"] as const;
-export const LinkChannelSchema = z.intersection(z.union([z.literal("telegram"), z.literal("zalo"), z.literal("zalo-bot")]), z.string());
+export const LinkChannelValues = ["telegram","zalo_personal","zalo_bot"] as const;
+export const LinkChannelSchema = z.intersection(z.union([z.literal("telegram"), z.literal("zalo_personal"), z.literal("zalo_bot")]), z.string());
 export type LinkChannel = z.infer<typeof LinkChannelSchema>;
 
 export const ChannelLinkCodeResponseSchema = z.strictObject({ ["account_hint"]: z.union([z.string(), z.null()]), ["channel"]: LinkChannelSchema, ["code"]: z.string(), ["deep_link"]: z.union([z.string(), z.null()]), ["expires_at"]: z.iso.datetime({ offset: true, local: true }) });

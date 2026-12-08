@@ -11,7 +11,7 @@ from uuid import UUID
 from fastapi import HTTPException
 from pydantic import SecretStr
 
-from app.core.domain.channels import ChannelType
+from app.core.domain.channels import ChannelType, channel_identity_namespace
 from app.core.permissions import compute_agent_access_level
 from app.core.security import load_user_principal
 from app.dao.channel_sender_link_dao import channel_sender_link_dao
@@ -23,8 +23,9 @@ from app.schemas.zalo_bot import ZALO_BOT_ID_PATTERN, ZaloBotTextMessage
 from app.services.channels.outbound_errors import ProviderPermanentError
 from app.services.channels.submissions import ChannelEvent
 
+_ROUTE_NAMESPACE = channel_identity_namespace(ChannelType.ZALO_BOT)
 _ROUTE = re.compile(
-    rf"zalo-bot:([0-9a-f]{{32}}):({ZALO_BOT_ID_PATTERN}):({ZALO_BOT_ID_PATTERN}):({ZALO_BOT_ID_PATTERN})"
+    rf"{_ROUTE_NAMESPACE}:([0-9a-f]{{32}}):({ZALO_BOT_ID_PATTERN}):({ZALO_BOT_ID_PATTERN}):({ZALO_BOT_ID_PATTERN})"
 )
 _ROUTE_MAX_LENGTH: Final = 200  # Also fits deployed chat session schemas with VARCHAR(200).
 _EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
@@ -42,7 +43,7 @@ class ZaloBotRoute:
     chat_id: str
 
     def external_id(self) -> str:
-        route = f"{ChannelType.ZALO_BOT}:{self.config_id.hex}:{self.account_id}:{self.sender_id}:{self.chat_id}"
+        route = f"{_ROUTE_NAMESPACE}:{self.config_id.hex}:{self.account_id}:{self.sender_id}:{self.chat_id}"
         if len(route) > _ROUTE_MAX_LENGTH:
             raise ZaloBotRouteError("Zalo Bot private route is too long")
         return route
