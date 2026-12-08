@@ -1,0 +1,20 @@
+{
+  "extends": "@tsconfig/node26/tsconfig.json",
+  "compilerOptions": {
+    "strict": true,
+    "composite": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noFallthroughCasesInSwitch": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "noImplicitOverride": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "forceConsistentCasingInFileNames": true,
+    "isolatedModules": true,
+    "rootDir": "src",
+    "outDir": "../../dist/vendor/zalo-bot-js/src",
+    "tsBuildInfoFile": "../../dist/zalo-bot-js.tsbuildinfo"
+  },
+  "include": ["src/**/*.ts"]
+}
