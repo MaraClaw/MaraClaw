@@ -13,6 +13,7 @@ import uuid
 from typing import assert_never
 
 from app.core.domain.approvals import ApprovalAction, ApprovalStatus
+from app.core.domain.channels import ChannelType
 from app.core.json_types import JsonObject, is_json_object, json_as_str_or, mapping_from_row, object_from_literal
 from app.core.logging import logger
 from app.core.notification_kinds import NotificationKind
@@ -257,7 +258,7 @@ class AutonomyService:
             link=f"/agents/{agent.id}#activityLog",
         )
 
-        channel = await channel_config_dao.get_first_for_agent(agent.id)
+        channel = await channel_config_dao.get_for_agent(agent_id=agent.id, channel_type=ChannelType.FEISHU)
         if not channel or channel.app_id in (None, "") or channel.app_secret in (None, ""):
             return
 
@@ -306,7 +307,7 @@ class AutonomyService:
             ref_id=approval.id,
         )
 
-        channel = await channel_config_dao.get_first_for_agent(agent.id)
+        channel = await channel_config_dao.get_for_agent(agent_id=agent.id, channel_type=ChannelType.FEISHU)
         if not channel or channel.app_id in (None, "") or channel.app_secret in (None, ""):
             return
 
