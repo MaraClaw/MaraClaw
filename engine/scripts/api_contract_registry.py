@@ -5,7 +5,6 @@ from enum import IntEnum, StrEnum
 from pydantic import JsonValue, TypeAdapter
 
 from app.api.admin import list_company_picker_options, toggle_company
-from app.api.agent_credentials import AgentCredentialPayload
 from app.api.files import list_files_page, read_file
 from app.api.skills import install_from_clawhub, refresh_registry_skill
 from app.api.upload import UploadPolicy
@@ -21,7 +20,6 @@ from app.core.domain.agents import (
 )
 from app.core.domain.approvals import ApprovalAction, ApprovalStatus
 from app.core.domain.channels import ChannelType
-from app.core.domain.control import ControlEnvironment, ControlStatus
 from app.core.domain.focus import FocusKind, FocusStatus
 from app.core.domain.notifications import BroadcastJobStatus
 from app.core.domain.okr import KeyResultStatus
@@ -70,14 +68,12 @@ AUDITED_HTTP_MODULES = frozenset(
         "admin_resource_pressure",
         "admin_search_analytics",
         "advanced",
-        "agent_credentials",
         "agent_deletion_requests",
         "agent_lifecycle",
         "agent_mcp",
         "agent_ownership_transfers",
         "agent_setup",
         "agent_setup_mcp",
-        "agentbay_control",
         "agents",
         "auth",
         "capacity",
@@ -134,8 +130,6 @@ ENUM_TYPES: tuple[type[StrEnum | IntEnum], ...] = (
     BillingCode,
     BroadcastJobStatus,
     ChannelType,
-    ControlEnvironment,
-    ControlStatus,
     FocusKind,
     FocusStatus,
     KeyResultStatus,
@@ -204,9 +198,6 @@ def explicit_schemas() -> dict[str, JsonValue]:
         for enum_type in ENUM_TYPES
     }
     schemas["ChatServerEvent"] = CHAT_SERVER_EVENT_ADAPTER.json_schema(ref_template="#/components/schemas/{model}")
-    schemas["AgentCredentialPayload"] = TypeAdapter(AgentCredentialPayload).json_schema(
-        ref_template="#/components/schemas/{model}"
-    )
     schemas["ApprovalDecisionRequest"] = ApprovalDecisionRequest.model_json_schema(
         ref_template="#/components/schemas/{model}"
     )

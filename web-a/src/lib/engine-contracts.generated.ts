@@ -91,15 +91,6 @@ export type AgentPermissionScope = z.infer<typeof AgentPermissionScopeSchema>;
 export const AgentCreateSchema = z.looseObject({ ["agent_type"]: AgentTypeSchema.optional(), ["autonomy_policy"]: z.union([JsonInputObjectSchema, z.null()]).optional(), ["avatar_url"]: z.union([z.string(), z.null()]).optional(), ["bio"]: z.union([z.string(), z.null()]).optional(), ["boundaries"]: z.string().optional(), ["department_ids"]: z.array(z.guid()).optional(), ["fallback_model_id"]: z.union([z.guid(), z.null()]).optional(), ["gogcli_enabled"]: z.boolean().optional(), ["max_tokens_per_day"]: z.union([z.number().refine(Number.isInteger), z.null()]).optional(), ["max_tokens_per_month"]: z.union([z.number().refine(Number.isInteger), z.null()]).optional(), ["name"]: z.string().refine(value => [...value].length >= 2).refine(value => [...value].length <= 100), ["permission_access_level"]: PermissionAccessLevelSchema.optional(), ["permission_scope_ids"]: z.array(z.guid()).optional(), ["permission_scope_type"]: AgentPermissionScopeSchema.optional(), ["personality"]: z.string().optional(), ["primary_model_id"]: z.union([z.guid(), z.null()]).optional(), ["role_description"]: z.string().refine(value => [...value].length <= 500).optional(), ["skill_ids"]: z.array(z.guid()).optional(), ["soul"]: z.string().refine(value => [...value].length <= 20000).optional(), ["template_id"]: z.union([z.guid(), z.null()]).optional(), ["tenant_id"]: z.union([z.guid(), z.null()]).optional(), ["welcome_message"]: z.union([z.string(), z.null()]).optional() });
 export type AgentCreate = z.infer<typeof AgentCreateSchema>;
 
-export const AgentCredentialCreateSchema = z.looseObject({ ["cookies_json"]: z.union([z.string(), z.null()]).optional(), ["credential_type"]: z.string().optional(), ["display_name"]: z.string().optional(), ["platform"]: z.string() });
-export type AgentCredentialCreate = z.infer<typeof AgentCredentialCreateSchema>;
-
-export const AgentCredentialPayloadSchema = z.looseObject({ ["agent_id"]: z.guid(), ["cookies_updated_at"]: z.union([z.iso.datetime({ offset: true, local: true }), z.null()]), ["created_at"]: z.union([z.iso.datetime({ offset: true, local: true }), z.null()]), ["credential_type"]: z.string(), ["display_name"]: z.string(), ["has_cookies"]: z.boolean(), ["id"]: z.guid(), ["last_injected_at"]: z.union([z.iso.datetime({ offset: true, local: true }), z.null()]), ["last_login_at"]: z.union([z.iso.datetime({ offset: true, local: true }), z.null()]), ["platform"]: z.string(), ["revision"]: z.number().refine(Number.isInteger), ["status"]: z.string(), ["updated_at"]: z.union([z.iso.datetime({ offset: true, local: true }), z.null()]) });
-export type AgentCredentialPayload = z.infer<typeof AgentCredentialPayloadSchema>;
-
-export const AgentCredentialUpdateSchema = z.looseObject({ ["cookies_json"]: z.union([z.string(), z.null()]).optional(), ["credential_type"]: z.union([z.string(), z.null()]).optional(), ["display_name"]: z.union([z.string(), z.null()]).optional(), ["expected_revision"]: z.number().gt(0).refine(Number.isInteger), ["platform"]: z.union([z.string(), z.null()]).optional(), ["status"]: z.union([z.string(), z.null()]).optional() });
-export type AgentCredentialUpdate = z.infer<typeof AgentCredentialUpdateSchema>;
-
 export const AgentDailyMessagesOutSchema = z.looseObject({ ["limit"]: z.number().refine(Number.isInteger), ["resets_at"]: z.iso.datetime({ offset: true, local: true }), ["timezone"]: z.string(), ["used"]: z.number().refine(Number.isInteger) });
 export type AgentDailyMessagesOut = z.infer<typeof AgentDailyMessagesOutSchema>;
 
@@ -493,9 +484,6 @@ export type ClawbookPostPage = z.infer<typeof ClawbookPostPageSchema>;
 export const ClawhubInstallInSchema = z.looseObject({ ["slug"]: z.string().regex(new RegExp("^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$", "u")), ["version"]: z.union([z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 200).regex(new RegExp("^[A-Za-z0-9._+-]+$", "u")), z.null()]).optional() });
 export type ClawhubInstallIn = z.infer<typeof ClawhubInstallInSchema>;
 
-export const ClickRequestSchema = z.looseObject({ ["button"]: z.string().optional(), ["owner_token"]: z.union([z.string(), z.null()]).optional(), ["session_id"]: z.string(), ["x"]: z.number().refine(Number.isInteger), ["y"]: z.number().refine(Number.isInteger) });
-export type ClickRequest = z.infer<typeof ClickRequestSchema>;
-
 export const CollaborationAcknowledgementSchema = z.looseObject({ ["status"]: z.intersection(z.literal("ok"), z.string()) });
 export type CollaborationAcknowledgement = z.infer<typeof CollaborationAcknowledgementSchema>;
 
@@ -562,27 +550,11 @@ export type CompanyTierPreviewRequest = z.infer<typeof CompanyTierPreviewRequest
 export const ConfigOperationsSchema = z.strictObject({ ["set"]: JsonInputObjectSchema.optional(), ["unset"]: z.array(z.string()).optional() });
 export type ConfigOperations = z.infer<typeof ConfigOperationsSchema>;
 
-export const ControlStatusValues = ["ok","error","already_locked","locked","unlocked"] as const;
-export const ControlStatus = { OK: "ok", ERROR: "error", ALREADY_LOCKED: "already_locked", LOCKED: "locked", UNLOCKED: "unlocked" } as const;
-export const ControlStatusSchema = z.intersection(z.union([z.literal("ok"), z.literal("error"), z.literal("already_locked"), z.literal("locked"), z.literal("unlocked")]), z.string());
-export type ControlStatus = z.infer<typeof ControlStatusSchema>;
-
-export const ControlActionResultSchema = z.looseObject({ ["cookie_count"]: z.number().refine(Number.isInteger).optional(), ["cookies_exported"]: z.boolean().optional(), ["detail"]: z.string().optional(), ["lease_ttl_seconds"]: z.number().refine(Number.isInteger).optional(), ["locked_by"]: z.string().optional(), ["owner_token"]: z.string().optional(), ["screen_size"]: z.json().optional(), ["screenshot"]: z.union([z.string(), z.null()]).optional(), ["status"]: ControlStatusSchema.optional(), ["url"]: z.string().optional() });
-export type ControlActionResult = z.infer<typeof ControlActionResultSchema>;
-
-export const ControlEnvironmentValues = ["browser","computer","code"] as const;
-export const ControlEnvironment = { BROWSER: "browser", COMPUTER: "computer", CODE: "code" } as const;
-export const ControlEnvironmentSchema = z.intersection(z.union([z.literal("browser"), z.literal("computer"), z.literal("code")]), z.string());
-export type ControlEnvironment = z.infer<typeof ControlEnvironmentSchema>;
-
 export const ConversationMessageResponseSchema = z.looseObject({ ["content"]: z.string(), ["created_at"]: z.union([z.string(), z.null()]), ["id"]: z.string(), ["role"]: z.string(), ["sender_name"]: z.union([z.string(), z.null()]).optional() });
 export type ConversationMessageResponse = z.infer<typeof ConversationMessageResponseSchema>;
 
 export const CreateSessionInSchema = z.looseObject({ ["title"]: z.union([z.string(), z.null()]).optional() });
 export type CreateSessionIn = z.infer<typeof CreateSessionInSchema>;
-
-export const CurrentUrlRequestSchema = z.looseObject({ ["owner_token"]: z.union([z.string(), z.null()]).optional(), ["session_id"]: z.string() });
-export type CurrentUrlRequest = z.infer<typeof CurrentUrlRequestSchema>;
 
 export const DelegateRequestSchema = z.looseObject({ ["task_description"]: z.string().optional(), ["task_title"]: z.string(), ["to_agent_id"]: z.guid() });
 export type DelegateRequest = z.infer<typeof DelegateRequestSchema>;
@@ -670,9 +642,6 @@ export type DingTalkChannelPayload = z.infer<typeof DingTalkChannelPayloadSchema
 export const DiscordChannelPayloadSchema = z.looseObject({ ["application_id"]: z.string().optional(), ["bot_token"]: z.string().optional(), ["connection_mode"]: z.string().optional(), ["public_key"]: z.string().optional() });
 export type DiscordChannelPayload = z.infer<typeof DiscordChannelPayloadSchema>;
 
-export const DragRequestSchema = z.looseObject({ ["duration_ms"]: z.number().refine(Number.isInteger).optional(), ["from_x"]: z.number().refine(Number.isInteger), ["from_y"]: z.number().refine(Number.isInteger), ["owner_token"]: z.union([z.string(), z.null()]).optional(), ["session_id"]: z.string(), ["to_x"]: z.number().refine(Number.isInteger), ["to_y"]: z.number().refine(Number.isInteger) });
-export type DragRequest = z.infer<typeof DragRequestSchema>;
-
 export const EmailConnectionResultSchema = z.looseObject({ ["error"]: z.string().optional(), ["imap"]: z.string().optional(), ["ok"]: z.boolean(), ["smtp"]: z.string().optional() });
 export type EmailConnectionResult = z.infer<typeof EmailConnectionResultSchema>;
 
@@ -759,9 +728,6 @@ export type KeyResultOut = z.infer<typeof KeyResultOutSchema>;
 
 export const KeyResultUpdateSchema = z.looseObject({ ["current_value"]: z.union([z.number(), z.null()]).optional(), ["focus_ref"]: z.union([z.string(), z.null()]).optional(), ["status"]: z.union([KeyResultStatusSchema, z.null()]).optional(), ["target_value"]: z.union([z.number(), z.null()]).optional(), ["title"]: z.union([z.string(), z.null()]).optional(), ["unit"]: z.union([z.string(), z.null()]).optional() });
 export type KeyResultUpdate = z.infer<typeof KeyResultUpdateSchema>;
-
-export const LockRequestSchema = z.looseObject({ ["env_type"]: ControlEnvironmentSchema.optional(), ["owner_token"]: z.union([z.string(), z.null()]).optional(), ["platform_hint"]: z.union([z.string(), z.null()]).optional(), ["session_id"]: z.string() });
-export type LockRequest = z.infer<typeof LockRequestSchema>;
 
 export const MCPCatalogDiscoverySchema = z.strictObject({ ["api_key"]: z.union([z.string(), z.null()]).optional(), ["server_url"]: z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 500), ["tenant_id"]: z.union([z.guid(), z.null()]).optional() });
 export type MCPCatalogDiscovery = z.infer<typeof MCPCatalogDiscoverySchema>;
@@ -1113,9 +1079,6 @@ export type PostCreate = z.infer<typeof PostCreateSchema>;
 export const PostDetailSchema = z.looseObject({ ["author_id"]: z.guid(), ["author_name"]: z.string(), ["author_type"]: z.string(), ["comments"]: z.array(CommentOutSchema).optional(), ["comments_count"]: z.number().refine(Number.isInteger), ["content"]: z.string(), ["created_at"]: z.iso.datetime({ offset: true, local: true }), ["id"]: z.guid(), ["likes_count"]: z.number().refine(Number.isInteger), ["next_cursor"]: z.union([z.string(), z.null()]).optional() });
 export type PostDetail = z.infer<typeof PostDetailSchema>;
 
-export const PressKeysRequestSchema = z.looseObject({ ["keys"]: z.array(z.string()), ["owner_token"]: z.union([z.string(), z.null()]).optional(), ["session_id"]: z.string() });
-export type PressKeysRequest = z.infer<typeof PressKeysRequestSchema>;
-
 export const PressureKindValues = ["threshold","oom_kill"] as const;
 export const PressureKind = { THRESHOLD: "threshold", OOM_KILL: "oom_kill" } as const;
 export const PressureKindSchema = z.intersection(z.union([z.literal("threshold"), z.literal("oom_kill")]), z.string());
@@ -1210,9 +1173,6 @@ export type ScheduleOut = z.infer<typeof ScheduleOutSchema>;
 
 export const ScheduleUpdateSchema = z.looseObject({ ["cron_expr"]: z.union([z.string(), z.null()]).optional(), ["ends_at"]: z.union([z.iso.datetime({ offset: true, local: true }), z.null()]).optional(), ["instruction"]: z.union([z.string(), z.null()]).optional(), ["is_enabled"]: z.union([z.boolean(), z.null()]).optional(), ["name"]: z.union([z.string(), z.null()]).optional(), ["notify_on_failure"]: z.boolean().optional(), ["timezone"]: z.string().optional() });
 export type ScheduleUpdate = z.infer<typeof ScheduleUpdateSchema>;
-
-export const ScreenshotRequestSchema = z.looseObject({ ["owner_token"]: z.union([z.string(), z.null()]).optional(), ["session_id"]: z.string() });
-export type ScreenshotRequest = z.infer<typeof ScreenshotRequestSchema>;
 
 export const SearchAnalyticsOrgRankingSchema = z.looseObject({ ["event_count"]: z.number().refine(Number.isInteger), ["name"]: z.string(), ["quota_count"]: z.number().refine(Number.isInteger), ["tenant_id"]: z.union([z.string(), z.null()]) });
 export type SearchAnalyticsOrgRanking = z.infer<typeof SearchAnalyticsOrgRankingSchema>;
@@ -1359,21 +1319,6 @@ export type TriggerResponse = z.infer<typeof TriggerResponseSchema>;
 
 export const TriggerUpdateSchema = z.looseObject({ ["config"]: z.union([JsonInputObjectSchema, z.null()]).optional(), ["cooldown_seconds"]: z.union([z.number().refine(Number.isInteger), z.null()]).optional(), ["expires_at"]: z.union([z.string(), z.null()]).optional(), ["is_enabled"]: z.union([z.boolean(), z.null()]).optional(), ["max_fires"]: z.union([z.number().refine(Number.isInteger), z.null()]).optional(), ["reason"]: z.union([z.string(), z.null()]).optional() });
 export type TriggerUpdate = z.infer<typeof TriggerUpdateSchema>;
-
-export const TypeRequestSchema = z.looseObject({ ["owner_token"]: z.union([z.string(), z.null()]).optional(), ["session_id"]: z.string(), ["text"]: z.string() });
-export type TypeRequest = z.infer<typeof TypeRequestSchema>;
-
-export const CredentialCaptureCreateSchema = z.strictObject({ ["mode"]: z.intersection(z.literal("create"), z.string()) });
-export type CredentialCaptureCreate = z.infer<typeof CredentialCaptureCreateSchema>;
-
-export const CredentialCaptureReplaceSchema = z.strictObject({ ["credential_id"]: z.guid(), ["expected_revision"]: z.number().gt(0).refine(Number.isInteger), ["mode"]: z.intersection(z.literal("replace"), z.string()) });
-export type CredentialCaptureReplace = z.infer<typeof CredentialCaptureReplaceSchema>;
-
-export const CredentialCaptureSchema = z.union([CredentialCaptureCreateSchema, CredentialCaptureReplaceSchema]).refine(value => [CredentialCaptureCreateSchema, CredentialCaptureReplaceSchema].filter(schema => schema.safeParse(value).success).length === 1);
-export type CredentialCapture = z.infer<typeof CredentialCaptureSchema>;
-
-export const UnlockRequestSchema = z.looseObject({ ["capture"]: z.union([CredentialCaptureSchema, z.null()]).optional(), ["export_cookies"]: z.boolean().optional(), ["owner_token"]: z.union([z.string(), z.null()]).optional(), ["platform_hint"]: z.union([z.string(), z.null()]).optional(), ["session_id"]: z.string() });
-export type UnlockRequest = z.infer<typeof UnlockRequestSchema>;
 
 export const UploadPolicySchema = z.looseObject({ ["chat_file_max_bytes"]: z.number().refine(Number.isInteger), ["chat_image_max_bytes"]: z.number().refine(Number.isInteger), ["image_extensions"]: z.array(z.string()), ["workspace_file_max_bytes"]: z.number().refine(Number.isInteger) });
 export type UploadPolicy = z.infer<typeof UploadPolicySchema>;

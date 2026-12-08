@@ -1267,230 +1267,6 @@
         "title": "AgentCreate",
         "type": "object"
       },
-      "AgentCredentialCreate": {
-        "description": "Schema for creating a new credential.",
-        "properties": {
-          "cookies_json": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "JSON array of cookies",
-            "title": "Cookies Json"
-          },
-          "credential_type": {
-            "default": "website",
-            "description": "Type: website|email|social|api_key",
-            "title": "Credential Type",
-            "type": "string"
-          },
-          "display_name": {
-            "default": "",
-            "description": "Human-readable label",
-            "title": "Display Name",
-            "type": "string"
-          },
-          "platform": {
-            "description": "Domain name e.g. 'baidu.com'",
-            "title": "Platform",
-            "type": "string"
-          }
-        },
-        "required": [
-          "platform"
-        ],
-        "title": "AgentCredentialCreate",
-        "type": "object"
-      },
-      "AgentCredentialPayload": {
-        "properties": {
-          "agent_id": {
-            "format": "uuid",
-            "title": "Agent Id",
-            "type": "string"
-          },
-          "cookies_updated_at": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Cookies Updated At"
-          },
-          "created_at": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Created At"
-          },
-          "credential_type": {
-            "title": "Credential Type",
-            "type": "string"
-          },
-          "display_name": {
-            "title": "Display Name",
-            "type": "string"
-          },
-          "has_cookies": {
-            "title": "Has Cookies",
-            "type": "boolean"
-          },
-          "id": {
-            "format": "uuid",
-            "title": "Id",
-            "type": "string"
-          },
-          "last_injected_at": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Last Injected At"
-          },
-          "last_login_at": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Last Login At"
-          },
-          "platform": {
-            "title": "Platform",
-            "type": "string"
-          },
-          "revision": {
-            "title": "Revision",
-            "type": "integer"
-          },
-          "status": {
-            "title": "Status",
-            "type": "string"
-          },
-          "updated_at": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Updated At"
-          }
-        },
-        "required": [
-          "id",
-          "agent_id",
-          "revision",
-          "credential_type",
-          "platform",
-          "display_name",
-          "status",
-          "cookies_updated_at",
-          "last_login_at",
-          "last_injected_at",
-          "has_cookies",
-          "created_at",
-          "updated_at"
-        ],
-        "title": "AgentCredentialPayload",
-        "type": "object"
-      },
-      "AgentCredentialUpdate": {
-        "description": "Schema for updating an existing credential.",
-        "properties": {
-          "cookies_json": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Cookies Json"
-          },
-          "credential_type": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Credential Type"
-          },
-          "display_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Display Name"
-          },
-          "expected_revision": {
-            "exclusiveMinimum": 0.0,
-            "title": "Expected Revision",
-            "type": "integer"
-          },
-          "platform": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Platform"
-          },
-          "status": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Status"
-          }
-        },
-        "required": [
-          "expected_revision"
-        ],
-        "title": "AgentCredentialUpdate",
-        "type": "object"
-      },
       "AgentDailyMessagesOut": {
         "properties": {
           "limit": {
@@ -6117,46 +5893,6 @@
         "title": "ClawhubInstallIn",
         "type": "object"
       },
-      "ClickRequest": {
-        "description": "Mouse click event forwarding.",
-        "properties": {
-          "button": {
-            "default": "left",
-            "title": "Button",
-            "type": "string"
-          },
-          "owner_token": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Owner Token"
-          },
-          "session_id": {
-            "title": "Session Id",
-            "type": "string"
-          },
-          "x": {
-            "title": "X",
-            "type": "integer"
-          },
-          "y": {
-            "title": "Y",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "session_id",
-          "x",
-          "y"
-        ],
-        "title": "ClickRequest",
-        "type": "object"
-      },
       "CollaborationAcknowledgement": {
         "properties": {
           "status": {
@@ -7439,89 +7175,6 @@
         "title": "ConnectedEvent",
         "type": "object"
       },
-      "ControlActionResult": {
-        "properties": {
-          "cookie_count": {
-            "title": "Cookie Count",
-            "type": "integer"
-          },
-          "cookies_exported": {
-            "title": "Cookies Exported",
-            "type": "boolean"
-          },
-          "detail": {
-            "title": "Detail",
-            "type": "string"
-          },
-          "lease_ttl_seconds": {
-            "title": "Lease Ttl Seconds",
-            "type": "integer"
-          },
-          "locked_by": {
-            "title": "Locked By",
-            "type": "string"
-          },
-          "owner_token": {
-            "title": "Owner Token",
-            "type": "string"
-          },
-          "screen_size": {
-            "title": "Screen Size"
-          },
-          "screenshot": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Screenshot"
-          },
-          "status": {
-            "$ref": "#/components/schemas/ControlStatus"
-          },
-          "url": {
-            "title": "Url",
-            "type": "string"
-          }
-        },
-        "title": "ControlActionResult",
-        "type": "object"
-      },
-      "ControlEnvironment": {
-        "enum": [
-          "browser",
-          "computer",
-          "code"
-        ],
-        "title": "ControlEnvironment",
-        "type": "string",
-        "x-enum-varnames": [
-          "BROWSER",
-          "COMPUTER",
-          "CODE"
-        ]
-      },
-      "ControlStatus": {
-        "enum": [
-          "ok",
-          "error",
-          "already_locked",
-          "locked",
-          "unlocked"
-        ],
-        "title": "ControlStatus",
-        "type": "string",
-        "x-enum-varnames": [
-          "OK",
-          "ERROR",
-          "ALREADY_LOCKED",
-          "LOCKED",
-          "UNLOCKED"
-        ]
-      },
       "ConversationMessageResponse": {
         "properties": {
           "content": {
@@ -7628,65 +7281,6 @@
         "title": "CreateSessionIn",
         "type": "object"
       },
-      "CredentialCapture": {
-        "discriminator": {
-          "mapping": {
-            "create": "#/components/schemas/CredentialCaptureCreate",
-            "replace": "#/components/schemas/CredentialCaptureReplace"
-          },
-          "propertyName": "mode"
-        },
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/CredentialCaptureCreate"
-          },
-          {
-            "$ref": "#/components/schemas/CredentialCaptureReplace"
-          }
-        ]
-      },
-      "CredentialCaptureCreate": {
-        "additionalProperties": false,
-        "properties": {
-          "mode": {
-            "const": "create",
-            "title": "Mode",
-            "type": "string"
-          }
-        },
-        "required": [
-          "mode"
-        ],
-        "title": "CredentialCaptureCreate",
-        "type": "object"
-      },
-      "CredentialCaptureReplace": {
-        "additionalProperties": false,
-        "properties": {
-          "credential_id": {
-            "format": "uuid",
-            "title": "Credential Id",
-            "type": "string"
-          },
-          "expected_revision": {
-            "exclusiveMinimum": 0.0,
-            "title": "Expected Revision",
-            "type": "integer"
-          },
-          "mode": {
-            "const": "replace",
-            "title": "Mode",
-            "type": "string"
-          }
-        },
-        "required": [
-          "mode",
-          "credential_id",
-          "expected_revision"
-        ],
-        "title": "CredentialCaptureReplace",
-        "type": "object"
-      },
       "CredentialEmailStatus": {
         "enum": [
           "pending",
@@ -7694,31 +7288,6 @@
           "failed"
         ],
         "type": "string"
-      },
-      "CurrentUrlRequest": {
-        "description": "Request to get the current page URL from the browser session.",
-        "properties": {
-          "owner_token": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Owner Token"
-          },
-          "session_id": {
-            "title": "Session Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "session_id"
-        ],
-        "title": "CurrentUrlRequest",
-        "type": "object"
       },
       "DelegateRequest": {
         "properties": {
@@ -8644,56 +8213,6 @@
           "expires_in"
         ],
         "title": "DownloadTicketResponse",
-        "type": "object"
-      },
-      "DragRequest": {
-        "description": "Mouse drag event forwarding - used for slider CAPTCHAs and drag-and-drop.",
-        "properties": {
-          "duration_ms": {
-            "default": 600,
-            "title": "Duration Ms",
-            "type": "integer"
-          },
-          "from_x": {
-            "title": "From X",
-            "type": "integer"
-          },
-          "from_y": {
-            "title": "From Y",
-            "type": "integer"
-          },
-          "owner_token": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Owner Token"
-          },
-          "session_id": {
-            "title": "Session Id",
-            "type": "string"
-          },
-          "to_x": {
-            "title": "To X",
-            "type": "integer"
-          },
-          "to_y": {
-            "title": "To Y",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "session_id",
-          "from_x",
-          "from_y",
-          "to_x",
-          "to_y"
-        ],
-        "title": "DragRequest",
         "type": "object"
       },
       "EmailConfig": {
@@ -11269,46 +10788,6 @@
           "status"
         ],
         "title": "LiveResponse",
-        "type": "object"
-      },
-      "LockRequest": {
-        "description": "Enter Take Control mode.",
-        "properties": {
-          "env_type": {
-            "$ref": "#/components/schemas/ControlEnvironment",
-            "default": "browser"
-          },
-          "owner_token": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Owner Token"
-          },
-          "platform_hint": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Platform Hint"
-          },
-          "session_id": {
-            "title": "Session Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "session_id"
-        ],
-        "title": "LockRequest",
         "type": "object"
       },
       "MCPCatalogDiscovery": {
@@ -15729,39 +15208,6 @@
         "title": "PostOut",
         "type": "object"
       },
-      "PressKeysRequest": {
-        "description": "Keyboard key press event forwarding.",
-        "properties": {
-          "keys": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Keys",
-            "type": "array"
-          },
-          "owner_token": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Owner Token"
-          },
-          "session_id": {
-            "title": "Session Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "session_id",
-          "keys"
-        ],
-        "title": "PressKeysRequest",
-        "type": "object"
-      },
       "PressureKind": {
         "enum": [
           "threshold",
@@ -17283,31 +16729,6 @@
           }
         },
         "title": "ScheduleUpdate",
-        "type": "object"
-      },
-      "ScreenshotRequest": {
-        "description": "Request an immediate screenshot.",
-        "properties": {
-          "owner_token": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Owner Token"
-          },
-          "session_id": {
-            "title": "Session Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "session_id"
-        ],
-        "title": "ScreenshotRequest",
         "type": "object"
       },
       "SearchAnalyticsDashboard": {
@@ -20863,87 +20284,6 @@
           "session_id"
         ],
         "title": "TurnAcceptedEvent",
-        "type": "object"
-      },
-      "TypeRequest": {
-        "description": "Text input event forwarding.",
-        "properties": {
-          "owner_token": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Owner Token"
-          },
-          "session_id": {
-            "title": "Session Id",
-            "type": "string"
-          },
-          "text": {
-            "title": "Text",
-            "type": "string"
-          }
-        },
-        "required": [
-          "session_id",
-          "text"
-        ],
-        "title": "TypeRequest",
-        "type": "object"
-      },
-      "UnlockRequest": {
-        "description": "Exit Take Control mode.",
-        "properties": {
-          "capture": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/CredentialCapture"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "export_cookies": {
-            "default": true,
-            "title": "Export Cookies",
-            "type": "boolean"
-          },
-          "owner_token": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Owner Token"
-          },
-          "platform_hint": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Platform Hint"
-          },
-          "session_id": {
-            "title": "Session Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "session_id"
-        ],
-        "title": "UnlockRequest",
         "type": "object"
       },
       "UploadPolicy": {
@@ -27308,697 +26648,6 @@
         "summary": "List Collaborators",
         "tags": [
           "advanced"
-        ]
-      }
-    },
-    "/api/agents/{agent_id}/control/click": {
-      "post": {
-        "description": "Forward a mouse click to the AgentBay session.\n\nRequires the session to be in Take Control mode (locked).\nReturns {status: 'ok'|'error', detail: str} so the frontend knows if it worked.",
-        "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f636f6e74726f6c2f636c69636b",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "agent_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Agent Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ClickRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ControlActionResult"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ],
-        "summary": "Control Click",
-        "tags": [
-          "agentbay-control"
-        ]
-      }
-    },
-    "/api/agents/{agent_id}/control/current-url": {
-      "post": {
-        "description": "Get the current page URL from the active browser session via CDP.\n\nCalled by the Take Control panel on mount to auto-populate the cookie\ndomain field, so the user doesn't have to type the domain manually.",
-        "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f636f6e74726f6c2f63757272656e742d75726c",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "agent_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Agent Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CurrentUrlRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ControlActionResult"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ],
-        "summary": "Control Current Url",
-        "tags": [
-          "agentbay-control"
-        ]
-      }
-    },
-    "/api/agents/{agent_id}/control/drag": {
-      "post": {
-        "description": "Simulate a human-like mouse drag in the AgentBay session.\n\nUsed for slider CAPTCHAs and drag-and-drop interactions.\nThe drag follows a Bezier curve trajectory with random jitter to\nmimic natural mouse movement, which is required to bypass bot detection.",
-        "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f636f6e74726f6c2f64726167",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "agent_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Agent Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DragRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ControlActionResult"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ],
-        "summary": "Control Drag",
-        "tags": [
-          "agentbay-control"
-        ]
-      }
-    },
-    "/api/agents/{agent_id}/control/lock": {
-      "post": {
-        "description": "Enter Take Control mode - locks the session against automatic tool execution.\n\nWhile locked, the agent's execute_tool will return a \"waiting for human\"\nmessage instead of executing browser/computer tools.",
-        "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f636f6e74726f6c2f6c6f636b",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "agent_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Agent Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/LockRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ControlActionResult"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ],
-        "summary": "Control Lock",
-        "tags": [
-          "agentbay-control"
-        ]
-      }
-    },
-    "/api/agents/{agent_id}/control/press_keys": {
-      "post": {
-        "description": "Forward keyboard key presses to the AgentBay session.",
-        "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f636f6e74726f6c2f70726573735f6b657973",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "agent_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Agent Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PressKeysRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ControlActionResult"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ],
-        "summary": "Control Press Keys",
-        "tags": [
-          "agentbay-control"
-        ]
-      }
-    },
-    "/api/agents/{agent_id}/control/screenshot": {
-      "post": {
-        "description": "Get an immediate screenshot from the AgentBay session.\n\nAutomatically detects the session type (browser/desktop) and uses\nthe appropriate snapshot method. Returns a base64 data URI and\nthe screen size for coordinate mapping.",
-        "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f636f6e74726f6c2f73637265656e73686f74",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "agent_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Agent Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ScreenshotRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ControlActionResult"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ],
-        "summary": "Control Screenshot",
-        "tags": [
-          "agentbay-control"
-        ]
-      }
-    },
-    "/api/agents/{agent_id}/control/type": {
-      "post": {
-        "description": "Forward text input to the AgentBay session.",
-        "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f636f6e74726f6c2f74797065",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "agent_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Agent Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TypeRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ControlActionResult"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ],
-        "summary": "Control Type",
-        "tags": [
-          "agentbay-control"
-        ]
-      }
-    },
-    "/api/agents/{agent_id}/control/unlock": {
-      "post": {
-        "description": "Exit Take Control mode - unlock session and optionally export cookies.\n\nIf export_cookies is True and platform_hint is provided, the current\nbrowser cookies will be exported and stored (encrypted) in the\nagent_credentials table.",
-        "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f636f6e74726f6c2f756e6c6f636b",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "agent_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Agent Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/UnlockRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ControlActionResult"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ],
-        "summary": "Control Unlock",
-        "tags": [
-          "agentbay-control"
-        ]
-      }
-    },
-    "/api/agents/{agent_id}/credentials/": {
-      "get": {
-        "description": "List all credentials for an agent (sensitive data excluded).",
-        "operationId": "get_2f6170692f6167656e74732f7b6167656e745f69647d2f63726564656e7469616c732f",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "agent_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Agent Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ],
-        "summary": "List Credentials",
-        "tags": [
-          "agent-credentials"
-        ]
-      },
-      "post": {
-        "description": "Create a new credential for an agent.\n\nSensitive fields (cookies_json) are encrypted before storage.",
-        "operationId": "post_2f6170692f6167656e74732f7b6167656e745f69647d2f63726564656e7469616c732f",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "agent_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Agent Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AgentCredentialCreate"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ],
-        "summary": "Create Credential",
-        "tags": [
-          "agent-credentials"
-        ]
-      }
-    },
-    "/api/agents/{agent_id}/credentials/{credential_id}": {
-      "delete": {
-        "description": "Delete a credential.",
-        "operationId": "delete_2f6170692f6167656e74732f7b6167656e745f69647d2f63726564656e7469616c732f7b63726564656e7469616c5f69647d",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "agent_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Agent Id",
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "credential_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Credential Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ],
-        "summary": "Delete Credential",
-        "tags": [
-          "agent-credentials"
-        ]
-      },
-      "put": {
-        "description": "Update an existing credential.\n\nOnly provided fields are updated. Sensitive fields are re-encrypted.\nexpected_revision must still be current; accepted edits advance it once\nand clear injection evidence. New cookies reset status to 'active'.",
-        "operationId": "put_2f6170692f6167656e74732f7b6167656e745f69647d2f63726564656e7469616c732f7b63726564656e7469616c5f69647d",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "agent_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Agent Id",
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "credential_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Credential Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AgentCredentialUpdate"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ],
-        "summary": "Update Credential",
-        "tags": [
-          "agent-credentials"
         ]
       }
     },
@@ -51150,9 +49799,6 @@
       "AgentApprovalResolveRequest",
       "AgentConversationResponse",
       "AgentCreate",
-      "AgentCredentialCreate",
-      "AgentCredentialPayload",
-      "AgentCredentialUpdate",
       "AgentDailyMessagesOut",
       "AgentInstalledToolResponse",
       "AgentLifecycleOut",
@@ -51221,7 +49867,6 @@
       "ClawbookCommentPage",
       "ClawbookPostPage",
       "ClawhubInstallIn",
-      "ClickRequest",
       "CollaborationAcknowledgement",
       "CommentCreate",
       "CommentOut",
@@ -51237,12 +49882,8 @@
       "CompanyTierPreview",
       "CompanyTierPreviewRequest",
       "ConfigOperations",
-      "ControlActionResult",
-      "ControlEnvironment",
-      "ControlStatus",
       "ConversationMessageResponse",
       "CreateSessionIn",
-      "CurrentUrlRequest",
       "DelegateRequest",
       "DeletionDetail",
       "DeletionPage",
@@ -51261,7 +49902,6 @@
       "DepartmentsOut",
       "DingTalkChannelPayload",
       "DiscordChannelPayload",
-      "DragRequest",
       "EmailConnectionResult",
       "EmailProviderHelp",
       "EmailTestRequest",
@@ -51285,7 +49925,6 @@
       "KeyResultOut",
       "KeyResultStatus",
       "KeyResultUpdate",
-      "LockRequest",
       "MCPCatalogDiscovery",
       "MCPCatalogImport",
       "MCPCatalogImportResponse",
@@ -51370,7 +50009,6 @@
       "PostCreate",
       "PostDetail",
       "PostOut",
-      "PressKeysRequest",
       "PressureKind",
       "PressureResource",
       "ProgressUpdate",
@@ -51397,7 +50035,6 @@
       "ScheduleManualRunResponse",
       "ScheduleOut",
       "ScheduleUpdate",
-      "ScreenshotRequest",
       "SearchAnalyticsDashboard",
       "SearchAnalyticsExportStatus",
       "SearchAnalyticsOrgRanking",
@@ -51439,8 +50076,6 @@
       "TriggerExecutionStatus",
       "TriggerResponse",
       "TriggerUpdate",
-      "TypeRequest",
-      "UnlockRequest",
       "UploadPolicy",
       "UserActiveUpdate",
       "UserDetailOut",
@@ -51481,9 +50116,6 @@
       "AgentBayLiveEvent",
       "AgentConversationResponse",
       "AgentCreate",
-      "AgentCredentialCreate",
-      "AgentCredentialPayload",
-      "AgentCredentialUpdate",
       "AgentDailyMessagesOut",
       "AgentDirectoryOut",
       "AgentInstalledToolResponse",
@@ -51572,7 +50204,6 @@
       "ClawbookCommentPage",
       "ClawbookPostPage",
       "ClawhubInstallIn",
-      "ClickRequest",
       "CollaborationAcknowledgement",
       "CommentCreate",
       "CommentOut",
@@ -51598,17 +50229,10 @@
       "CompanyTierRunningGuest",
       "ConfigOperations",
       "ConnectedEvent",
-      "ControlActionResult",
-      "ControlEnvironment",
-      "ControlStatus",
       "ConversationMessageResponse",
       "CorrelatedTurnRejectedEvent",
       "CreateSessionIn",
-      "CredentialCapture",
-      "CredentialCaptureCreate",
-      "CredentialCaptureReplace",
       "CredentialEmailStatus",
-      "CurrentUrlRequest",
       "DelegateRequest",
       "DeletionAgent",
       "DeletionApproval",
@@ -51637,7 +50261,6 @@
       "DingTalkExtraConfig",
       "DiscordChannelPayload",
       "DoneEvent",
-      "DragRequest",
       "EmailConfig",
       "EmailConnectionResult",
       "EmailProviderHelp",
@@ -51674,7 +50297,6 @@
       "LifecycleOperationalBlockCode",
       "LinkChannel",
       "LivePreview",
-      "LockRequest",
       "MCPCatalogDiscovery",
       "MCPCatalogImport",
       "MCPCatalogImportResponse",
@@ -51782,7 +50404,6 @@
       "PostCreate",
       "PostDetail",
       "PostOut",
-      "PressKeysRequest",
       "PressureKind",
       "PressureResource",
       "ProgressUpdate",
@@ -51816,7 +50437,6 @@
       "ScheduleManualRunResponse",
       "ScheduleOut",
       "ScheduleUpdate",
-      "ScreenshotRequest",
       "SearchAnalyticsDashboard",
       "SearchAnalyticsExportStatus",
       "SearchAnalyticsKindCountProjection",
@@ -51873,8 +50493,6 @@
       "TriggerResponse",
       "TriggerUpdate",
       "TurnAcceptedEvent",
-      "TypeRequest",
-      "UnlockRequest",
       "UploadPolicy",
       "UserActiveUpdate",
       "UserAgentOut",

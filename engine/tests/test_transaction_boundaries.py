@@ -128,7 +128,6 @@ def test_io_router_has_no_request_wide_checkout(router: APIRouter) -> None:
         main.admin_tavily_router,
         main.admin_search_analytics_router,
         main.pages_router,
-        main.credentials_router,
         main.okr_router,
         main.onboarding_router,
     ],
@@ -163,7 +162,6 @@ def test_other_crud_routers_keep_request_binding(router: APIRouter) -> None:
         main.tavily_proxy_router,
         main.pages_public_router,
         main.file_shares_public_router,
-        main.agentbay_control_router,
     ],
 )
 def test_other_io_routers_remain_unbound(router: APIRouter) -> None:
