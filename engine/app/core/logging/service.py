@@ -17,7 +17,6 @@ import time
 from typing import ClassVar, TextIO
 
 from app.core.internal_contracts import Sink
-from app.core.logging.agentbay import disable_agentbay_logger_override
 from app.core.logging.context import get_trace_id
 from app.core.logging.formatters import Formatter, JsonFormatter, TextFormatter
 from app.core.logging.levels import ERROR, INFO, coerce_level, level_name
@@ -373,7 +372,6 @@ def get_logging_service() -> LoggingService:
         if _service is None:
             _service = LoggingService.from_env()
             _service.start()
-            disable_agentbay_logger_override()
             _ = atexit.register(_atexit_shutdown)
     return _service
 
@@ -407,7 +405,6 @@ def configure_logging(
         color=color if color is not None else (_use_color(sys.stdout) and _default_format_name() != "json"),
         sink=sink,
     )
-    disable_agentbay_logger_override()
     from app.core.logging.intercept import intercept_standard_logging
 
     intercept_standard_logging()

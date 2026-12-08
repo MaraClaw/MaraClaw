@@ -10,10 +10,8 @@ from app.core.logging import (
     set_trace_id,
     trace_id_var,
 )
-from app.core.logging.agentbay import disable_agentbay_logger_override as _disable_agentbay_logger_override
 
 __all__ = [
-    "_disable_agentbay_logger_override",
     "configure_logging",
     "get_trace_id",
     "intercept_standard_logging",
