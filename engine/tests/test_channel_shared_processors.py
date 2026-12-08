@@ -14,6 +14,7 @@ from app.api import dingtalk, wecom
 from app.core.domain.channels import ChannelType
 from app.dao import agent_dao, channel_config_dao
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
+from app.db.connection import DbConnection
 from app.records.channel_config import ChannelConfigRecord
 from app.records.chat import ChatSessionRecord
 from app.services import dingtalk_stream, discord_gateway, openclaw_routing, wechat_message_processor, wecom_stream
@@ -60,7 +61,10 @@ def pipeline(context, monkeypatch):
 
     @asynccontextmanager
     async def connection():
-        yield
+        db = AsyncMock(spec=DbConnection)
+        db.fetchval.return_value = agent.tenant_id
+        db.fetchone.return_value = {"id": agent.tenant_id}
+        yield db
 
     async def locked(session_id, _agent_id):
         return shared if session_id == shared.id else route

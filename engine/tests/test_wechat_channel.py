@@ -1,12 +1,14 @@
 import asyncio
 import uuid
 from collections.abc import Sequence
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from tests.im_webhook_fixtures import channel_config
 
 from app.dao.chat_dao import chat_message_dao
+from app.db.connection import DbConnection
 from app.records.agent import AgentRecord
 from app.records.chat import ChatMessageRecord, ChatSessionRecord
 from app.records.user import UserRecord
@@ -54,7 +56,14 @@ async def test_accept_wechat_event_prepares_and_persists_without_reading_prior_h
     order.attach_mock(prepare, "prepare")
     order.attach_mock(insert_message, "persist")
     order.attach_mock(enqueue, "enqueue")
-    transaction = Mock(side_effect=AsyncMock)
+
+    @asynccontextmanager
+    async def transaction():
+        db = AsyncMock(spec=DbConnection)
+        db.fetchval.return_value = agent.tenant_id
+        db.fetchone.return_value = {"id": agent.tenant_id}
+        yield db
+
     monkeypatch.setattr(submissions, "connection_ctx", transaction)
     monkeypatch.setattr(binding, "connection_ctx", transaction)
     monkeypatch.setattr(submissions, "_authorize", AsyncMock(return_value=(agent, sender)))
