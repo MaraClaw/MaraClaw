@@ -50,7 +50,7 @@ DO $$ BEGIN CREATE TYPE agent_status_enum AS ENUM ('creating', 'running', 'idle'
 DO $$ BEGIN CREATE TYPE activity_action_enum AS ENUM ('chat_reply', 'tool_call', 'feishu_msg_sent', 'agent_msg_sent', 'web_msg_sent', 'task_created', 'task_updated', 'file_written', 'error', 'schedule_run', 'heartbeat', 'clawbook_post'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE TYPE permission_scope_enum AS ENUM ('company', 'department', 'user'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE TYPE approval_status_enum AS ENUM ('pending', 'approved', 'rejected'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-DO $$ BEGIN CREATE TYPE channel_type_enum AS ENUM ('feishu', 'wecom', 'wechat', 'whatsapp', 'dingtalk', 'slack', 'discord', 'atlassian', 'microsoft_teams', 'agentbay', 'google_chat', 'telegram', 'zalo'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE channel_type_enum AS ENUM ('feishu', 'wecom', 'wechat', 'whatsapp', 'dingtalk', 'slack', 'discord', 'atlassian', 'microsoft_teams', 'google_chat', 'telegram', 'zalo'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 ALTER TYPE channel_type_enum ADD VALUE IF NOT EXISTS 'telegram';
 ALTER TYPE channel_type_enum ADD VALUE IF NOT EXISTS 'zalo';
 DO $$ BEGIN CREATE TYPE chat_role_enum AS ENUM ('user', 'assistant', 'system', 'tool_call'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;

@@ -18,11 +18,13 @@ from psycopg.rows import DictRow, dict_row
 
 from advisory_lock_fixtures import held_advisory_lock, wait_for_advisory_waiters
 from app.config import get_settings
+from app.core.domain.channels import ChannelType
 from app.core.domain.users import UserRole
 from app.core.json_types import int_from_row
 from app.core.row_memo import clear_row_memo
 from app.core.security import check_generations, create_access_token, load_user_from_access_token
 from app.dao.agent_dao import agent_dao
+from app.dao.channel_config_dao import channel_config_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.user_dao import user_dao
 from app.dao.workspace_dao import workspace_file_revision_dao
@@ -42,6 +44,7 @@ from app.records.outbound_plan import OutboundChunk, OutboundFileChunk, Outbound
 from app.scripts import bootstrap_db
 from app.services import workspace_collaboration
 from organization_admission_fixtures import insert_admission_row
+from test_openclaw_update_postgres import agent as insert_agent, member, tenant as insert_tenant
 
 
 @pytest.fixture
@@ -122,10 +125,11 @@ async def test_existing_channel_enum_accepts_new_integrations_without_replacing_
     await schema_db.execute(
         "CREATE TYPE channel_type_enum AS ENUM "
         "('feishu', 'wecom', 'wechat', 'whatsapp', 'dingtalk', 'slack', 'discord', "
-        "'atlassian', 'microsoft_teams', 'agentbay', 'google_chat')"
+        "'atlassian', 'microsoft_teams', 'retired_connector')"
     )
     await schema_db.execute("CREATE TABLE legacy_channel_probe (channel channel_type_enum PRIMARY KEY, body TEXT)")
     await schema_db.execute("INSERT INTO legacy_channel_probe VALUES ('whatsapp', 'preserved')")
+    await schema_db.execute("INSERT INTO legacy_channel_probe VALUES ('retired_connector', 'retired')")
     original_type = await schema_db.fetchone("SELECT 'channel_type_enum'::regtype::oid AS oid")
     with pytest.raises(DbError):
         await schema_db.fetchone("SELECT %(channel)s::channel_type_enum", {"channel": "telegram"})
@@ -134,12 +138,41 @@ async def test_existing_channel_enum_accepts_new_integrations_without_replacing_
     for channel in ("telegram", "zalo"):
         row = await schema_db.fetchone("SELECT %(channel)s::channel_type_enum::text AS channel", {"channel": channel})
         assert row == {"channel": channel}
+    company = await insert_tenant(schema_db)
+    owner = await member(schema_db, company)
+    agent_id = await insert_agent(schema_db, company, owner)
     await bootstrap_db.main()
 
     assert await schema_db.fetchone("SELECT 'channel_type_enum'::regtype::oid AS oid") == original_type
-    assert await schema_db.fetchall("SELECT channel::text AS channel, body FROM legacy_channel_probe") == [
-        {"channel": "whatsapp", "body": "preserved"}
+    assert await schema_db.fetchall("SELECT channel::text AS channel, body FROM legacy_channel_probe ORDER BY 1") == [
+        {"channel": "retired_connector", "body": "retired"},
+        {"channel": "whatsapp", "body": "preserved"},
     ]
+
+    await bootstrap_db.init_pool()
+    retired_id = uuid4()
+    await schema_db.execute(
+        "INSERT INTO channel_configs (id, agent_id, channel_type, app_secret, is_configured, is_connected) "
+        "VALUES (%(id)s, %(agent)s, 'retired_connector', 'unreadable legacy secret', true, false)",
+        {"id": retired_id, "agent": agent_id},
+    )
+    assert await channel_config_dao.get(retired_id) is None
+    assert await channel_config_dao.get_for_admission(retired_id) is None
+    assert await channel_config_dao.get_first_for_agent(agent_id) is None
+    retained = await channel_config_dao.create(
+        obj_in={
+            "agent_id": agent_id,
+            "channel_type": ChannelType.SLACK,
+            "app_secret": "retained",
+            "is_configured": True,
+            "is_connected": False,
+        }
+    )
+    assert await channel_config_dao.get(retained.id) == retained
+    assert await channel_config_dao.get_for_admission(retained.id) == retained
+    assert await channel_config_dao.get_first_for_agent(agent_id) == retained
+    await agent_dao.delete_with_related(agent_id)
+    assert await agent_dao.get(agent_id) is None
 
 
 async def test_fresh_init_and_rerun_preserve_current_schema(schema_db: DbConnection) -> None:
@@ -148,6 +181,10 @@ async def test_fresh_init_and_rerun_preserve_current_schema(schema_db: DbConnect
     await bootstrap_db.main()
     await bootstrap_db.main()
     # Then current patch-origin defaults, columns, indexes, constraints and seed survive.
+    assert {
+        row["value"]
+        for row in await schema_db.fetchall("SELECT unnest(enum_range(NULL::channel_type_enum))::text value")
+    } == {kind.value for kind in ChannelType}
     columns = await schema_db.fetchall(
         "SELECT table_name, column_name, column_default, is_generated, is_nullable, data_type "
         "FROM information_schema.columns "

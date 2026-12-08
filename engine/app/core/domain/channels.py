@@ -13,7 +13,6 @@ class ChannelType(StrEnum):
     DISCORD = "discord"
     ATLASSIAN = "atlassian"
     MICROSOFT_TEAMS = "microsoft_teams"
-    AGENTBAY = "agentbay"
     GOOGLE_CHAT = "google_chat"
     TELEGRAM = "telegram"
     ZALO = "zalo"

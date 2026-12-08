@@ -28,6 +28,8 @@ _COLUMNS = (
     "created_at",
     "updated_at",
 )
+# Compare text so old database enums can have retired labels and lack current labels.
+_SUPPORTED_TYPES = [channel.value for channel in ChannelType]
 
 
 @final
@@ -64,11 +66,20 @@ class ChannelConfigDAO(BaseDAO[ChannelConfigRecord]):
         )
         return await super().update(db_obj=db_obj, obj_in=data)
 
+    @override
+    async def get(self, record_id: UUID) -> ChannelConfigRecord | None:
+        return await self._get_supported(record_id, lock=False)
+
     async def get_for_admission(self, config_id: UUID) -> ChannelConfigRecord | None:
+        return await self._get_supported(config_id, lock=True)
+
+    async def _get_supported(self, config_id: UUID, *, lock: bool) -> ChannelConfigRecord | None:
         async with self.session() as db:
+            lock_clause = " FOR SHARE" if lock else ""
             row = await db.fetchone(
-                f"SELECT {self._select_list()} FROM channel_configs WHERE id = %(id)s FOR SHARE",
-                {"id": config_id},
+                f"SELECT {self._select_list()} FROM channel_configs "
+                f"WHERE id = %(id)s AND channel_type::text = ANY(%(types)s::text[]){lock_clause}",
+                {"id": config_id, "types": _SUPPORTED_TYPES},
             )
             return self._from_row(row) if row is not None else None
 
@@ -97,11 +108,12 @@ class ChannelConfigDAO(BaseDAO[ChannelConfigRecord]):
             return self._from_row(row) if row is not None else None
 
     async def get_first_for_agent(self, agent_id: UUID) -> ChannelConfigRecord | None:
-        """Return any channel config row for the agent (first match)."""
+        """Return the first supported channel config for the agent."""
         async with self.session() as db:
             row = await db.fetchone(
-                f"SELECT {self._select_list()} FROM channel_configs WHERE agent_id = %(agent_id)s LIMIT 1",
-                {"agent_id": agent_id},
+                f"SELECT {self._select_list()} FROM channel_configs "
+                "WHERE agent_id = %(agent_id)s AND channel_type::text = ANY(%(types)s::text[]) LIMIT 1",
+                {"agent_id": agent_id, "types": _SUPPORTED_TYPES},
             )
             return self._from_row(row) if row is not None else None
 

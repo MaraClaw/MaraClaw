@@ -320,7 +320,7 @@ async def update_in_transaction(db, statement, row_id):
 
 
 PROVIDERS = frozenset(IM_PROVIDER_KEYS.values())
-NOT_IM_CHANNELS = ("web", "agent", "atlassian", "agentbay", "irc", "", " Web\t")
+NOT_IM_CHANNELS = ("web", "agent", "atlassian", "irc", "", " Web\t")
 # Names as Python strips and lowers them: padded with other whitespace, mixed case, a Kelvin sign for a k.
 PADDED_SPELLINGS = {
     " Slack ": "slack",

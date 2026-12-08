@@ -69,7 +69,7 @@ async def test_agent_delivery_is_atomic_and_does_not_repeat_after_restart(
     assert reply.conversation_id == (conversation or f"gw_agent_{store.destination.id}_{store.source.id}")
 
 
-@pytest.mark.parametrize("channel", ["", "web", "agent", "unknown", "atlassian", "agentbay"])
+@pytest.mark.parametrize("channel", ["", "web", "agent", "unknown", "atlassian"])
 async def test_im_channel_changes_remain_unacknowledged(store: RelayStore, channel: str) -> None:
     # Given
     row = store.intent("im")
@@ -487,4 +487,4 @@ async def test_every_claim_states_the_free_allowance_of_each_provider(
     assert allowance is not None
     assert set(allowance.values()) == {3}
     assert {"slack", "microsoft_teams", "zalo_personal", "google_chat", "telegram"} <= set(allowance)
-    assert not {"web", "agent", "atlassian", "agentbay"} & set(allowance)
+    assert not {"web", "agent", "atlassian"} & set(allowance)

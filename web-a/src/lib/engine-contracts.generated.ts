@@ -329,9 +329,9 @@ export type ChangePasswordRequest = z.infer<typeof ChangePasswordRequestSchema>;
 export const ChangePasswordResponseSchema = z.looseObject({ ["access_token"]: z.string().optional(), ["must_change_password"]: z.boolean(), ["ok"]: z.boolean() });
 export type ChangePasswordResponse = z.infer<typeof ChangePasswordResponseSchema>;
 
-export const ChannelTypeValues = ["feishu","wecom","wechat","whatsapp","dingtalk","slack","discord","atlassian","microsoft_teams","agentbay","google_chat","telegram","zalo"] as const;
-export const ChannelType = { FEISHU: "feishu", WECOM: "wecom", WECHAT: "wechat", WHATSAPP: "whatsapp", DINGTALK: "dingtalk", SLACK: "slack", DISCORD: "discord", ATLASSIAN: "atlassian", MICROSOFT_TEAMS: "microsoft_teams", AGENTBAY: "agentbay", GOOGLE_CHAT: "google_chat", TELEGRAM: "telegram", ZALO: "zalo" } as const;
-export const ChannelTypeSchema = z.intersection(z.union([z.literal("feishu"), z.literal("wecom"), z.literal("wechat"), z.literal("whatsapp"), z.literal("dingtalk"), z.literal("slack"), z.literal("discord"), z.literal("atlassian"), z.literal("microsoft_teams"), z.literal("agentbay"), z.literal("google_chat"), z.literal("telegram"), z.literal("zalo")]), z.string());
+export const ChannelTypeValues = ["feishu","wecom","wechat","whatsapp","dingtalk","slack","discord","atlassian","microsoft_teams","google_chat","telegram","zalo"] as const;
+export const ChannelType = { FEISHU: "feishu", WECOM: "wecom", WECHAT: "wechat", WHATSAPP: "whatsapp", DINGTALK: "dingtalk", SLACK: "slack", DISCORD: "discord", ATLASSIAN: "atlassian", MICROSOFT_TEAMS: "microsoft_teams", GOOGLE_CHAT: "google_chat", TELEGRAM: "telegram", ZALO: "zalo" } as const;
+export const ChannelTypeSchema = z.intersection(z.union([z.literal("feishu"), z.literal("wecom"), z.literal("wechat"), z.literal("whatsapp"), z.literal("dingtalk"), z.literal("slack"), z.literal("discord"), z.literal("atlassian"), z.literal("microsoft_teams"), z.literal("google_chat"), z.literal("telegram"), z.literal("zalo")]), z.string());
 export type ChannelType = z.infer<typeof ChannelTypeSchema>;
 
 export const ChannelCatalogEntrySchema = z.looseObject({ ["channel_type"]: ChannelTypeSchema, ["display_name"]: z.string(), ["supports_inbound"]: z.boolean(), ["supports_proactive"]: z.boolean(), ["transport"]: z.string() });

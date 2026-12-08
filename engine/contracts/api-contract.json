@@ -5044,7 +5044,6 @@
           "discord",
           "atlassian",
           "microsoft_teams",
-          "agentbay",
           "google_chat",
           "telegram",
           "zalo"
@@ -5061,7 +5060,6 @@
           "DISCORD",
           "ATLASSIAN",
           "MICROSOFT_TEAMS",
-          "AGENTBAY",
           "GOOGLE_CHAT",
           "TELEGRAM",
           "ZALO"
