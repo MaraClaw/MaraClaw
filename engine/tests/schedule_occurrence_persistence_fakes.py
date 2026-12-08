@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import final
 from uuid import UUID
 
+from app.dao.agent_billing_gate import claim_candidate_sql
 from app.records.schedule import AgentScheduleRecord
 
 NOW = datetime(2026, 10, 15, 12, tzinfo=UTC)
@@ -44,7 +45,7 @@ class _Cursor:
         pool = self.raw.pool
         if sql.startswith("SELECT"):
             if "FOR UPDATE SKIP LOCKED" in sql:
-                assert "WHERE is_enabled IS TRUE AND (" in sql
+                assert f"WHERE is_enabled IS TRUE AND {claim_candidate_sql('agent_schedules.agent_id')} AND (" in sql
                 assert "(pending_due_at IS NULL AND next_run_at <= %(now)s " in sql
                 assert "AND (ends_at IS NULL OR next_run_at < ends_at)) OR " in sql
                 assert "(pending_due_at IS NOT NULL AND lease_expires_at <= %(now)s)" in sql
