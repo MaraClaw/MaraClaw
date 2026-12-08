@@ -61,7 +61,11 @@ for (const dependency of Object.keys(dependencies)) {
 
 log "checking the Zalo Bot bridge in $image"
 zalo_bot_reply="$(printf '{}\n' | docker run --rm -i --network none --workdir /app/connectors/zalo_bot \
-    --entrypoint node "$image" dist/src/bridge.js)" || fail "the Zalo Bot bridge could not start"
+    --entrypoint sh "$image" -ec '
+        test -s vendor/zalo-bot-js/LICENSE
+        test ! -e node_modules
+        exec node dist/src/bridge.js
+    ')" || fail "the Zalo Bot bridge must start with its SDK license and without runtime npm packages"
 [ "$zalo_bot_reply" = '{"ok":false,"code":"invalid_request"}' ] || fail "the Zalo Bot bridge returned an invalid frame"
 
 # --- Timeouts come from the image: the stop timeout is what start-from-docker.sh configures (HTTP grace + cleanup budget + margin) ---

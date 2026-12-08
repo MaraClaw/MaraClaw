@@ -140,6 +140,9 @@ REQUIRED_INPUTS: Final = (
     "connectors/zalo_bot/package.json",
     "connectors/zalo_bot/package-lock.json",
     "connectors/zalo_bot/src/bridge.ts",
+    "connectors/zalo_bot/vendor/zalo-bot-js/LICENSE",
+    "connectors/zalo_bot/vendor/zalo-bot-js/src/index.ts",
+    "connectors/zalo_bot/vendor/zalo-bot-js/tsconfig.json",
 )
 
 

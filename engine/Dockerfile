@@ -22,7 +22,7 @@ WORKDIR /bridge
 COPY connectors/zalo_bot/package.json connectors/zalo_bot/package-lock.json ./
 RUN npm ci --ignore-scripts
 COPY connectors/zalo_bot/ ./
-RUN npm test && npm prune --omit=dev --ignore-scripts
+RUN npm test
 
 FROM python:3.15.2-slim-trixie AS deps
 
@@ -136,7 +136,7 @@ COPY --from=zalo_personal --chown=maraclaw:maraclaw /bridge/dist/ /app/connector
 COPY --from=zalo_personal --chown=maraclaw:maraclaw /bridge/node_modules/ /app/connectors/zalo_personal/node_modules/
 COPY --from=zalo_bot --chown=maraclaw:maraclaw /bridge/package.json /app/connectors/zalo_bot/package.json
 COPY --from=zalo_bot --chown=maraclaw:maraclaw /bridge/dist/src/ /app/connectors/zalo_bot/dist/src/
-COPY --from=zalo_bot --chown=maraclaw:maraclaw /bridge/node_modules/ /app/connectors/zalo_bot/node_modules/
+COPY --from=zalo_bot --chown=maraclaw:maraclaw /bridge/dist/vendor/ /app/connectors/zalo_bot/dist/vendor/
 RUN test "$(node --version)" = "v26.14.0"
 
 # Prove docling converts in this image, offline from the baked weights (not host-only).
