@@ -53,13 +53,13 @@ function expectedPost(endpoint: 'getMe' | 'sendMessage', body: object) {
   };
 }
 
-test('getMe accepts an account ID without is_bot on the official origin', () => {
+void test('getMe accepts an account ID without is_bot on the official origin', () => {
   expectCli(JSON.stringify(identify), { ok: true, id: '001.Bot_acct-99' }, [expectedPost('getMe', {})], {
     body: JSON.stringify({ ok: true, result: { id: '001.Bot_acct-99', display_name: 'Trợ lý' } }),
   });
 });
 
-test('sendMessage posts plain text up to 2,000 Unicode code points and returns its provider receipt', () => {
+void test('sendMessage posts plain text up to 2,000 Unicode code points and returns its provider receipt', () => {
   const text = ` ${'🌱'.repeat(1_998)}\n`;
   const frame = JSON.stringify({ ...send, text }).replaceAll('🌱', '\\ud83c\\udf31');
   expectCli(frame, { ok: true, id: '000provider_42' }, [expectedPost('sendMessage', { chat_id: send.chat_id, text })], {
@@ -77,7 +77,7 @@ for (const [name, input] of [
   ['invalid UTF-8', Buffer.concat([Buffer.from(JSON.stringify(identify)), Buffer.from([0xff])])],
   ['unbounded frame padding', `${JSON.stringify(identify)}${' '.repeat(32 * 1024)}`],
 ] as const) {
-  test(`refuses ${name} before provider access`, () => {
+  void test(`refuses ${name} before provider access`, () => {
     expectCli(input, { ok: false, code: 'invalid_request' }, [], {});
   });
 }
@@ -93,11 +93,24 @@ for (const [name, fixture, code] of [
   ['invalid JSON with private data', { body: `not JSON: ${token}` }, 'invalid_response'],
   ['oversized decoded response', { body: `{"ok":true,"result":{"message_id":"looks-valid"}}${' '.repeat(16 * 1024)}` }, 'invalid_response'],
   ['HTTP 401 with private details', { status: 401, body: `raw ${token}` }, 'credentials_rejected'],
+  ['Zalo 401 on HTTP 200', { body: '{"ok":false,"error_code":401}' }, 'credentials_rejected'],
+  ['Zalo bad request on HTTP 401', { status: 401, body: '{"ok":false,"error_code":400}' }, 'provider_rejected'],
+  ['Zalo 403 on HTTP 403', {
+    status: 403,
+    body: JSON.stringify({ ok: false, error_code: 403, description: `raw ${token}` }),
+  }, 'transport_failed'],
+  ['bare HTTP 403', { status: 403, body: 'Forbidden' }, 'transport_failed'],
+  ['Zalo maintenance on HTTP 200', { body: '{"ok":false,"error_code":503}' }, 'transport_failed'],
+  ['Zalo invalid chat', { status: 400, body: '{"ok":false,"error_code":410}' }, 'chat_unavailable'],
+  ['Zalo send permission denial', { body: '{"ok":false,"error_code":422}' }, 'sending_not_permitted'],
+  ['Zalo content rejection', { body: '{"ok":false,"error_code":423}' }, 'content_rejected'],
+  ['Zalo monthly quota exhaustion', { status: 429, body: '{"ok":false,"error_code":429}' }, 'quota_exhausted'],
+  ['HTTP 429 without an API code', { status: 429 }, 'provider_rejected'],
   ['redirect to a different origin', { status: 302 }, 'transport_failed'],
   ['network error with request URL', { mode: 'network-error' }, 'transport_failed'],
   ['deadline while reading the response body', { mode: 'stalled-body' }, 'transport_failed'],
 ] as const satisfies readonly (readonly [string, Fixture, string])[]) {
-  test(`send fails closed on ${name} without retry or error disclosure`, () => {
+  void test(`send fails closed on ${name} without retry or error disclosure`, () => {
     expectCli(JSON.stringify(send), { ok: false, code }, [expectedPost('sendMessage', {
       chat_id: send.chat_id,
       text: send.text,
@@ -105,7 +118,7 @@ for (const [name, fixture, code] of [
   });
 }
 
-test('getMe refuses an explicitly non-bot account', () => {
+void test('getMe refuses an explicitly non-bot account', () => {
   expectCli(JSON.stringify(identify), { ok: false, code: 'invalid_response' }, [expectedPost('getMe', {})], {
     body: '{"ok":true,"result":{"id":"account-1","is_bot":false}}',
   });

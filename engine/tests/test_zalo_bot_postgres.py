@@ -35,6 +35,8 @@ __all__ = ["channel_db", "receipt_db"]
 
 _TOKEN = "synthetic-zalo-token"
 _REPLACEMENT_TOKEN = "synthetic-replacement-token"
+_OUTAGE_TOKEN = "synthetic-outage-token"
+_QUOTA_TOKEN = "synthetic-quota-token"
 _SECRET = "synthetic-hook-secret"
 _HEADERS = {"X-Bot-Api-Secret-Token": _SECRET}
 _ACCOUNT = "bot.primary"
@@ -43,20 +45,26 @@ _SENDER = "user.15550001"
 _PROVIDER = """
 const { appendFileSync } = require("node:fs");
 const { createRequire } = require("node:module");
-const { getLanguage } = createRequire(process.argv[1])("zalo-bot-js");
+const { getLanguage } = createRequire(process.argv[1])("../vendor/zalo-bot-js/src/index.js");
 globalThis.fetch = async (input, options) => {
   const url = new URL(input);
-  const match = /^\\/bot(synthetic-zalo-token|synthetic-replacement-token)\\/(getMe|sendMessage)$/.exec(url.pathname);
+  const match = /^\\/bot(synthetic-(?:zalo|replacement|outage|quota)-token)\\/(getMe|sendMessage)$/.exec(url.pathname);
   if (url.origin !== "https://bot-api.zaloplatforms.com" || !match || options.method !== "POST") {
     return Response.json({ ok: false, error_code: 401 }, { status: 401 });
   }
   appendFileSync(LOG_PATH, JSON.stringify({
     method: match[2], body: JSON.parse(options.body), language: getLanguage(),
     leaked: Boolean(process.env.MARACLAW_ZALO_TEST_CANARY ||
-      process.argv.join(" ").includes("synthetic-zalo-token") ||
-      Object.values(process.env).includes("synthetic-zalo-token"))
+      process.argv.join(" ").includes(match[1]) ||
+      Object.values(process.env).includes(match[1]))
   }) + "\\n");
-  const account = match[1] === "synthetic-zalo-token" ? "bot.primary" : "bot.replacement";
+  if (match[1] === "synthetic-outage-token") {
+    return Response.json({ ok: false, error_code: 403, description: `failure: ${match[1]}` }, { status: 403 });
+  }
+  if (match[1] === "synthetic-quota-token" && match[2] === "sendMessage") {
+    return Response.json({ ok: false, error_code: 429, description: `failure: ${match[1]}` }, { status: 429 });
+  }
+  const account = match[1] === "synthetic-replacement-token" ? "bot.replacement" : "bot.primary";
   const result = match[2] === "getMe" ? { id: account } : { message_id: "reply.1" };
   return Response.json({ ok: true, result });
 };
@@ -291,6 +299,30 @@ async def test_config_validation_and_other_config_paths_cannot_install_bot_crede
         is None
     )
     assert not await anyio.Path(wire_log).exists()
+
+
+async def test_zalo_service_outage_does_not_reject_the_bot_token(bot_api: _BotApi, wire_log: Path) -> None:
+    response = await bot_api.client.post(bot_api.path, json={"bot_token": _OUTAGE_TOKEN, "webhook_secret": _SECRET})
+
+    assert response.status_code == 502
+    assert _OUTAGE_TOKEN not in response.text
+    assert [call["method"] for call in await _provider_calls(wire_log)] == ["getMe"]
+    assert (
+        await channel_config_dao.get_for_agent(agent_id=bot_api.fixture.db.agent.id, channel_type=ChannelType.ZALO_BOT)
+        is None
+    )
+
+
+async def test_zalo_monthly_quota_exhaustion_ends_the_pending_reply(bot_api: _BotApi, wire_log: Path) -> None:
+    configured = await bot_api.client.post(bot_api.path, json={"bot_token": _QUOTA_TOKEN, "webhook_secret": _SECRET})
+    assert configured.status_code == 201, configured.text
+    hook = f"/api/channel/zalo_bot/{configured.json()['id']}/bot-{_ACCOUNT}/webhook"
+    await _link(bot_api, hook)
+    accepted = await bot_api.client.post(hook, json=_message("quota", "A linked member"), headers=_HEADERS)
+    assert accepted.status_code == 200, accepted.text
+
+    assert await _relay_one(bot_api, "Reply") == "zalo_bot: quota_exhausted"
+    assert [call["method"] for call in await _provider_calls(wire_log)] == ["getMe", "sendMessage"]
 
 
 async def test_relinked_chat_cannot_receive_previous_members_pending_reply(bot_api: _BotApi, wire_log: Path) -> None:

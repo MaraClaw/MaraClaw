@@ -1,4 +1,4 @@
-"""Restricted process boundary for the pinned Node Zalo Bot SDK."""
+"""Restricted process boundary for the vendored Node Zalo Bot SDK."""
 
 import json
 import os
@@ -24,7 +24,15 @@ _BRIDGE: Final = Path(__file__).resolve().parents[3] / "connectors/zalo_bot/dist
 _SLOTS: Final = anyio.CapacityLimiter(8)
 _TOKEN: Final = TypeAdapter(ZaloBotToken)
 type _ErrorCode = Literal[
-    "invalid_request", "credentials_rejected", "provider_rejected", "transport_failed", "invalid_response"
+    "invalid_request",
+    "credentials_rejected",
+    "provider_rejected",
+    "transport_failed",
+    "invalid_response",
+    "chat_unavailable",
+    "sending_not_permitted",
+    "content_rejected",
+    "quota_exhausted",
 ]
 
 
@@ -71,8 +79,12 @@ async def _call(payload: JsonObject) -> str:
             return identifier
         case _BridgeFailure(code="credentials_rejected"):
             raise ProviderPermanentError(provider, "credentials_rejected")
-        case _BridgeFailure(code="invalid_request"):
-            raise ProviderPayloadRejectedError(provider, "invalid_request")
+        case _BridgeFailure(code=("invalid_request" | "content_rejected") as code):
+            raise ProviderPayloadRejectedError(provider, code)
+        case _BridgeFailure(code=("chat_unavailable" | "sending_not_permitted" | "quota_exhausted") as code) if (
+            payload["action"] == "send"
+        ):
+            raise ProviderPermanentError(provider, code)
         case _BridgeFailure(code=code):
             raise ProviderDeliveryError(provider, code)
 

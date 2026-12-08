@@ -1,8 +1,8 @@
-import sdk = require('zalo-bot-js');
+import sdk = require('../vendor/zalo-bot-js/src/index.js');
 import process = require('node:process');
 
 const { stdin, stdout } = process;
-const origin = 'https://bot-api.zaloplatforms.com';
+const origin = sdk.BASE_URL;
 const requestLimit = 32 * 1024;
 const responseLimit = 16 * 1024;
 const deadlineMs = 5_000;
@@ -13,7 +13,8 @@ const oneAttempt = { retryPolicy: { maxAttempts: 1 } };
 type RequestFrame =
   | { readonly action: 'identify'; readonly token: string }
   | { readonly action: 'send'; readonly token: string; readonly chat_id: string; readonly text: string };
-type ProviderFailure = 'credentials_rejected' | 'provider_rejected' | 'transport_failed' | 'invalid_response';
+type ProviderFailure = 'credentials_rejected' | 'provider_rejected' | 'transport_failed' | 'invalid_response'
+  | 'chat_unavailable' | 'sending_not_permitted' | 'content_rejected' | 'quota_exhausted';
 type Reply = { readonly ok: true; readonly id: string }
   | { readonly ok: false; readonly code: ProviderFailure | 'invalid_request' };
 
@@ -47,7 +48,7 @@ async function readRequest(): Promise<RequestFrame | undefined> {
     const fields = Object.keys(value).length;
     if (action === 'identify' && fields === 2) return { action, token };
     if (action === 'send' && fields === 4 && typeof chat_id === 'string' && accountIdPattern.test(chat_id)
-      && typeof text === 'string' && text.isWellFormed() && text.trim() !== '' && [...text].length <= 2_000) {
+      && typeof text === 'string' && text.isWellFormed() && text.trim() !== '' && Array.from(text).length <= 2_000) {
       return { action, token, chat_id, text };
     }
     return undefined;
@@ -66,9 +67,12 @@ async function readResponse(response: Response): Promise<unknown> {
     for (;;) {
       const chunk = await reader.read();
       if (chunk.done) break;
-      if (size + chunk.value.byteLength > bytes.length) throw new BridgeFailure('invalid_response');
-      bytes.set(chunk.value, size);
-      size += chunk.value.byteLength;
+      const value: unknown = chunk.value;
+      if (!(value instanceof Uint8Array) || size + value.byteLength > bytes.length) {
+        throw new BridgeFailure('invalid_response');
+      }
+      bytes.set(value, size);
+      size += value.byteLength;
     }
   } finally {
     reader.releaseLock();
@@ -78,6 +82,23 @@ async function readResponse(response: Response): Promise<unknown> {
   } catch (error) {
     if (error instanceof SyntaxError || error instanceof TypeError) throw new BridgeFailure('invalid_response');
     throw error;
+  }
+}
+
+function classifyProviderFailure(status: number, errorCode: unknown): ProviderFailure {
+  // Zalo's JSON error codes are distinct from HTTP status; API code 403 means a service outage.
+  switch (errorCode) {
+    case 401: return 'credentials_rejected';
+    case 403:
+    case 503: return 'transport_failed';
+    case 410: return 'chat_unavailable';
+    case 422: return 'sending_not_permitted';
+    case 423: return 'content_rejected';
+    case 429: return 'quota_exhausted';
+    default:
+      if (status === 401 && typeof errorCode !== 'number') return 'credentials_rejected';
+      if (status === 403 || status >= 500) return 'transport_failed';
+      return 'provider_rejected';
   }
 }
 
@@ -99,34 +120,38 @@ class OfficialRequest extends sdk.BaseRequest {
     const timeout = setTimeout(() => controller.abort(), this.readTimeout);
     try {
       const response = await fetch(url, {
-        method,
+        method: 'POST',
         redirect: 'error',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data ?? {}),
         signal: controller.signal,
       });
       const { status } = response;
-      if (status === 401 || status === 403) throw new BridgeFailure('credentials_rejected');
-      if (status < 200 || (status >= 300 && status < 400) || status >= 500) {
+      if (status < 200 || (status >= 300 && status < 400)) {
         throw new BridgeFailure('transport_failed');
       }
-      if (!response.ok) throw new BridgeFailure('provider_rejected');
-      const payload = await readResponse(response);
-      if (!isObject(payload)) throw new BridgeFailure('invalid_response');
-      if (payload['ok'] === false) throw new BridgeFailure('provider_rejected');
-      const result = payload['result'];
-      if (payload['ok'] !== true || !isObject(result)) throw new BridgeFailure('invalid_response');
+      const payload = await readResponse(response).catch((error: unknown) => {
+        if (!response.ok && error instanceof BridgeFailure && error.code === 'invalid_response') return undefined;
+        throw error;
+      });
+      const envelope: Record<string, unknown> = isObject(payload) ? payload : {};
+      const { ok, error_code: errorCode, result } = envelope;
+      if (ok === false) {
+        throw new BridgeFailure(classifyProviderFailure(status, errorCode));
+      }
+      if (!response.ok) throw new BridgeFailure(classifyProviderFailure(status, undefined));
+      if (ok !== true || !isObject(result)) throw new BridgeFailure('invalid_response');
 
       // Only a validated receipt reaches SDK model construction, never its synthetic ID path.
       if (endpoint === 'getMe') {
-        const id = result['id'];
-        if (typeof id !== 'string' || !accountIdPattern.test(id) || result['is_bot'] === false) {
+        const { id, is_bot: isBot } = result;
+        if (typeof id !== 'string' || !accountIdPattern.test(id) || isBot === false) {
           throw new BridgeFailure('invalid_response');
         }
         return { status, body: JSON.stringify({ ok: true, result: { id } }) };
       }
 
-      const id = result['message_id'];
+      const { message_id: id } = result;
       if (typeof id !== 'string' || id.trim() === '' || !id.isWellFormed() || id.startsWith('local-')) {
         throw new BridgeFailure('invalid_response');
       }
@@ -143,7 +168,7 @@ async function reply(): Promise<Reply> {
     const frame = await readRequest();
     if (!frame) return { ok: false, code: 'invalid_request' };
     const request = new OfficialRequest(frame);
-    const bot = new sdk.Bot({ token: frame.token, baseUrl: origin, request, pollingRequest: request });
+    const bot = new sdk.Bot({ token: frame.token, request, pollingRequest: request });
     switch (frame.action) {
       case 'identify':
         return { ok: true, id: (await bot.getMe(oneAttempt)).id };

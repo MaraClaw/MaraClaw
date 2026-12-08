@@ -7,16 +7,16 @@
     "node": ">=26"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test dist/test/*.test.js",
+    "build": "tsc -b",
+    "lint": "oxlint --type-aware --deny-warnings src test vendor/zalo-bot-js/src",
+    "test": "npm run build && npm run lint && node --test dist/test/*.test.js",
     "start": "node dist/src/bridge.js"
-  },
-  "dependencies": {
-    "zalo-bot-js": "0.2.3"
   },
   "devDependencies": {
     "@tsconfig/node26": "26.0.2",
     "@types/node": "26.6.11",
+    "oxlint": "1.97.0",
+    "oxlint-tsgolint": "7.0.2009",
     "typescript": "npm:@typescript/typescript6@6.0.2"
   }
 }
