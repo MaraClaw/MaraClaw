@@ -335,6 +335,7 @@ Stored on `channel_configs.channel_type` (`channel_type_enum`):
 | `whatsapp` | WhatsApp | Cloud webhook / Personal QR connector | `api/whatsapp.py`, `channels/whatsapp_personal_supervisor.py` (proactive not registered) |
 | `telegram` | Telegram bot | Bot API webhook | `api/telegram.py`, `channels/telegram.py` |
 | `zalo` | Zalo personal | QR login / live listener | `api/zalo_personal.py`, `channels/zalo_personal_supervisor.py` |
+| `zalo-bot` | Zalo Bot Platform | HTTPS webhook | `api/zalo_bot.py`, [SDK evaluation and setup](zalo-bot.md) |
 | `atlassian` | Atlassian tools | not chat inbound | `api/atlassian.py` |
 
 Aliases (`teams` → `microsoft_teams`, `gchat` → `google_chat`, …) live in
