@@ -10663,7 +10663,8 @@
       "LinkChannel": {
         "enum": [
           "telegram",
-          "zalo"
+          "zalo",
+          "zalo-bot"
         ],
         "type": "string"
       },
@@ -26048,7 +26049,8 @@
             "schema": {
               "enum": [
                 "telegram",
-                "zalo"
+                "zalo",
+                "zalo-bot"
               ],
               "title": "Channel",
               "type": "string"
@@ -26100,7 +26102,8 @@
             "schema": {
               "enum": [
                 "telegram",
-                "zalo"
+                "zalo",
+                "zalo-bot"
               ],
               "title": "Channel",
               "type": "string"
@@ -26161,7 +26164,8 @@
             "schema": {
               "enum": [
                 "telegram",
-                "zalo"
+                "zalo",
+                "zalo-bot"
               ],
               "title": "Channel",
               "type": "string"

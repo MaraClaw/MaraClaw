@@ -343,8 +343,8 @@ export type ChannelConfigCreate = z.infer<typeof ChannelConfigCreateSchema>;
 export const ChannelConfigOutSchema = z.looseObject({ ["agent_id"]: z.guid(), ["app_id"]: z.union([z.string(), z.null()]).optional(), ["app_secret"]: z.union([z.string(), z.null()]).optional(), ["channel_type"]: ChannelTypeSchema, ["created_at"]: z.union([z.iso.datetime({ offset: true, local: true }), z.null()]).optional(), ["encrypt_key"]: z.union([z.string(), z.null()]).optional(), ["extra_config"]: z.union([JsonOutputObjectSchema, z.null()]).optional(), ["id"]: z.guid(), ["is_configured"]: z.boolean(), ["is_connected"]: z.boolean(), ["last_tested_at"]: z.union([z.iso.datetime({ offset: true, local: true }), z.null()]).optional(), ["verification_token"]: z.union([z.string(), z.null()]).optional() });
 export type ChannelConfigOut = z.infer<typeof ChannelConfigOutSchema>;
 
-export const LinkChannelValues = ["telegram","zalo"] as const;
-export const LinkChannelSchema = z.intersection(z.union([z.literal("telegram"), z.literal("zalo")]), z.string());
+export const LinkChannelValues = ["telegram","zalo","zalo-bot"] as const;
+export const LinkChannelSchema = z.intersection(z.union([z.literal("telegram"), z.literal("zalo"), z.literal("zalo-bot")]), z.string());
 export type LinkChannel = z.infer<typeof LinkChannelSchema>;
 
 export const ChannelLinkCodeResponseSchema = z.strictObject({ ["account_hint"]: z.union([z.string(), z.null()]), ["channel"]: LinkChannelSchema, ["code"]: z.string(), ["deep_link"]: z.union([z.string(), z.null()]), ["expires_at"]: z.iso.datetime({ offset: true, local: true }) });

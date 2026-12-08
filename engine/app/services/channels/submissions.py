@@ -138,12 +138,16 @@ class AcceptedChannelEvent:
 
 
 async def _authorize(event: ChannelEvent) -> tuple[AgentRecord, UserRecord]:
+    from app.services.channels.sender_links import (
+        EXPLICIT_LINK_CHANNELS,
+        authorize_link_source,
+        resolve_explicit_sender,
+    )
+
     clear_entity_memo()
     if event.zalo_source is not None and normalize_channel_type(event.provider) != normalize_channel_type("zalo"):
         raise HTTPException(403, "Invalid Zalo source")
-    if event.provider in {"telegram", "zalo", "zalo_personal"}:
-        from app.services.channels.sender_links import authorize_link_source, resolve_explicit_sender
-
+    if event.provider in EXPLICIT_LINK_CHANNELS or event.provider == "zalo_personal":
         config, agent = await authorize_link_source(event)
         if event.provider_account_id is None:
             raise HTTPException(403, "Provider account is required")
