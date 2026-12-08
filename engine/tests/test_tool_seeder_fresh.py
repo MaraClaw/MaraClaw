@@ -54,15 +54,6 @@ class SeedStore:
         self.assignments.add(assignment)
         return created
 
-    async def list_ids_by_names(self, names: list[str]) -> list[UUID]:
-        return [self.tools[name].id for name in names if name in self.tools]
-
-    async def list_by_names(self, names: list[str]) -> list[ToolRecord]:
-        return [self.tools[name] for name in names if name in self.tools]
-
-    async def list_agent_ids_with_enabled_tools(self, tool_ids: list[UUID]) -> list[UUID]:
-        return sorted({agent for agent, tool in self.assignments if tool in tool_ids})
-
 
 @pytest.fixture
 def store(monkeypatch: pytest.MonkeyPatch) -> SeedStore:
@@ -162,38 +153,6 @@ async def test_seed_preserves_explicit_image_model(store: SeedStore, name: str, 
     await tool_seeder.seed_builtin_tools()
     # Then: model preferences are not treated as an upgrade marker.
     assert store.tools[name].config == config
-
-
-@pytest.mark.parametrize(
-    ("anchor", "helpers"),
-    [
-        (
-            "agentbay_computer_click",
-            [
-                "agentbay_computer_precision_screenshot",
-                "agentbay_computer_save_screenshot",
-                "agentbay_computer_list_windows",
-                "agentbay_computer_close_window",
-                "agentbay_computer_dismiss_dialog",
-            ],
-        ),
-        ("agentbay_browser_navigate", ["agentbay_browser_save_screenshot"]),
-        ("agentbay_code_execute", ["agentbay_code_write_file", "agentbay_code_read_file", "agentbay_code_edit_file"]),
-    ],
-)
-async def test_seed_assigns_helpers_only_to_enabled_anchor_agents(
-    store: SeedStore, anchor: str, helpers: list[str]
-) -> None:
-    # Given: only one agent has enabled the optional family.
-    await tool_seeder.seed_builtin_tools()
-    owner, other = store.agents
-    store.assignments.add((owner, store.tools[anchor].id))
-    # When: startup applies current helper assignment policy.
-    await tool_seeder.seed_builtin_tools()
-    # Then: helpers remain scoped to enabled users of the family.
-    for name in helpers:
-        assert (owner, store.tools[name].id) in store.assignments
-        assert (other, store.tools[name].id) not in store.assignments
 
 
 def test_seeder_import_does_not_require_legacy_tenant_config_migration(monkeypatch: pytest.MonkeyPatch) -> None:

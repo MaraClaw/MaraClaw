@@ -7,7 +7,6 @@ Runtime **visibility and config**, not execution.
 | File | Role |
 |---|---|
 | `catalog.py` | DB-backed `get_agent_tools_for_llm` (one connection when the pool is up; disabled-core, Feishu gate, `okr_agent_only`) |
-| `catalog_computer.py` | OS-specific computer-tool description patches |
 | `tool_config.py` | Per-agent config, decrypt, 60s cache |
 | `provenance.py` | `ConfigLayer`, `FieldSource`, `ConfigProvenance`, `ProvenancedConfig`, `merge_layers`, `config_provenance` |
 

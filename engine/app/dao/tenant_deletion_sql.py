@@ -53,7 +53,6 @@ TENANT_DELETE_CLEANUP_SQL: tuple[str, ...] = (
     "DELETE FROM agent_triggers WHERE agent_id IN (" + _AGENTS + ")",
     "DELETE FROM channel_configs WHERE agent_id IN (" + _AGENTS + ")",
     "DELETE FROM agent_permissions WHERE agent_id IN (" + _AGENTS + ")",
-    "DELETE FROM agent_credentials WHERE agent_id IN (" + _AGENTS + ")",
     "DELETE FROM agent_activity_logs WHERE agent_id IN (" + _AGENTS + ")",
     "DELETE FROM gateway_messages WHERE agent_id IN (" + _AGENTS + ")",
     "DELETE FROM gateway_messages WHERE sender_agent_id IN (" + _AGENTS + ")",

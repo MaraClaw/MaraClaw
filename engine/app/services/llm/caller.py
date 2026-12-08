@@ -300,8 +300,7 @@ def _convert_messages_for_vision(api_messages: list[LLMMessage], supports_vision
         _img_marker_pattern = r"\[image_data:data:image/[^;]+;base64,[A-Za-z0-9+/=]+\]"
         for i, msg in enumerate(new_messages):
             if isinstance(msg.content, list):
-                # It's a list, join all text parts. This handles user messages
-                # with vision content and tool messages from vision_inject.
+                # Join text parts from multimodal messages.
                 text_parts = [part.get("text", "") for part in msg.content if part.get("type") == "text"]
                 content_str = "\n".join(text_parts).strip()
                 new_messages[i] = type(msg)(
@@ -356,7 +355,6 @@ async def _process_tool_call(
     agent_id: uuid.UUID,
     user_id: uuid.UUID | None,
     session_id: str,
-    supports_vision: bool,
     on_tool_call: ToolCallback | None,
     full_reasoning_content: str,
     allowed_tool_names: set[str],
@@ -424,20 +422,6 @@ async def _process_tool_call(
     )
     logger.debug(f"[LLM] Tool result: {result[:100]}")
 
-    # ── Vision injection for screenshot tools ──
-    tool_content: str | list[LLMContentPart] = str(result)
-    if supports_vision and agent_id:
-        try:
-            from app.services.llm.vision_content import rebuild_llm_content_parts
-            from app.services.vision_inject import try_inject_screenshot_vision
-
-            vision_content = try_inject_screenshot_vision(tool_name, str(result))
-            if vision_content is not None and vision_content:
-                tool_content = rebuild_llm_content_parts(vision_content)
-                logger.info(f"[LLM] Injected screenshot vision for {tool_name}")
-        except Exception as e:
-            logger.warning(f"[LLM] Vision injection failed for {tool_name}: {e}")
-
     # Notify client about tool call result
     if on_tool_call:
         if side_effect_guard is not None:
@@ -461,7 +445,7 @@ async def _process_tool_call(
         LLMMessage(
             role="tool",
             tool_call_id=tc.get("id") or "",
-            content=tool_content,
+            content=result,
         )
     )
     return ""
@@ -733,7 +717,6 @@ async def call_llm(
                 agent_id=agent_id,
                 user_id=user_id,
                 session_id=session_id,
-                supports_vision=supports_vision,
                 on_tool_call=on_tool_call,
                 on_code_output=on_code_output,
                 full_reasoning_content=full_reasoning_content,

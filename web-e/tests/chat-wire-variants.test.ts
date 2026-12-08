@@ -20,7 +20,7 @@ test('tool-call wire payloads retain structured arguments and results', () => {
   // Given
   const payload = {
     type: 'tool_call', name: 'lookup', status: 'done', arguments: { query: 'contract' },
-    result: { found: true, values: [1, null, 'match'] }, live_preview: null,
+    result: { found: true, values: [1, null, 'match'] },
   }
   // When
   const result = inboundSchema.safeParse(payload)

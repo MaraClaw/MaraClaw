@@ -1,6 +1,5 @@
 from app.core.json_types import is_str_dict
 from app.core.tool_types import ToolDefinition
-from app.services.agent_tools_definitions.agentbay import AGENTBAY_AGENT_TOOLS
 from app.services.agent_tools_definitions.code_media import CODE_MEDIA_AGENT_TOOLS
 from app.services.agent_tools_definitions.core import CORE_AGENT_TOOLS
 from app.services.agent_tools_definitions.core_2 import CORE_AGENT_TOOLS_2
@@ -30,7 +29,6 @@ AGENT_TOOLS: list[ToolDefinition] = [
     *EMAIL_AGENT_TOOLS,
     *PAGES_AGENT_TOOLS,
     *SKILL_AGENT_TOOLS,
-    *AGENTBAY_AGENT_TOOLS,
 ]
 
 # Core tools that should always be available to agents regardless of

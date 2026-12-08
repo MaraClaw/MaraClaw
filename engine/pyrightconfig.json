@@ -1,5 +1,5 @@
 {
-  "include": ["app", "scripts", "check_agentbay_config.py", "test_sandbox_config.py"],
+  "include": ["app", "scripts", "test_sandbox_config.py"],
   "extraPaths": ["."],
   "typeCheckingMode": "strict",
   "pythonVersion": "3.14",
@@ -10,7 +10,7 @@
   "reportExplicitAny": "error",
   "reportPrivateUsage": "none",
   "reportUnusedFunction": "none",
-  "allowedUntypedLibraries": ["agentbay", "lark_oapi", "dingtalk_stream", "wecom_aibot_sdk", "weasyprint", "boto3", "botocore"],
+  "allowedUntypedLibraries": ["lark_oapi", "dingtalk_stream", "wecom_aibot_sdk", "weasyprint", "boto3", "botocore"],
   "exclude": [
     "**/skill_creator_files/**",
     "**/__pycache__/**",

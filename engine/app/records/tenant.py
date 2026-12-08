@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from app.core.domain.agent_sections import DEFAULT_HIDDEN_AGENT_SECTIONS, canonical_agent_sections
+from app.core.domain.agent_sections import AGENT_SECTION_IDS, DEFAULT_HIDDEN_AGENT_SECTIONS, canonical_agent_sections
 from app.core.json_types import (
     JsonObject,
     datetime_from_row,
@@ -95,9 +95,12 @@ class TenantRecord:
 
     @property
     def hidden_agent_sections(self) -> list[str]:
-        """Agent page sections hidden for this company: known ids, canonical order, the defaults when unset or malformed."""
+        """Read canonical preferences, keeping Chat visible if every current section was hidden."""
         if isinstance(self.im_config, dict):
             value = self.im_config.get("hidden_agent_sections")
             if isinstance(value, list):
-                return canonical_agent_sections(value)
+                hidden = canonical_agent_sections(value)
+                if len(hidden) == len(AGENT_SECTION_IDS):
+                    hidden.remove("chat")
+                return hidden
         return list(DEFAULT_HIDDEN_AGENT_SECTIONS)

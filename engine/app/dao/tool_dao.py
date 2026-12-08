@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import ClassVar, final
+from functools import cache
+from typing import ClassVar, Final, final, override
 from uuid import UUID
 
 from app.core.json_types import JsonObject, int_from_row, str_from_row, uuid_list_from_rows
@@ -45,6 +46,20 @@ _AGENT_TOOL_COLUMNS = (
 )
 
 
+# Historical builtin rows are kept in storage but are no longer catalog entries.
+_VISIBLE_TOOL_ROW: Final = (
+    "(tools.source <> 'builtin' OR tools.type <> 'builtin' OR tools.name = ANY(%(builtin_names)s::text[]))"
+)
+
+
+@cache
+def _current_builtin_names() -> list[str]:
+    # The composer imports the LLM package, which itself imports DAOs.
+    from app.services.tool_definitions import BUILTIN_TOOLS
+
+    return sorted({tool["name"] for tool in BUILTIN_TOOLS})
+
+
 @final
 class ToolDAO(BaseDAO[ToolRecord]):
     """DAO for the tools catalog."""
@@ -52,6 +67,15 @@ class ToolDAO(BaseDAO[ToolRecord]):
     table: ClassVar[str] = "tools"
     columns: ClassVar[tuple[str, ...]] = _TOOL_COLUMNS
     record_factory = staticmethod(ToolRecord.from_row)
+
+    @override
+    async def get(self, record_id: UUID) -> ToolRecord | None:
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"SELECT {self._select_list()} FROM tools WHERE id = %(id)s AND {_VISIBLE_TOOL_ROW}",
+                {"id": record_id, "builtin_names": _current_builtin_names()},
+            )
+            return self._from_row(row) if row is not None else None
 
     async def get_by_name(self, name: str) -> ToolRecord | None:
         async with self.session() as db:
@@ -70,33 +94,6 @@ class ToolDAO(BaseDAO[ToolRecord]):
                 {"names": list(names)},
             )
             return [ToolRecord.from_row(row) for row in rows]
-
-    async def list_ids_by_names(self, names: Sequence[str]) -> Sequence[UUID]:
-        if not names:
-            return list[UUID]()
-        async with self.session() as db:
-            rows = await db.fetchall(
-                "SELECT id FROM tools WHERE name = ANY(%(names)s)",
-                {"names": list(names)},
-            )
-            return uuid_list_from_rows(rows)
-
-    async def list_enabled_by_category(self, category: str) -> Sequence[ToolRecord]:
-        async with self.session() as db:
-            rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM tools "
-                "WHERE category = %(category)s AND enabled IS TRUE ORDER BY name",
-                {"category": category},
-            )
-            return [ToolRecord.from_row(row) for row in rows]
-
-    async def get_enabled_by_name(self, name: str) -> ToolRecord | None:
-        async with self.session() as db:
-            row = await db.fetchone(
-                f"SELECT {self._select_list()} FROM tools WHERE name = %(name)s AND enabled IS TRUE LIMIT 1",
-                {"name": name},
-            )
-            return ToolRecord.from_row(row) if row is not None else None
 
     async def get_mcp_by_mcp_tool_name(self, mcp_tool_name: str) -> ToolRecord | None:
         async with self.session() as db:
@@ -130,9 +127,10 @@ class ToolDAO(BaseDAO[ToolRecord]):
         assigned_tool_ids: Sequence[UUID],
     ) -> Sequence[ToolRecord]:
         """Tools visible in the LLM catalog for an agent."""
-        params: dict[str, object] = {}
+        params: dict[str, object] = {"builtin_names": _current_builtin_names()}
         clauses = [
             "enabled IS TRUE",
+            _VISIBLE_TOOL_ROW,
             "("
             " source = 'builtin'"
             " OR (source = 'admin' AND (tenant_id IS NULL"
@@ -149,7 +147,7 @@ class ToolDAO(BaseDAO[ToolRecord]):
         async with self.session() as db:
             rows = await db.fetchall(
                 f"SELECT {self._select_list()} FROM tools WHERE {where}",
-                params or None,
+                params,
             )
             return [ToolRecord.from_row(row) for row in rows]
 
@@ -181,9 +179,9 @@ class ToolDAO(BaseDAO[ToolRecord]):
         async with self.session() as db:
             rows = await db.fetchall(
                 f"SELECT {self._select_list()} FROM tools "
-                f"WHERE source = ANY(%(sources)s){tenant_sql} "
+                f"WHERE source = ANY(%(sources)s) AND {_VISIBLE_TOOL_ROW}{tenant_sql} "
                 "ORDER BY category, name",
-                {**params, "sources": ["builtin", "admin"]},
+                {**params, "sources": ["builtin", "admin"], "builtin_names": _current_builtin_names()},
             )
             return [ToolRecord.from_row(row) for row in rows]
 
@@ -201,8 +199,8 @@ class ToolDAO(BaseDAO[ToolRecord]):
             return list[ToolRecord]()
         async with self.session() as db:
             rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM tools WHERE id = ANY(%(ids)s)",
-                {"ids": list(tool_ids)},
+                f"SELECT {self._select_list()} FROM tools WHERE id = ANY(%(ids)s) AND {_VISIBLE_TOOL_ROW}",
+                {"ids": list(tool_ids), "builtin_names": _current_builtin_names()},
             )
             return [ToolRecord.from_row(row) for row in rows]
 
@@ -212,9 +210,10 @@ class ToolDAO(BaseDAO[ToolRecord]):
         agent_tenant_id: UUID | None,
         assigned_tool_ids: Sequence[UUID],
     ) -> Sequence[ToolRecord]:
-        params: dict[str, object] = {}
+        params: dict[str, object] = {"builtin_names": _current_builtin_names()}
         clauses = [
             "enabled IS TRUE",
+            _VISIBLE_TOOL_ROW,
             "("
             " source = 'builtin'"
             " OR (source = 'admin' AND (tenant_id IS NULL"
@@ -231,7 +230,7 @@ class ToolDAO(BaseDAO[ToolRecord]):
         async with self.session() as db:
             rows = await db.fetchall(
                 f"SELECT {self._select_list()} FROM tools WHERE {where} ORDER BY category, name",
-                params or None,
+                params,
             )
             return [ToolRecord.from_row(row) for row in rows]
 
@@ -250,27 +249,21 @@ class ToolDAO(BaseDAO[ToolRecord]):
         *,
         agent_tenant_id: UUID | None,
         assigned_tool_ids: Sequence[UUID],
-        primary_tool_name: str | None = None,
     ) -> Sequence[ToolRecord]:
         tools = await self.list_enabled_visible(
             agent_tenant_id=agent_tenant_id,
             assigned_tool_ids=assigned_tool_ids,
         )
-        filtered = [t for t in tools if t.category == category]
-        if primary_tool_name not in (None, ""):
-            filtered.sort(key=lambda t: (t.name != primary_tool_name, t.name))
-        else:
-            filtered.sort(key=lambda t: t.name)
-        return filtered
+        return [tool for tool in tools if tool.category == category]
 
     async def top_enabled_categories(self, *, limit: int = 10) -> Sequence[dict[str, object]]:
         async with self.session() as db:
             rows = await db.fetchall(
-                "SELECT t.category, COUNT(*) AS count "
-                "FROM tools t JOIN agent_tools at ON at.tool_id = t.id "
-                "WHERE at.enabled IS TRUE "
-                "GROUP BY t.category ORDER BY COUNT(*) DESC LIMIT %(limit)s",
-                {"limit": limit},
+                "SELECT tools.category, COUNT(*) AS count "
+                "FROM tools JOIN agent_tools at ON at.tool_id = tools.id "
+                f"WHERE at.enabled IS TRUE AND {_VISIBLE_TOOL_ROW} "
+                "GROUP BY tools.category ORDER BY COUNT(*) DESC LIMIT %(limit)s",
+                {"limit": limit, "builtin_names": _current_builtin_names()},
             )
             return [
                 {"category": row["category"] or "uncategorized", "count": int_from_row(row.get("count"))}
@@ -279,7 +272,10 @@ class ToolDAO(BaseDAO[ToolRecord]):
 
     async def list_defaults(self) -> Sequence[ToolRecord]:
         async with self.session() as db:
-            rows = await db.fetchall(f"SELECT {self._select_list()} FROM tools WHERE is_default IS TRUE")
+            rows = await db.fetchall(
+                f"SELECT {self._select_list()} FROM tools WHERE is_default IS TRUE AND {_VISIBLE_TOOL_ROW}",
+                {"builtin_names": _current_builtin_names()},
+            )
             return [ToolRecord.from_row(row) for row in rows]
 
     async def list_mcp_by_server_display_name(self, display_name: str) -> Sequence[ToolRecord]:
@@ -382,16 +378,6 @@ class AgentToolDAO(BaseDAO[AgentToolRecord]):
             rows = await db.fetchall("SELECT DISTINCT tool_id FROM agent_tools")
             return uuid_list_from_rows(rows, "tool_id")
 
-    async def list_agent_ids_with_enabled_tools(self, tool_ids: Sequence[UUID]) -> Sequence[UUID]:
-        if not tool_ids:
-            return list[UUID]()
-        async with self.session() as db:
-            rows = await db.fetchall(
-                "SELECT DISTINCT agent_id FROM agent_tools WHERE tool_id = ANY(%(tool_ids)s) AND enabled IS TRUE",
-                {"tool_ids": list(tool_ids)},
-            )
-            return uuid_list_from_rows(rows, "agent_id")
-
     async def ensure_enabled(self, agent_id: UUID, tool_id: UUID) -> bool:
         """Create assignment if missing. Returns True when a new row was created."""
         existing = await self.get_assignment(agent_id, tool_id)
@@ -453,7 +439,7 @@ class AgentToolDAO(BaseDAO[AgentToolRecord]):
             await db.execute("DELETE FROM agent_tools WHERE tool_id = %(tool_id)s", {"tool_id": tool_id})
 
     async def list_agent_installed(self, tenant_id: str | UUID | None) -> Sequence[dict[str, object]]:
-        params: dict[str, object] = {}
+        params: dict[str, object] = {"builtin_names": _current_builtin_names()}
         tenant_sql = ""
         if tenant_id is not None:
             tenant_sql = " AND owner.tenant_id::text = %(tenant_id)s"
@@ -462,17 +448,17 @@ class AgentToolDAO(BaseDAO[AgentToolRecord]):
             rows = await db.fetchall(
                 "SELECT at.id AS agent_tool_id, at.agent_id, at.tool_id, at.enabled, at.config, "
                 "at.installed_by_agent_id, at.created_at AS installed_at, "
-                "t.name AS tool_name, t.display_name AS tool_display_name, t.description, "
-                "t.type, t.category, t.source, t.mcp_server_name, t.mcp_server_url, t.mcp_tool_name, "
-                "installer.name AS installed_by_agent_name "
+                "tools.name AS tool_name, tools.display_name AS tool_display_name, tools.description, "
+                "tools.type, tools.category, tools.source, tools.mcp_server_name, tools.mcp_server_url, "
+                "tools.mcp_tool_name, installer.name AS installed_by_agent_name "
                 "FROM agent_tools at "
-                "JOIN tools t ON t.id = at.tool_id "
+                "JOIN tools ON tools.id = at.tool_id "
                 "JOIN agents owner ON owner.id = at.agent_id "
                 "LEFT JOIN agents installer ON installer.id = at.installed_by_agent_id "
-                "WHERE (at.source = 'user_installed' OR t.source = 'agent')"
-                f"{tenant_sql} "
+                "WHERE (at.source = 'user_installed' OR tools.source = 'agent') "
+                f"AND {_VISIBLE_TOOL_ROW}{tenant_sql} "
                 "ORDER BY at.created_at DESC NULLS LAST",
-                params or None,
+                params,
             )
             return list(rows)
 

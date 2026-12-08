@@ -17,7 +17,6 @@ export const channelCatalog: readonly ChannelCapability[] = [
   { channel_type: 'microsoft_teams', display_name: 'MS Teams', transport: 'webhook', supports_inbound: true, supports_proactive: true },
   { channel_type: 'google_chat', display_name: 'Google Chat', transport: 'webhook', supports_inbound: true, supports_proactive: true },
   { channel_type: 'atlassian', display_name: 'Atlassian', transport: 'skill_only', supports_inbound: false, supports_proactive: false },
-  { channel_type: 'agentbay', display_name: 'AgentBay', transport: 'skill_only', supports_inbound: false, supports_proactive: false },
 ]
 export const googleConfig = {
   id: '11111111-1111-4111-8111-111111111111', agent_id: originalAgent.id, channel_type: 'google_chat',

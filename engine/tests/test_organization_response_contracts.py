@@ -9,9 +9,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import TypeAdapter, ValidationError
 from tests.test_sso_session_status import install_session
 
-from app.api import agent_credentials, enterprise, sso, tenants
-from app.core.domain.users import UserRole
-from app.records.agent_credential import AgentCredentialRecord
+from app.api import enterprise, sso, tenants
 from app.records.identity import IdentityProviderRecord
 from app.records.system_setting import SystemSettingRecord
 from app.records.user import UserRecord
@@ -34,7 +32,6 @@ from app.services.llm.registry import ProviderManifest
         (tenants.router, "resolve_tenant_by_domain"),
         (sso.router, "create_sso_session"),
         (sso.router, "get_sso_session_status"),
-        (agent_credentials.router, "create_credential"),
     ],
 )
 @pytest.mark.parametrize("payload", [{}, {"value": None}, {"exists": "false", "extra": [1, None]}])
@@ -42,36 +39,6 @@ async def test_unmodeled_wrappers_preserve_missing_null_extra_and_uncoerced_valu
     route = next(route for route in router.routes if isinstance(route, APIRoute) and route.name == name)
     result = await serialize_response(field=route.response_field, response_content=payload)
     assert result == payload
-
-
-async def test_credential_http_preserves_datetime_encoding_and_hides_cookies(monkeypatch):
-    user = UserRecord(id=uuid4(), role=UserRole.ORG_ADMIN)
-    agent_id = uuid4()
-    cred = AgentCredentialRecord(
-        id=uuid4(),
-        agent_id=agent_id,
-        platform="example",
-        cookies_json="encrypted",
-        created_at=datetime(2026, 1, 2, tzinfo=UTC),
-    )
-    monkeypatch.setattr(agent_credentials, "check_agent_access", AsyncMock(return_value=(None, "manage")))
-    monkeypatch.setattr(
-        agent_credentials.agent_credential_dao, "list_metadata_for_agent", AsyncMock(return_value=[cred])
-    )
-    app = FastAPI()
-    app.include_router(agent_credentials.router)
-    app.dependency_overrides[agent_credentials.get_current_user] = lambda: user
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get(f"/agents/{agent_id}/credentials/")
-    assert response.status_code == 200
-    payload = response.json()[0]
-    assert payload["id"] == str(cred.id)
-    assert payload["created_at"] == "2026-01-02T00:00:00+00:00"
-    assert payload["updated_at"] is None
-    assert payload["has_cookies"] is True
-    assert payload["revision"] == cred.revision == 1
-    assert "cookies_json" not in payload
-    app.dependency_overrides.clear()
 
 
 @pytest.mark.parametrize("stored", [None, {"enabled": "false", "text": ["open", None]}])
@@ -115,7 +82,6 @@ async def test_public_notification_preserves_open_setting_values(monkeypatch, st
         TypeAdapter(sso_contracts.SSOStatusResponse),
         TypeAdapter(sso_contracts.SSOScannedResponse),
         TypeAdapter(list[sso_contracts.SSOProviderResponse]),
-        TypeAdapter(agent_credentials.AgentCredentialPayload),
         TypeAdapter(list[ProviderManifest]),
         TypeAdapter(tenants.TenantDeletionPreview),
     ],

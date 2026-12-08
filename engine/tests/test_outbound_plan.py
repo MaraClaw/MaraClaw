@@ -162,7 +162,7 @@ async def test_every_reply_channel_name_is_planned_for_the_stored_channel_it_nam
     assert looked_up == [ChannelType(normalize_channel_type(name))]
 
 
-@pytest.mark.parametrize("name", ["web", "agent", "atlassian", "agentbay", "irc", ""])
+@pytest.mark.parametrize("name", ["web", "agent", "atlassian", "irc", ""])
 async def test_a_channel_without_a_reply_provider_is_not_planned(monkeypatch, name):
     store = RelayStore()
     store.session.source_channel = name

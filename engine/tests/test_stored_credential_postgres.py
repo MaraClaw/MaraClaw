@@ -1,93 +1,19 @@
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from app.core.domain.channels import ChannelType
 from app.core.stored_credentials import StoredCredentialError
-from app.dao.agent_credential_dao import agent_credential_dao as cookies
 from app.dao.channel_config_dao import channel_config_dao as channels
 from app.dao.llm_dao import llm_model_dao as models
 from app.db.connection import DbConnection
-from app.records.agent_credential import AgentCredentialRecord, CredentialRevision
-from app.schemas.agent_credential import CredentialCaptureReplace
-from app.services.agent_credential_capture import CapturePlan, bind_capture, capture_cookies
-from app.services.agent_credential_injection import inject_credentials
 from app.services.channels.config import get_channel_config_metadata
 from app.services.channels.redact import channel_config_out
 from app.services.enterprise_llm import company_provider_catalog
 from app.services.llm.utils import get_model_api_key
-from credential_revision_fakes import ScriptClient, idle
-from test_credential_revision_postgres import credential, db
-from test_openclaw_update_postgres import agent, member, tenant
+from test_openclaw_update_postgres import agent, db, member, tenant
 
-__all__ = ["credential", "db"]
-
-
-@pytest.mark.parametrize(
-    "reader",
-    ["get", "get_many", "get_all", "get_for_agent", "list_for_agent", "list_active_with_cookies", "publish_injection"],
-)
-async def test_cookie_row_substitution_fails_on_every_secret_read(
-    db: DbConnection, credential: AgentCredentialRecord, reader: str
-) -> None:
-    copied = await cookies.create(obj_in={"agent_id": credential.agent_id, "platform": "other", "cookies_json": "[]"})
-    await db.execute(
-        "UPDATE agent_credentials SET cookies_json = %(secret)s WHERE id = %(id)s",
-        {"secret": credential.cookies_json, "id": copied.id},
-    )
-
-    async def read() -> None:
-        match reader:
-            case "get":
-                await cookies.get(copied.id)
-            case "get_many":
-                await cookies.get_many([copied.id])
-            case "get_all":
-                await cookies.get_all()
-            case "get_for_agent":
-                await cookies.get_for_agent(copied.id, copied.agent_id)
-            case "list_for_agent":
-                await cookies.list_for_agent(copied.agent_id)
-            case "list_active_with_cookies":
-                await cookies.list_active_with_cookies(copied.agent_id)
-            case "publish_injection":
-                await cookies.publish_injection(CredentialRevision(copied.id, copied.agent_id, 1), datetime.now(UTC))
-
-    with pytest.raises(StoredCredentialError):
-        await read()
-    metadata = await cookies.get_metadata_for_agent(copied.id, copied.agent_id)
-    assert metadata is not None
-    assert metadata.cookies_json == "stored"
-    assert await cookies.delete(record_id=copied.id) is not None
-
-
-async def test_rejected_cookie_cannot_reach_guest_and_recapture_recovers(
-    db: DbConnection, credential: AgentCredentialRecord, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    await db.execute(
-        "UPDATE agent_credentials SET cookies_json = 'legacy-cookie' WHERE id = %(id)s", {"id": credential.id}
-    )
-    client = ScriptClient()
-    initialized = []
-
-    async def initialize() -> None:
-        initialized.append(True)
-
-    monkeypatch.setattr(client, "_ensure_browser_initialized", initialize)
-    await inject_credentials(client, credential.agent_id)
-    assert initialized == []
-    assert client.scripts == {}
-    target = await bind_capture(
-        credential.agent_id, CredentialCaptureReplace(mode="replace", credential_id=credential.id, expected_revision=1)
-    )
-    assert await capture_cookies(client, CapturePlan(credential.agent_id, credential.platform, target)) == 1
-    monkeypatch.setattr(client, "_ensure_browser_initialized", idle)
-    await inject_credentials(client, credential.agent_id)
-    current = await cookies.get(credential.id)
-    assert current is not None
-    assert current.revision == 2
-    assert current.last_injected_at is not None
+__all__ = ["db"]
 
 
 @pytest.mark.parametrize(

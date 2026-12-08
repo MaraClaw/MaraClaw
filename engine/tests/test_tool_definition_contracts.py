@@ -11,7 +11,6 @@ from app.services.tool_definition_types import (
     BuiltinToolDefinition,
     builtin_tool_config_fields,
 )
-from app.services.tool_definitions.agentbay import AGENTBAY_TOOLS
 from app.services.tool_definitions.aware import AWARE_TOOLS
 from app.services.tool_definitions.builtin import BUILTIN_TOOLS
 from app.services.tool_definitions.code import CODE_TOOLS
@@ -45,7 +44,6 @@ FAMILY_TABLES: tuple[list[BuiltinToolDefinition], ...] = (
     PAGES_TOOLS,
     SKILL_TOOLS,
     OKR_STRAY_TOOLS,
-    AGENTBAY_TOOLS,
     OKR_BUILTIN_TOOLS,
     DEPLOY_BUILTIN_TOOLS,
 )
@@ -104,15 +102,13 @@ def test_catalog_composition_retains_original_rows_when_families_are_combined() 
 
 
 def test_public_tables_retain_identity_when_imported_through_the_seeder() -> None:
-    expected = (BUILTIN_TOOLS, AGENTBAY_TOOLS, DEPLOY_BUILTIN_TOOLS, OKR_BUILTIN_TOOLS)
+    expected = (BUILTIN_TOOLS, DEPLOY_BUILTIN_TOOLS, OKR_BUILTIN_TOOLS)
 
     public_tables: tuple[Sequence[BuiltinToolDefinition], ...] = (
         tool_seeder.BUILTIN_TOOLS,
-        tool_seeder.AGENTBAY_TOOLS,
         tool_seeder.DEPLOY_BUILTIN_TOOLS,
         tool_seeder.OKR_BUILTIN_TOOLS,
         tool_definitions.BUILTIN_TOOLS,
-        tool_definitions.AGENTBAY_TOOLS,
         tool_definitions.DEPLOY_BUILTIN_TOOLS,
         tool_definitions.OKR_BUILTIN_TOOLS,
     )

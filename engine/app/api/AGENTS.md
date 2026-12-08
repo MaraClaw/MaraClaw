@@ -82,7 +82,7 @@ Base-plan renewals are separate: `organization_billing.py` (audited) and `organi
 
 ## Hotspots
 
-- Large: `okr.py` (schemas + period math extracted; gap/outreach still here), `enterprise.py`, `auth.py`, `files.py`, `agentbay_control.py`, `websocket.py`, `agents.py`, `tools.py`, `skills.py`, `wecom.py`, `gateway.py`, `tenants.py`, `teams.py`, `admin.py`.
+- Large: `okr.py` (schemas + period math extracted; gap/outreach still here), `enterprise.py`, `auth.py`, `files.py`, `websocket.py`, `agents.py`, `tools.py`, `skills.py`, `wecom.py`, `gateway.py`, `tenants.py`, `teams.py`, `admin.py`.
 - Split new domain logic out of those files. Do not expose secrets in response models.
 
 ## Agent deletion and ownership

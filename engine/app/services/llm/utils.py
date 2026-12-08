@@ -215,14 +215,7 @@ def convert_chat_messages_to_llm_format(messages: Iterable[ChatMessageRecord]) -
                     asst_msg["reasoning_content"] = reasoning_content
                 result.append(asst_msg)
 
-                # Tool result message
-                try:
-                    from app.services.vision_inject import sanitize_history_tool_result
-
-                    sanitized_result = sanitize_history_tool_result(str(tc_result))
-                except ImportError:
-                    sanitized_result = str(tc_result)
-                result.append({"role": "tool", "tool_call_id": tc_id, "content": sanitized_result[:500]})
+                result.append({"role": "tool", "tool_call_id": tc_id, "content": str(tc_result)[:500]})
             except Exception as exc:
                 logger.debug("Skipping malformed tool-call history record {}: {}", msg.id, type(exc).__name__)
                 continue

@@ -10,11 +10,11 @@ test('catalog owns all channel names and capabilities without unsupported setup 
   const fixture = await prepareChannels(page, { catalog })
   await page.goto(channelsPath)
   for (const channel of catalog) await expect(page.getByRole('article', { name: channel.display_name, exact: true })).toBeVisible()
-  for (const name of ['Atlassian', 'AgentBay', 'Engine-owned Slack name']) {
+  for (const name of ['Atlassian', 'Engine-owned Slack name']) {
     await expect(page.getByRole('article', { name, exact: true }).getByRole('button')).toHaveCount(0)
   }
   await expect(page.getByRole('article', { name: 'Discord', exact: true })).toContainText('Proactive messages: not supported')
-  expect(fixture.reads.some((path) => /atlassian|agentbay|slack/.test(path))).toBe(false)
+  expect(fixture.reads.some((path) => /atlassian|slack/.test(path))).toBe(false)
   expect(fixture.reads.some((path) => path.endsWith('/teams-channel'))).toBe(true)
 })
 
@@ -29,7 +29,7 @@ test('catalog failure exposes retry and never installs local setup cards', async
   await expect(page.getByRole('button', { name: 'Save', exact: true })).toHaveCount(0)
   available = true
   await page.getByRole('button', { name: 'Retry catalog' }).click()
-  await expect(page.getByRole('article', { name: 'AgentBay', exact: true })).toBeVisible()
+  await expect(page.getByRole('article', { name: 'Atlassian', exact: true })).toBeVisible()
 })
 
 test('Google Chat saves unrelated fields by omission and accepts only fresh credential replacements', async ({ page }, testInfo) => {

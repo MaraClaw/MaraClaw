@@ -65,14 +65,6 @@ CHANNEL_TYPES: Final[dict[str, ChannelKind]] = {
         supports_inbound=False,
         supports_proactive=False,
     ),
-    "agentbay": ChannelKind(
-        ChannelType.AGENTBAY,
-        "agentbay",
-        "AgentBay",
-        "skill_only",
-        supports_inbound=False,
-        supports_proactive=False,
-    ),
 }
 
 

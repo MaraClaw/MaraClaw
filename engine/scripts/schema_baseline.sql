@@ -50,7 +50,7 @@ DO $$ BEGIN CREATE TYPE agent_status_enum AS ENUM ('creating', 'running', 'idle'
 DO $$ BEGIN CREATE TYPE activity_action_enum AS ENUM ('chat_reply', 'tool_call', 'feishu_msg_sent', 'agent_msg_sent', 'web_msg_sent', 'task_created', 'task_updated', 'file_written', 'error', 'schedule_run', 'heartbeat', 'clawbook_post'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE TYPE permission_scope_enum AS ENUM ('company', 'department', 'user'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE TYPE approval_status_enum AS ENUM ('pending', 'approved', 'rejected'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-DO $$ BEGIN CREATE TYPE channel_type_enum AS ENUM ('feishu', 'wecom', 'wechat', 'whatsapp', 'dingtalk', 'slack', 'discord', 'atlassian', 'microsoft_teams', 'agentbay', 'google_chat', 'telegram', 'zalo'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE channel_type_enum AS ENUM ('feishu', 'wecom', 'wechat', 'whatsapp', 'dingtalk', 'slack', 'discord', 'atlassian', 'microsoft_teams', 'google_chat', 'telegram', 'zalo'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 ALTER TYPE channel_type_enum ADD VALUE IF NOT EXISTS 'telegram';
 ALTER TYPE channel_type_enum ADD VALUE IF NOT EXISTS 'zalo';
 DO $$ BEGIN CREATE TYPE chat_role_enum AS ENUM ('user', 'assistant', 'system', 'tool_call'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
@@ -1450,26 +1450,6 @@ CREATE TABLE IF NOT EXISTS agent_agent_relationships (
 	FOREIGN KEY(created_by_user_id) REFERENCES users (id), 
 	FOREIGN KEY(updated_by_user_id) REFERENCES users (id)
 );
-
-CREATE TABLE IF NOT EXISTS agent_credentials (
-	id UUID NOT NULL, 
-	agent_id UUID NOT NULL, 
-	revision BIGINT DEFAULT 1 NOT NULL CONSTRAINT ck_agent_credentials_revision_positive CHECK (revision > 0),
-	credential_type VARCHAR(20) NOT NULL, 
-	platform VARCHAR(100) NOT NULL, 
-	display_name VARCHAR(200) NOT NULL, 
-	cookies_json TEXT, 
-	cookies_updated_at TIMESTAMP WITH TIME ZONE, 
-	status VARCHAR(20) NOT NULL, 
-	last_login_at TIMESTAMP WITH TIME ZONE, 
-	last_injected_at TIMESTAMP WITH TIME ZONE, 
-	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
-	updated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
-	PRIMARY KEY (id), 
-	FOREIGN KEY(agent_id) REFERENCES agents (id) ON DELETE CASCADE
-);
-
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_credentials_agent_id ON agent_credentials (agent_id)$ddl$);
 
 CREATE TABLE IF NOT EXISTS agent_focus_items (
 	id UUID NOT NULL, 

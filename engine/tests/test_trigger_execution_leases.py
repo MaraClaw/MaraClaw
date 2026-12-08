@@ -1186,7 +1186,6 @@ async def test_paused_invocation_cannot_start_tool_or_post_llm_effects(table, mo
             agent_id=trigger.agent_id,
             user_id=None,
             session_id="paused",
-            supports_vision=False,
             on_tool_call=kwargs["on_tool_call"],
             full_reasoning_content="",
             allowed_tool_names=set(),

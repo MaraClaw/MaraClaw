@@ -88,39 +88,6 @@ EXPECTED_DISPATCH_NAMES: Final = (
     "reply_email",
     "publish_page",
     "list_published_pages",
-    "agentbay_browser_navigate",
-    "agentbay_browser_screenshot",
-    "agentbay_browser_save_screenshot",
-    "agentbay_browser_click",
-    "agentbay_browser_type",
-    "agentbay_code_execute",
-    "agentbay_code_write_file",
-    "agentbay_code_read_file",
-    "agentbay_code_edit_file",
-    "agentbay_browser_extract",
-    "agentbay_browser_observe",
-    "agentbay_browser_login",
-    "agentbay_command_exec",
-    "agentbay_computer_screenshot",
-    "agentbay_computer_save_screenshot",
-    "agentbay_computer_precision_screenshot",
-    "agentbay_computer_click",
-    "agentbay_computer_input_text",
-    "agentbay_computer_press_keys",
-    "agentbay_computer_scroll",
-    "agentbay_computer_move_mouse",
-    "agentbay_computer_drag_mouse",
-    "agentbay_computer_get_screen_size",
-    "agentbay_computer_start_app",
-    "agentbay_computer_get_installed_apps",
-    "agentbay_computer_get_cursor_position",
-    "agentbay_computer_get_active_window",
-    "agentbay_computer_list_windows",
-    "agentbay_computer_activate_window",
-    "agentbay_computer_close_window",
-    "agentbay_computer_dismiss_dialog",
-    "agentbay_computer_list_visible_apps",
-    "agentbay_file_transfer",
     "search_clawhub",
     "install_skill",
     "get_okr",
@@ -208,16 +175,6 @@ EXPECTED_CATALOG_NAMES: Final = (
     "list_published_pages",
     "search_clawhub",
     "install_skill",
-    "agentbay_browser_navigate",
-    "agentbay_browser_screenshot",
-    "agentbay_browser_click",
-    "agentbay_browser_type",
-    "agentbay_browser_login",
-    "agentbay_code_execute",
-    "agentbay_code_write_file",
-    "agentbay_code_read_file",
-    "agentbay_code_edit_file",
-    "agentbay_file_transfer",
 )
 
 MIGRATED_DISPATCH_NAMES: Final = (
@@ -269,39 +226,6 @@ MIGRATED_DISPATCH_NAMES: Final = (
     "feishu_approval_create",
     "feishu_approval_query",
     "feishu_approval_get",
-    "agentbay_browser_navigate",
-    "agentbay_browser_screenshot",
-    "agentbay_browser_save_screenshot",
-    "agentbay_browser_click",
-    "agentbay_browser_type",
-    "agentbay_code_execute",
-    "agentbay_code_write_file",
-    "agentbay_code_read_file",
-    "agentbay_code_edit_file",
-    "agentbay_browser_extract",
-    "agentbay_browser_observe",
-    "agentbay_browser_login",
-    "agentbay_command_exec",
-    "agentbay_computer_screenshot",
-    "agentbay_computer_save_screenshot",
-    "agentbay_computer_precision_screenshot",
-    "agentbay_computer_click",
-    "agentbay_computer_input_text",
-    "agentbay_computer_press_keys",
-    "agentbay_computer_scroll",
-    "agentbay_computer_move_mouse",
-    "agentbay_computer_drag_mouse",
-    "agentbay_computer_get_screen_size",
-    "agentbay_computer_start_app",
-    "agentbay_computer_get_installed_apps",
-    "agentbay_computer_get_cursor_position",
-    "agentbay_computer_get_active_window",
-    "agentbay_computer_list_windows",
-    "agentbay_computer_activate_window",
-    "agentbay_computer_close_window",
-    "agentbay_computer_dismiss_dialog",
-    "agentbay_computer_list_visible_apps",
-    "agentbay_file_transfer",
     "manage_tasks",
     "send_platform_message",
     "send_channel_message",
@@ -434,7 +358,7 @@ def test_execute_tool_dispatch_names_match_pinned_ast_contract():
 
     assert actual_names == EXPECTED_DISPATCH_NAMES
     assert "finish" not in actual_names
-    assert len(actual_names) == 124
+    assert len(actual_names) == 91
 
 
 async def test_execute_tool_autonomy_denial_preserves_l2_message(monkeypatch):
@@ -498,75 +422,6 @@ async def test_execute_tool_l3_hold_stores_complete_arguments_beside_the_bounded
     assert stored["execution_args"] == arguments
     assert stored["details"]["args"] == str(arguments)[:200]
     assert stored["details"]["tool"] == "write_file"
-
-
-async def test_execute_tool_agentbay_lock_injects_session_id_before_block(monkeypatch):
-    from app.services import take_control_state
-    from take_control_fakes import SharedRedis
-
-    agent_id = uuid.uuid4()
-    arguments: ToolParameters = {"url": "https://example.invalid"}
-    redis = SharedRedis()
-
-    async def tenant_lookup(_agent_id: uuid.UUID) -> str:
-        return "tenant-agentbay"
-
-    async def connection() -> SharedRedis:
-        return redis
-
-    def fail_resolve_handler(_tool_name: str):
-        raise AssertionError("locked AgentBay execution must not reach handler resolution")
-
-    monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", tenant_lookup)
-    monkeypatch.setattr(take_control_state, "_connection", connection)
-    monkeypatch.setattr(agent_tools, "resolve_tool_handler", fail_resolve_handler)
-    key = take_control_state.SessionKey(str(agent_id), "session-agentbay", "browser")
-    await take_control_state.register_remote(
-        key, take_control_state.RemoteSession(remote_id="replica-browser", image="browser_latest")
-    )
-    await take_control_state.acquire(key, "api-owner", None)
-
-    result = await agent_tools.execute_tool(
-        "agentbay_browser_navigate",
-        arguments,
-        agent_id=agent_id,
-        user_id=uuid.uuid4(),
-        session_id="session-agentbay",
-    )
-
-    assert result == (
-        "⏸️ A human operator is currently controlling this browser session "
-        "(Take Control mode). Please wait for them to finish before retrying "
-        "browser/computer operations."
-    )
-    assert arguments["_session_id"] == "session-agentbay"
-
-
-async def test_execute_tool_agentbay_fails_closed_when_shared_redis_is_down(monkeypatch):
-    from app.services import take_control_state
-    from take_control_fakes import SharedRedis
-
-    redis = SharedRedis()
-    redis.available = False
-
-    async def tenant_lookup(_agent_id: uuid.UUID) -> str:
-        return "tenant-agentbay"
-
-    async def connection() -> SharedRedis:
-        return redis
-
-    def fail_resolve_handler(_tool_name: str):
-        raise AssertionError("Redis outage reached handler resolution")
-
-    monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", tenant_lookup)
-    monkeypatch.setattr(take_control_state, "_connection", connection)
-    monkeypatch.setattr(agent_tools, "resolve_tool_handler", fail_resolve_handler)
-
-    result = await agent_tools.execute_tool(
-        "agentbay_browser_navigate", {}, agent_id=uuid.uuid4(), user_id=uuid.uuid4(), session_id="chat"
-    )
-
-    assert "Take Control state unavailable" in result
 
 
 async def test_execute_tool_unknown_unregistered_tool_invokes_mcp_fallback(monkeypatch):

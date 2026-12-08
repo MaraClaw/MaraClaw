@@ -10,7 +10,7 @@ import { Input } from '@/components/ui/input'
 import { userFacingRequestError } from '@/lib/http'
 import { showRequestError } from '@/lib/request-error-toast'
 import { RequestErrorToast } from '@/components/request-error-toast'
-import { listPublishedPages, publishWorkspacePage, unpublishPage } from '@/lib/control-api'
+import { listPublishedPages, publishWorkspacePage, unpublishPage } from '@/lib/pages-api'
 import { listFiles, type AgentOut } from '@/lib/workspace-api'
 
 export function AgentPagesPage() {

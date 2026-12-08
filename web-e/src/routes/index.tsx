@@ -26,10 +26,7 @@ const AgentTasksPage = retryingLazy(() => import('@/pages/app/agent-tasks').then
 const AgentToolsPage = retryingLazy(() => import('@/pages/app/agent-tools').then((module) => module.AgentToolsPage))
 const AgentMcpPage = retryingLazy(() => import('@/pages/app/agent-mcp').then((module) => module.AgentMcpPage))
 const AgentsListPage = retryingLazy(() => import('@/pages/app/agents-list').then((module) => module.AgentsListPage))
-const AgentControlPage = retryingLazy(() => import('@/pages/app/agent-control').then((module) => module.AgentControlPage))
-const AgentCredentialsPage = retryingLazy(() => import('@/pages/app/agent-credentials').then((module) => module.AgentCredentialsPage))
 const AgentPagesPage = retryingLazy(() => import('@/pages/app/agent-pages').then((module) => module.AgentPagesPage))
-const AgentPlaywrightPage = retryingLazy(() => import('@/pages/app/agent-playwright').then((module) => module.AgentPlaywrightPage))
 const DirectoryPage = retryingLazy(() => import('@/pages/app/directory').then((module) => module.DirectoryPage))
 const AdmissionDetailPage = retryingLazy(() => import('@/pages/app/admission-detail').then((module) => module.AdmissionDetailPage))
 const TransferDetailPage = retryingLazy(() => import('@/pages/app/transfer-detail').then((module) => module.TransferDetailPage))
@@ -106,10 +103,7 @@ export function AppRouter() {
                       <Route path="channels" element={<AgentChannelsPage />} />
                       <Route path="relationships" element={<AgentRelationshipsPage />} />
                       <Route path="permissions" element={<AgentPermissionsPage />} />
-                      <Route path="control" element={<AgentControlPage />} />
-                      <Route path="credentials" element={<AgentCredentialsPage />} />
                       <Route path="pages" element={<AgentPagesPage />} />
-                      <Route path="playwright" element={<AgentPlaywrightPage />} />
                       <Route path="settings" element={<AgentSettingsPage />} />
                     </Route>
                   </Route>

@@ -38,7 +38,7 @@ export async function prepareDiscovery(page: Page) {
     try {
       const owner = current ? 'current-owner' : 'old-owner'
       if (kind === 'pages') return await route.fulfill({ json: [{ id: `${owner}-page`, short_id: owner, source_path: 'workspace/site.html', title: `${owner} page`, view_count: 3, created_at: '2030-01-01T00:00:00Z', url: `/p/${owner}` }] })
-      if (kind === 'tools') return await route.fulfill({ json: [{ ...tool, name: 'agentbay_browser_navigate', display_name: `${owner} browser tool` }] })
+      if (kind === 'tools') return await route.fulfill({ json: [{ ...tool, display_name: `${owner} tool` }] })
       if (path === 'skills') return await route.fulfill({ json: current ? [file('skills/current-only.md')] : [...folderNames.map((name) => file(`skills/${name}`, true)), file('skills/folder-00.md'), file('skills/.private', true), file('skills/flat.md')] })
       if (path.startsWith('skills/')) {
         expect(folderNames).toContain(path.slice('skills/'.length))
@@ -48,8 +48,6 @@ export async function prepareDiscovery(page: Page) {
         'workspace/': [file('workspace/held', true), file('workspace/site.html')],
         'workspace/held': [file('workspace/late.html')],
         '': [file('workspace/fresh.html')],
-        '.crabbox': [file(`.crabbox/${owner}-fallback.txt`)],
-        '.crabbox/captures': [file(`.crabbox/captures/${owner}-report.html`)],
       }
       expect(Object.hasOwn(listings, path)).toBe(true)
       return await route.fulfill({ json: listings[path] })

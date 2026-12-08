@@ -5,8 +5,8 @@ import { ZodError } from 'zod'
 
 import { authSession } from '../src/lib/auth-session.ts'
 import { getSession, listSessionsPage, SESSION_PAGE_SIZE } from '../src/lib/chat-sessions-api.ts'
-import { chatSessionKey, chatSessionsKey, controlSessionsKey, distinctSessions } from '../src/lib/chat-sessions-query.ts'
-import { controlSessionId, isOwnConversation, isWritableSession } from '../src/lib/chat/sessions.ts'
+import { chatSessionKey, chatSessionsKey, distinctSessions } from '../src/lib/chat-sessions-query.ts'
+import { isOwnConversation, isWritableSession } from '../src/lib/chat/sessions.ts'
 import { ApiError, StaleSessionError } from '../src/lib/http.ts'
 import { assertForwardsCancellation } from './cancellation-fixture.ts'
 
@@ -34,30 +34,6 @@ test('Given rows the viewer can see, only their writable canonical row is their 
   assert.deepEqual(owned, [true, false, false, false, false, false, false])
   assert.equal(isOwnConversation(own, undefined), false)
 })
-
-test('Given no usable request, direct control falls back to your own conversation regardless of order', () => {
-  // Given
-  const sessions = [colleague, reply, peer, own]
-  // When / Then
-  assert.equal(controlSessionId(sessions, '', me), own.id)
-  assert.equal(controlSessionId(sessions, colleague.id, me), own.id)
-  assert.equal(controlSessionId(sessions, reply.id, me), own.id)
-})
-
-test('Given no own conversation, direct control never falls back to a colleague, a reply row or a peer session', () => {
-  // Given / When / Then
-  assert.equal(controlSessionId([colleague, { ...colleague, id: 'writable-colleague', writable: true }, reply, peer], '', me), undefined)
-  assert.equal(controlSessionId([own], '', undefined), undefined)
-})
-
-for (const session of [peer, group]) {
-  test(`Given an explicit writable ${session.id} session, direct control keeps its own scope`, () => {
-    // Given / When
-    const selected = controlSessionId([own, colleague, session], session.id, me)
-    // Then
-    assert.equal(selected, session.id)
-  })
-}
 
 const agentId = '5458ec51-a954-4306-8626-68e16921d95f'
 const row = (index: number, overrides: Record<string, unknown> = {}) => ({
@@ -156,18 +132,17 @@ test('loaded pages flatten without repeating a row a later page moved or re-sent
   assert.deepEqual(distinctSessions(undefined), [])
 })
 
-test('chat and Take Control keep separate caches per agent and scope', async (context) => {
-  // Given a chat list for an org admin, a chat list for a member and a Take Control list on one agent.
+test('member, admin and direct-session chat reads keep separate caches', async (context) => {
+  // Given chat lists for an org admin and a member and a direct-session lookup.
   const client = new QueryClient()
   context.after(() => client.clear())
-  const keys = [chatSessionsKey(agentId, 'all'), chatSessionsKey(agentId, 'mine'), controlSessionsKey(agentId), chatSessionKey(agentId, 'x')]
+  const keys = [chatSessionsKey(agentId, 'all'), chatSessionsKey(agentId, 'mine'), chatSessionKey(agentId, 'x')]
   // Then every key is distinct and none is a prefix-collision with another page's exact key.
   assert.equal(new Set(keys.map((key) => JSON.stringify(key))).size, keys.length)
   assert.deepEqual(chatSessionsKey(agentId, 'all'), ['sessions', agentId, 'all'])
-  assert.notDeepEqual(controlSessionsKey(agentId), chatSessionsKey(agentId, 'mine'))
   // And data written for one key is invisible to the others.
   client.setQueryData(chatSessionsKey(agentId, 'mine'), { pages: [{ items: [row(9)] }], pageParams: [null] })
-  assert.equal(client.getQueryData(controlSessionsKey(agentId)), undefined)
+  assert.equal(client.getQueryData(chatSessionKey(agentId, 'x')), undefined)
   assert.equal(client.getQueryData(chatSessionsKey(agentId, 'all')), undefined)
   // Invalidating the agent prefix still reaches every list and lookup.
   for (const key of keys) client.setQueryData(key, { stale: false })
@@ -175,8 +150,8 @@ test('chat and Take Control keep separate caches per agent and scope', async (co
   assert.ok(keys.every((key) => client.getQueryState(key)?.isInvalidated))
 })
 
-test('paging an infinite chat query walks opaque cursors once and Take Control fetches its own first page', async (context) => {
-  // Given an engine with three pages for chat and a separate first-page request for Take Control.
+test('paging an infinite chat query walks opaque cursors once', async (context) => {
+  // Given an engine with three chat pages.
   const client = new QueryClient()
   context.after(() => client.clear())
   const requests: { scope: string | null; cursor: string | null }[] = []
@@ -193,13 +168,12 @@ test('paging an infinite chat query walks opaque cursors once and Take Control f
     queryFn: ({ pageParam }: { pageParam: string | null }) => listSessionsPage(agentId, 'all', { cursor: pageParam }),
     getNextPageParam: (page: { next_cursor: string | null }) => page.next_cursor ?? undefined,
   }
-  // When chat loads every page and Take Control then loads its own list.
+  // When chat loads every page.
   await client.fetchInfiniteQuery({ ...options, pages: 3 })
-  await client.fetchQuery({ queryKey: controlSessionsKey(agentId), queryFn: () => listSessionsPage(agentId, 'mine') })
-  // Then chat advanced only with returned cursors, the repeated row collapses and Take Control never reused chat's data.
+  // Then chat advanced only with returned cursors and the repeated row collapses.
   const cached = client.getQueryData<{ pages: Awaited<ReturnType<typeof listSessionsPage>>[] }>(chatSessionsKey(agentId, 'all'))
   assert.deepEqual(distinctSessions(cached?.pages).map((session) => session.id), [ownRow, row(1), row(2), row(3)].map((session) => session.id))
   assert.deepEqual(requests, [
-    { scope: 'all', cursor: null }, { scope: 'all', cursor: reservedCursor }, { scope: 'all', cursor: 'last' }, { scope: 'mine', cursor: null },
+    { scope: 'all', cursor: null }, { scope: 'all', cursor: reservedCursor }, { scope: 'all', cursor: 'last' },
   ])
 })

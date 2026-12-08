@@ -27,10 +27,7 @@ const sectionLabels: ReadonlyMap<string, PlainMessageKey> = new Map([
   ['channels', 'Channels'],
   ['people', 'People'],
   ['access', 'Access'],
-  ['control', 'Control'],
-  ['vault', 'Vault'],
   ['pages', 'Pages'],
-  ['browser', 'Browser'],
   ['settings', 'Settings'],
 ])
 

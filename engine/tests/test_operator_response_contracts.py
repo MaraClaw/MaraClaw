@@ -406,23 +406,8 @@ async def test_atlassian_test_wire_keeps_preview_limit_dynamic_name_and_failure_
     assert "never-return-this" not in response.text
 
 
-async def test_category_test_preserves_agentbay_dictionary_identity(monkeypatch: pytest.MonkeyPatch) -> None:
-    from app.services import agentbay_client
-
-    payload = {"ok": True, "message": "connected", "extra": False}
-
-    async def check(_agent_id: UUID, _current_user: UserRecord) -> dict[str, bool | str]:
-        return payload
-
-    monkeypatch.setattr(agentbay_client, "check_agentbay_channel", check)
-
-    result = await tools_api.check_category_config(uuid4(), "agentbay", UserRecord(id=uuid4()))
-
-    assert result is payload
-
-
 async def test_category_test_fallback_matches_success_contract() -> None:
-    result = await tools_api.check_category_config(uuid4(), "custom", UserRecord(id=uuid4()))
+    result = await tools_api.check_category_config(uuid4(), ChannelType.SLACK, UserRecord(id=uuid4()))
 
     assert result["ok"] is True
     assert TypeAdapter(tool_contracts.CategoryTestResponse).validate_python(result) == result

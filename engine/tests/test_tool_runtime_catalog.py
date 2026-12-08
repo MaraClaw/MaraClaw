@@ -3,10 +3,8 @@ import sys
 import uuid
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
-from typing import Any
 
 from app.services import agent_tools
-from app.services.agent_tools_definitions import AGENT_TOOLS
 from app.services.tool_runtime import catalog
 
 _catalog_fakes_spec = spec_from_file_location(
@@ -25,9 +23,6 @@ db_tool = _catalog_fakes.db_tool
 run_catalog = _catalog_fakes.run_catalog
 tool_named = _catalog_fakes.tool_named
 tool_names = _catalog_fakes.tool_names
-
-_agent_tools: list[Any] = AGENT_TOOLS
-AGENT_TOOLS_BY_NAME = {tool["function"]["name"]: tool for tool in _agent_tools}
 
 
 async def test_catalog_preserves_db_order_visibility_shape_and_disabled_core(monkeypatch):
@@ -61,8 +56,7 @@ async def test_catalog_uses_minimal_fallback_when_no_database_tools_exist(monkey
     # Then: only the always-core tools are exposed.
     from app.services.agent_tools_definitions import _always_core_tools
 
-    core_tools: list[Any] = _always_core_tools
-    assert tool_names(tools) == [tool["function"]["name"] for tool in core_tools]
+    assert tool_names(tools) == [tool["function"]["name"] for tool in _always_core_tools]
 
 
 async def test_catalog_applies_channel_gates_and_a2a_schema_stripping(monkeypatch):
@@ -87,25 +81,6 @@ async def test_catalog_applies_channel_gates_and_a2a_schema_stripping(monkeypatc
     message_parameters = tool_named(tools, "send_message_to_agent")["function"]["parameters"]
     assert "msg_type" not in message_parameters["properties"]
     assert "msg_type" not in message_parameters["required"]
-
-
-async def test_catalog_patches_computer_description_without_mutating_static_catalog(monkeypatch):
-    # Given: AgentBay file transfer is visible for a Linux computer.
-    file_transfer = db_tool(DbToolSpec("agentbay_file_transfer"))
-
-    # When: the facade builds the catalog.
-    tools, _session = await run_catalog(monkeypatch, CatalogCase(db_tools=(file_transfer,), os_type="linux"))
-    patched = tool_named(tools, "agentbay_file_transfer")
-
-    # Then: the returned description is OS-specific while the static tool remains untouched.
-    assert "COMPUTER ENVIRONMENT OS: Linux" in patched["function"]["description"]
-    assert "/home/wuying/Desktop/file" in patched["function"]["parameters"]["properties"]["from_path"]["description"]
-    assert (
-        "/home/wuying/桌面/file"
-        in AGENT_TOOLS_BY_NAME["agentbay_file_transfer"]["function"]["parameters"]["properties"]["from_path"][
-            "description"
-        ]
-    )
 
 
 async def test_facade_builds_fresh_catalog_dependencies_from_current_globals(monkeypatch):

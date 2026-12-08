@@ -87,6 +87,55 @@ test('agent information stays in Settings while focused chat and the section rai
   await expect(page.getByRole('heading', { name: agent.name, exact: true })).toHaveCount(0)
 })
 
+test('agent Settings keeps Google sign-in and keyring setup available to managers', async ({ page, context }) => {
+  await prepareWorkspace(page)
+  const agentPath = `/api/agents/${originalAgent.id}`
+  await routeAgent(page, { ...originalAgent, status: 'running', gogcli_enabled: true })
+  const authUrl = 'https://oauth.example.test/authorize'
+  await context.route(authUrl, (route) => route.fulfill({ body: 'Google OAuth fixture' }))
+  await page.route(`**${agentPath}/gogcli/**`, (route) => {
+    const request = route.request()
+    expect(request.headers()['authorization']).toBe(`Bearer ${originalToken}`)
+    switch (new URL(request.url()).pathname.slice(agentPath.length)) {
+      case '/gogcli/auth/status':
+        expect(request.method()).toBe('GET')
+        return route.fulfill({ json: { authenticated: false, detail: 'Not signed in' } })
+      case '/gogcli/keyring-secret':
+        expect(request.method()).toBe('POST')
+        expect(request.postDataJSON()).toEqual({ password: 'fixture-passphrase' })
+        return route.fulfill({ status: 204 })
+      case '/gogcli/auth/start':
+        expect(request.method()).toBe('POST')
+        expect(request.postDataJSON()).toEqual({ account_email: 'member@example.test' })
+        return route.fulfill({ json: { auth_url: authUrl, detail: 'Finish Google sign-in' } })
+      default:
+        throw new Error(`Unexpected gogcli request: ${request.url()}`)
+    }
+  })
+
+  const statusRead = page.waitForResponse((response) => response.url().endsWith('/gogcli/auth/status'))
+  const workspacePath = `/app/agents/${originalAgent.id}`
+  await page.goto(settingsPath)
+  expect((await statusRead).ok()).toBe(true)
+  const rail = page.getByRole('navigation', { name: 'Agent sections' })
+  for (const [label, path] of [['Chat', 'chat'], ['Channels', 'channels'], ['Tools', 'tools'], ['Files', 'files'], ['Pages', 'pages']]) {
+    await expect(rail.getByRole('link', { name: label, exact: true })).toHaveAttribute('href', `${workspacePath}/${path}`)
+  }
+  await expect(rail.getByRole('link')).toHaveText([
+    'Chat', 'Files', 'Skills', 'Tools', 'MCP', 'Tasks', 'Schedules', 'Activity',
+    'Channels', 'People', 'Access', 'Pages', 'Settings',
+  ])
+  await expect(page.getByText('Not signed in', { exact: true })).toBeVisible()
+  await page.getByLabel('Keyring password', { exact: true }).fill('fixture-passphrase')
+  await page.getByRole('button', { name: 'Save keyring', exact: true }).click()
+  await expect(page.getByText('Keyring saved', { exact: true })).toBeVisible()
+  await page.getByLabel('Google account', { exact: true }).fill('member@example.test')
+  const popup = context.waitForEvent('page')
+  await page.getByRole('button', { name: 'Start Google OAuth', exact: true }).click()
+  await expect(await popup).toHaveURL(authUrl)
+  await expect(page.getByText('Finish Google sign-in', { exact: true })).toBeVisible()
+})
+
 for (const lifecycle of lifecycleCases) {
   test(`${lifecycle.label} is disabled while pending and refreshes the agent after success`, async ({ page }) => {
     await prepareWorkspace(page)

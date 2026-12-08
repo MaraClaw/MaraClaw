@@ -40,7 +40,7 @@ Landing + member auth + join/transfer **outside** `/app`. Ten files here; `app/`
 ## ANTI-PATTERNS
 
 - Putting `/app` screens in this folder.
-- Adding `QueryClient` or importing workspace/clawbook/okr/control APIs here.
+- Adding `QueryClient` or importing workspace/clawbook/okr APIs here.
 - Inventing IM connectors engine lacks (channel truth: `components/sections/AGENTS.md`).
 - Calling `/api/admin/*` or creating `platform_admin` from register.
 - Moving join/transfer under `/app`.

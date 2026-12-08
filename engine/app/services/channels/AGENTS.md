@@ -4,7 +4,7 @@ Shared package for **chat / IM channel** integrations. Prefer this package for n
 
 ## Status
 
-This table covers transport-backed chat/IM channels only. `types.py` also registers `atlassian` and `agentbay` as `skill_only`, with `supports_inbound=False` and `supports_proactive=False`; they are intentionally omitted from the transport rows. Every provider's native inbound event is accepted durably through `submissions.py`; provider modules only parse, authenticate and enrich.
+This table covers transport-backed chat/IM channels only. `types.py` also registers `atlassian` as `skill_only`, with `supports_inbound=False` and `supports_proactive=False`; it is intentionally omitted from the transport rows. Every provider's native inbound event is accepted durably through `submissions.py`; provider modules only parse, authenticate and enrich.
 
 | Channel | Inbound module (legacy or new) | Outbound tool routing | Helpers in this package |
 |---------|--------------------------------|----------------------|-------------------------|

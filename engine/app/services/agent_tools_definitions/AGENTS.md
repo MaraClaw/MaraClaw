@@ -22,7 +22,7 @@ from app.services.agent_tools_definitions import AGENT_TOOLS, _always_core_tools
 | `code_media.py` | `execute_code*` + image generators |
 | `mcp.py` / `mcp_2.py` | `discover_resources` then later `import_mcp_server` |
 | `feishu.py` | Feishu/bitable OpenAI schemas |
-| `email.py` / `pages.py` / `skills.py` / `agentbay.py` | Remaining families |
+| `email.py` / `pages.py` / `skills.py` | Remaining families |
 
 `core_2` / `mcp_2` exist only to preserve **name order**. Do not merge them into `core` / `mcp` without updating `BUILTIN_TOOL_NAME_ORDER` / `AGENT_TOOLS_NAME_ORDER` in `tests/test_tool_seeder_tables.py`.
 

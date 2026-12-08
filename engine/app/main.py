@@ -171,14 +171,12 @@ from app.api.admin_resource_pressure import (
 from app.api.admin_search_analytics import router as admin_search_analytics_router
 from app.api.admin_tavily import router as admin_tavily_router
 from app.api.advanced import metrics_router as advanced_metrics_router, router as advanced_router
-from app.api.agent_credentials import router as credentials_router
 from app.api.agent_deletion_requests import router as agent_deletion_requests_router
 from app.api.agent_lifecycle import router as agent_lifecycle_router
 from app.api.agent_mcp import router as agent_mcp_router
 from app.api.agent_ownership_transfers import router as agent_ownership_transfers_router
 from app.api.agent_setup import router as agent_setup_router
 from app.api.agent_setup_mcp import router as agent_setup_mcp_router
-from app.api.agentbay_control import router as agentbay_control_router
 from app.api.agents import router as agents_router, runtime_router as agents_runtime_router
 from app.api.atlassian import router as atlassian_router
 from app.api.auth import router as auth_router
@@ -325,8 +323,6 @@ app.include_router(pages_public_router)
 app.include_router(file_shares_public_router)
 # Public, root-mounted at the path of CHATGPT_OAUTH_REDIRECT_URI as read here (restart to change); none when empty.
 app.include_router(build_chatgpt_oauth_callback_router())
-app.include_router(credentials_router, prefix=settings.API_PREFIX, dependencies=_CRUD_DB)
-app.include_router(agentbay_control_router, prefix=settings.API_PREFIX)
 app.include_router(gogcli_router, prefix=settings.API_PREFIX)
 app.include_router(okr_router, dependencies=_CRUD_DB)
 app.include_router(okr_regeneration_router)

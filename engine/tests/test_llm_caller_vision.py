@@ -1,128 +1,62 @@
-import uuid
-from typing import Final
+from uuid import UUID, uuid4
 
 import pytest
 
-from app.services.llm.types import LLMContentPart, LLMMessage, LLMToolCall, ToolPayload
-from app.services.vision_inject import VisionContent
-
-AGENT_ID: Final = uuid.UUID("11111111-1111-1111-1111-111111111111")
-PLAIN_RESULT: Final = "Screenshot captured."
-TOOL_CALL: Final[LLMToolCall] = {
-    "id": "call-screenshot",
-    "type": "function",
-    "function": {
-        "name": "agentbay_computer_screenshot",
-        "arguments": "{}",
-    },
-}
+from app.services.llm import caller
+from app.services.llm.types import LLMMessage, LLMToolCall, ToolPayload
 
 
-def _install_fakes(
-    monkeypatch: pytest.MonkeyPatch,
-    injected_content: list[VisionContent] | None,
-) -> None:
-    from app.services import vision_inject
-    from app.services.llm import caller
+async def test_process_tool_call_keeps_plain_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    agent_id = uuid4()
+    call: LLMToolCall = {
+        "id": "call-read",
+        "type": "function",
+        "function": {"name": "list_files", "arguments": "{}"},
+    }
 
-    async def fake_execute_tool(
+    async def execute(
         tool_name: str,
         arguments: ToolPayload,
         *,
-        agent_id: uuid.UUID,
-        user_id: uuid.UUID,
+        agent_id: UUID,
+        user_id: UUID,
         session_id: str,
         on_output: None,
     ) -> str:
-        assert tool_name == "agentbay_computer_screenshot"
-        assert arguments == {}
-        assert agent_id == AGENT_ID
-        assert user_id == AGENT_ID
-        assert session_id == "session-1"
-        assert on_output is None
-        return PLAIN_RESULT
+        return "notes.txt"
 
-    def fake_inject_vision(
-        tool_name: str,
-        result_text: str,
-    ) -> list[VisionContent] | None:
-        assert tool_name == "agentbay_computer_screenshot"
-        assert result_text == PLAIN_RESULT
-        return injected_content
-
-    monkeypatch.setattr(caller, "execute_tool", fake_execute_tool)
-    monkeypatch.setattr(vision_inject, "try_inject_screenshot_vision", fake_inject_vision)
-
-
-@pytest.mark.asyncio
-async def test_process_tool_call_rebuilds_injected_vision_content_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
-    from app.services.llm import caller
-
-    injected_content: list[VisionContent] = [
-        {"type": "text", "text": "Screenshot captured."},
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}},
-    ]
-    expected_content: list[LLMContentPart] = [
-        {"type": "text", "text": "Screenshot captured."},
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}},
-    ]
-    _install_fakes(monkeypatch, injected_content)
+    monkeypatch.setattr(caller, "execute_tool", execute)
     messages: list[LLMMessage] = []
 
-    tool_error = await caller._process_tool_call(
-        tc=TOOL_CALL,
+    error = await caller._process_tool_call(
+        tc=call,
         api_messages=messages,
-        agent_id=AGENT_ID,
+        agent_id=agent_id,
         user_id=None,
         session_id="session-1",
-        supports_vision=True,
         on_tool_call=None,
         full_reasoning_content="",
         allowed_tool_names=set(),
     )
 
-    assert tool_error == ""
-    assert len(messages) == 1
-    assert messages[0].role == "tool"
-    assert messages[0].tool_call_id == "call-screenshot"
-    assert messages[0].content == expected_content
-    rebuilt_content = messages[0].content
-    assert isinstance(rebuilt_content, list)
-    assert rebuilt_content is not injected_content
-    rebuilt_text_part = rebuilt_content[0]
-    rebuilt_image_part = rebuilt_content[1]
-    injected_text_part = injected_content[0]
-    injected_image_part = injected_content[1]
-    assert rebuilt_text_part is not injected_text_part
-    assert rebuilt_image_part is not injected_image_part
-    assert "image_url" in rebuilt_image_part
-    assert injected_image_part["type"] == "image_url"
-    assert rebuilt_image_part["image_url"] is not injected_image_part["image_url"]
+    assert error == ""
+    assert messages == [LLMMessage(role="tool", tool_call_id="call-read", content="notes.txt")]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("injected_content", [None, []], ids=["none", "empty"])
-async def test_process_tool_call_keeps_plain_result_when_vision_injection_is_absent(
-    monkeypatch: pytest.MonkeyPatch,
-    injected_content: list[VisionContent] | None,
-) -> None:
-    from app.services.llm import caller
+@pytest.mark.parametrize("supports_vision", [True, False])
+def test_user_image_respects_model_vision_support(supports_vision: bool) -> None:
+    image_url = "data:image/png;base64,YQ=="
+    messages = [LLMMessage(role="user", content=f"Describe this. [image_data:{image_url}]")]
 
-    _install_fakes(monkeypatch, injected_content)
-    messages: list[LLMMessage] = []
+    [message] = caller._convert_messages_for_vision(messages, supports_vision)
 
-    tool_error = await caller._process_tool_call(
-        tc=TOOL_CALL,
-        api_messages=messages,
-        agent_id=AGENT_ID,
-        user_id=None,
-        session_id="session-1",
-        supports_vision=True,
-        on_tool_call=None,
-        full_reasoning_content="",
-        allowed_tool_names=set(),
-    )
-
-    assert tool_error == ""
-    assert len(messages) == 1
-    assert messages[0].content == PLAIN_RESULT
+    if supports_vision:
+        assert message.content == [
+            {"type": "image_url", "image_url": {"url": image_url}},
+            {"type": "text", "text": "Describe this."},
+        ]
+    else:
+        assert isinstance(message.content, str)
+        assert message.content.startswith("Describe this.")
+        assert "does not support vision" in message.content
+        assert image_url not in message.content

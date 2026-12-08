@@ -10,7 +10,6 @@ Do not import ``loguru`` in app modules. This package must not import
 """
 
 from app.core.logging.adapter import Logger, get_logger, logger
-from app.core.logging.agentbay import disable_agentbay_logger_override
 from app.core.logging.context import get_trace_id, new_trace_id, set_trace_id, trace_id_var
 from app.core.logging.intercept import intercept_standard_logging, quiet_noisy_connection_loggers
 from app.core.logging.service import (
@@ -28,7 +27,6 @@ __all__ = [
     "Logger",
     "LoggingService",
     "configure_logging",
-    "disable_agentbay_logger_override",
     "flush_logging",
     "get_logger",
     "get_logging_service",

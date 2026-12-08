@@ -68,7 +68,6 @@ def test_representative_handlers_remain_registered_after_facade_import(
     for tool_name in frozenset(
         {
             "send_message_to_agent",
-            "agentbay_browser_navigate",
             "convert_csv_to_xlsx",
             "send_feishu_message",
             "read_webpage",

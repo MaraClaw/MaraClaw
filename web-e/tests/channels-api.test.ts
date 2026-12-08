@@ -45,12 +45,13 @@ test('catalog parses engine names and flags and carries request cancellation', a
   t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
     assert.equal(String(input), '/api/channel-catalog')
     forwarded.push(init?.signal)
-    return Response.json([capability, { ...capability, channel_type: 'agentbay', transport: 'skill_only' }])
+    return Response.json([capability, { channel_type: 'atlassian', display_name: 'Atlassian', transport: 'skill_only', supports_inbound: false, supports_proactive: false }])
   })
   const catalog = await getChannelCatalog({ owner: authSession.capture(), signal })
   assert.equal(catalog[0]?.display_name, 'Engine Chat')
   assert.equal(catalog[0]?.supports_proactive, false)
-  assert.equal(catalog[1]?.channel_type, 'agentbay')
+  assert.equal(catalog[1]?.channel_type, 'atlassian')
+  assert.equal(catalog[1]?.transport, 'skill_only')
   assertForwardsCancellation(forwarded, caller)
 })
 

@@ -22,16 +22,11 @@ const ICON_NAMES = [
   'channels',
   'people',
   'access',
-  'control',
-  'vault',
   'pages',
-  'browser',
   'departments',
 ] as const
 
 export type NavIconName = (typeof ICON_NAMES)[number]
-
-export { ICON_NAMES }
 
 export function NavIcon({
   name,

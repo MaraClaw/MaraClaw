@@ -8,12 +8,14 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import cast
 
+from app.core.domain.channels import ChannelType
 from app.core.json_types import JsonObject, is_any_list, is_json_object, is_str_dict
 from app.core.logging import logger
 from app.core.tool_types import ToolDefinition, ToolParameterSchema
 from app.dao import agent_dao, agent_tool_dao, tenant_dao, tool_dao
 from app.db.pool import get_pool
 from app.db.session import connection_ctx, get_connection
+from app.services.channels.types import CHANNEL_TYPES
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,8 +24,6 @@ class CatalogDependencies:
 
     agent_has_feishu: Callable[[uuid.UUID], Awaitable[bool]]
     agent_has_any_channel: Callable[[uuid.UUID], Awaitable[bool]]
-    get_computer_os_type: Callable[[uuid.UUID], Awaitable[str]]
-    patch_computer_tool_descriptions: Callable[[list[ToolDefinition], str], list[ToolDefinition]]
     strip_a2a_msg_type: Callable[[list[ToolDefinition]], list[ToolDefinition]]
     always_core_tools: list[ToolDefinition]
     feishu_tools: list[ToolDefinition]
@@ -31,7 +31,7 @@ class CatalogDependencies:
 
 
 async def _channel_presence(agent_id: uuid.UUID) -> tuple[bool, bool]:
-    """Return (has_feishu, has_any_configured_channel) in one query."""
+    """Check configured Feishu and proactive messaging channels in one query."""
     try:
         async with connection_ctx() as db:
             row = await db.fetchone(
@@ -40,15 +40,23 @@ async def _channel_presence(agent_id: uuid.UUID) -> tuple[bool, bool]:
                   EXISTS(
                     SELECT 1 FROM channel_configs
                     WHERE agent_id = %(agent_id)s
-                      AND channel_type = 'feishu'
+                      AND channel_type::text = %(feishu)s
                       AND is_configured IS TRUE
                   ) AS has_feishu,
                   EXISTS(
                     SELECT 1 FROM channel_configs
-                    WHERE agent_id = %(agent_id)s AND is_configured IS TRUE
+                    WHERE agent_id = %(agent_id)s
+                      AND channel_type::text = ANY(%(messaging_types)s::text[])
+                      AND is_configured IS TRUE
                   ) AS has_any
                 """,
-                {"agent_id": agent_id},
+                {
+                    "agent_id": agent_id,
+                    "feishu": ChannelType.FEISHU.value,
+                    "messaging_types": [
+                        kind.channel_type.value for kind in CHANNEL_TYPES.values() if kind.supports_proactive
+                    ],
+                },
             )
             if row is None:
                 return False, False
@@ -76,7 +84,7 @@ async def agent_has_feishu(agent_id: uuid.UUID) -> bool:
 
 
 async def agent_has_any_channel(agent_id: uuid.UUID) -> bool:
-    """Check whether an agent has any configured external channel."""
+    """Check whether an agent has a configured proactive messaging channel."""
     _has_feishu, has_any = await _channel_presence(agent_id)
     return has_any
 
@@ -177,7 +185,6 @@ async def _get_agent_tools_for_llm_bound(
     except Exception:
         logger.debug("[Tools] tenant flags unavailable; using synchronous A2A fallback")
 
-    computer_os_type = await dependencies.get_computer_os_type(agent_id)
     try:
         assignments_list = await agent_tool_dao.list_for_agent(agent_id)
         assignments = {str(assignment.tool_id): assignment for assignment in assignments_list}
@@ -221,11 +228,9 @@ async def _get_agent_tools_for_llm_bound(
                 function_name = tool["function"]["name"]
                 if function_name not in db_tool_names and function_name not in explicitly_disabled_names:
                     result.append(tool)
-            result = dependencies.patch_computer_tool_descriptions(result, computer_os_type)
             return dependencies.strip_a2a_msg_type(result) if not a2a_async_enabled else result
         raise ValueError("No tools found for agent in DB")
     except Exception as error:
         logger.error(f"[Tools] DB load failed, using fallback: {error}")
 
-    fallback = dependencies.patch_computer_tool_descriptions(always_tools, computer_os_type)
-    return dependencies.strip_a2a_msg_type(fallback) if not a2a_async_enabled else fallback
+    return dependencies.strip_a2a_msg_type(always_tools) if not a2a_async_enabled else always_tools

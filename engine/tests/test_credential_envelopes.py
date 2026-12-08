@@ -8,7 +8,7 @@ import pytest
 from app.core import stored_credentials as crypto
 from app.core.stored_credentials import CredentialContext, PreservedCredential, StoredCredentialError
 from app.dao.channel_credentials import channel_credentials
-from app.dao.credential_contexts import cookie_context, model_key_context
+from app.dao.credential_contexts import model_key_context
 from app.records.llm import LLMModelRecord
 from app.services.llm import client_cache, utils
 
@@ -28,8 +28,8 @@ def test_envelope_rejects_context_substitution(dimension: str) -> None:
 
 @pytest.mark.parametrize("damage", ["legacy", "version", "base64", "truncated", "tag", "key"])
 def test_envelope_rejects_damage_and_wrong_key(monkeypatch: pytest.MonkeyPatch, damage: str) -> None:
-    context = cookie_context(uuid4(), uuid4())
-    sealed = crypto.seal_credential("cookie-secret", context)
+    context = model_key_context(uuid4(), uuid4())
+    sealed = crypto.seal_credential("model-secret", context)
     if damage == "legacy":
         sealed = "legacy-plaintext"
     elif damage == "version":
@@ -46,7 +46,7 @@ def test_envelope_rejects_damage_and_wrong_key(monkeypatch: pytest.MonkeyPatch, 
         monkeypatch.setattr(crypto, "get_settings", lambda: SimpleNamespace(SECRET_KEY="different-key"))
     with pytest.raises(StoredCredentialError) as error:
         crypto.open_credential(sealed, context)
-    assert "cookie-secret" not in str(error.value)
+    assert "model-secret" not in str(error.value)
     assert sealed not in str(error.value)
 
 
@@ -81,10 +81,10 @@ def test_channel_nested_credentials_round_trip_and_metadata_preservation() -> No
 
 
 def test_rejected_preserved_value_stays_rejected_after_metadata_write() -> None:
-    context = cookie_context(uuid4(), uuid4())
-    marker = PreservedCredential("legacy-cookie", context)
+    context = model_key_context(uuid4(), uuid4())
+    marker = PreservedCredential("legacy-key", context)
     assert str(marker) == "***"
-    assert crypto.seal_credential(marker, context) == "legacy-cookie"
+    assert crypto.seal_credential(marker, context) == "legacy-key"
     with pytest.raises(StoredCredentialError):
         crypto.open_credential(crypto.seal_credential(marker, context), context)
 

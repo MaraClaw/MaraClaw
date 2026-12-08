@@ -11,52 +11,15 @@ from app.core.domain.channels import ChannelType
 from app.core.json_types import JsonObject
 from app.core.security import encrypt_data
 from app.core.stored_credentials import StoredCredentialError
-from app.dao.agent_credential_dao import agent_credential_dao as cookies
 from app.dao.channel_config_dao import channel_config_dao as channels
-from app.dao.credential_contexts import cookie_context, model_key_context
+from app.dao.credential_contexts import model_key_context
 from app.dao.llm_dao import llm_model_dao as models
 from app.db.connection import DbConnection
-from app.records.agent_credential import AgentCredentialRecord
 from app.records.user import UserRecord
 from app.services.llm.utils import create_llm_client_from_model
-from test_credential_revision_postgres import credential, db
-from test_openclaw_update_postgres import agent, member, tenant
+from test_openclaw_update_postgres import agent, db, member, tenant
 
-__all__ = ["credential", "db"]
-
-
-@pytest.mark.parametrize("damage", ["owner", "legacy", "malformed", "version", "key"])
-async def test_persisted_cookie_damage_requires_explicit_recapture(
-    db: DbConnection, credential: AgentCredentialRecord, monkeypatch: pytest.MonkeyPatch, damage: str
-) -> None:
-    stored = credential.cookies_json
-    assert stored is not None
-    match damage:
-        case "owner":
-            foreign_tenant = await tenant(db)
-            owner = await member(db, foreign_tenant)
-            other_agent = await agent(db, foreign_tenant, owner)
-            await db.execute(
-                "UPDATE agent_credentials SET agent_id = %(agent)s WHERE id = %(id)s",
-                {"agent": other_agent, "id": credential.id},
-            )
-        case "legacy":
-            stored = encrypt_data("[]", get_settings().SECRET_KEY)
-        case "malformed":
-            stored = "mcred:v1:YWJj"
-        case "version":
-            stored = stored.replace(":v1:", ":v2:")
-        case "key":
-            with monkeypatch.context() as changed:
-                changed.setattr(crypto, "get_settings", lambda: SimpleNamespace(SECRET_KEY="foreign-key"))
-                stored = crypto.seal_credential("[]", cookie_context(credential.agent_id, credential.id))
-    await db.execute(
-        "UPDATE agent_credentials SET cookies_json = %(secret)s WHERE id = %(id)s",
-        {"secret": stored, "id": credential.id},
-    )
-    with pytest.raises(StoredCredentialError):
-        await cookies.get(credential.id)
-    assert await cookies.delete(record_id=credential.id) is not None
+__all__ = ["db"]
 
 
 @pytest.mark.parametrize("damage", ["tenant", "legacy", "malformed", "version", "key"])

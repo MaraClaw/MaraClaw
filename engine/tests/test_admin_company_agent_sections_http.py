@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from tests.membership_generation_fixtures import pin_membership_generation
 
-from app.api import admin
+from app.api import admin, tenants as tenant_routes
 from app.api.tenants import TenantOut
 from app.core import security
 from app.core.domain.users import UserRole
@@ -36,13 +36,12 @@ _SECTIONS = [
     "channels",
     "people",
     "access",
-    "control",
-    "vault",
     "pages",
-    "browser",
     "settings",
 ]
-_DEFAULT_HIDDEN = ["files", "channels", "people", "access", "control", "vault", "pages", "browser"]
+_DEFAULT_HIDDEN = ["files", "channels", "people", "access", "pages"]
+_STORED_ALL_HIDDEN = [*_SECTIONS, "retired_section"]
+_CHAT_ONLY_HIDDEN = [section for section in _SECTIONS if section != "chat"]
 
 
 def _tenant(**kwargs: Any) -> TenantRecord:
@@ -53,6 +52,7 @@ def _tenant(**kwargs: Any) -> TenantRecord:
 async def client() -> AsyncIterator[AsyncClient]:
     app = FastAPI()
     app.include_router(admin.router, prefix="/api")
+    app.include_router(tenant_routes.router, prefix="/api")
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://companies.test") as client:
         yield client
 
@@ -99,8 +99,13 @@ def audit(monkeypatch) -> AsyncMock:
         ({"logo_url": "/logo.png"}, _DEFAULT_HIDDEN),
         ({"hidden_agent_sections": []}, []),
         ({"hidden_agent_sections": ["settings", "bogus", "chat"]}, ["chat", "settings"]),
+        ({"hidden_agent_sections": _STORED_ALL_HIDDEN}, _CHAT_ONLY_HIDDEN),
+        (
+            {"hidden_agent_sections": [section for section in _SECTIONS if section != "activity"]},
+            [section for section in _SECTIONS if section != "activity"],
+        ),
     ],
-    ids=["no_config", "never_saved", "saved_empty", "saved_list"],
+    ids=["no_config", "never_saved", "saved_empty", "saved_list", "all_hidden", "activity_only"],
 )
 async def test_get_lists_every_section_and_the_hidden_ones(client, principal, tenants, im_config, hidden):
     tenants["get"].return_value = _tenant(im_config=im_config)
@@ -196,9 +201,27 @@ async def test_only_platform_admins_may_use_the_routes(client, principal, tenant
 
 
 def test_tenant_out_exposes_hidden_sections_canonically_and_drops_unknown_ids():
-    record = _tenant(im_config={"hidden_agent_sections": ["settings", "bogus", "chat", "chat", 7, ["x"]]})
+    record = _tenant(im_config={"hidden_agent_sections": ["settings", "retired_section", "chat", "chat", 7, ["x"]]})
 
     assert TenantOut.model_validate(record).hidden_agent_sections == ["chat", "settings"]
+
+
+async def test_member_get_restores_chat_without_rewriting_preferences(
+    client: AsyncClient, principal: UserRecord, tenants: dict[str, AsyncMock]
+) -> None:
+    principal.tenant_id = _COMPANY_ID
+    principal.role = UserRole.MEMBER
+    record = _tenant(im_config={"hidden_agent_sections": list(_STORED_ALL_HIDDEN), "logo_url": "/logo.png"})
+    tenants["get"].return_value = record
+
+    response = await client.get("/api/tenants/me", headers=_HEADERS)
+
+    assert response.status_code == 200
+    result = TenantOut.model_validate_json(response.content)
+    assert result.hidden_agent_sections == _CHAT_ONLY_HIDDEN
+    assert result.logo_url == "/logo.png"
+    assert record.im_config == {"hidden_agent_sections": _STORED_ALL_HIDDEN, "logo_url": "/logo.png"}
+    tenants["update"].assert_not_awaited()
 
 
 @pytest.mark.parametrize("im_config", [None, {}, {"hidden_agent_sections": "chat"}, {"hidden_agent_sections": None}])
