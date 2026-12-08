@@ -56,6 +56,7 @@ async def test_actual_start_registers_required_role_evidence(
         agent_resource_pressure_worker,
         agent_setup,
         agent_start_reconciler,
+        agent_state_snapshot_worker,
         agent_workspace_quota_worker,
         audit_logger,
         auth_email_worker,
@@ -73,13 +74,14 @@ async def test_actual_start_registers_required_role_evidence(
         openclaw_update_worker,
         operational_log_retention_worker,
         organization_admission_email_worker,
+        organization_billing_worker,
         scheduler,
         subscription_renewal_worker,
         task_lease,
         trigger_daemon,
         workspace_mirror_worker,
     )
-    from app.services.channels import whatsapp_personal_supervisor
+    from app.services.channels import whatsapp_personal_supervisor, zalo_personal_supervisor
     from app.services.tavily import export
 
     runtime = lifecycle.Runtime()
@@ -145,12 +147,15 @@ async def test_actual_start_registers_required_role_evidence(
     monkeypatch.setattr(document_ocr_worker, "start_document_ocr_worker", loop)
     monkeypatch.setattr(agent_workspace_quota_worker, "start_agent_workspace_quota_worker", loop)
     monkeypatch.setattr(workspace_mirror_worker, "start_workspace_mirror_worker", loop)
+    monkeypatch.setattr(agent_state_snapshot_worker, "start_agent_state_snapshot_worker", loop)
     monkeypatch.setattr(agent_resource_pressure_worker, "start_agent_resource_pressure_worker", loop)
     monkeypatch.setattr(operational_log_retention_worker, "start_operational_log_retention_worker", loop)
     monkeypatch.setattr(capacity_renewal_worker, "start_capacity_renewal_worker", loop)
+    monkeypatch.setattr(organization_billing_worker, "start_organization_billing_worker", loop)
     monkeypatch.setattr(subscription_renewal_worker, "start_subscription_renewal_worker", loop)
     monkeypatch.setattr(company_transfer_cleanup, "start_transfer_cleanup_reconciler", loop)
     monkeypatch.setattr(whatsapp_personal_supervisor, "personal_supervisor", loop)
+    monkeypatch.setattr(zalo_personal_supervisor, "personal_supervisor", loop)
     monkeypatch.setattr(lifecycle, "connector_managers", lambda: {"connector": Connector()})
     monkeypatch.setattr(runtime.incidents, "start", lambda: None)
     monkeypatch.setattr(runtime.incidents, "stop", noop)
