@@ -6,12 +6,14 @@ import pytest
 from fastapi import FastAPI
 
 from app.api import atlassian, tool_probes, tools
-from app.core import outbound_policy
+from app.core import outbound_policy, permissions
+from app.core.domain.agents import PermissionAccessLevel
 from app.core.domain.users import UserRole
 from app.core.json_types import JsonObject
+from app.records.agent import AgentRecord
 from app.records.tool import ToolRecord
 from app.records.user import UserRecord
-from app.services import agentbay_client, mcp_client
+from app.services import mcp_client
 from app.services.tool_config_operations import SavedProbeConfig
 
 
@@ -119,8 +121,6 @@ async def test_mcp_probe_serializes_complete_inventories_or_explicit_failure(
             {"ok": True, "message": "connected", "tool_count": 1, "tools": [{"name": None, "description": "preview"}]},
         ),
         ("atlassian", {"ok": False, "error": "provider unavailable"}),
-        ("agentbay", {"ok": True, "message": "connected"}),
-        ("agentbay", {"ok": False, "error": "provider unavailable"}),
     ],
 )
 async def test_category_probe_http_preserves_provider_variants(
@@ -133,7 +133,6 @@ async def test_category_probe_http_preserves_provider_variants(
         return payload
 
     monkeypatch.setattr(atlassian, "check_atlassian_channel", probe)
-    monkeypatch.setattr(agentbay_client, "check_agentbay_channel", probe)
     app = FastAPI()
     app.include_router(tools.probe_router, prefix="/api")
     app.dependency_overrides[tools.get_current_user] = lambda: UserRecord(id=uuid4(), role=UserRole.MEMBER)
@@ -143,3 +142,25 @@ async def test_category_probe_http_preserves_provider_variants(
     app.dependency_overrides.clear()
     # Then union validation retains all variant-specific fields, including nullable preview names.
     assert (response.status_code, response.json()) == (200, payload)
+
+
+async def test_unsupported_category_http_refuses_save_and_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    user = UserRecord(id=uuid4(), role=UserRole.MEMBER)
+    agent = AgentRecord(id=uuid4(), name="agent", creator_id=user.id)
+    monkeypatch.setattr(
+        permissions, "check_agent_access", AsyncMock(return_value=(agent, PermissionAccessLevel.MANAGE))
+    )
+    create = AsyncMock()
+    monkeypatch.setattr(tools.channel_config_dao, "create", create)
+    app = FastAPI()
+    app.include_router(tools.router, prefix="/api")
+    app.include_router(tools.probe_router, prefix="/api")
+    app.dependency_overrides[tools.get_current_user] = lambda: user
+
+    path = f"/api/tools/agents/{agent.id}/category-config/unsupported_chat"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        save = await client.post(path, json={"config": {"api_key": "unused"}})
+        probe = await client.post(f"{path}/test")
+
+    assert (save.status_code, probe.status_code) == (404, 404)
+    create.assert_not_awaited()

@@ -79,11 +79,6 @@ probe_router.include_router(connection_probe_router)
 router.include_router(config_operations_router)
 
 
-CATEGORY_CONFIG_PRIMARY_TOOL = {
-    "agentbay": "agentbay_browser_navigate",
-}
-
-
 async def _load_agent_for_tool_scope(agent_id: uuid.UUID):
     """Load the agent whose tenant boundary determines tool visibility."""
     agent = await agent_dao.get(agent_id)
@@ -745,6 +740,13 @@ async def get_email_providers(
 # ─── Tool Category Sharing Config (Generic ChannelConfig) ───
 
 
+def _require_category_channel_type(category: str) -> ChannelType:
+    try:
+        return ChannelType(category)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Unsupported tool category") from exc
+
+
 async def _get_category_channel_config(agent_id: uuid.UUID, category: str) -> ChannelConfigRecord | None:
     """Unknown tool categories cannot have a SQL channel configuration row."""
     try:
@@ -769,13 +771,11 @@ async def get_category_config(
 
     agent, _ = await check_agent_access(current_user, agent_id)
 
-    primary_tool_name = CATEGORY_CONFIG_PRIMARY_TOOL.get(category)
     assignments = await _load_agent_tool_assignments(agent_id)
     all_cat_tools = await tool_dao.list_enabled_by_category_visible(
         category,
         agent_tenant_id=agent.tenant_id,
         assigned_tool_ids=[uuid.UUID(tid) for tid in assignments],
-        primary_tool_name=primary_tool_name,
     )
     raw_global: JsonObject = {}
     cat_schema: Mapping[str, object] | None = None
@@ -830,6 +830,7 @@ async def update_category_config(
     if not is_agent_creator(current_user, agent):
         raise HTTPException(status_code=403, detail="Only creator can configure category")
 
+    channel_type = _require_category_channel_type(category)
     encrypted_config = _encrypt_sensitive_fields(data.config)
     secret_value = (
         encrypted_config.get("api_key") or encrypted_config.get("api_secret") or encrypted_config.get("app_secret")
@@ -839,7 +840,7 @@ async def update_category_config(
         key: value for key, value in encrypted_config.items() if key not in ("api_key", "api_secret", "app_secret")
     }
 
-    existing = await _get_category_channel_config(agent_id, category)
+    existing = await get_channel_config_metadata(agent_id, channel_type)
     if existing:
         updates: dict[str, object] = {
             "extra_config": {**json_object_from(existing.extra_config), **extra},
@@ -852,7 +853,7 @@ async def update_category_config(
         _ = await channel_config_dao.create(
             obj_in={
                 "agent_id": agent_id,
-                "channel_type": category,
+                "channel_type": channel_type,
                 "app_id": category,
                 "app_secret": app_secret,
                 "extra_config": extra,
@@ -860,7 +861,7 @@ async def update_category_config(
             }
         )
 
-    if category == "atlassian" and app_secret not in (None, ""):
+    if channel_type is ChannelType.ATLASSIAN and app_secret not in (None, ""):
         from app.api.atlassian import _sync_atlassian_tools_for_agent
         from app.api.background_tasks import schedule_background_task
 
@@ -890,13 +891,9 @@ async def delete_category_config(
 async def check_category_config(
     agent_id: uuid.UUID, category: str, current_user: UserRecord = Depends(get_current_user)
 ) -> CategoryTestPassthrough:
-    if category == "atlassian":
+    if _require_category_channel_type(category) is ChannelType.ATLASSIAN:
         from app.api.atlassian import check_atlassian_channel
 
         return await check_atlassian_channel(agent_id, current_user)
-    if category == "agentbay":
-        from app.services.agentbay_client import check_agentbay_channel
-
-        return await check_agentbay_channel(agent_id, current_user)
 
     return {"ok": True, "message": f"Settings for {category} saved."}

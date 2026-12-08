@@ -28,7 +28,7 @@ from app.records.identity import IdentityRecord
 from app.records.organization_plan import OrganizationPlanId
 from app.records.tenant import TenantRecord
 from app.records.user import UserRecord
-from app.services import agentbay_client, email_service, mcp_client, openclaw_update_exclusion as exclusion
+from app.services import email_service, mcp_client, openclaw_update_exclusion as exclusion
 
 __all__ = ["pool", "store"]
 
@@ -175,15 +175,6 @@ def _probe_atlassian(monkeypatch: pytest.MonkeyPatch, probe: Probe) -> Request:
     return lambda client: client.post(f"/api/tools/agents/{uuid4()}/category-config/atlassian/test")
 
 
-def _probe_agentbay(monkeypatch: pytest.MonkeyPatch, probe: Probe) -> Request:
-    async def check(agent_id: UUID, _user: UserRecord) -> dict[str, object]:
-        await probe.external("agentbay")
-        return {"ok": True, "message": "connected"}
-
-    monkeypatch.setattr(agentbay_client, "check_agentbay_channel", check)
-    return lambda client: client.post(f"/api/tools/agents/{uuid4()}/category-config/agentbay/test")
-
-
 @pytest.mark.parametrize(
     ("case", "authority"),
     [
@@ -195,7 +186,6 @@ def _probe_agentbay(monkeypatch: pytest.MonkeyPatch, probe: Probe) -> Request:
         ("test_mcp", []),
         ("test_email", []),
         ("test_atlassian", []),
-        ("test_agentbay", []),
     ],
 )
 async def test_blocked_external_io_holds_no_connection_and_leaves_the_slot_to_others(
@@ -216,7 +206,6 @@ async def test_blocked_external_io_holds_no_connection_and_leaves_the_slot_to_ot
         "test_mcp": lambda: _probe_mcp(monkeypatch, probe),
         "test_email": lambda: _probe_email(monkeypatch, probe),
         "test_atlassian": lambda: _probe_atlassian(monkeypatch, probe),
-        "test_agentbay": lambda: _probe_agentbay(monkeypatch, probe),
     }
     request = requests[case]()
     slow: list[httpx.Response] = []
