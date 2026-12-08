@@ -12,3 +12,5 @@ connectors/whatsapp/node_modules
 connectors/whatsapp/dist
 connectors/zalo/node_modules
 connectors/zalo/dist
+connectors/zalo-bot/node_modules
+connectors/zalo-bot/dist
