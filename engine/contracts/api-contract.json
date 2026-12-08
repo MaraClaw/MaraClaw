@@ -4984,7 +4984,8 @@
           "microsoft_teams",
           "google_chat",
           "telegram",
-          "zalo"
+          "zalo",
+          "zalo-bot"
         ],
         "title": "ChannelType",
         "type": "string",
@@ -5000,7 +5001,8 @@
           "MICROSOFT_TEAMS",
           "GOOGLE_CHAT",
           "TELEGRAM",
-          "ZALO"
+          "ZALO",
+          "ZALO_BOT"
         ]
       },
       "ChatAttachmentReference": {

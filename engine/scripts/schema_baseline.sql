@@ -50,7 +50,7 @@ DO $$ BEGIN CREATE TYPE agent_status_enum AS ENUM ('creating', 'running', 'idle'
 DO $$ BEGIN CREATE TYPE activity_action_enum AS ENUM ('chat_reply', 'tool_call', 'feishu_msg_sent', 'agent_msg_sent', 'web_msg_sent', 'task_created', 'task_updated', 'file_written', 'error', 'schedule_run', 'heartbeat', 'clawbook_post'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE TYPE permission_scope_enum AS ENUM ('company', 'department', 'user'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE TYPE approval_status_enum AS ENUM ('pending', 'approved', 'rejected'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-DO $$ BEGIN CREATE TYPE channel_type_enum AS ENUM ('feishu', 'wecom', 'wechat', 'whatsapp', 'dingtalk', 'slack', 'discord', 'atlassian', 'microsoft_teams', 'google_chat', 'telegram', 'zalo'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE channel_type_enum AS ENUM ('feishu', 'wecom', 'wechat', 'whatsapp', 'dingtalk', 'slack', 'discord', 'atlassian', 'microsoft_teams', 'google_chat', 'telegram', 'zalo', 'zalo-bot'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 ALTER TYPE channel_type_enum ADD VALUE IF NOT EXISTS 'telegram';
 ALTER TYPE channel_type_enum ADD VALUE IF NOT EXISTS 'zalo';
 DO $$ BEGIN CREATE TYPE chat_role_enum AS ENUM ('user', 'assistant', 'system', 'tool_call'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
@@ -1734,6 +1734,14 @@ CREATE TABLE IF NOT EXISTS channel_configs (
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_channel_configs_agent_id ON channel_configs (agent_id)$ddl$);
 
+-- A Bot Platform account has only one webhook. Leave databases without the new label alone.
+DO $$ BEGIN
+    IF pg_input_is_valid('zalo-bot', 'channel_type_enum') THEN
+        PERFORM pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_channel_configs_zalo_bot_account
+            ON channel_configs (app_id) WHERE channel_type = 'zalo-bot' AND is_configured$ddl$);
+    END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS wecom_kf_cursors (
     channel_config_id UUID NOT NULL REFERENCES channel_configs(id) ON DELETE CASCADE,
     corp_id TEXT NOT NULL,
@@ -1880,12 +1888,16 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_per
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_zalo_personal_sent_message ON zalo_personal_sends(account_id,message_id)
     WHERE message_id IS NOT NULL$ddl$);
 
--- Explicit member sender linking (Telegram and Zalo). Fresh schema only.
+-- Explicit member sender linking. Fresh schema only.
 CREATE TABLE IF NOT EXISTS channel_sender_bindings (
     config_id UUID NOT NULL REFERENCES channel_configs(id) ON DELETE CASCADE,
-    provider TEXT NOT NULL CHECK (provider IN ('telegram', 'zalo')),
-    provider_account_id VARCHAR(64) NOT NULL CHECK (provider_account_id ~ '^[0-9]{1,64}$'),
-    external_user_id VARCHAR(64) NOT NULL CHECK (external_user_id ~ '^[0-9]{1,64}$'),
+    provider TEXT NOT NULL CHECK (provider IN ('telegram', 'zalo', 'zalo-bot')),
+    provider_account_id VARCHAR(64) NOT NULL CHECK (provider_account_id ~ (
+        CASE WHEN provider = 'zalo-bot' THEN '^[A-Za-z0-9._-]{1,64}$' ELSE '^[0-9]{1,64}$' END
+    )),
+    external_user_id VARCHAR(64) NOT NULL CHECK (external_user_id ~ (
+        CASE WHEN provider = 'zalo-bot' THEN '^[A-Za-z0-9._-]{1,64}$' ELSE '^[0-9]{1,64}$' END
+    )),
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     linked_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -1896,8 +1908,10 @@ CREATE TABLE IF NOT EXISTS channel_sender_bindings (
 CREATE TABLE IF NOT EXISTS channel_link_codes (
     code_hash TEXT PRIMARY KEY CHECK (code_hash ~ '^[0-9a-f]{64}$'),
     config_id UUID NOT NULL REFERENCES channel_configs(id) ON DELETE CASCADE,
-    provider TEXT NOT NULL CHECK (provider IN ('telegram', 'zalo')),
-    provider_account_id VARCHAR(64) NOT NULL CHECK (provider_account_id ~ '^[0-9]{1,64}$'),
+    provider TEXT NOT NULL CHECK (provider IN ('telegram', 'zalo', 'zalo-bot')),
+    provider_account_id VARCHAR(64) NOT NULL CHECK (provider_account_id ~ (
+        CASE WHEN provider = 'zalo-bot' THEN '^[A-Za-z0-9._-]{1,64}$' ELSE '^[0-9]{1,64}$' END
+    )),
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     expires_at TIMESTAMPTZ NOT NULL,

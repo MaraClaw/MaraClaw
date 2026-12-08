@@ -16,3 +16,4 @@ class ChannelType(StrEnum):
     GOOGLE_CHAT = "google_chat"
     TELEGRAM = "telegram"
     ZALO = "zalo"
+    ZALO_BOT = "zalo-bot"

@@ -742,9 +742,12 @@ async def get_email_providers(
 
 def _require_category_channel_type(category: str) -> ChannelType:
     try:
-        return ChannelType(category)
+        channel_type = ChannelType(category)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="Unsupported tool category") from exc
+    if channel_type is ChannelType.ZALO_BOT:
+        raise HTTPException(status_code=404, detail="Unsupported tool category")
+    return channel_type
 
 
 async def _get_category_channel_config(agent_id: uuid.UUID, category: str) -> ChannelConfigRecord | None:
@@ -752,6 +755,8 @@ async def _get_category_channel_config(agent_id: uuid.UUID, category: str) -> Ch
     try:
         channel_type = ChannelType(category)
     except ValueError:
+        return None
+    if channel_type is ChannelType.ZALO_BOT:
         return None
     return await get_channel_config_metadata(agent_id, channel_type)
 
