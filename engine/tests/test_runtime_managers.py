@@ -162,7 +162,6 @@ class FakeEventBuilder:
 def install_fake_lark(monkeypatch: pytest.MonkeyPatch, client: FakeLarkClient) -> None:
     monkeypatch.setattr(lark_ws_client, "loop", lark_ws_client.loop)
     monkeypatch.setattr(feishu_ws, "_HAS_LARK", True)
-    monkeypatch.setattr(feishu_ws, "_PROXY_PATCH_AVAILABLE", False)
     monkeypatch.setattr(
         feishu_ws,
         "_lark_mod",
