@@ -28,7 +28,9 @@ class _Clock(datetime):
     @classmethod
     @override
     def now(cls, tz: tzinfo | None = None) -> Self:
-        return cls.fromtimestamp(NOW.timestamp(), tz)
+        instant = cls.fromtimestamp(NOW.timestamp(), tz)
+        assert isinstance(instant, cls)
+        return instant
 
 
 @pytest.fixture(autouse=True)

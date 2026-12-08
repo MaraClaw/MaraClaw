@@ -209,9 +209,9 @@ async def test_local_mode_issues_a_link_for_the_files_own_name(env: Env, raw: st
     body = response.json()
     assert set(body) == {"url", "expires_at", "expires_in_seconds", "filename", "size_bytes"}
     assert (body["filename"], body["size_bytes"], body["expires_in_seconds"]) == ("B\u00e1o c\u00e1o Q3.pdf", 5, ttl)
-    assert (
-        before + timedelta(seconds=ttl) <= datetime.fromisoformat(body["expires_at"]) <= after + timedelta(seconds=ttl)
-    )
+    expires_at = datetime.fromisoformat(body["expires_at"])
+    assert expires_at.tzinfo is not None
+    assert before + timedelta(seconds=ttl) <= expires_at <= after + timedelta(seconds=ttl)
     prefix = f"{BASE_URL}/f/"
     assert body["url"].startswith(prefix)
     token, name = body["url"].removeprefix(prefix).split("/")

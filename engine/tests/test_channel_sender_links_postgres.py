@@ -85,7 +85,9 @@ async def test_issue_consume_status_accept_and_unlink_over_real_routes(linked_ch
             body = issued.json()
             assert len(body["code"]) == 10
             assert body["deep_link"] is None
-            ttl = datetime.fromisoformat(body["expires_at"]) - datetime.now(UTC)
+            expires_at = datetime.fromisoformat(body["expires_at"])
+            assert expires_at.tzinfo is not None
+            ttl = expires_at - datetime.now(UTC)
             assert timedelta(seconds=590) < ttl <= timedelta(seconds=600)
             stored = await fixture.db.first.fetchone("SELECT * FROM channel_link_codes")
             assert stored is not None
