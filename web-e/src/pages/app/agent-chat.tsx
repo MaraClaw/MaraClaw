@@ -1,9 +1,9 @@
 import { useTranslation } from '@/hooks/use-translation'
 import * as Dialog from '@radix-ui/react-dialog'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Info, Loader2, MonitorPlay, Paperclip, Send, X } from 'lucide-react'
+import { Info, Loader2, Paperclip, Send, X } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { Link, useOutletContext, useParams } from 'react-router-dom'
+import { useOutletContext, useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 
 import { AgentRuntimeLossNotice } from '@/components/agent-runtime-loss-notice'
@@ -73,7 +73,7 @@ function ThinkingStatus() {
 
 // allow: SIZE_OK — Existing route composition retains its view; scoped receipt state lives in lib/chat.
 export function AgentChatPage() {
-  const { t: translate, owned, locale } = useTranslation()
+  const { t: translate, locale } = useTranslation()
   const { agent } = useOutletContext<{ agent: AgentOut }>()
   const { sessionId } = useParams()
   const queryClient = useQueryClient()
@@ -105,7 +105,6 @@ export function AgentChatPage() {
   const [connection, setConnection] = useState<ChatConnectionState>('connecting')
   const [readOnlyId, setReadOnlyId] = useState<string | null>(null)
   const [info, setInfo] = useState<string | null>(null)
-  const [livePreview, setLivePreview] = useState<{ env?: string; screenshot?: string } | null>(null)
   const sendRef = useRef<((payload: ChatOutbound) => void) | null>(null)
   const retryRef = useRef<(() => void) | null>(null)
   const queuedSendRef = useRef<{ readonly line: Line; readonly sessionId?: string } | null>(null)
@@ -200,7 +199,6 @@ export function AgentChatPage() {
       liveStore.reset()
       setThinking('')
       setInfo(null)
-      setLivePreview(null)
       setBusy(false)
       setSlow(false)
       setRetryStartedAt(null)
@@ -383,9 +381,6 @@ export function AgentChatPage() {
           return
         }
         case ChatEventType.TOOL_CALL: {
-          if (event.live_preview?.screenshot_url) {
-            setLivePreview({ env: event.live_preview.env ?? undefined, screenshot: event.live_preview.screenshot_url })
-          }
           updateLines((prev) => isCurrent() ? [
             ...prev,
             {
@@ -393,14 +388,6 @@ export function AgentChatPage() {
               content: `${event.name ?? 'tool'} · ${event.status ?? ''}${event.result ? `\n${(typeof event.result === 'string' ? event.result : JSON.stringify(event.result)).slice(0, 400)}` : ''}`,
             },
           ] : prev)
-          return
-        }
-        case ChatEventType.AGENTBAY_LIVE: {
-          if (event.live_preview?.screenshot_url) {
-            setLivePreview({ env: event.env ?? event.live_preview.env ?? undefined, screenshot: event.live_preview.screenshot_url })
-          } else if (event.output) {
-            setInfo(`AgentBay ${event.env ?? 'code'}: ${event.output.slice(0, 180)}`)
-          }
           return
         }
         case ChatEventType.WORKSPACE_DRAFT: {
@@ -635,17 +622,6 @@ export function AgentChatPage() {
           <BackLink to={`/app/agents/${agent.id}/chat`} variant="ghost" className="-ms-3.5" label={translate("Return to your conversation")} />
           <p>{translate("This conversation is read-only.")}</p>
         </div> : null}
-        {livePreview ? (
-          <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-2">
-            <p className="text-xs text-muted-foreground">
-              {translate("Live {environment} session", { environment: owned(livePreview.env ?? "browser") })}</p>
-            <Button size="sm" variant="outline" asChild>
-              <Link to={`/app/agents/${agent.id}/control?session=${activeId ?? ''}&env=${livePreview.env ?? 'browser'}`}>
-                <MonitorPlay className="size-3.5" />
-                {translate("Take Control")}</Link>
-            </Button>
-          </div>
-        ) : null}
         <div className={offline || suspended ? 'flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border px-4 py-2' : undefined}>
           <p role="status" className="text-xs text-muted-foreground">
             {suspended ? translate("Connection to the agent was lost.")
