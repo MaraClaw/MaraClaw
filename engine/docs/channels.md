@@ -334,8 +334,8 @@ Stored on `channel_configs.channel_type` (`channel_type_enum`):
 | `wechat` | WeChat | poll / ilink | `api/wechat.py`, `services/wechat_channel.py` |
 | `whatsapp` | WhatsApp | Cloud webhook / Personal QR connector | `api/whatsapp.py`, `channels/whatsapp_personal_supervisor.py` (proactive not registered) |
 | `telegram` | Telegram bot | Bot API webhook | `api/telegram.py`, `channels/telegram.py` |
-| `zalo` | Zalo personal | QR login / live listener | `api/zalo_personal.py`, `channels/zalo_personal_supervisor.py` |
-| `zalo-bot` | Zalo Bot Platform | HTTPS webhook | `api/zalo_bot.py`, [SDK evaluation and setup](zalo-bot.md) |
+| `zalo_personal` | Zalo personal | QR login / live listener | `api/zalo_personal.py`, `channels/zalo_personal_supervisor.py` |
+| `zalo_bot` | Zalo Bot Platform | HTTPS webhook | `api/zalo_bot.py`, [SDK evaluation and setup](zalo-bot.md) |
 | `atlassian` | Atlassian tools | not chat inbound | `api/atlassian.py` |
 
 Aliases (`teams` → `microsoft_teams`, `gchat` → `google_chat`, …) live in
@@ -376,8 +376,10 @@ but the write fails, save again to complete setup. Keep bot tokens out of comman
 history and HTTP debug logs. The provider adapter sends replies with `sendMessage`
 and requires a message acknowledgment.
 
-For Zalo, the agent creator starts login and scans the displayed QR image in the
-Zalo mobile app. The image expires and stays out of browser storage and query caches.
+For Zalo Personal, the agent creator starts login at
+`POST /api/agents/{agent_id}/zalo_personal-channel/start` and scans the displayed QR
+image in the Zalo mobile app. The image expires and stays out of browser storage
+and query caches. The member linking path is `/api/agents/{agent_id}/channel-links/zalo_personal`.
 The connector stores the completed login credentials encrypted on the server and
 restores them after restart. Transient transport failures preserve the encrypted session
 and retry after 5, 15, 30, 60 and 120 seconds, releasing the claim only after the old
@@ -389,15 +391,15 @@ cannot target a new account. The creator's status panel shows sanitized connecti
 heartbeat, activity and retry timestamps. The connector role must be running, and the bridge must be built:
 
 ```sh
-npm ci --prefix connectors/zalo
-npm test --prefix connectors/zalo
+npm ci --prefix connectors/zalo_personal
+npm test --prefix connectors/zalo_personal
 ```
 
 The bridge pins the unofficial personal-account SDK `zca-js` to 2.4.0. It is separate
 from the Zalo Official Account API. Its listener has no offline replay guarantee, and
 another Zalo Web session may interrupt it. Provider acknowledgment is not proof of
 recipient delivery; ambiguous sends are not automatically retried. See
-[`connectors/zalo/README.md`](../connectors/zalo/README.md) for the subprocess protocol.
+[`connectors/zalo_personal/README.md`](../connectors/zalo_personal/README.md) for the subprocess protocol.
 
 Every login, whether a new QR link or a reconnect with the stored session, loads Zalo
 Web to detect the current API type and version, so the connector role needs outbound
@@ -446,12 +448,16 @@ is required. Accepted means provider acceptance, not recipient delivery. Version
 text plans remain readable, and Zalo text chunks prefer newline or word boundaries
 while preserving content and the 2000-code-point limit.
 
-Run the schema bootstrap before starting the updated API. It adds the missing
-`telegram` and `zalo` values to an existing `channel_type_enum` without replacing
-the type or existing channel rows, and creates the sender-link and Zalo session
-tables. Re-running bootstrap preserves those values and rows. Startup through
-`start-from-docker.sh` with the default `all` role runs this bootstrap; deployments
-using separate API/connector roles must run the `bootstrap` role first.
+### Upgrade existing Zalo connectors
+
+Take a database backup and stop all older engine processes before running bootstrap.
+It renames existing `zalo` and `zalo-bot` enum values in place to `zalo_personal`
+and `zalo_bot`, and updates the matching sender/link and session provider names.
+Encrypted credentials, links, receipts and pending replies stay usable; no QR
+relink is required just for the rename. Restart only the upgraded engine and
+updated clients together. `start-from-docker.sh` with the default `all` role runs
+bootstrap; deployments with separate roles must run the `bootstrap` role first.
+Databases that never had Bot Platform support can opt in using the [Bot setup guide](zalo-bot.md).
 
 ## Fresh Installation
 
@@ -461,8 +467,9 @@ using separate API/connector roles must run the `bootstrap` role first.
    uv run python -m app.scripts.bootstrap_db
    ```
 
-   Bootstrap is fresh-only initialization, not an existing-database upgrade mechanism.
-   Changes to `scripts/schema_baseline.sql` do not migrate deployed schemas.
+   Bootstrap initializes fresh databases and applies only explicitly supported
+   upgrades, such as the [Zalo connector rename](#upgrade-existing-zalo-connectors).
+   Other baseline changes do not migrate deployed schemas.
 
 2. Use the `bootstrap` or `all` process role for initial bootstrap, not API/worker/connector roles.
 3. Public HTTPS base URL must be correct (`platform_service.get_public_base_url`) so

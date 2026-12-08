@@ -1,10 +1,10 @@
 # Zalo Bot Platform: SDK evaluation and setup
 
-MaraClaw's `zalo-bot` connector uses a **Zalo Bot Platform token** to receive and reply to linked members' private text messages. It is separate from `zalo` (Personal QR login with `zca-js`) and does not use the Zalo Official Account messaging API. Both MaraClaw connectors can be configured on the same agent. There is no Bot Platform setup screen; use the engine API below.
+MaraClaw's `zalo_bot` connector uses a **Zalo Bot Platform token** to receive and reply to linked members' private text messages. It is separate from `zalo_personal` (Personal QR login with `zca-js`) and does not use the Zalo Official Account messaging API. Both MaraClaw connectors can be configured on the same agent. There is no Bot Platform setup screen; use the engine API below.
 
 ## SDK evaluation
 
-The evaluation compared the [KaiyoDev repository](https://github.com/KaiyoDev/zalo-bot-js), [maintainer documentation](https://kaiyodev.github.io/zalo-bot-js/en/getting-started), the exact [npm release manifest](https://registry.npmjs.org/zalo-bot-js/0.2.3) and its installed JavaScript, and [Zalo's official API documentation](https://bot.zaloplatforms.com/en/docs/call-api/). The npm tarball's SHA-512 matched the integrity in the [lockfile](../connectors/zalo-bot/package-lock.json). The pin is MIT-licensed and has no runtime dependencies of its own. The registry declares source commit `751d1f68d0b2f64fa87bebd755f630279fecd1f8`; the commit-to-tarball link was not independently verified. Public platform documents were reviewed on December 8, 2026. No real bot token or live Bot API call was used.
+The evaluation compared the [KaiyoDev repository](https://github.com/KaiyoDev/zalo-bot-js), [maintainer documentation](https://kaiyodev.github.io/zalo-bot-js/en/getting-started), the exact [npm release manifest](https://registry.npmjs.org/zalo-bot-js/0.2.3) and its installed JavaScript, and [Zalo's official API documentation](https://bot.zaloplatforms.com/en/docs/call-api/). The npm tarball's SHA-512 matched the integrity in the [lockfile](../connectors/zalo_bot/package-lock.json). The pin is MIT-licensed and has no runtime dependencies of its own. The registry declares source commit `751d1f68d0b2f64fa87bebd755f630279fecd1f8`; the commit-to-tarball link was not independently verified. Public platform documents were reviewed on December 8, 2026. No real bot token or live Bot API call was used.
 
 | Finding | Integration decision |
 | --- | --- |
@@ -17,13 +17,15 @@ The evaluation compared the [KaiyoDev repository](https://github.com/KaiyoDev/za
 
 ## Configure an agent
 
-1. Use a database whose schema includes the `zalo-bot` enum value, the unique bot-account index, and the sender-link constraints in [the baseline](../scripts/schema_baseline.sql). They are available on fresh installs. Bootstrap does **not** upgrade existing sender-link tables or add this enum value to an existing database; have the operator plan a schema change before enabling this connector there.
+1. Run the engine bootstrap first. Fresh schemas include Bot support. If the database already has `zalo-bot`, follow the [Zalo connector upgrade](channels.md#upgrade-existing-zalo-connectors); bootstrap renames that value and retains its data. If it has **neither** Bot label, add support during the maintenance window by running `ALTER TYPE channel_type_enum ADD VALUE IF NOT EXISTS 'zalo_bot';` as a standalone committed statement **before** bootstrap. Bootstrap then installs the unique bot-account index and updates sender-link checks before any engine writer starts. PostgreSQL [cannot use a newly added value](https://www.postgresql.org/docs/current/sql-altertype.html) to build that index until the transaction commits.
 2. Set engine `PUBLIC_BASE_URL` to the real external HTTPS origin, and route its `/api` traffic to the engine. Create a bot in [Zalo Bot Manager](https://bot.zaloplatforms.com/en/docs/create-bot/) and keep the issued token private. Generate a new random webhook secret, for example with `openssl rand -hex 32`. Do not reuse the secret across bots.
-3. As the agent creator, `POST /api/agents/{agent_id}/zalo-bot-channel` with JSON `{"bot_token":"<bot token>","webhook_secret":"<random secret>"}`. The engine verifies the token with `getMe` before saving encrypted credentials. `GET` on the same path returns the public bot account ID and masked credentials. A given Bot Platform account can be configured only once per MaraClaw database. `is_configured` is local state; it does not verify Zalo's callback delivery.
-4. As the creator, `GET /api/agents/{agent_id}/zalo-bot-channel/webhook-url`. Register that exact URL with Zalo's [`setWebhook`](https://bot.zaloplatforms.com/en/docs/apis/setWebhook/) using the same `secret_token`. Check `result.verification.ok`, or call [`testWebhook`](https://bot.zaloplatforms.com/en/docs/apis/testWebhook/) and check `result.ok`. Outer `ok: true` alone does not prove reachability.
-5. Each member needs `use` or `manage` access to the agent. As that member, `POST /api/agents/{agent_id}/channel-links/zalo-bot/code` and send `/link CODE` in the bot's private chat before the code expires. Confirm with `GET /api/agents/{agent_id}/channel-links/zalo-bot`; the link command does not send a chat response. Then send a private text message. `DELETE` on the link status path removes that member's binding.
+3. As the agent creator, `POST /api/agents/{agent_id}/zalo_bot-channel` with JSON `{"bot_token":"<bot token>","webhook_secret":"<random secret>"}`. The engine verifies the token with `getMe` before saving encrypted credentials. `GET` on the same path returns the public bot account ID and masked credentials. A given Bot Platform account can be configured only once per MaraClaw database. `is_configured` is local state; it does not verify Zalo's callback delivery.
+4. As the creator, `GET /api/agents/{agent_id}/zalo_bot-channel/webhook-url`. Register that exact URL with Zalo's [`setWebhook`](https://bot.zaloplatforms.com/en/docs/apis/setWebhook/) using the same `secret_token`. Check `result.verification.ok`, or call [`testWebhook`](https://bot.zaloplatforms.com/en/docs/apis/testWebhook/) and check `result.ok`. Outer `ok: true` alone does not prove reachability.
+5. Each member needs `use` or `manage` access to the agent. As that member, `POST /api/agents/{agent_id}/channel-links/zalo_bot/code` and send `/link CODE` in the bot's private chat before the code expires. Confirm with `GET /api/agents/{agent_id}/channel-links/zalo_bot`; the link command does not send a chat response. Then send a private text message. `DELETE` on the link status path removes that member's binding.
 
-Use the same setup POST to rotate credentials. If the bot account changes, the webhook URL changes, the old URL stops accepting events, and members must link again. Update the provider webhook and test it after rotation. `DELETE /api/agents/{agent_id}/zalo-bot-channel` removes local configuration and bindings; separately remove the provider registration with [`deleteWebhook`](https://bot.zaloplatforms.com/en/docs/apis/deleteWebhook/).
+Use the same setup POST to rotate credentials. If the bot account changes, the webhook URL changes, the old URL stops accepting events, and members must link again. Update the provider webhook and test it after rotation. `DELETE /api/agents/{agent_id}/zalo_bot-channel` removes local configuration and bindings; separately remove the provider registration with [`deleteWebhook`](https://bot.zaloplatforms.com/en/docs/apis/deleteWebhook/).
+
+An existing registration on `/api/channel/zalo-bot/{config_id}/bot-{account_id}/webhook` still works after upgrade. The setup API returns only the `/api/channel/zalo_bot/...` URL; use that for new registrations.
 
 ## Delivery and limits
 
@@ -36,8 +38,8 @@ The service acknowledges authenticated empty callbacks and JSON objects without 
 The Docker engine build includes the connector. To build and test it on a Node 26 development host, run from the repository root:
 
 ```sh
-npm ci --prefix engine/connectors/zalo-bot --ignore-scripts
-npm test --prefix engine/connectors/zalo-bot
+npm ci --prefix engine/connectors/zalo_bot --ignore-scripts
+npm test --prefix engine/connectors/zalo_bot
 ```
 
 The Node tests run the real CLI and pinned SDK against scripted responses, covering request shape, refusal, timeout, and genuine send acknowledgments. From `engine/`, set `CHAT_SUBMISSION_TEST_DATABASE_URL` to a disposable PostgreSQL instance and run `uv run --extra dev pytest tests/test_zalo_bot_postgres.py`. The engine tests call the mounted routes, exercise stored links and the durable relay, and check the default Vietnamese locale at the real SDK boundary. They do not register a real webhook or send a real message.
