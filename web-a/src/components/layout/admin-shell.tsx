@@ -12,7 +12,7 @@ import { Button } from '@/components/ui/button'
 import { useAuth } from '@/hooks/use-auth'
 import { useNotificationUnreadCount } from '@/hooks/use-notifications'
 import { useTransferReviewAccess } from '@/hooks/use-transfer-reviews'
-import { canManageInvitations, canReviewAdmissions, canReviewAgentDeletions, canSendBroadcast, canViewClawbook, isPlatformAdminUser } from '@/lib/types/auth-guards'
+import { canManageInvitations, canPayOrganizationRenewals, canReviewAdmissions, canReviewAgentDeletions, canSendBroadcast, canViewClawbook, isPlatformAdminUser } from '@/lib/types/auth-guards'
 import { cn } from '@/lib/utils'
 
 type NavItem = {
@@ -29,6 +29,7 @@ type NavItem = {
   agentDeletionReviewOnly?: boolean
   paymentReviewOnly?: boolean
   clawbookOnly?: boolean
+  renewalPayerOnly?: boolean
 }
 
 const navItems: NavItem[] = [
@@ -44,7 +45,8 @@ const navItems: NavItem[] = [
   { to: '/activity', label: 'Activity', icon: 'analytics' },
   { to: '/admission-approvals', label: 'Admissions', icon: 'users', admissionReviewOnly: true },
   { to: '/agent-deletion-requests', label: 'Agent deletions', icon: 'tools', agentDeletionReviewOnly: true },
-  { to: '/payments', label: 'Payments', icon: 'analytics', aliases: ['/transfer-payments', '/capacity-payments'], paymentReviewOnly: true },
+  { to: '/payments', label: 'Payments', icon: 'analytics', aliases: ['/transfer-payments', '/capacity-payments', '/organization-billing/review'], paymentReviewOnly: true },
+  { to: '/organization-billing/invoices', label: 'Organization billing', icon: 'analytics', renewalPayerOnly: true },
   { to: '/broadcast', label: 'Broadcast', icon: 'overview', broadcastOnly: true },
   { to: '/models', label: 'Models', icon: 'models' },
   { to: '/tools', label: 'Tools', icon: 'tools' },
@@ -125,13 +127,14 @@ function NavItems({
   return (
     <>
       {navItems.map((item) => {
-        const { to, label, icon, platformAdminOnly, broadcastOnly, invitationsOnly, admissionReviewOnly, agentDeletionReviewOnly, paymentReviewOnly, clawbookOnly } = item
+        const { to, label, icon, platformAdminOnly, broadcastOnly, invitationsOnly, admissionReviewOnly, agentDeletionReviewOnly, paymentReviewOnly, clawbookOnly, renewalPayerOnly } = item
         if (platformAdminOnly && !platformAdmin) return null
         if (broadcastOnly && !canSendBroadcast(user)) return null
         if (invitationsOnly && !canManageInvitations(user)) return null
         if (admissionReviewOnly && !canReviewAdmissions(user)) return null
         if (agentDeletionReviewOnly && !canReviewAgentDeletions(user)) return null
         if (paymentReviewOnly && !paymentAccess.canReview) return null
+        if (renewalPayerOnly && !canPayOrganizationRenewals(user)) return null
         if (clawbookOnly && !canViewClawbook(user)) return null
         const notificationCount = to === '/notifications' ? unreadCount : undefined
         const locked = mustChangePassword && to !== '/settings'

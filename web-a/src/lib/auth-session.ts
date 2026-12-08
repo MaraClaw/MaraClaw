@@ -1,4 +1,4 @@
-import { ApiError } from './http.ts'
+import { ApiError } from './api-error.ts'
 import { StaleSessionError, runOwned, type SessionOwner, type SessionPolicy } from './session-policy.ts'
 import type { LoginRequest, MultiTenantResponse, TokenResponse, UserOut } from './types/auth.ts'
 import { isAdminUser, isMultiTenantResponse, isTokenResponse } from './types/auth-guards.ts'

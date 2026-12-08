@@ -354,6 +354,7 @@ async def test_runtime_role_matrix(monkeypatch: pytest.MonkeyPatch, role: str, b
         openclaw_update_worker,
         operational_log_retention_worker,
         organization_admission_email_worker,
+        organization_billing_worker,
         scheduler,
         scheduler_tasks,
         subscription_renewal_worker,
@@ -482,6 +483,7 @@ async def test_runtime_role_matrix(monkeypatch: pytest.MonkeyPatch, role: str, b
     monkeypatch.setattr(agent_resource_pressure_worker, "start_agent_resource_pressure_worker", loop)
     monkeypatch.setattr(operational_log_retention_worker, "start_operational_log_retention_worker", loop)
     monkeypatch.setattr(capacity_renewal_worker, "start_capacity_renewal_worker", loop)
+    monkeypatch.setattr(organization_billing_worker, "start_organization_billing_worker", loop)
     monkeypatch.setattr(subscription_renewal_worker, "start_subscription_renewal_worker", loop)
     monkeypatch.setattr(gateway_report_relay, "start_gateway_report_relay", loop)
     monkeypatch.setattr(openclaw_update_worker, "start_openclaw_update_worker", loop)
@@ -594,6 +596,7 @@ async def test_runtime_role_matrix(monkeypatch: pytest.MonkeyPatch, role: str, b
     assert ("agent_resource_pressure" in names) == role_enabled(roles, "worker")
     assert ("operational_log_retention" in names) == role_enabled(roles, "worker")
     assert ("capacity_renewal" in names) == role_enabled(roles, "worker")
+    assert ("organization_billing" in names) == role_enabled(roles, "worker")
     assert ("subscription_renewal" in names) == role_enabled(roles, "worker")
     assert ("whatsapp_personal" in names) == role_enabled(roles, "connector")
     assert ("zalo_personal" in names) == role_enabled(roles, "connector")
@@ -968,6 +971,7 @@ async def test_worker_start_registers_progress_budgets_through_the_injected_cloc
         openclaw_update_worker,
         operational_log_retention_worker,
         organization_admission_email_worker,
+        organization_billing_worker,
         scheduler,
         subscription_renewal_worker,
         task_lease,
@@ -1016,6 +1020,7 @@ async def test_worker_start_registers_progress_budgets_through_the_injected_cloc
         (agent_state_snapshot_worker, "start_agent_state_snapshot_worker", "agent_state_snapshot"),
         (operational_log_retention_worker, "start_operational_log_retention_worker", "operational_log_retention"),
         (capacity_renewal_worker, "start_capacity_renewal_worker", "capacity_renewal"),
+        (organization_billing_worker, "start_organization_billing_worker", "organization_billing"),
         (subscription_renewal_worker, "start_subscription_renewal_worker", "subscription_renewal"),
     ):
         monkeypatch.setattr(module, attribute, budgeted(name))
@@ -1428,6 +1433,7 @@ WORKER_LOOP_STARTS: Final = (
     ("app.services.broadcast_fanout_worker", "start_broadcast_fanout_worker"),
     ("app.services.cache_invalidation_worker", "start_cache_invalidation_worker"),
     ("app.services.capacity_renewal_worker", "start_capacity_renewal_worker"),
+    ("app.services.organization_billing_worker", "start_organization_billing_worker"),
     ("app.services.chat_history_retention_worker", "start_chat_history_retention_worker"),
     ("app.services.document_ocr_worker", "start_document_ocr_worker"),
     ("app.services.gateway_report_relay", "start_gateway_report_relay"),

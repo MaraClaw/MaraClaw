@@ -10,6 +10,7 @@ from starlette.websockets import WebSocket
 from app.api import websocket as ws_api
 from app.core import access_cache, permissions, security
 from app.core.domain.agents import AgentSharingMode
+from app.db.connection import DbConnection
 from app.records.agent import AgentRecord
 from app.records.chat import ChatMessageRecord, ChatSessionRecord
 from app.records.identity import IdentityRecord
@@ -73,9 +74,12 @@ async def test_open_loop_revocation_blocks_next_turn_before_persistence(monkeypa
     )
     handler.conv_id = str(handler.binding.session_id)
 
+    db = AsyncMock(spec=DbConnection)
+    db.fetchone.return_value = {"id": tenant}
+
     @asynccontextmanager
     async def turn_connection():
-        yield
+        yield db
 
     monkeypatch.setattr(chat_submissions, "connection_ctx", turn_connection)
     monkeypatch.setattr(chat_submissions, "charge_conversation_quota", AsyncMock())

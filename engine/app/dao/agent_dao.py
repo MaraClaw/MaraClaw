@@ -11,6 +11,13 @@ from app.core.access_cache import bump_agent_acl_version, drop_agent_acl_version
 from app.core.domain.agents import AgentStatus, AgentType
 from app.core.json_types import int_from_row, str_from_row, str_from_row_opt, uuid_from_row, uuid_list_from_rows
 from app.core.row_memo import memo_drop, memo_get, memo_set
+from app.dao.agent_billing_gate import (
+    billable_work_sql,
+    billing_refusal,
+    lock_work_tenant,
+    require_unblocked_tenant,
+    work_allowed,
+)
 from app.dao.agent_deletion_sql import AGENT_DELETE_CLEANUP_SQL
 from app.dao.base import BaseDAO
 from app.dao.deletion_cleanup import execute_cleanup
@@ -35,6 +42,7 @@ _GATEWAY_ACTIVE_SQL = (
     "AND (expires_at IS NULL OR expires_at > clock_timestamp()) "
     "AND (tenant_id IS NULL OR EXISTS (SELECT 1 FROM tenants "
     "WHERE tenants.id = agents.tenant_id AND tenants.is_active IS TRUE))"
+    f" AND {billable_work_sql('agents')}"
 )
 
 _WORKSPACE_MIRROR_STATUSES = (AgentStatus.RUNNING, AgentStatus.IDLE, AgentStatus.STOPPED, AgentStatus.ERROR)
@@ -123,7 +131,10 @@ _HEARTBEAT_DUE_SQL = (
     "+ make_interval(mins => COALESCE(NULLIF(a.heartbeat_interval_minutes, 0), 240)), '-infinity'::timestamp)"
 )
 """The UTC instant an agent's next heartbeat is due: the expression ``ix_agents_heartbeat_due`` indexes."""
-_HEARTBEAT_RUNNABLE_SQL = "a.heartbeat_enabled IS TRUE AND a.is_expired IS FALSE AND a.status IN ('running', 'idle')"
+_HEARTBEAT_RUNNABLE_SQL = (
+    "a.heartbeat_enabled IS TRUE AND a.is_expired IS FALSE AND a.status IN ('running', 'idle') "
+    f"AND {billable_work_sql('a')}"
+)
 """The predicate of ``ix_agents_heartbeat_due`` and ``ix_agents_heartbeat_expiry``, which only a query repeating it can read."""
 
 
@@ -151,6 +162,7 @@ class AgentDAO(BaseDAO[AgentRecord]):
             # Take ACL mutexes before INSERT acquires tenant/creator FK KEY SHARE locks.
             # Joining the caller's transaction retains them through initial grants.
             await lock_tenants(db, (target_id, creator_tenant))
+            await require_unblocked_tenant(db, target_id)
             await lock_user(db, creator_id, creator_tenant)
             return await super().create(obj_in=obj_in)
 
@@ -180,6 +192,10 @@ class AgentDAO(BaseDAO[AgentRecord]):
                 target_id = uuid_from_row(target) if target is not None else None
                 await lock_tenants(db, (db_obj.tenant_id, target_id))
                 await lock_agent(db, db_obj.id, db_obj.tenant_id)
+                if target_id != db_obj.tenant_id or obj_in.get("creator_id", db_obj.creator_id) != db_obj.creator_id:
+                    await require_unblocked_tenant(db, target_id)
+                    if not await work_allowed(db, db_obj.id, db_obj.tenant_id):
+                        raise billing_refusal()
                 if (
                     obj_in.get("status") == "stopped"
                     or obj_in.get("is_expired") is True
@@ -686,9 +702,10 @@ class AgentDAO(BaseDAO[AgentRecord]):
     ) -> bool:
         """Atomically claim a heartbeat slot; return True when this process won the claim."""
         async with self.session() as db:
+            tenant_id = await lock_work_tenant(db, agent_id)
             row = await db.fetchone(
                 "UPDATE agents SET last_heartbeat_at = %(now)s "
-                "WHERE id = %(id)s "
+                "WHERE id = %(id)s AND tenant_id IS NOT DISTINCT FROM %(tenant)s::uuid "
                 "AND heartbeat_enabled IS TRUE "
                 "AND status = ANY(%(statuses)s) "
                 "AND "
@@ -701,6 +718,7 @@ class AgentDAO(BaseDAO[AgentRecord]):
                     "now": now,
                     "statuses": ["running", "idle"],
                     "cutoff": now - interval,
+                    "tenant": tenant_id,
                 },
             )
             return row is not None

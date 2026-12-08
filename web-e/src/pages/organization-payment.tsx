@@ -4,6 +4,7 @@ import type { ChangeEvent, ReactNode, SyntheticEvent } from 'react'
 import { CopyField } from '@/components/copy-field'
 import { SiteFooter } from '@/components/layout/site-footer'
 import { SiteHeader } from '@/components/layout/site-header'
+import { OrganizationRenewalTerms } from '@/components/organization-renewal-terms'
 import { BackAnchor } from '@/components/ui/back-button'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader } from '@/components/ui/card'
@@ -15,7 +16,7 @@ import type { TranslationKey } from '@/lib/i18n/catalog'
 import {
   isOrganizationQuoteLapsed, organizationAdmissionErrorKey, RECEIPT_ACCEPT, receiptFileProblem,
 } from '@/lib/organization-admission-errors'
-import { submitOrganizationAdmission } from '@/lib/organization-admissions-api'
+import { BASE_RENEWAL_TERMS_VERSION, submitOrganizationAdmission } from '@/lib/organization-admissions-api'
 import type { OrganizationQuote } from '@/lib/organization-admissions-api'
 import { clearOrganizationQuote, readOrganizationQuote } from '@/lib/organization-quote-storage'
 import { formatPhone } from '@/lib/phone'
@@ -99,6 +100,12 @@ function QuoteSummary({ quote }: { readonly quote: OrganizationQuote }) {
           <SummaryField label={translate("Exchange rate")}><span className="tabular-nums">{translate('{rate} VND per USD', { rate: formatNumber(quote.usd_vnd_rate) })}</span></SummaryField>
           <SummaryField label={translate("Amount in VND")}><span className="tabular-nums">{formatNumber(quote.amount_vnd, vnd)}</span></SummaryField>
         </dl>
+        {quote.accepted_renewal_terms_version === BASE_RENEWAL_TERMS_VERSION && (
+          <section id="organization-renewal-confirmation" aria-labelledby="organization-renewal-heading" className="mt-6 space-y-2 border-t border-border pt-4">
+            <h3 id="organization-renewal-heading" className="font-display text-lg font-semibold">{translate("Renewal terms included in this quote")}</h3>
+            <OrganizationRenewalTerms plan={quote.plan} billing={quote.billing} />
+          </section>
+        )}
       </CardContent>
     </Card>
   )

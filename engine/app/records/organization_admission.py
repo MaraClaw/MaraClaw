@@ -13,6 +13,7 @@ from app.core.json_types import (
     uuid_from_row_opt,
 )
 from app.records.capacity_order import CapacityEvidence, CapacityRecipient
+from app.records.organization_billing import RenewalTermsVersion
 from app.records.organization_plan import OrganizationBillingCycle, OrganizationPlan, OrganizationPlanId
 
 ADMISSION_REFERENCE_PREFIX = "MO"
@@ -28,6 +29,7 @@ class AdmissionPayment:
     amount_vnd: int
     recipient: CapacityRecipient
     reference: str
+    accepted_renewal_terms_version: RenewalTermsVersion | None = None
 
 
 @dataclass(slots=True)
@@ -53,6 +55,7 @@ class OrganizationAdmissionRecord:
     provisioned_at: datetime | None = None
     provisioned_tenant_id: UUID | None = None
     provisioned_admin_user_id: UUID | None = None
+    accepted_renewal_terms_version: str | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, object]) -> OrganizationAdmissionRecord:
@@ -87,4 +90,5 @@ class OrganizationAdmissionRecord:
             provisioned_at=datetime_from_row(row.get("provisioned_at")),
             provisioned_tenant_id=uuid_from_row_opt(row.get("provisioned_tenant_id")),
             provisioned_admin_user_id=uuid_from_row_opt(row.get("provisioned_admin_user_id")),
+            accepted_renewal_terms_version=str_from_row_opt(row.get("accepted_renewal_terms_version")),
         )

@@ -54,6 +54,7 @@ test('the receipt goes out as multipart with the quote token and the file, leavi
   await submitOrganizationAdmission(quote.quote_token, receipt())
   const form = requests[0]?.body
   assert.ok(form instanceof FormData)
+  assert.deepEqual([...form.keys()].sort(), ['file', 'quote_token'])
   assert.equal(form.get('quote_token'), quote.quote_token)
   const file = form.get('file')
   assert.ok(file instanceof File)
@@ -144,6 +145,22 @@ test('quote form normalizes a Vietnamese national phone into the wire body and k
   assert.equal(toE164('VN', '0912 345 678'), '+84912345678')
   assert.equal(toE164('US', '+84912345678'), '+84912345678')
   assert.equal(toE164('VN', '123'), null)
+})
+
+test('only affirmative renewal consent adds a version to the outgoing quote request', async (context) => {
+  const bodies: unknown[] = []
+  context.mock.method(globalThis, 'fetch', async (_path: string, init: RequestInit) => {
+    bodies.push(JSON.parse(String(init.body)))
+    return Response.json(quote)
+  })
+  const draft = {
+    organization_name: request.organization_name, email: request.email, tier: request.tier,
+    billing: request.billing, phone_number: '0912 345 678',
+  }
+  for (const accept_renewal_terms of [false, true]) {
+    await requestOrganizationQuote(organizationQuoteFormSchema.parse({ ...draft, accept_renewal_terms }))
+  }
+  assert.deepEqual(bodies, [request, { ...request, accepted_renewal_terms_version: 'base-renewal-v1' }])
 })
 
 test('quote requires a wire phone and reports required or invalid form phones on the number field', () => {

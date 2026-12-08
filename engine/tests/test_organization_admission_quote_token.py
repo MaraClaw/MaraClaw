@@ -77,7 +77,11 @@ def test_editing_the_bank_recipient_invalidates_the_token(recipient: CapacityRec
 
 @pytest.mark.parametrize(
     "update",
-    [{"reference": "MOZZZZZZZZ"}, {"expires_at": EXPIRES_AT + timedelta(days=365)}],
+    [
+        {"reference": "MOZZZZZZZZ"},
+        {"expires_at": EXPIRES_AT + timedelta(days=365)},
+        {"accepted_renewal_terms_version": "base-renewal-v1"},
+    ],
 )
 def test_editing_the_reference_or_the_expiry_invalidates_the_token(update: dict[str, object]):
     forged = mint_quote_token(TERMS.model_copy(update=update)).partition(".")[0]

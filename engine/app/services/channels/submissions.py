@@ -22,6 +22,7 @@ from app.core.redis_cache import CacheUnavailableError, cache_key, guarded
 from app.core.row_memo import clear_entity_memo
 from app.core.security import load_user_principal
 from app.dao import agent_dao, channel_config_dao
+from app.dao.agent_billing_gate import lock_work_tenant
 from app.dao.channel_event_media_dao import channel_event_media_dao
 from app.dao.channel_event_receipt_dao import channel_event_receipt_dao
 from app.dao.channel_source_lock import lock_channel_source
@@ -334,8 +335,12 @@ async def accept_channel_event(
 ) -> AcceptedChannelEvent:
     if event.personal_source is not None:
         await _ensure_owner_transcript(event.agent_id)
-    async with connection_ctx():
+    async with connection_ctx() as db:
+        # Personal WhatsApp subsequently takes the tenant FOR UPDATE. Never upgrade a shared lock.
+        tenant_id = await lock_work_tenant(db, event.agent_id, shared=event.personal_source is None)
         agent, sender = await _authorize(event)
+        if agent.tenant_id != tenant_id:
+            raise HTTPException(409, "Agent organization changed; retry")
         source = event.personal_source
         route = personal_route(event.conversation_id, source) if source is not None else None
         candidate = _receipt(event, agent)

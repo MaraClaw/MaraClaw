@@ -1,5 +1,6 @@
 from uuid import UUID, uuid4
 
+from app.dao.agent_billing_gate import billable_work_sql
 from app.dao.agent_start_retry_dao import START_RETRY_METADATA_DDL, agent_start_retry_dao
 from app.db.connection import DbConnection
 from app.records.agent import AgentRecord
@@ -18,6 +19,7 @@ CREATE TABLE IF NOT EXISTS agent_start_operations (
     candidate_id text,
     candidate_port integer,
     cleanup_complete boolean NOT NULL DEFAULT false,
+    billing_resume boolean NOT NULL DEFAULT false,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS agent_start_operations_pending_idx
@@ -26,7 +28,7 @@ CREATE INDEX IF NOT EXISTS agent_start_operations_pending_idx
     + START_RETRY_METADATA_DDL
 )
 
-ELIGIBLE_SQL = """
+BASE_ELIGIBLE_SQL = """
 NOT a.setup_pending AND NOT a.is_expired AND (a.expires_at IS NULL OR a.expires_at > now())
 AND EXISTS (SELECT 1 FROM users u JOIN identities i ON i.id=u.identity_id
     WHERE u.id=a.creator_id AND u.is_active AND i.is_active
@@ -34,6 +36,7 @@ AND EXISTS (SELECT 1 FROM users u JOIN identities i ON i.id=u.identity_id
 AND (a.tenant_id IS NULL OR EXISTS (SELECT 1 FROM tenants t WHERE t.id=a.tenant_id AND t.is_active))
 AND NOT EXISTS (SELECT 1 FROM company_transfer_runtime_cleanup c WHERE c.agent_id=a.id AND c.state='pending')
 """
+ELIGIBLE_SQL = BASE_ELIGIBLE_SQL + " AND " + billable_work_sql("a")
 
 # Agent a may still run operation o: the operation is pending for the creator, tenant and container it began with.
 ACTIVE_OPERATION_SQL = (
@@ -45,25 +48,26 @@ ACTIVE_OPERATION_SQL = (
 
 
 class AgentStartDAO:
-    async def eligible(self, db: DbConnection, agent_id: UUID) -> AgentRecord | None:
+    async def eligible(self, db: DbConnection, agent_id: UUID, *, resume: bool = False) -> AgentRecord | None:
         row = await db.fetchone(
-            f"SELECT a.* FROM agents a WHERE a.id=%(id)s AND {ELIGIBLE_SQL} FOR UPDATE OF a",
+            f"SELECT a.* FROM agents a WHERE a.id=%(id)s AND {BASE_ELIGIBLE_SQL if resume else ELIGIBLE_SQL} FOR UPDATE OF a",
             {"id": agent_id},
         )
         return AgentRecord.from_row(row) if row is not None else None
 
-    async def begin(self, db: DbConnection, agent: AgentRecord) -> AgentStartOperation:
+    async def begin(self, db: DbConnection, agent: AgentRecord, *, billing_resume: bool = False) -> AgentStartOperation:
         row = await db.fetchone(
-            "INSERT INTO agent_start_operations (agent_id,operation_id,state,creator_id,tenant_id,expected_container_id) "
-            "VALUES (%(id)s,%(op)s,'pending',%(creator)s,%(tenant)s,%(container)s) "
+            "INSERT INTO agent_start_operations (agent_id,operation_id,state,creator_id,tenant_id,expected_container_id,billing_resume) "
+            "VALUES (%(id)s,%(op)s,'pending',%(creator)s,%(tenant)s,%(container)s,%(resume)s) "
             "ON CONFLICT (agent_id) DO UPDATE SET "
             "operation_id=EXCLUDED.operation_id,state='pending',creator_id=EXCLUDED.creator_id, "
             "tenant_id=EXCLUDED.tenant_id,expected_container_id=EXCLUDED.expected_container_id,"
-            "candidate_id=NULL,candidate_port=NULL,cleanup_complete=false,updated_at=now() "
+            "candidate_id=NULL,candidate_port=NULL,cleanup_complete=false,billing_resume=EXCLUDED.billing_resume,updated_at=now() "
             "RETURNING agent_id,operation_id,state",
             {
                 "id": agent.id,
                 "op": uuid4(),
+                "resume": billing_resume,
                 "creator": agent.creator_id,
                 "tenant": agent.tenant_id,
                 "container": agent.container_id,
@@ -139,8 +143,9 @@ class AgentStartDAO:
             "UPDATE agents a SET status=%(status)s::agent_status_enum,container_id=%(container)s,container_port=%(port)s,"
             "last_active_at=now(),api_key_hash=%(key)s,updated_at=now(),"
             # The engine owns heartbeat: every published start re-enables it for non-system agents.
-            "heartbeat_enabled=(a.heartbeat_enabled OR a.is_system IS NOT TRUE) "
+            "heartbeat_enabled=(a.heartbeat_enabled OR (NOT o.billing_resume AND a.is_system IS NOT TRUE)) "
             "FROM agent_start_operations o WHERE a.id=%(id)s AND o.agent_id=a.id "
+            "AND (NOT o.billing_resume OR (%(status)s::agent_status_enum='running' AND %(container)s::text IS NOT NULL)) "
             f"AND o.operation_id=%(op)s AND {ACTIVE_OPERATION_SQL} RETURNING a.id",
             {
                 "id": agent.id,

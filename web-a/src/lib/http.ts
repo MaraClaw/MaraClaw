@@ -1,7 +1,10 @@
 import { apiUrl } from './api.ts'
+import { ApiError } from './api-error.ts'
 import { adminSession } from './admin-session.ts'
 import type { SessionPolicy } from './session-policy.ts'
 import type { MessageKey } from './translations.ts'
+
+export { ApiError, formatApiDetail } from './api-error.ts'
 
 export const REQUEST_TIMEOUT_MESSAGE = 'The server took too long to respond. Check your connection and try again.' satisfies MessageKey
 
@@ -16,23 +19,6 @@ export class RequestTimeoutError extends Error {
   }
 }
 
-export class ApiError extends Error {
-  readonly status: number
-  readonly detail: unknown
-  /** How long a 429 or 503 asked clients to stay away, from its Retry-After header; null when it did not say. */
-  readonly retryAfterMs: number | null
-
-  constructor(status: number, detail: unknown, message?: string, retryAfterMs: number | null = null) {
-    super(formatApiDetail(message) ?? formatApiDetail(detail) ?? (status >= 500
-      ? 'The server is temporarily unavailable. Please try again shortly.'
-      : `Request failed (${status})`))
-    this.name = 'ApiError'
-    this.status = status
-    this.detail = detail
-    this.retryAfterMs = retryAfterMs
-  }
-}
-
 // Retry-After is a count of seconds or an HTTP-date (RFC 9110); anything else is ignored.
 export function parseRetryAfter(value: string | null, now: number): number | null {
   const text = value?.trim()
@@ -40,32 +26,6 @@ export function parseRetryAfter(value: string | null, now: number): number | nul
   if (/^\d+$/.test(text)) return Number(text) * 1000
   const date = /^[A-Za-z]{3}/.test(text) ? Date.parse(text) : Number.NaN
   return Number.isNaN(date) ? null : Math.max(0, date - now)
-}
-
-export function formatApiDetail(detail: unknown): string | null {
-  if (detail == null) return null
-  if (typeof detail === 'string') {
-    const text = detail.trim()
-    return text && text.length <= 500 && !/<[^>]*>|&lt;|&#0*60;|&#x0*3c;/iu.test(text) ? text : null
-  }
-  if (typeof detail === 'object') {
-    const obj = detail as Record<string, unknown>
-    if (typeof obj.message === 'string') return formatApiDetail(obj.message)
-    if (typeof obj.detail === 'string') return formatApiDetail(obj.detail)
-    if (Array.isArray(obj.detail)) {
-      return formatApiDetail(obj.detail
-        .map((item) => {
-          if (typeof item === 'string') return formatApiDetail(item)
-          if (item && typeof item === 'object' && 'msg' in item) {
-            return formatApiDetail(item.msg)
-          }
-          return null
-        })
-        .filter(Boolean)
-        .join(' '))
-    }
-  }
-  return null
 }
 
 export type RequestOptions = {

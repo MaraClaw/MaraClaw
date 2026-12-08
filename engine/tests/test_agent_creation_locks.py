@@ -35,6 +35,8 @@ class CreationConnection(DbConnection):
         if "FROM tenants" in query:
             self.operations.append(("tenant", params["id"]))
             return {"id": params["id"]}
+        if "FROM organization_billing_blocks" in query:
+            return None  # This fixture represents unblocked tenants.
         if "FROM users" in query:
             locked = "FOR UPDATE" in query
             self.operations.append(("creator" if locked else "observe", params["id"]))

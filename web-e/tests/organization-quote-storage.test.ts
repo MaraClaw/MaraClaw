@@ -36,6 +36,15 @@ test('a stored quote reads back unchanged until its price expires', () => {
   assert.deepEqual(readOrganizationQuote(beforeExpiry), quote)
 })
 
+test('reload preserves a signed renewal version but never adds it to a legacy quote', () => {
+  storeOrganizationQuote({ ...quote, accepted_renewal_terms_version: 'base-renewal-v1' })
+  assert.equal(readOrganizationQuote(beforeExpiry)?.accepted_renewal_terms_version, 'base-renewal-v1')
+  storeOrganizationQuote(quote)
+  const legacy = readOrganizationQuote(beforeExpiry)
+  assert.ok(legacy)
+  assert.equal(Object.hasOwn(legacy, 'accepted_renewal_terms_version'), false)
+})
+
 test('an expired quote is dropped from storage', () => {
   storeOrganizationQuote(quote)
   assert.equal(readOrganizationQuote(atExpiry), null)

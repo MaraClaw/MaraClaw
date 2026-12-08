@@ -1,12 +1,14 @@
 import unicodedata
 from datetime import datetime
+from operator import is_none
 from typing import Annotated, ClassVar, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, StringConstraints, field_validator
 
 from app.core.domain.approvals import ApprovalAction, ApprovalStatus
 from app.records.organization_admission_email import CredentialEmailStatus
+from app.records.organization_billing import RenewalTermsVersion
 from app.records.organization_plan import OrganizationBillingCycle, OrganizationPlan, OrganizationPlanId
 from app.schemas.capacity import CapacityRecipientOut
 from app.schemas.phone import PhoneNumber
@@ -26,6 +28,7 @@ class OrganizationAdmissionQuoteRequest(BaseModel):
     phone: PhoneNumber
     tier: OrganizationPlanId
     billing: OrganizationBillingCycle
+    accepted_renewal_terms_version: RenewalTermsVersion | None = None
 
     @field_validator("organization_name")
     @classmethod
@@ -56,6 +59,7 @@ class OrganizationAdmissionQuoteTerms(BaseModel):
     recipient: CapacityRecipientOut
     reference: str
     expires_at: datetime
+    accepted_renewal_terms_version: RenewalTermsVersion | None = Field(default=None, exclude_if=is_none)
 
 
 class OrganizationAdmissionQuote(OrganizationAdmissionQuoteTerms):

@@ -119,13 +119,11 @@ async def test_personal_inputs_serialize_one_remaining_quota_slot(channel_db, mo
     async with transaction(f.db.first):
         owner = await connected(f)
         await ensure_canonical_session(owner.agent_id, owner.owner_id)
-    held, competing, release = anyio.Event(), anyio.Event(), anyio.Event()
+    held, release = anyio.Event(), anyio.Event()
     original = intake.personal_owner
     results = []
 
     async def guard(*args, **kwargs):
-        if get_connection() is f.db.second:
-            competing.set()
         result = await original(*args, **kwargs)
         if get_connection() is f.db.first:
             held.set()
@@ -138,15 +136,15 @@ async def test_personal_inputs_serialize_one_remaining_quota_slot(channel_db, mo
         async with transaction(db):
             results.append(await intake.accept_message(owner, message_for(owner, native)))
 
-    # When both real intake transactions compete behind the unchanged exclusive owner mutex.
+    # When the second intake waits on the tenant lock, before it reaches the owner guard.
     with anyio.fail_after(10):
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(submit, f.db.first, "first")
             await held.wait()
             tasks.start_soon(submit, f.db.second, "second")
-            await competing.wait()
             while not await f.db.first.fetchval(
-                "SELECT cardinality(pg_blocking_pids(%(pid)s))", {"pid": f.db.second.raw.info.backend_pid}
+                "SELECT %(holder)s = ANY(pg_blocking_pids(%(waiter)s))",
+                {"holder": f.db.first.raw.info.backend_pid, "waiter": f.db.second.raw.info.backend_pid},
             ):
                 await anyio.lowlevel.checkpoint()
             release.set()

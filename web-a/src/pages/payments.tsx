@@ -6,18 +6,20 @@ import { useAuth } from '@/hooks/use-auth'
 import { useCapacityAccess } from '@/hooks/use-capacity'
 import { useTranslation } from '@/hooks/use-translation'
 import { retryingLazy } from '@/lib/retrying-import'
-import { canReviewOrganizationAdmissions } from '@/lib/types/auth-guards'
+import { canReviewOrganizationAdmissions, canReviewOrganizationRenewals } from '@/lib/types/auth-guards'
 
 // Each panel downloads when its tab opens: admissions alone pulls the phone-number metadata.
 const TransferPaymentsPanel = retryingLazy(() => import('@/pages/transfer-payments').then((module) => module.TransferPaymentsPanel))
 const CapacityPaymentsPanel = retryingLazy(() => import('@/pages/capacity-payments').then((module) => module.CapacityPaymentsPanel))
 const OrganizationAdmissionsPanel = retryingLazy(() => import('@/pages/organization-admissions').then((module) => module.OrganizationAdmissionsPanel))
+const RenewalReviewPanel = retryingLazy(() => import('@/pages/organization-renewal-list').then((module) => module.RenewalReviewPanel))
 const CapacityPaymentSettingsSection = retryingLazy(() => import('@/pages/capacity-payment-settings').then((module) => module.CapacityPaymentSettingsSection))
 
 const sections = [
   { id: 'transfers', label: 'Organization transfers', icon: 'users' },
   { id: 'capacity', label: 'Extra accounts and agents', icon: 'analytics' },
   { id: 'admissions', label: 'Organization admissions', icon: 'companies' },
+  { id: 'renewals', label: 'Organization renewals', icon: 'analytics' },
   { id: 'settings', label: 'Payment settings', icon: 'settings' },
 ] as const satisfies readonly SectionRailItem[]
 
@@ -27,6 +29,7 @@ const descriptions = {
   transfers: 'Check payments for requests to leave the default organization. Approval creates a destination admission request; it does not move the member.',
   capacity: 'Check bank transfers for extra accounts and agents. Approving a payment raises that company’s limits.',
   admissions: 'Review requests for a new organization, the commercial terms quoted at submission and the payment evidence uploaded with them.',
+  renewals: 'Review bank transfer receipts for organization base-plan renewals.',
   settings: null,
 } as const
 
@@ -36,7 +39,8 @@ export function PaymentsPage() {
   const { canManageSettings } = useCapacityAccess()
   const [searchParams, setSearchParams] = useSearchParams()
   const access: Record<PaymentsTab, boolean> = {
-    transfers: true, capacity: true, admissions: canReviewOrganizationAdmissions(user), settings: canManageSettings,
+    transfers: true, capacity: true, admissions: canReviewOrganizationAdmissions(user),
+    renewals: canReviewOrganizationRenewals(user), settings: canManageSettings,
   }
   const visibleSections = sections.filter((item) => access[item.id])
   const tab = visibleSections.find((item) => item.id === searchParams.get('tab'))?.id ?? 'transfers'
@@ -127,6 +131,14 @@ export function PaymentsPage() {
           <div id="payments-panel-admissions" role="tabpanel" aria-labelledby="payments-tab-admissions">
             <Suspense fallback={panelFallback}>
               <OrganizationAdmissionsPanel />
+            </Suspense>
+          </div>
+        ) : null}
+
+        {tab === 'renewals' ? (
+          <div id="payments-panel-renewals" role="tabpanel" aria-labelledby="payments-tab-renewals">
+            <Suspense fallback={panelFallback}>
+              <RenewalReviewPanel />
             </Suspense>
           </div>
         ) : null}

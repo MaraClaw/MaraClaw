@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import get_settings
+from app.core.acl_locks import lock_tenants
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
 from app.db.session import connection_ctx
 from app.records.agent import AgentRecord
@@ -125,7 +126,9 @@ async def accept_submission(
                 attachments_available = False
                 break
     try:
-        async with connection_ctx():
+        async with connection_ctx() as db:
+            if agent.tenant_id is not None:
+                await lock_tenants(db, (agent.tenant_id,), shared=True)
             session = await chat_session_dao.lock_for_agent(session_id, agent.id)
             if session is None:
                 raise HTTPException(403, "Session unavailable")

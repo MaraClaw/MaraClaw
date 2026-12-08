@@ -50,7 +50,7 @@ async def persist_agent_runtime(agent: AgentRecord) -> AgentRecord:
     )
 
 
-async def start_agent_guest(agent_id: UUID) -> LifecycleOutcome:
+async def start_agent_guest(agent_id: UUID, *, manager_id: UUID | None = None) -> LifecycleOutcome:
     """Accept a start: begin the durable operation, or join the pending one, and run it as a tracked background task.
 
     Refusals still answer at once. When the lifecycle lock is busy, usually because this agent's start is running,
@@ -63,7 +63,10 @@ async def start_agent_guest(agent_id: UUID) -> LifecycleOutcome:
             async with locked_fresh_agent(agent_id) as agent:
                 if agent.setup_pending:
                     return LifecycleFailure(409, "guest_setup_incomplete", "Agent setup is incomplete")
-                pending = await start_store.begin(agent_id)
+                if manager_id is not None and agent_manager.docker_client is not None:
+                    pending = await start_store.begin(agent_id, manager_id=manager_id)
+                else:
+                    pending = await start_store.begin(agent_id)
         except WorkspaceLockTimeoutError:
             armed = await start_store.armed(agent_id)
             if armed is None:

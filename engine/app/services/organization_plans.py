@@ -120,7 +120,7 @@ def plan_for(tier: OrganizationPlanId) -> OrganizationPlan:
 def first_period_price_usd(plan: OrganizationPlan, billing: OrganizationBillingCycle) -> int:
     """Whole USD an admission request pays once: the monthly price, or the annual price for the first year.
 
-    There is no proration (the plan starts on approval) and no recurring base-fee billing after this payment.
+    There is no proration. An enrolled renewal uses the same whole-period catalog price.
     """
     match billing:
         case OrganizationBillingCycle.MONTHLY:

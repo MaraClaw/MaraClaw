@@ -17,6 +17,7 @@ from psycopg.rows import DictRow
 
 from app.core.json_types import JsonObject, JsonValue
 from app.core.trigger_schedule import POLL_CHECKPOINT_KEY
+from app.dao.agent_billing_gate import billable_work_sql
 from app.dao.trigger_dao import trigger_execution_dao
 from app.db import session as session_module
 from app.db.connection import DbConnection
@@ -74,6 +75,19 @@ class _Cursor:
     async def execute(self, query: str, params: dict[str, object]) -> None:
         sql = " ".join(query.split())
         raw = self.raw
+        # The enclosing connection admits an unblocked, tenantless agent before the enqueue savepoint.
+        if sql == "SELECT tenant_id FROM agents WHERE id=%(id)s":
+            assert params == {"id": raw.data["agent_id"]}
+            self.row = {"tenant_id": None}
+            return
+        if sql.startswith("SELECT NOT EXISTS ("):
+            assert sql.removeprefix("SELECT ") == (
+                f"{billable_work_sql('a')} FROM agents a WHERE a.id=%(id)s "
+                "AND a.tenant_id IS NOT DISTINCT FROM %(tenant)s::uuid"
+            )
+            assert params == {"id": raw.data["agent_id"], "tenant": None}
+            self.row = {"allowed": True}
+            return
         if sql.startswith("SELECT t.id, t.agent_id"):
             # The reschedule read after a checkpoint claim: the fake holds no trigger row to recompute.
             return
@@ -247,7 +261,7 @@ async def test_unique_violation_still_returns_duplicate(raw: _Raw) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("missing", ["trigger", "agent"])
 async def test_missing_parent_reaches_insert_fk_violation(raw: _Raw, missing: str) -> None:
-    # Given
+    # Given a parent disappears after admission but before the parent locks.
     raw.missing = missing
     # When / Then
     with pytest.raises(ForeignKeyViolationError):

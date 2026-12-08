@@ -6,24 +6,29 @@ import type { z } from 'zod'
 import { useForm, useWatch } from 'react-hook-form'
 import { useNavigate } from 'react-router-dom'
 
+import { OrganizationRenewalTerms } from '@/components/organization-renewal-terms'
 import { RequestErrorToast } from '@/components/request-error-toast'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import { DEFAULT_PHONE_COUNTRY, phoneCountryOptions } from '@/lib/phone'
-import { userFacingRequestError } from '@/lib/http'
+import { ApiError, userFacingRequestError } from '@/lib/http'
 import { authSession } from '@/lib/auth-session'
+import type { TranslationKey } from '@/lib/i18n/catalog'
 import { organizationAdmissionErrorKey } from '@/lib/organization-admission-errors'
 import {
   organizationQuoteFormSchema,
+  organizationRefusalCode,
   requestOrganizationQuote,
 } from '@/lib/organization-admissions-api'
 import type { OrganizationQuoteRequest } from '@/lib/organization-admissions-api'
 import type { OrganizationPlan } from '@/lib/organization-plans-api'
 import { storeOrganizationQuote } from '@/lib/organization-quote-storage'
 
-type Failure = { readonly message: string; readonly inline: boolean }
+type Failure =
+  | { readonly kind: 'renewal'; readonly key: TranslationKey }
+  | { readonly kind: 'inline' | 'toast'; readonly message: string }
 
 const GIB = 1024 ** 3
 
@@ -36,12 +41,13 @@ export function OrganizationAdmissionForm({ plans }: { readonly plans: readonly 
   const navigate = useNavigate()
   const countries = useMemo(() => phoneCountryOptions(locale), [locale])
   const [failure, setFailure] = useState<Failure | null>(null)
-  const { register, handleSubmit, control, formState: { errors, isSubmitting } } = useForm<z.input<typeof organizationQuoteFormSchema>, unknown, OrganizationQuoteRequest>({
+  const { register, handleSubmit, control, setValue, formState: { errors, isSubmitting } } = useForm<z.input<typeof organizationQuoteFormSchema>, unknown, OrganizationQuoteRequest>({
     resolver: zodResolver(organizationQuoteFormSchema),
-    defaultValues: { organization_name: '', email: '', tier: 'pro', billing: 'monthly', phone_country: DEFAULT_PHONE_COUNTRY, phone_number: '' },
+    defaultValues: { organization_name: '', email: '', tier: 'pro', billing: 'monthly', phone_country: DEFAULT_PHONE_COUNTRY, phone_number: '', accept_renewal_terms: false },
   })
   const billing = useWatch({ control, name: 'billing' })
   const selectedTier = useWatch({ control, name: 'tier' })
+  const selectedPlan = plans.find(({ id }) => id === selectedTier)
   const requiredText = useWatch({ control, name: ['organization_name', 'email', 'phone_number'] })
   const requiredFilled = requiredText.every((value) => value.trim() !== '')
   const savingPercents = plans.map(annualSavingPercent)
@@ -54,20 +60,37 @@ export function OrganizationAdmissionForm({ plans }: { readonly plans: readonly 
     { period: 'annual', label: translate("Pay annually") },
   ] as const
 
+  function clearRenewalFailure() {
+    setFailure((current) => current?.kind === 'renewal' ? null : current)
+  }
+
+  function resetRenewalConsent() {
+    setValue('accept_renewal_terms', false)
+    clearRenewalFailure()
+  }
+
   const submit = handleSubmit(async (values) => {
     const owner = authSession.capture()
     setFailure(null)
     try {
       const quote = await requestOrganizationQuote(values)
       if (!authSession.isCurrent(owner)) return
+      if ((quote.accepted_renewal_terms_version ?? undefined) !== values.accepted_renewal_terms_version) {
+        setFailure({ kind: 'renewal', key: 'The quote did not match your renewal choice. No new quote was saved. Try again or change your selection.' })
+        return
+      }
       storeOrganizationQuote(quote)
       navigate('/organization-payment')
     } catch (cause) {
       if (!authSession.isCurrent(owner)) return
+      if (cause instanceof ApiError && cause.status === 409 && organizationRefusalCode(cause) === 'renewal_enrollment_unavailable') {
+        setFailure({ kind: 'renewal', key: 'Plan renewal is currently unavailable. Try again later or clear the checkbox to request a quote for the first term only.' })
+        return
+      }
       const refusal = organizationAdmissionErrorKey(cause)
       setFailure(refusal === null
-        ? { inline: false, message: userFacingRequestError(cause, translate("We could not send your request. Please try again.")) }
-        : { inline: true, message: owned(refusal) })
+        ? { kind: 'toast', message: userFacingRequestError(cause, translate("We could not send your request. Please try again.")) }
+        : { kind: 'inline', message: owned(refusal) })
     }
   })
 
@@ -78,7 +101,7 @@ export function OrganizationAdmissionForm({ plans }: { readonly plans: readonly 
         <span className="inline-flex gap-1 rounded-full border border-border bg-card p-1 shadow-card">
           {billingOptions.map(({ period, label }) => (
             <label key={period} className="relative flex min-h-11 cursor-pointer items-center gap-2 rounded-full px-5 text-[17px] font-medium text-muted-foreground transition-[background-color,color] duration-150 hover:text-foreground has-checked:bg-primary has-checked:text-primary-foreground has-focus-visible:ring-2 has-focus-visible:ring-ring has-focus-visible:ring-offset-2 has-focus-visible:ring-offset-background sm:text-base">
-              <input {...register('billing')} type="radio" value={period} className="sr-only" />
+              <input {...register('billing', { onChange: resetRenewalConsent })} type="radio" value={period} className="sr-only" />
               {label}
               {period === 'annual' && bestSaving > 0 && (
                 <span className="rounded-full bg-accent px-2 py-0.5 text-sm font-semibold text-accent-foreground">{savingLabel}</span>
@@ -97,7 +120,7 @@ export function OrganizationAdmissionForm({ plans }: { readonly plans: readonly 
               <label key={plan.id} className="relative flex cursor-pointer flex-col rounded-2xl border border-border bg-card p-6 shadow-card transition-colors has-checked:bg-accent/50 has-focus-visible:ring-2 has-focus-visible:ring-ring has-disabled:cursor-default">
                 <span className="flex items-center justify-between gap-4">
                   <span className="font-display text-2xl font-semibold">{plan.name}</span>
-                  <input {...register('tier')} type="radio" value={plan.id} aria-label={plan.name} className="size-5 accent-primary" />
+                  <input {...register('tier', { onChange: resetRenewalConsent })} type="radio" value={plan.id} aria-label={plan.name} className="size-5 accent-primary" />
                 </span>
                 <span className="mt-5 flex items-baseline gap-2">
                   <span className="font-display text-4xl font-semibold tracking-tight tabular-nums">
@@ -190,15 +213,31 @@ export function OrganizationAdmissionForm({ plans }: { readonly plans: readonly 
             </div>
             {errors.phone_number && <p id="organization-phone-error" role="alert" className="text-[17px] text-destructive sm:text-base"><ValidationMessage message={errors.phone_number.message} /></p>}
           </div>
-          <Button type="submit" disabled={!requiredFilled} className="min-h-11 w-full text-base">
+          {selectedPlan && (
+            <div className="min-w-0 space-y-2 sm:col-span-2">
+              <h4 className="font-display text-lg font-semibold">{translate("Optional plan renewal")}</h4>
+              <OrganizationRenewalTerms plan={selectedPlan} billing={billing} id="organization-renewal-terms" />
+              <label htmlFor="organization-renewal-consent" className="flex min-h-11 cursor-pointer items-center gap-3 text-[17px] font-medium sm:text-base">
+                <input {...register('accept_renewal_terms', { onChange: clearRenewalFailure })}
+                  id="organization-renewal-consent" type="checkbox" autoComplete="off"
+                  aria-invalid={failure?.kind === 'renewal'}
+                  aria-describedby={`organization-renewal-terms organization-renewal-hint${failure?.kind === 'renewal' ? ' organization-renewal-error' : ''}`}
+                  className="size-5 shrink-0 accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:opacity-50" />
+                {translate("I agree to the plan renewal terms.")}
+              </label>
+              <p id="organization-renewal-hint" className="text-[17px] leading-relaxed text-muted-foreground sm:text-base">{translate("Leave unchecked to pay for the first term only. Changing your plan or billing period clears your choice.")}</p>
+              {failure?.kind === 'renewal' && <p id="organization-renewal-error" role="alert" className="text-[17px] leading-relaxed text-destructive sm:text-base">{owned(failure.key)}</p>}
+            </div>
+          )}
+          <Button type="submit" disabled={!requiredFilled} className="min-h-11 w-full text-base sm:col-start-2">
             {isSubmitting ? translate("Sending request...") : translate("Create organization")}
           </Button>
         </fieldset>
-        {failure && !failure.inline && <RequestErrorToast message={failure.message} />}
+        {failure?.kind === 'toast' && <RequestErrorToast message={failure.message} />}
         <div role="status" aria-live="polite" aria-atomic="true" className="mt-4 text-[17px] leading-relaxed sm:text-base">
           {isSubmitting && translate("Sending your organization request.")}
         </div>
-        {failure?.inline && <p role="alert" className="mt-4 text-[17px] leading-relaxed text-destructive sm:text-base">{failure.message}</p>}
+        {failure?.kind === 'inline' && <p role="alert" className="mt-4 text-[17px] leading-relaxed text-destructive sm:text-base">{failure.message}</p>}
       </div>
     </form>
   )

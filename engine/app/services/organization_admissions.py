@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
+from app.config import get_settings
 from app.core.domain.approvals import ApprovalAction, ApprovalStatus
 from app.core.notification_kinds import NotificationKind
 from app.core.security import load_user_principal
@@ -65,6 +66,7 @@ from app.services.organization_admission_quote_token import (
     verify_quote_token,
 )
 from app.services.organization_admission_rate_limit import allow_submission
+from app.services.organization_billing import enroll_paid_admission
 from app.services.organization_plans import first_period_price_usd, plan_for
 from app.services.storage_runtime.facade import get_storage_backend
 from app.services.tenant_provisioning import AdminEmailTakenError, create_tenant_with_org_admin
@@ -118,6 +120,8 @@ async def quote_request(
     The amount is the plan's monthly price or its annual price, unprorated (the plan starts on approval), converted at
     the genesis admin's USD/VND rate and rounded up to the next thousand dong.
     """
+    if data.accepted_renewal_terms_version is not None and not get_settings().ORGANIZATION_BILLING_ENROLLMENT_ENABLED:
+        raise conflict("renewal_enrollment_unavailable", "Recurring base-plan enrollment is not available.")
     settings = await load_payment_settings()
     if settings is None:
         raise conflict("payments_not_configured", "Organization requests are temporarily unavailable. Try again later.")
@@ -138,6 +142,7 @@ async def quote_request(
         recipient=CapacityRecipientOut.model_validate(settings.recipient.as_json()),
         reference=new_reference(ADMISSION_REFERENCE_PREFIX),
         expires_at=(now or datetime.now(UTC)) + QUOTE_VALIDITY,
+        accepted_renewal_terms_version=data.accepted_renewal_terms_version,
     )
     return OrganizationAdmissionQuote(
         organization_name=terms.organization_name,
@@ -151,6 +156,7 @@ async def quote_request(
         recipient=terms.recipient,
         reference=terms.reference,
         expires_at=terms.expires_at,
+        accepted_renewal_terms_version=terms.accepted_renewal_terms_version,
         plan=plan,
         quote_token=mint_quote_token(terms),
     )
@@ -209,6 +215,7 @@ async def submit_request(
         amount_vnd=terms.amount_vnd,
         recipient=CapacityRecipient.from_json(terms.recipient.model_dump()),
         reference=terms.reference,
+        accepted_renewal_terms_version=terms.accepted_renewal_terms_version,
     )
     try:
         async with connection_ctx():
@@ -269,7 +276,7 @@ async def list_requests(
 
 
 async def _approve(
-    request: OrganizationAdmissionRecord, reviewer: UserRecord, note: str | None
+    request: OrganizationAdmissionRecord, reviewer: UserRecord, note: str | None, *, now: datetime | None = None
 ) -> OrganizationAdmissionRecord:
     """Provision tenant, genesis org admin and the credential email intent inside the caller's transaction."""
     if request.organization_name is None:
@@ -301,7 +308,7 @@ async def _approve(
             payload=seal(request.id, password),
         )
     )
-    now = datetime.now(UTC)
+    now = now or datetime.now(UTC)
     approved = await admissions.update(
         db_obj=request,
         obj_in={
@@ -314,6 +321,8 @@ async def _approve(
             "provisioned_admin_user_id": provisioned.org_admin.id,
         },
     )
+    if request.accepted_renewal_terms_version is not None:
+        await enroll_paid_admission(approved)
     await write_admin_audit(
         actor=reviewer,
         action="tenant_create",
@@ -335,7 +344,7 @@ async def _approve(
 
 
 async def decide(
-    request_id: UUID, reviewer_id: UUID, decision: OrganizationAdmissionDecisionRequest
+    request_id: UUID, reviewer_id: UUID, decision: OrganizationAdmissionDecisionRequest, *, now: datetime | None = None
 ) -> OrganizationAdmissionView:
     async with connection_ctx():
         _ = await require_genesis_platform_admin(reviewer_id)
@@ -355,7 +364,7 @@ async def decide(
                 raise HTTPException(409, "Organization admission request already has a different decision")
             return (await _views([request]))[0]
         if result is ApprovalStatus.APPROVED:
-            decided = await _approve(request, reviewer, decision.note)
+            decided = await _approve(request, reviewer, decision.note, now=now)
         else:
             decided = await admissions.update(
                 db_obj=request,
