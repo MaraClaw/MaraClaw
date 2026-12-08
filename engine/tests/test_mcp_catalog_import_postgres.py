@@ -80,8 +80,9 @@ async def test_changed_selection_collision_and_retry_are_atomic(
     response = await scenario.client.post("/api/tools/mcp/import", headers=scenario.headers, json=payload())
     assert response.status_code == 409
     assert await scenario.organization.db.fetchval("SELECT count(*) FROM tools") == 1
-    stored = await tool_dao.get(existing.id)
+    stored = await tool_dao.get_by_name(existing.name)
     assert stored is not None
+    assert stored.id == existing.id
     assert stored.config == {"retained": True}
     assert stored.source == source
     assert await scenario.organization.db.fetchval("SELECT count(*) FROM agent_tools") == (

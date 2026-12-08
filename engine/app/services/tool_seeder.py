@@ -13,7 +13,6 @@ from app.services import tool_definitions
 from app.services.tool_definition_types import BuiltinToolDefinition
 
 __all__ = [
-    "AGENTBAY_TOOLS",
     "BUILTIN_TOOLS",
     "DEPLOY_BUILTIN_TOOLS",
     "OKR_BUILTIN_TOOLS",
@@ -24,7 +23,6 @@ __all__ = [
     "seed_builtin_tools",
 ]
 
-AGENTBAY_TOOLS = tool_definitions.AGENTBAY_TOOLS
 BUILTIN_TOOLS: Sequence[BuiltinToolDefinition] = tool_definitions.BUILTIN_TOOLS
 DEPLOY_BUILTIN_TOOLS: Sequence[BuiltinToolDefinition] = tool_definitions.DEPLOY_BUILTIN_TOOLS
 OKR_BUILTIN_TOOLS: Sequence[BuiltinToolDefinition] = tool_definitions.OKR_BUILTIN_TOOLS
@@ -35,36 +33,6 @@ SYNC_IS_DEFAULT_TOOL_NAMES = {
     "update_objective",
     "generate_image_grok",
     "search_x",
-    # AgentBay tools should NOT be is_default=True. Older seeder versions may
-    # have set them to True; include them here so the seeder corrects the DB.
-    "agentbay_browser_navigate",
-    "agentbay_browser_screenshot",
-    "agentbay_browser_save_screenshot",
-    "agentbay_browser_click",
-    "agentbay_browser_type",
-    "agentbay_browser_extract",
-    "agentbay_browser_observe",
-    "agentbay_browser_login",
-    "agentbay_code_execute",
-    "agentbay_code_write_file",
-    "agentbay_code_read_file",
-    "agentbay_code_edit_file",
-    "agentbay_command_exec",
-    "agentbay_computer_screenshot",
-    "agentbay_computer_save_screenshot",
-    "agentbay_computer_click",
-    "agentbay_computer_precision_screenshot",
-    "agentbay_computer_input_text",
-    "agentbay_computer_press_keys",
-    "agentbay_computer_scroll",
-    "agentbay_computer_move_mouse",
-    "agentbay_computer_drag_mouse",
-    "agentbay_computer_get_installed_apps",
-    "agentbay_computer_start_app",
-    "agentbay_computer_list_windows",
-    "agentbay_computer_close_window",
-    "agentbay_computer_dismiss_dialog",
-    "agentbay_file_transfer",
 }
 
 
@@ -227,53 +195,7 @@ async def seed_builtin_tools():
                     _ = await agent_tool_dao.ensure_enabled(agent_id, tool_id)
             logger.info(f"[ToolSeeder] Auto-assigned {len(new_tool_ids)} new tools to {len(agent_ids)} agents")
 
-        await _auto_assign_helpers(
-            anchor_names=[
-                "agentbay_computer_screenshot",
-                "agentbay_computer_precision_screenshot",
-                "agentbay_computer_click",
-                "agentbay_computer_get_active_window",
-                "agentbay_computer_activate_window",
-            ],
-            helper_names=[
-                "agentbay_computer_precision_screenshot",
-                "agentbay_computer_save_screenshot",
-                "agentbay_computer_list_windows",
-                "agentbay_computer_close_window",
-                "agentbay_computer_dismiss_dialog",
-            ],
-            label="computer",
-        )
-        await _auto_assign_helpers(
-            anchor_names=["agentbay_browser_navigate", "agentbay_browser_screenshot"],
-            helper_names=["agentbay_browser_save_screenshot"],
-            label="browser",
-        )
-        await _auto_assign_helpers(
-            anchor_names=["agentbay_code_execute", "agentbay_command_exec", "agentbay_file_transfer"],
-            helper_names=["agentbay_code_write_file", "agentbay_code_read_file", "agentbay_code_edit_file"],
-            label="code",
-        )
-
     logger.info("[ToolSeeder] Builtin tools seeded")
-
-
-async def _auto_assign_helpers(*, anchor_names: list[str], helper_names: list[str], label: str) -> None:
-    anchor_tool_ids = list(await tool_dao.list_ids_by_names(anchor_names))
-    helper_tools = list(await tool_dao.list_by_names(helper_names))
-    if not anchor_tool_ids or not helper_tools:
-        return
-    enabled_agent_ids = await agent_tool_dao.list_agent_ids_with_enabled_tools(anchor_tool_ids)
-    assigned_count = 0
-    for agent_id in enabled_agent_ids:
-        for helper_tool in helper_tools:
-            if await agent_tool_dao.ensure_enabled(agent_id, helper_tool.id):
-                assigned_count += 1
-    if assigned_count:
-        logger.info(
-            f"[ToolSeeder] Auto-assigned {assigned_count} AgentBay {label} helper tool(s) "
-            f"to {len(enabled_agent_ids)} agent(s)"
-        )
 
 
 async def clean_orphaned_mcp_tools():

@@ -137,7 +137,7 @@ async def test_agent_tool_writes_http_preserve_acknowledgement(
         case "config":
             response = await client.put(f"{path}/tool-config/{tool.id}", json={"config": {"vendor": [None, False]}})
         case _:
-            response = await client.post(f"{path}/category-config/custom", json={"config": {"vendor": [None, False]}})
+            response = await client.post(f"{path}/category-config/slack", json={"config": {"vendor": [None, False]}})
     # Then success remains the same one-field body.
     assert (response.status_code, response.json()) == (200, {"ok": True})
 

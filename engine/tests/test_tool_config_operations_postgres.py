@@ -202,7 +202,7 @@ async def test_saved_email_probe_uses_secret_and_redacts_provider_errors(
     tool_scenario: ToolScenario, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     scenario = tool_scenario
-    tool = await tool_dao.create(obj_in={"name": "email", "source": "builtin", "config": {}})
+    tool = await tool_dao.create(obj_in={"name": "send_email", "source": "builtin", "config": {}})
     await agent_tool_dao.create(
         obj_in={
             "agent_id": scenario.agent.id,

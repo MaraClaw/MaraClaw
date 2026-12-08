@@ -146,22 +146,6 @@ async def execute_tool(
         except Exception as error:
             logger.exception(f"[Autonomy] Check failed: {error}")
             return f"⚠️ Autonomy check failed ({error}). Operation blocked for safety. Please retry or contact admin."
-    if tool_name.startswith("agentbay_"):
-        arguments["_session_id"] = session_id
-
-        from app.services.take_control_state import TakeControlUnavailableError, is_session_locked
-
-        try:
-            locked = await is_session_locked(str(agent_id), session_id)
-        except TakeControlUnavailableError:
-            return "Take Control state unavailable. Operation blocked for safety; please retry."
-        if locked:
-            return (
-                "⏸️ A human operator is currently controlling this browser session "
-                "(Take Control mode). Please wait for them to finish before retrying "
-                "browser/computer operations."
-            )
-
     try:
         registered_handler = agent_tools.resolve_tool_handler(tool_name)
         if registered_handler is not None:

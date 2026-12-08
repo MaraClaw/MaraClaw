@@ -41,7 +41,7 @@ tool_names = _catalog_fakes.tool_names
 
 def test_catalog_shape_when_imported_from_public_module():
     # Given: the public agent_tools module import surface.
-    expected_tool_count = 73
+    expected_tool_count = 63
 
     # When: callers inspect the static OpenAI function-calling catalog.
     tool_names = [tool["function"]["name"] for tool in _catalog_tools]
@@ -149,7 +149,6 @@ async def test_db_failure_or_empty_result_returns_minimal_fallback_catalog(monke
         # Then: only the minimal always-core fallback is exposed, not the full static catalog.
         assert names == {tool["function"]["name"] for tool in _core_tools}
         assert len(tools) < len(AGENT_TOOLS)
-        assert "agentbay_file_transfer" not in names
         assert "duckduckgo_search" not in names
 
 
@@ -239,34 +238,3 @@ async def test_duplicate_db_tool_names_are_skipped(monkeypatch):
     # Then: only one duplicate name is exposed to avoid OpenAI function-name collisions.
     assert names.count("duplicate_db_tool") == 1
     assert len(names) == len(set(names))
-
-
-async def test_agentbay_file_transfer_paths_are_patched_for_configured_os(monkeypatch):
-    # Given: agentbay_file_transfer is visible for both supported AgentBay computer OS configurations.
-    file_transfer_tool = db_tool(DbToolSpec("agentbay_file_transfer"))
-    os_cases = (
-        ("windows", "Windows", r"C:\Users\Administrator\Desktop\report.xlsx", r"C:\Users\Administrator\Desktop\file"),
-        ("linux", "Linux", "/home/wuying/Desktop/report.xlsx", "/home/wuying/Desktop/file"),
-    )
-
-    for os_type, label, description_path, hint_path in os_cases:
-        # When: get_agent_tools_for_llm patches the function description and parameter hints.
-        tools, _db_session = await run_catalog(
-            monkeypatch,
-            CatalogCase(db_tools=(file_transfer_tool,), os_type=os_type),
-        )
-        patched_tool = tool_named(tools, "agentbay_file_transfer")
-        description = patched_tool["function"]["description"]
-        properties = patched_tool["function"]["parameters"]["properties"]
-
-        # Then: the configured OS path examples replace the static Linux-ish defaults.
-        assert f"COMPUTER ENVIRONMENT OS: {label}" in description
-        assert description_path in description
-        assert hint_path in properties["from_path"]["description"]
-        assert hint_path in properties["to_path"]["description"]
-    assert (
-        "/home/wuying/桌面/file"
-        in AGENT_TOOLS_BY_NAME["agentbay_file_transfer"]["function"]["parameters"]["properties"]["from_path"][
-            "description"
-        ]
-    )

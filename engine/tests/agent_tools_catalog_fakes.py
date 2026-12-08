@@ -29,7 +29,6 @@ class CatalogCase:
     has_feishu: bool = False
     has_any_channel: bool = False
     is_system_agent: bool = False
-    os_type: str = "windows"
     db_error: RuntimeError | None = None
     agent_id: uuid.UUID = field(default_factory=uuid.uuid4)
     tenant_id: uuid.UUID = field(default_factory=uuid.uuid4)
@@ -73,12 +72,8 @@ async def run_catalog(monkeypatch, case: CatalogCase):
     async def has_any_channel(_agent_id):
         return case.has_any_channel
 
-    async def get_computer_os_type(_agent_id):
-        return case.os_type
-
     monkeypatch.setattr(agent_tools_service, "_agent_has_feishu", has_feishu)
     monkeypatch.setattr(agent_tools_service, "_agent_has_any_channel", has_any_channel)
-    monkeypatch.setattr(agent_tools_service, "_get_computer_os_type", get_computer_os_type)
 
     async def agent_get(_id):
         if case.db_error:

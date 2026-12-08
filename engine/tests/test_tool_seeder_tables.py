@@ -6,8 +6,7 @@ from app.core.json_types import is_json_object
 from app.services import tool_seeder
 
 TABLE_COUNTS = {
-    "BUILTIN_TOOLS": 126,
-    "AGENTBAY_TOOLS": 33,
+    "BUILTIN_TOOLS": 93,
     "OKR_BUILTIN_TOOLS": 3,
     "DEPLOY_BUILTIN_TOOLS": 6,
 }
@@ -37,8 +36,6 @@ AGENT_TOOLS_ONLY_NAMES = {
 }
 
 SEEDED_ONLY_SAMPLE_NAMES = {
-    "agentbay_browser_extract",
-    "agentbay_command_exec",
     "convert_html_to_pdf",
     "get_okr",
     "clawbook_create_post",
@@ -80,7 +77,6 @@ def test_public_import_contract_exposes_tool_seeder_tables_and_functions():
     # Given: downstream startup code imports these names from tool_seeder.
     public_contract = {
         "BUILTIN_TOOLS": tool_seeder.BUILTIN_TOOLS,
-        "AGENTBAY_TOOLS": tool_seeder.AGENTBAY_TOOLS,
         "OKR_BUILTIN_TOOLS": tool_seeder.OKR_BUILTIN_TOOLS,
         "DEPLOY_BUILTIN_TOOLS": tool_seeder.DEPLOY_BUILTIN_TOOLS,
     }
@@ -98,10 +94,9 @@ def test_public_import_contract_exposes_tool_seeder_tables_and_functions():
 
 
 def test_tool_seeder_table_counts_match_current_source():
-    # Given: the current seeder composes four public tool tables.
+    # Given: the current seeder composes three public tool tables.
     observed_counts = {
         "BUILTIN_TOOLS": len(tool_seeder.BUILTIN_TOOLS),
-        "AGENTBAY_TOOLS": len(tool_seeder.AGENTBAY_TOOLS),
         "OKR_BUILTIN_TOOLS": len(tool_seeder.OKR_BUILTIN_TOOLS),
         "DEPLOY_BUILTIN_TOOLS": len(tool_seeder.DEPLOY_BUILTIN_TOOLS),
     }
@@ -114,7 +109,6 @@ def test_each_public_tool_table_uses_the_current_required_key_shape():
     # Given: every current seed table entry uses the same top-level dictionary shape.
     public_tables = (
         tool_seeder.BUILTIN_TOOLS,
-        tool_seeder.AGENTBAY_TOOLS,
         tool_seeder.OKR_BUILTIN_TOOLS,
         tool_seeder.DEPLOY_BUILTIN_TOOLS,
     )
@@ -266,39 +260,6 @@ BUILTIN_TOOL_NAME_ORDER = [
     "search_clawhub",
     "install_skill",
     "update_kr_content",
-    "agentbay_browser_navigate",
-    "agentbay_browser_screenshot",
-    "agentbay_browser_save_screenshot",
-    "agentbay_browser_click",
-    "agentbay_browser_type",
-    "agentbay_code_execute",
-    "agentbay_code_write_file",
-    "agentbay_code_read_file",
-    "agentbay_code_edit_file",
-    "agentbay_browser_extract",
-    "agentbay_browser_observe",
-    "agentbay_browser_login",
-    "agentbay_command_exec",
-    "agentbay_computer_screenshot",
-    "agentbay_computer_save_screenshot",
-    "agentbay_computer_click",
-    "agentbay_computer_precision_screenshot",
-    "agentbay_computer_input_text",
-    "agentbay_computer_press_keys",
-    "agentbay_computer_scroll",
-    "agentbay_computer_move_mouse",
-    "agentbay_computer_drag_mouse",
-    "agentbay_computer_get_screen_size",
-    "agentbay_computer_start_app",
-    "agentbay_computer_get_installed_apps",
-    "agentbay_computer_get_cursor_position",
-    "agentbay_computer_get_active_window",
-    "agentbay_computer_activate_window",
-    "agentbay_computer_list_windows",
-    "agentbay_computer_close_window",
-    "agentbay_computer_dismiss_dialog",
-    "agentbay_computer_list_visible_apps",
-    "agentbay_file_transfer",
     "get_okr",
     "get_my_okr",
     "update_kr_progress",
@@ -374,16 +335,6 @@ AGENT_TOOLS_NAME_ORDER = [
     "list_published_pages",
     "search_clawhub",
     "install_skill",
-    "agentbay_browser_navigate",
-    "agentbay_browser_screenshot",
-    "agentbay_browser_click",
-    "agentbay_browser_type",
-    "agentbay_browser_login",
-    "agentbay_code_execute",
-    "agentbay_code_write_file",
-    "agentbay_code_read_file",
-    "agentbay_code_edit_file",
-    "agentbay_file_transfer",
 ]
 
 

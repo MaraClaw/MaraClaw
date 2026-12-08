@@ -19,10 +19,7 @@ import uuid
 from collections.abc import AsyncGenerator, Awaitable
 from datetime import date
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TypeIs, cast
-
-if TYPE_CHECKING:
-    from app.services.agentbay_client import AgentBayClient
+from typing import Protocol, TypeIs, cast
 
 from app.config import get_settings
 from app.core.json_types import JsonObject, JsonValue, is_any_list, is_json_object as _is_json_object
@@ -36,14 +33,12 @@ from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime.base import StorageBackend, StorageEntry
 from app.services.tool_runtime import (
     catalog as _tool_runtime_catalog,
-    catalog_computer as _tool_runtime_catalog_computer,
     tool_config as _tool_runtime_tool_config,
 )
 from app.services.workspace_collaboration import normalize_workspace_path
 
 from .agent_tool_exec import (
     _agent_tool_exec_a2a,
-    _agent_tool_exec_agentbay,
     _agent_tool_exec_conversion,
     _agent_tool_exec_deploy,
     _agent_tool_exec_deploy_ops,
@@ -122,7 +117,6 @@ __all__ = [
     "TempWorkspaceManifestEntry",
     "_a2a_handle_openclaw",
     "_agent_tool_exec_a2a",
-    "_agent_tool_exec_agentbay",
     "_agent_tool_exec_conversion",
     "_agent_tool_exec_feishu",
     "_agent_tool_exec_leftover",
@@ -238,30 +232,6 @@ async def _get_tool_config(agent_id: uuid.UUID | None, tool_name: str) -> JsonOb
     return await _tool_runtime_tool_config.get_tool_config(agent_id, tool_name, dependencies=dependencies)
 
 
-async def _get_computer_tool_config(
-    agent_id: uuid.UUID, tool_name: str
-) -> _tool_runtime_catalog_computer.ComputerToolConfig | None:
-    config = await _get_tool_config(agent_id, tool_name)
-    if config is None:
-        return None
-    os_type = config.get("os_type")
-    return {"os_type": os_type} if isinstance(os_type, str) else {}
-
-
-# Static definitions live in app.services.agent_tools_definitions and are re-exported here.
-
-
-async def _get_computer_os_type(agent_id: uuid.UUID) -> str:
-    return await _tool_runtime_catalog_computer.get_computer_os_type(
-        agent_id,
-        get_tool_config=_get_computer_tool_config,
-    )
-
-
-def _patch_computer_tool_descriptions(tools: list[ToolDefinition], os_type: str) -> list[ToolDefinition]:
-    return _tool_runtime_catalog_computer.patch_computer_tool_descriptions(tools, os_type)
-
-
 async def _agent_has_feishu(agent_id: uuid.UUID) -> bool:
     return await _tool_runtime_catalog.agent_has_feishu(agent_id)
 
@@ -317,8 +287,6 @@ async def get_agent_tools_for_llm(agent_id: uuid.UUID) -> list[ToolDefinition]:
     dependencies = _tool_runtime_catalog.CatalogDependencies(
         agent_has_feishu=_agent_has_feishu,
         agent_has_any_channel=_agent_has_any_channel,
-        get_computer_os_type=_get_computer_os_type,
-        patch_computer_tool_descriptions=_patch_computer_tool_descriptions,
         strip_a2a_msg_type=_strip_a2a_msg_type,
         always_core_tools=_always_core_tools,
         feishu_tools=_feishu_tools,
@@ -1052,309 +1020,6 @@ async def _list_published_pages(agent_id: uuid.UUID) -> str:
     from app.services.agent_tool_exec.publish import _list_published_pages as _impl
 
     return await _impl(agent_id)
-
-
-# ─── AgentBay Tool Handlers ─────────────────────────────────────
-
-
-def _agentbay_normalize_image_bytes(data: object) -> bytes | None:
-    from app.services.agent_tool_exec.agentbay_media import _agentbay_normalize_image_bytes as extracted
-
-    return extracted(data)
-
-
-def _agentbay_save_image_to_workspace(
-    *, agent_id: uuid.UUID, ws: Path, raw_bytes: bytes, prefix: str, label: str
-) -> str:
-    from app.services.agent_tool_exec.agentbay_media import _agentbay_save_image_to_workspace as extracted
-
-    return extracted(agent_id=agent_id, ws=ws, raw_bytes=raw_bytes, prefix=prefix, label=label)
-
-
-async def _agentbay_browser_navigate(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_browser import _agentbay_browser_navigate as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_browser_screenshot(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_browser import _agentbay_browser_screenshot as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_browser_save_screenshot(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_browser import _agentbay_browser_save_screenshot as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_browser_click(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_browser import _agentbay_browser_click as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_browser_type(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_browser import _agentbay_browser_type as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_browser_extract(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_browser import _agentbay_browser_extract as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_browser_observe(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_browser import _agentbay_browser_observe as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_browser_login(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_browser import _agentbay_browser_login as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_code_execute(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_code import _agentbay_code_execute as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_code_write_file(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_code import _agentbay_code_write_file as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_code_read_file(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_code import _agentbay_code_read_file as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_code_edit_file(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_code import _agentbay_code_edit_file as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_command_exec(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_code import _agentbay_command_exec as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-def _agentbay_extract_screen_dimensions(screen_data: object) -> tuple[int | None, int | None, str]:
-    from app.services.agent_tool_exec.agentbay_screen import _agentbay_extract_screen_dimensions as extracted
-
-    return extracted(screen_data)
-
-
-async def _agentbay_get_screen_metadata(client: AgentBayClient) -> tuple[int | None, int | None, str]:
-    from app.services.agent_tool_exec.agentbay_screen import _agentbay_get_screen_metadata as extracted
-
-    return await extracted(client)
-
-
-def _agentbay_image_dimensions(raw_bytes: bytes) -> tuple[int | None, int | None]:
-    from app.services.agent_tool_exec.agentbay_screen import _agentbay_image_dimensions as extracted
-
-    return extracted(raw_bytes)
-
-
-def _agentbay_crop_image_bytes(
-    raw_bytes: bytes, *, x: int, y: int, width: int, height: int
-) -> tuple[bytes, tuple[int, int, int, int], int] | None:
-    from app.services.agent_tool_exec.agentbay_screen import _agentbay_crop_image_bytes as extracted
-
-    return extracted(raw_bytes, x=x, y=y, width=width, height=height)
-
-
-def _agentbay_expand_precision_crop(
-    x: int, y: int, width: int, height: int, *, min_width: int = 360, min_height: int = 240
-) -> tuple[int, int, int, int]:
-    from app.services.agent_tool_exec.agentbay_screen import _agentbay_expand_precision_crop as extracted
-
-    return extracted(x, y, width, height, min_width=min_width, min_height=min_height)
-
-
-def _agentbay_desktop_coordinate_note(
-    screen_note: str,
-    image_width: int | None = None,
-    image_height: int | None = None,
-    crop: tuple[int, int, int, int] | None = None,
-) -> str:
-    from app.services.agent_tool_exec.agentbay_screen import _agentbay_desktop_coordinate_note as extracted
-
-    return extracted(screen_note, image_width, image_height, crop)
-
-
-async def _agentbay_computer_screenshot(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_screen import _agentbay_computer_screenshot as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_computer_save_screenshot(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_screen import _agentbay_computer_save_screenshot as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_computer_precision_screenshot(
-    agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters
-) -> str:
-    from app.services.agent_tool_exec.agentbay_screen import _agentbay_computer_precision_screenshot as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_computer_click(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_computer import _agentbay_computer_click as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_computer_input_text(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_computer import _agentbay_computer_input_text as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_computer_press_keys(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_computer import _agentbay_computer_press_keys as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_computer_scroll(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_computer import _agentbay_computer_scroll as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_computer_move_mouse(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_computer import _agentbay_computer_move_mouse as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_computer_drag_mouse(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_computer import _agentbay_computer_drag_mouse as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_computer_get_screen_size(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_computer import _agentbay_computer_get_screen_size as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-def _agentbay_normalize_text(value: object) -> str:
-    from app.services.agent_tool_exec.agentbay_apps import _agentbay_normalize_text as extracted
-
-    return extracted(value)
-
-
-def _agentbay_app_field(app: JsonObject, *keys: str) -> str:
-    from app.services.agent_tool_exec.agentbay_apps import _agentbay_app_field as extracted
-
-    return extracted(app, *keys)
-
-
-def _agentbay_format_apps(apps: list[ToolArgumentValue], limit: int = 40) -> str:
-    from app.services.agent_tool_exec.agentbay_apps import _agentbay_format_apps as extracted, _apps_from_response
-
-    return extracted(_apps_from_response(apps), limit)
-
-
-def _agentbay_find_installed_app_match(query: str, apps: list[ToolArgumentValue]) -> tuple[JsonObject | None, float]:
-    from app.services.agent_tool_exec.agentbay_apps import (
-        _agentbay_find_installed_app_match as extracted,
-        _apps_from_response,
-    )
-
-    return extracted(query, _apps_from_response(apps))
-
-
-def _agentbay_uncertain_start_error(error_message: str) -> bool:
-    from app.services.agent_tool_exec.agentbay_apps import _agentbay_uncertain_start_error as extracted
-
-    return extracted(error_message)
-
-
-async def _agentbay_visible_apps_note(client: AgentBayClient) -> str:
-    from app.services.agent_tool_exec.agentbay_apps import _agentbay_visible_apps_note as extracted
-
-    return await extracted(client)
-
-
-async def _agentbay_computer_start_app(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_apps import _agentbay_computer_start_app as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_computer_get_installed_apps(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_apps import _agentbay_computer_get_installed_apps as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_computer_list_visible_apps(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_apps import _agentbay_computer_list_visible_apps as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_computer_get_cursor_position(
-    agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters
-) -> str:
-    from app.services.agent_tool_exec.agentbay_windows import _agentbay_computer_get_cursor_position as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_computer_get_active_window(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_windows import _agentbay_computer_get_active_window as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_computer_list_windows(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_windows import _agentbay_computer_list_windows as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_computer_activate_window(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_windows import _agentbay_computer_activate_window as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_computer_close_window(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_windows import _agentbay_computer_close_window as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_computer_dismiss_dialog(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_windows import _agentbay_computer_dismiss_dialog as extracted
-
-    return await extracted(agent_id, ws, arguments)
-
-
-async def _agentbay_file_transfer(agent_id: uuid.UUID | None, ws: Path, arguments: ToolParameters) -> str:
-    from app.services.agent_tool_exec.agentbay_files import _agentbay_file_transfer as extracted
-
-    return await extracted(agent_id, ws, arguments)
 
 
 # ─── OKR Tools ───────────────────────────────────────────────────────────────

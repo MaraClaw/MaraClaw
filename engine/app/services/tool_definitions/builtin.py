@@ -2,7 +2,6 @@
 
 from app.services.llm.finish import FINISH_TOOL_SEED
 from app.services.tool_definition_types import BuiltinToolDefinition
-from app.services.tool_definitions.agentbay import AGENTBAY_TOOLS
 from app.services.tool_definitions.aware import AWARE_TOOLS
 from app.services.tool_definitions.code import CODE_TOOLS
 from app.services.tool_definitions.communication import COMMUNICATION_TOOLS
@@ -37,7 +36,6 @@ BUILTIN_TOOLS: list[BuiltinToolDefinition] = [
     *PAGES_TOOLS,
     *SKILL_TOOLS,
     *OKR_STRAY_TOOLS,
-    *AGENTBAY_TOOLS,
     *OKR_BUILTIN_TOOLS,
     *DEPLOY_BUILTIN_TOOLS,
 ]
