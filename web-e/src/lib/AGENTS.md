@@ -17,7 +17,7 @@ Engine HTTP/WS/storage layer. Pages never `fetch()`. New domain → new `*-api.t
 | `workspace-prefetch.ts` | `prefetchAgentChat`: on a cold `/app/agents/:id/chat` link, AppShell starts the agent layout and chat chunks and the gates' reads (`myTenantOptions`, `admissionAccessOptions`, `onboardingStatusOptions`, `agentExistenceOptions`, `agentOptions`) in one call, on the owner's client, fenced by `scope.run`, through `queryClient.query(...).catch(noop)`. The gates still decide from their own queries. Never add the OpenClaw update check (its gate needs a fetch after mount), the session POST, history or the socket ticket. |
 | `backoff.ts` | `jitteredBackoff`: half to all of a capped exponential delay; shared by the chat socket's reconnect and polling. |
 | `poll-policy.ts` | `nextPollDelay`: the healthy cadence, then a jittered doubling backoff per consecutive failure, at least the server's `Retry-After`, never above `POLL_CEILING_MS` (60 s); `false` while the document is hidden. `queryPollInterval` adapts it to TanStack's `refetchInterval` (failure streak counted from `errorUpdateCount`, because `retry: false` keeps TanStack's own count at 1; `Retry-After` from the last `ApiError`). Visibility and randomness are injectable. |
-| `poll-loop.ts` | `startPollLoop`: the same policy for timer loops outside TanStack (Take Control screenshots, the busy-turn chat history refresh, the 2 s personal WhatsApp status and channel link code reads, where a failed read still ends the poll until the member refreshes). One request at a time, failures back off, idle while hidden, resumes at once when visible; a rejecting tick is a failed request. A hung `apiRequest` ends at its deadline, so the loop is never stuck running. |
+| `poll-loop.ts` | `startPollLoop`: the same policy for timer loops outside TanStack (the busy-turn chat history refresh, the 2 s personal WhatsApp status and channel link code reads, where a failed read still ends the poll until the member refreshes). One request at a time, failures back off, idle while hidden, resumes at once when visible; a rejecting tick is a failed request. A hung `apiRequest` ends at its deadline, so the loop is never stuck running. |
 | `engine-contracts.generated.ts` | Generated from `../engine/contracts/api-contract.json` by `npm run contracts:generate` (`contracts:check` in CI). Never hand-edit; adapters in `types/*` and `*-api.ts` import from it. |
 | `auth-api.ts` | `/api/member/auth/*` for member login/register/SSO/current user; shared `/api/auth/*` for password/tickets/tenant selection and `/api/tenants/*` for join/switch/transfer. `joinDefaultOrg` and `transferOrg` live here; `lookupOrgByEmail` / `joinSuggestedOrg` are unused by pages. Public calls pass `token: null`. Not in the entry chunk: `AuthProvider` imports it on demand (`retryingImport`) for the stored-session check and login, so zod and the generated schemas download with it; the entry's session store, controller and provider use only the zod-free `types/auth-guards.ts`. |
 | `invitations-api.ts` | `previewInvitation` (`POST /api/tenants/invitations/preview`, destination tenant only) and `joinInvitation` (`POST /api/tenants/join`); owner-fenced, the preview also signal-fenced. |
@@ -35,7 +35,7 @@ Engine HTTP/WS/storage layer. Pages never `fetch()`. New domain → new `*-api.t
 | `auth-highlights.ts` | AuthShell copy for forgot/reset/verify/sso. Login/register inline their own. |
 | `workspace-api.ts` | Facade plus leftovers. Defines session create/rename/delete, files, skills, tools, relationships, approvals, metrics and revisions. Re-exports `agents-api.ts` (agents, permissions), `agent-work-api.ts` (tasks, focus, triggers), `onboarding-api.ts` (incl. `ONBOARDING_SKIP_KEY`), `channels-api.ts` (`CHANNEL_FIELDS`/`CHANNELS`) and `schedules-api.ts`; notifications live in `notifications-api.ts`. `mintFileDownloadTicket` uses Bearer-authenticated POST; `fileTicketUrl` builds a relative, same-origin redemption URL (does **not** use `apiUrl`). |
 | `notifications-api.ts` | Zod-parsed notification pages and unread counts; single, all and selected read/unread/archive/restore requests under `/api/notifications`. Defines `unreadNotificationCount`. |
-| `chat-sessions-api.ts`, `chat-sessions-query.ts` | Generated-schema parsing of `GET /api/agents/:id/sessions/page` (`scope`, `limit` 50, opaque `cursor`; the caller's own conversation leads the first page only; writability comes from `SessionOut.writable`) and the single-session lookup `GET /api/agents/:id/sessions/:sessionId`. Keys: chat `['sessions', agentId, scope]` (infinite; `all` is requested only for role `org_admin`, else `mine`), Take Control `['sessions', agentId, 'control', 'mine']` (first page only), URL-opened lookup `['sessions', agentId, 'item', sessionId]`; `distinctSessions` drops ids a later page repeats. |
+| `chat-sessions-api.ts`, `chat-sessions-query.ts` | Generated-schema parsing of `GET /api/agents/:id/sessions/page` (`scope`, `limit` 50, opaque `cursor`; the caller's own conversation leads the first page only; writability comes from `SessionOut.writable`) and the single-session lookup `GET /api/agents/:id/sessions/:sessionId`. Keys: chat `['sessions', agentId, scope]` (infinite; `all` is requested only for role `org_admin`, else `mine`), URL-opened lookup `['sessions', agentId, 'item', sessionId]`; `distinctSessions` drops ids a later page repeats. |
 | `chat-history-api.ts`, `chat-history-query.ts` | Zod-parsed `GET /api/agents/:id/sessions/:id/messages/page` (50 rows, cursor; `has_more` must match `next_cursor`). Latest polls send the held revision and message boundary for unchanged, bounded delta, or reset replies. Deltas retain the earlier-page cursor; resets replace the retained range. Earlier pages are cached per revision/cursor and prepended; a cursor that fails to advance throws `ChatHistoryCursorError`. Retention past 500 rows checkpoints the latest page; a range still over budget afterwards is not re-checkpointed until a commit changes it (identity-keyed `WeakSet`), and failed or stale pages settle nothing. Merge rules: `chat/history.ts`. `workspace-api.listSessionMessages` (`limit=200`, no cursor) is unused. |
 | `activity-api.ts` | Manager activity pages from `/api/agents/:id/activity/page` (limit 1-200, cursor, `action_type`, `no-store`). |
 | `agent-lifecycle-api.ts`, `agent-lifecycle-policy.ts`, `agent-setup-api.ts`, `agent-deletion-api.ts` | Lifecycle status and optional-MCP retry, setup status/retry, expiry and deletion-request policy, and `/api/agent-deletion-requests`. |
@@ -50,7 +50,7 @@ Engine HTTP/WS/storage layer. Pages never `fetch()`. New domain → new `*-api.t
 | `agent-section-visibility.ts` | `visibleAgentTabs` (company-hidden sections plus the manage-only Activity rule) and `hiddenSectionRedirect` (first visible tab path when the URL is inside a hidden section, else null) for `agent-layout.tsx`. |
 | `trigger-executions-api.ts` | Owner/signal-fenced, Zod-parsed cursor pages from `/api/agents/:agentId/triggers/:triggerId/executions`. |
 | `trigger-executions-query.ts` | Trigger execution visibility checks and session-scoped infinite-query options. |
-| `control-api.ts` | Take Control, `/credentials`, `/gogcli`, `/api/pages` (published `/p/{id}`) |
+| `gogcli-api.ts`, `pages-api.ts` | Agent Google sign-in (`/gogcli`) and workspace HTML publishing (`/api/pages`, public `/p/{id}`), respectively. |
 | `clawbook-api.ts` | `/api/clawbook/*`; Zod-parsed keyset pages for posts and comments (`/posts/page`, `/posts/:id/comments/page`), opaque cursors. |
 | `clawbook-query.ts` | Clawbook post/comment infinite-query options, id dedupe, and the publish mutation that truncates the feed to page one before refetching it. |
 | `okr-api.ts` | `/api/okr/*` |
@@ -69,13 +69,13 @@ Engine HTTP/WS/storage layer. Pages never `fetch()`. New domain → new `*-api.t
 
 - Join, transfer, admission or tenant switch: `invitations-api.ts`, `company-transfers-api.ts`, `company-admissions-api.ts`, `auth-api.ts`, then `types/*`.
 - Agent files, sessions, skills, tools or channels: the `workspace-api.ts` facade, or the concrete `agents-api.ts` / `agent-work-api.ts` / `channels-api.ts` it re-exports.
-- Take Control, vault, published pages: `control-api.ts`. Clawbook, OKR, directory: their own `*-api.ts`.
+- Google sign-in and published pages: `gogcli-api.ts` and `pages-api.ts`. Clawbook, OKR and directory use their own clients.
 - Chat socket: `chat/ws-client.ts`. Chat history, skill mentions, transcripts: `chat-history-*.ts` and the `chat/` guide.
 
 ## CONVENTIONS
 
 - Engine I/O only through this dir. `apiRequest` / `apiFormRequest` — never page-level `fetch()`.
-- New tenant/domain → new `*-api.ts`. Do **not** grow `workspace-api.ts`. Control/vault/pages already split even though agent-scoped.
+- New tenant/domain → new `*-api.ts`. Do **not** grow `workspace-api.ts`.
 - Public auth endpoints pass `token: null`.
 - Chat WS is not React Query. Single-use tickets only in the query string; bearer JWT stays in HTTP headers.
 - Files-tab previews and all native downloads mint a fresh 60-second, single-use ticket per action/mount. `fileTicketUrl` stays relative and same-origin; do not route through `apiUrl`. Session JWTs stay in headers, never URLs. Files-tab image errors may re-mint once; ignore stale results after selection changes/unmount. Chat attachment previews are the authenticated no-store metadata/bytes exception above, not ticket redemptions; never persist binary data, tickets or JWT URLs.
@@ -83,7 +83,7 @@ Engine HTTP/WS/storage layer. Pages never `fetch()`. New domain → new `*-api.t
 
 ## ANTI-PATTERNS
 
-- Adding a new domain into `workspace-api.ts` (Clawbook/OKR/control/directory/agent-departments already split).
+- Adding a new domain into `workspace-api.ts` (Clawbook/OKR/directory/agent-departments already split).
 - Using `directory-api.ts` for org department grants, or `agent-departments-api.ts` for the people directory.
 - `fetch()` in pages; wrapping chat WS in Query.
 - Using `apiUrl` for `fileTicketUrl`, caching/reusing ticket URLs, or fetching download bodies through `apiRequest` (native browser navigation follows S3 redirects).

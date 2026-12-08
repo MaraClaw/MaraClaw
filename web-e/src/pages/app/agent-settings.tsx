@@ -27,6 +27,7 @@ import { getAgentMetrics, startAgent, stopAgent, updateAgent, type AgentOut } fr
 import type { AgentLifecycle } from '@/lib/agent-lifecycle-api'
 import { canRequestAgentDeletion, lifecycleStartBlock } from '@/lib/agent-lifecycle-policy'
 import { stopAnsweredBusy } from '@/lib/agent-runtime-loss'
+import { AgentGogcli } from './agent-gogcli'
 
 export function AgentSettingsPage() {
   const { t: translate, owned, formatNumber } = useTranslation()
@@ -157,6 +158,7 @@ export function AgentSettingsPage() {
       ) : (
         <p className="text-sm text-muted-foreground">{translate("You can chat with this agent but not change its settings.")}</p>
       )}
+      {agent.access_level === 'manage' && openclaw.gate === 'open' ? <AgentGogcli key={agent.id} agent={agent} /> : null}
     </div>
   )
 }

@@ -27,10 +27,7 @@ const tabs = [
   { id: 'channels', to: 'channels', label: 'Channels', icon: 'channels' },
   { id: 'people', to: 'relationships', label: 'People', icon: 'people' },
   { id: 'access', to: 'permissions', label: 'Access', icon: 'access' },
-  { id: 'control', to: 'control', label: 'Control', icon: 'control' },
-  { id: 'vault', to: 'credentials', label: 'Vault', icon: 'vault' },
   { id: 'pages', to: 'pages', label: 'Pages', icon: 'pages' },
-  { id: 'browser', to: 'playwright', label: 'Browser', icon: 'browser' },
   { id: 'settings', to: 'settings', label: 'Settings', icon: 'settings' },
 ] as const satisfies readonly SectionRailItem[]
 

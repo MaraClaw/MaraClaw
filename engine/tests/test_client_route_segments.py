@@ -7,8 +7,8 @@ from route_dispatch import effective_routes
 from test_client_route_resolution import PLACEHOLDER, ExtractionError, client_failures, extract_calls
 
 WRAPPER = """
-function requestOwned(lease: ControlLease, action: string, body: object = {}) {
-  return apiRequest(`/api/agents/${lease.agentId}/control/${action}`, {method: 'POST', body});
+function requestLifecycle(target: AgentTarget, action: string, body: object = {}) {
+  return apiRequest(`/api/agents/${target.agentId}/${action}`, {method: 'POST', body});
 }
 """
 
@@ -16,62 +16,62 @@ function requestOwned(lease: ControlLease, action: string, body: object = {}) {
 @pytest.mark.parametrize(
     ("argument", "endpoints"),
     [
-        ("'click'", ("click",)),
-        ('"click"', ("click",)),
-        ("`click`", ("click",)),
-        ("enabled ? 'click' : `drag`", ("click", "drag")),
+        ("'start'", ("start",)),
+        ('"start"', ("start",)),
+        ("`start`", ("start",)),
+        ("enabled ? 'start' : `stop`", ("start", "stop")),
     ],
 )
 def test_resolves_finite_forwarded_segments(argument: str, endpoints: tuple[str, ...]) -> None:
-    source = WRAPPER + f"function click() {{ return requestOwned(lease, {argument}, {{x: 1}}); }}"
-    source += "function screenshot() { return requestOwned(lease, 'screenshot'); }"
+    source = WRAPPER + f"function start() {{ return requestLifecycle(target, {argument}, {{x: 1}}); }}"
+    source += "function startNewContainer() { return requestLifecycle(target, 'start-new-container'); }"
     calls = extract_calls(source, "client.ts")
     assert [(call.method, call.path, call.file, call.line, call.function) for call in calls] == [
-        ("POST", f"/api/agents/{PLACEHOLDER}/control/{endpoint}", "client.ts", 3, "requestOwned")
-        for endpoint in (*endpoints, "screenshot")
+        ("POST", f"/api/agents/{PLACEHOLDER}/{endpoint}", "client.ts", 3, "requestLifecycle")
+        for endpoint in (*endpoints, "start-new-container")
     ]
 
 
-def test_resolves_real_control_owner_requests() -> None:
+def test_resolves_google_workspace_client_requests() -> None:
     root = Path(__file__).resolve().parents[2]
-    file = "web-e/src/lib/control-api.ts"
-    calls = [call for call in extract_calls((root / file).read_text(), file) if call.function == "ownerRequest"]
+    file = "web-e/src/lib/gogcli-api.ts"
+    calls = extract_calls((root / file).read_text(), file)
+    prefix = f"/api/agents/{PLACEHOLDER}/gogcli"
     assert [(call.method, call.path) for call in calls] == [
-        ("POST", f"/api/agents/{PLACEHOLDER}/control/{endpoint}")
-        for endpoint in ("unlock", "screenshot", "current-url", "click", "type", "press_keys", "drag")
+        ("POST", f"{prefix}/keyring-secret"),
+        ("POST", f"{prefix}/auth/start"),
+        ("GET", f"{prefix}/auth/status"),
     ]
     assert client_failures(calls, effective_routes(app), redirect_slashes=app.router.redirect_slashes) == []
 
 
 def test_reports_unknown_concrete_forwarded_endpoint() -> None:
-    source = WRAPPER + "requestOwned(lease, 'click'); requestOwned(lease, 'not-a-control-endpoint');"
+    source = WRAPPER + "requestLifecycle(target, 'start'); requestLifecycle(target, 'unsupported-action');"
     failures = client_failures(
         extract_calls(source, "client.ts"), effective_routes(app), redirect_slashes=app.router.redirect_slashes
     )
-    assert failures == [
-        f"POST /api/agents/{PLACEHOLDER}/control/not-a-control-endpoint (client.ts:3): no route matches"
-    ]
+    assert failures == [f"POST /api/agents/{PLACEHOLDER}/unsupported-action (client.ts:3): no route matches"]
 
 
 @pytest.mark.parametrize(
     "extra",
     [
         "",
-        "requestOwned(lease, action);",
-        "requestOwned(lease, `click-${dynamic}`);",
-        "requestOwned(lease);",
-        "requestOwned(...args, 'click');",
-        "requestOwned(lease, enabled ? 'click' : dynamic);",
-        "requestOwned(lease, 'click'); requestOwned(lease, dynamic);",
-        "const alias = requestOwned; alias(lease, 'click');",
-        "requestOwned.call(null, lease, 'click');",
-        "requestOwned(lease, '../click');",
-        "requestOwned(lease, 'click?query=1');",
-        r"requestOwned(lease, '\x63lick');",
-        r"requestOwned(lease, '\u0063lick');",
-        "requestOwned = other; requestOwned(lease, 'click');",
-        "function shadow(requestOwned) { requestOwned(lease, 'click'); }",
-        "`${requestOwned(lease, 'click')}`;",
+        "requestLifecycle(target, action);",
+        "requestLifecycle(target, `start-${dynamic}`);",
+        "requestLifecycle(lease);",
+        "requestLifecycle(...args, 'start');",
+        "requestLifecycle(target, enabled ? 'start' : dynamic);",
+        "requestLifecycle(target, 'start'); requestLifecycle(target, dynamic);",
+        "const alias = requestLifecycle; alias(target, 'start');",
+        "requestLifecycle.call(null, lease, 'start');",
+        "requestLifecycle(target, '../start');",
+        "requestLifecycle(target, 'start?query=1');",
+        r"requestLifecycle(target, '\x73tart');",
+        r"requestLifecycle(target, '\u0073tart');",
+        "requestLifecycle = other; requestLifecycle(target, 'start');",
+        "function shadow(requestLifecycle) { requestLifecycle(target, 'start'); }",
+        "`${requestLifecycle(target, 'start')}`;",
     ],
 )
 def test_rejects_unresolved_forwarded_segments(extra: str) -> None:
@@ -96,7 +96,7 @@ def test_rejects_unresolved_forwarded_segments(extra: str) -> None:
 )
 def test_rejects_mutated_or_shadowed_segment_parameter(change: str) -> None:
     source = WRAPPER.replace("  return apiRequest", f"  {change}\n  return apiRequest")
-    source += "requestOwned(lease, 'click');"
+    source += "requestLifecycle(target, 'start');"
     with pytest.raises(ExtractionError, match="route segment"):
         extract_calls(source)
 
@@ -104,13 +104,14 @@ def test_rejects_mutated_or_shadowed_segment_parameter(change: str) -> None:
 @pytest.mark.parametrize(
     "source",
     [
-        "export " + WRAPPER.lstrip() + "requestOwned(lease, 'click');",
-        WRAPPER.replace("action: string", "action: string = 'click'") + "requestOwned(lease);",
-        WRAPPER.replace("body: object = {}", "body = (action = 'not-mounted')") + "requestOwned(lease, 'click');",
-        WRAPPER.replace("body: object = {}", "body = `${action = 'not-mounted'}`") + "requestOwned(lease, 'click');",
-        WRAPPER.replace("action: string", "{action}: Options") + "requestOwned(lease, {action: 'click'});",
-        "function load(action: string) { return apiRequest(`/api/agents/${agentId}/control/${action}`); }",
-        "apiRequest(`/api/agents/${agentId}/control/${operation}`);",
+        "export " + WRAPPER.lstrip() + "requestLifecycle(target, 'start');",
+        WRAPPER.replace("action: string", "action: string = 'start'") + "requestLifecycle(lease);",
+        WRAPPER.replace("body: object = {}", "body = (action = 'not-mounted')") + "requestLifecycle(target, 'start');",
+        WRAPPER.replace("body: object = {}", "body = `${action = 'not-mounted'}`")
+        + "requestLifecycle(target, 'start');",
+        WRAPPER.replace("action: string", "{action}: Options") + "requestLifecycle(target, {action: 'start'});",
+        "function load(action: string) { return apiRequest(`/api/agents/${agentId}/${action}`); }",
+        "apiRequest(`/api/agents/${agentId}/${operation}`);",
     ],
 )
 def test_rejects_open_ended_segment_bindings(source: str) -> None:
@@ -118,22 +119,22 @@ def test_rejects_open_ended_segment_bindings(source: str) -> None:
         extract_calls(source)
 
 
-@pytest.mark.parametrize("expression", ["'click'", "`click`", "enabled ? 'click' : 'screenshot'"])
+@pytest.mark.parametrize("expression", ["'start'", "`start`", "enabled ? 'start' : 'start-new-container'"])
 def test_resolves_finite_inline_segment_literals(expression: str) -> None:
-    source = f"apiRequest(`/api/agents/${{agentId}}/control/${{{expression}}}`, {{method: 'POST'}});"
+    source = f"apiRequest(`/api/agents/${{agentId}}/${{{expression}}}`, {{method: 'POST'}});"
     calls = extract_calls(source)
-    endpoints = ("click", "screenshot") if expression.startswith("enabled") else ("click",)
+    endpoints = ("start", "start-new-container") if expression.startswith("enabled") else ("start",)
     assert [(call.method, call.path) for call in calls] == [
-        ("POST", f"/api/agents/{PLACEHOLDER}/control/{endpoint}") for endpoint in endpoints
+        ("POST", f"/api/agents/{PLACEHOLDER}/{endpoint}") for endpoint in endpoints
     ]
 
 
 def test_resolves_forwarded_first_parameter() -> None:
     source = """
     function dispatch(action: string, agentId: string) {
-      return apiRequest(`/api/agents/${agentId}/control/${action}`, {method: 'POST'});
+      return apiRequest(`/api/agents/${agentId}/${action}`, {method: 'POST'});
     }
-    dispatch('click', agentId);
+    dispatch('start', agentId);
     """
     calls = extract_calls(source)
-    assert [(call.method, call.path) for call in calls] == [("POST", f"/api/agents/{PLACEHOLDER}/control/click")]
+    assert [(call.method, call.path) for call in calls] == [("POST", f"/api/agents/{PLACEHOLDER}/start")]

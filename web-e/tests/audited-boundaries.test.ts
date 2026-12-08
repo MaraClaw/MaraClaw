@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { ZodError } from 'zod'
 import { fetchCurrentUser, loginRequest } from '../src/lib/auth-api.ts'
-import { controlScreenshot } from '../src/lib/control-api.ts'
 import { getOkrSettings, listObjectives } from '../src/lib/okr-api.ts'
 
 const id = '11111111-1111-4111-8111-111111111111'
@@ -55,35 +54,6 @@ test('login parses the nested user role before a session can be installed', asyn
   // When / Then
   await assert.rejects(loginRequest({ login_identifier: 'member@example.test', password: 'password' }), ZodError)
 })
-
-test('control screenshots reject an unknown action result status', async (t) => {
-  // Given
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ status: 'unknown-contract-value', screenshot: null }))
-  // When / Then
-  await assert.rejects(controlScreenshot({ agentId: id, sessionId: id, ownerToken: 'lease-owner' }), ZodError)
-})
-
-test('control screenshots require an action result status', async (t) => {
-  // Given
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ screenshot: null }))
-  // When / Then
-  await assert.rejects(controlScreenshot({ agentId: id, sessionId: id, ownerToken: 'lease-owner' }), ZodError)
-})
-
-for (const screenSize of [null, {}, { width: 1280 }, { height: 720 }]) {
-  test(`control screenshots accept nullable or partial screen dimensions ${JSON.stringify(screenSize)} with their lease`, async (t) => {
-    // Given
-    const response = { status: 'ok', screenshot: null, screen_size: screenSize }
-    const fetch = t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, _init?: RequestInit) => Response.json(response))
-    // When
-    const result = await controlScreenshot({ agentId: id, sessionId: id, ownerToken: 'lease-owner' })
-    // Then
-    assert.deepEqual(result, response)
-    const [url, init] = fetch.mock.calls[0]?.arguments ?? []
-    assert.equal(url, `/api/agents/${id}/control/screenshot`)
-    assert.deepEqual(JSON.parse(String(init?.body)), { session_id: id, owner_token: 'lease-owner' })
-  })
-}
 
 test('OKR settings reject an unsupported period frequency', async (t) => {
   // Given
