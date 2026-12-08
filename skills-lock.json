@@ -99,8 +99,8 @@
       "sourceType": "github"
     },
     "pywhales-docker-container": {
-      "commit": "c7678fa7597e63c7fb638785f46b4bf8da97c410",
-      "computedHash": "0c388f94c6c6b26e1ee725494d65eea701331b2a4d6e802aa2ee21ee9e62bec9",
+      "commit": "4ce593ecd50db52a669b083ba1db3b6c864c4ca7",
+      "computedHash": "72dfce1d22de1813a6729390749c0a4f58b2a4743fe9328c7f8b2ef97dd7bfec",
       "skillPath": "skills/pywhales-docker-container/SKILL.md",
       "source": "MaraClaw/PyWhales",
       "sourceType": "github"
