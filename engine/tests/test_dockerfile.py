@@ -12,7 +12,7 @@ from app.core.domain.documents import DocumentType
 from app.services.document_parser.docling_adapter import ParseOptions, _format_option, _ocr_options
 
 DOCKERFILE: Final = Path(__file__).resolve().parents[1] / "Dockerfile"
-PRODUCTION_STAGE: Final = "FROM python:3.15.2-slim-trixie AS production"
+PRODUCTION_STAGE: Final = "FROM python:3.15.3-slim-trixie AS production"
 MODELS_STAGE: Final = "FROM deps AS models"
 MODEL_WEIGHTS: Final = "/opt/docling-models"
 FETCH_SCRIPT: Final = "/tmp/fetch_docling_models.py"
