@@ -26,7 +26,7 @@ from app.db.connection import DbConnection
 from app.records.agent import AgentRecord
 from app.records.task import TaskClaim
 from app.services import task_goal_supervisor as supervisor, task_lease
-from app.services.openclaw_gateway_rpc import GoalPauseOutcome
+from app.services.openclaw_gateway_rpc import GoalPauseOutcome, GoalPauseResult
 from app.services.openclaw_transcript import GoalStatus, SessionGoal
 from progress_fakes import FakeClock
 
@@ -115,7 +115,12 @@ class Fakes:
 @pytest.fixture
 def fakes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Fakes:
     """The fakes of a pass: the goal reader, the monotonic clock, the pause and the activity log."""
-    made = Fakes(Guest(), FakeClock(), AsyncMock(return_value=GoalPauseOutcome("paused", "paused", None)), AsyncMock())
+    made = Fakes(
+        Guest(),
+        FakeClock(),
+        AsyncMock(return_value=GoalPauseOutcome(GoalPauseResult.PAUSED, "paused", None)),
+        AsyncMock(),
+    )
     settings = SimpleNamespace(
         TASK_RUN_BUDGET_SECONDS=BUDGET, TASK_GOAL_START_DEADLINE_SECONDS=START, TASK_GOAL_STALL_SECONDS=STALL
     )

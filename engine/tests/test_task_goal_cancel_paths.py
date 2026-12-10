@@ -19,10 +19,13 @@ from app.core.domain.agents import PermissionAccessLevel
 from app.core.domain.tasks import TaskStatus
 from app.core.security import get_current_user
 from app.records.agent import AgentRecord
+from app.records.gateway_message import GatewayMessageRecord
 from app.records.task import TaskRecord
 from app.records.user import UserRecord
 from app.services import task_goal_supervisor as supervisor
-from app.services.openclaw_gateway_rpc import GoalPauseOutcome
+from app.services.openclaw_gateway_rpc import GoalPauseOutcome, GoalPauseResult
+from app.services.openclaw_turns import task_goal_conversation_id
+from loop_clock_fixtures import freeze_loop_clock
 
 
 def running(status: TaskStatus = TaskStatus.DOING) -> TaskRecord:
@@ -109,12 +112,31 @@ async def test_patch_that_does_not_change_the_status_never_stops_a_goal(
     stop.assert_not_awaited()
 
 
-async def test_a_pause_that_failed_still_lets_the_patch_succeed_and_is_logged(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def messages(monkeypatch: pytest.MonkeyPatch) -> tuple[AsyncMock, AsyncMock]:
+    """The lookup of the attempt's start message (none by default) and the cancel of a still queued one."""
+    latest, cancel = AsyncMock(return_value=None), AsyncMock(return_value=True)
+    monkeypatch.setattr(supervisor.gateway_message_dao, "latest_for_conversation", latest)
+    monkeypatch.setattr(supervisor.gateway_message_dao, "cancel_pending", cancel)
+    return latest, cancel
+
+
+def start_message(task: TaskRecord, status: str) -> GatewayMessageRecord:
+    assert task.claim_token is not None
+    conversation = task_goal_conversation_id(task.id, task.claim_token)
+    return GatewayMessageRecord(uuid4(), task.agent_id, "objective", status, conversation_id=conversation)
+
+
+async def test_a_pause_that_failed_still_lets_the_patch_succeed_and_is_logged(
+    monkeypatch: pytest.MonkeyPatch, messages: tuple[AsyncMock, AsyncMock]
+) -> None:
     task, writes = running(), Writes()
     log = AsyncMock()
     monkeypatch.setattr(supervisor.agent_dao, "get", AsyncMock(return_value=AgentRecord(task.agent_id, "A", uuid4())))
     monkeypatch.setattr(
-        supervisor, "pause_task_goal", AsyncMock(return_value=GoalPauseOutcome("failed", None, "guest_unavailable"))
+        supervisor,
+        "pause_task_goal",
+        AsyncMock(return_value=GoalPauseOutcome(GoalPauseResult.FAILED, None, "guest_unavailable")),
     )
     monkeypatch.setattr(supervisor.task_log_dao, "create", log)
     update = writes.write("update", task)
@@ -186,9 +208,9 @@ async def test_delete_pauses_the_goal_without_a_log_row_before_the_row_is_delete
 
 
 @pytest.fixture
-def pause(monkeypatch: pytest.MonkeyPatch) -> tuple[AsyncMock, AsyncMock]:
-    """The pause the supervisor makes and the log row it writes when it cannot."""
-    paused, log = AsyncMock(return_value=GoalPauseOutcome("paused", "paused", None)), AsyncMock()
+def pause(monkeypatch: pytest.MonkeyPatch, messages: tuple[AsyncMock, AsyncMock]) -> tuple[AsyncMock, AsyncMock]:
+    """The pause the supervisor makes and the log row it writes when it cannot, with no start message queued."""
+    paused, log = AsyncMock(return_value=GoalPauseOutcome(GoalPauseResult.PAUSED, "paused", None)), AsyncMock()
     monkeypatch.setattr(
         supervisor.agent_dao, "get", AsyncMock(side_effect=lambda agent_id: AgentRecord(agent_id, "A", uuid4()))
     )
@@ -233,7 +255,7 @@ async def test_a_doing_task_without_a_claim_has_no_goal_to_stop(pause) -> None:
 @pytest.mark.parametrize("keep_log", [True, False])
 async def test_a_refused_pause_logs_one_row_unless_the_task_is_being_deleted(pause, keep_log: bool) -> None:
     paused, log = pause
-    paused.return_value = GoalPauseOutcome("failed", None, "guest_busy")
+    paused.return_value = GoalPauseOutcome(GoalPauseResult.FAILED, None, "guest_busy")
 
     await supervisor.stop_task_goal(running(), "note", log_failure=keep_log)
 
@@ -260,7 +282,7 @@ async def test_a_lookup_that_fails_is_a_failed_pause_and_never_propagates(monkey
 
 async def test_a_log_row_that_cannot_be_written_never_fails_the_caller(pause) -> None:
     paused, log = pause
-    paused.return_value = GoalPauseOutcome("failed", None, "guest_busy")
+    paused.return_value = GoalPauseOutcome(GoalPauseResult.FAILED, None, "guest_busy")
     log.side_effect = RuntimeError("database gone")
 
     await supervisor.stop_task_goal(running(), "note")
@@ -286,3 +308,122 @@ async def test_a_pause_that_outlasts_the_deadline_is_given_up_with_a_log_row(
 
     assert entered.is_set()
     log.assert_awaited_once()
+
+
+async def test_a_start_still_queued_is_cancelled_so_no_pause_is_attempted_and_nothing_is_logged(
+    pause, messages: tuple[AsyncMock, AsyncMock]
+) -> None:
+    paused, log = pause
+    latest, cancel = messages
+    task = running()
+    queued = start_message(task, "pending")
+    latest.return_value = queued
+
+    await supervisor.stop_task_goal(task, "note")
+
+    assert task.claim_token is not None
+    latest.assert_awaited_once_with(task.agent_id, task_goal_conversation_id(task.id, task.claim_token))
+    cancel.assert_awaited_once_with(queued.id, task.agent_id, result=supervisor.START_CANCELLED_RESULT)
+    paused.assert_not_awaited()
+    log.assert_not_awaited()
+
+
+async def test_a_start_the_dispatcher_claimed_meanwhile_falls_through_to_a_pause(
+    pause, messages: tuple[AsyncMock, AsyncMock]
+) -> None:
+    paused, log = pause
+    latest, cancel = messages
+    task = running()
+    latest.return_value = start_message(task, "pending")
+    cancel.return_value = False
+
+    await supervisor.stop_task_goal(task, "note")
+
+    cancel.assert_awaited_once()
+    paused.assert_awaited_once()
+    log.assert_not_awaited()
+
+
+async def test_no_goal_while_the_start_is_delivered_asks_again_until_the_goal_shows(
+    monkeypatch: pytest.MonkeyPatch, pause, messages: tuple[AsyncMock, AsyncMock]
+) -> None:
+    paused, log = pause
+    latest, cancel = messages
+    task = running()
+    latest.return_value = start_message(task, "delivered")
+    nothing = GoalPauseOutcome(GoalPauseResult.NO_GOAL, None, None)
+    paused.side_effect = [nothing, nothing, GoalPauseOutcome(GoalPauseResult.PAUSED, "paused", None)]
+    naps: list[float] = []
+
+    async def nap(seconds: float) -> None:
+        naps.append(seconds)
+
+    monkeypatch.setattr(supervisor.anyio, "sleep", nap)
+
+    await supervisor.stop_task_goal(task, "note")
+
+    assert paused.await_count == 3
+    assert naps == [supervisor.START_RETRY_SECONDS] * 2
+    cancel.assert_not_awaited()
+    log.assert_not_awaited()
+
+
+@pytest.mark.parametrize("finished", ["completed", None])
+async def test_no_goal_with_no_start_in_flight_returns_quietly(
+    monkeypatch: pytest.MonkeyPatch, pause, messages: tuple[AsyncMock, AsyncMock], finished: str | None
+) -> None:
+    paused, log = pause
+    latest, _cancel = messages
+    task = running()
+    latest.return_value = None if finished is None else start_message(task, finished)
+    paused.return_value = GoalPauseOutcome(GoalPauseResult.NO_GOAL, None, None)
+    nap = AsyncMock()
+    monkeypatch.setattr(supervisor.anyio, "sleep", nap)
+
+    await supervisor.stop_task_goal(task, "note")
+
+    paused.assert_awaited_once()
+    nap.assert_not_awaited()
+    log.assert_not_awaited()
+
+
+@pytest.mark.parametrize("keep_log", [True, False])
+async def test_a_deadline_while_the_start_is_in_flight_logs_that_row_only_when_asked_to(
+    monkeypatch: pytest.MonkeyPatch, pause, messages: tuple[AsyncMock, AsyncMock], keep_log: bool
+) -> None:
+    paused, log = pause
+    latest, _cancel = messages
+    task = running()
+    latest.return_value = start_message(task, "delivered")
+    paused.return_value = GoalPauseOutcome(GoalPauseResult.NO_GOAL, None, None)
+    clock = freeze_loop_clock(monkeypatch)
+    naps: list[float] = []
+
+    async def nap(seconds: float) -> None:
+        naps.append(seconds)
+        assert len(naps) < 100, "the stop deadline never fired"
+        await clock.advance(seconds)
+
+    monkeypatch.setattr(supervisor.anyio, "sleep", nap)
+
+    await supervisor.stop_task_goal(task, "note", log_failure=keep_log)
+
+    assert sum(naps) >= supervisor.STOP_DEADLINE_SECONDS
+    if keep_log:
+        log.assert_awaited_once_with(obj_in={"task_id": task.id, "content": supervisor.STOP_IN_FLIGHT_LOG})
+    else:
+        log.assert_not_awaited()
+
+
+@pytest.mark.parametrize("keep_log", [True, False])
+async def test_a_start_lookup_that_fails_never_propagates_and_logs_unless_deleting(
+    pause, messages: tuple[AsyncMock, AsyncMock], keep_log: bool
+) -> None:
+    paused, log = pause
+    latest, _cancel = messages
+    latest.side_effect = RuntimeError("pool gone")
+
+    await supervisor.stop_task_goal(running(), "note", log_failure=keep_log)
+
+    paused.assert_not_awaited()
+    assert log.await_count == (1 if keep_log else 0)

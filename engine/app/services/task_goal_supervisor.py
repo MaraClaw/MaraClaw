@@ -11,9 +11,10 @@ The note a goal carries is text the guest wrote: it is cut, stored in the task l
 """
 
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
-from typing import Final, final
+from typing import Final, assert_never, final
 from uuid import UUID
 
 import anyio
@@ -29,7 +30,7 @@ from app.records.agent import AgentRecord
 from app.records.task import LiveTaskClaim, TaskClaim, TaskRecord
 from app.runtime.tasks import loop_progress
 from app.services.activity_logger import log_activity
-from app.services.openclaw_gateway_rpc import GoalPauseOutcome, pause_task_goal
+from app.services.openclaw_gateway_rpc import GoalPauseOutcome, GoalPauseResult, pause_task_goal
 from app.services.openclaw_transcript import GoalStatus, SessionGoal, SessionGoalUnreadableError, read_session_goal
 from app.services.openclaw_turns import task_goal_conversation_id, task_goal_session_key
 from app.services.task_lease import lease_seconds
@@ -46,6 +47,12 @@ STALL_PAUSE_NOTE: Final = "Paused by MaraClaw: the goal made no progress."
 CHANGED_PAUSE_NOTE: Final = "Paused by MaraClaw: the task was changed."
 DELETED_PAUSE_NOTE: Final = "Paused by MaraClaw: the task was deleted."
 STOP_UNPAUSED_LOG: Final = "⚠️ The goal could not be paused in the agent's guest ({}); it may keep running until it ends"
+STOP_IN_FLIGHT_LOG: Final = (
+    "⚠️ The goal's start was in flight and could not be stopped; it may keep running until it ends"
+)
+STOP_DEADLINE_CODE: Final = "deadline"
+# How long a stop waits before it asks again about a goal whose start the guest has taken but not yet shown.
+START_RETRY_SECONDS: Final = 2.0
 
 type GoalSignature = tuple[object, int, int]
 
@@ -102,46 +109,72 @@ async def supervise_task_goals() -> None:
         loop_progress().beat()
 
 
-async def stop_task_goal(task: TaskRecord, note: str, *, log_failure: bool = True) -> None:
-    """Pause the goal of a ``doing`` task's attempt, best effort, before its status is rewritten or its row deleted.
+@dataclass(slots=True)
+class _Stop:
+    """What one stop found out on its way, kept outside its deadline so a timeout still knows how far it got."""
 
-    A task that is not ``doing`` under a claim has no goal to stop. The pause gets ``STOP_DEADLINE_SECONDS`` and never
-    blocks or fails the caller's mutation, whatever goes wrong inside it: when it cannot be made, one task log row says so
-    (``log_failure=False`` for a delete, which takes the log with it). ``task`` must be read before the mutation, because
-    a status change revokes the claim and the goal's session is named by its token.
+    start_in_flight: bool = False
+
+
+async def stop_task_goal(task: TaskRecord, note: str, *, log_failure: bool = True) -> None:
+    """Stop the goal of a ``doing`` task's attempt, best effort, before its status is rewritten or its row deleted.
+
+    A task that is not ``doing`` under a claim has no goal to stop. A start still queued is cancelled, so no goal can
+    ever appear; otherwise the goal is paused, and while the guest has taken the start but shows no goal yet, the pause
+    is asked again every ``START_RETRY_SECONDS``. The whole stop gets ``STOP_DEADLINE_SECONDS`` and never blocks or
+    fails the caller's mutation, whatever goes wrong inside it: when a goal could not be stopped, one task log row says
+    so (``log_failure=False`` for a delete, which takes the log with it). ``task`` must be read before the mutation,
+    because a status change revokes the claim and the goal's session is named by its token.
     """
-    outcome: GoalPauseOutcome | None = GoalPauseOutcome("failed", None, "deadline")
+    stop = _Stop()
+    outcome: GoalPauseOutcome | None = GoalPauseOutcome(GoalPauseResult.FAILED, None, STOP_DEADLINE_CODE)
     with anyio.move_on_after(STOP_DEADLINE_SECONDS):
         try:
-            outcome = await _pause_goal_of(task, note)
+            outcome = await _stop_goal_of(task, note, stop)
         except Exception as error:
-            outcome = GoalPauseOutcome("failed", None, type(error).__name__)
-    if outcome is None or outcome.result != "failed" or not log_failure:
+            outcome = GoalPauseOutcome(GoalPauseResult.FAILED, None, type(error).__name__)
+    if outcome is None or outcome.result != GoalPauseResult.FAILED or not log_failure:
         return
-    logger.warning("[TaskGoal] Could not pause the goal of task {} before changing it: {}", task.id, outcome.code)
+    logger.warning("[TaskGoal] Could not stop the goal of task {} before changing it: {}", task.id, outcome.code)
+    in_flight = stop.start_in_flight and outcome.code == STOP_DEADLINE_CODE
+    content = STOP_IN_FLIGHT_LOG if in_flight else STOP_UNPAUSED_LOG.format(outcome.code or "unknown")
     try:
-        _ = await task_log_dao.create(
-            obj_in={"task_id": task.id, "content": STOP_UNPAUSED_LOG.format(outcome.code or "unknown")}
-        )
+        _ = await task_log_dao.create(obj_in={"task_id": task.id, "content": content})
     except Exception as error:
-        logger.warning("[TaskGoal] Could not log the unpaused goal of task {}: {}", task.id, type(error).__name__)
+        logger.warning("[TaskGoal] Could not log the unstopped goal of task {}: {}", task.id, type(error).__name__)
 
 
-async def _pause_goal_of(task: TaskRecord, note: str) -> GoalPauseOutcome | None:
-    """Pause the goal of the task's claim, or ``None`` when it has no claim, so no goal."""
+async def _stop_goal_of(task: TaskRecord, note: str, stop: _Stop) -> GoalPauseOutcome | None:
+    """Stop the goal of the task's claim: ``None`` when there is none to stop or its queued start was cancelled."""
     if task.status != TaskStatus.DOING or task.claim_token is None:
         return None
     agent = await agent_dao.get(task.agent_id)
     if agent is None:
-        return GoalPauseOutcome("failed", None, "agent_missing")
-    return await _pause(agent, task.id, task.claim_token, note)
+        return GoalPauseOutcome(GoalPauseResult.FAILED, None, "agent_missing")
+    conversation = task_goal_conversation_id(task.id, task.claim_token)
+    queued = await gateway_message_dao.latest_for_conversation(agent.id, conversation)
+    if (
+        queued is not None
+        and queued.status == "pending"
+        and await gateway_message_dao.cancel_pending(queued.id, agent.id, result=START_CANCELLED_RESULT)
+    ):
+        return None
+    while True:
+        outcome = await _pause(agent, task.id, task.claim_token, note)
+        if outcome.result != GoalPauseResult.NO_GOAL:
+            return outcome
+        message = await gateway_message_dao.latest_for_conversation(agent.id, conversation)
+        if message is None or message.status != "delivered":
+            return outcome
+        stop.start_in_flight = False
+        await anyio.sleep(START_RETRY_SECONDS)
 
 
 async def _pause(agent: AgentRecord, task_id: UUID, token: UUID, note: str) -> GoalPauseOutcome:
     try:
         return await pause_task_goal(agent, task_id, token, note)
     except Exception as error:
-        return GoalPauseOutcome("failed", None, type(error).__name__)
+        return GoalPauseOutcome(GoalPauseResult.FAILED, None, type(error).__name__)
 
 
 async def _supervise(live: LiveTaskClaim) -> None:
@@ -234,7 +267,11 @@ async def _release(task: TaskRecord, claim: TaskClaim, log: str) -> bool:
 
 
 async def _hold_to_ceilings(agent: AgentRecord, live: LiveTaskClaim, goal: SessionGoal) -> None:
-    """Pause an active goal that is past the run budget or has stalled, and return its task to pending."""
+    """Pause an active goal that is past the run budget or has stalled, and return its task to pending.
+
+    A pause that finds the goal no longer active settles nothing: the goal may have just completed, so the next pass
+    reads its real status and settles the task from that.
+    """
     settings = get_settings()
     task, claim = live.task, live.claim
     now = monotonic()
@@ -249,16 +286,18 @@ async def _hold_to_ceilings(agent: AgentRecord, live: LiveTaskClaim, goal: Sessi
         return
     outcome = await _pause(agent, task.id, claim.token, note)
     match outcome.result:
-        case "failed":
+        case GoalPauseResult.FAILED:
             if _memory.should_warn(task.id, f"{cause}:{outcome.code}", now):
                 logger.warning("[TaskGoal] Could not pause the goal of task {} ({}): {}", task.id, cause, outcome.code)
             return
-        case "paused":
+        case GoalPauseResult.PAUSED:
             how = "the goal was paused"
-        case "no_goal":
+        case GoalPauseResult.NO_GOAL:
             how = "the guest holds no goal for it"
-        case "not_active":
-            how = "the goal was no longer active"
+        case GoalPauseResult.NOT_ACTIVE:
+            return
+        case _:
+            assert_never(outcome.result)
     _ = await _release(task, claim, f"{why}; {how} ({_counters(goal)}) and the task returned to pending")
 
 

@@ -110,7 +110,7 @@ def world(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> World:
         clock,
         beats,
         Mock(),
-        pause=AsyncMock(return_value=GoalPauseOutcome("paused", "paused", None)),
+        pause=AsyncMock(return_value=GoalPauseOutcome(GoalPauseResult.PAUSED, "paused", None)),
         complete=AsyncMock(return_value=True),
         release=AsyncMock(return_value=True),
         activity=AsyncMock(),
@@ -276,7 +276,7 @@ async def test_a_moving_part_of_the_signature_restarts_the_stall_clock(world: Wo
 async def test_a_failed_pause_keeps_the_task_doing_warns_once_and_retries(world: World) -> None:
     world.track(elapsed=BUDGET)
     world.guest.state = goal(GoalStatus.ACTIVE)
-    world.pause.return_value = GoalPauseOutcome("failed", None, "guest_busy")
+    world.pause.return_value = GoalPauseOutcome(GoalPauseResult.FAILED, None, "guest_busy")
 
     await world.pass_()
     await world.later()
@@ -285,7 +285,7 @@ async def test_a_failed_pause_keeps_the_task_doing_warns_once_and_retries(world:
     world.release.assert_not_awaited()
     world.complete.assert_not_awaited()
     assert world.logger.warning.call_count == 1
-    world.pause.return_value = GoalPauseOutcome("paused", "paused", None)
+    world.pause.return_value = GoalPauseOutcome(GoalPauseResult.PAUSED, "paused", None)
     await world.later()
     logged(world.release)
 
@@ -300,17 +300,38 @@ async def test_a_pause_that_raises_is_a_failed_pause(world: World) -> None:
     world.release.assert_not_awaited()
 
 
-@pytest.mark.parametrize("result", ["no_goal", "not_active"])
-async def test_a_pause_that_already_took_releases_the_task(world: World, result: GoalPauseResult) -> None:
+async def test_a_pause_that_finds_no_goal_releases_the_task(world: World) -> None:
     item = world.track(elapsed=BUDGET)
     world.guest.state = goal(GoalStatus.ACTIVE)
-    world.pause.return_value = GoalPauseOutcome(result, None, None)
+    world.pause.return_value = GoalPauseOutcome(GoalPauseResult.NO_GOAL, None, None)
 
     await world.pass_()
 
     call = world.release.await_args
     assert call is not None
     assert call.args == (item.claim,)
+
+
+async def test_a_pause_that_finds_the_goal_no_longer_active_leaves_the_task_for_the_next_pass_to_settle(
+    world: World,
+) -> None:
+    item = world.track(elapsed=BUDGET)
+    world.guest.state = goal(GoalStatus.ACTIVE)
+    world.pause.return_value = GoalPauseOutcome(GoalPauseResult.NOT_ACTIVE, "complete", None)
+
+    await world.pass_()
+
+    world.release.assert_not_awaited()
+    world.complete.assert_not_awaited()
+    world.logger.warning.assert_not_called()
+    world.guest.state = goal(GoalStatus.COMPLETE, note="Finished in time")
+    await world.later()
+
+    call = world.complete.await_args
+    assert call is not None
+    assert (call.args, call.kwargs["status"]) == ((item.claim,), TaskStatus.DONE)
+    world.release.assert_not_awaited()
+    world.pause.assert_awaited_once()
 
 
 async def test_a_second_pass_does_not_pause_a_goal_whose_task_was_released(world: World) -> None:
