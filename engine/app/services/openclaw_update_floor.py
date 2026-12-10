@@ -21,10 +21,11 @@ refuses:
   schema the image itself runs, which `openclaw_update_preflight.schema_targets` reads from the image. It is the floor
   that works when the stamp does not.
 
-A file that is missing, unreadable, unstamped or at version 0 gives no evidence, and the gateway's own exit 78 and exit 1
-and the cutover preflight are the backstop there.
+A file that is missing, unreadable, unstamped, stamped with a version the gateway cannot parse or at version 0 gives no
+evidence, and the gateway's own exit 78 and exit 1 and the cutover preflight are the backstop there.
 """
 
+import re
 import sqlite3
 from collections.abc import Generator
 from contextlib import closing, contextmanager
@@ -47,6 +48,16 @@ STATE_DB: Final = "state/openclaw.sqlite"
 CONFIG: Final = "openclaw.json"
 # The guest can write its config, so one read stops here; an OpenClaw config is a few kilobytes.
 _CONFIG_LIMIT_BYTES: Final = 4 * 1024 * 1024
+# The gateway reads a stamp as strict semver (ASCII, no leading zeros, numbers below 2**53, at most 256 characters,
+# surrounding whitespace trimmed) and takes one it cannot parse for no stamp, so the engine reads no more than that and
+# trims only the ASCII whitespace that JavaScript's trim removes too.
+_NUMBER: Final = r"(0|[1-9][0-9]{0,14})"
+_IDENTIFIER: Final = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+_STAMP: Final = re.compile(
+    rf"{_NUMBER}\.{_NUMBER}\.{_NUMBER}(?:-{_IDENTIFIER}(?:\.{_IDENTIFIER})*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
+_STAMP_MAX_LENGTH: Final = 256
+_STAMP_SPACE: Final = " \t\n\v\f\r"
 PROBE_ROLE: Final = "version"
 _PROBE_SCRIPT: Final = "timeout -s KILL 30 openclaw --version"
 _PROBE_ENVS: Final = {"HOME": CONTAINER_TMP, "TMPDIR": CONTAINER_TMP}
@@ -97,20 +108,27 @@ def state_version(agent_dir: Path) -> Version | None:
 def config_version(agent_dir: Path) -> Version | None:
     """The OpenClaw version that last wrote the agent's ``openclaw.json``; None when there is no evidence of one.
 
-    It is ``meta.lastTouchedVersion``, the field the gateway checks itself. The guest can write the file, so it is read
-    through a contained descriptor and a size bound. A config that is missing, unreadable, too large, not a JSON object
-    or without a version string gives no evidence, like `state_version`: the gateway's own exit 1 stays the backstop.
+    It is ``meta.lastTouchedVersion``, the field the gateway checks itself, and its main version counts. The guest can
+    write the file, so it is read through a contained descriptor and a size bound. A config that is missing,
+    unreadable, too large, nested deeper than the JSON parser allows, not a JSON object or without a version string the
+    gateway can parse gives no evidence, like `state_version`: the gateway's own exit 1 stays the backstop.
     """
     try:
         document = json_loads_value(read_guest_file(agent_dir, CONFIG, _CONFIG_LIMIT_BYTES))
     except FileNotFoundError:
         return None
-    except (OSError, ValueError) as exc:
+    except (OSError, RecursionError, ValueError) as exc:
         logger.warning("[OpenClawUpdate] config unreadable: {}", type(exc).__name__)
         return None
     meta = document.get("meta") if is_str_dict(document) else None
     text = json_as_str(meta.get("lastTouchedVersion")) if is_str_dict(meta) else None
-    return None if text is None else parse_version(text.strip())
+    return None if text is None else _stamp_version(text)
+
+
+def _stamp_version(text: str) -> Version | None:
+    stripped = text.strip(_STAMP_SPACE)
+    match = _STAMP.fullmatch(stripped) if len(stripped) <= _STAMP_MAX_LENGTH else None
+    return None if match is None else tuple(int(part) for part in match.groups())
 
 
 @dataclass(frozen=True, slots=True)

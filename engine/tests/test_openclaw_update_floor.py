@@ -91,10 +91,39 @@ def test_config_version_is_the_version_that_last_wrote_the_config(tmp_path: Path
     assert config_version(tmp_path) == (2026, 12, 7)
 
 
-@pytest.mark.parametrize("text", [" 2026.12.7 ", "2026.12.7-1", "2026.12.7-beta.1"])
-def test_config_version_reads_the_numeric_version_the_way_the_gateway_trims_it(tmp_path: Path, text: str):
+@pytest.mark.parametrize(
+    "text", [" 2026.12.7 ", "\t2026.12.7\n", "2026.12.7-1", "2026.12.7-beta.1", "2026.12.7+build.5"]
+)
+def test_config_version_reads_the_main_version_of_a_stamp_the_gateway_parses(tmp_path: Path, text: str):
     write_config(tmp_path, text)
     assert config_version(tmp_path) == (2026, 12, 7)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "2026.12.7.1",
+        "2026.13",
+        "2026.12.07",
+        "2026.12.7-01",
+        "2026.12.7-00",
+        "2026.12.7-beta..1",
+        "2026.12.7-beta.1.01",
+        "2026.12.7-beta.1.",
+        "2026.12.7-.1",
+        "2026.12.8.1",
+        "99999999999999999999.1.1",
+        "9007199254740992.1.1",
+        "\u0662\u0660\u0662\u0666.\u0661\u0662.\u0667",
+        "\x1c2026.12.7",
+        "\x852026.12.7",
+        "2026.12.8-" + "a" * 300,
+    ],
+)
+def test_a_stamp_the_gateway_cannot_parse_gives_no_evidence(tmp_path: Path, text: str):
+    # Given a stamp the gateway's strict semver parse rejects, so the gateway treats it as no stamp and starts on it.
+    write_config(tmp_path, text)
+    assert config_version(tmp_path) is None
 
 
 def test_an_agent_without_a_config_has_no_config_version(tmp_path: Path):
@@ -119,8 +148,14 @@ def test_a_config_without_a_version_gives_no_evidence(tmp_path: Path, document: 
 
 @pytest.mark.parametrize(
     "content",
-    [b"{", b"[]", b'"2026.12.7"', b"\xff\xfe\x00", b"[" * 50_000 + b"]" * 50_000],
-    ids=["truncated", "array", "string", "not text", "deeply nested array"],
+    [
+        b"{",
+        b"[]",
+        b'"2026.12.7"',
+        b"\xff\xfe\x00",
+        b"[" * (floor._CONFIG_LIMIT_BYTES // 4) + b"]" * (floor._CONFIG_LIMIT_BYTES // 4),
+    ],
+    ids=["truncated", "array", "string", "not text", "nested far deeper than the parser's limit"],
 )
 def test_a_config_that_is_not_a_json_object_gives_no_evidence(tmp_path: Path, content: bytes):
     _ = (tmp_path / CONFIG).write_bytes(content)
