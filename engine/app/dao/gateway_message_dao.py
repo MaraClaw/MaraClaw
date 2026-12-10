@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import ClassVar, Final, final
@@ -55,6 +55,19 @@ class GatewayMessageDAO(GatewayMessageDeliveryDAO):
     table: ClassVar[str] = "gateway_messages"
     columns: ClassVar[tuple[str, ...]] = _COLUMNS
     record_factory = staticmethod(GatewayMessageRecord.from_row)
+
+    async def create_once(self, *, obj_in: Mapping[str, object]) -> GatewayMessageRecord:
+        """Insert a row under the id in ``obj_in``, or return the row that id already names."""
+        row_id = uuid_from_row(obj_in["id"])
+        insert_sql, params = self._insert_statement(obj_in)
+        async with self.session() as db:
+            row = await db.fetchone(f"{insert_sql} ON CONFLICT (id) DO NOTHING RETURNING {self._select_list()}", params)
+        if row is not None:
+            return self.record_factory(row)
+        existing = await self.get(row_id)
+        if existing is None:
+            raise RuntimeError("The gateway message was deleted while it was being read")
+        return existing
 
     async def lane_head(self, member: GatewayMessageRecord) -> GatewayMessageRecord | None:
         """Oldest pending row of ``member``'s lane by ``(created_at, id)``; no delivered-row or burst filter.

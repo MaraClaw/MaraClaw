@@ -13,7 +13,7 @@ from app.core.domain.tasks import TaskStatus, TaskType
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
 from app.records.openclaw_dispatch import PreparedOpenClawMessage
-from app.records.task import TaskClaim, TaskRecord
+from app.records.task import RecoveredTask, TaskClaim, TaskRecord
 from app.services import llm, task_executor, task_lease
 from app.services.llm import caller
 from app.services.openclaw_model_selection import NoCompanyModelError
@@ -261,7 +261,9 @@ async def test_a_preclaimed_callback_with_a_stale_token_queues_nothing_and_chang
 
 
 async def test_recovery_does_not_execute_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
-    recover = AsyncMock(side_effect=[[uuid4()] * task_lease.RECOVERY_BATCH, [uuid4()]])
+    recover = AsyncMock(
+        side_effect=[[RecoveredTask(uuid4(), None)] * task_lease.RECOVERY_BATCH, [RecoveredTask(uuid4(), None)]]
+    )
     execute = AsyncMock()
     monkeypatch.setattr(task_lease.task_dao, "recover_expired", recover)
     monkeypatch.setattr(task_executor, "execute_task", execute)

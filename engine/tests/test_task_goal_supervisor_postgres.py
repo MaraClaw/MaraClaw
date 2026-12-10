@@ -58,7 +58,7 @@ async def database(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[DbConnecti
                     supervision_target_user_id uuid, supervision_target_name text, supervision_channel text,
                     remind_schedule text, created_at timestamptz DEFAULT now(),
                     claim_token uuid, lease_expires_at timestamptz, completed_at timestamptz,
-                    updated_at timestamptz DEFAULT now(),
+                    updated_at timestamptz DEFAULT now(), origin_session_id uuid, origin_key text,
                     CHECK ((claim_token IS NULL) = (lease_expires_at IS NULL))
                 );
                 CREATE TABLE task_logs (

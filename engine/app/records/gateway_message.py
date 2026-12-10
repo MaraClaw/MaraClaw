@@ -5,10 +5,14 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Final
 from uuid import UUID
 
 from app.core.domain.gateway import GatewayMessageStatus
 from app.core.json_types import datetime_from_row, str_from_row, uuid_from_row, uuid_from_row_opt
+
+# Marks the completed, conversation-less row that carries one chat reply (a `/goal` answer) to an IM reply session.
+CHAT_REPLY_ROUTING_REASON: Final = "chat_reply"
 
 
 @dataclass(slots=True)

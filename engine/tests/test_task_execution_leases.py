@@ -15,7 +15,7 @@ from app.db.errors import DbError
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
 from app.records.openclaw_dispatch import PreparedOpenClawMessage
-from app.records.task import TaskClaim, TaskRecord
+from app.records.task import RecoveredTask, TaskClaim, TaskRecord
 from app.services import llm, task_executor, task_lease
 from app.services.llm import caller
 from worker_progress_fixtures import WorkerHTTP, worker_http
@@ -166,7 +166,9 @@ async def test_a_release_the_database_refuses_is_left_to_lease_recovery(monkeypa
 
 
 async def test_recovery_drains_batches_without_executing_tasks(monkeypatch):
-    recovered = AsyncMock(side_effect=[[uuid4(), uuid4()], [uuid4()]])
+    recovered = AsyncMock(
+        side_effect=[[RecoveredTask(uuid4(), None), RecoveredTask(uuid4(), None)], [RecoveredTask(uuid4(), None)]]
+    )
     execute = AsyncMock(side_effect=AssertionError("recovery must not rerun"))
     monkeypatch.setattr(task_lease, "RECOVERY_BATCH", 2)
     monkeypatch.setattr(task_lease.task_dao, "recover_expired", recovered)

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 from pydantic import JsonValue
@@ -19,7 +19,7 @@ from app.core.domain.gateway import GatewayMessageStatus
 from app.core.domain.tasks import TaskStatus, TaskType
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
-from app.records.task import LiveTaskClaim, TaskClaim, TaskRecord
+from app.records.task import LiveTaskClaim, RecoveredTask, TaskClaim, TaskRecord
 from app.services import task_goal_supervisor as supervisor, task_lease
 from app.services.openclaw_gateway_rpc import GoalPauseOutcome, GoalPauseResult
 from app.services.openclaw_transcript import GoalStatus, SessionGoal, SessionGoalUnreadableError
@@ -539,7 +539,7 @@ async def test_the_recovery_loop_supervises_goals_first_and_recovers_leases_last
     async def supervise() -> None:
         calls.append("supervise")
 
-    async def recover(**_kwargs: object) -> list[UUID]:
+    async def recover(**_kwargs: object) -> list[RecoveredTask]:
         calls.append("recover")
         return []
 

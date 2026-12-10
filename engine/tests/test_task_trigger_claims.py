@@ -15,7 +15,7 @@ from app.core.domain.tasks import TaskStatus
 from app.core.security import get_current_user
 from app.dao.task_dao import TaskDAO
 from app.records.agent import AgentRecord
-from app.records.task import TaskClaim, TaskRecord
+from app.records.task import RecoveredTask, TaskClaim, TaskRecord
 from app.records.user import UserRecord
 from app.services import task_executor, task_lease
 
@@ -141,13 +141,13 @@ async def test_lost_start_is_returned_to_pending_by_recovery_and_never_rerun(mon
         task.claim_token, task.status = uuid4(), TaskStatus.DOING
         return TaskClaim(task.id, task.claim_token)
 
-    async def recover(*, limit: int, log: str) -> list[object]:
+    async def recover(*, limit: int, log: str) -> list[RecoveredTask]:
         assert limit > 0
         if task.claim_token is None:
             return []
         task.claim_token, task.status = None, TaskStatus.PENDING
         logs.append(log)
-        return [task.id]
+        return [RecoveredTask(task.id, None)]
 
     execute = AsyncMock()
     monkeypatch.setattr(background_tasks, "_accepting", False)  # shutdown rejects the scheduled run

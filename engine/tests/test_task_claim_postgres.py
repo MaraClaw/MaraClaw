@@ -16,7 +16,7 @@ from app.core.json_types import int_from_row
 from app.dao import task_dao as exported_task_dao
 from app.dao.task_dao import TaskDAO
 from app.db.connection import DbConnection
-from app.records.task import TaskClaim
+from app.records.task import RecoveredTask, TaskClaim
 
 AGENT = UUID(int=100)
 TASK = UUID(int=101)
@@ -43,7 +43,7 @@ async def database(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[DbConnecti
                     supervision_target_user_id uuid, supervision_target_name text, supervision_channel text,
                     remind_schedule text, created_at timestamptz DEFAULT now(),
                     claim_token uuid, lease_expires_at timestamptz, completed_at timestamptz,
-                    updated_at timestamptz DEFAULT now(),
+                    updated_at timestamptz DEFAULT now(), origin_session_id uuid, origin_key text,
                     CHECK ((claim_token IS NULL) = (lease_expires_at IS NULL))
                 );
                 CREATE TABLE task_logs (
@@ -135,7 +135,7 @@ async def test_recovery_clears_only_expired_lease_and_logs_once(database: DbConn
         {"id": TASK},
     )
 
-    assert await dao.recover_expired(limit=100, log="expired; not rerun") == [TASK]
+    assert await dao.recover_expired(limit=100, log="expired; not rerun") == [RecoveredTask(TASK, None)]
     assert await dao.recover_expired(limit=100, log="duplicate") == []
 
     assert await database.fetchone("SELECT status, claim_token FROM tasks WHERE id = %(id)s", {"id": TASK}) == {

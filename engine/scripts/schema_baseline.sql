@@ -2849,6 +2849,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 	completed_at TIMESTAMP WITH TIME ZONE, 
 	claim_token UUID, 
 	lease_expires_at TIMESTAMP WITH TIME ZONE, 
+	origin_session_id UUID REFERENCES chat_sessions(id) ON DELETE SET NULL, 
+	origin_key VARCHAR(200), 
 	PRIMARY KEY (id), 
 	CHECK ((claim_token IS NULL) = (lease_expires_at IS NULL)), 
 	FOREIGN KEY(agent_id) REFERENCES agents (id), 
@@ -2876,6 +2878,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_ag
 
 -- Serves the done-task retention purge; a task marked done without completed_at is aged from updated_at.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_done_finished_at ON tasks ((COALESCE(completed_at, updated_at))) WHERE status = 'done'$ddl$);
+
+-- Idempotency key of a task started from a chat (the same message never starts two); NULL for every other task.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ix_tasks_origin_key ON tasks (origin_key) WHERE origin_key IS NOT NULL$ddl$);
 
 CREATE TABLE IF NOT EXISTS user_tenant_onboardings (
 	id UUID NOT NULL, 

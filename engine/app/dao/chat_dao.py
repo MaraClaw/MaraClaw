@@ -618,6 +618,33 @@ class ChatMessageDAO(BaseDAO[ChatMessageRecord]):
             }
         )
 
+    async def create_assistant_once(
+        self,
+        *,
+        message_id: UUID,
+        agent_id: UUID,
+        user_id: UUID,
+        conversation_id: str,
+        content: str,
+        participant_id: UUID | None,
+    ) -> bool:
+        """Insert an assistant row under a caller-chosen id; ``False`` when that id already names a row."""
+        async with self.session() as db:
+            row = await db.fetchone(
+                "INSERT INTO chat_messages (id, user_id, agent_id, role, content, conversation_id, participant_id) "
+                "VALUES (%(id)s, %(user_id)s, %(agent_id)s, 'assistant', %(content)s, %(conversation_id)s, "
+                "%(participant_id)s) ON CONFLICT (id) DO NOTHING RETURNING id",
+                {
+                    "id": message_id,
+                    "user_id": user_id,
+                    "agent_id": agent_id,
+                    "content": content,
+                    "conversation_id": conversation_id,
+                    "participant_id": participant_id,
+                },
+            )
+            return row is not None
+
     async def list_recent(
         self,
         *,

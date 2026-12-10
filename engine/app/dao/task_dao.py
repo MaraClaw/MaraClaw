@@ -10,12 +10,12 @@ from typing import ClassVar, final, override
 from uuid import UUID, uuid4
 
 from app.core.domain.tasks import TaskStatus, TaskType
-from app.core.json_types import float_from_row, int_from_row, str_from_row, uuid_from_row
+from app.core.json_types import float_from_row, int_from_row, str_from_row, uuid_from_row, uuid_from_row_opt
 from app.dao.base import BaseDAO
 from app.db.connection import DbConnection
 from app.db.pool import get_pool
 from app.db.session import transaction
-from app.records.task import LiveTaskClaim, TaskClaim, TaskLogRecord, TaskRecord
+from app.records.task import LiveTaskClaim, RecoveredTask, TaskClaim, TaskLogRecord, TaskRecord
 
 _TASK_COLUMNS = (
     "id",
@@ -37,6 +37,8 @@ _TASK_COLUMNS = (
     "completed_at",
     "claim_token",
     "lease_expires_at",
+    "origin_session_id",
+    "origin_key",
 )
 
 _LOG_COLUMNS = ("id", "task_id", "content", "created_at")
@@ -132,6 +134,20 @@ class TaskDAO(BaseDAO[TaskRecord]):
             )
             return [TaskRecord.from_row(row) for row in rows]
 
+    async def list_chat_goals(self, agent_id: UUID, created_by: UUID) -> list[TaskRecord]:
+        """The ``doing`` tasks of ``created_by`` on the agent that were started from a chat, oldest first.
+
+        A chat task is told by its ``origin_key``, which stays when the chat session is deleted (the session column
+        is then NULL), so such a goal stays listable and pausable.
+        """
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT {self._select_list()} FROM tasks WHERE agent_id = %(agent_id)s AND created_by = %(created_by)s "
+                "AND status = 'doing' AND origin_key IS NOT NULL ORDER BY created_at, id",
+                {"agent_id": agent_id, "created_by": created_by},
+            )
+            return [TaskRecord.from_row(row) for row in rows]
+
     async def get_for_agent(self, task_id: UUID, agent_id: UUID) -> TaskRecord | None:
         async with self.session() as db:
             row = await db.fetchone(
@@ -210,6 +226,32 @@ class TaskDAO(BaseDAO[TaskRecord]):
             )
         return TaskRecord.from_row(row) if row is not None else db_obj
 
+    async def create_from_origin(self, *, obj_in: Mapping[str, object]) -> tuple[TaskRecord, bool]:
+        """Insert a task started from a chat, or return the task the same ``origin_key`` already started.
+
+        Returns ``(task, created)``. Of two concurrent calls with one key the second waits for the first insert to
+        settle, inserts nothing and reads that row, so a replayed chat message never starts a second task.
+        """
+        origin_key = str_from_row(obj_in.get("origin_key"))
+        if not origin_key:
+            raise ValueError("create_from_origin() requires an origin_key")
+        insert_sql, params = self._insert_statement(obj_in)
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"{insert_sql} ON CONFLICT (origin_key) WHERE origin_key IS NOT NULL DO NOTHING "
+                f"RETURNING {self._select_list()}",
+                params,
+            )
+            if row is not None:
+                return TaskRecord.from_row(row), True
+            existing = await db.fetchone(
+                f"SELECT {self._select_list()} FROM tasks WHERE origin_key = %(origin_key)s",
+                {"origin_key": origin_key},
+            )
+        if existing is None:
+            raise RuntimeError("The task of this origin_key was deleted while it was being read")
+        return TaskRecord.from_row(existing), False
+
     async def claim(self, task_id: UUID, agent_id: UUID, *, lease_seconds: float, max_active: int) -> TaskClaim | None:
         """Atomically start a run: ``doing`` plus a fresh owner token, unless the task or its agent is at a limit.
 
@@ -268,10 +310,11 @@ class TaskDAO(BaseDAO[TaskRecord]):
             row = await db.fetchone(sql, {"id": claim.task_id, "token": claim.token, "content": log})
         return row is not None
 
-    async def recover_expired(self, *, limit: int, log: str) -> list[UUID]:
+    async def recover_expired(self, *, limit: int, log: str) -> list[RecoveredTask]:
         """Return runs whose lease expired to ``pending`` with a log entry; never reruns them.
 
-        Rows another worker is settling right now are skipped rather than waited on.
+        Rows another worker is settling right now are skipped rather than waited on. Each result carries the chat
+        session its task was started from, so the caller can tell that chat.
         """
         async with _committed() as db:
             rows = await db.fetchall(
@@ -286,12 +329,17 @@ class TaskDAO(BaseDAO[TaskRecord]):
                        FROM expired
                        WHERE t.id = expired.id AND t.claim_token IS NOT NULL
                          AND t.lease_expires_at <= clock_timestamp()
-                       RETURNING t.id
-                   ) INSERT INTO task_logs (id, task_id, content)
-                     SELECT gen_random_uuid(), id, %(content)s FROM recovered RETURNING task_id""",
+                       RETURNING t.id, t.origin_session_id
+                   ), logged AS (
+                       INSERT INTO task_logs (id, task_id, content)
+                       SELECT gen_random_uuid(), id, %(content)s FROM recovered RETURNING task_id
+                   ) SELECT logged.task_id, recovered.origin_session_id
+                     FROM logged JOIN recovered ON recovered.id = logged.task_id""",
                 {"limit": limit, "content": log},
             )
-        return [uuid_from_row(row["task_id"]) for row in rows]
+        return [
+            RecoveredTask(uuid_from_row(row["task_id"]), uuid_from_row_opt(row["origin_session_id"])) for row in rows
+        ]
 
     async def list_live_claims(self, *, limit: int) -> list[LiveTaskClaim]:
         """Up to ``limit`` ``doing`` tasks under an unexpired lease, oldest lease first, for the goal supervisor.
