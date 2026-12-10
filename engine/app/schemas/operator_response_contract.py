@@ -1,7 +1,7 @@
 from pydantic import GetJsonSchemaHandler, GetPydanticSchema, TypeAdapter
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema
-from typing_extensions import TypeForm
+from typing_extensions import TypeForm  # noqa: UP035 - pydantic TypeAdapter and GetPydanticSchema are typed against typing_extensions.TypeForm
 
 
 def response_contract(contract: TypeForm[object]) -> GetPydanticSchema:
