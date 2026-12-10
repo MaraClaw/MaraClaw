@@ -483,6 +483,132 @@ The independently authenticated `POST /api/gateway/report`, `/heartbeat` and
 `/send-message` APIs remain. Native terminal settlement does not require a
 model-generated HTTP report.
 
+## Task goals
+
+An agent task (`todo` or `supervision`) runs as an OpenClaw goal inside the agent's guest. The engine runs no model
+for it: it claims the task, queues one gateway message that starts the goal, and a supervisor settles the task from
+the goal's own status. The code is `task_lease.py` (claim, lease, recovery loop), `task_executor.py` (start),
+`task_goal_supervisor.py` (settle, ceilings, stop), `openclaw_turns.py` (conversation id, session key and marker),
+`openclaw_gateway_rpc.py` (`execute_gateway_turn`, `pause_task_goal`), `openclaw_transcript.py` (`read_session_goal`)
+and the adapter `connectors/openclaw-dispatcher/gateway-rpc.mjs`.
+
+### Start
+
+`task_dao.claim` (through `task_lease.claim_task`) moves the task to `doing` under a new claim token and sets its
+lease once, to `TASK_RUN_BUDGET_SECONDS` plus 120 seconds (`TASK_LEASE_GRACE_SECONDS`); nothing renews it. A `todo` is
+claimed when it is created, in the transaction that inserts it (`POST /api/agents/{agent_id}/tasks/` and the
+`manage_tasks` tool's `create` action). `POST /api/agents/{agent_id}/tasks/{task_id}/trigger` claims a task of either
+type. Whoever loses the claim starts nothing.
+
+`execute_task` builds the objective from the task's title, its description and `Supervision target: <name>`, each only
+when the task has it, joined by blank lines. Text above 16,000 characters (`OBJECTIVE_MAX_CHARS`) is cut so that it
+ends in `[objective truncated]` at exactly 16,000 characters, and one task log row says so. The task then gets the model
+the agent's normal turns use, and one gateway message is enqueued, not deduplicated, in the same transaction as its
+log row. Its `conversation_id` is `task:<task_uuid>:<claim_token_uuid>` and it has neither a sender user nor a sender
+agent. The task stays `doing`. `openclaw_turns.is_task_goal_message` recognises the message by that conversation shape
+and the missing senders, which a human chat message or an agent-to-agent message never lacks, and `runtime_session_key`
+gives it the guest session `agent:main:hook:maraclaw:task:<task_uuid>:<claim_token_uuid>`, so each attempt has its own
+session. A start that fails (the task or the agent is gone, the company has no model, the update gate refuses, the
+enqueue fails) or is cancelled gives the claim back with `task_dao.release`, fenced on the token: the task returns to
+`pending` with the reason in its log, and nothing reruns it.
+
+For such a message `execute_gateway_turn` sends the adapter `goal: true`, with no `extraSystemPrompt`, no media
+instruction and no streaming. After `hello-ok` the adapter checks that the gateway's `features.capabilities` lists
+`session-goal-start-v1`; if not, it ends with the not-admitted code `goal_unsupported`. Otherwise it calls
+`sessions.create` with the message's model pinned on the session (a refusal ends the start as `session_rejected`),
+starts the goal with `chat.send` carrying the intent `{kind: "session-goal-start", version: 1}`, and waits through
+`agent.wait` for the goal's first run only. A refused `chat.send` ends as `goal_busy`, `goal_exists` or `goal_rejected`.
+The adapter never aborts a goal, because an abort pauses it.
+
+A not-admitted start goes back to `pending` like any refused turn, so a guest whose gateway lacks the capability (an
+old image) fails closed: no goal appears, and after `TASK_GOAL_START_DEADLINE_SECONDS` the supervisor cancels the
+queued start and returns the task to `pending` with a log row. At the default that is 120 seconds, plus up to one
+30-second pass.
+
+### Settling
+
+The worker loop `task_lease_recovery` runs `supervise_task_goals` every 30 seconds and then recovers lapsed leases. A
+pass reads up to 200 `doing` tasks under a live lease, oldest lease first. For each it opens the guest's agent database
+read-only (`read_session_goal`: the `$.goal` object of the `session_nodes` entry of the attempt's session key) and
+settles the task from the goal's own `status`, never from the start message, whose outcome only describes the goal's
+first run:
+
+- `complete`: the task becomes `done`, or `pending` for a `supervision` task. The log row carries the goal's turn and
+  token counts and its last status note, and an activity entry is written.
+- `paused`, `blocked`, `usage_limited` or `budget_limited`: the task returns to `pending` with a log row that names
+  the status, the counts and the note.
+- `active`: the goal is held to the ceilings below.
+- No goal (no `session_nodes` table, no entry, or an entry without a goal object): the task is left alone until the
+  start deadline.
+- Goal state that cannot be trusted or read (an oversized, ambiguous or malformed entry, an unknown status, an SQLite
+  or OS error): nothing is settled, however old the claim, and at most one warning per task is logged every 10 minutes.
+
+Every settle is fenced on the claim token and a live lease, so a task someone else already moved is not touched. The
+goal's note is text the guest wrote: it is cut to 500 characters, stored in the task log and never interpreted or
+logged.
+
+### Ceilings
+
+Three settings bound a goal. The supervisor measures all of them; the adapter measures none.
+
+- `TASK_RUN_BUDGET_SECONDS` (default 1800) is the wall-clock ceiling, counted from the claim on the database clock. An
+  active goal past it is paused.
+- `TASK_GOAL_STALL_SECONDS` (default 900): an active goal whose `updatedAt` (compared as stored), `continuationTurns`
+  and `tokensUsed` all stay the same for this long is paused. The clock is the supervisor's memory: a first sighting
+  starts it, and an engine restart restarts it.
+- `TASK_GOAL_START_DEADLINE_SECONDS` (default 120) is how old a claim may be with no goal in the guest. Its start
+  message is cancelled while it is still `pending`; a start the guest already took is not cancelled, and one the
+  dispatcher claims during the cancel is left for the next pass. The task returns to `pending` with a log row that
+  names the likely reasons.
+
+A pause is one adapter exec, `op: goal_pause` (`pause_task_goal`): the adapter describes the session and pauses the
+goal, with a note, only when it is `active`. `GoalPauseResult.PAUSED` and `NO_GOAL` return the task to `pending` with a
+log row. `NOT_ACTIVE` settles nothing, because the goal may have just completed and the next pass reads its real
+status. `FAILED` keeps the task `doing`, warns once per task and cause every 10 minutes, and tries again on the next
+pass. A pause that keeps failing leaves the task `doing` until its lease expires; `recover_expired_leases` then
+returns it to `pending` with a log row and does not rerun it.
+
+### Cancelling
+
+`stop_task_goal` runs before the write when the `PATCH` route changes a task's status, when the `manage_tasks`
+`update_status` action changes it, and before the `delete` action. It does nothing for a task that is not `doing`
+under a claim. Otherwise it cancels the claim's start message if that is still `pending`, so no goal can appear. If it
+is not, it pauses the goal; while the pause finds no goal but the start message has been delivered to the guest, it
+asks again every 2 seconds. A failed lookup of the start message does not skip the pause. The whole stop gets 20
+seconds and never blocks or fails the mutation. When it could not stop the goal it writes one task log row saying so (a
+delete writes none, because it deletes the log with the task). A status write revokes the claim in the statement that
+writes it, and a delete removes the row, so the supervisor no longer reads that goal.
+
+### Concurrency
+
+One agent runs at most `OrganizationPlanId.concurrent_task_goals` goals at once: 1 on Pro, 1 on Max and 3 on Ultra, and
+1 for a system agent or an agent with no organization (`task_lease.task_goal_limit`). `task_dao.claim` enforces it
+atomically: it locks the agent's `agents` row (`FOR NO KEY UPDATE`), and the update that takes the claim counts the
+agent's other tasks that are `doing` under an unexpired lease. Nothing queues. A `todo` created on a busy agent stays
+`pending` with the `BUSY_AGENT_LOG` row in its log, and has to be triggered again once a goal has finished; the trigger
+route answers 409 and names the limit (or says the task already runs).
+
+### Limits
+
+- The agent's identity and system prompt do not reach goal turns: the adapter sends no `extraSystemPrompt` for a goal
+  start, and the gateway refuses one.
+- Engine-side tools (`manage_tasks`, the `send_*` tools and the rest of `agent_tool_exec/`) are unreachable from a
+  goal, which runs in the guest like any native turn; only what the guest itself offers is available.
+- The objective is the only conversation context: the session is new for every attempt, so no chat history comes with
+  it. The agent's workspace and memory files are shared as for any turn.
+- Goal sessions accumulate in the guest, one per attempt (the claim token is in the session key), and nothing in the
+  engine removes them.
+- The reader opens the guest database read-only, and a read-only connection cannot open a WAL-mode database whose
+  `-wal` and `-shm` files are missing (`unable to open database file`), as can be the case for a guest that was stopped.
+  That goal cannot be read, so the supervisor settles nothing and the task stays `doing` until its lease expires (about
+  32 minutes at the default budget), when `recover_expired_leases` returns it to `pending`.
+- Only the start message is an engine turn, and it counts toward `OPENCLAW_AGENT_MAX_PARALLEL_TURNS` while the adapter
+  waits for the first run. The continuation turns the goal runs after that happen inside the guest, outside that limit,
+  and neither they nor the start message are charged against the agent's daily message cap.
+- A first reply with no text settles the start message with "The agent completed the request without a text response."
+  (`native_completion_result`), and a first run that errors or times out settles it with the usual notice. Only the
+  goal's own status settles the task, so the goal may still complete.
+
 ## Delayed terminal assistant replies
 
 The required worker loop `openclaw_delayed_replies` reads the pinned OpenClaw

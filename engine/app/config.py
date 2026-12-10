@@ -473,11 +473,15 @@ class Settings(BaseSettings):
     SCHEDULE_RUN_BUDGET_SECONDS: float = Field(default=1800.0, gt=0, le=86400, allow_inf_nan=False)
     TRIGGER_RUN_BUDGET_SECONDS: float = Field(default=1800.0, gt=0, le=86400, allow_inf_nan=False)
     HEARTBEAT_RUN_BUDGET_SECONDS: float = Field(default=900.0, gt=0, le=86400, allow_inf_nan=False)
-    # Time before a background task run is cancelled and its claim is released.
+    # Wall-clock ceiling of a task goal, counted from the claim. An active goal past it is paused and its task goes back
+    # to pending. The claim's lease lasts this plus TASK_LEASE_GRACE_SECONDS (120 s), and a lease nobody settles is
+    # returned to pending by the worker loop.
     TASK_RUN_BUDGET_SECONDS: float = Field(default=1800.0, gt=0, le=86400, allow_inf_nan=False)
-    # Time a started task goal may take to appear in its guest before the task goes back to pending, and time an
-    # active goal may show no sign of progress before it is paused and the task goes back to pending.
+    # Time a started task goal may take to appear in its guest. Past it the task goes back to pending, and its start is
+    # cancelled if the guest has not taken it yet.
     TASK_GOAL_START_DEADLINE_SECONDS: float = Field(default=120.0, gt=0, le=3600, allow_inf_nan=False)
+    # Time an active task goal's update stamp, turns and tokens may all stay unchanged before it is paused and the task
+    # goes back to pending. The supervisor keeps the clock in memory, so an engine restart restarts it.
     TASK_GOAL_STALL_SECONDS: float = Field(default=900.0, gt=0, le=86400, allow_inf_nan=False)
     # Trial limits for guests of system agents and of agents with no organization (every organization's agents get
     # their tier's). They apply on creation and when a stopped guest is resumed, never to running guests.
