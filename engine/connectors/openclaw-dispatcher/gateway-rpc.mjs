@@ -448,7 +448,8 @@ const result = early ?? await new Promise((resolve) => {
   }
 
   // goal_pause: describe the session and pause its goal only when it is active. An answer that cannot be read is a failure,
-  // never a "no_goal", because the caller releases a task on the strength of that answer.
+  // never a "no_goal", because the caller releases a task on the strength of that answer. The one explicit "no_goal" is
+  // the gateway's own answer for a session key it does not know: ok with a session that is null.
   function pauseAnswer(frame) {
     if (phase === "describe" && frame.id === describeId) {
       if (!frame.ok) {
@@ -456,6 +457,10 @@ const result = early ?? await new Promise((resolve) => {
         return;
       }
       const session = frame.payload?.session;
+      if (session === null) {
+        finish(goalControl("no_goal", null, null));
+        return;
+      }
       const current = session?.goal ?? null;
       if (!session || typeof session !== "object" || Array.isArray(session) ||
           (current !== null && (typeof current !== "object" || Array.isArray(current) || typeof current.id !== "string" ||

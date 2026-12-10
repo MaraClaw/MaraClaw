@@ -1052,6 +1052,12 @@ test("goal_pause reports a session without a goal or with a goal that is not act
   }
 });
 
+test("goal_pause reports a session key the gateway does not know (a null session) as no_goal, and sends no update", () => {
+  const run = goalPause({"sessions.describe":{payload:{session:null}}});
+  assert.deepEqual(run.outcome, control("no_goal", null, null));
+  assert.deepEqual(methodsOf(run), ["sessions.describe"]);
+});
+
 test("goal_pause pauses an active goal with the message id as operation id and leaves an empty note out", () => {
   const before = Date.now();
   const run = goalPause({...activeGoal, "sessions.goal.update":{payload:{ok:true}}});
@@ -1073,6 +1079,8 @@ test("goal_pause fails with a code on a refusal, an unreadable answer, a lost so
     [{}, "goal_pause_timeout", "total_timeout", ["sessions.describe"]],
     [{"sessions.describe":goalRefusal("no such session")}, "goal_pause", "describe_rejected", ["sessions.describe"]],
     [{"sessions.describe":{payload:{}}}, "goal_pause", "describe_invalid", ["sessions.describe"]],
+    [{"sessions.describe":{payload:{session:"gone"}}}, "goal_pause", "describe_invalid", ["sessions.describe"]],
+    [{"sessions.describe":{payload:{session:[]}}}, "goal_pause", "describe_invalid", ["sessions.describe"]],
     [{"sessions.describe":{payload:{session:{goal:{status:"active"}}}}}, "goal_pause", "describe_invalid", ["sessions.describe"]],
     [{"sessions.describe":{payload:{session:{goal:"active"}}}}, "goal_pause", "describe_invalid", ["sessions.describe"]],
     [{}, "protocol", "connect_rejected", []],
