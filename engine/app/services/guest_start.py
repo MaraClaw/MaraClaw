@@ -42,7 +42,7 @@ from app.services.guest_limits import GuestLimits, limits_differ, resolve_guest_
 from app.services.guest_readiness import guest_ready
 from app.services.llm.router import load_agent_model_bundle
 from app.services.openclaw_convergence import remove_convergence_copies
-from app.services.openclaw_update_floor import image_version, schema_versions, state_version, version_text
+from app.services.openclaw_update_floor import image_version, newest_stamp, schema_versions, version_text
 from app.services.openclaw_update_preflight import schema_targets
 
 if TYPE_CHECKING:
@@ -106,27 +106,29 @@ def _restart_image(
 async def _require_state_floor(client: DockerClient, agent: AgentRecord, agent_dir: Path, image: str) -> None:
     """Refuse to create a guest from an image that cannot run the state the agent holds.
 
-    Two independent checks, either of which refuses: the image must not be older than the OpenClaw version the state
-    database records, and no database of the agent may be at a schema newer than the one the image itself runs
-    (`openclaw_update_floor`). Only a creation gets here, never the start of an existing container, and only an agent
-    that has state pays for the image's probes, each of which runs once per image id.
+    Two independent checks, either of which refuses: the image must not be older than the newest OpenClaw version the
+    agent's state records (the stamp of the state database or of ``openclaw.json``), and no database of the agent may be
+    at a schema newer than the one the image itself runs (`openclaw_update_floor`). Only a creation gets here, never the
+    start of an existing container, and only an agent that has state pays for the image's probes, each of which runs once
+    per image id.
     """
-    written_by = await to_thread.run_sync(state_version, agent_dir)
+    stamp = await to_thread.run_sync(newest_stamp, agent_dir)
     found = await to_thread.run_sync(schema_versions, agent_dir)
-    if written_by is None and not found:
+    if stamp is None and not found:
         return
     operation = start_operation_id.get()
     await assert_start_active(operation)
     await ensure_guest_image(client, image)
-    if written_by is not None:
+    if stamp is not None:
         runs = await run_docker(image_version, client, image, agent.id, abandon_on_cancel=True)
-        if runs < written_by:
+        if runs < stamp.version:
             logger.warning(
-                "Refused guest of agent {}: image {} runs OpenClaw {}, the state was written by {}",
+                "Refused guest of agent {}: image {} runs OpenClaw {}, {} was written by {}",
                 agent.id,
                 image,
                 version_text(runs),
-                version_text(written_by),
+                stamp.path,
+                version_text(stamp.version),
             )
             raise GuestStartPreflightError(
                 "Guest image is older than the OpenClaw that wrote the agent's state", code="configuration_failed"

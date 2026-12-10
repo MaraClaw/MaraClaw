@@ -40,7 +40,7 @@ from app.services.openclaw_update_executor import (
     SCHEMA_REFUSED,
     UpgradeExecutor,
 )
-from app.services.openclaw_update_floor import state_version
+from app.services.openclaw_update_floor import newest_stamp
 from app.services.openclaw_update_preflight import AGENT, STATE, Staged, discard, stage
 from app.services.openclaw_update_snapshot import (
     commit_snapshot,
@@ -64,6 +64,7 @@ from openclaw_update_fakes import (
     refused_gateway,
     use_probe_clock,
     use_target_image,
+    write_config,
     write_state_db,
 )
 from state_snapshot_fakes import agent_database
@@ -316,9 +317,13 @@ async def test_readiness_needs_consecutive_passes_not_one_lucky_probe(h: Harness
     assert h.stored_run.state == "succeeded"
 
 
-async def test_a_target_older_than_the_state_is_refused_before_anything_is_stopped(h: Harness):
-    # Given state a 2026.12.1 gateway created and a target image that runs 2026.11.13.
-    write_state_db(h.agent_dir, "2026.12.1")
+@pytest.mark.parametrize("stamp", [write_state_db, write_config])
+async def test_a_target_older_than_the_state_is_refused_before_anything_is_stopped(
+    h: Harness, stamp: Callable[[Path, str], None]
+):
+    # Given state a 2026.12.1 gateway created (the stamp of its state database) or last wrote (the stamp of its config), and a
+    # target image that runs 2026.11.13.
+    stamp(h.agent_dir, "2026.12.1")
     h.docker.target_version = (2026, 11, 13)
     # When the run executes.
     await h.executor.process(h.run.id)
@@ -333,10 +338,26 @@ async def test_a_target_older_than_the_state_is_refused_before_anything_is_stopp
     assert (h.stored_agent.container_id, h.stored_agent.openclaw_image_id) == ("old-id", None)
 
 
+async def test_a_target_older_than_the_config_is_refused_though_the_state_database_allows_it(h: Harness):
+    # Given the state database a 2026.12.6 gateway created, a config 2026.12.7 wrote since, and a target that runs 2026.12.6.
+    write_state_db(h.agent_dir, "2026.12.6")
+    write_config(h.agent_dir, "2026.12.7")
+    h.docker.target_version = (2026, 12, 6)
+    # When the run executes.
+    await h.executor.process(h.run.id)
+    # Then the newer of the two stamps refuses it, and nothing was stopped.
+    assert (h.stored_run.state, h.stored_run.failure_code) == ("failed", DOWNGRADE_REFUSED)
+    assert h.docker.calls == []
+    assert h.docker.containers["old-id"].running
+
+
+@pytest.mark.parametrize("stamp", [write_state_db, write_config])
 @pytest.mark.parametrize(("written_by", "target"), [("2026.11.12", (2026, 12, 1)), ("2026.12.1", (2026, 12, 1))])
-async def test_a_target_at_or_above_the_state_upgrades(h: Harness, written_by: str, target: tuple[int, ...]):
+async def test_a_target_at_or_above_the_state_upgrades(
+    h: Harness, written_by: str, target: tuple[int, ...], stamp: Callable[[Path, str], None]
+):
     # Given state written by an older or the same OpenClaw as the target runs.
-    write_state_db(h.agent_dir, written_by)
+    stamp(h.agent_dir, written_by)
     h.docker.target_version = target
     # When the run executes.
     await h.executor.process(h.run.id)
@@ -1027,7 +1048,7 @@ def file_work_only(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
         commit_snapshot,
         restore_snapshot,
         drop_snapshot,
-        state_version,
+        newest_stamp,
         stage,
         discard,
         remove_convergence_copies,

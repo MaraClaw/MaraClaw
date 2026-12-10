@@ -28,7 +28,7 @@ from app.services.agent_state_snapshot import AGENT_DB
 from app.services.docker_capacity import DockerBusyError, DockerPriority, docker_priority
 from app.services.guest_image import image_repository
 from app.services.openclaw_update_docker import ContainerInfo
-from app.services.openclaw_update_floor import STATE_DB, Version
+from app.services.openclaw_update_floor import CONFIG, STATE_DB, Version
 from app.services.openclaw_update_preflight import Staged
 
 NEW_IMAGE = "sha256:new-image"
@@ -153,6 +153,13 @@ def write_agent_db(agent_dir: Path, user_version: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path)) as db:
         _ = db.execute(f"PRAGMA user_version = {user_version}")
+
+
+def write_config(agent_dir: Path, last_touched_version: str | None = None) -> None:
+    """The ``openclaw.json`` of a guest whose last writer was OpenClaw ``last_touched_version``; None: a config with no stamp."""
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    meta = {} if last_touched_version is None else {"lastTouchedVersion": last_touched_version}
+    _ = (agent_dir / CONFIG).write_text(json.dumps({"meta": meta}), encoding="utf-8")
 
 
 def refused_gateway(

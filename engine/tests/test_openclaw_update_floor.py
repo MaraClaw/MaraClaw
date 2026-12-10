@@ -1,6 +1,7 @@
 """The OpenClaw floor: the version an agent's state records and the schema its databases are at, against the image a
 guest runs on it."""
 
+import json
 import sqlite3
 from collections.abc import Mapping
 from contextlib import closing
@@ -19,8 +20,17 @@ from app.config import get_settings
 from app.services import guest_start, openclaw_update_floor as floor, openclaw_update_preflight as preflight
 from app.services.agent_state_snapshot import AGENT_DB
 from app.services.guest_admission import GuestStartPreflightError
-from app.services.openclaw_update_floor import STATE_DB, image_version, schema_versions, state_version
-from openclaw_update_fakes import SCHEMA_PROBE_1205, SCHEMA_PROBE_1206, write_agent_db, write_state_db
+from app.services.openclaw_update_floor import (
+    CONFIG,
+    STATE_DB,
+    Stamp,
+    config_version,
+    image_version,
+    newest_stamp,
+    schema_versions,
+    state_version,
+)
+from openclaw_update_fakes import SCHEMA_PROBE_1205, SCHEMA_PROBE_1206, write_agent_db, write_config, write_state_db
 
 env = start_fixtures.env
 PIN = "sha256:" + "a" * 64
@@ -74,6 +84,91 @@ def test_an_unreadable_database_does_not_hide_the_other_one(tmp_path: Path):
     _ = (tmp_path / STATE_DB).write_bytes(b"not a database" * 100)
     write_agent_db(tmp_path, user_version=45)
     assert schema_versions(tmp_path) == {AGENT_DB: 45}
+
+
+def test_config_version_is_the_version_that_last_wrote_the_config(tmp_path: Path):
+    write_config(tmp_path, "2026.12.7")
+    assert config_version(tmp_path) == (2026, 12, 7)
+
+
+@pytest.mark.parametrize("text", [" 2026.12.7 ", "2026.12.7-1", "2026.12.7-beta.1"])
+def test_config_version_reads_the_numeric_version_the_way_the_gateway_trims_it(tmp_path: Path, text: str):
+    write_config(tmp_path, text)
+    assert config_version(tmp_path) == (2026, 12, 7)
+
+
+def test_an_agent_without_a_config_has_no_config_version(tmp_path: Path):
+    assert config_version(tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {},
+        {"meta": {}},
+        {"meta": "2026.12.7"},
+        {"meta": {"lastTouchedVersion": 20261207}},
+        {"meta": {"lastTouchedVersion": ""}},
+        {"meta": {"lastTouchedVersion": "latest"}},
+    ],
+)
+def test_a_config_without_a_version_gives_no_evidence(tmp_path: Path, document: dict[str, object]):
+    _ = (tmp_path / CONFIG).write_text(json.dumps(document), encoding="utf-8")
+    assert config_version(tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"{", b"[]", b'"2026.12.7"', b"\xff\xfe\x00", b"[" * 50_000 + b"]" * 50_000],
+    ids=["truncated", "array", "string", "not text", "deeply nested array"],
+)
+def test_a_config_that_is_not_a_json_object_gives_no_evidence(tmp_path: Path, content: bytes):
+    _ = (tmp_path / CONFIG).write_bytes(content)
+    assert config_version(tmp_path) is None
+
+
+def test_an_oversized_config_gives_no_evidence(tmp_path: Path):
+    # Given a config that carries a version but is larger than the read bound, as a guest can make it.
+    document = {"meta": {"lastTouchedVersion": "2026.12.7"}, "padding": "x" * floor._CONFIG_LIMIT_BYTES}
+    _ = (tmp_path / CONFIG).write_text(json.dumps(document), encoding="utf-8")
+    assert config_version(tmp_path) is None
+
+
+def test_a_config_that_is_a_link_is_not_followed(tmp_path: Path):
+    # Given an openclaw.json the guest replaced with a link to a file outside its directory.
+    outside = tmp_path / "outside.json"
+    _ = outside.write_text(json.dumps({"meta": {"lastTouchedVersion": "2026.12.7"}}), encoding="utf-8")
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir()
+    (agent_dir / CONFIG).symlink_to(outside)
+    # Then it gives no evidence.
+    assert config_version(agent_dir) is None
+
+
+@pytest.mark.parametrize(
+    ("state", "config", "expected"),
+    [
+        ("2026.12.6", "2026.12.7", Stamp((2026, 12, 7), CONFIG)),
+        ("2026.12.7", "2026.12.6", Stamp((2026, 12, 7), STATE_DB)),
+        ("2026.12.6", "2026.12.6", Stamp((2026, 12, 6), STATE_DB)),
+        ("2026.12.6", None, Stamp((2026, 12, 6), STATE_DB)),
+        (None, "2026.12.7", Stamp((2026, 12, 7), CONFIG)),
+        (None, None, None),
+    ],
+)
+def test_the_newest_stamp_is_the_newer_of_the_state_database_and_the_config(
+    tmp_path: Path, state: str | None, config: str | None, expected: Stamp | None
+):
+    if state is not None:
+        write_state_db(tmp_path, state)
+    if config is not None:
+        write_config(tmp_path, config)
+    assert newest_stamp(tmp_path) == expected
+
+
+def test_a_config_nothing_stamped_is_no_stamp(tmp_path: Path):
+    write_config(tmp_path)
+    assert newest_stamp(tmp_path) is None
 
 
 @pytest.fixture
@@ -410,3 +505,82 @@ async def test_each_image_id_is_probed_once_across_guest_creations(env, monkeypa
         (IDS[IMAGE_1205], floor.PROBE_ROLE),
         (IDS[IMAGE_1205], preflight.PREFLIGHT_ROLE),
     ]
+
+
+# OpenClaw 2026.12.7 changes neither the schemas nor the stamp of a state database 2026.12.6 created, but `openclaw config
+# set` and the doctor of a login import write `meta.lastTouchedVersion` into openclaw.json, and a gateway of an older image
+# then exits 1 (`Refusing to run gateway state preparation ...`): the config's version is a stamp of its own.
+
+
+def _directory_of_2026_12_6(env, *, config: str | None):
+    """The env fixture with no guest and the directory a 2026.12.6 gateway creates: stamp 2026.12.6, schemas 42 and 45.
+
+    ``config`` is the version of the OpenClaw that last wrote its openclaw.json; None is a config nothing stamped, as after a boot.
+    """
+    manager, docker, record = _agent_with(env, state=None, agent=None)
+    agent_dir = manager._agent_dir(record.id)
+    write_state_db(agent_dir, "2026.12.6", user_version=42)
+    write_agent_db(agent_dir, user_version=45)
+    write_config(agent_dir, config)
+    return manager, docker, record
+
+
+@pytest.mark.usefixtures("fresh_cache", "fresh_targets")
+async def test_a_guest_is_not_created_from_an_image_older_than_the_config_a_newer_one_wrote(
+    env, monkeypatch: pytest.MonkeyPatch
+):
+    # Given that directory, a config 2026.12.7 wrote since, and the 2026.12.6 image.
+    manager, docker, record = _directory_of_2026_12_6(env, config="2026.12.7")
+    record.openclaw_image_id = IMAGE_1206
+    ran = _one_off_images(monkeypatch, docker)
+    monkeypatch.setattr(guest_start, "guest_ready", AsyncMock(return_value=True))
+    # When Start has to create the guest.
+    with pytest.raises(GuestStartPreflightError) as refusal:
+        await manager.start_container(record)
+    # Then it is refused as a configuration failure before a container exists to exit 1, though the database stamp and both
+    # schemas allow the image, and only the version probe ran.
+    assert refusal.value.code == "configuration_failed"
+    assert docker.runs == []
+    assert ran == [(IDS[IMAGE_1206], floor.PROBE_ROLE)]
+
+
+async def test_a_config_alone_is_enough_to_refuse_an_older_image(env, monkeypatch: pytest.MonkeyPatch):
+    # Given an agent whose only trace of OpenClaw is a config 2026.12.7 wrote (the doctor of its first login import).
+    manager, docker, record = _agent_with(env, state=None, agent=None)
+    write_config(manager._agent_dir(record.id), "2026.12.7")
+    monkeypatch.setattr(guest_start, "image_version", lambda *_args: (2026, 12, 6))
+    monkeypatch.setattr(guest_start, "guest_ready", AsyncMock(return_value=True))
+    # When Start has to create the guest from an image running 2026.12.6.
+    with pytest.raises(GuestStartPreflightError) as refusal:
+        await manager.start_container(record)
+    # Then it is refused.
+    assert refusal.value.code == "configuration_failed"
+    assert docker.runs == []
+
+
+@pytest.mark.usefixtures("fresh_cache", "fresh_targets")
+@pytest.mark.parametrize("config", [None, "2026.12.5", "2026.12.6"])
+async def test_the_same_directory_starts_on_the_2026_12_6_image_when_no_newer_config_wrote_it(
+    env, monkeypatch: pytest.MonkeyPatch, config: str | None
+):
+    # Given a config that nothing stamped, an older one wrote, or the image's own version wrote.
+    manager, docker, record = _directory_of_2026_12_6(env, config=config)
+    record.openclaw_image_id = IMAGE_1206
+    _ = _one_off_images(monkeypatch, docker)
+    monkeypatch.setattr(guest_start, "guest_ready", AsyncMock(return_value=True))
+    # When Start creates the guest.
+    _ = await manager.start_container(record)
+    # Then it ran on the image.
+    assert docker.images == [IMAGE_1206]
+
+
+async def test_the_image_that_wrote_the_config_starts_on_it(env, monkeypatch: pytest.MonkeyPatch):
+    # Given the directory whose config 2026.12.7 wrote, and the image running 2026.12.7 (schemas 42 and 45 as well).
+    manager, docker, record = _directory_of_2026_12_6(env, config="2026.12.7")
+    monkeypatch.setattr(guest_start, "image_version", lambda *_args: (2026, 12, 7))
+    monkeypatch.setattr(guest_start, "schema_targets", lambda *_args: {STATE_DB: 42, AGENT_DB: 45})
+    monkeypatch.setattr(guest_start, "guest_ready", AsyncMock(return_value=True))
+    # When Start creates the guest.
+    _ = await manager.start_container(record)
+    # Then it ran.
+    assert docker.images == [get_settings().MARACLAW_OPENCLAW_IMAGE]

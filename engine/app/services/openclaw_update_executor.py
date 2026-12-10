@@ -49,7 +49,7 @@ from app.services.guest_image import is_local_reference
 from app.services.guest_readiness import READY_TIMEOUT_SECONDS
 from app.services.openclaw_convergence import remove_convergence_copies
 from app.services.openclaw_update_docker import ContainerInfo
-from app.services.openclaw_update_floor import Version, state_version, version_text
+from app.services.openclaw_update_floor import Version, newest_stamp, version_text
 from app.services.openclaw_update_preflight import Outcome, Staged, Verdict, decide, discard, read_output, stage
 from app.services.openclaw_update_snapshot import commit_snapshot, drop_snapshot, restore_snapshot
 from app.services.openclaw_update_store import UpgradeStore
@@ -225,15 +225,16 @@ class UpgradeExecutor:
         if old is None:
             await self.store.finish_failed(run.id, NOT_RUNNING)
             return
-        written_by = await to_thread.run_sync(state_version, agent_dir)
-        if written_by is not None and target.version < written_by:
+        stamp = await to_thread.run_sync(newest_stamp, agent_dir)
+        if stamp is not None and target.version < stamp.version:
             logger.warning(
-                "[OpenClawUpdate] refused downgrade run={} agent={}: {} runs OpenClaw {}, the state was written by {}",
+                "[OpenClawUpdate] refused downgrade run={} agent={}: {} runs OpenClaw {}, {} was written by {}",
                 run.id,
                 agent.id,
                 target.image,
                 version_text(target.version),
-                version_text(written_by),
+                stamp.path,
+                version_text(stamp.version),
             )
             await self.store.finish_failed(run.id, DOWNGRADE_REFUSED)
             return

@@ -4,38 +4,49 @@ OpenClaw migrates its state databases in place at the first boot of a newer vers
 them and exits 78 (docs/openclaw-updates.md, One-way schema floor). Two checks guard a guest creation, and either one
 refuses:
 
-* The stamp. The state database records a version in ``schema_meta.app_version``, the column OpenClaw reads itself for
-  "It was written by OpenClaw <version>", and the image must not be older than it. It is the version that CREATED the
-  database: a gateway boot and the startup migration from schema 40 to 41 left it in the lab, while OpenClaw's
-  schema-ensure path (a fresh database, a repair, other migrations) rewrites it with the running version, and the
-  2026.12.6 migration of the state database from 41 to 42 left it at 2026.12.5 (lab 2026-12-09). So a state created on
-  an older image keeps that version after newer images migrated it, and the stamp does not refuse an older image then.
+* The stamp. The agent's state records the version of an OpenClaw that wrote it in two files, and the image must not be
+  older than the newer of the two (`newest_stamp`):
+  - The state database records a version in ``schema_meta.app_version``, the column OpenClaw reads itself for "It was
+    written by OpenClaw <version>". It is the version that CREATED the database: a gateway boot and the startup
+    migration from schema 40 to 41 left it in the lab, while OpenClaw's schema-ensure path (a fresh database, a repair,
+    other migrations) rewrites it with the running version, and the 2026.12.6 migration of the state database from 41 to
+    42 left it at 2026.12.5 (lab 2026-12-09). So a state created on an older image keeps that version after newer
+    images migrated it, and this stamp does not refuse an older image then.
+  - ``openclaw.json`` records ``meta.lastTouchedVersion``, the version that last WROTE the config: ``openclaw config set``
+    and the doctor of a login import write it, a gateway boot does not (lab 2026-12-10). The gateway reads it itself and
+    exits 1 when its own version is older (``Refusing to run gateway state preparation because this OpenClaw binary (X)
+    is older than the config last written by OpenClaw Y.``). 2026.12.7 adds no schema step and leaves the database
+    stamp of a state 2026.12.6 created alone, so this one is the only stamp that tells those two images apart.
 * The exact schema. ``PRAGMA user_version`` of each database the agent has (`schema_versions`) must not be above the
   schema the image itself runs, which `openclaw_update_preflight.schema_targets` reads from the image. It is the floor
   that works when the stamp does not.
 
-A database that is missing, unreadable, unstamped or at version 0 gives no evidence, and the gateway's own exit 78 and
-the cutover preflight are the backstop there.
+A file that is missing, unreadable, unstamped or at version 0 gives no evidence, and the gateway's own exit 78 and exit 1
+and the cutover preflight are the backstop there.
 """
 
 import sqlite3
 from collections.abc import Generator
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 from uuid import UUID
 
 from pywhales import DockerClient
 
-from app.core.json_types import object_call
+from app.core.json_types import is_str_dict, json_as_str, json_loads_value, object_call
 from app.core.logging import logger
 from app.services.agent_state_snapshot import CONTAINER_TMP, STATE_DBS, run_one_off
 from app.services.agent_state_snapshot_restore import banner_version, parse_version
-from app.services.storage_runtime.channel_files import open_guest_file
+from app.services.storage_runtime.channel_files import open_guest_file, read_guest_file
 
 type Version = tuple[int, ...]
 
 STATE_DB: Final = "state/openclaw.sqlite"
+CONFIG: Final = "openclaw.json"
+# The guest can write its config, so one read stops here; an OpenClaw config is a few kilobytes.
+_CONFIG_LIMIT_BYTES: Final = 4 * 1024 * 1024
 PROBE_ROLE: Final = "version"
 _PROBE_SCRIPT: Final = "timeout -s KILL 30 openclaw --version"
 _PROBE_ENVS: Final = {"HOME": CONTAINER_TMP, "TMPDIR": CONTAINER_TMP}
@@ -81,6 +92,43 @@ def state_version(agent_dir: Path) -> Version | None:
             return parse_version(text)
         case _:
             return None
+
+
+def config_version(agent_dir: Path) -> Version | None:
+    """The OpenClaw version that last wrote the agent's ``openclaw.json``; None when there is no evidence of one.
+
+    It is ``meta.lastTouchedVersion``, the field the gateway checks itself. The guest can write the file, so it is read
+    through a contained descriptor and a size bound. A config that is missing, unreadable, too large, not a JSON object
+    or without a version string gives no evidence, like `state_version`: the gateway's own exit 1 stays the backstop.
+    """
+    try:
+        document = json_loads_value(read_guest_file(agent_dir, CONFIG, _CONFIG_LIMIT_BYTES))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        logger.warning("[OpenClawUpdate] config unreadable: {}", type(exc).__name__)
+        return None
+    meta = document.get("meta") if is_str_dict(document) else None
+    text = json_as_str(meta.get("lastTouchedVersion")) if is_str_dict(meta) else None
+    return None if text is None else parse_version(text.strip())
+
+
+@dataclass(frozen=True, slots=True)
+class Stamp:
+    """An OpenClaw version the agent's state records, and the file below the agent directory that holds it."""
+
+    version: Version
+    path: str
+
+
+def newest_stamp(agent_dir: Path) -> Stamp | None:
+    """The newest OpenClaw version the agent's state records, and the file that holds it; None without evidence."""
+    stamps = [
+        Stamp(version, path)
+        for path, version in ((STATE_DB, state_version(agent_dir)), (CONFIG, config_version(agent_dir)))
+        if version is not None
+    ]
+    return max(stamps, key=lambda stamp: stamp.version, default=None)
 
 
 def schema_versions(agent_dir: Path) -> dict[str, int]:
