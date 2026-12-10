@@ -1,7 +1,9 @@
-r"""The engine's real reads of OpenClaw's guest databases, run against the DDL a 2026.12.1 guest ships.
+r"""The engine's real reads of OpenClaw's guest databases, run against the DDL of every guest in ``GUESTS``.
 
-``fixtures/openclaw_2026_12_1_schema.sql`` holds the CREATE text of every table and index the engine reads, copied
-from a real guest. Each case builds both databases from it and calls one production read path. SQLite resolves table
+``fixtures/openclaw_<version>_schema.sql`` holds the CREATE text of every table and index the engine reads, copied
+from a real guest of that OpenClaw version. ``GUESTS`` has one guest per OpenClaw schema step: a guest is added at
+each step and the older ones stay while the fleet may still hold guests created by those images. Each case builds both
+databases from one guest's fixture and calls one production read path. SQLite resolves table
 and column names when it prepares a statement, so a renamed or dropped column raises "no such column" here even over
 empty tables. Some paths stop before their query when a table is empty (``successful_recovery`` and
 ``interruption`` need a ``session_nodes`` row), others turn ``sqlite3.Error`` into a quiet default
@@ -9,7 +11,7 @@ empty tables. Some paths stop before their query when a table is empty (``succes
 therefore seeds the one row each of those needs, and the cases assert what a path returns, not only that nothing was
 raised.
 
-Refresh for a new OpenClaw image (the next version bump):
+Refresh recipe: add a guest for a new OpenClaw image (the next version bump):
 
 1. Run one turn on a guest of the new image, stop it, and copy ``agents/main/agent/openclaw-agent.sqlite`` and
    ``state/openclaw.sqlite`` out of its state directory together with their ``-wal`` and ``-shm`` files.
@@ -47,8 +49,9 @@ Refresh for a new OpenClaw image (the next version bump):
                    ):
                        print(sql + ";")
 
-4. Point ``FIXTURE`` below at the new file and run this module: each failure names a read the new schema broke.
-   When the engine starts reading another table, add it to the script's table list and to a case here.
+4. Add a ``Guest`` for the new file to ``GUESTS`` below, keeping the older ones, and run this module: each failure
+   names a read the new schema broke. When the engine starts reading another table, add it to the script's table list
+   and to a case here.
 """
 
 import json
@@ -57,6 +60,7 @@ import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
@@ -67,9 +71,9 @@ from app.services.agent_state_snapshot_archive import SnapshotRejectedError, _ch
 from app.services.company_transfer_credentials import scrub_credentials
 from app.services.openclaw_guest_reads import GuestReadError, Turn, read_turns
 from app.services.openclaw_transcript import TranscriptQuery, open_transcript
-from app.services.openclaw_update_floor import state_version
+from app.services.openclaw_update_floor import Version, state_version
 
-FIXTURE = Path(__file__).parent / "fixtures" / "openclaw_2026_12_1_schema.sql"
+FIXTURES = Path(__file__).parent / "fixtures"
 AGENT_DB = "agents/main/agent/openclaw-agent.sqlite"
 STATE_DB = "state/openclaw.sqlite"
 MESSAGE = uuid4()
@@ -81,9 +85,35 @@ PROFILE = "openai-codex:default"
 ENTRY = {"status": "killed", "abortedLastRun": True, "lastRunId": RUN}
 
 
-def build_guest(root: Path) -> None:
+@dataclass(frozen=True)
+class Guest:
+    """A real guest: its schema fixture, the ``schema_meta`` row ``build_guest`` seeds and the version read back."""
+
+    fixture: Path
+    state_schema_version: int
+    app_version: str
+    expected_state_version: Version
+
+
+GUESTS = [
+    Guest(
+        fixture=FIXTURES / "openclaw_2026_12_1_schema.sql",
+        state_schema_version=41,
+        app_version="2026.12.1",
+        expected_state_version=(2026, 12, 1),
+    ),
+    Guest(
+        fixture=FIXTURES / "openclaw_2026_12_6_schema.sql",
+        state_schema_version=42,
+        app_version="2026.12.6",
+        expected_state_version=(2026, 12, 6),
+    ),
+]
+
+
+def build_guest(root: Path, guest: Guest) -> None:
     sections = re.findall(
-        r"^-- @database (\S+)\n(.*?)(?=^-- @database |\Z)", FIXTURE.read_text(), re.DOTALL | re.MULTILINE
+        r"^-- @database (\S+)\n(.*?)(?=^-- @database |\Z)", guest.fixture.read_text(), re.DOTALL | re.MULTILINE
     )
     for relative, statements in sections:
         database = root / relative
@@ -111,7 +141,8 @@ def build_guest(root: Path) -> None:
         )
         _ = db.execute(
             "INSERT INTO schema_meta (meta_key, role, schema_version, app_version, created_at, updated_at) "
-            "VALUES ('primary', 'global', 41, '2026.12.1', 0, 0)"
+            "VALUES ('primary', 'global', ?, ?, 0, 0)",
+            (guest.state_schema_version, guest.app_version),
         )
 
 
@@ -159,21 +190,33 @@ def credential_scrub(root: Path) -> object:
         ]
 
 
-READS = [
-    pytest.param(transcript_page, ((),), id="transcript_page"),
-    pytest.param(transcript_terminal, None, id="transcript_terminal"),
-    pytest.param(guest_reads, [False, False], id="guest_reads"),
-    pytest.param(snapshot_quiescence, None, id="snapshot_quiescence"),
-    pytest.param(stored_oauth_profiles, {PROFILE}, id="stored_oauth_profiles"),
-    pytest.param(stored_login_replacement, [{PROFILE}, set(), {PROFILE}], id="stored_login_replacement"),
-    pytest.param(credential_scrub, [(0,), (0,)], id="credential_scrub"),
-    pytest.param(state_version, (2026, 12, 1), id="state_version"),
+@dataclass(frozen=True)
+class Read:
+    name: str
+    call: Callable[[Path], object]
+    expected: object
+
+
+SHARED_READS = [
+    Read("transcript_page", transcript_page, ((),)),
+    Read("transcript_terminal", transcript_terminal, None),
+    Read("guest_reads", guest_reads, [False, False]),
+    Read("snapshot_quiescence", snapshot_quiescence, None),
+    Read("stored_oauth_profiles", stored_oauth_profiles, {PROFILE}),
+    Read("stored_login_replacement", stored_login_replacement, [{PROFILE}, set(), {PROFILE}]),
+    Read("credential_scrub", credential_scrub, [(0,), (0,)]),
+]
+
+CASES = [
+    pytest.param(guest, read.call, read.expected, id=f"{guest.app_version}-{read.name}")
+    for guest in GUESTS
+    for read in (*SHARED_READS, Read("state_version", state_version, guest.expected_state_version))
 ]
 
 
-@pytest.mark.parametrize(("read", "expected"), READS)
-def test_engine_reads_resolve_against_the_2026_12_1_schema(
-    tmp_path: Path, read: Callable[[Path], object], expected: object
+@pytest.mark.parametrize(("guest", "read", "expected"), CASES)
+def test_engine_reads_resolve_against_each_openclaw_schema(
+    tmp_path: Path, guest: Guest, read: Callable[[Path], object], expected: object
 ) -> None:
-    build_guest(tmp_path)
+    build_guest(tmp_path, guest)
     assert read(tmp_path) == expected
