@@ -68,6 +68,15 @@ class TaskClaim:
     token: UUID
 
 
+@dataclass(frozen=True, slots=True)
+class LiveTaskClaim:
+    """A ``doing`` task under an unexpired lease, with the lease time left as the database clock counts it."""
+
+    task: TaskRecord
+    claim: TaskClaim
+    lease_left_seconds: float
+
+
 @dataclass(slots=True)
 class TaskLogRecord:
     """Progress log entry for a task."""

@@ -193,6 +193,39 @@ class GatewayMessageDAO(GatewayMessageDeliveryDAO):
             )
             return True
 
+    async def latest_for_conversation(self, agent_id: UUID, conversation_id: str) -> GatewayMessageRecord | None:
+        """The newest message of one agent's conversation, whatever its status, or ``None``."""
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"SELECT {self._select_list()} FROM gateway_messages "
+                "WHERE agent_id = %(agent)s AND conversation_id = %(conversation)s "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                {"agent": agent_id, "conversation": conversation_id},
+            )
+            return self.record_factory(row) if row is not None else None
+
+    async def cancel_pending(self, message_id: UUID, agent_id: UUID, *, result: str) -> bool:
+        """End a message that is still pending with ``result``, keeping its conversation id; ``False`` once it was claimed.
+
+        Like ``cancel_anchor`` but for a message no lane lock protects: the ``pending`` guard in the statement is the
+        race fence, so a row the dispatcher delivered first is never touched.
+        """
+        async with self.session() as db:
+            row = await db.fetchone(
+                "UPDATE gateway_messages SET status = 'completed', result = %(result)s, "
+                "completed_at = clock_timestamp() "
+                "WHERE id = %(id)s AND agent_id = %(agent)s AND status = 'pending' RETURNING id",
+                {"id": message_id, "agent": agent_id, "result": result},
+            )
+            if row is None:
+                return False
+            await db.execute(
+                "DELETE FROM gateway_report_deliveries WHERE message_id = %(id)s "
+                "AND delivered_at IS NULL AND terminal_at IS NULL",
+                {"id": message_id},
+            )
+            return True
+
     async def claim_ordinary_head(self, message_id: UUID, agent_id: UUID) -> GatewayMessageRecord | None:
         """Claim an ordinary lane head after the caller has locked its agent row."""
         async with self.session() as db:

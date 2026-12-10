@@ -10,12 +10,12 @@ from typing import ClassVar, final, override
 from uuid import UUID, uuid4
 
 from app.core.domain.tasks import TaskStatus, TaskType
-from app.core.json_types import int_from_row, str_from_row, uuid_from_row
+from app.core.json_types import float_from_row, int_from_row, str_from_row, uuid_from_row
 from app.dao.base import BaseDAO
 from app.db.connection import DbConnection
 from app.db.pool import get_pool
 from app.db.session import transaction
-from app.records.task import TaskClaim, TaskLogRecord, TaskRecord
+from app.records.task import LiveTaskClaim, TaskClaim, TaskLogRecord, TaskRecord
 
 _TASK_COLUMNS = (
     "id",
@@ -292,6 +292,29 @@ class TaskDAO(BaseDAO[TaskRecord]):
                 {"limit": limit, "content": log},
             )
         return [uuid_from_row(row["task_id"]) for row in rows]
+
+    async def list_live_claims(self, *, limit: int) -> list[LiveTaskClaim]:
+        """Up to ``limit`` ``doing`` tasks under an unexpired lease, oldest lease first, for the goal supervisor.
+
+        Each carries the lease time left, read on the database clock like every lease check, so a process with a skewed
+        clock sees the same elapsed time as the settle statements do.
+        """
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT {self._select_list()}, "
+                "EXTRACT(EPOCH FROM lease_expires_at - clock_timestamp())::float8 AS lease_left "
+                "FROM tasks WHERE status = 'doing' AND claim_token IS NOT NULL "
+                "AND lease_expires_at > clock_timestamp() ORDER BY lease_expires_at, id LIMIT %(limit)s",
+                {"limit": limit},
+            )
+        claims: list[LiveTaskClaim] = []
+        for row in rows:
+            task = TaskRecord.from_row(row)
+            if task.claim_token is not None:
+                claims.append(
+                    LiveTaskClaim(task, TaskClaim(task.id, task.claim_token), float_from_row(row["lease_left"]))
+                )
+        return claims
 
     async def delete_with_logs(self, task_id: UUID) -> TaskRecord | None:
         """Delete task logs then the task row; return the deleted task when present."""
