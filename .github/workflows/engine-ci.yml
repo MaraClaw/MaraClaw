@@ -30,7 +30,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "26.14.0"
+          node-version: "26.15.0"
       - name: Test native gateway RPC
         run: node --test tests/openclaw_gateway_rpc.test.mjs
 
@@ -46,7 +46,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "26.14.0"
+          node-version: "26.15.0"
           cache: npm
           cache-dependency-path: engine/connectors/whatsapp/package-lock.json
       - name: Install locked bridge dependencies
@@ -68,7 +68,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "26.14.0"
+          node-version: "26.15.0"
           cache: npm
           cache-dependency-path: engine/connectors/zalo_personal/package-lock.json
       - name: Install locked bridge dependencies
@@ -88,7 +88,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "26.14.0"
+          node-version: "26.15.0"
           cache: npm
           cache-dependency-path: engine/connectors/zalo_bot/package-lock.json
       - name: Install locked bridge dependencies
@@ -221,7 +221,7 @@ jobs:
           } >> "$GITHUB_ENV"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "26.14.0"
+          node-version: "26.15.0"
       - name: Build Python test bridge helpers
         run: |
           npm ci --prefix connectors/whatsapp
@@ -316,7 +316,7 @@ jobs:
           } >> "$GITHUB_ENV"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "26.14.0"
+          node-version: "26.15.0"
       - name: Build Python test bridge helpers
         run: |
           npm ci --prefix connectors/whatsapp

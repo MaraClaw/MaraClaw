@@ -2,7 +2,7 @@
 
 # ─── MaraClaw admin console (web-a) ─────────────────────────────────────────
 # Multi-stage production image:
-#   1) deps    - install lockfile deps on Node 26.14.0 (cache-friendly layer)
+#   1) deps    - install lockfile deps on Node 26.15.0 (cache-friendly layer)
 #   2) build   - typecheck + Vite production bundle
 #   3) runtime - unprivileged Caddy serves dist and proxies /api/ to engine
 #
@@ -18,7 +18,7 @@
 # to http://maraclaw-engine:8000 without stripping /api from the request URI.
 
 # ─── Dependencies ───────────────────────────────────────────────────────────
-FROM node:26.14.0-trixie-slim AS deps
+FROM node:26.15.0-trixie-slim AS deps
 
 WORKDIR /app
 
@@ -28,7 +28,7 @@ RUN npm install -g npm@12.2.3 && npm ci --no-audit --no-fund \
   && npm cache clean --force
 
 # ─── Build ──────────────────────────────────────────────────────────────────
-FROM node:26.14.0-trixie-slim AS build
+FROM node:26.15.0-trixie-slim AS build
 
 WORKDIR /app
 
