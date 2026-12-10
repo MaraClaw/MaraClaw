@@ -164,6 +164,10 @@ async def update_task(
     if not task:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
 
+    if data.status is not None and data.status != task.status:
+        from app.services.task_goal_supervisor import CHANGED_PAUSE_NOTE, stop_task_goal
+
+        await stop_task_goal(task, CHANGED_PAUSE_NOTE)
     updated = await task_dao.update(db_obj=task, obj_in=data.model_dump(exclude_unset=True))
     return await _enrich_task_out(updated)
 

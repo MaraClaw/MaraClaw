@@ -87,7 +87,7 @@ async def _manage_tasks(
                 schedule_background_task(execute_task(task.id, agent_id, claim), f"execute task {task.id}")
             await _sync_tasks_to_file(agent_id, ws)
             if claim is None:
-                return f"✅ Task created: {title} - not started yet: {BUSY_AGENT_LOG}"
+                return f"✅ Task created: {title} - {BUSY_AGENT_LOG}"
             return f"✅ Task created: {title} - auto-execution started"
         # Supervision task - reminder engine will pick it up
         target = args.get("supervision_target_name", "someone")
@@ -104,6 +104,10 @@ async def _manage_tasks(
         if not task:
             return f"No task found matching '{title}'"
         old = task.status
+        if task_status != old:
+            from app.services.task_goal_supervisor import CHANGED_PAUSE_NOTE, stop_task_goal
+
+            await stop_task_goal(task, CHANGED_PAUSE_NOTE)
         updates: dict[str, object] = {"status": task_status}
         if args["status"] == "done":
             updates["completed_at"] = datetime.now(UTC)
@@ -116,6 +120,9 @@ async def _manage_tasks(
         if not task:
             return f"No task found matching '{title}'"
         task_title = task.title
+        from app.services.task_goal_supervisor import DELETED_PAUSE_NOTE, stop_task_goal
+
+        await stop_task_goal(task, DELETED_PAUSE_NOTE, log_failure=False)
         _ = await task_dao.delete_with_logs(task.id)
         await _sync_tasks_to_file(agent_id, ws)
         return f"✅ Task deleted: {task_title}"
