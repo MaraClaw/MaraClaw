@@ -39,6 +39,7 @@ unresumable state fail rather than replacing a guest. A guest in Docker state `r
 way back, so it fails as `readiness_failed` and the start retries on its schedule; paused, dead and other states
 park the start (`configuration_failed`, `next_retry_at` null) until an operator acts.
 If none exists, the engine prepares and creates one, then checks readiness.
+A guest that passes readiness also has the `*.convergence` copies OpenClaw 2026.12.6 left in its state directory removed before `running` is published ([why that is safe](openclaw-updates.md#one-way-schema-floor)).
 `POST /api/agents/{agent_id}/start` waits for none of this. It answers **202** with the `AgentOut` as it was before
 the start (status unchanged, for example `stopped`) once the start operation is committed or joined, and the start
 then runs as a tracked route background task in the same process
@@ -1126,6 +1127,13 @@ entry a guest wrote, and `meta.migrations.skillWorkshopPlugin: true` travels wit
 entry without that marker. Skills a guest already learned stay untouched and visible: the engine never deletes or
 hides them. No setting stops an agent with `exec` from writing a `SKILL.md` into the agent's `workshop-skills`
 directory, which every later session of that agent loads.
+
+OpenClaw 2026.12.6 moved personal-library authoring from `skill_workshop` to its own `skill_library` tool, which the
+generated `tools.deny` lists too. The gateway's first boot adds the entry to an existing config by itself and records
+`meta.migrations.skillLibraryToolSplit: true`, but the generated `tools` block replaces the guest's on every engine
+write while that marker stays, so the gateway never adds the entry again (lab, 2026-12-09: before the engine's first
+write `dispatch_action` answered `Unknown tool id: skill_library`; after it, and after a stop and start, `tool_search`
+found the tool and `dispatch_action` reached its argument validation. A 2026.12.5 guest has the tool in every phase).
 
 On a running guest these keys, like `gateway.controlUi.enabled`, hot-apply when the engine replaces
 `openclaw.json`: no gateway restart (lab: same process, `RestartCount` 0). While a turn is in flight OpenClaw
