@@ -1,4 +1,5 @@
 import json
+import shutil
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -174,6 +175,12 @@ PROFILE_ROWS = {
     "state": "SELECT count(*) FROM config_machine_state WHERE state_key = 'authProfiles.store'",
 }
 SIDECARS = ["-wal", "-shm", "-journal"]
+# The names OpenClaw 2026.12.6 gave the copies it wrote beside both databases on the first start of an older state.
+RELEASE_CONVERGENCE = "pre-2026.12.6-release-d2bdde99bd3e-2026-12-08T20-56-39.852Z.convergence"
+CONVERGENCE_COPIES = {
+    "agent": f"agents/main/agent/openclaw-agent.sqlite.{RELEASE_CONVERGENCE}",
+    "state": f"state/openclaw.sqlite.{RELEASE_CONVERGENCE}",
+}
 
 
 @pytest.mark.parametrize("free", [True, False])
@@ -208,6 +215,22 @@ def test_credential_scrub_removes_every_backup_and_archive_copy(guest: Path, fre
         assert not (guest / "openclaw.json").exists()
     else:
         assert json.loads((guest / "openclaw.json").read_text()) == {"gateway": {"port": 1}}
+
+
+@pytest.mark.parametrize("free", [True, False])
+@pytest.mark.parametrize("kind", ["agent", "state"])
+def test_credential_scrub_removes_the_release_convergence_database_copy(guest: Path, kind: str, free: bool) -> None:
+    # Given a credential-bearing database copy OpenClaw wrote before converging a new build, and a file beside it.
+    database = guest_database(guest, kind)
+    copy = guest / CONVERGENCE_COPIES[kind]
+    shutil.copyfile(database, copy)
+    seal = database.with_name(f"{database.name}.seal")
+    seal.write_text("retained seal", encoding="utf-8")
+    # When the credentials are scrubbed.
+    credentials.scrub_credentials(guest, free=free, source_tool_names=frozenset())
+    # Then the copy is gone in both transfer modes, and the unrelated file stays.
+    assert not copy.exists()
+    assert seal.read_text() == "retained seal"
 
 
 @pytest.mark.parametrize("free", [True, False])

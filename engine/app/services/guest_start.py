@@ -41,9 +41,13 @@ from app.services.guest_image import ensure_guest_image
 from app.services.guest_limits import GuestLimits, limits_differ, resolve_guest_limits
 from app.services.guest_readiness import guest_ready
 from app.services.llm.router import load_agent_model_bundle
-from app.services.openclaw_update_floor import image_version, state_version, version_text
+from app.services.openclaw_convergence import remove_convergence_copies
+from app.services.openclaw_update_floor import image_version, schema_versions, state_version, version_text
+from app.services.openclaw_update_preflight import schema_targets
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from pywhales import DockerClient
     from pywhales.components.container.models import ContainerConfig, ContainerHostConfig, ContainerState, Mount
 
@@ -100,29 +104,64 @@ def _restart_image(
 
 
 async def _require_state_floor(client: DockerClient, agent: AgentRecord, agent_dir: Path, image: str) -> None:
-    """Refuse to create a guest from an image older than the OpenClaw version the agent's state records.
+    """Refuse to create a guest from an image that cannot run the state the agent holds.
 
-    Only a creation gets here, never the start of an existing container, and only an agent that has state pays for
-    the image's version probe, which runs once per image id.
+    Two independent checks, either of which refuses: the image must not be older than the OpenClaw version the state
+    database records, and no database of the agent may be at a schema newer than the one the image itself runs
+    (`openclaw_update_floor`). Only a creation gets here, never the start of an existing container, and only an agent
+    that has state pays for the image's probes, each of which runs once per image id.
     """
     written_by = await to_thread.run_sync(state_version, agent_dir)
-    if written_by is None:
+    found = await to_thread.run_sync(schema_versions, agent_dir)
+    if written_by is None and not found:
         return
     operation = start_operation_id.get()
     await assert_start_active(operation)
     await ensure_guest_image(client, image)
-    runs = await run_docker(image_version, client, image, agent.id, abandon_on_cancel=True)
-    if runs < written_by:
-        logger.warning(
-            "Refused guest of agent {}: image {} runs OpenClaw {}, the state was written by {}",
-            agent.id,
-            image,
-            version_text(runs),
-            version_text(written_by),
-        )
-        raise GuestStartPreflightError(
-            "Guest image is older than the OpenClaw that wrote the agent's state", code="configuration_failed"
-        )
+    if written_by is not None:
+        runs = await run_docker(image_version, client, image, agent.id, abandon_on_cancel=True)
+        if runs < written_by:
+            logger.warning(
+                "Refused guest of agent {}: image {} runs OpenClaw {}, the state was written by {}",
+                agent.id,
+                image,
+                version_text(runs),
+                version_text(written_by),
+            )
+            raise GuestStartPreflightError(
+                "Guest image is older than the OpenClaw that wrote the agent's state", code="configuration_failed"
+            )
+    if found:
+        await _require_schema_floor(client, agent, image, found)
+
+
+async def _require_schema_floor(client: DockerClient, agent: AgentRecord, image: str, found: Mapping[str, int]) -> None:
+    """Refuse an image whose own schema is older than one of the agent's databases (``found``, by path).
+
+    A probe that failed or a database the image's preflight names no schema for gives no evidence and the start goes
+    on: the gateway's own exit 78 and the cutover preflight stay the backstop.
+    """
+    try:
+        targets = await run_docker(schema_targets, client, image, agent.id, abandon_on_cancel=True)
+    except (OSError, DockerException) as exc:
+        logger.warning("Schema probe of image {} failed for agent {}: {}", image, agent.id, type(exc).__name__)
+        return
+    for relative, number in found.items():
+        target = targets.get(relative)
+        if target is None:
+            logger.warning("Image {} names no schema for {} of agent {}", image, relative, agent.id)
+        elif number > target:
+            logger.warning(
+                "Refused guest of agent {}: image {} runs schema {} of {}, the database is at {}",
+                agent.id,
+                image,
+                target,
+                relative,
+                number,
+            )
+            raise GuestStartPreflightError(
+                "Guest image runs an older database schema than the agent's state", code="configuration_failed"
+            )
 
 
 async def _apply_limits(client: DockerClient, agent: AgentRecord, reference: str, limits: GuestLimits) -> None:
@@ -191,8 +230,11 @@ async def _quiesce(client: DockerClient, agent: AgentRecord, reference: str, *, 
         await run_docker(partial(client.container.stop, reference, time=GUEST_STOP_TIMEOUT_SECONDS))
 
 
-async def _await_ready(client: DockerClient, agent: AgentRecord, *, created: bool) -> str:
-    """Require bounded application readiness of the agent's recorded guest before publishing ``running``."""
+async def _await_ready(client: DockerClient, agent: AgentRecord, *, created: bool, agent_dir: Path) -> str:
+    """Require bounded application readiness of the agent's recorded guest before publishing ``running``.
+
+    A guest that passed readiness also loses the convergence copies OpenClaw left in its state directory.
+    """
     reference = agent.container_id
     if reference is None:
         raise GuestStartPreflightError("Guest reference is missing")
@@ -211,6 +253,7 @@ async def _await_ready(client: DockerClient, agent: AgentRecord, *, created: boo
         await _quiesce(client, agent, reference, created=created)
         agent.status = AgentStatus.ERROR
         raise GuestStartPreflightError("Guest did not become ready", code="readiness_failed")
+    await to_thread.run_sync(remove_convergence_copies, agent_dir)
     agent.status = AgentStatus.RUNNING
     agent.last_active_at = datetime.now(UTC)
     return reference
@@ -265,7 +308,7 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
                         return None
                     if layer_blocked:
                         await remeasure_after_recreation(agent)
-                    return await _await_ready(client, agent, created=True)
+                    return await _await_ready(client, agent, created=True, agent_dir=manager._agent_dir(agent.id))
             target: GuestLimits | None = None
             if resume:
                 if host_config is None or host_config.memory is None:
@@ -314,7 +357,7 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
             )
             if reference is None:
                 return None
-        return await _await_ready(client, agent, created=created)
+        return await _await_ready(client, agent, created=created, agent_dir=manager._agent_dir(agent.id))
     except DockerException as exc:
         raise GuestStartPreflightError("Guest start inspection or readiness failed", code="runtime_failed") from exc
     except ClientNotFoundError as exc:
