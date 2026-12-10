@@ -74,6 +74,10 @@ def scrub_credentials(agent_dir: Path, *, free: bool, source_tool_names: frozens
         "agents/main/agent/auth-profiles.json.*",
         "credentials/oauth.json.*",
         "state/openclaw.sqlite.pre-startup-migration-*.bak",
+        # OpenClaw copies every outdated or pending target before it converges on the first start of each new build,
+        # and its own pruning leaves those copies, which still hold the profile rows the live databases lose below.
+        "state/openclaw.sqlite.pre-*.convergence",
+        "agents/main/agent/openclaw-agent.sqlite.pre-*.convergence",
     ):
         for path in list(agent_dir.glob(pattern)):
             remove_artifact(agent_dir, path.relative_to(agent_dir).as_posix())
