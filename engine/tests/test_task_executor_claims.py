@@ -79,6 +79,7 @@ def run(monkeypatch: pytest.MonkeyPatch) -> Start:
     monkeypatch.setattr(task_executor, "claim_task", claim)
     monkeypatch.setattr(task_executor.task_dao, "release", release)
     monkeypatch.setattr(task_executor.task_dao, "get_for_agent", AsyncMock(return_value=task))
+    monkeypatch.setattr(task_executor.task_dao, "get", AsyncMock(return_value=task))
     monkeypatch.setattr(task_executor.task_log_dao, "create", add_log)
     monkeypatch.setattr(task_executor.agent_dao, "get", AsyncMock(return_value=agent))
     monkeypatch.setattr(task_executor, "connection_ctx", transaction)
@@ -262,7 +263,10 @@ async def test_a_preclaimed_callback_with_a_stale_token_queues_nothing_and_chang
 
 async def test_recovery_does_not_execute_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
     recover = AsyncMock(
-        side_effect=[[RecoveredTask(uuid4(), None)] * task_lease.RECOVERY_BATCH, [RecoveredTask(uuid4(), None)]]
+        side_effect=[
+            [RecoveredTask(uuid4(), None, uuid4())] * task_lease.RECOVERY_BATCH,
+            [RecoveredTask(uuid4(), None, uuid4())],
+        ]
     )
     execute = AsyncMock()
     monkeypatch.setattr(task_lease.task_dao, "recover_expired", recover)

@@ -7,7 +7,9 @@ goal's note; an active one is held to the run budget and a stall limit and pause
 no goal after the start deadline gives up its queued start. Every settle is fenced on the claim token and its lease, so a
 task someone else already moved is left alone, and goal state that cannot be read settles nothing.
 
-The note a goal carries is text the guest wrote: it is cut, stored in the task log and never interpreted or logged.
+The note a goal carries is text the guest wrote: it is cut, stored in the task log and never interpreted or logged. A
+settle that won its fence also tells the chat a task was started from, once, after the settle committed
+(`chat_goal.post_end_notice`, which redacts the note); a failed notice never changes the settle.
 """
 
 import sqlite3
@@ -34,7 +36,7 @@ from app.services.activity_logger import log_activity
 from app.services.openclaw_gateway_rpc import GoalPauseOutcome, GoalPauseResult, pause_task_goal
 from app.services.openclaw_transcript import GoalStatus, SessionGoal, SessionGoalUnreadableError, read_session_goal
 from app.services.openclaw_turns import task_goal_conversation_id, task_goal_session_key
-from app.services.task_lease import lease_seconds
+from app.services.task_lease import GoalEnd, lease_seconds
 
 SUPERVISE_BATCH: Final = 200
 NOTE_MAX_CHARS: Final = 500
@@ -217,7 +219,7 @@ async def _supervise(live: LiveTaskClaim) -> None:
             headline = (
                 f"⏸ The goal is {goal.status.value.replace('_', ' ')} ({_counters(goal)}); the task returned to pending"
             )
-            _ = await _release(task, claim, _with_note(headline, goal))
+            _ = await _release(task, claim, _with_note(headline, goal), GoalEnd.GUEST_STOPPED, goal.last_status_note)
 
 
 def _guest_dir(agent: AgentRecord) -> Path:
@@ -257,6 +259,7 @@ async def _complete(task: TaskRecord, claim: TaskClaim, goal: SessionGoal) -> No
         return
     _memory.forget(task.id)
     logger.info("[TaskGoal] Task {} {}", task.id, "logged" if supervision else "completed")
+    await _tell_chat(task, claim, GoalEnd.COMPLETE, goal.last_status_note)
     await log_activity(
         task.agent_id,
         ActivityAction.TASK_UPDATED,
@@ -271,13 +274,24 @@ async def _complete(task: TaskRecord, claim: TaskClaim, goal: SessionGoal) -> No
     )
 
 
-async def _release(task: TaskRecord, claim: TaskClaim, log: str) -> bool:
+async def _release(task: TaskRecord, claim: TaskClaim, log: str, end: GoalEnd, note: str | None = None) -> bool:
     released = await task_dao.release(claim, log=log)
     if released:
         _memory.forget(task.id)
+        await _tell_chat(task, claim, end, note)
     else:
         logger.warning("[TaskGoal] Task {} no longer belongs to this attempt; nothing was released", task.id)
     return released
+
+
+async def _tell_chat(task: TaskRecord, claim: TaskClaim, end: GoalEnd, note: str | None) -> None:
+    """Tell the chat the task was started from, if any, that the claim ended; the settle has already committed."""
+    if task.origin_session_id is None:
+        return
+    # chat_goal imports this module (stop_task_goal), so it can only be imported here, once this module has loaded.
+    from app.services.chat_goal import post_end_notice
+
+    await post_end_notice(task.id, claim.token, end, note)
 
 
 async def _hold_to_ceilings(agent: AgentRecord, live: LiveTaskClaim, goal: SessionGoal) -> None:
@@ -312,7 +326,13 @@ async def _hold_to_ceilings(agent: AgentRecord, live: LiveTaskClaim, goal: Sessi
             return
         case _:
             assert_never(outcome.result)
-    _ = await _release(task, claim, f"{why}; {how} ({_counters(goal)}) and the task returned to pending")
+    _ = await _release(
+        task,
+        claim,
+        f"{why}; {how} ({_counters(goal)}) and the task returned to pending",
+        GoalEnd.CEILING,
+        goal.last_status_note,
+    )
 
 
 async def _give_up_on_start(agent: AgentRecord, task: TaskRecord, claim: TaskClaim) -> None:
@@ -335,4 +355,5 @@ async def _give_up_on_start(agent: AgentRecord, task: TaskRecord, claim: TaskCla
         f"❌ The goal did not start within {deadline:.0f} seconds{'; its queued start was cancelled' if cancelled else ''}"
         " and the task returned to pending. Likely reasons: the agent's guest is unavailable or busy, its image does not"
         " support goals, or the company has no model configured.",
+        GoalEnd.NOT_STARTED,
     )

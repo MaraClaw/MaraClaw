@@ -314,12 +314,12 @@ class TaskDAO(BaseDAO[TaskRecord]):
         """Return runs whose lease expired to ``pending`` with a log entry; never reruns them.
 
         Rows another worker is settling right now are skipped rather than waited on. Each result carries the chat
-        session its task was started from, so the caller can tell that chat.
+        session its task was started from, so the caller can tell that chat, and the claim token of the lapsed attempt.
         """
         async with _committed() as db:
             rows = await db.fetchall(
                 """WITH expired AS (
-                       SELECT id FROM tasks
+                       SELECT id, claim_token FROM tasks
                        WHERE claim_token IS NOT NULL AND lease_expires_at <= clock_timestamp()
                        ORDER BY lease_expires_at, id LIMIT %(limit)s FOR UPDATE SKIP LOCKED
                    ), recovered AS (
@@ -329,16 +329,21 @@ class TaskDAO(BaseDAO[TaskRecord]):
                        FROM expired
                        WHERE t.id = expired.id AND t.claim_token IS NOT NULL
                          AND t.lease_expires_at <= clock_timestamp()
-                       RETURNING t.id, t.origin_session_id
+                       RETURNING t.id, t.origin_session_id, expired.claim_token
                    ), logged AS (
                        INSERT INTO task_logs (id, task_id, content)
                        SELECT gen_random_uuid(), id, %(content)s FROM recovered RETURNING task_id
-                   ) SELECT logged.task_id, recovered.origin_session_id
+                   ) SELECT logged.task_id, recovered.origin_session_id, recovered.claim_token
                      FROM logged JOIN recovered ON recovered.id = logged.task_id""",
                 {"limit": limit, "content": log},
             )
         return [
-            RecoveredTask(uuid_from_row(row["task_id"]), uuid_from_row_opt(row["origin_session_id"])) for row in rows
+            RecoveredTask(
+                uuid_from_row(row["task_id"]),
+                uuid_from_row_opt(row["origin_session_id"]),
+                uuid_from_row(row["claim_token"]),
+            )
+            for row in rows
         ]
 
     async def list_live_claims(self, *, limit: int) -> list[LiveTaskClaim]:

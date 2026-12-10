@@ -32,6 +32,7 @@ def execution(monkeypatch: pytest.MonkeyPatch):
     claim_task = AsyncMock(return_value=claim)
     monkeypatch.setattr(task_executor, "claim_task", claim_task)
     monkeypatch.setattr(task_executor.task_dao, "get_for_agent", AsyncMock(return_value=task))
+    monkeypatch.setattr(task_executor.task_dao, "get", AsyncMock(return_value=task))
     monkeypatch.setattr(task_executor.agent_dao, "get", AsyncMock(return_value=agent))
     prepared = PreparedOpenClawMessage(agent, "Ship", None, "grok/model", "primary")
     monkeypatch.setattr(task_executor, "prepare_openclaw_message", AsyncMock(return_value=prepared))
@@ -167,7 +168,10 @@ async def test_a_release_the_database_refuses_is_left_to_lease_recovery(monkeypa
 
 async def test_recovery_drains_batches_without_executing_tasks(monkeypatch):
     recovered = AsyncMock(
-        side_effect=[[RecoveredTask(uuid4(), None), RecoveredTask(uuid4(), None)], [RecoveredTask(uuid4(), None)]]
+        side_effect=[
+            [RecoveredTask(uuid4(), None, uuid4()), RecoveredTask(uuid4(), None, uuid4())],
+            [RecoveredTask(uuid4(), None, uuid4())],
+        ]
     )
     execute = AsyncMock(side_effect=AssertionError("recovery must not rerun"))
     monkeypatch.setattr(task_lease, "RECOVERY_BATCH", 2)

@@ -18,7 +18,7 @@ from app.records.task import TaskClaim, TaskRecord
 from app.services.agent_setup_lock import drain_on_cancel
 from app.services.openclaw_routing import enqueue_prepared_openclaw_message, prepare_openclaw_message
 from app.services.openclaw_turns import task_goal_conversation_id
-from app.services.task_lease import claim_task
+from app.services.task_lease import GoalEnd, claim_task
 
 OBJECTIVE_MAX_CHARS: Final = 16_000
 OBJECTIVE_TRUNCATION_MARKER: Final = "\n\n[objective truncated]"
@@ -109,7 +109,7 @@ def _objective(task: TaskRecord) -> tuple[str, bool]:
 
 
 async def _release(claim: TaskClaim, reason: str) -> None:
-    """Give the task back as pending with the reason logged; a stale claim changes nothing."""
+    """Give the task back as pending with the reason logged and tell its chat, if any; a stale claim changes nothing."""
     logger.error(f"[TaskExec] Error for {claim.task_id}: {reason}")
     try:
         released = await task_dao.release(claim, log=f"❌ {reason}")
@@ -118,3 +118,8 @@ async def _release(claim: TaskClaim, reason: str) -> None:
         return
     if not released:
         logger.warning(f"[TaskExec] Task {claim.task_id} no longer belongs to this run; nothing was released")
+        return
+    # chat_goal imports this module (execute_task), so it can only be imported here, once this module has loaded.
+    from app.services.chat_goal import post_end_notice
+
+    await post_end_notice(claim.task_id, claim.token, GoalEnd.NOT_STARTED)

@@ -3,7 +3,8 @@
 A start creates a normal `todo` task owned by the sender and runs it through the task goal pipeline; the goal sees only
 its objective. Create and claim share one transaction, so a start refused at the agent's limit leaves nothing behind
 (unlike REST, which leaves a pending row), and the goal is scheduled only after that transaction has committed. Status
-reads the database only. Every reply is a fixed template plus a task title; no exception or guest text reaches a chat.
+reads the database only. Every reply is a fixed template plus a task title; no exception text reaches a chat. The end
+notice (`post_end_notice`) is the one place guest text can: the goal's last status note, redacted and cut.
 Call `run_goal_command` outside any open transaction, as the callers do after their accept commit: it owns its own.
 """
 
@@ -16,9 +17,11 @@ from uuid import NAMESPACE_DNS, UUID, uuid5
 from app.api.background_tasks import schedule_background_task
 from app.core.domain.tasks import TaskStatus, TaskType
 from app.core.logging import logger
+from app.dao.agent_dao import agent_dao
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
 from app.dao.participant_dao import participant_dao
 from app.dao.task_dao import task_dao, task_log_dao
+from app.dao.user_dao import user_dao
 from app.db.session import connection_ctx
 from app.records.agent import AgentRecord
 from app.records.chat import ChatSessionRecord
@@ -30,8 +33,8 @@ from app.services.channels.types import normalize_channel_type
 from app.services.chat_goal_command import GoalCommand, GoalCommandKind
 from app.services.response_identity import response_guard
 from app.services.task_executor import OBJECTIVE_MAX_CHARS, execute_task
-from app.services.task_goal_supervisor import stop_task_goal
-from app.services.task_lease import claim_task, lease_seconds, task_goal_limit
+from app.services.task_goal_supervisor import NOTE_MAX_CHARS, stop_task_goal
+from app.services.task_lease import GoalEnd, claim_task, lease_seconds, task_goal_limit
 
 USAGE: Final = (
     "Usage: /goal <what you want done>, for example: /goal Summarise this week's support tickets.\n"
@@ -62,6 +65,24 @@ COULD_NOT_STOP: Final = (
     "Could not stop: {title}. It may keep running in the agent's guest until it ends; its task is back to pending."
 )
 ENDED_FIRST: Final = "Already ended: {title}"
+RESTART_HINT: Final = "The task is back to pending; run it again from the Tasks page as a fresh run."
+END_COMPLETE: Final = "Goal complete: {title}"
+END_GUEST_STOPPED: Final = (
+    "Goal stopped: {title}\n"
+    "The agent's goal stopped before it finished (paused, blocked, or out of usage or budget). " + RESTART_HINT
+)
+END_CEILING: Final = (
+    "Goal paused: {title}\nIt ran past its time limit or made no progress, so it was paused. " + RESTART_HINT
+)
+END_NOT_STARTED: Final = (
+    "Goal not started: {title}\nIt could not start in the agent's guest, which may be unavailable or busy. "
+    + RESTART_HINT
+)
+END_LEASE_EXPIRED: Final = (
+    "Goal lost: {title}\nIts run was never settled and its lease expired, so it was not rerun. " + RESTART_HINT
+)
+END_NOTE: Final = "{notice}\n\nLatest note from the agent:\n{note}"
+END_KEY: Final = "goal-end:{token}"
 
 PAUSE_NOTE: Final = "Paused by MaraClaw: paused from chat."
 PAUSED_LOG: Final = "Paused from chat."
@@ -130,24 +151,85 @@ async def post_reply(session: ChatSessionRecord, agent: AgentRecord, user: UserR
     return reply_id
 
 
+def reply_done_event(text: str, reply_id: UUID) -> dict[str, object]:
+    """The ``done`` event of a posted reply; every id is the message's own, so no live reply of the chat is cleared."""
+    return {
+        "type": ChatEventType.DONE,
+        "role": "assistant",
+        "content": text,
+        "message_id": str(reply_id),
+        "entry_id": str(reply_id),
+        "turn_id": str(reply_id),
+    }
+
+
 async def _publish_done(
     agent: AgentRecord, session: ChatSessionRecord, user: UserRecord, text: str, reply_id: UUID
 ) -> None:
-    """Best-effort ``done`` to the sender's sockets; every id is the message's own, so no live reply is cleared."""
+    """Best-effort ``done`` to the sender's sockets."""
     try:
         from app.api.websocket import manager
 
-        event: dict[str, object] = {
-            "type": ChatEventType.DONE,
-            "role": "assistant",
-            "content": text,
-            "message_id": str(reply_id),
-            "entry_id": str(reply_id),
-            "turn_id": str(reply_id),
-        }
+        event = reply_done_event(text, reply_id)
         _ = await manager.send_to_session(str(agent.id), str(session.id), event, user_id=str(user.id))
     except Exception as error:
         logger.warning("[ChatGoal] Skipped done notification: {}", type(error).__name__)
+
+
+async def post_end_notice(task_id: UUID, claim_token: UUID, end: GoalEnd, note: str | None = None) -> None:
+    """Tell the chat a goal was started from that its claim ended, once per claim; best effort, never raises.
+
+    Call it after the settle that ended the claim committed and won its token fence, so a task someone else moved is
+    never announced. The text is the template of ``end`` and the task title, plus the guest's last status note when it
+    left one (``note``, redacted then cut to ``NOTE_MAX_CHARS``); an exception or other guest text never reaches the
+    chat. The key is the claim token: a second call for one claim posts nothing, and each attempt gets its own notice.
+    A task with no origin, or whose chat, agent or sender is gone, is skipped.
+    """
+    try:
+        await _post_end_notice(task_id, claim_token, end, note)
+    except Exception as error:
+        logger.warning("[ChatGoal] Skipped the end notice of task {}: {}", task_id, type(error).__name__)
+
+
+async def _post_end_notice(task_id: UUID, claim_token: UUID, end: GoalEnd, note: str | None) -> None:
+    task = await task_dao.get(task_id)
+    if task is None or task.origin_session_id is None:
+        return
+    session = await chat_session_dao.get(task.origin_session_id)
+    agent = await agent_dao.get(task.agent_id)
+    user = await user_dao.get(task.created_by)
+    if session is None or agent is None or user is None:
+        logger.info("[ChatGoal] The chat, agent or sender of an end notice is gone; nothing was posted")
+        return
+    text = _end_template(end).format(title=_clip(task.title, TITLE_MAX_CHARS))
+    if guest_note := await _guest_note(agent, note):
+        text = END_NOTE.format(notice=text, note=guest_note)
+    _ = await post_reply(session, agent, user, text, END_KEY.format(token=claim_token))
+
+
+def _end_template(end: GoalEnd) -> str:
+    match end:
+        case GoalEnd.COMPLETE:
+            return END_COMPLETE
+        case GoalEnd.GUEST_STOPPED:
+            return END_GUEST_STOPPED
+        case GoalEnd.CEILING:
+            return END_CEILING
+        case GoalEnd.NOT_STARTED:
+            return END_NOT_STARTED
+        case GoalEnd.LEASE_EXPIRED:
+            return END_LEASE_EXPIRED
+        case _:
+            assert_never(end)
+
+
+async def _guest_note(agent: AgentRecord, note: str | None) -> str:
+    """The guest's note made safe for a chat: no NUL (PostgreSQL text cannot hold one), model names redacted, then cut."""
+    text = (note or "").replace("\x00", "\ufffd").strip()
+    if not text:
+        return ""
+    guard = await response_guard(agent, None)
+    return _clip(guard.redact(text), NOTE_MAX_CHARS).strip()
 
 
 async def _start(objective: str, origin: GoalOrigin) -> str:

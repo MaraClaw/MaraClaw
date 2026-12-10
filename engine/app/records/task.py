@@ -83,10 +83,12 @@ class LiveTaskClaim:
 
 @dataclass(frozen=True, slots=True)
 class RecoveredTask:
-    """A task whose expired lease was returned to ``pending``, with the chat session it was started from."""
+    """A task whose expired lease was returned to ``pending``, with the chat session it was started from and the
+    claim token of the attempt that lapsed (it names that attempt, as it did while the attempt held the claim)."""
 
     id: UUID
     origin_session_id: UUID | None
+    claim_token: UUID
 
 
 @dataclass(slots=True)

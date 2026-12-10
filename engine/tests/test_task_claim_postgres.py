@@ -135,7 +135,7 @@ async def test_recovery_clears_only_expired_lease_and_logs_once(database: DbConn
         {"id": TASK},
     )
 
-    assert await dao.recover_expired(limit=100, log="expired; not rerun") == [RecoveredTask(TASK, None)]
+    assert await dao.recover_expired(limit=100, log="expired; not rerun") == [RecoveredTask(TASK, None, old.token)]
     assert await dao.recover_expired(limit=100, log="duplicate") == []
 
     assert await database.fetchone("SELECT status, claim_token FROM tasks WHERE id = %(id)s", {"id": TASK}) == {

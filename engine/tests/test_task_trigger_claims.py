@@ -145,9 +145,9 @@ async def test_lost_start_is_returned_to_pending_by_recovery_and_never_rerun(mon
         assert limit > 0
         if task.claim_token is None:
             return []
-        task.claim_token, task.status = None, TaskStatus.PENDING
+        lapsed, task.claim_token, task.status = task.claim_token, None, TaskStatus.PENDING
         logs.append(log)
-        return [RecoveredTask(task.id, None)]
+        return [RecoveredTask(task.id, None, lapsed)]
 
     execute = AsyncMock()
     monkeypatch.setattr(background_tasks, "_accepting", False)  # shutdown rejects the scheduled run

@@ -191,9 +191,11 @@ async def test_deleting_the_origin_session_keeps_the_task_with_no_origin_session
 async def test_recover_expired_reports_the_origin_session_of_each_recovered_task(world: World) -> None:
     chat = await started(world, "web:message-3")
     rest = await task_dao.create(obj_in={"agent_id": world.agent_id, "title": "REST", "created_by": world.owner_id})
+    tokens: dict[UUID, UUID] = {}
     for task in (chat, rest):
         claim = await task_dao.claim(task.id, world.agent_id, lease_seconds=120, max_active=5)
         assert claim is not None
+        tokens[task.id] = claim.token
     await world.db.execute(
         "UPDATE tasks SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = ANY(%(ids)s)",
         {"ids": [chat.id, rest.id]},
@@ -202,7 +204,8 @@ async def test_recover_expired_reports_the_origin_session_of_each_recovered_task
     recovered = await task_dao.recover_expired(limit=10, log="expired; not rerun")
 
     assert sorted(recovered, key=lambda item: item.id) == sorted(
-        [RecoveredTask(chat.id, world.session_id), RecoveredTask(rest.id, None)], key=lambda item: item.id
+        [RecoveredTask(chat.id, world.session_id, tokens[chat.id]), RecoveredTask(rest.id, None, tokens[rest.id])],
+        key=lambda item: item.id,
     )
     assert await world.db.fetchval("SELECT count(*) FROM task_logs WHERE content = 'expired; not rerun'") == 2
     assert await task_dao.recover_expired(limit=10, log="duplicate") == []
