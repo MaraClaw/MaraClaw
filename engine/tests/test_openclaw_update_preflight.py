@@ -2,7 +2,8 @@
 the committed snapshot's databases and the confined one-off container that reads them.
 
 ``fixtures/openclaw_database_preflight.json`` holds what ``openclaw database preflight`` and ``preflight-agent`` really
-printed and exited with (OpenClaw 2026.12.1 and 2026.11.13, Lab-5 B2-DB), so the table below is the CLI's behavior, not a guess.
+printed and exited with (OpenClaw 2026.12.1 and 2026.11.13, Lab-5 B2-DB; 2026.12.6 and 2026.12.5, Lab-2 s1 and s4), so
+the table below is the CLI's behavior, not a guess.
 """
 
 import hashlib
@@ -52,8 +53,11 @@ def judged(output: str, *names: str) -> Verdict:
         ("exact", BOTH, Outcome.PROCEED),
         ("same-version-extra-column", BOTH, Outcome.PROCEED),
         ("older-1113-state-on-1201", BOTH, Outcome.PROCEED),
+        ("older-1205-state-on-1206", BOTH, Outcome.PROCEED),
         # A newer schema than the target runs, in either database.
         ("newer-state-on-1113", BOTH, Outcome.REFUSE),
+        ("newer-1206-state-on-1205", BOTH, Outcome.REFUSE),
+        ("newer-1206-state-on-1205", (AGENT,), Outcome.REFUSE),
         ("future-user-version-only", BOTH, Outcome.REFUSE),
         ("future-both-plus1", BOTH, Outcome.REFUSE),
         # Everything else the preflight cannot vouch for.

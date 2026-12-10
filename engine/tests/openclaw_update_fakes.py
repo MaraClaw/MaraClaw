@@ -66,7 +66,7 @@ GATEWAY_REFUSED_STATE = {
 GATEWAY_REFUSED_RESTARTS = 8
 
 # What `openclaw database preflight` and `preflight-agent` really printed and exited with (OpenClaw 2026.12.1 and
-# 2026.11.13, Lab-5 B2-DB), by case.
+# 2026.11.13, Lab-5 B2-DB; 2026.12.6 and 2026.12.5, Lab-2 s1 and s4), by case.
 CAPTURED = json.loads(
     (Path(__file__).parent / "fixtures" / "openclaw_database_preflight.json").read_text(encoding="utf-8")
 )
