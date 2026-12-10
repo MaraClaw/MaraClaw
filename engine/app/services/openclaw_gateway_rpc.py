@@ -9,6 +9,7 @@ import re
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
+from enum import StrEnum
 from functools import partial
 from pathlib import Path
 from threading import Event
@@ -114,7 +115,14 @@ class UncertainOutcome:
 
 NativeTurnOutcome = TerminalOutcome | NotAdmittedOutcome | UncertainOutcome
 
-GoalPauseResult = Literal["paused", "no_goal", "not_active", "failed"]
+
+class GoalPauseResult(StrEnum):
+    """How one goal pause ended: the goal was paused, was not there, was not active, or the pause could not be made."""
+
+    PAUSED = "paused"
+    NO_GOAL = "no_goal"
+    NOT_ACTIVE = "not_active"
+    FAILED = "failed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,9 +332,9 @@ def _parse_goal_control(output: str, operation_id: str) -> GoalPauseOutcome:
     try:
         wire = _goal_control_wire.validate_json(output)
     except ValidationError:
-        return GoalPauseOutcome("failed", None, "invalid_output")
+        return GoalPauseOutcome(GoalPauseResult.FAILED, None, "invalid_output")
     if wire.message_id != operation_id:
-        return GoalPauseOutcome("failed", None, "invalid_output")
+        return GoalPauseOutcome(GoalPauseResult.FAILED, None, "invalid_output")
     return GoalPauseOutcome(wire.result, wire.status, wire.code)
 
 
@@ -609,7 +617,7 @@ async def pause_task_goal(agent: AgentRecord, task_id: UUID, token: UUID, note: 
 
     client = agent_manager.docker_client
     if client is None:
-        return GoalPauseOutcome("failed", None, "guest_unavailable")
+        return GoalPauseOutcome(GoalPauseResult.FAILED, None, "guest_unavailable")
     operation_id = str(uuid4())
 
     async def build(_fresh: AgentRecord, agent_dir: Path) -> dict[str, object] | _Refused:
@@ -627,7 +635,7 @@ async def pause_task_goal(agent: AgentRecord, task_id: UUID, token: UUID, note: 
     except Exception as exc:
         if not guest_busy(exc):
             raise
-        return GoalPauseOutcome("failed", None, "guest_busy")
+        return GoalPauseOutcome(GoalPauseResult.FAILED, None, "guest_busy")
     if isinstance(output, _Refused):
-        return GoalPauseOutcome("failed", None, output.code)
+        return GoalPauseOutcome(GoalPauseResult.FAILED, None, output.code)
     return _parse_goal_control(output, operation_id)

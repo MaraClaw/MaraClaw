@@ -1225,7 +1225,7 @@ async def test_pause_task_goal_stages_the_request_and_returns_the_adapters_answe
     task_id, token = uuid4(), uuid4()
     calls = answer_pause(monkeypatch, tmp_path, goal_control)
     outcome = await rpc.pause_task_goal(turn.agent, task_id, token, "no progress for 900 s")
-    assert outcome == rpc.GoalPauseOutcome("paused", "paused", None)
+    assert outcome == rpc.GoalPauseOutcome(rpc.GoalPauseResult.PAUSED, "paused", None)
     [(request, seconds)] = calls
     assert request == {
         "version": 1,
@@ -1244,16 +1244,20 @@ async def test_pause_task_goal_stages_the_request_and_returns_the_adapters_answe
 @pytest.mark.parametrize(
     ("fields", "expected"),
     [
-        pytest.param({}, rpc.GoalPauseOutcome("paused", "paused", None), id="paused"),
-        pytest.param({"result": "no_goal", "status": None}, rpc.GoalPauseOutcome("no_goal", None, None), id="no-goal"),
+        pytest.param({}, rpc.GoalPauseOutcome(rpc.GoalPauseResult.PAUSED, "paused", None), id="paused"),
+        pytest.param(
+            {"result": "no_goal", "status": None},
+            rpc.GoalPauseOutcome(rpc.GoalPauseResult.NO_GOAL, None, None),
+            id="no-goal",
+        ),
         pytest.param(
             {"result": "not_active", "status": "complete"},
-            rpc.GoalPauseOutcome("not_active", "complete", None),
+            rpc.GoalPauseOutcome(rpc.GoalPauseResult.NOT_ACTIVE, "complete", None),
             id="done",
         ),
         pytest.param(
             {"result": "failed", "status": "active", "code": "update_rejected"},
-            rpc.GoalPauseOutcome("failed", "active", "update_rejected"),
+            rpc.GoalPauseOutcome(rpc.GoalPauseResult.FAILED, "active", "update_rejected"),
             id="failed",
         ),
     ],
@@ -1288,7 +1292,7 @@ async def test_pause_task_goal_fails_on_any_output_it_cannot_trust(monkeypatch, 
     turn = _Turn(monkeypatch, tmp_path)
     _ = answer_pause(monkeypatch, tmp_path, answer)
     outcome = await rpc.pause_task_goal(turn.agent, uuid4(), uuid4(), "note")
-    assert outcome == rpc.GoalPauseOutcome("failed", None, "invalid_output")
+    assert outcome == rpc.GoalPauseOutcome(rpc.GoalPauseResult.FAILED, None, "invalid_output")
 
 
 @pytest.mark.asyncio
@@ -1331,7 +1335,9 @@ async def test_pause_task_goal_needs_an_owned_running_guest_and_reports_no_platf
         case _:
             changed = AgentRecord(id=turn.agent.id, name="test", creator_id=uuid4(), tenant_id=turn.agent.tenant_id)
             monkeypatch.setattr(rpc.agent_dao, "get", AsyncMock(return_value=changed))
-    assert await rpc.pause_task_goal(turn.agent, uuid4(), uuid4(), "note") == rpc.GoalPauseOutcome("failed", None, code)
+    assert await rpc.pause_task_goal(turn.agent, uuid4(), uuid4(), "note") == rpc.GoalPauseOutcome(
+        rpc.GoalPauseResult.FAILED, None, code
+    )
     assert calls == []
     lost.assert_not_awaited()
     stopped.assert_not_awaited()
@@ -1355,7 +1361,9 @@ async def test_pause_task_goal_that_cannot_exec_fails_and_drops_the_cached_guest
         raise error
 
     _ = answer_pause(monkeypatch, tmp_path, fail)
-    assert await rpc.pause_task_goal(turn.agent, uuid4(), uuid4(), "note") == rpc.GoalPauseOutcome("failed", None, code)
+    assert await rpc.pause_task_goal(turn.agent, uuid4(), uuid4(), "note") == rpc.GoalPauseOutcome(
+        rpc.GoalPauseResult.FAILED, None, code
+    )
     assert turn.cache.get(turn.agent) is None
     assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
 
@@ -1377,7 +1385,7 @@ async def test_pause_task_goal_waits_out_a_busy_guest_but_not_an_unexpected_erro
 
     monkeypatch.setattr(rpc, "guest_write_section", upgrading)
     assert await rpc.pause_task_goal(turn.agent, uuid4(), uuid4(), "note") == rpc.GoalPauseOutcome(
-        "failed", None, "guest_busy"
+        rpc.GoalPauseResult.FAILED, None, "guest_busy"
     )
     monkeypatch.setattr(rpc, "guest_write_section", broken)
     with pytest.raises(RuntimeError, match="exclusion broke"):
