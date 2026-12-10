@@ -19,6 +19,7 @@ from app.records.user import UserRecord
 from app.schemas.chat_wire import ChatRejectionReason
 from app.services.agent_message_quota import charge_agent_daily_message
 from app.services.agent_workspace_quota import ensure_workspace_within_quota
+from app.services.chat_goal_command import GoalCommand, GoalCommandKind, parse_goal_command
 from app.services.chat_session_access import can_access_chat_session
 from app.services.openclaw_routing import enqueue_prepared_openclaw_message, prepare_openclaw_message
 from app.services.quota_guard import charge_conversation_quota, check_agent_expired
@@ -90,12 +91,22 @@ class AcceptedSubmission:
     replayed: bool
     # The session is its owner's canonical conversation, which the owner may have open in several tabs.
     canonical: bool
+    # The `/goal` command the message holds. A command is consumed: no turn is queued and no quota is charged, and the
+    # caller answers it after the commit, on a replay too.
+    command: GoalCommand | None = None
+
+
+def _goal_command(message: ChatMessageRecord) -> GoalCommand | None:
+    """The `/goal` command a stored web message holds; a message with attachments or an inline image is a plain turn."""
+    if bool(message.attachments) or "[image_data:" in message.content:
+        return None
+    return parse_goal_command(message.content)
 
 
 def _replay(existing: ChatMessageRecord, candidate: ChatMessageRecord, *, canonical: bool) -> AcceptedSubmission:
     if existing.submission_fingerprint != candidate.submission_fingerprint:
         raise SubmissionConflictError
-    return AcceptedSubmission(existing, replayed=True, canonical=canonical)
+    return AcceptedSubmission(existing, replayed=True, canonical=canonical, command=_goal_command(existing))
 
 
 async def accept_submission(
@@ -143,7 +154,13 @@ async def accept_submission(
             if not attachments_available:
                 raise InvalidChatAttachmentsError
             await check_agent_expired(agent.id, mark=False)
-            prepared = await prepare_openclaw_message(agent=agent, content=submission.content)
+            command = _goal_command(candidate)
+            turn = None
+            if command is None or command.kind is GoalCommandKind.START:
+                # A start is only checked here, so a missing company model or an update window refuses it for the same
+                # reasons as a turn; status and pause need no model.
+                prepared = await prepare_openclaw_message(agent=agent, content=submission.content)
+                turn = prepared if command is None else None
             # Probe before the reservation below, which would itself make the conversation non-empty.
             first_message = session.title.startswith(
                 "Session "
@@ -156,9 +173,10 @@ async def accept_submission(
                 if existing is None:
                     raise SubmissionConflictError
                 return _replay(existing, candidate, canonical=canonical)
-            await charge_conversation_quota(user)
-            await ensure_workspace_within_quota(agent)
-            await charge_agent_daily_message(agent)
+            if command is None:
+                await charge_conversation_quota(user)
+                await ensure_workspace_within_quota(agent)
+                await charge_agent_daily_message(agent)
             title = (submission.display_content or submission.content).replace("[图片] ", "📷 ")
             title = title.replace("[image_data:", "").strip()
             if submission.file_name and not title:
@@ -167,9 +185,10 @@ async def accept_submission(
             if first_message:
                 updates["title"] = title[:40] if title else submission.content[:40]
             _ = await chat_session_dao.update(db_obj=session, obj_in=updates)
-            _ = await enqueue_prepared_openclaw_message(
-                prepared, sender_user_id=user.id, conversation_id=str(session_id), deduplicate=False
-            )
+            if turn is not None:
+                _ = await enqueue_prepared_openclaw_message(
+                    turn, sender_user_id=user.id, conversation_id=str(session_id), deduplicate=False
+                )
     except SessionNotWritableError as refused:
         raise await read_only_refusal(refused) from None
-    return AcceptedSubmission(reserved, replayed=False, canonical=canonical)
+    return AcceptedSubmission(reserved, replayed=False, canonical=canonical, command=command)
