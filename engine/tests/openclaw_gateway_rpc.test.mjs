@@ -35,6 +35,12 @@ if (abortScenario) {
   const expiry = abortScenario[1] === "terminal" ? 930000 : 940000;
   globalThis.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms === expiry ? 5 : ms === 10000 ? 50 : ms, ...args);
 }
+// The goal total deadline (950 s - 10 s) or the goal_pause deadline (30 s) fires at once.
+const goalExpiry = {goal_total_deadline:940000, goal_pause_timeout:30000}[process.env.SCENARIO];
+if (goalExpiry) {
+  const realSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms === goalExpiry ? 5 : ms, ...args);
+}
 class FakeSocket {
   constructor(url) {
     if (url !== "ws://127.0.0.1:18789") throw Error("wrong endpoint");
@@ -51,6 +57,16 @@ class FakeSocket {
     const frame = JSON.parse(raw);
     if (trace) process.stderr.write("SENT " + this.index + " " + frame.method + "\\n");
     this.methods = [...(this.methods ?? []), frame.method];
+    // A goal script answers from script.goal[method]: {payload} is an ok answer, {error} a refusal, {close} drops the socket
+    // and a method it does not list stays unanswered. Each such frame is logged whole so a test can read what was sent.
+    if (script?.goal && frame.method !== "connect" && frame.method !== "agent.wait") {
+      process.stderr.write("FRAME " + JSON.stringify(frame) + "\\n");
+      const spec = script.goal[frame.method];
+      if (spec?.close) queueMicrotask(() => this.listeners.close(spec.close));
+      else if (spec) queueMicrotask(() => this.emit({type:"res",id:frame.id,ok:spec.error === undefined,
+        ...(spec.error ? {error:spec.error} : {payload:spec.payload})}));
+      return;
+    }
     if (frame.method === "sessions.create") {
       if (JSON.stringify(this.methods) !== JSON.stringify(["connect", "sessions.create"]) ||
           JSON.stringify(frame.params) !== JSON.stringify({key:"agent:main:hook:maraclaw:session",
@@ -77,7 +93,7 @@ class FakeSocket {
         throw Error("bad connect");
       const protocol = process.env.SCENARIO === "protocol" ? 3 : 4;
       const server = this.index > 1 ? script?.resume?.server : script?.server;
-      queueMicrotask(() => this.emit({type:"res",id:frame.id,ok:true,payload:{type:"hello-ok",protocol,server,
+      queueMicrotask(() => this.emit({type:"res",id:frame.id,ok:true,payload:{type:"hello-ok",protocol,server,features:script?.features,
         auth:{scopes:["operator.read","operator.write","operator.admin"]}}}));
       return;
     }
@@ -100,6 +116,7 @@ class FakeSocket {
       if (trace) process.stderr.write("WAIT " + this.index + " " + JSON.stringify(frame.params) + "\\n");
       if (resume.closeOnWait) { queueMicrotask(() => this.listeners.close({code:1006, reason:""})); return; }
       const spec = waits.length === 0 ? {error:{code:"UNAVAILABLE", message:"no answer scripted"}} : waits[Math.min(count - 1, waits.length - 1)];
+      if (spec.close) { queueMicrotask(() => this.listeners.close(spec.close)); return; }
       const answer = () => {
         if (resume.clock === true) globalThis.__skew += frame.params.timeoutMs;
         this.emit({type:"res", id:frame.id, ok:spec.error === undefined, ...(spec.error ? {error:spec.error} : {payload:spec.payload})});
@@ -746,6 +763,7 @@ function traced(scenario, request, script) {
     waits:log.filter((line) => line.startsWith("WAIT ")).map((line) => JSON.parse(line.slice(line.indexOf("{")))),
     sockets:Number(log.find((line) => line.startsWith("SOCKETS "))?.slice(8)),
     aborts:abortRequests(child),
+    frames:log.filter((line) => line.startsWith("FRAME ")).map((line) => JSON.parse(line.slice(6))),
   };
 }
 
@@ -871,4 +889,209 @@ test("the reconnect happens at most once", () => {
   assert.deepEqual(run.outcome, uncertainAfterLoss("socket_closed", lostGateway));
   assert.deepEqual(run.sentOn(2), ["connect", "agent.wait"]);
   assert.equal(run.sockets, 2);
+});
+
+// A fake 2026.12.7 gateway for goal starts and pauses: script.goal lists its answer per method, and the frames the adapter
+// sent come back whole in `frames`.
+const goalCapability = "session-goal-start-v1";
+const goalServer = {version:"2026.12.7", bootId};
+const goalRefusal = (message, details) => ({error:{code:"UNAVAILABLE", message, ...(details ? {details} : {})}});
+const goalTerminal = (text = "first goal reply", runId = messageId) =>
+  ({runId, status:"ok", startedAt:1, endedAt:2, terminalReply:{disposition:"visible", text}});
+const methodsOf = (run) => run.frames.map((frame) => frame.method);
+
+function goalTurn(request = {}, { goalAnswers = {}, waits, features = {capabilities:[goalCapability]}, scenario = "goal" } = {}) {
+  const key = runKeyOf(request);
+  return traced(scenario, {goal:true, ...request}, {server:goalServer, features, goal:{
+    "sessions.create":{payload:{ok:true, key:sessionKey, sessionId:"s-1"}},
+    "chat.send":{payload:{operationId:"op-1", action:"start", sessionId:"s-1", goalId:"g-1", status:"started", runId:key}},
+    ...goalAnswers}, resume:{server:goalServer, waits:waits ?? [{payload:goalTerminal("first goal reply", key)}]}});
+}
+
+test("a goal request pins the model on the session, sends chat.send with the goal intent and never an agent request", () => {
+  const before = Date.now();
+  const run = goalTurn();
+  assert.deepEqual(run.outcome, {version:1, messageId, kind:"terminal", admission:"accepted", runId:messageId, status:"ok",
+    text:"first goal reply", code:null});
+  assert.deepEqual(Object.keys(run.timing), ["helloOk", "accepted", "terminal"]);
+  assert.deepEqual(run.sentOn(1), ["connect", "sessions.create", "chat.send", "agent.wait"]);
+  assert.deepEqual(methodsOf(run), ["sessions.create", "chat.send"]);
+  const [create, send] = run.frames;
+  assert.deepEqual(create.params, {key:sessionKey, idempotencyKey:`${messageId}:session`, model:"provider/model/sub"});
+  const { intent: { issuedAtMs, ...intent }, ...params } = send.params;
+  assert.deepEqual(params, {sessionKey, message:"hello", idempotencyKey:messageId});
+  assert.deepEqual(intent, {kind:"session-goal-start", version:1});
+  assert.ok(Number.isInteger(issuedAtMs) && issuedAtMs >= before && issuedAtMs <= Date.now(), `${issuedAtMs} issued at`);
+  assert.deepEqual(run.waits, [{runId:messageId, timeoutMs:20000}]);
+  assert.equal(run.sockets, 1);
+  assert.deepEqual(run.aborts, []);
+  assert.deepEqual(goalTurn({modelRef:null}).frames[0].params, {key:sessionKey, idempotencyKey:`${messageId}:session`});
+  const retry = goalTurn({attempt:2});
+  assert.equal(retry.frames[0].params.idempotencyKey, `${messageId}:session`);
+  assert.equal(retry.frames[1].params.idempotencyKey, `${messageId}:2`);
+  assert.deepEqual(retry.waits, [{runId:`${messageId}:2`, timeoutMs:20000}]);
+  assert.equal(retry.outcome.runId, messageId);
+});
+
+test("a gateway without the goal capability refuses a goal start before any session or chat.send frame", () => {
+  for (const features of [{capabilities:[]}, {capabilities:["other-capability"]}, {}, null]) {
+    const run = goalTurn({}, {features});
+    assert.deepEqual(run.outcome, {version:1, messageId, kind:"not_admitted", admission:"rejected", code:"goal_unsupported"},
+      JSON.stringify(features));
+    assert.deepEqual(run.sentOn(1), ["connect"]);
+    assert.deepEqual(run.frames, []);
+    assert.deepEqual(Object.keys(run.timing), ["helloOk"]);
+  }
+});
+
+test("a refused sessions.create ends a goal start as session_rejected where a turn would carry on", () => {
+  const run = goalTurn({}, {goalAnswers:{"sessions.create":goalRefusal("model not allowed")}});
+  assert.deepEqual(run.outcome, {version:1, messageId, kind:"not_admitted", admission:"rejected", code:"session_rejected"});
+  assert.deepEqual(run.sentOn(1), ["connect", "sessions.create"]);
+  assert.deepEqual(methodsOf(run), ["sessions.create"]);
+});
+
+test("a goal start the gateway refuses is not admitted under the code of its reason", () => {
+  for (const [answer, code] of [
+    [goalRefusal("session is busy", {reason:"goal-session-busy"}), "goal_busy"],
+    [goalRefusal("goal already exists for this session"), "goal_exists"],
+    [goalRefusal("unexpected property extraSystemPrompt"), "goal_rejected"],
+    [{error:{code:"UNAVAILABLE"}}, "goal_rejected"],
+  ]) {
+    const run = goalTurn({}, {goalAnswers:{"chat.send":answer}});
+    assert.deepEqual(run.outcome, {version:1, messageId, kind:"not_admitted", admission:"rejected", code}, code);
+    assert.deepEqual(run.sentOn(1), ["connect", "sessions.create", "chat.send"], code);
+    assert.deepEqual(Object.keys(run.timing), ["helloOk"], code);
+  }
+});
+
+test("a chat.send answer that is not the started goal of this run is uncertain and is not waited on", () => {
+  const ack = {operationId:"op-1", action:"start", sessionId:"s-1", goalId:"g-1", status:"started", runId:messageId};
+  for (const payload of [{...ack, runId:"wrong"}, {...ack, status:"replaced"}, {...ack, goalId:undefined}, {}]) {
+    const run = goalTurn({}, {goalAnswers:{"chat.send":{payload}}});
+    assert.deepEqual(run.outcome, {version:1, messageId, kind:"uncertain", admission:"unknown", runId:null,
+      code:"invalid_agent_response"}, JSON.stringify(payload));
+    assert.deepEqual(run.waits, []);
+    assert.deepEqual(run.aborts, []);
+  }
+});
+
+test("a goal objective the gateway would run as /new or /reset is sent behind U+200B and any other text untouched", () => {
+  for (const [message, sent] of [["/reset x", "\u200b/reset x"], ["/NEW", "\u200b/NEW"], [" /new please", "\u200b /new please"],
+    ["/status", "/status"], ["write the weekly report", "write the weekly report"]]) {
+    assert.equal(goalTurn({message}).frames[1].params.message, sent, JSON.stringify(message));
+  }
+});
+
+test("goal must be a boolean and a goal start refuses the identity prompt, while goal false stays a plain turn", () => {
+  for (const request of [{goal:"yes"}, {goal:1}, {goal:null}, {goal:true, extraSystemPrompt:"keep your persona"}]) {
+    const child = spawnAdapter("accepted", request);
+    assertNotSubmitted(child, "invalid_request");
+    assert.match(child.stderr, /invalid request/);
+  }
+  const prompted = spawnAdapter("prompt", {goal:false, extraSystemPrompt:"keep your persona"});
+  assert.equal(prompted.status, 0, prompted.stderr);
+  assert.equal(JSON.parse(prompted.stdout).text, "keep your persona");
+  assert.deepEqual(run("accepted"), {version:1, messageId, kind:"terminal", admission:"accepted", runId:messageId, status:"ok",
+    text:"first\nsecond", code:null});
+});
+
+test("a goal's first run is waited on in slices until the gateway names its end", () => {
+  const bare = {payload:{runId:messageId, status:"timeout"}};
+  const run = goalTurn({}, {waits:[bare, bare, {payload:goalTerminal("done")}]});
+  assert.equal(run.outcome.kind, "terminal");
+  assert.equal(run.outcome.text, "done");
+  assert.deepEqual(run.waits, Array.from({length:3}, () => ({runId:messageId, timeoutMs:20000})));
+  assert.deepEqual(run.sentOn(1), ["connect", "sessions.create", "chat.send", "agent.wait", "agent.wait", "agent.wait"]);
+  assert.deepEqual(run.aborts, []);
+});
+
+test("the total deadline ends a goal start uncertain without sessions.abort, which would pause the goal", () => {
+  const run = goalTurn({}, {scenario:"goal_total_deadline", waits:[{delayMs:600000, payload:goalTerminal()}]});
+  assert.deepEqual(run.outcome, {version:1, messageId, kind:"uncertain", admission:"accepted", runId:messageId, code:"total_timeout"});
+  assert.deepEqual(Object.keys(run.timing), ["helloOk", "accepted"]);
+  assert.deepEqual(run.sentOn(1), ["connect", "sessions.create", "chat.send", "agent.wait"]);
+  assert.deepEqual(methodsOf(run), ["sessions.create", "chat.send"]);
+  assert.deepEqual(run.aborts, []);
+});
+
+test("a goal socket lost during its first run reconnects once and sends only connect and agent.wait", () => {
+  const run = goalTurn({}, {waits:[{close:{code:1006, reason:""}}, {payload:goalTerminal()}]});
+  assert.deepEqual(run.outcome, {version:1, messageId, kind:"terminal", admission:"accepted", runId:messageId, status:"ok",
+    text:"first goal reply", code:null});
+  assert.deepEqual(run.sentOn(1), ["connect", "sessions.create", "chat.send", "agent.wait"]);
+  assert.deepEqual(run.sentOn(2), ["connect", "agent.wait"]);
+  assert.deepEqual(methodsOf(run), ["sessions.create", "chat.send"]);
+  assert.equal(run.sockets, 2);
+  assert.deepEqual(run.aborts, []);
+});
+
+const control = (result, status, code) => ({version:1, kind:"goal_control", messageId, result, status, code});
+const described = (goal) => ({"sessions.describe":{payload:{session:{key:sessionKey, ...(goal === undefined ? {} : {goal})}}}});
+const activeGoal = described({id:"g-1", status:"active"});
+
+// A pause request carries no message, timeout or model.
+function goalPause(answers, { request = {}, scenario = "goal_pause" } = {}) {
+  return traced(scenario, {op:"goal_pause", note:"engine budget reached", message:undefined, modelRef:undefined,
+    timeoutSeconds:undefined, ...request}, {server:goalServer, goal:answers});
+}
+
+test("goal_pause reports a session without a goal or with a goal that is not active, and sends no update", () => {
+  for (const goal of [undefined, null]) {
+    const run = goalPause(described(goal));
+    assert.deepEqual(run.outcome, control("no_goal", null, null));
+    assert.deepEqual(Object.keys(run.outcome), ["version", "kind", "messageId", "result", "status", "code"]);
+    assert.equal(run.timing, undefined);
+    assert.deepEqual(run.sentOn(1), ["connect", "sessions.describe"]);
+    assert.deepEqual(run.frames.map(({ method, params }) => ({method, params})), [{method:"sessions.describe", params:{key:sessionKey}}]);
+  }
+  for (const status of ["paused", "blocked", "usage_limited", "budget_limited", "complete"]) {
+    const run = goalPause(described({id:"g-1", status}));
+    assert.deepEqual(run.outcome, control("not_active", status, null), status);
+    assert.deepEqual(methodsOf(run), ["sessions.describe"], status);
+  }
+});
+
+test("goal_pause pauses an active goal with the message id as operation id and leaves an empty note out", () => {
+  const before = Date.now();
+  const run = goalPause({...activeGoal, "sessions.goal.update":{payload:{ok:true}}});
+  assert.deepEqual(run.outcome, control("paused", "paused", null));
+  assert.deepEqual(run.sentOn(1), ["connect", "sessions.describe", "sessions.goal.update"]);
+  const { issuedAtMs, ...params } = run.frames[1].params;
+  assert.deepEqual(params, {action:"pause", sessionKey, goalId:"g-1", operationId:messageId, note:"engine budget reached"});
+  assert.ok(Number.isInteger(issuedAtMs) && issuedAtMs >= before && issuedAtMs <= Date.now(), `${issuedAtMs} issued at`);
+  const bare = goalPause({...activeGoal, "sessions.goal.update":{payload:{ok:true}}}, {request:{note:""}});
+  assert.deepEqual(bare.outcome, control("paused", "paused", null));
+  assert.ok(!("note" in bare.frames[1].params));
+});
+
+test("goal_pause fails with a code on a refusal, an unreadable answer, a lost socket or a missed deadline", () => {
+  for (const [answers, scenario, code, methods] of [
+    [{...activeGoal, "sessions.goal.update":goalRefusal("goal changed")}, "goal_pause", "update_rejected", ["sessions.describe", "sessions.goal.update"]],
+    [{...activeGoal, "sessions.goal.update":{close:{code:1006, reason:""}}}, "goal_pause", "socket_closed", ["sessions.describe", "sessions.goal.update"]],
+    [activeGoal, "goal_pause_timeout", "total_timeout", ["sessions.describe", "sessions.goal.update"]],
+    [{}, "goal_pause_timeout", "total_timeout", ["sessions.describe"]],
+    [{"sessions.describe":goalRefusal("no such session")}, "goal_pause", "describe_rejected", ["sessions.describe"]],
+    [{"sessions.describe":{payload:{}}}, "goal_pause", "describe_invalid", ["sessions.describe"]],
+    [{"sessions.describe":{payload:{session:{goal:{status:"active"}}}}}, "goal_pause", "describe_invalid", ["sessions.describe"]],
+    [{"sessions.describe":{payload:{session:{goal:"active"}}}}, "goal_pause", "describe_invalid", ["sessions.describe"]],
+    [{}, "protocol", "connect_rejected", []],
+  ]) {
+    const run = goalPause(answers, {scenario});
+    assert.deepEqual(run.outcome, control("failed", null, code), `${scenario}: ${code}`);
+    assert.deepEqual(methodsOf(run), methods, `${scenario}: ${code}`);
+  }
+});
+
+test("an invalid or tokenless goal_pause request fails as a goal_control line without opening a socket", () => {
+  const base = {op:"goal_pause", note:"", message:undefined, modelRef:undefined, timeoutSeconds:undefined};
+  for (const invalid of [{sessionKey:""}, {sessionKey:5}, {sessionKey:undefined}, {note:undefined}, {note:null}, {version:2}]) {
+    const child = spawnAdapter("goal_pause", {...base, ...invalid});
+    assert.equal(child.status, 0, `${JSON.stringify(invalid)}: ${child.error ?? ""}${child.stderr}`);
+    assert.equal(child.stdout, `${JSON.stringify(control("failed", null, "invalid_request"))}\n`, JSON.stringify(invalid));
+    assert.match(child.stderr, /invalid request/);
+  }
+  const tokenless = spawnAdapter("goal_pause", base, null, null);
+  assert.equal(tokenless.status, 0, tokenless.stderr);
+  assert.equal(tokenless.stdout, `${JSON.stringify(control("failed", null, "missing_gateway_token"))}\n`);
 });
