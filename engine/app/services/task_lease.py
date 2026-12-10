@@ -29,7 +29,9 @@ RECOVERY_BATCH: Final = 100
 PROGRESS_BUDGET_SECONDS: Final = 300.0
 RECOVERY_LOG: Final = "⚠️ Execution lease expired; the task was returned to pending and was not rerun"
 # Written on a task that was created while its agent already ran as many task goals as its tier allows.
-BUSY_AGENT_LOG: Final = "waiting: the agent already runs its maximum number of task goals"
+BUSY_AGENT_LOG: Final = (
+    "not started: the agent already runs its maximum number of task goals; trigger the task again once one has finished"
+)
 
 
 async def task_goal_limit(agent: AgentRecord) -> int:
@@ -37,6 +39,11 @@ async def task_goal_limit(agent: AgentRecord) -> int:
     if agent.is_system or agent.tenant_id is None:
         return UNTIERED_CONCURRENT_TASK_GOALS
     return (await tier_for_tenant(agent.tenant_id)).concurrent_task_goals
+
+
+def lease_seconds() -> float:
+    """How long a claim's lease lasts; the supervisor reads a claim's age from the lease left."""
+    return get_settings().TASK_RUN_BUDGET_SECONDS + TASK_LEASE_GRACE_SECONDS
 
 
 async def claim_task(task_id: UUID, agent_id: UUID) -> TaskClaim | None:
@@ -51,7 +58,7 @@ async def claim_task(task_id: UUID, agent_id: UUID) -> TaskClaim | None:
     return await task_dao.claim(
         task_id,
         agent_id,
-        lease_seconds=get_settings().TASK_RUN_BUDGET_SECONDS + TASK_LEASE_GRACE_SECONDS,
+        lease_seconds=lease_seconds(),
         max_active=await task_goal_limit(agent),
     )
 
@@ -66,11 +73,25 @@ async def recover_expired_leases() -> int:
             return total
 
 
+async def supervise_goals() -> None:
+    """One supervisor pass; a failure is logged and never keeps lapsed leases from being recovered right after it."""
+    from app.services.task_goal_supervisor import supervise_task_goals
+
+    try:
+        await supervise_task_goals()
+    except Exception as error:
+        logger.warning("[TaskLease] Task goal supervision pass failed: {}", error)
+
+
 async def task_lease_recovery_loop() -> None:
-    """Worker-role loop; the only place expired leases are recovered, with no startup sweep."""
+    """Worker-role loop: settle live task goals, then recover lapsed leases; no startup sweep.
+
+    The supervisor settles claims whose lease is live; recovery only returns a claim nobody settled to ``pending``.
+    """
     progress = loop_progress()
     while True:
         try:
+            await supervise_goals()
             recovered = await recover_expired_leases()
             progress.beat()
             if recovered:

@@ -475,6 +475,10 @@ class Settings(BaseSettings):
     HEARTBEAT_RUN_BUDGET_SECONDS: float = Field(default=900.0, gt=0, le=86400, allow_inf_nan=False)
     # Time before a background task run is cancelled and its claim is released.
     TASK_RUN_BUDGET_SECONDS: float = Field(default=1800.0, gt=0, le=86400, allow_inf_nan=False)
+    # Time a started task goal may take to appear in its guest before the task goes back to pending, and time an
+    # active goal may show no sign of progress before it is paused and the task goes back to pending.
+    TASK_GOAL_START_DEADLINE_SECONDS: float = Field(default=120.0, gt=0, le=3600, allow_inf_nan=False)
+    TASK_GOAL_STALL_SECONDS: float = Field(default=900.0, gt=0, le=86400, allow_inf_nan=False)
     # Trial limits for guests of system agents and of agents with no organization (every organization's agents get
     # their tier's). They apply on creation and when a stopped guest is resumed, never to running guests.
     OPENCLAW_GUEST_MEMORY_LIMIT_BYTES: int = Field(default=2147483648, gt=0)
