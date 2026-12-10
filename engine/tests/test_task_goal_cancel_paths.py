@@ -416,15 +416,49 @@ async def test_a_deadline_while_the_start_is_in_flight_logs_that_row_only_when_a
         log.assert_not_awaited()
 
 
-@pytest.mark.parametrize("keep_log", [True, False])
-async def test_a_start_lookup_that_fails_never_propagates_and_logs_unless_deleting(
-    pause, messages: tuple[AsyncMock, AsyncMock], keep_log: bool
+async def test_a_queued_start_lookup_that_fails_still_pauses_the_goal_and_logs_nothing(
+    pause, messages: tuple[AsyncMock, AsyncMock]
+) -> None:
+    paused, log = pause
+    latest, cancel = messages
+    latest.side_effect = RuntimeError("pool gone")
+
+    await supervisor.stop_task_goal(running(), "note")
+
+    paused.assert_awaited_once()
+    cancel.assert_not_awaited()
+    log.assert_not_awaited()
+
+
+async def test_a_queued_start_lookup_that_fails_still_logs_the_row_of_a_pause_that_failed(
+    pause, messages: tuple[AsyncMock, AsyncMock]
 ) -> None:
     paused, log = pause
     latest, _cancel = messages
     latest.side_effect = RuntimeError("pool gone")
+    paused.return_value = GoalPauseOutcome(GoalPauseResult.FAILED, None, "guest_busy")
 
-    await supervisor.stop_task_goal(running(), "note", log_failure=keep_log)
+    await supervisor.stop_task_goal(running(), "note")
 
-    paused.assert_not_awaited()
-    assert log.await_count == (1 if keep_log else 0)
+    paused.assert_awaited_once()
+    log.assert_awaited_once()
+    row = log.await_args
+    assert row is not None
+    assert "guest_busy" in row.kwargs["obj_in"]["content"]
+
+
+async def test_a_start_lookup_that_fails_after_no_goal_is_a_failed_stop_that_never_propagates(
+    pause, messages: tuple[AsyncMock, AsyncMock]
+) -> None:
+    paused, log = pause
+    latest, _cancel = messages
+    latest.side_effect = [None, RuntimeError("pool gone")]
+    paused.return_value = GoalPauseOutcome(GoalPauseResult.NO_GOAL, None, None)
+
+    await supervisor.stop_task_goal(running(), "note")
+
+    paused.assert_awaited_once()
+    log.assert_awaited_once()
+    row = log.await_args
+    assert row is not None
+    assert "start_lookup_failed" in row.kwargs["obj_in"]["content"]

@@ -52,6 +52,7 @@ STOP_IN_FLIGHT_LOG: Final = (
     "⚠️ The goal's start was in flight and could not be stopped; it may keep running until it ends"
 )
 STOP_DEADLINE_CODE: Final = "deadline"
+START_LOOKUP_FAILED_CODE: Final = "start_lookup_failed"
 # How long a stop waits before it asks again about a goal whose start the guest has taken but not yet shown.
 START_RETRY_SECONDS: Final = 2.0
 
@@ -146,14 +147,22 @@ async def stop_task_goal(task: TaskRecord, note: str, *, log_failure: bool = Tru
 
 
 async def _stop_goal_of(task: TaskRecord, note: str, stop: _Stop) -> GoalPauseOutcome | None:
-    """Stop the goal of the task's claim: ``None`` when there is none to stop or its queued start was cancelled."""
+    """Stop the goal of the task's claim: ``None`` when there is none to stop or its queued start was cancelled.
+
+    A start that cannot be looked up never skips the pause: before it, the start counts as not queued; after a pause that
+    found no goal, a start in flight cannot be ruled out, so the stop fails with ``START_LOOKUP_FAILED_CODE``.
+    """
     if task.status != TaskStatus.DOING or task.claim_token is None:
         return None
     agent = await agent_dao.get(task.agent_id)
     if agent is None:
         return GoalPauseOutcome(GoalPauseResult.FAILED, None, "agent_missing")
     conversation = task_goal_conversation_id(task.id, task.claim_token)
-    queued = await gateway_message_dao.latest_for_conversation(agent.id, conversation)
+    try:
+        queued = await gateway_message_dao.latest_for_conversation(agent.id, conversation)
+    except Exception as error:
+        logger.warning("[TaskGoal] Could not look up the start of task {}: {}", task.id, type(error).__name__)
+        queued = None
     if (
         queued is not None
         and queued.status == GatewayMessageStatus.PENDING
@@ -164,7 +173,11 @@ async def _stop_goal_of(task: TaskRecord, note: str, stop: _Stop) -> GoalPauseOu
         outcome = await _pause(agent, task.id, task.claim_token, note)
         if outcome.result != GoalPauseResult.NO_GOAL:
             return outcome
-        message = await gateway_message_dao.latest_for_conversation(agent.id, conversation)
+        try:
+            message = await gateway_message_dao.latest_for_conversation(agent.id, conversation)
+        except Exception as error:
+            logger.warning("[TaskGoal] Could not look up the start of task {}: {}", task.id, type(error).__name__)
+            return GoalPauseOutcome(GoalPauseResult.FAILED, None, START_LOOKUP_FAILED_CODE)
         if message is None or message.status != GatewayMessageStatus.DELIVERED:
             return outcome
         stop.start_in_flight = True
