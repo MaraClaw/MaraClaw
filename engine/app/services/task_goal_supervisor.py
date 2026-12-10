@@ -166,7 +166,7 @@ async def _stop_goal_of(task: TaskRecord, note: str, stop: _Stop) -> GoalPauseOu
         message = await gateway_message_dao.latest_for_conversation(agent.id, conversation)
         if message is None or message.status != "delivered":
             return outcome
-        stop.start_in_flight = False
+        stop.start_in_flight = True
         await anyio.sleep(START_RETRY_SECONDS)
 
 
