@@ -2,6 +2,7 @@
 
 import uuid
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -11,6 +12,7 @@ from app.core.permissions import check_agent_access
 from app.core.security import get_current_user
 from app.dao.task_dao import task_dao, task_log_dao
 from app.dao.user_dao import user_dao
+from app.records.agent import AgentRecord
 from app.records.task import TaskRecord
 from app.records.user import UserRecord
 from app.schemas.channel_response_contracts import TaskTriggerResponse
@@ -124,14 +126,18 @@ async def create_task(
     task_out = await _enrich_task_out(task)
 
     # Claimed in the request transaction, so a start that never runs is recovered through the lease.
-    # The run itself starts after the request commits.
+    # The goal itself starts after the request commits. An agent already at its limit of task goals leaves the new task
+    # pending, with a log row saying why.
     if data.type == "todo":
         from app.api.background_tasks import schedule_background_task
         from app.services.task_executor import execute_task
-        from app.services.task_lease import claim_task
+        from app.services.task_lease import BUSY_AGENT_LOG, claim_task
 
         claim = await claim_task(task.id, agent_id)
-        schedule_background_task(execute_task(task.id, agent_id, claim), "execute task")
+        if claim is None:
+            _ = await task_log_dao.create(obj_in={"task_id": task.id, "content": BUSY_AGENT_LOG})
+        else:
+            schedule_background_task(execute_task(task.id, agent_id, claim), "execute task")
 
     return task_out
 
@@ -216,6 +222,32 @@ async def add_task_log(
     return TaskLogOut.model_validate(log)
 
 
+async def _claim_refusal(agent: AgentRecord, task_id: uuid.UUID) -> HTTPException:
+    """Tell the two refusals of a claim apart: the task already runs, or the agent is at its limit of task goals."""
+    from app.services.task_lease import task_goal_limit
+
+    current = await task_dao.get_for_agent(task_id, agent.id)
+    if current is None:
+        return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    if (
+        current.status == TaskStatus.DOING
+        and current.claim_token is not None
+        and current.lease_expires_at is not None
+        and current.lease_expires_at > datetime.now(UTC)
+    ):
+        return HTTPException(
+            status_code=409, detail="This task is already running. Wait for it to finish before retrying."
+        )
+    limit = await task_goal_limit(agent)
+    return HTTPException(
+        status_code=409,
+        detail=(
+            f"This agent is already running its maximum number of task goals ({limit}). "
+            "Wait for one to finish before starting another."
+        ),
+    )
+
+
 @router.post("/{task_id}/trigger", response_model=None)
 async def trigger_task(
     agent_id: uuid.UUID, task_id: uuid.UUID, current_user: UserRecord = Depends(get_current_user)
@@ -237,9 +269,7 @@ async def trigger_task(
 
     claim = await claim_task(task.id, agent_id)
     if claim is None:
-        raise HTTPException(
-            status_code=409, detail="This task is already running. Wait for it to finish before retrying."
-        )
+        raise await _claim_refusal(agent, task.id)
     schedule_background_task(execute_task(task.id, agent_id, claim), "execute task")
 
     return {"status": "triggered", "task_id": str(task_id)}

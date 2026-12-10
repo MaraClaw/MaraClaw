@@ -1,67 +1,92 @@
+"""The start of a task goal gives the claim back, token-fenced and with its reason, and never settles the task.
+
+Settling belongs to the task goal supervisor; the worker-role loop only returns lapsed leases to pending.
+"""
+
 import asyncio
-from types import SimpleNamespace
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
-import anyio
 import pytest
 
-from app.core.domain.tasks import TaskStatus, TaskType
+from app.core.domain.tasks import TaskType
 from app.db.errors import DbError
+from app.records.agent import AgentRecord
+from app.records.gateway_message import GatewayMessageRecord
+from app.records.openclaw_dispatch import PreparedOpenClawMessage
 from app.records.task import TaskClaim, TaskRecord
-from app.services import activity_logger, agent_context, llm, task_executor, task_lease
-from app.services.llm.background_guard import BackgroundCallOutcome
-from loop_clock_fixtures import freeze_loop_clock
+from app.services import llm, task_executor, task_lease
+from app.services.llm import caller
 from worker_progress_fixtures import WorkerHTTP, worker_http
 
 __all__ = ["worker_http"]
 
 
 @pytest.fixture
-def activity(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
-    logged = AsyncMock()
-    monkeypatch.setattr(activity_logger, "log_activity", logged)
-    return logged
-
-
-@pytest.fixture
-def execution(monkeypatch: pytest.MonkeyPatch, activity: AsyncMock):
+def execution(monkeypatch: pytest.MonkeyPatch):
     task = TaskRecord(id=uuid4(), agent_id=uuid4(), created_by=uuid4(), title="Ship")
     claim = TaskClaim(task.id, uuid4())
-    monkeypatch.setattr(task_executor, "claim_task", AsyncMock(return_value=claim))
-    monkeypatch.setattr(task_executor.task_dao, "renew", AsyncMock(return_value=True))
+    task.claim_token = claim.token
+    agent = AgentRecord(task.agent_id, "Agent", task.created_by)
+    claim_task = AsyncMock(return_value=claim)
+    monkeypatch.setattr(task_executor, "claim_task", claim_task)
     monkeypatch.setattr(task_executor.task_dao, "get_for_agent", AsyncMock(return_value=task))
+    monkeypatch.setattr(task_executor.agent_dao, "get", AsyncMock(return_value=agent))
+    prepared = PreparedOpenClawMessage(agent, "Ship", None, "grok/model", "primary")
+    monkeypatch.setattr(task_executor, "prepare_openclaw_message", AsyncMock(return_value=prepared))
     monkeypatch.setattr(
-        task_executor.agent_dao, "get", AsyncMock(return_value=SimpleNamespace(name="Agent", role_description=""))
+        task_executor,
+        "enqueue_prepared_openclaw_message",
+        AsyncMock(return_value=GatewayMessageRecord(uuid4(), agent.id, "Ship")),
     )
-    monkeypatch.setattr(agent_context, "build_agent_context", AsyncMock(return_value=("static", "dynamic")))
-    monkeypatch.setattr(
-        llm, "call_agent_llm_with_tools", AsyncMock(return_value=BackgroundCallOutcome("success", "Shipped"))
-    )
+    monkeypatch.setattr(task_executor.task_log_dao, "create", AsyncMock())
+    monkeypatch.setattr(task_executor, "connection_ctx", _no_transaction)
+    model = AsyncMock(side_effect=AssertionError("starting a task goal must not call a model in the engine"))
+    monkeypatch.setattr(llm, "call_agent_llm_with_tools", model)
+    monkeypatch.setattr(caller, "call_agent_llm_with_tools", model)
     released = AsyncMock(return_value=True)
     completed = AsyncMock(return_value=True)
     monkeypatch.setattr(task_executor.task_dao, "release", released)
     monkeypatch.setattr(task_executor.task_dao, "complete", completed)
-    return task, claim, released, completed
+    return task, claim, claim_task, released, completed
+
+
+@asynccontextmanager
+async def _no_transaction():
+    yield
 
 
 @pytest.mark.parametrize("task_type", list(TaskType))
-@pytest.mark.parametrize("failure", ["agent", "context", "llm"])
-async def test_failed_execution_releases_both_task_types_with_reason(monkeypatch, execution, task_type, failure):
-    task, claim, released, completed = execution
+async def test_a_started_goal_is_neither_released_nor_completed(execution, task_type):
+    task, _claim, _claim_task, released, completed = execution
+    task.type = task_type
+
+    await task_executor.execute_task(task.id, task.agent_id)
+
+    released.assert_not_awaited()
+    completed.assert_not_awaited()
+
+
+@pytest.mark.parametrize("task_type", list(TaskType))
+@pytest.mark.parametrize("failure", ["agent", "prepare", "enqueue"])
+async def test_failed_start_releases_both_task_types_once_with_reason(monkeypatch, execution, task_type, failure):
+    task, claim, _claim_task, released, completed = execution
     task.type = task_type
     match failure:
         case "agent":
             monkeypatch.setattr(task_executor.agent_dao, "get", AsyncMock(return_value=None))
             reason = "Digital employee not found"
-        case "context":
+        case "prepare":
             monkeypatch.setattr(
-                agent_context, "build_agent_context", AsyncMock(side_effect=RuntimeError("context bad"))
+                task_executor, "prepare_openclaw_message", AsyncMock(side_effect=RuntimeError("model bad"))
             )
-            reason = "Failed to build agent context: context bad"
-        case "llm":
-            monkeypatch.setattr(llm, "call_agent_llm_with_tools", AsyncMock(side_effect=RuntimeError("model bad")))
-            reason = "Execution error: model bad"
+            reason = "Could not start the goal: model bad"
+        case "enqueue":
+            monkeypatch.setattr(
+                task_executor, "enqueue_prepared_openclaw_message", AsyncMock(side_effect=RuntimeError("queue bad"))
+            )
+            reason = "Could not start the goal: queue bad"
         case _:
             pytest.fail("unknown test scenario")
 
@@ -72,93 +97,72 @@ async def test_failed_execution_releases_both_task_types_with_reason(monkeypatch
 
 
 @pytest.mark.parametrize("task_type", list(TaskType))
-async def test_success_settles_todo_done_and_supervision_pending(execution, task_type):
-    task, claim, released, completed = execution
-    task.type = task_type
-
-    await task_executor.execute_task(task.id, task.agent_id)
-
-    completed.assert_awaited_once()
-    assert completed.await_args.args == (claim,)
-    assert completed.await_args.kwargs["status"] == (
-        TaskStatus.DONE if task_type == TaskType.TODO else TaskStatus.PENDING
-    )
-    assert "Shipped" in completed.await_args.kwargs["log"]
-    released.assert_not_awaited()
-
-
-@pytest.mark.parametrize("task_type", list(TaskType))
 async def test_cancellation_releases_claim_and_propagates(monkeypatch, execution, task_type):
-    task, claim, released, completed = execution
+    task, claim, _claim_task, released, completed = execution
     task.type = task_type
     started = asyncio.Event()
 
-    async def model(**_kwargs):
+    async def prepare(**_kwargs):
         started.set()
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(llm, "call_agent_llm_with_tools", model)
+    monkeypatch.setattr(task_executor, "prepare_openclaw_message", prepare)
     run = asyncio.create_task(task_executor.execute_task(task.id, task.agent_id))
     await asyncio.wait_for(started.wait(), timeout=2)
     run.cancel()
     with pytest.raises(asyncio.CancelledError):
         await run
 
-    released.assert_awaited_once_with(claim, log="❌ Execution was cancelled before it finished")
+    released.assert_awaited_once_with(claim, log="❌ The goal start was cancelled before it was queued")
     completed.assert_not_awaited()
 
 
-async def test_losing_entry_claim_never_starts_agent_or_model(monkeypatch, execution):
-    task, _claim, released, completed = execution
-    monkeypatch.setattr(task_executor, "claim_task", AsyncMock(return_value=None))
+async def test_losing_entry_claim_never_starts_agent_or_goal(monkeypatch, execution):
+    task, _claim, claim_task, released, completed = execution
+    claim_task.return_value = None
     agent = AsyncMock()
-    model = AsyncMock()
+    prepare = AsyncMock()
     monkeypatch.setattr(task_executor.agent_dao, "get", agent)
-    monkeypatch.setattr(llm, "call_agent_llm_with_tools", model)
+    monkeypatch.setattr(task_executor, "prepare_openclaw_message", prepare)
 
     await task_executor.execute_task(task.id, task.agent_id)
 
+    claim_task.assert_awaited_once_with(task.id, task.agent_id)
     agent.assert_not_awaited()
-    model.assert_not_awaited()
+    prepare.assert_not_awaited()
     released.assert_not_awaited()
     completed.assert_not_awaited()
 
 
-async def test_preclaimed_callback_with_lost_token_never_starts_model(monkeypatch, execution):
-    task, claim, _released, completed = execution
-    monkeypatch.setattr(task_executor.task_dao, "renew", AsyncMock(return_value=False))
-    model = AsyncMock()
-    monkeypatch.setattr(llm, "call_agent_llm_with_tools", model)
+async def test_a_preclaimed_start_does_not_claim_again(execution):
+    task, claim, claim_task, released, _completed = execution
 
     await task_executor.execute_task(task.id, task.agent_id, claim)
 
-    model.assert_not_awaited()
+    claim_task.assert_not_awaited()
+    released.assert_not_awaited()
+
+
+async def test_a_claim_lost_before_the_start_never_prepares_a_goal_or_releases(monkeypatch, execution):
+    task, _claim, _claim_task, released, completed = execution
+    prepare = AsyncMock()
+    monkeypatch.setattr(task_executor, "prepare_openclaw_message", prepare)
+
+    await task_executor.execute_task(task.id, task.agent_id, TaskClaim(task.id, uuid4()))
+
+    prepare.assert_not_awaited()
+    released.assert_not_awaited()
     completed.assert_not_awaited()
 
 
-@pytest.mark.parametrize("renewal", [False, RuntimeError("database unavailable")])
-async def test_heartbeat_failure_cancels_active_work(monkeypatch, renewal):
-    started, cancelled = anyio.Event(), anyio.Event()
-    claim = TaskClaim(uuid4(), uuid4())
+async def test_a_release_the_database_refuses_is_left_to_lease_recovery(monkeypatch, execution):
+    task, claim, _claim_task, released, _completed = execution
+    monkeypatch.setattr(task_executor.agent_dao, "get", AsyncMock(return_value=None))
+    released.side_effect = DbError("database unavailable")
 
-    async def tick(_seconds):
-        await started.wait()
+    await task_executor.execute_task(task.id, task.agent_id)
 
-    async def work(_guard):
-        started.set()
-        try:
-            await anyio.sleep_forever()
-        finally:
-            cancelled.set()
-
-    monkeypatch.setattr(task_lease.anyio, "sleep", tick)
-    renew = AsyncMock(side_effect=[True, renewal])
-    monkeypatch.setattr(task_lease.task_dao, "renew", renew)
-
-    with anyio.fail_after(2), pytest.raises(task_lease.TaskLeaseLostError):
-        await task_lease.run_under_lease(claim, work)
-
-    assert cancelled.is_set()
+    released.assert_awaited_once_with(claim, log="❌ Digital employee not found")
 
 
 async def test_recovery_drains_batches_without_executing_tasks(monkeypatch):
@@ -170,101 +174,6 @@ async def test_recovery_drains_batches_without_executing_tasks(monkeypatch):
 
     assert await task_lease.recover_expired_leases() == 3
     execute.assert_not_awaited()
-
-
-@pytest.mark.parametrize("task_type", list(TaskType))
-@pytest.mark.parametrize("content", ["[Error] provider down", "⚠️ Both models failed | Primary: a | Fallback: b"])
-async def test_failure_outcome_releases_with_reason_instead_of_settling(
-    monkeypatch, execution, activity, task_type, content
-):
-    task, claim, released, completed = execution
-    task.type = task_type
-    monkeypatch.setattr(
-        llm, "call_agent_llm_with_tools", AsyncMock(return_value=BackgroundCallOutcome("failure", content))
-    )
-
-    await task_executor.execute_task(task.id, task.agent_id)
-
-    released.assert_awaited_once_with(claim, log=f"❌ {content}")
-    completed.assert_not_awaited()
-    activity.assert_not_awaited()
-
-
-async def test_model_runs_under_a_lease_guard_for_the_claim(monkeypatch, execution):
-    task, claim, _released, _completed = execution
-    model = AsyncMock(return_value=BackgroundCallOutcome("success", "Shipped"))
-    monkeypatch.setattr(llm, "call_agent_llm_with_tools", model)
-
-    await task_executor.execute_task(task.id, task.agent_id)
-
-    assert model.await_args is not None
-    guard = model.await_args.kwargs["guard"]
-    assert isinstance(guard, task_lease.TaskLeaseGuard)
-    assert guard.claim == claim
-
-
-async def test_revoked_claim_stops_before_the_next_round_and_writes_nothing(monkeypatch, execution, activity):
-    task, _claim, released, completed = execution
-    released.return_value = False
-    monkeypatch.setattr(task_executor.task_dao, "renew", AsyncMock(side_effect=[True, True, False]))
-    rounds: list[str] = []
-
-    async def model(*, guard, **_kwargs):
-        await guard.confirm()
-        rounds.append("first")
-        await guard.confirm()
-        rounds.append("second")
-        return BackgroundCallOutcome("success", "late")
-
-    monkeypatch.setattr(llm, "call_agent_llm_with_tools", model)
-
-    await task_executor.execute_task(task.id, task.agent_id)
-
-    assert rounds == ["first"]
-    completed.assert_not_awaited()
-    activity.assert_not_awaited()
-
-
-async def test_wall_clock_jump_without_monotonic_progress_expires_the_guard(monkeypatch):
-    wall = [1_000.0]
-    monkeypatch.setattr(task_lease, "time", SimpleNamespace(time=lambda: wall[0]))
-    monkeypatch.setattr(task_lease.task_dao, "renew", AsyncMock(return_value=True))
-
-    async def work(guard):
-        guard.ensure_held()
-        wall[0] += task_lease.TASK_LEASE_SECONDS
-        with pytest.raises(task_lease.TaskLeaseLostError):
-            guard.ensure_held()
-        with pytest.raises(task_lease.TaskLeaseLostError):
-            await guard.confirm()
-        return "ran"
-
-    assert await task_lease.run_under_lease(TaskClaim(uuid4(), uuid4()), work) == "ran"
-
-
-async def test_wall_clock_jump_cancels_active_work(monkeypatch):
-    wall = [1_000.0]
-    started, cancelled = anyio.Event(), anyio.Event()
-    monkeypatch.setattr(task_lease, "time", SimpleNamespace(time=lambda: wall[0]))
-    monkeypatch.setattr(task_lease.task_dao, "renew", AsyncMock(return_value=True))
-
-    async def tick(_seconds):
-        await started.wait()
-        wall[0] += task_lease.TASK_LEASE_SECONDS
-
-    async def work(_guard):
-        started.set()
-        try:
-            await anyio.sleep_forever()
-        finally:
-            cancelled.set()
-
-    monkeypatch.setattr(task_lease.anyio, "sleep", tick)
-
-    with anyio.fail_after(2), pytest.raises(task_lease.TaskLeaseLostError):
-        await task_lease.run_under_lease(TaskClaim(uuid4(), uuid4()), work)
-
-    assert cancelled.is_set()
 
 
 async def test_idle_recovery_passes_beat_so_readiness_outlives_the_budget(
@@ -307,43 +216,3 @@ async def test_failed_recovery_pass_does_not_beat_so_readiness_goes_stale_then_r
     recover.side_effect = None
     await worker_http.pacing.step()
     await worker_http.ready(expected=True)
-
-
-async def test_spent_run_budget_releases_the_claim_with_the_budget_reason_before_the_lease_could_lapse(
-    monkeypatch, execution
-):
-    # Given a model call that never returns and a 100-second budget on a loop clock only the test moves.
-    task, claim, released, completed = execution
-    clock = freeze_loop_clock(monkeypatch)
-    monkeypatch.setattr(task_executor, "get_settings", lambda: SimpleNamespace(TASK_RUN_BUDGET_SECONDS=100.0))
-    started, cancelled = asyncio.Event(), asyncio.Event()
-
-    async def model(**_kwargs):
-        started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            cancelled.set()
-
-    monkeypatch.setattr(llm, "call_agent_llm_with_tools", model)
-    run = asyncio.create_task(task_executor.execute_task(task.id, task.agent_id))
-    await started.wait()
-    # When the budget runs out inside the lease window.
-    await clock.advance(100)
-    assert run.done()
-    await run
-    # Then the work was cancelled and the claim released with the budget reason, while the lease was still valid.
-    assert task_lease.TASK_LEASE_SECONDS > 100
-    assert cancelled.is_set()
-    released.assert_awaited_once_with(claim, log=f"❌ {task_executor.RUN_TIMEOUT_ERROR}")
-    completed.assert_not_awaited()
-
-
-async def test_a_timeout_error_raised_by_the_work_releases_as_an_execution_error(monkeypatch, execution):
-    task, claim, released, completed = execution
-    monkeypatch.setattr(llm, "call_agent_llm_with_tools", AsyncMock(side_effect=TimeoutError("socket stalled")))
-
-    await task_executor.execute_task(task.id, task.agent_id)
-
-    released.assert_awaited_once_with(claim, log="❌ Execution error: socket stalled")
-    completed.assert_not_awaited()

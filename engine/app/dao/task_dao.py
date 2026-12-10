@@ -210,35 +210,40 @@ class TaskDAO(BaseDAO[TaskRecord]):
             )
         return TaskRecord.from_row(row) if row is not None else db_obj
 
-    async def claim(self, task_id: UUID, agent_id: UUID, *, lease_seconds: float) -> TaskClaim | None:
-        """Atomically start a run: ``doing`` plus a fresh owner token, unless an unexpired lease exists.
+    async def claim(self, task_id: UUID, agent_id: UUID, *, lease_seconds: float, max_active: int) -> TaskClaim | None:
+        """Atomically start a run: ``doing`` plus a fresh owner token, unless the task or its agent is at a limit.
 
-        One statement, so concurrent claims serialize on the row and exactly one wins. Joins an ambient
-        transaction when there is one (the trigger route), so a rolled-back request leaves no claim.
+        Refused while the task holds an unexpired lease, or while ``max_active`` other tasks of the agent are
+        ``doing`` under an unexpired lease. Claims of one agent serialize on its ``agents`` row, locked
+        ``FOR NO KEY UPDATE`` (unlike ``FOR UPDATE`` it does not conflict with the key-share lock a task insert takes
+        through its foreign key, so two creates that insert and then claim in one transaction cannot deadlock), and the
+        count runs in the next statement, which sees every claim committed while this one waited. Joins an ambient
+        transaction when there is one (the trigger route), so a rolled-back request leaves no claim; the agent lock
+        then lasts until that transaction commits.
         """
         token = uuid4()
         async with self.session() as db:
+            await db.execute("SELECT 1 FROM agents WHERE id = %(agent_id)s FOR NO KEY UPDATE", {"agent_id": agent_id})
             row = await db.fetchone(
                 f"""UPDATE tasks SET status = 'doing', completed_at = NULL,
                            claim_token = %(token)s, lease_expires_at = {_LEASE_UNTIL},
                            updated_at = now()
                     WHERE id = %(id)s AND agent_id = %(agent_id)s
                       AND (claim_token IS NULL OR lease_expires_at <= clock_timestamp())
+                      AND (SELECT count(*) FROM tasks AS live
+                           WHERE live.agent_id = %(agent_id)s AND live.id <> %(id)s AND live.status = 'doing'
+                             AND live.claim_token IS NOT NULL AND live.lease_expires_at > clock_timestamp()
+                          ) < %(max_active)s
                     RETURNING id""",
-                {"id": task_id, "agent_id": agent_id, "token": token, "lease_seconds": lease_seconds},
+                {
+                    "id": task_id,
+                    "agent_id": agent_id,
+                    "token": token,
+                    "lease_seconds": lease_seconds,
+                    "max_active": max_active,
+                },
             )
         return TaskClaim(task_id=task_id, token=token) if row is not None else None
-
-    async def renew(self, claim: TaskClaim, *, lease_seconds: float) -> bool:
-        """Extend the lease in its own committed transaction; False once the token no longer owns the row."""
-        async with _committed() as db:
-            row = await db.fetchone(
-                f"UPDATE tasks SET lease_expires_at = {_LEASE_UNTIL} "
-                "WHERE id = %(id)s AND claim_token = %(token)s "
-                "AND lease_expires_at > clock_timestamp() RETURNING id",
-                {"id": claim.task_id, "token": claim.token, "lease_seconds": lease_seconds},
-            )
-        return row is not None
 
     async def complete(self, claim: TaskClaim, *, status: TaskStatus, log: str) -> bool:
         """Finish a run as ``done`` (stamping ``completed_at``) or back to ``pending``, and log it.
