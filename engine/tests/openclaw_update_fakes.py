@@ -24,6 +24,7 @@ from app.records.openclaw_update import OpenClawUpdateRunRecord, RunJournal
 from app.services import openclaw_update_executor
 from app.services.agent_manager import guest_container_name
 from app.services.agent_resource_pressure_docker import GuestInspection, _inspection
+from app.services.agent_state_snapshot import AGENT_DB
 from app.services.docker_capacity import DockerBusyError, DockerPriority, docker_priority
 from app.services.guest_image import image_repository
 from app.services.openclaw_update_docker import ContainerInfo
@@ -71,13 +72,70 @@ CAPTURED = json.loads(
 )
 
 
+# What `openclaw database preflight` and `preflight-agent` really printed, in one removed one-off container of each image
+# over files that do not exist (nothing mounted), with the exit marker the engine's script appends to each: 2026.12.5
+# targets the state schema 41 and the agent schema 43, 2026.12.6 targets 42 and 45 (lab 2026-12-09).
+SCHEMA_PROBE_1205 = """\
+{
+  "schema": "openclaw.state-schema-preflight.v1",
+  "databasePath": "/pf/openclaw.sqlite",
+  "targetVersion": 41,
+  "foundVersion": null,
+  "ownership": null,
+  "issues": [],
+  "status": "indeterminate",
+  "requiresWrite": false,
+  "reason": "ENOENT: no such file or directory, realpath '/pf/openclaw.sqlite'"
+}
+@@exit state 1
+{
+  "schema": "openclaw.agent-schema-preflight.v1",
+  "databasePath": "/pf/openclaw-agent.sqlite",
+  "agentId": "main",
+  "targetVersion": 43,
+  "requiresWrite": false,
+  "issues": [],
+  "foundVersion": null,
+  "status": "indeterminate",
+  "reason": "ENOENT: no such file or directory, realpath '/pf/openclaw-agent.sqlite'"
+}
+@@exit agent 1
+"""
+SCHEMA_PROBE_1206 = """\
+{
+  "schema": "openclaw.state-schema-preflight.v1",
+  "databasePath": "/pf/openclaw.sqlite",
+  "targetVersion": 42,
+  "foundVersion": null,
+  "ownership": null,
+  "issues": [],
+  "status": "indeterminate",
+  "requiresWrite": false,
+  "reason": "ENOENT: no such file or directory, realpath '/pf/openclaw.sqlite'"
+}
+@@exit state 1
+{
+  "schema": "openclaw.agent-schema-preflight.v1",
+  "databasePath": "/pf/openclaw-agent.sqlite",
+  "agentId": "main",
+  "targetVersion": 45,
+  "requiresWrite": false,
+  "issues": [],
+  "foundVersion": null,
+  "status": "indeterminate",
+  "reason": "ENOENT: no such file or directory, realpath '/pf/openclaw-agent.sqlite'"
+}
+@@exit agent 1
+"""
+
+
 def printed(case: str, *names: str) -> str:
     """What the preflight script prints for the named commands of a captured case: the CLI's stdout, then its marker."""
     return "".join(f"{CAPTURED[case][name]['stdout']}@@exit {name} {CAPTURED[case][name]['exit']}\n" for name in names)
 
 
-def write_state_db(agent_dir: Path, app_version: str) -> None:
-    """The state database of a guest whose state records OpenClaw ``app_version``."""
+def write_state_db(agent_dir: Path, app_version: str, user_version: int = 0) -> None:
+    """The state database of a guest whose state records OpenClaw ``app_version`` and is at ``user_version``."""
     path = agent_dir / STATE_DB
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path)) as db, db:
@@ -86,6 +144,15 @@ def write_state_db(agent_dir: Path, app_version: str) -> None:
             "INSERT INTO schema_meta VALUES ('primary', 'global', 41, NULL, ?, 1796268560920, 1796268560920)",
             (app_version,),
         )
+        _ = db.execute(f"PRAGMA user_version = {user_version}")
+
+
+def write_agent_db(agent_dir: Path, user_version: int) -> None:
+    """The agent database of a guest, at ``user_version``."""
+    path = agent_dir / AGENT_DB
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as db:
+        _ = db.execute(f"PRAGMA user_version = {user_version}")
 
 
 def refused_gateway(

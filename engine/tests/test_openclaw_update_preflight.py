@@ -10,11 +10,13 @@ import shutil
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
 from pywhales import DockerClient
+from pywhales.exceptions import DockerException
 
 from app.services import openclaw_update_preflight as preflight
 from app.services.agent_state_snapshot import AGENT_DB
@@ -28,11 +30,12 @@ from app.services.openclaw_update_preflight import (
     discard,
     read_output,
     run_preflight,
+    schema_targets,
     stage,
 )
 from app.services.openclaw_update_snapshot import drop_snapshot, preflight_path, snapshot_path
 from host_disk_fakes import fake_disk, full_disk
-from openclaw_update_fakes import printed
+from openclaw_update_fakes import SCHEMA_PROBE_1205, SCHEMA_PROBE_1206, printed
 from state_snapshot_fakes import ScriptedDocker, agent_database, sqlite_file
 
 BOTH = (STATE, AGENT)
@@ -311,3 +314,172 @@ def test_only_the_staged_databases_are_preflighted(tmp_path: Path) -> None:
     docker = ScriptedDocker(lambda _mounts: printed("exact", STATE))
     _ = run_preflight(cast("DockerClient", docker), "sha256:target", uuid4(), staged)
     assert "preflight-agent" not in docker.runs[0].command[-1]
+
+
+@pytest.fixture
+def fresh_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(preflight, "_image_targets", {})
+
+
+def _client(docker: ScriptedDocker, ids: dict[str, str]) -> DockerClient:
+    """A Docker client that resolves tags to the image ids given and runs one-off containers on ``docker``."""
+
+    def inspect(reference: str) -> SimpleNamespace:
+        return SimpleNamespace(id=ids[reference])
+
+    return cast("DockerClient", SimpleNamespace(image=SimpleNamespace(inspect=inspect), run=docker.run))
+
+
+@pytest.mark.usefixtures("fresh_targets")
+@pytest.mark.parametrize(
+    ("printed_by_the_image", "targets"),
+    [
+        (SCHEMA_PROBE_1205, {STATE_DB: 41, AGENT_DB: 43}),
+        (SCHEMA_PROBE_1206, {STATE_DB: 42, AGENT_DB: 45}),
+    ],
+)
+def test_the_real_output_of_an_image_names_the_schema_it_runs_for_each_database(
+    printed_by_the_image: str, targets: dict[str, int]
+) -> None:
+    docker = ScriptedDocker(lambda _mounts: printed_by_the_image)
+    assert schema_targets(_client(docker, {"image": "sha256:one"}), "image", uuid4()) == targets
+
+
+@pytest.mark.usefixtures("fresh_targets")
+def test_the_image_reads_files_that_do_not_exist_in_a_confined_container_without_a_mount() -> None:
+    # Given the 2026.12.5 image, played by a script that prints what it printed when run without a mount.
+    docker = ScriptedDocker(lambda mounts: SCHEMA_PROBE_1205 if not mounts else "")
+    agent_id = uuid4()
+    # When its schema is probed by the tag the engine knows it by.
+    _ = schema_targets(_client(docker, {"tag": "sha256:one"}), "tag", agent_id)
+    # Then the image id ran one container with nothing mounted, read-only, with nothing to gain, and no network...
+    (run,) = docker.runs
+    assert (run.image, run.mounts) == ("sha256:one", {})
+    assert [run.options[key] for key in ("read_only", "cap_drop", "security_options", "networks", "remove")] == [
+        True,
+        ["ALL"],
+        ["no-new-privileges"],
+        ["none"],
+        True,
+    ]
+    assert run.options["mounts"] == []
+    # ...that ran both preflight commands over the paths the engine never mounts, each with the marker the parser reads.
+    script = run.command[-1]
+    assert "openclaw database preflight /pf/openclaw.sqlite" in script
+    assert "openclaw database preflight-agent /pf/openclaw-agent.sqlite" in script
+    assert str(agent_id) in run.options["name"]
+
+
+@pytest.mark.usefixtures("fresh_targets")
+def test_an_image_id_is_probed_once_however_many_tags_or_agents_ask() -> None:
+    # Given two tags of one image and an image of another version.
+    outputs = iter([SCHEMA_PROBE_1205, SCHEMA_PROBE_1206])
+    docker = ScriptedDocker(lambda _mounts: next(outputs))
+    client = _client(docker, {"arm64-openclaw:2026.12.5": "sha256:one", "latest": "sha256:one", "new": "sha256:two"})
+    # When several agents ask.
+    asked = [schema_targets(client, image, uuid4()) for image in ("arm64-openclaw:2026.12.5", "latest", "new", "new")]
+    # Then each image id ran one container.
+    assert asked == [{STATE_DB: 41, AGENT_DB: 43}] * 2 + [{STATE_DB: 42, AGENT_DB: 45}] * 2
+    assert [run.image for run in docker.runs] == ["sha256:one", "sha256:two"]
+
+
+def _printing(*outcomes: str | Exception) -> ScriptedDocker:
+    """A Docker whose successive one-off containers print, or fail with, the outcomes given."""
+    remaining = list(outcomes)
+
+    def act(_mounts: dict[str, Path]) -> str:
+        outcome = remaining.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    return ScriptedDocker(act)
+
+
+@pytest.mark.usefixtures("fresh_targets")
+def test_a_run_whose_container_failed_is_not_cached() -> None:
+    # Given a container that failed, then a working one asked again.
+    docker = _printing(DockerException(["docker", "run"], 125), SCHEMA_PROBE_1205)
+    client = _client(docker, {"image": "sha256:one"})
+    # Then the failure reaches the caller, the next call probes again and only that result is kept.
+    with pytest.raises(DockerException):
+        _ = schema_targets(client, "image", uuid4())
+    assert schema_targets(client, "image", uuid4()) == {STATE_DB: 41, AGENT_DB: 43}
+    assert schema_targets(client, "image", uuid4()) == {STATE_DB: 41, AGENT_DB: 43}
+    assert len(docker.runs) == 2
+
+
+def _without(output: str, text: str) -> str:
+    assert text in output
+    return output.replace(text, "")
+
+
+@pytest.mark.usefixtures("fresh_targets")
+@pytest.mark.parametrize(
+    ("output", "targets"),
+    [
+        # A command that never reached its marker, or the timeout killed, names nothing; the other one still does.
+        (_without(SCHEMA_PROBE_1205, "@@exit agent 1\n"), {STATE_DB: 41}),
+        (SCHEMA_PROBE_1205.replace("@@exit agent 1", "@@exit agent 137"), {STATE_DB: 41}),
+        # A document of the other database's schema, or with no integer target, names nothing.
+        (
+            SCHEMA_PROBE_1205.replace("openclaw.agent-schema-preflight.v1", "openclaw.state-schema-preflight.v1"),
+            {STATE_DB: 41},
+        ),
+        (SCHEMA_PROBE_1205.replace('"targetVersion": 41', '"targetVersion": "41"'), {AGENT_DB: 43}),
+        (SCHEMA_PROBE_1205.replace('"targetVersion": 43', '"targetVersion": true'), {STATE_DB: 41}),
+        (SCHEMA_PROBE_1205.replace('"targetVersion": 43', '"targetVersion": null'), {STATE_DB: 41}),
+        # Text, or a usage error, is no document.
+        (printed("text-output", STATE, AGENT), {}),
+        (printed("usage-error", AGENT), {}),
+        ("", {}),
+    ],
+)
+def test_only_a_finished_command_with_a_document_of_its_schema_and_an_integer_target_names_one(
+    output: str, targets: dict[str, int]
+) -> None:
+    docker = ScriptedDocker(lambda _mounts: output)
+    assert schema_targets(_client(docker, {"image": "sha256:one"}), "image", uuid4()) == targets
+
+
+# An image without the subcommands: each command exits 1 and prints no document of its schema (the agent one is the
+# captured usage error).
+NO_SUBCOMMAND = "error: unknown command 'preflight'\n@@exit state 1\n" + printed("usage-error", AGENT)
+# What the probe prints when the timeout kills the state command: its marker and no document, then the agent's own.
+STATE_KILLED = "@@exit state 137\n" + SCHEMA_PROBE_1205.split("@@exit state 1\n", 1)[1]
+
+
+@pytest.mark.usefixtures("fresh_targets")
+def test_an_image_without_the_subcommands_names_no_schema_and_is_cached() -> None:
+    # Given an image whose commands exit 1 with no document of their schema, then a working one that must not run.
+    docker = _printing(NO_SUBCOMMAND, SCHEMA_PROBE_1205)
+    client = _client(docker, {"image": "sha256:one"})
+    # Then what it printed is a property of the image: the second call reuses it.
+    assert schema_targets(client, "image", uuid4()) == {}
+    assert schema_targets(client, "image", uuid4()) == {}
+    assert len(docker.runs) == 1
+
+
+@pytest.mark.usefixtures("fresh_targets")
+@pytest.mark.parametrize(
+    ("unfinished", "targets"),
+    [
+        # The timeout killed the state command, the agent command's marker never came, or one exited with a status
+        # the CLI does not produce: the other database's target is returned, and nothing is remembered.
+        (STATE_KILLED, {AGENT_DB: 43}),
+        (_without(SCHEMA_PROBE_1205, "@@exit agent 1\n"), {STATE_DB: 41}),
+        (SCHEMA_PROBE_1205.replace("@@exit agent 1", "@@exit agent 127"), {STATE_DB: 41}),
+    ],
+    ids=["killed", "no-marker", "command-not-found"],
+)
+def test_a_run_in_which_a_command_did_not_finish_is_returned_but_not_cached(
+    unfinished: str, targets: dict[str, int]
+) -> None:
+    # Given such a run, then a healthy one asked again.
+    docker = _printing(unfinished, SCHEMA_PROBE_1205)
+    client = _client(docker, {"image": "sha256:one"})
+    # Then the next creation probes again, and the healthy result is kept from then on.
+    assert schema_targets(client, "image", uuid4()) == targets
+    assert schema_targets(client, "image", uuid4()) == {STATE_DB: 41, AGENT_DB: 43}
+    assert schema_targets(client, "image", uuid4()) == {STATE_DB: 41, AGENT_DB: 43}
+    assert len(docker.runs) == 2
