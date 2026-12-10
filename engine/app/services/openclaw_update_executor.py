@@ -47,6 +47,7 @@ from app.services.docker_capacity import DockerBusyError, DockerPriority, backgr
 from app.services.guest_identity import GuestOwnershipError, require_guest_owner
 from app.services.guest_image import is_local_reference
 from app.services.guest_readiness import READY_TIMEOUT_SECONDS
+from app.services.openclaw_convergence import remove_convergence_copies
 from app.services.openclaw_update_docker import ContainerInfo
 from app.services.openclaw_update_floor import Version, state_version, version_text
 from app.services.openclaw_update_preflight import Outcome, Staged, Verdict, decide, discard, read_output, stage
@@ -277,6 +278,8 @@ class UpgradeExecutor:
         await self.store.set_journal(run.id, plan.journal(new_id))
         if not await self._ready(new_id, refusal=GATEWAY_REFUSED):
             raise _CutoverError(NOT_READY)
+        # The replacement starts outside start_guest, so the cleanup that follows its readiness is repeated here.
+        await to_thread.run_sync(remove_convergence_copies, plan.agent_dir)
         keep_stopped = agent.status == "stopped"
         if keep_stopped:
             await self._docker(self.docker.stop, new_id, journaled=True)

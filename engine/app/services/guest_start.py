@@ -41,6 +41,7 @@ from app.services.guest_image import ensure_guest_image
 from app.services.guest_limits import GuestLimits, limits_differ, resolve_guest_limits
 from app.services.guest_readiness import guest_ready
 from app.services.llm.router import load_agent_model_bundle
+from app.services.openclaw_convergence import remove_convergence_copies
 from app.services.openclaw_update_floor import image_version, schema_versions, state_version, version_text
 from app.services.openclaw_update_preflight import schema_targets
 
@@ -229,8 +230,11 @@ async def _quiesce(client: DockerClient, agent: AgentRecord, reference: str, *, 
         await run_docker(partial(client.container.stop, reference, time=GUEST_STOP_TIMEOUT_SECONDS))
 
 
-async def _await_ready(client: DockerClient, agent: AgentRecord, *, created: bool) -> str:
-    """Require bounded application readiness of the agent's recorded guest before publishing ``running``."""
+async def _await_ready(client: DockerClient, agent: AgentRecord, *, created: bool, agent_dir: Path) -> str:
+    """Require bounded application readiness of the agent's recorded guest before publishing ``running``.
+
+    A guest that passed readiness also loses the convergence copies OpenClaw left in its state directory.
+    """
     reference = agent.container_id
     if reference is None:
         raise GuestStartPreflightError("Guest reference is missing")
@@ -249,6 +253,7 @@ async def _await_ready(client: DockerClient, agent: AgentRecord, *, created: boo
         await _quiesce(client, agent, reference, created=created)
         agent.status = AgentStatus.ERROR
         raise GuestStartPreflightError("Guest did not become ready", code="readiness_failed")
+    await to_thread.run_sync(remove_convergence_copies, agent_dir)
     agent.status = AgentStatus.RUNNING
     agent.last_active_at = datetime.now(UTC)
     return reference
@@ -303,7 +308,7 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
                         return None
                     if layer_blocked:
                         await remeasure_after_recreation(agent)
-                    return await _await_ready(client, agent, created=True)
+                    return await _await_ready(client, agent, created=True, agent_dir=manager._agent_dir(agent.id))
             target: GuestLimits | None = None
             if resume:
                 if host_config is None or host_config.memory is None:
@@ -352,7 +357,7 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
             )
             if reference is None:
                 return None
-        return await _await_ready(client, agent, created=created)
+        return await _await_ready(client, agent, created=created, agent_dir=manager._agent_dir(agent.id))
     except DockerException as exc:
         raise GuestStartPreflightError("Guest start inspection or readiness failed", code="runtime_failed") from exc
     except ClientNotFoundError as exc:

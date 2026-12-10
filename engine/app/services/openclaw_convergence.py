@@ -1,0 +1,39 @@
+"""OpenClaw's convergence copies, which the engine removes once a guest has passed readiness."""
+
+from pathlib import Path
+from typing import Final
+
+from app.core.logging import logger
+from app.services.storage_runtime.channel_files import delete_matching_guest_files
+
+# OpenClaw 2026.12.6 copies each database it has to converge, and openclaw.json, to `<path>.pre-<build id>.convergence`
+# on the first start of a build. The copies are the restore preimage of that startup attempt only, and they still hold
+# everything their database held, auth profiles included.
+CONVERGENCE_COPIES: Final = (
+    "openclaw.json.pre-*.convergence",
+    "state/openclaw.sqlite.pre-*.convergence",
+    "agents/main/agent/openclaw-agent.sqlite.pre-*.convergence",
+)
+
+
+def remove_convergence_copies(agent_dir: Path) -> None:
+    """Delete the convergence copies from a running guest's state directory; blocking, best effort.
+
+    Every entry is removed through directory descriptors that never follow a symlink, and only when it is a regular
+    file. A failed cleanup is logged and never raised, so it cannot fail a start that succeeded.
+    """
+    count = 0
+    size = 0
+    for pattern in CONVERGENCE_COPIES:
+        directory, _, name = pattern.rpartition("/")
+        try:
+            removed = delete_matching_guest_files(agent_dir, directory, name)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            logger.warning("OpenClaw convergence cleanup failed for agent {}: {}", agent_dir.name, type(exc).__name__)
+            continue
+        count += len(removed)
+        size += sum(file_size for _, file_size in removed)
+    if count:
+        logger.info("Removed {} OpenClaw convergence copies ({} bytes) from agent {}", count, size, agent_dir.name)

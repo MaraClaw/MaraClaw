@@ -29,6 +29,7 @@ from app.services.agent_setup_lock import setup_workspace_lock
 from app.services.agent_state_snapshot import AGENT_DB
 from app.services.docker_capacity import DockerBusyError, DockerPriority
 from app.services.guest_identity import GuestOwnershipError
+from app.services.openclaw_convergence import remove_convergence_copies
 from app.services.openclaw_update_docker import ContainerInfo
 from app.services.openclaw_update_executor import (
     DOWNGRADE_REFUSED,
@@ -66,6 +67,7 @@ from openclaw_update_fakes import (
     write_state_db,
 )
 from state_snapshot_fakes import agent_database
+from test_openclaw_convergence import plant_copies
 from thread_lane_fixtures import forbid_shared_threads
 
 
@@ -152,6 +154,29 @@ async def test_success_publishes_new_container_pins_target_and_cleans_old_artifa
     assert h.manager.starts == [(NEW_IMAGE, False)]
     assert "old-id" not in h.docker.containers
     assert not snapshot_path(h.agent_dir, h.run.id).exists()
+    assert (h.agent_dir / "workspace" / "written-by-new-writer.txt").is_file()
+
+
+@pytest.mark.parametrize("initial_status", ["running", "stopped"])
+async def test_success_removes_the_convergence_copies_the_new_guest_wrote(h: Harness, initial_status: str):
+    # Given a replacement guest whose first start writes OpenClaw's convergence copies, and a file beside them.
+    h.store.agents[h.agent.id] = replace(h.agent, status=initial_status)
+    h.docker.containers["old-id"].running = initial_status == "running"
+    copies: list[Path] = []
+    bystander = h.agent_dir / "openclaw.json.bak"
+
+    async def first_start() -> None:
+        copies.extend(plant_copies(h.agent_dir))
+        _ = bystander.write_text("{}", encoding="utf-8")
+
+    h.manager.after_start = first_start
+    # When the run executes against a healthy agent.
+    await h.executor.process(h.run.id)
+    # Then the run succeeded, the copies are gone and nothing else in the state directory was touched.
+    assert h.stored_run.state == "succeeded"
+    assert len(copies) == 3
+    assert [copy for copy in copies if copy.exists()] == []
+    assert bystander.is_file()
     assert (h.agent_dir / "workspace" / "written-by-new-writer.txt").is_file()
 
 
@@ -998,7 +1023,15 @@ async def test_reconcile_rereads_after_waiting_for_another_workspace_owner(
 @contextmanager
 def file_work_only(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Only file work may use anyio's worker threads (here the loop itself); a Docker call there fails."""
-    file_work = {commit_snapshot, restore_snapshot, drop_snapshot, state_version, stage, discard}
+    file_work = {
+        commit_snapshot,
+        restore_snapshot,
+        drop_snapshot,
+        state_version,
+        stage,
+        discard,
+        remove_convergence_copies,
+    }
 
     async def run_sync(function: Callable[..., object], *args: object) -> object:
         assert function in file_work, "a Docker call reached anyio's worker threads"
