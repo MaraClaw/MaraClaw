@@ -47,6 +47,8 @@ from app.services.channels.personal_burst_original import PERSONAL_REPLY_TITLE, 
 from app.services.channels.personal_burst_outcome import PersonalAdmission, PersonalReplayed
 from app.services.channels.stream_source import STREAM_MODES, StreamSource, check_stream_source, connection_mode
 from app.services.channels.types import normalize_channel_type
+from app.services.chat_goal import GoalOrigin, post_reply, run_goal_command
+from app.services.chat_goal_command import parse_goal_command
 from app.services.openclaw_model_selection import prepare_shared_openclaw_message
 from app.services.openclaw_routing import enqueue_prepared_openclaw_message
 from app.services.quota_guard import charge_conversation_quota
@@ -55,7 +57,9 @@ from app.services.shared_chat import ensure_canonical_session
 if TYPE_CHECKING:
     from pydantic import SecretStr
 
+    from app.records.chat import ChatSessionRecord
     from app.records.zalo_personal import ZaloSource
+    from app.services.chat_goal_command import GoalCommand
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,10 +136,23 @@ class ChannelEventConflictError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class AcceptedChannelEvent:
-    """``personal`` carries the typed outcome of a Personal QR event (accepted, stored replay or handled rejection)."""
+    """``personal`` carries the typed outcome of a Personal QR event (accepted, stored replay or handled rejection).
+
+    A ``/goal`` command the event consumed is reported like any accepted event: ``replayed`` only, no ``personal``.
+    """
 
     replayed: bool
     personal: PersonalAdmission | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _GoalRun:
+    """A ``/goal`` command the acceptance transaction consumed; its handler runs once that transaction has committed."""
+
+    command: GoalCommand
+    origin: GoalOrigin
+    reply: ChatSessionRecord
+    replayed: bool
 
 
 async def _authorize(event: ChannelEvent) -> tuple[AgentRecord, UserRecord]:
@@ -244,9 +261,13 @@ _RELEASE_IF_OWNER: Final = (
 )
 
 
-def _claim_key(event: ChannelEvent) -> str:
+def _identity_digest(event: ChannelEvent) -> str:
     identity = json.dumps([str(event.config_id), _receipt_provider(event), event.event_key], separators=(",", ":"))
-    return cache_key("channel-claim", hashlib.sha256(identity.encode()).hexdigest())
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def _claim_key(event: ChannelEvent) -> str:
+    return cache_key("channel-claim", _identity_digest(event))
 
 
 def _claim_ttl_seconds() -> float:
@@ -339,9 +360,69 @@ async def _ensure_owner_transcript(agent_id: UUID) -> None:
         _ = await ensure_canonical_session(agent.id, agent.creator_id)
 
 
+def _goal_command(event: ChannelEvent) -> GoalCommand | None:
+    """The ``/goal`` command a plain text event carries, read from its untouched text.
+
+    Personal QR sources, media, attachments and non-text kinds (a Discord slash command) stay ordinary turns, on a
+    replay as well.
+    """
+    if (
+        event.personal_source is not None
+        or event.zalo_source is not None
+        or event.kind != "text"
+        or event.media_ids
+        or event.media
+        or event.attachments
+    ):
+        return None
+    return parse_goal_command(event.text)
+
+
+def _goal_run(
+    event: ChannelEvent,
+    command: GoalCommand,
+    agent: AgentRecord,
+    sender: UserRecord,
+    reply: ChatSessionRecord,
+    *,
+    replayed: bool,
+) -> _GoalRun:
+    origin = GoalOrigin(agent=agent, user=sender, session_id=reply.id, key="im:" + _identity_digest(event))
+    return _GoalRun(command=command, origin=origin, reply=reply, replayed=replayed)
+
+
+async def _run_goal(run: _GoalRun) -> None:
+    """Run a consumed command and answer it in the provider chat, outside any transaction.
+
+    Both steps are keyed on the native event, so a provider redelivery repairs a crash after the commit without a second
+    task or acknowledgement. A failure is logged by type only and never fails the webhook.
+    """
+    try:
+        text = await run_goal_command(run.command, run.origin)
+        _ = await post_reply(run.reply, run.origin.agent, run.origin.user, text, run.origin.key)
+    except Exception as error:
+        logger.warning("[ChatGoal] Channel command failed: {}", type(error).__name__)
+
+
 async def accept_channel_event(
     event: ChannelEvent, *, content: str | None = None, saved_content: str | None = None
 ) -> AcceptedChannelEvent:
+    """Accept a provider event as a turn, or consume it as a ``/goal`` command.
+
+    A command is parsed from ``event.text`` before anything changes, so the receipt fingerprint is the one every
+    delivery carries. It reserves the receipt and binds the chat like a turn but charges no quota and enqueues no
+    gateway message; its handler runs after the transaction commits, on a replay too.
+    """
+    accepted = await _accept(event, content, saved_content, _goal_command(event))
+    if isinstance(accepted, _GoalRun):
+        await _run_goal(accepted)
+        return AcceptedChannelEvent(replayed=accepted.replayed)
+    return accepted
+
+
+async def _accept(
+    event: ChannelEvent, content: str | None, saved_content: str | None, command: GoalCommand | None
+) -> AcceptedChannelEvent | _GoalRun:
     if event.personal_source is not None:
         await _ensure_owner_transcript(event.agent_id)
     async with connection_ctx() as db:
@@ -355,6 +436,12 @@ async def accept_channel_event(
         candidate = _receipt(event, agent)
         if not await channel_event_receipt_dao.reserve(candidate):
             if _matching(await channel_event_receipt_dao.find(candidate), candidate):
+                if command is not None:
+                    reply = await chat_session_dao.get_by_external_conv(
+                        agent_id=agent.id, external_conv_id=event.conversation_id
+                    )
+                    if reply is not None:
+                        return _goal_run(event, command, agent, sender, reply, replayed=True)
                 return await _replayed(event)
             raise ChannelEventConflictError(event.config_id, event.provider, event.event_key)
         agent = await load_agent_for_new_work(agent.id)
@@ -387,6 +474,8 @@ async def accept_channel_event(
                 model_content=content,
             )
             return AcceptedChannelEvent(replayed=False, personal=await admit_personal_original(original))
+        if command is not None:
+            return _goal_run(event, command, agent, sender, conversation.reply_session, replayed=False)
         await charge_conversation_quota(sender)
         prepared = await prepare_shared_openclaw_message(
             agent=agent, content=event.text if content is None else content
