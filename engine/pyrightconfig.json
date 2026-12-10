@@ -2,7 +2,7 @@
   "include": ["app", "scripts", "test_sandbox_config.py"],
   "extraPaths": ["."],
   "typeCheckingMode": "strict",
-  "pythonVersion": "3.14",
+  "pythonVersion": "3.15",
   "venvPath": ".",
   "venv": ".venv",
   "reportUnannotatedClassAttribute": "error",

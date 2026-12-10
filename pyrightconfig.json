@@ -2,7 +2,7 @@
   "include": ["engine/app"],
   "extraPaths": ["engine"],
   "typeCheckingMode": "standard",
-  "pythonVersion": "3.14",
+  "pythonVersion": "3.15",
   "venvPath": "engine",
   "venv": ".venv",
   "reportUnannotatedClassAttribute": "error",

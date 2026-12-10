@@ -2,7 +2,7 @@
 name = "maraclaw"
 version = "1.1.35"
 description = "Backend workspace for the MaraClaw enterprise digital employee platform."
-requires-python = ">=3.14.10"
+requires-python = ">=3.15.3"
 dependencies = [
     "fastapi[standard]>=0.166.0",
     "uvicorn[standard]>=0.56.0",
@@ -38,7 +38,7 @@ dependencies = [
     "weasyprint>=70.0",
     "markdown>=3.11.4",
     "beautifulsoup4>=4.15.0",
-    "boto3>=1.44.21",
+    "boto3>=1.44.22",
     "s3transfer>=0.19.3",
     "uvloop>=0.24.0",
     "httptools>=0.9.0",
@@ -82,7 +82,7 @@ dev = [
 ]
 
 [tool.ruff]
-target-version = "py314"
+target-version = "py315"
 line-length = 120
 src = ["app", "tests"]
 force-exclude = true
@@ -190,7 +190,7 @@ docstring-code-line-length = "dynamic"
 include = ["app", "scripts", "test_sandbox_config.py"]
 extraPaths = ["."]
 typeCheckingMode = "strict"
-pythonVersion = "3.14"
+pythonVersion = "3.15"
 venvPath = "."
 venv = ".venv"
 reportUnannotatedClassAttribute = "error"
@@ -212,7 +212,7 @@ exclude = [
 include = ["app", "scripts", "test_sandbox_config.py"]
 extraPaths = ["."]
 typeCheckingMode = "strict"
-pythonVersion = "3.14"
+pythonVersion = "3.15"
 venvPath = "."
 venv = ".venv"
 reportUnannotatedClassAttribute = "error"
