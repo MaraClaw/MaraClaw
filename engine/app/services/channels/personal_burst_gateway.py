@@ -3,6 +3,7 @@
 from datetime import UTC, datetime
 from typing import Final
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.chat_dao import chat_session_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.gateway_report_delivery_dao import gateway_report_delivery_dao
@@ -44,7 +45,7 @@ async def create_burst_anchor(original: PersonalOriginal) -> GatewayMessageRecor
             "sender_user_id": original.sender.id,
             "conversation_id": str(original.transcript_session_id),
             "content": original.text,
-            "status": "pending",
+            "status": GatewayMessageStatus.PENDING,
             "routing_reason": BURST_ROUTING_REASON,
             "created_at": created_at,
         }
@@ -59,7 +60,7 @@ async def create_notice_source(original: PersonalOriginal, result: str) -> Gatew
         obj_in={
             "agent_id": original.agent.id,
             "content": "",
-            "status": "completed",
+            "status": GatewayMessageStatus.COMPLETED,
             "result": result,
             "routing_reason": BUSY_NOTICE_ROUTING_REASON,
             "completed_at": datetime.now(UTC),

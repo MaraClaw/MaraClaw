@@ -1,5 +1,6 @@
 from fastapi import HTTPException
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.openclaw_reply_dao import openclaw_reply_dao
 from app.db.session import connection_ctx
@@ -50,7 +51,7 @@ async def settle_recovered_report(
                 return None
             candidate = await gateway_message_dao.get_for_agent(claimed.id, agent.id)
             if candidate is None or (
-                candidate.status != "delivered"
+                candidate.status != GatewayMessageStatus.DELIVERED
                 or candidate.delivered_at != claimed.delivered_at
                 or candidate.reply_binding_id != binding.id
                 or candidate.conversation_id != str(binding.session_id)

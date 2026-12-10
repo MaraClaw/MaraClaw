@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 import pytest
 
 import test_shared_gateway_postgres as shared_fixtures
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.chat_dao import chat_message_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.db.session import transaction
@@ -124,14 +125,14 @@ async def test_interruption_witness_unblocks_queue_only_with_current_unconsumed_
         chat = await chat_message_dao.list_recent(agent_id=db.agent.id, conversation_id=str(db.session_id), limit=10)
     assert stored is not None
     if evidence in SETTLED:
-        assert (stored.status, stored.result) == ("completed", SETTLED[evidence])
+        assert (stored.status, stored.result) == (GatewayMessageStatus.COMPLETED, SETTLED[evidence])
         assert [row.id for row in pending] == [messages[1].id]
         assert len(chat) == 1
         assert chat[0].content == stored.result
         assert [report.message.id for report in published] == [claimed.id]
         assert await delivery.settle_native_report(db.agent, claimed.id, "late competing result") is None
     else:
-        assert (stored.status, stored.result) == ("delivered", None)
+        assert (stored.status, stored.result) == (GatewayMessageStatus.DELIVERED, None)
         assert pending == []
         assert chat == []
         assert published == []

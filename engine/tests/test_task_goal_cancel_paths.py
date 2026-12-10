@@ -16,6 +16,7 @@ from fastapi import FastAPI
 
 from app.api import tasks
 from app.core.domain.agents import PermissionAccessLevel
+from app.core.domain.gateway import GatewayMessageStatus
 from app.core.domain.tasks import TaskStatus
 from app.core.security import get_current_user
 from app.records.agent import AgentRecord
@@ -121,7 +122,7 @@ def messages(monkeypatch: pytest.MonkeyPatch) -> tuple[AsyncMock, AsyncMock]:
     return latest, cancel
 
 
-def start_message(task: TaskRecord, status: str) -> GatewayMessageRecord:
+def start_message(task: TaskRecord, status: GatewayMessageStatus) -> GatewayMessageRecord:
     assert task.claim_token is not None
     conversation = task_goal_conversation_id(task.id, task.claim_token)
     return GatewayMessageRecord(uuid4(), task.agent_id, "objective", status, conversation_id=conversation)
@@ -316,7 +317,7 @@ async def test_a_start_still_queued_is_cancelled_so_no_pause_is_attempted_and_no
     paused, log = pause
     latest, cancel = messages
     task = running()
-    queued = start_message(task, "pending")
+    queued = start_message(task, GatewayMessageStatus.PENDING)
     latest.return_value = queued
 
     await supervisor.stop_task_goal(task, "note")
@@ -334,7 +335,7 @@ async def test_a_start_the_dispatcher_claimed_meanwhile_falls_through_to_a_pause
     paused, log = pause
     latest, cancel = messages
     task = running()
-    latest.return_value = start_message(task, "pending")
+    latest.return_value = start_message(task, GatewayMessageStatus.PENDING)
     cancel.return_value = False
 
     await supervisor.stop_task_goal(task, "note")
@@ -350,7 +351,7 @@ async def test_no_goal_while_the_start_is_delivered_asks_again_until_the_goal_sh
     paused, log = pause
     latest, cancel = messages
     task = running()
-    latest.return_value = start_message(task, "delivered")
+    latest.return_value = start_message(task, GatewayMessageStatus.DELIVERED)
     nothing = GoalPauseOutcome(GoalPauseResult.NO_GOAL, None, None)
     paused.side_effect = [nothing, nothing, GoalPauseOutcome(GoalPauseResult.PAUSED, "paused", None)]
     naps: list[float] = []
@@ -368,9 +369,9 @@ async def test_no_goal_while_the_start_is_delivered_asks_again_until_the_goal_sh
     log.assert_not_awaited()
 
 
-@pytest.mark.parametrize("finished", ["completed", None])
+@pytest.mark.parametrize("finished", [GatewayMessageStatus.COMPLETED, None])
 async def test_no_goal_with_no_start_in_flight_returns_quietly(
-    monkeypatch: pytest.MonkeyPatch, pause, messages: tuple[AsyncMock, AsyncMock], finished: str | None
+    monkeypatch: pytest.MonkeyPatch, pause, messages: tuple[AsyncMock, AsyncMock], finished: GatewayMessageStatus | None
 ) -> None:
     paused, log = pause
     latest, _cancel = messages
@@ -394,7 +395,7 @@ async def test_a_deadline_while_the_start_is_in_flight_logs_that_row_only_when_a
     paused, log = pause
     latest, _cancel = messages
     task = running()
-    latest.return_value = start_message(task, "delivered")
+    latest.return_value = start_message(task, GatewayMessageStatus.DELIVERED)
     paused.return_value = GoalPauseOutcome(GoalPauseResult.NO_GOAL, None, None)
     clock = freeze_loop_clock(monkeypatch)
     naps: list[float] = []

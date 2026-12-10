@@ -15,6 +15,7 @@ import pytest
 from pydantic import JsonValue
 
 from app.core.domain.activity import ActivityAction
+from app.core.domain.gateway import GatewayMessageStatus
 from app.core.domain.tasks import TaskStatus, TaskType
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
@@ -346,7 +347,7 @@ async def test_a_second_pass_does_not_pause_a_goal_whose_task_was_released(world
     world.release.assert_awaited_once()
 
 
-def start_message(world: World, item: LiveTaskClaim, status: str) -> GatewayMessageRecord:
+def start_message(world: World, item: LiveTaskClaim, status: GatewayMessageStatus) -> GatewayMessageRecord:
     conversation = task_goal_conversation_id(item.task.id, item.claim.token)
     return GatewayMessageRecord(uuid4(), world.agent.id, "objective", status, conversation_id=conversation)
 
@@ -363,7 +364,7 @@ async def test_before_the_start_deadline_a_task_without_a_goal_is_left_alone(wor
 
 async def test_after_the_deadline_a_pending_start_is_cancelled_before_its_task_is_released(world: World) -> None:
     item = world.track(elapsed=START)
-    pending = start_message(world, item, "pending")
+    pending = start_message(world, item, GatewayMessageStatus.PENDING)
     world.latest.return_value = pending
     order: list[str] = []
 
@@ -388,9 +389,9 @@ async def test_after_the_deadline_a_pending_start_is_cancelled_before_its_task_i
     assert call.args == (item.claim,)
 
 
-@pytest.mark.parametrize("status", ["delivered", "completed"])
+@pytest.mark.parametrize("status", [GatewayMessageStatus.DELIVERED, GatewayMessageStatus.COMPLETED])
 async def test_a_start_the_guest_already_took_is_never_cancelled_but_its_task_is_released(
-    world: World, status: str
+    world: World, status: GatewayMessageStatus
 ) -> None:
     item = world.track(elapsed=START)
     world.latest.return_value = start_message(world, item, status)
@@ -414,12 +415,12 @@ async def test_a_task_whose_start_was_never_queued_is_released_without_a_cancel(
 
 async def test_a_start_claimed_while_it_was_being_cancelled_is_left_for_the_next_pass(world: World) -> None:
     item = world.track(elapsed=START)
-    world.latest.return_value = start_message(world, item, "pending")
+    world.latest.return_value = start_message(world, item, GatewayMessageStatus.PENDING)
     world.cancel.return_value = False
 
     await world.pass_()
     world.release.assert_not_awaited()
-    world.latest.return_value = start_message(world, item, "delivered")
+    world.latest.return_value = start_message(world, item, GatewayMessageStatus.DELIVERED)
     await world.later()
 
     world.cancel.assert_awaited_once()

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.records.agent import AgentRecord
 from app.records.chat import ChatMessageRecord, ChatSessionRecord
 from app.records.gateway_message import GatewayMessageRecord
@@ -34,7 +35,7 @@ async def test_report_result_scopes_ws_and_queues_im(monkeypatch: pytest.MonkeyP
         content="hello",
         conversation_id=str(session.id),
         sender_user_id=session.user_id,
-        status="pending",
+        status=GatewayMessageStatus.PENDING,
     )
     inserted_message = ChatMessageRecord(
         id=uuid.UUID("22222222-2222-4222-8222-222222222222"),
@@ -58,9 +59,9 @@ async def test_report_result_scopes_ws_and_queues_im(monkeypatch: pytest.MonkeyP
         return msg if message_id == msg.id and agent_id == agent.id else None
 
     async def complete(_message_id, _agent_id, *, result, now):
-        if msg.status == "completed":
+        if msg.status == GatewayMessageStatus.COMPLETED:
             return None
-        msg.status, msg.result, msg.completed_at = "completed", result, now
+        msg.status, msg.result, msg.completed_at = GatewayMessageStatus.COMPLETED, result, now
         return msg
 
     @asynccontextmanager

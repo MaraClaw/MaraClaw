@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.core.json_types import datetime_from_row, str_from_row, uuid_from_row, uuid_from_row_opt
 
 
@@ -17,7 +18,7 @@ class GatewayMessageRecord:
     id: UUID
     agent_id: UUID
     content: str
-    status: str = "pending"
+    status: GatewayMessageStatus = GatewayMessageStatus.PENDING
     sender_agent_id: UUID | None = None
     sender_user_id: UUID | None = None
     conversation_id: str | None = None
@@ -36,7 +37,7 @@ class GatewayMessageRecord:
             id=uuid_from_row(row["id"]),
             agent_id=uuid_from_row(row["agent_id"]),
             content=str_from_row(row.get("content")),
-            status=str_from_row(row.get("status"), "pending") or "pending",
+            status=GatewayMessageStatus(str_from_row(row.get("status"), "pending")),
             sender_agent_id=uuid_from_row_opt(row.get("sender_agent_id")),
             sender_user_id=uuid_from_row_opt(row.get("sender_user_id")),
             conversation_id=str_from_row(row["conversation_id"]) or None,

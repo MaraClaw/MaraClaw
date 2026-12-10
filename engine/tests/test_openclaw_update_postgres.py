@@ -17,6 +17,7 @@ from psycopg import AsyncConnection
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import DictRow, dict_row
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.openclaw_update_dao import openclaw_update_notice_dao as notices, openclaw_update_run_dao as runs
 from app.db.connection import DbConnection
@@ -154,20 +155,25 @@ async def test_upgrade_preserves_uncertain_delivery_without_replay(
             "agent_id": agent_id,
             "conversation_id": "ordinary",
             "content": "first",
-            "status": "delivered",
+            "status": GatewayMessageStatus.DELIVERED,
             "delivered_at": datetime(2026, 1, 1, tzinfo=UTC),
         }
     )
     pending = await gateway_message_dao.create(
-        obj_in={"agent_id": agent_id, "conversation_id": "ordinary", "content": "second", "status": "pending"}
+        obj_in={
+            "agent_id": agent_id,
+            "conversation_id": "ordinary",
+            "content": "second",
+            "status": GatewayMessageStatus.PENDING,
+        }
     )
     await executor.process(run.id)
     first = await gateway_message_dao.get_for_agent(delivered.id, agent_id)
     second = await gateway_message_dao.get_for_agent(pending.id, agent_id)
     assert first is not None
-    assert (first.status, first.delivered_at) == ("delivered", delivered.delivered_at)
+    assert (first.status, first.delivered_at) == (GatewayMessageStatus.DELIVERED, delivered.delivered_at)
     assert second is not None
-    assert second.status == "pending"
+    assert second.status == GatewayMessageStatus.PENDING
     assert await gateway_message_dao.claim_ordinary_head(pending.id, agent_id) is None
 
 

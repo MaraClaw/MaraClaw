@@ -19,6 +19,7 @@ import pytest
 from psycopg import sql
 from psycopg.rows import DictRow, dict_row
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.core.domain.tasks import TaskStatus
 from app.dao.gateway_message_dao import GatewayMessageDAO, gateway_message_dao
 from app.dao.task_dao import TaskDAO, task_dao
@@ -237,7 +238,7 @@ async def test_live_claims_are_the_unexpired_doing_tasks_oldest_lease_first_with
     assert [item.claim for item in await task_dao.list_live_claims(limit=10)] == [long]
 
 
-async def message(database: DbConnection, conversation: str, status: str) -> UUID:
+async def message(database: DbConnection, conversation: str, status: GatewayMessageStatus) -> UUID:
     message_id = uuid4()
     await database.execute(
         "INSERT INTO gateway_messages (id, agent_id, conversation_id, status) VALUES (%(id)s, %(agent)s, %(c)s, %(s)s)",
@@ -247,20 +248,20 @@ async def message(database: DbConnection, conversation: str, status: str) -> UUI
 
 
 async def test_the_latest_message_of_a_conversation_is_found_whatever_its_status(database: DbConnection) -> None:
-    _ = await message(database, "task:one", "completed")
-    newest = await message(database, "task:one", "delivered")
-    _ = await message(database, "task:two", "pending")
+    _ = await message(database, "task:one", GatewayMessageStatus.COMPLETED)
+    newest = await message(database, "task:one", GatewayMessageStatus.DELIVERED)
+    _ = await message(database, "task:two", GatewayMessageStatus.PENDING)
 
     found = await gateway_message_dao.latest_for_conversation(AGENT, "task:one")
 
     assert found is not None
-    assert (found.id, found.status) == (newest, "delivered")
+    assert (found.id, found.status) == (newest, GatewayMessageStatus.DELIVERED)
     assert await gateway_message_dao.latest_for_conversation(AGENT, "task:missing") is None
 
 
 async def test_cancel_pending_ends_only_a_pending_message_and_keeps_its_conversation(database: DbConnection) -> None:
-    pending = await message(database, "task:one", "pending")
-    delivered = await message(database, "task:two", "delivered")
+    pending = await message(database, "task:one", GatewayMessageStatus.PENDING)
+    delivered = await message(database, "task:two", GatewayMessageStatus.DELIVERED)
     await database.execute("INSERT INTO gateway_report_deliveries (message_id) VALUES (%(id)s)", {"id": pending})
     await database.execute(
         "INSERT INTO gateway_report_deliveries (message_id, delivered_at) VALUES (%(id)s, now())", {"id": pending}
@@ -271,7 +272,7 @@ async def test_cancel_pending_ends_only_a_pending_message_and_keeps_its_conversa
     assert await database.fetchone(
         "SELECT status, result, conversation_id, completed_at IS NOT NULL AS ended FROM gateway_messages WHERE id = %(id)s",
         {"id": pending},
-    ) == {"status": "completed", "result": "cancelled", "conversation_id": "task:one", "ended": True}
+    ) == {"status": GatewayMessageStatus.COMPLETED, "result": "cancelled", "conversation_id": "task:one", "ended": True}
     assert (
         await database.fetchval(
             "SELECT count(*) FROM gateway_report_deliveries WHERE message_id = %(id)s", {"id": pending}
@@ -282,5 +283,5 @@ async def test_cancel_pending_ends_only_a_pending_message_and_keeps_its_conversa
     assert not await gateway_message_dao.cancel_pending(delivered, AGENT, result="cancelled")
     assert (
         await database.fetchval("SELECT status FROM gateway_messages WHERE id = %(id)s", {"id": delivered})
-        == "delivered"
+        == GatewayMessageStatus.DELIVERED
     )

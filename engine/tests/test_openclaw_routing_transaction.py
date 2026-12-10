@@ -6,6 +6,7 @@ from uuid import uuid4
 import pytest
 
 from app.api import background_tasks
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.chat_dao import chat_message_dao
 from app.dao.gateway_message_dao import PendingDuplicateProbe
 from app.db import session
@@ -92,7 +93,7 @@ async def test_prepared_enqueue_defers_wake_until_commit(
             "sender_agent_id": sender,
             "conversation_id": "relay-intent",
             "content": "relay payload",
-            "status": "pending",
+            "status": GatewayMessageStatus.PENDING,
             "selected_slot": "primary",
             "guest_model_ref": "openai/model",
             "routing_reason": "rule",

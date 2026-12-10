@@ -20,6 +20,7 @@ from tests.burst_dispatch_fixtures import (
 )
 from tests.personal_burst_fixtures import age_batch, only_batch, scalar, submit
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.agent_dao import agent_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.db.session import connection_ctx
@@ -48,7 +49,7 @@ async def test_due_batch_is_claimed_once_as_its_joined_body_with_the_routed_mode
     row = result.message
     assert row is not None
     assert row.id == gateway_id
-    assert (row.status, row.content) == ("delivered", "first\n\nsecond\n\nthird")
+    assert (row.status, row.content) == (GatewayMessageStatus.DELIVERED, "first\n\nsecond\n\nthird")
     assert (row.selected_slot, row.guest_model_ref) == ("primary", guest_model_ref(lane.guest.bundle.primary))
     assert row.routing_reason != "whatsapp_burst"
     assert await batch_state(lane, gateway_id) == "claimed"
@@ -70,7 +71,10 @@ async def test_an_unready_head_blocks_every_younger_row_and_changes_nothing(lane
         None,
         "not_due",
     )
-    assert [(await gateway(lane, i)).status for i in (gateway_id, web)] == ["pending", "pending"]
+    assert [(await gateway(lane, i)).status for i in (gateway_id, web)] == [
+        GatewayMessageStatus.PENDING,
+        GatewayMessageStatus.PENDING,
+    ]
     assert lane.guest.written == []
 
 
@@ -106,7 +110,7 @@ async def test_an_active_uncertain_turn_blocks_the_lane_and_is_never_requeued(la
     # Then the old turn stays delivered, the new batch waits, and no model is applied twice.
     assert competing.blocked == "active"
     assert blocked.blocked == "active"
-    assert (await gateway(lane, gateway_id)).status == "delivered"
+    assert (await gateway(lane, gateway_id)).status == GatewayMessageStatus.DELIVERED
     assert len(lane.guest.written) == 1
 
 
@@ -143,7 +147,7 @@ async def test_a_released_batch_is_rerouted_when_its_model_is_no_longer_assigned
     assert again is not None
     assert again.id == gateway_id
     assert (again.status, again.content, again.guest_model_ref) == (
-        "delivered",
+        GatewayMessageStatus.DELIVERED,
         "one\n\ntwo",
         guest_model_ref(switched),
     )

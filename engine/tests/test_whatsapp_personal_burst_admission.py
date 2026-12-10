@@ -20,6 +20,7 @@ from tests.personal_burst_fixtures import (
     wait_until_blocked,
 )
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.core.json_types import uuid_from_row
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.gateway_report_delivery_dao import gateway_report_delivery_dao
@@ -40,7 +41,7 @@ async def test_first_original_is_admitted_with_individual_records_and_deferred_r
     # Then one pending reserved-marker anchor holds the raw text without any model selection.
     anchor = (await rows(linked, "SELECT * FROM gateway_messages"))[0]
     assert (anchor["status"], anchor["conversation_id"], anchor["content"]) == (
-        "pending",
+        GatewayMessageStatus.PENDING,
         str(linked.transcript),
         "first",
     )
@@ -84,7 +85,7 @@ async def test_personal_anchor_never_streams_to_web_unlike_a_web_turn_on_the_sam
                 "sender_user_id": linked.f.db.user.id,
                 "conversation_id": str(linked.transcript),
                 "content": "web turn",
-                "status": "pending",
+                "status": GatewayMessageStatus.PENDING,
                 "routing_reason": "web",
                 "created_at": created,
             }

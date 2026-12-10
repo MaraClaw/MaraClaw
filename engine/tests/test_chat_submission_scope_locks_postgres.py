@@ -7,6 +7,7 @@ import pytest
 from fastapi import HTTPException
 
 import test_openclaw_scope_locks_postgres as scope_fixtures
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.user_dao import user_dao
 from app.db.errors import DbError, LockNotAvailableError
@@ -200,7 +201,7 @@ async def test_identity_attachment_waits_for_native_scope_and_blocks_later_work(
         {"code": "agent_work_blocked", "blocking_codes": ["identity_inactive"]},
     )
     assert await scope_fixtures.status_of(world, message_id) == FINISHED[operation]
-    assert await scope_fixtures.status_of(world, later_message_id) == "pending"
+    assert await scope_fixtures.status_of(world, later_message_id) == GatewayMessageStatus.PENDING
 
 
 @pytest.mark.parametrize("operation", ["claim", "settle"])
@@ -212,10 +213,10 @@ async def test_submission_locks_the_agent_before_the_session_native_work_writes(
         "agent_id": world.held.id,
         "conversation_id": str(world.db.session_id),
         "content": "earlier turn",
-        "status": "pending",
+        "status": GatewayMessageStatus.PENDING,
     }
     if operation == "settle":
-        values |= {"status": "delivered", "delivered_at": datetime.now(UTC)}
+        values |= {"status": GatewayMessageStatus.DELIVERED, "delivered_at": datetime.now(UTC)}
     async with transaction(world.db.first):
         await world.db.first.execute(
             "UPDATE chat_sessions SET is_group = TRUE WHERE id = %(id)s", {"id": world.db.session_id}

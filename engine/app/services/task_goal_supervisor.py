@@ -21,6 +21,7 @@ import anyio
 
 from app.config import get_settings
 from app.core.domain.activity import ActivityAction
+from app.core.domain.gateway import GatewayMessageStatus
 from app.core.domain.tasks import TaskStatus, TaskType
 from app.core.logging import logger
 from app.dao.agent_dao import agent_dao
@@ -155,7 +156,7 @@ async def _stop_goal_of(task: TaskRecord, note: str, stop: _Stop) -> GoalPauseOu
     queued = await gateway_message_dao.latest_for_conversation(agent.id, conversation)
     if (
         queued is not None
-        and queued.status == "pending"
+        and queued.status == GatewayMessageStatus.PENDING
         and await gateway_message_dao.cancel_pending(queued.id, agent.id, result=START_CANCELLED_RESULT)
     ):
         return None
@@ -164,7 +165,7 @@ async def _stop_goal_of(task: TaskRecord, note: str, stop: _Stop) -> GoalPauseOu
         if outcome.result != GoalPauseResult.NO_GOAL:
             return outcome
         message = await gateway_message_dao.latest_for_conversation(agent.id, conversation)
-        if message is None or message.status != "delivered":
+        if message is None or message.status != GatewayMessageStatus.DELIVERED:
             return outcome
         stop.start_in_flight = True
         await anyio.sleep(START_RETRY_SECONDS)
@@ -310,7 +311,7 @@ async def _give_up_on_start(agent: AgentRecord, task: TaskRecord, claim: TaskCla
         agent.id, task_goal_conversation_id(task.id, claim.token)
     )
     cancelled = False
-    if message is not None and message.status == "pending":
+    if message is not None and message.status == GatewayMessageStatus.PENDING:
         if not await gateway_message_dao.cancel_pending(message.id, agent.id, result=START_CANCELLED_RESULT):
             return
         cancelled = True

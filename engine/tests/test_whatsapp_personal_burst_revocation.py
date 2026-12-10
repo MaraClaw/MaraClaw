@@ -14,6 +14,7 @@ from tests.personal_burst_fixtures import (
     submit,
 )
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.personal_burst_dispatch_dao import personal_burst_dispatch_dao
 from app.dao.whatsapp_personal_dao import claim, get_personal, reaped, revoke
 from app.db.session import transaction
@@ -87,7 +88,7 @@ async def test_revoke_cancels_pending_batch_with_fence_and_intent_cleanup_but_ke
     await _revoke(linked)
 
     # Then the batch is cancelled with its queue row completed and detached from the shared lane.
-    assert await _state(linked, gateway_id) == ("cancelled", "disconnected", "completed", None)
+    assert await _state(linked, gateway_id) == ("cancelled", "disconnected", GatewayMessageStatus.COMPLETED, None)
     assert (
         await scalar(linked, "SELECT result FROM gateway_messages WHERE id=%(g)s", {"g": gateway_id})
         == BURST_CANCELLED_RESULT
@@ -105,7 +106,10 @@ async def test_revoke_cancels_pending_batch_with_fence_and_intent_cleanup_but_ke
         await scalar(linked, "SELECT quota_messages_used FROM users WHERE id=%(id)s", {"id": linked.f.db.user.id}) == 2
     )
     # And the unrelated web row stays pending.
-    assert await scalar(linked, "SELECT status FROM gateway_messages WHERE id=%(g)s", {"g": web}) == "pending"
+    assert (
+        await scalar(linked, "SELECT status FROM gateway_messages WHERE id=%(g)s", {"g": web})
+        == GatewayMessageStatus.PENDING
+    )
 
 
 async def test_revoke_cancels_a_sealed_batch(linked: LinkedBurst):
@@ -122,7 +126,7 @@ async def test_revoke_cancels_a_sealed_batch(linked: LinkedBurst):
     await _revoke(linked, purge=True)
 
     # Then the sealed batch is cancelled the same way.
-    assert await _state(linked, gateway_id) == ("cancelled", "disconnected", "completed", None)
+    assert await _state(linked, gateway_id) == ("cancelled", "disconnected", GatewayMessageStatus.COMPLETED, None)
 
 
 async def test_revoke_rollback_restores_both_the_link_and_the_batch(linked: LinkedBurst):
@@ -138,7 +142,7 @@ async def test_revoke_rollback_restores_both_the_link_and_the_batch(linked: Link
     # Then neither the link invalidation nor the cancellation survives.
     after = (await rows(linked, "SELECT desired, generation FROM whatsapp_personal_connections"))[0]
     assert (after["desired"], after["generation"]) == (before["desired"], before["generation"])
-    assert await _state(linked, gateway_id) == ("pending", None, "pending", str(linked.transcript))
+    assert await _state(linked, gateway_id) == ("pending", None, GatewayMessageStatus.PENDING, str(linked.transcript))
 
 
 async def test_revoke_leaves_a_claimed_uncertain_turn_untouched(linked: LinkedBurst):
@@ -157,7 +161,7 @@ async def test_revoke_leaves_a_claimed_uncertain_turn_untouched(linked: LinkedBu
     await _revoke(linked, purge=True)
 
     # Then the claimed batch and delivered turn are not reset, requeued or cancelled.
-    assert await _state(linked, gateway_id) == ("claimed", None, "delivered", str(linked.transcript))
+    assert await _state(linked, gateway_id) == ("claimed", None, GatewayMessageStatus.DELIVERED, str(linked.transcript))
 
 
 async def test_fresh_generation_accepts_a_new_batch_after_revocation(linked: LinkedBurst):

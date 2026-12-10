@@ -26,6 +26,7 @@ from psycopg.conninfo import make_conninfo
 from psycopg.rows import DictRow, dict_row
 
 from app.config import MIN_CHANNEL_EVENT_RECEIPT_RETENTION_DAYS, MIN_GATEWAY_MESSAGE_RETENTION_DAYS, get_settings
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.activity_log_dao import agent_activity_log_dao
 from app.dao.audit_log_dao import audit_log_dao
 from app.dao.channel_event_receipt_dao import channel_event_receipt_dao
@@ -169,7 +170,7 @@ async def add_audit(h: RetentionDatabase, created_at: datetime) -> UUID:
 
 
 async def add_gateway(
-    h: RetentionDatabase, *, status: str, completed_at: datetime | None, result: str | None = "answer"
+    h: RetentionDatabase, *, status: GatewayMessageStatus, completed_at: datetime | None, result: str | None = "answer"
 ) -> UUID:
     message_id = uuid4()
     await h.first.execute(
@@ -404,7 +405,9 @@ async def seed_expired_execution(h: RetentionDatabase, offset_minutes: int) -> U
 
 
 async def seed_expired_gateway(h: RetentionDatabase, offset_minutes: int) -> UUID:
-    return await add_gateway(h, status="completed", completed_at=OLD + timedelta(minutes=offset_minutes))
+    return await add_gateway(
+        h, status=GatewayMessageStatus.COMPLETED, completed_at=OLD + timedelta(minutes=offset_minutes)
+    )
 
 
 async def seed_expired_notification(h: RetentionDatabase, offset_minutes: int) -> UUID:
@@ -420,7 +423,7 @@ async def seed_expired_receipt(h: RetentionDatabase, offset_minutes: int) -> UUI
 
 
 async def seed_expired_delivery(h: RetentionDatabase, offset_minutes: int) -> UUID:
-    message_id = await add_gateway(h, status="completed", completed_at=OLD)
+    message_id = await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=OLD)
     return await add_delivery(h, message_id, delivered=True, terminal=False, at=OLD + timedelta(minutes=offset_minutes))
 
 
@@ -721,25 +724,25 @@ async def test_gateway_reclaim_clears_only_expired_completed_payloads_and_keeps_
     # relay still pending, completed ones at or after the cutoff or never stamped, and unfinished ones however old.
     h = retention_db
     async with transaction(h.first):
-        delivered = await add_gateway(h, status="completed", completed_at=OLD)
-        terminal = await add_gateway(h, status="completed", completed_at=OLD)
+        delivered = await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=OLD)
+        terminal = await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=OLD)
         reclaimed = {
             delivered,
             terminal,
-            await add_gateway(h, status="completed", completed_at=OLD),
-            await add_gateway(h, status="completed", completed_at=OLD - timedelta(days=1)),
+            await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=OLD),
+            await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=OLD - timedelta(days=1)),
         }
         _ = await add_delivery(h, delivered, delivered=True, terminal=False)
         _ = await add_delivery(h, terminal, delivered=False, terminal=True)
-        relayed = await add_gateway(h, status="completed", completed_at=OLD)
+        relayed = await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=OLD)
         relay = await add_delivery(h, relayed, delivered=False, terminal=False)
         kept = {
             relayed,
-            await add_gateway(h, status="completed", completed_at=CUTOFF),
-            await add_gateway(h, status="completed", completed_at=RECENT),
-            await add_gateway(h, status="completed", completed_at=None),
-            await add_gateway(h, status="pending", completed_at=OLD),
-            await add_gateway(h, status="delivered", completed_at=OLD),
+            await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=CUTOFF),
+            await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=RECENT),
+            await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=None),
+            await add_gateway(h, status=GatewayMessageStatus.PENDING, completed_at=OLD),
+            await add_gateway(h, status=GatewayMessageStatus.DELIVERED, completed_at=OLD),
         }
     # When one batch runs, then another.
     table = TABLES["gateway_messages"]
@@ -761,7 +764,7 @@ async def test_gateway_reclaim_clears_only_expired_completed_payloads_and_keeps_
     assert {key for key, row in by_id.items() if (row["content"], row["result"]) == ("", None)} == reclaimed
     assert {key for key, row in by_id.items() if (row["content"], row["result"]) == ("question", "answer")} == kept
     assert {(row["agent_id"], row["guest_model_ref"]) for row in rows} == {(h.agent_id, "provider/model")}
-    assert {str(by_id[key]["status"]) for key in reclaimed} == {"completed"}
+    assert {str(by_id[key]["status"]) for key in reclaimed} == {GatewayMessageStatus.COMPLETED}
     assert deliveries == 3
     assert native == [True] * len(reclaimed)
     assert relay_source is not None
@@ -801,7 +804,7 @@ async def test_idle_gateway_reclaim_reads_only_the_partial_index(
             "%(at)s, CASE WHEN g %% 3 = 0 THEN %(at)s + g * interval '1 minute' END FROM generate_series(1, 6000) g",
             {"agent": h.agent_id, "at": OLD},
         )
-        recent = {await add_gateway(h, status="completed", completed_at=RECENT) for _ in range(3)}
+        recent = {await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=RECENT) for _ in range(3)}
         await h.first.execute("ANALYZE gateway_messages")
     captured: list[tuple[str, Params]] = []
     original = h.first.fetchall
@@ -837,7 +840,7 @@ async def test_worker_pass_reclaims_gateway_payloads_only_when_its_retention_is_
     h = retention_db
     async with transaction(h.first):
         activity = await add_activity(h, OLD)
-        message = await add_gateway(h, status="completed", completed_at=OLD)
+        message = await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=OLD)
     days = MIN_GATEWAY_MESSAGE_RETENTION_DAYS
 
     class Clock:
@@ -1168,12 +1171,12 @@ async def test_delivery_purge_deletes_only_finished_deliveries_and_keeps_pending
     # ones however old (waiting, and leased by a relay).
     h = retention_db
     async with transaction(h.first):
-        delivered = await add_gateway(h, status="completed", completed_at=OLD)
-        terminal = await add_gateway(h, status="completed", completed_at=OLD)
-        recent_delivered = await add_gateway(h, status="completed", completed_at=OLD)
-        recent_terminal = await add_gateway(h, status="completed", completed_at=OLD)
-        waiting = await add_gateway(h, status="completed", completed_at=OLD)
-        leased = await add_gateway(h, status="completed", completed_at=OLD)
+        delivered = await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=OLD)
+        terminal = await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=OLD)
+        recent_delivered = await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=OLD)
+        recent_terminal = await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=OLD)
+        waiting = await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=OLD)
+        leased = await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=OLD)
         purged = {
             await add_delivery(h, delivered, delivered=True, terminal=False, at=OLD),
             await add_delivery(h, terminal, delivered=False, terminal=True, at=OLD - timedelta(days=9)),
@@ -1292,7 +1295,10 @@ async def test_worker_pass_purges_every_append_only_table_only_when_its_retentio
             "tasks": await add_task(h, status="done", completed_at=OLD),
             "channel_event_receipts": await add_receipt(h, OLD, dependents=True),
             "gateway_report_deliveries": await add_delivery(
-                h, await add_gateway(h, status="completed", completed_at=OLD), delivered=True, terminal=False
+                h,
+                await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=OLD),
+                delivered=True,
+                terminal=False,
             ),
             "workspace_file_revisions": await add_revision(h, "worker.md", OLD),
             **{journal: await add_send(h, journal, state="accepted", finished_at=OLD) for journal in JOURNALS},
@@ -1302,7 +1308,10 @@ async def test_worker_pass_purges_every_append_only_table_only_when_its_retentio
             "tasks": await add_task(h, status="pending", completed_at=None, updated_at=OLD),
             "channel_event_receipts": await add_receipt(h, RECENT, dependents=True),
             "gateway_report_deliveries": await add_delivery(
-                h, await add_gateway(h, status="completed", completed_at=OLD), delivered=False, terminal=False
+                h,
+                await add_gateway(h, status=GatewayMessageStatus.COMPLETED, completed_at=OLD),
+                delivered=False,
+                terminal=False,
             ),
             "workspace_file_revisions": await add_revision(h, "worker.md", OLD + timedelta(days=1)),
             **{
