@@ -24,6 +24,7 @@ agent expiry and charge the actual sender's conversation quota.
 Receipt reservation, transcript persistence, quota charging, guest enqueue, and the
 originating IM reply intent commit together. A failed transaction leaves the event
 retryable. Distinct native event IDs remain distinct even when text is identical.
+A `/goal` command is the exception: it is consumed, not queued (see [The `/goal` command](#the-goal-command)).
 A direct message is transcribed in the linked sender's canonical session
 (`binding.bind_channel_conversation` calls `ensure_canonical_session`) and answered
 through its provider-specific reply session. Unlinked senders are rejected, and the
@@ -198,6 +199,101 @@ do not promise exactly-once external delivery.
 Replies are produced by OpenClaw and returned through `/gateway/report`, not by a
 second synchronous engine LLM turn. See [gateway report delivery](gateway-report-delivery.md)
 for durable chunk checkpoints, provider backoff, and delivery ambiguity limits.
+
+## The `/goal` command
+
+A member starts, checks or pauses an agent goal by typing `/goal` in the web-e agent chat
+or in a provider chat. `/goal <objective>` creates an ordinary task owned by the sender
+and runs it as a task goal; the agent answers that it started and posts one more message
+when the goal ends. The mechanism, the replies and the limits of the goal itself are in
+[Chat goals](shared-openclaw-runtime.md#chat-goals).
+
+### Grammar
+
+`parse_goal_command` (`app/services/chat_goal_command.py`) is the only parser. It is pure
+and case-insensitive, and it reads `/goal` at the start of the message after blanks and
+after mentions of the bot: Teams `<at>name</at>`, text mentions such as `@bot` (WeCom,
+DingTalk) and Feishu's `@_user_1`, and `<@id>` or `<@!id>` (Discord). A trailing
+`@botname` on the command word (`/goal@MyBot`) is accepted. `/goalpost x` and
+`please /goal x` are not commands.
+
+- `/goal` or `/goal status`: status.
+- `/goal pause`: pause. It stops the goal from continuing; a step already running may still finish.
+- Anything else after `/goal` is a start: `/goal start <objective>` or `/goal <objective>`.
+  `start` is the only keyword, so `/goal Create a report` and `/goal set up the digest`
+  start goals whose whole text is the objective. `status` and `pause` count only as the
+  exact word, so `/goal pause all emails` starts a goal, and `/goal start pause` is the
+  unambiguous way to start one whose objective is `pause`. An objective that itself begins
+  with the word `start` needs `/goal start start ...` (or another first word).
+
+A multi-line objective is kept as typed. A start with no objective is answered with a
+usage message, and an objective above 16,000 characters (`OBJECTIVE_MAX_CHARS`) with a
+refusal that names the limit.
+
+### Surfaces
+
+- Web chat (`WS /ws/chat/{agent_id}`): a text message with no attachment and no inline
+  image, in a web session (the member's canonical chat or a web group chat).
+- Provider chats: a plain text event of any provider whose events are accepted through
+  `accept_channel_event` (`channels/submissions.py`), in a direct message or a group. The
+  sender must be a linked member with `manage` or `use` access, as for any message.
+
+These stay ordinary turns, charged and queued like any message: WhatsApp Personal and
+Zalo Personal (QR sources), any event with media or attachments (a captioned photo
+included), events that are not plain text, such as a Discord slash command, and a message sent
+from web-e into a provider or agent session (an organization admin can open both), whose
+acknowledgement could not reach the web socket.
+
+### What happens
+
+A recognised command is consumed: no gateway turn is queued for it, and it is never
+charged a conversation, workspace or daily-message quota.
+
+- Web: `chat_submissions.accept_submission` parses the stored text after the replay lookup
+  and the writable-session and expiry checks, reserves the submission like a turn and
+  skips the charges and the enqueue. A start still runs the model and update-gate checks
+  of a turn (`prepare_openclaw_message`) and discards the result, so a missing company
+  model or an OpenClaw update window refuses it for the reasons a turn is refused;
+  status and pause skip those checks. The user's message is stored as typed. After the
+  commit the handler in `websocket.py` runs the command and answers with one assistant
+  message, sent as one `done` frame whose `message_id`, `entry_id` and `turn_id` are all
+  that message's own id. No `status` `thinking` frame is sent. A resent
+  `client_submission_id` re-sends the stored ack and never creates a second task; once the
+  ack was posted the command is not run again, because a pause would act on the goals
+  started since. If the handler fails, the socket gets a non-fatal `error` frame that tells
+  the user to send `/goal status` before trying again, since the start may already have
+  committed. Resending the same message runs the handler only when no ack was posted;
+  typing the command again is a new message that starts a second goal or gets the busy
+  reply.
+- Provider chats: `accept_channel_event` parses `event.text` untouched before anything
+  changes, because the receipt fingerprint includes the text. The branch sits after
+  sender authorization, the receipt reservation, the chat binding and the Personal early
+  return, and before the quota charge; nothing is written to the web transcript. The
+  handler runs after the acceptance transaction commits, on a replay too, keyed by `im:`
+  and a SHA-256 of the config id, provider and event key. Its reply is a completed
+  conversation-less gateway row (`routing_reason` `chat_reply`) with one `im` report
+  intent pinned to the chat's reply session, which `gateway_report_relay` delivers like
+  any report: for a direct message that is the provider chat, not the sender's canonical
+  web session, and for a group it is the group session. A failing handler is logged by
+  exception type and never fails the webhook. A redelivery whose reply was already posted
+  runs nothing, so a repeated `/goal pause` never acts on the goals the chat has now; one
+  whose reply was not posted yet repairs it. Slack and Feishu check
+  `is_channel_event_replay` before accepting and return on a replay, so a redelivery never
+  re-runs the handler there.
+
+### Limits
+
+- The goal sees only its objective, not the chat history.
+- The chat shows the acknowledgement and one end notice; the goal's own first-run reply is
+  not shown there.
+- Notices are best effort. A WhatsApp Cloud chat takes free-form messages only inside the
+  24-hour reply window described under Inbound Acceptance, so a notice that comes later
+  is not delivered (`whatsapp_window_expired`).
+- Nothing queues: at the plan's goal limit a start creates nothing and the reply says the
+  agent is busy. There is no `/goal resume`; a paused task is run again from the Tasks
+  page as a fresh run.
+- A brand-new chat whose first message is a command is titled after the command text,
+  `/goal ...`.
 
 ## Personal QR WhatsApp connection recovery
 
