@@ -12,6 +12,7 @@ from psycopg.rows import DictRow, dict_row
 
 import test_shared_gateway_postgres as shared_fixtures
 from app.core.acl_locks import lock_tenants, lock_user
+from app.core.domain.gateway import GatewayMessageStatus
 from app.core.domain.users import UserRole
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.user_dao import user_dao
@@ -38,7 +39,10 @@ type Table = Literal["tenants", "users", "agents", "chat_sessions"]
 type RowLock = Literal["SHARE", "NO KEY UPDATE", "UPDATE"]
 type OwnerLocks = Callable[..., Awaitable[tuple[AgentRecord, UserRecord]]]
 
-FINISHED: dict[Operation, str] = {"claim": "delivered", "settle": "completed"}
+FINISHED: dict[Operation, GatewayMessageStatus] = {
+    "claim": GatewayMessageStatus.DELIVERED,
+    "settle": GatewayMessageStatus.COMPLETED,
+}
 LOCK_SQL: dict[tuple[Table, RowLock], str] = {
     ("tenants", "SHARE"): "SELECT id FROM tenants WHERE id = %(id)s FOR SHARE NOWAIT",
     ("tenants", "UPDATE"): "SELECT id FROM tenants WHERE id = %(id)s FOR UPDATE NOWAIT",
@@ -145,9 +149,9 @@ def gates(monkeypatch: pytest.MonkeyPatch) -> dict[UUID, Gate]:
 
 
 async def seed_message(world: ScopeWorld, agent: AgentRecord, operation: Operation) -> UUID:
-    values: dict[str, object] = {"agent_id": agent.id, "content": "hello", "status": "pending"}
+    values: dict[str, object] = {"agent_id": agent.id, "content": "hello", "status": GatewayMessageStatus.PENDING}
     if operation == "settle":
-        values |= {"status": "delivered", "delivered_at": datetime.now(UTC)}
+        values |= {"status": GatewayMessageStatus.DELIVERED, "delivered_at": datetime.now(UTC)}
     async with transaction(world.db.first):
         return (await gateway_message_dao.create(obj_in=values)).id
 
@@ -310,7 +314,7 @@ async def test_claim_after_a_committing_acl_mutation_observes_it_and_refuses(wor
     assert [(refused.status_code, refused.detail) for refused in refusals] == [
         (403, {"code": "agent_work_blocked", "blocking_codes": ["owner_inactive"]})
     ]
-    assert await status_of(world, message) == "pending"
+    assert await status_of(world, message) == GatewayMessageStatus.PENDING
 
 
 @dataclass(slots=True)
@@ -355,10 +359,10 @@ async def canonical_turn(world: ScopeWorld, operation: Operation) -> tuple[UUID,
         "sender_user_id": world.owner.id,
         "conversation_id": str(session.id),
         "content": "hello",
-        "status": "pending",
+        "status": GatewayMessageStatus.PENDING,
     }
     if operation == "settle":
-        values |= {"status": "delivered", "delivered_at": datetime.now(UTC)}
+        values |= {"status": GatewayMessageStatus.DELIVERED, "delivered_at": datetime.now(UTC)}
     async with transaction(world.db.first):
         return session.id, (await gateway_message_dao.create(obj_in=values)).id
 
@@ -389,7 +393,7 @@ async def test_ensure_canonical_session_finishes_while_a_claim_holds_that_human_
             assert ensured.id == session_id
             gate.release.set()
     assert [row.id if row is not None else None for row in claimed] == [message_id]
-    assert await status_of(world, message_id) == "delivered"
+    assert await status_of(world, message_id) == GatewayMessageStatus.DELIVERED
 
 
 async def test_canonical_settlement_locks_the_agent_before_the_human_lane(world: ScopeWorld, lane_spy: LaneSpy) -> None:
@@ -409,7 +413,7 @@ async def test_canonical_settlement_locks_the_agent_before_the_human_lane(world:
             assert not await can_lock(world, "agents", world.held.id, "SHARE")
             assert not await can_lock(world, "chat_sessions", session_id, "UPDATE")
             gate.release.set()
-    assert await status_of(world, message_id) == "completed"
+    assert await status_of(world, message_id) == GatewayMessageStatus.COMPLETED
 
 
 async def test_read_only_refusal_behind_a_lane_holder_returns_the_callers_canonical_session(
@@ -458,4 +462,4 @@ async def test_read_only_refusal_behind_a_lane_holder_returns_the_callers_canoni
     assert canonical != session_id
     assert [(refused.status_code, refused.detail) for refused in refusals] == [(409, read_only_detail(canonical))]
     assert [row.id if row is not None else None for row in claimed] == [message_id]
-    assert await status_of(world, message_id) == "delivered"
+    assert await status_of(world, message_id) == GatewayMessageStatus.DELIVERED

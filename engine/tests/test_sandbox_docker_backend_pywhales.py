@@ -126,9 +126,9 @@ async def test_execute_runs_python_container_with_pywhales_kwargs():
     assert result.stderr == "stderr text"
     assert result.exit_code == 0
     assert result.error is None
-    assert client.image.exists_calls == ["python:3.14.10-slim-trixie"]
+    assert client.image.exists_calls == ["python:3.15.3-slim-trixie"]
     assert client.image.pull_calls == []
-    assert client.run_args == ("python:3.14.10-slim-trixie", ["python3", "-c", "print('hello')"])
+    assert client.run_args == ("python:3.15.3-slim-trixie", ["python3", "-c", "print('hello')"])
     assert client.run_kwargs is not None
     run_kwargs = dict(client.run_kwargs)
     assert re.fullmatch(r"maraclaw-sandbox-[0-9a-f]{32}", run_kwargs.pop("name")) is not None
@@ -222,8 +222,8 @@ async def test_execute_pulls_image_when_image_is_missing():
 
     # Then
     assert result.success is True
-    assert client.image.exists_calls == ["node:26.14.0-slim"]
-    assert client.image.pull_calls == ["node:26.14.0-slim"]
+    assert client.image.exists_calls == ["node:26.15.0-slim"]
+    assert client.image.pull_calls == ["node:26.15.0-slim"]
 
 
 async def test_execute_unsupported_language_does_not_touch_docker_client(monkeypatch):

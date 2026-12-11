@@ -12,7 +12,7 @@ from app.core.domain.documents import DocumentType
 from app.services.document_parser.docling_adapter import ParseOptions, _format_option, _ocr_options
 
 DOCKERFILE: Final = Path(__file__).resolve().parents[1] / "Dockerfile"
-PRODUCTION_STAGE: Final = "FROM python:3.15.2-slim-trixie AS production"
+PRODUCTION_STAGE: Final = "FROM python:3.15.3-slim-trixie AS production"
 MODELS_STAGE: Final = "FROM deps AS models"
 MODEL_WEIGHTS: Final = "/opt/docling-models"
 FETCH_SCRIPT: Final = "/tmp/fetch_docling_models.py"
@@ -166,7 +166,7 @@ def _assert_locked_dependencies(source: str) -> None:
     ]
     bootstrap, export, install, cleanup = commands
     assert bootstrap[:2] == ["pip", "install"]
-    assert {"--no-cache-dir", "uv==0.13.13"} <= set(bootstrap)
+    assert {"--no-cache-dir", "uv==0.13.14"} <= set(bootstrap)
     assert export[:2] == ["uv", "export"]
     assert {"--locked", "--no-dev", "--no-emit-project"} <= set(export)
     assert export[export.index("--format") + 1] == "requirements.txt"
@@ -220,7 +220,7 @@ def _assert_locked_dependencies(source: str) -> None:
         expected = (["--index-url", index] if index not in (None, "") else []) + (
             ["--trusted-host", host] if host not in (None, "") else []
         )
-        assert observed[0] == ["pip", "install", "--no-cache-dir", *expected, "uv==0.13.13"]
+        assert observed[0] == ["pip", "install", "--no-cache-dir", *expected, "uv==0.13.14"]
         assert observed[1] == export
         assert observed[2] == [
             "uv",
@@ -285,7 +285,7 @@ def test_dependencies_are_locked_system_installs() -> None:
         ("--no-dev", "--only-dev"),
         ("--no-dev", "--no-dev --extra dev"),
         ("--no-dev", "--no-dev --all-extras"),
-        ("uv==0.13.13", "uv"),
+        ("uv==0.13.14", "uv"),
         ("--require-hashes", ""),
         ('--extra-index-url "${MARACLAW_TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}"', ""),
         ("--index-strategy unsafe-best-match", ""),

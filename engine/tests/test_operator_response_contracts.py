@@ -14,7 +14,7 @@ from tests.analytics_response_fixtures import (
     time_bucket_projection,
     trending_query_projection,
 )
-from typing_extensions import TypeForm
+from typing_extensions import TypeForm  # noqa: UP035 - pydantic TypeAdapter and GetPydanticSchema are typed against typing_extensions.TypeForm
 
 from app.api import admin_search_analytics as analytics_api, atlassian as atlassian_api, tools as tools_api
 from app.config import Settings, get_settings

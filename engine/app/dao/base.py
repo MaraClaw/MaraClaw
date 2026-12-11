@@ -107,8 +107,8 @@ class BaseDAO[RecordT]:
                 defaults[item.name] = object_call(factory)
         return defaults
 
-    async def create(self, *, obj_in: Mapping[str, object]) -> RecordT:
-        """Insert a row and return the created record."""
+    def _insert_statement(self, obj_in: Mapping[str, object]) -> tuple[str, dict[str, object]]:
+        """The ``INSERT ... VALUES`` text, without ``RETURNING``, and its parameters; defaults and the id are filled in."""
         data = dict(obj_in)
         for column, value in self._record_defaults().items():
             if column not in data and value is not None:
@@ -127,11 +127,13 @@ class BaseDAO[RecordT]:
                 params[col] = value.value if isinstance(value, StrEnum) else value
         col_sql = ", ".join(cols)
         val_sql = ", ".join(f"%({c})s" for c in cols)
+        return f"INSERT INTO {self.table} ({col_sql}) VALUES ({val_sql})", params
+
+    async def create(self, *, obj_in: Mapping[str, object]) -> RecordT:
+        """Insert a row and return the created record."""
+        insert_sql, params = self._insert_statement(obj_in)
         async with self.session() as db:
-            row = await db.fetchone(
-                f"INSERT INTO {self.table} ({col_sql}) VALUES ({val_sql}) RETURNING {self._select_list()}",
-                params,
-            )
+            row = await db.fetchone(f"{insert_sql} RETURNING {self._select_list()}", params)
             if row is None:
                 raise RuntimeError(f"INSERT into {self.table} returned no row")
             return self._from_row(row)

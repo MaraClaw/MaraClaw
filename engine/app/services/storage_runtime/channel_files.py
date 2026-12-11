@@ -1,5 +1,6 @@
 """Contained mounted-guest reads and atomic publication of verified channel files."""
 
+import fnmatch
 import hashlib
 import os
 import shutil
@@ -217,6 +218,34 @@ def delete_guest_file_if_unchanged(root: Path, relative: str, expected: GuestSta
             return True
     except FileNotFoundError:
         return False
+
+
+def delete_matching_guest_files(root: Path, directory: str, pattern: str) -> list[tuple[str, int]]:
+    """Unlink the regular files of one guest directory whose names match `pattern`; return each `(name, size)` removed.
+
+    `directory` ('' for `root` itself) is entered one O_NOFOLLOW component at a time and listed through its
+    descriptor, so a symlink or file on the way raises `OSError` (ELOOP or ENOTDIR) and a missing directory
+    `FileNotFoundError`. Only an entry that `lstat` reports as a regular file is unlinked: a directory, a symlink or
+    anything else that merely matches the pattern stays, and nothing is followed. A match the guest removed meanwhile
+    is skipped; any other failure to unlink raises `OSError` and leaves the rest of the directory unvisited.
+    """
+    path = _relative((PurePosixPath(directory) / "_").as_posix())
+    removed: list[tuple[str, int]] = []
+    with ExitStack() as stack:
+        # `_enter_parent` opens every component but the last, so a placeholder name makes it open them all.
+        descriptor = _enter_parent(stack, root, path, create=False)
+        with os.scandir(descriptor) as entries:
+            names = [entry.name for entry in entries if fnmatch.fnmatchcase(entry.name, pattern)]
+        for name in names:
+            try:
+                info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                os.unlink(name, dir_fd=descriptor)
+            except FileNotFoundError:
+                continue
+            removed.append((name, info.st_size))
+    return removed
 
 
 def link_guest_file(source_root: Path, root: Path, relative: str) -> bool:

@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.db.connection import DbConnection
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
@@ -180,7 +181,7 @@ async def test_native_settlement_locks_scope_before_report_session(
     elif scope == "tenant-changed":
         current = replace(agent, tenant_id=uuid4())
     monkeypatch.setattr(delivery.agent_dao, "get", AsyncMock(return_value=None if scope == "deleted" else current))
-    message = GatewayMessageRecord(id=uuid4(), agent_id=agent.id, content="hi", status="delivered")
+    message = GatewayMessageRecord(id=uuid4(), agent_id=agent.id, content="hi", status=GatewayMessageStatus.DELIVERED)
     monkeypatch.setattr(delivery.gateway_message_dao, "get_for_agent", AsyncMock(return_value=message))
     report = delivery.RecordedReport(message, None)
 
@@ -200,9 +201,9 @@ async def test_native_settlement_locks_scope_before_report_session(
         record_call.assert_not_awaited()
 
 
-@pytest.mark.parametrize("status", ["pending", "completed"])
+@pytest.mark.parametrize("status", [GatewayMessageStatus.PENDING, GatewayMessageStatus.COMPLETED])
 async def test_native_settlement_cannot_complete_unclaimed_or_already_completed_row(
-    agent: AgentRecord, lock_order: list[str], monkeypatch: pytest.MonkeyPatch, status: str
+    agent: AgentRecord, lock_order: list[str], monkeypatch: pytest.MonkeyPatch, status: GatewayMessageStatus
 ) -> None:
     monkeypatch.setattr(delivery.agent_dao, "get", AsyncMock(return_value=agent))
     message = GatewayMessageRecord(id=uuid4(), agent_id=agent.id, content="hi", status=status)

@@ -10,10 +10,11 @@ from collections.abc import Callable, Generator, Sequence
 from compression import zstd
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import ClassVar, override
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, StrictInt, TypeAdapter, ValidationError
 
 from app.records.chat_attachment import ChatAttachment
 from app.services.openclaw_run_ids import engine_run_id
@@ -22,6 +23,7 @@ PAGE_SIZE = 100
 MAX_EVENT_BYTES = 2 * 1024 * 1024
 _MEDIA = re.compile(r"(?m)(?:^|(?<=\s))MEDIA:\s*([^\r\n]+)")
 _rows = TypeAdapter(list[tuple[str, int, str | None, bytes | None]])
+_cells = TypeAdapter(list[tuple[str | None]])
 _DATABASE = PurePosixPath("agents/main/agent/openclaw-agent.sqlite")
 _WAL = PurePosixPath("agents/main/agent/openclaw-agent.sqlite-wal")
 
@@ -50,6 +52,30 @@ class _Envelope(BaseModel):
     message: _Message
 
 
+class GoalStatus(StrEnum):
+    """The statuses OpenClaw 2026.12.7 and 2026.12.8 give a session goal; any other is unreadable, never a guess."""
+
+    ACTIVE = "active"
+    PAUSED = "paused"
+    BLOCKED = "blocked"
+    USAGE_LIMITED = "usage_limited"
+    BUDGET_LIMITED = "budget_limited"
+    COMPLETE = "complete"
+
+
+class _Goal(BaseModel):
+    id: str = Field(min_length=1, max_length=512)
+    status: GoalStatus
+    updated_at: JsonValue = Field(default=None, alias="updatedAt")
+    continuation_turns: StrictInt = Field(default=0, alias="continuationTurns")
+    tokens_used: StrictInt = Field(default=0, alias="tokensUsed")
+    last_status_note: str | None = Field(default=None, alias="lastStatusNote")
+
+
+class _GoalEntry(BaseModel):
+    goal: _Goal | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class TranscriptReply:
     id: str
@@ -75,6 +101,34 @@ class ReplyMedia:
 
 @dataclass(slots=True)
 class ReplyMediaError(Exception):
+    code: str
+
+    @override
+    def __str__(self) -> str:
+        return self.code
+
+
+@dataclass(frozen=True, slots=True)
+class SessionGoal:
+    """One session's OpenClaw goal, the ``$.goal`` object of its ``session_nodes.entry_json``.
+
+    ``updated_at`` is kept as stored: whether OpenClaw writes epoch milliseconds or an ISO string is not pinned, so
+    compare it for equality only. The counters are 0 and the note is ``None`` when OpenClaw wrote none. The note is
+    text the guest wrote: untrusted.
+    """
+
+    id: str
+    status: GoalStatus
+    updated_at: JsonValue
+    continuation_turns: int
+    tokens_used: int
+    last_status_note: str | None
+
+
+@dataclass(slots=True)
+class SessionGoalUnreadableError(Exception):
+    """A session entry is there but its goal cannot be trusted: never read it as complete, and never as no goal."""
+
     code: str
 
     @override
@@ -189,6 +243,30 @@ class TranscriptSource:
             raise ReplyMediaError("ambiguous_terminal_media")
         return candidates[0] if candidates else None
 
+    def goal(self, session_key: str) -> SessionGoal | None:
+        """The goal of one session from its ``session_nodes`` entry, under the same progress deadline as every read.
+
+        ``None`` when there is nothing to read: no ``session_nodes`` table, no entry for ``session_key``, or an entry
+        without a goal object. An entry or goal that is there but untrustworthy (oversized, ambiguous, malformed, no id
+        or status, an unknown status) raises :class:`SessionGoalUnreadableError` with a code that never carries guest text.
+        SQLite failures propagate.
+        """
+        with self.connect() as db:
+            db.set_progress_handler(_deadline_handler(2), 1000)
+            tables = _cells.validate_python(
+                db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_nodes'").fetchall()
+            )
+            if not tables:
+                return None
+            rows = _cells.validate_python(
+                db.execute(
+                    "SELECT CASE WHEN length(entry_json) <= ? THEN entry_json END FROM session_nodes "
+                    "WHERE session_key = ? LIMIT 2",
+                    (MAX_EVENT_BYTES, session_key),
+                ).fetchall()
+            )
+        return _goal_of(rows)
+
 
 @contextmanager
 def open_transcript(root: Path) -> Generator[TranscriptSource]:
@@ -205,6 +283,31 @@ def open_transcript(root: Path) -> Generator[TranscriptSource]:
             else f"{(root / _DATABASE).as_uri()}?mode=ro"
         )
         yield TranscriptSource(hint, uri)
+
+
+def read_session_goal(agent_dir: Path, session_key: str) -> SessionGoal | None:
+    """The goal of one session in the agent database under ``agent_dir``; blocking, so call it off the event loop."""
+    with open_transcript(agent_dir) as source:
+        return source.goal(session_key)
+
+
+def _goal_of(rows: list[tuple[str | None]]) -> SessionGoal | None:
+    if not rows:
+        return None
+    if len(rows) > 1:
+        raise SessionGoalUnreadableError("ambiguous_entry")
+    (entry,) = rows[0]
+    if entry is None:
+        raise SessionGoalUnreadableError("oversized_entry")
+    try:
+        goal = _GoalEntry.model_validate_json(entry).goal
+    except ValidationError:
+        raise SessionGoalUnreadableError("malformed_entry") from None
+    if goal is None:
+        return None
+    return SessionGoal(
+        goal.id, goal.status, goal.updated_at, goal.continuation_turns, goal.tokens_used, goal.last_status_note
+    )
 
 
 def _decode(rows: list[tuple[str, int, str | None, bytes | None]]) -> tuple[TranscriptRow, ...]:

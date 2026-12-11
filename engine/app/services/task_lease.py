@@ -1,138 +1,79 @@
 """Durable, lease-based single-flight claim for agent task runs.
 
-A run owns its task only while it holds the row's claim token. The lease is renewed in
-separately committed transactions while the run is active; a run that cannot renew is
-cancelled, and a lease nobody renews is returned to ``pending`` by the worker-role loop.
-Recovery never reruns a task.
+A run owns its task only while it holds the row's claim token. The lease is set once, at claim, and outlasts
+``TASK_RUN_BUDGET_SECONDS`` by ``TASK_LEASE_GRACE_SECONDS``, because settling a run is fenced on it. The claim also
+counts against the agent's tier (``concurrent_task_goals``). A lease nobody settles is returned to ``pending`` by the
+worker-role loop; recovery never reruns a task. A claim that ends without a person stopping it (a settle, a failed start
+or a lapsed lease) tells the chat the task was started from once, through ``chat_goal.post_end_notice``.
 """
 
-import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Sequence
+from enum import StrEnum
 from typing import Final
 from uuid import UUID
 
 import anyio
 
+from app.config import get_settings
 from app.core.logging import logger
+from app.dao.agent_dao import agent_dao
 from app.dao.task_dao import task_dao
-from app.records.task import TaskClaim
+from app.records.agent import AgentRecord
+from app.records.task import RecoveredTask, TaskClaim
 from app.runtime.tasks import loop_progress
-from app.services.llm.background_guard import ScheduleLeaseLostError
+from app.services.organization_plans import tier_for_tenant
 
-TASK_LEASE_SECONDS: Final = 120
-TASK_RENEW_SECONDS: Final = 30
-LEASE_CANCEL_MARGIN_SECONDS: Final = 5
+# Settling a run is fenced on its lease, so a claim's lease outlasts the run budget by this much.
+TASK_LEASE_GRACE_SECONDS: Final = 120
+# System agents and agents with no organization have no tier to count task goals by.
+UNTIERED_CONCURRENT_TASK_GOALS: Final = 1
 RECOVERY_INTERVAL_SECONDS: Final = 30
 RECOVERY_BATCH: Final = 100
 PROGRESS_BUDGET_SECONDS: Final = 300.0
 RECOVERY_LOG: Final = "⚠️ Execution lease expired; the task was returned to pending and was not rerun"
-_LOCAL_WINDOW_SECONDS: Final = TASK_LEASE_SECONDS - LEASE_CANCEL_MARGIN_SECONDS
-_EXPIRED: Final = "Task execution lease expired before it could be renewed"
-_REVOKED: Final = "Task execution claim was revoked"
+# Written on a task that was created while its agent already ran as many task goals as its tier allows.
+BUSY_AGENT_LOG: Final = (
+    "not started: the agent already runs its maximum number of task goals; trigger the task again once one has finished"
+)
 
 
-class TaskLeaseLostError(ScheduleLeaseLostError):
-    """The run could not keep its lease, so another run may now own the task."""
+class GoalEnd(StrEnum):
+    """How a task goal's claim ended without a person stopping it; each has its own end notice in the chat."""
+
+    COMPLETE = "complete"
+    GUEST_STOPPED = "guest_stopped"  # the guest's goal itself is paused, blocked or limited
+    CEILING = "ceiling"  # past the run budget, or no progress for too long
+    NOT_STARTED = "not_started"  # the start failed, or the goal never appeared
+    LEASE_EXPIRED = "lease_expired"
+
+
+async def task_goal_limit(agent: AgentRecord) -> int:
+    """How many task goals the agent may run at once: its tier's slots, one for a system agent or no organization."""
+    if agent.is_system or agent.tenant_id is None:
+        return UNTIERED_CONCURRENT_TASK_GOALS
+    return (await tier_for_tenant(agent.tenant_id)).concurrent_task_goals
+
+
+def lease_seconds() -> float:
+    """How long a claim's lease lasts; the supervisor reads a claim's age from the lease left."""
+    return get_settings().TASK_RUN_BUDGET_SECONDS + TASK_LEASE_GRACE_SECONDS
 
 
 async def claim_task(task_id: UUID, agent_id: UUID) -> TaskClaim | None:
-    """Claim a run, or None when the task is missing or another run holds an unexpired lease."""
-    return await task_dao.claim(task_id, agent_id, lease_seconds=TASK_LEASE_SECONDS)
+    """Claim a run, or None when the task or agent is missing, the task holds an unexpired lease, or the agent runs
+    as many task goals as ``task_goal_limit`` allows.
 
-
-class TaskLeaseGuard:
-    """Fences one run on its claim: a lost or locally expired lease stops the run at its next checkpoint.
-
-    The local deadline expires on whichever of the monotonic or wall clock passes first, so a clock
-    jump on either side cannot extend a run past the lease the database would still honour.
+    The lease outlasts ``TASK_RUN_BUDGET_SECONDS`` by ``TASK_LEASE_GRACE_SECONDS``.
     """
-
-    def __init__(self, claim: TaskClaim) -> None:
-        self.claim: TaskClaim = claim
-        self._deadline: float = 0.0
-        self._wall_deadline: float = 0.0
-        self._lock: anyio.Lock = anyio.Lock()
-        self._lost: TaskLeaseLostError | None = None
-
-    def ensure_held(self) -> None:
-        if self._lost is not None:
-            raise self._lost
-        if anyio.current_time() >= self._deadline or time.time() >= self._wall_deadline:
-            raise TaskLeaseLostError(_EXPIRED)
-
-    def remaining(self) -> float:
-        """Seconds until the local deadline on the earlier of the two clocks."""
-        return min(self._deadline - anyio.current_time(), self._wall_deadline - time.time())
-
-    async def confirm(self) -> None:
-        """Renew against the database, or raise ``TaskLeaseLostError`` once the claim is gone or expired."""
-        self.ensure_held()
-        await self.renew_within(self._deadline, self._wall_deadline)
-
-    async def renew_within(self, bound: float, wall_bound: float) -> None:
-        """Renew before either clock reaches its bound; the confirmed window counts from the renewal's start."""
-        try:
-            with anyio.fail_after(max(0, min(bound - anyio.current_time(), wall_bound - time.time()))):
-                async with self._lock:
-                    started, started_wall = anyio.current_time(), time.time()
-                    if started >= bound or started_wall >= wall_bound:
-                        raise TaskLeaseLostError(_EXPIRED)
-                    renewed = await task_dao.renew(self.claim, lease_seconds=TASK_LEASE_SECONDS)
-                    # Network/pool/commit latency counts against the lease rather than extending it.
-                    if anyio.current_time() >= bound or time.time() >= wall_bound:
-                        raise TaskLeaseLostError(_EXPIRED)
-                    if not renewed:
-                        raise TaskLeaseLostError(_REVOKED)
-                    self._deadline = started + _LOCAL_WINDOW_SECONDS
-                    self._wall_deadline = started_wall + _LOCAL_WINDOW_SECONDS
-        except TaskLeaseLostError as lost:
-            self._lost = lost
-            raise
-        except TimeoutError as error:
-            self._lost = TaskLeaseLostError(_EXPIRED)
-            raise self._lost from error
-        except Exception as error:
-            logger.warning("[TaskLease] Renewing task {} failed: {}", self.claim.task_id, error)
-            self._lost = TaskLeaseLostError(f"Task execution lease renewal failed: {error}")
-            raise self._lost from error
-
-
-async def run_under_lease[Result](claim: TaskClaim, work: Callable[[TaskLeaseGuard], Awaitable[Result]]) -> Result:
-    """Run ``work`` with its guard while renewing the lease; cancel it and raise ``TaskLeaseLostError`` if renewal fails.
-
-    A renewal that raises, hangs past the point the lease could still be valid, or finds
-    the token no longer owning the row counts as failed.
-    """
-    guard = TaskLeaseGuard(claim)
-    await guard.renew_within(anyio.current_time() + _LOCAL_WINDOW_SECONDS, time.time() + _LOCAL_WINDOW_SECONDS)
-    lost: TaskLeaseLostError | None = None
-
-    async def keep_alive(scope: anyio.CancelScope) -> None:
-        nonlocal lost
-        while True:
-            await anyio.sleep(min(TASK_RENEW_SECONDS, max(0, guard.remaining())))
-            try:
-                await guard.confirm()
-            except TaskLeaseLostError as error:
-                lost = error
-                scope.cancel()
-                return
-
-    results: list[Result] = []
-    failures: list[Exception] = []
-    async with anyio.create_task_group() as group:
-        group.start_soon(keep_alive, group.cancel_scope)
-        try:
-            results.append(await work(guard))
-        except Exception as error:
-            failures.append(error)
-        finally:
-            group.cancel_scope.cancel()
-    if lost is not None:
-        raise lost
-    if failures:
-        raise failures[0]
-    return results[0]
+    agent = await agent_dao.get(agent_id)
+    if agent is None:
+        return None
+    return await task_dao.claim(
+        task_id,
+        agent_id,
+        lease_seconds=lease_seconds(),
+        max_active=await task_goal_limit(agent),
+    )
 
 
 async def recover_expired_leases() -> int:
@@ -141,15 +82,42 @@ async def recover_expired_leases() -> int:
     while True:
         recovered = await task_dao.recover_expired(limit=RECOVERY_BATCH, log=RECOVERY_LOG)
         total += len(recovered)
+        await _tell_chats(recovered)
         if len(recovered) < RECOVERY_BATCH:
             return total
 
 
+async def _tell_chats(recovered: Sequence[RecoveredTask]) -> None:
+    """One lease-expired notice for each recovered task that was started from a chat; never fails the recovery."""
+    from_chat = [item for item in recovered if item.origin_session_id is not None]
+    if not from_chat:
+        return
+    # chat_goal imports this module, so it can only be imported here, once this module has loaded.
+    from app.services.chat_goal import post_end_notice
+
+    for item in from_chat:
+        await post_end_notice(item.id, item.claim_token, GoalEnd.LEASE_EXPIRED)
+
+
+async def supervise_goals() -> None:
+    """One supervisor pass; a failure is logged and never keeps lapsed leases from being recovered right after it."""
+    from app.services.task_goal_supervisor import supervise_task_goals
+
+    try:
+        await supervise_task_goals()
+    except Exception as error:
+        logger.warning("[TaskLease] Task goal supervision pass failed: {}", error)
+
+
 async def task_lease_recovery_loop() -> None:
-    """Worker-role loop; the only place expired leases are recovered, with no startup sweep."""
+    """Worker-role loop: settle live task goals, then recover lapsed leases; no startup sweep.
+
+    The supervisor settles claims whose lease is live; recovery only returns a claim nobody settled to ``pending``.
+    """
     progress = loop_progress()
     while True:
         try:
+            await supervise_goals()
             recovered = await recover_expired_leases()
             progress.beat()
             if recovered:

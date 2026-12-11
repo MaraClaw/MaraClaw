@@ -7,6 +7,7 @@ import anyio
 import pytest
 
 import test_shared_gateway_postgres as shared_fixtures
+from app.core.domain.gateway import GatewayMessageStatus
 from app.core.json_types import JsonObject
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.db.connection import DbConnection
@@ -87,7 +88,7 @@ async def test_shared_claim_and_native_settlement_finish_in_lock_order(
     async with transaction(db.second):
         stored = await gateway_message_dao.get_for_agent(messages[0].id, db.agent.id)
     assert stored is not None
-    assert (stored.status, stored.result) == ("completed", "answer")
+    assert (stored.status, stored.result) == (GatewayMessageStatus.COMPLETED, "answer")
 
 
 async def test_ordinary_claim_race_keeps_uncertain_head_and_blocks_recovery(
@@ -102,7 +103,7 @@ async def test_ordinary_claim_race_keeps_uncertain_head_and_blocks_recovery(
                     "agent_id": db.agent.id,
                     "conversation_id": str(db.session_id),
                     "content": str(index),
-                    "status": "pending",
+                    "status": GatewayMessageStatus.PENDING,
                     "created_at": at + timedelta(seconds=index),
                 }
             )
@@ -147,7 +148,7 @@ async def test_ordinary_claim_holds_the_row_until_guest_config_is_written(
             obj_in={
                 "agent_id": db.agent.id,
                 "content": "configure before delivery",
-                "status": "pending",
+                "status": GatewayMessageStatus.PENDING,
                 "guest_model_ref": "xai/grok-4.8",
             }
         )
@@ -182,7 +183,7 @@ async def test_ordinary_claim_holds_the_row_until_guest_config_is_written(
                 async with transaction(db.second):
                     uncommitted = await gateway_message_dao.get_for_agent(message.id, db.agent.id)
                     assert uncommitted is not None
-                    assert uncommitted.status == "pending"
+                    assert uncommitted.status == GatewayMessageStatus.PENDING
                 with pytest.raises(LockNotAvailableError):
                     async with transaction(db.second):
                         await db.second.execute(
@@ -197,10 +198,10 @@ async def test_ordinary_claim_holds_the_row_until_guest_config_is_written(
     if writable:
         assert path.is_file()
         assert [row.id for row in claimed if row is not None] == [message.id]
-        assert stored.status == "delivered"
+        assert stored.status == GatewayMessageStatus.DELIVERED
         blocking.assert_only_on_the_lane()
     else:
-        assert (stored.status, stored.delivered_at, path.exists()) == ("pending", None, False)
+        assert (stored.status, stored.delivered_at, path.exists()) == (GatewayMessageStatus.PENDING, None, False)
 
 
 async def test_native_settlement_holds_agent_lock_before_report_and_blocks_competing_claim(
@@ -302,7 +303,7 @@ async def test_native_settlement_refuses_result_after_owner_changes(pooled_datab
         stored = await gateway_message_dao.get_for_agent(first.id, db.agent.id)
     assert result is None
     assert stored is not None
-    assert stored.status == "delivered"
+    assert stored.status == GatewayMessageStatus.DELIVERED
     assert stored.result is None
 
 
@@ -315,7 +316,7 @@ async def _pending_on_retired_model(db: ReceiptDatabase) -> GatewayMessageRecord
             obj_in={
                 "agent_id": db.agent.id,
                 "content": "pinned to a retired model",
-                "status": "pending",
+                "status": GatewayMessageStatus.PENDING,
                 "selected_slot": "fallback",
                 "guest_model_ref": RETIRED_REF,
                 "routing_reason": "web",
@@ -344,7 +345,7 @@ async def test_ordinary_claim_of_an_unassigned_model_is_routed_like_a_fresh_turn
     # When it is claimed.
     claimed = await claims.claim_ordinary_turn(db.agent, message.id)
     # Then the claim result and the stored row carry the fresh route, whose guest configuration was applied.
-    selection = ("delivered", "primary", guest_model_ref(assigned), "primary")
+    selection = (GatewayMessageStatus.DELIVERED, "primary", guest_model_ref(assigned), "primary")
     assert claimed is not None
     assert (claimed.status, claimed.selected_slot, claimed.guest_model_ref, claimed.routing_reason) == selection
     async with transaction(db.second):
@@ -373,6 +374,6 @@ async def test_ordinary_claim_reroute_failure_rolls_the_claim_back_to_the_stored
     async with transaction(db.second):
         stored = await gateway_message_dao.get_for_agent(message.id, db.agent.id)
     assert stored is not None
-    assert (stored.status, stored.delivered_at) == ("pending", None)
+    assert (stored.status, stored.delivered_at) == (GatewayMessageStatus.PENDING, None)
     assert (stored.selected_slot, stored.guest_model_ref, stored.routing_reason) == ("fallback", RETIRED_REF, "web")
     assert apply.await_count == (1 if failure == "config-write" else 0)

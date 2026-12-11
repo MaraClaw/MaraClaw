@@ -20,6 +20,7 @@ from tests.test_whatsapp_personal_burst_store_fixtures import (
     wait_until_second_blocked,
 )
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.personal_burst_dao import personal_burst_dao
 from app.dao.personal_burst_dispatch_dao import personal_burst_dispatch_dao
 from app.dao.personal_burst_input_dao import personal_burst_input_dao
@@ -141,7 +142,9 @@ async def test_pending_usage_counts_originals_legacy_personal_and_excludes_infli
     assert (usage.count, usage.bytes) == (1, 7)
 
 
-@pytest.mark.parametrize("status", ["pending", "delivered", "completed"])
+@pytest.mark.parametrize(
+    "status", [GatewayMessageStatus.PENDING, GatewayMessageStatus.DELIVERED, GatewayMessageStatus.COMPLETED]
+)
 async def test_next_created_at_is_strictly_after_the_tail_even_in_the_future(burst_db, status):
     f = burst_db
     future = datetime.now().astimezone() + timedelta(hours=1)

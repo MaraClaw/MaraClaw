@@ -11,7 +11,7 @@ import os
 import re
 import shutil
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from enum import StrEnum
@@ -41,6 +41,8 @@ _ENVS: Final = {"HOME": CONTAINER_TMP, "TMPDIR": CONTAINER_TMP}
 _CLI_EXITS: Final = frozenset({0, 1})
 _CURRENT: Final = frozenset({"exact", "startup-repairable"})
 _EXIT: Final = re.compile(r"^@@exit (state|agent) (\d+)$", re.MULTILINE)
+# An image id never changes what it holds, so the schema probe runs once per id for the life of the process.
+_image_targets: dict[str, dict[str, int]] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,17 +191,54 @@ def run_preflight(client: DockerClient, image: str, agent_id: UUID, staged: Stag
     Blocking Docker call: run it on the Docker lane. Each command ends in an exit marker that keeps the container's own
     exit status 0, so stdout carries both documents. `OSError` or `DockerException` when the container failed.
     """
+    return _run(
+        client,
+        image,
+        agent_id,
+        staged.databases,
+        name=f"maraclaw-preflight-{agent_id}",
+        mounts={staged.directory: MOUNT},
+    )
+
+
+def schema_targets(client: DockerClient, image: str, agent_id: UUID) -> Mapping[str, int]:
+    """The schema version ``image`` itself runs for each database, by the database's path below the agent directory.
+
+    Both preflight commands run in one removed, confined one-off container of the image over files that do not exist
+    (nothing is mounted), so each prints its document with its ``targetVersion`` and ``foundVersion: null``. A database
+    whose command did not finish or printed no document of its schema is absent. What the image printed is a property of
+    it, so it is cached once per image id for the life of the process, an image without the subcommand included (it
+    exits 1 with no such document). A run in which a command was killed or never reached its marker says nothing about
+    the image: its targets are returned but not cached, so the next creation probes again.
+
+    Blocking Docker calls: run it on the Docker lane. `OSError` or `DockerException` when the container failed, which
+    is not cached.
+    """
+    image_id = client.image.inspect(image).id
+    known = _image_targets.get(image_id)
+    if known is None:
+        output = _run(client, image_id, agent_id, _DATABASES, name=f"maraclaw-schema-probe-{agent_id}", mounts={})
+        readings = read_output(output)
+        known = _targets(readings)
+        if all(name in readings and readings[name].exit_code in _CLI_EXITS for name in _DATABASES):
+            _image_targets[image_id] = known
+    return known
+
+
+def _run(
+    client: DockerClient, image: str, agent_id: UUID, names: Iterable[str], *, name: str, mounts: Mapping[Path, str]
+) -> str:
     script = "; ".join(
-        f'timeout -s KILL 60 {_DATABASES[name].command}; echo "@@exit {name} $?"' for name in staged.databases
+        f'timeout -s KILL 60 {_DATABASES[database].command}; echo "@@exit {database} $?"' for database in names
     )
     return run_one_off(
         client,
         image,
         script,
-        name=f"maraclaw-preflight-{agent_id}",
+        name=name,
         role=PREFLIGHT_ROLE,
         agent_id=agent_id,
-        mounts={staged.directory: MOUNT},
+        mounts=mounts,
         envs=_ENVS,
         confined=True,
     )
@@ -223,6 +262,18 @@ def _document(text: str) -> object:
         return None
 
 
+def _targets(readings: Mapping[str, Reading]) -> dict[str, int]:
+    """The ``targetVersion`` each finished command's document of its schema names, by the database's path."""
+    targets: dict[str, int] = {}
+    for name, reading in readings.items():
+        database = _DATABASES[name]
+        document = _schema_document(database, reading) if reading.exit_code in _CLI_EXITS else None
+        target = _number(document.get("targetVersion")) if document is not None else None
+        if target is not None:
+            targets[database.source] = target
+    return targets
+
+
 def decide(databases: Sequence[str], readings: Mapping[str, Reading]) -> Verdict:
     """The verdict over the staged databases: any refusal wins, else any abort, else proceed."""
     verdicts = [_judge(name, readings.get(name)) for name in databases]
@@ -237,8 +288,8 @@ def _judge(name: str, reading: Reading | None) -> Verdict:
     database = _DATABASES[name]
     if reading is None or reading.exit_code not in _CLI_EXITS:
         return Verdict(Outcome.ABORT, f"{name}: the preflight did not finish")
-    document = reading.document
-    if not is_str_dict(document) or document.get("schema") != database.schema:
+    document = _schema_document(database, reading)
+    if document is None:
         return Verdict(Outcome.ABORT, f"{name}: the preflight printed no {database.schema} document")
     status, found, target = (
         _text(document.get("status")),
@@ -252,6 +303,11 @@ def _judge(name: str, reading: Reading | None) -> Verdict:
     if status in _CURRENT or (older and status in database.migrates):
         return Verdict(Outcome.PROCEED, facts)
     return Verdict(Outcome.ABORT, facts)
+
+
+def _schema_document(database: _Database, reading: Reading) -> dict[str, object] | None:
+    document = reading.document
+    return document if is_str_dict(document) and document.get("schema") == database.schema else None
 
 
 def _text(value: object) -> str | None:

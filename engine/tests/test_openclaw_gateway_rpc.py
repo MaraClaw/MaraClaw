@@ -2,6 +2,7 @@ import asyncio
 import errno
 import json
 import os
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from threading import Event, current_thread
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ from app.services import onboarding_greeting, openclaw_gateway_config, openclaw_
 from app.services.agent_manager import agent_manager
 from app.services.guest_identity import GuestIdentity, GuestOwnershipError, GuestResolutionCache
 from app.services.openclaw_native_capacity import native_capacity, shutdown_native_capacity
+from app.services.openclaw_turns import task_goal_conversation_id, task_goal_session_key
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
 from app.services.storage import LocalStorageBackend
 from app.services.turn_timing import AdapterTiming, TurnTimeline
@@ -129,6 +131,15 @@ def test_unknown_top_level_keys_stay_forbidden_next_to_timing():
     assert rpc._parse_outcome(wire_terminal(message_id, timing={"helloOk": 1}, extra=1), message_id) == (
         rpc.UncertainOutcome(message_id, "unknown", None, "invalid_output")
     )
+
+
+@pytest.mark.parametrize(
+    "code", ["goal_unsupported", "session_rejected", "goal_busy", "goal_exists", "goal_rejected", "a_later_code"]
+)
+def test_goal_start_refusals_parse_as_not_admitted_whatever_their_code(code):
+    message_id = str(uuid4())
+    refused = {"version": 1, "messageId": message_id, "kind": "not_admitted", "admission": "rejected", "code": code}
+    assert rpc._parse_outcome(json.dumps(refused), message_id) == rpc.NotAdmittedOutcome(message_id, "rejected", code)
 
 
 # Gateway answers of a real 2026.12.1 gateway (lab/results/B2-P3/<source>.frames.jsonl), as the adapter reports them;
@@ -925,6 +936,59 @@ async def test_staged_payload_names_the_attempt_only_for_a_rerun(monkeypatch, tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("senders", "goal"),
+    [
+        pytest.param({}, True, id="engine-queued"),
+        pytest.param({"sender_user_id": uuid4()}, False, id="human-sender"),
+        pytest.param({"sender_agent_id": uuid4()}, False, id="agent-sender"),
+    ],
+)
+async def test_only_the_engine_queued_marker_stages_a_goal_start(monkeypatch, tmp_path, senders, goal):
+    turn = _Turn(monkeypatch, tmp_path)
+    task_id, token = uuid4(), uuid4()
+    turn.message = GatewayMessageRecord(
+        id=uuid4(),
+        agent_id=turn.agent.id,
+        content="Write the weekly summary",
+        conversation_id=task_goal_conversation_id(task_id, token),
+        guest_model_ref="custom/qa-model",
+        **senders,
+    )
+    turn.message_id = str(turn.message.id)
+    staged = {}
+    streams = AsyncMock(return_value=False)
+    identity = AsyncMock(return_value="identity sentinel")
+    media = AsyncMock(return_value=("Write the weekly summary", ""))
+
+    def execute(_container_id, payload_name, _cancel):
+        staged.update(json.loads((tmp_path / payload_name).read_text()))
+        return wire_terminal(turn.message_id)
+
+    monkeypatch.setattr(rpc, "streams_to_web", streams)
+    monkeypatch.setattr(rpc, "build_identity_context", identity)
+    monkeypatch.setattr(rpc, "channel_input", media)
+    monkeypatch.setattr(rpc, "_execute", execute)
+    outcome = await rpc.execute_gateway_turn(turn.agent, turn.message, attempt=2)
+    assert isinstance(outcome, rpc.TerminalOutcome)
+    assert staged["message"] == "Write the weekly summary"
+    assert staged["modelRef"] == "custom/qa-model"
+    assert staged["sessionKey"] == task_goal_session_key(task_id, token)
+    assert staged["timeoutSeconds"] == 840
+    assert staged["reportGateway"] is True
+    assert staged["attempt"] == 2
+    assert "stream" not in staged
+    if goal:
+        assert staged["goal"] is True
+        assert "extraSystemPrompt" not in staged
+    else:
+        assert "goal" not in staged
+        assert "identity sentinel" in staged["extraSystemPrompt"]
+    counts = (streams.await_count, identity.await_count, media.await_count)
+    assert counts == ((0, 0, 0) if goal else (1, 1, 1))
+
+
+@pytest.mark.asyncio
 async def test_exactly_one_work_gate_check_guards_the_exec(monkeypatch, tmp_path, stopped_clear):
     turn = _Turn(monkeypatch, tmp_path)
     assert isinstance(await turn.run(), rpc.TerminalOutcome)
@@ -1112,3 +1176,218 @@ async def test_unreadable_or_absent_soul_still_stages_the_turn_with_known_names(
     assert isinstance(await turn.run(), rpc.TerminalOutcome)
     assert "Mira Atlas" in staged["extraSystemPrompt"]
     assert "Linh Tran" in staged["extraSystemPrompt"]
+
+
+def goal_control(operation_id: str, **fields: object) -> str:
+    return json.dumps(
+        {
+            "version": 1,
+            "kind": "goal_control",
+            "messageId": operation_id,
+            "result": "paused",
+            "status": "paused",
+            "code": None,
+            **fields,
+        }
+    )
+
+
+def answer_pause(monkeypatch, tmp_path, answer: Callable[[str], str]) -> list[tuple[dict[str, object], int]]:
+    """Fake the exec of a goal pause: record each staged request with its exec deadline and answer from its id."""
+    calls: list[tuple[dict[str, object], int]] = []
+
+    def execute(_container_id, payload_name, _cancel, seconds):
+        request = json.loads((tmp_path / payload_name).read_text())
+        calls.append((request, seconds))
+        return answer(request["messageId"])
+
+    monkeypatch.setattr(rpc, "_execute", execute)
+    return calls
+
+
+@pytest.mark.parametrize(("seconds", "expected"), [(None, 960), (45, 45)])
+def test_exec_deadline_is_a_turns_unless_a_shorter_one_is_asked_for(monkeypatch, seconds, expected):
+    timeouts: list[int] = []
+
+    def execute(_container_id, _argv, *, stream, timeout):
+        timeouts.append(timeout)
+        return "done"
+
+    monkeypatch.setattr(agent_manager, "docker_client", SimpleNamespace(container=SimpleNamespace(execute=execute)))
+    args = () if seconds is None else (seconds,)
+    assert rpc._execute("owned", "payload.json", Event(), *args) == "done"
+    assert timeouts == [expected]
+
+
+@pytest.mark.asyncio
+async def test_pause_task_goal_stages_the_request_and_returns_the_adapters_answer(monkeypatch, tmp_path):
+    turn = _Turn(monkeypatch, tmp_path)
+    task_id, token = uuid4(), uuid4()
+    calls = answer_pause(monkeypatch, tmp_path, goal_control)
+    outcome = await rpc.pause_task_goal(turn.agent, task_id, token, "no progress for 900 s")
+    assert outcome == rpc.GoalPauseOutcome(rpc.GoalPauseResult.PAUSED, "paused", None)
+    [(request, seconds)] = calls
+    assert request == {
+        "version": 1,
+        "op": "goal_pause",
+        "messageId": request["messageId"],
+        "sessionKey": task_goal_session_key(task_id, token),
+        "note": "no progress for 900 s",
+    }
+    assert str(UUID(str(request["messageId"]))) == request["messageId"]
+    assert 30 < seconds < 960
+    assert (turn.gate_calls, turn.executed) == (0, 0)
+    assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        pytest.param({}, rpc.GoalPauseOutcome(rpc.GoalPauseResult.PAUSED, "paused", None), id="paused"),
+        pytest.param(
+            {"result": "no_goal", "status": None},
+            rpc.GoalPauseOutcome(rpc.GoalPauseResult.NO_GOAL, None, None),
+            id="no-goal",
+        ),
+        pytest.param(
+            {"result": "not_active", "status": "complete"},
+            rpc.GoalPauseOutcome(rpc.GoalPauseResult.NOT_ACTIVE, "complete", None),
+            id="done",
+        ),
+        pytest.param(
+            {"result": "failed", "status": "active", "code": "update_rejected"},
+            rpc.GoalPauseOutcome(rpc.GoalPauseResult.FAILED, "active", "update_rejected"),
+            id="failed",
+        ),
+    ],
+)
+async def test_pause_task_goal_parses_each_result_of_the_adapter(monkeypatch, tmp_path, fields, expected):
+    turn = _Turn(monkeypatch, tmp_path)
+    _ = answer_pause(monkeypatch, tmp_path, lambda operation_id: goal_control(operation_id, **fields))
+    assert await rpc.pause_task_goal(turn.agent, uuid4(), uuid4(), "note") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(lambda _operation_id: "", id="empty"),
+        pytest.param(lambda _operation_id: "not json", id="not-json"),
+        pytest.param(lambda _operation_id: goal_control(str(uuid4())), id="other-operation"),
+        pytest.param(lambda operation_id: goal_control(operation_id, unexpected=True), id="unknown-key"),
+        pytest.param(lambda operation_id: goal_control(operation_id, result="done"), id="unknown-result"),
+        pytest.param(lambda operation_id: goal_control(operation_id, version=2), id="other-version"),
+        pytest.param(lambda operation_id: goal_control(operation_id, kind="terminal"), id="other-kind"),
+        pytest.param(lambda operation_id: wire_terminal(operation_id), id="turn-outcome"),
+        pytest.param(
+            lambda operation_id: json.dumps(
+                {"version": 1, "kind": "goal_control", "messageId": operation_id, "result": "paused"}
+            ),
+            id="missing-fields",
+        ),
+    ],
+)
+async def test_pause_task_goal_fails_on_any_output_it_cannot_trust(monkeypatch, tmp_path, answer):
+    turn = _Turn(monkeypatch, tmp_path)
+    _ = answer_pause(monkeypatch, tmp_path, answer)
+    outcome = await rpc.pause_task_goal(turn.agent, uuid4(), uuid4(), "note")
+    assert outcome == rpc.GoalPauseOutcome(rpc.GoalPauseResult.FAILED, None, "invalid_output")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("condition", "code"),
+    [
+        ("stopped", "guest_unavailable"),
+        ("missing", "guest_unavailable"),
+        ("unresolvable", "guest_unavailable"),
+        ("no_client", "guest_unavailable"),
+        ("changed", "agent_changed"),
+    ],
+)
+async def test_pause_task_goal_needs_an_owned_running_guest_and_reports_no_platform_event(
+    monkeypatch, tmp_path, condition, code
+):
+    turn = _Turn(monkeypatch, tmp_path)
+    calls = answer_pause(monkeypatch, tmp_path, goal_control)
+    lost, stopped = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(rpc, "report_missing_guest", lost)
+    monkeypatch.setattr(rpc, "report_stopped_guest", stopped)
+
+    def foreign(*_args):
+        raise GuestOwnershipError(turn.agent.id, "foreign guest", str(uuid4()))
+
+    def exited(_reference):
+        return SimpleNamespace(state=SimpleNamespace(running=False, status="exited", restarting=False))
+
+    match condition:
+        case "stopped":
+            monkeypatch.setattr(
+                agent_manager, "docker_client", SimpleNamespace(container=SimpleNamespace(inspect=exited))
+            )
+        case "missing":
+            monkeypatch.setattr(rpc, "resolve_guest", lambda *_: None)
+        case "unresolvable":
+            monkeypatch.setattr(rpc, "resolve_guest", foreign)
+        case "no_client":
+            monkeypatch.setattr(agent_manager, "docker_client", None)
+        case _:
+            changed = AgentRecord(id=turn.agent.id, name="test", creator_id=uuid4(), tenant_id=turn.agent.tenant_id)
+            monkeypatch.setattr(rpc.agent_dao, "get", AsyncMock(return_value=changed))
+    assert await rpc.pause_task_goal(turn.agent, uuid4(), uuid4(), "note") == rpc.GoalPauseOutcome(
+        rpc.GoalPauseResult.FAILED, None, code
+    )
+    assert calls == []
+    lost.assert_not_awaited()
+    stopped.assert_not_awaited()
+    assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (DockerException(["docker", "exec"], 1, stderr=b"gone"), "exec_failed"),
+        (ObservationTimeout(), "exec_timeout"),
+        (ObservationLimitError("response", 16, 17), "output_limit"),
+    ],
+)
+async def test_pause_task_goal_that_cannot_exec_fails_and_drops_the_cached_guest(monkeypatch, tmp_path, error, code):
+    turn = _Turn(monkeypatch, tmp_path)
+    turn.cache.put(turn.agent, GuestIdentity("owned", "owned", str(turn.agent.id), ()))
+
+    def fail(_operation_id):
+        raise error
+
+    _ = answer_pause(monkeypatch, tmp_path, fail)
+    assert await rpc.pause_task_goal(turn.agent, uuid4(), uuid4(), "note") == rpc.GoalPauseOutcome(
+        rpc.GoalPauseResult.FAILED, None, code
+    )
+    assert turn.cache.get(turn.agent) is None
+    assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
+
+
+@pytest.mark.asyncio
+async def test_pause_task_goal_waits_out_a_busy_guest_but_not_an_unexpected_error(monkeypatch, tmp_path):
+    turn = _Turn(monkeypatch, tmp_path)
+    calls = answer_pause(monkeypatch, tmp_path, goal_control)
+
+    @asynccontextmanager
+    async def upgrading(_agent_id):
+        raise OpenClawUpdateInProgressError
+        yield
+
+    @asynccontextmanager
+    async def broken(_agent_id):
+        raise RuntimeError("exclusion broke")
+        yield
+
+    monkeypatch.setattr(rpc, "guest_write_section", upgrading)
+    assert await rpc.pause_task_goal(turn.agent, uuid4(), uuid4(), "note") == rpc.GoalPauseOutcome(
+        rpc.GoalPauseResult.FAILED, None, "guest_busy"
+    )
+    monkeypatch.setattr(rpc, "guest_write_section", broken)
+    with pytest.raises(RuntimeError, match="exclusion broke"):
+        await rpc.pause_task_goal(turn.agent, uuid4(), uuid4(), "note")
+    assert calls == []

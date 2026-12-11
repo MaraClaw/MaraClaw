@@ -8,6 +8,9 @@
   "license": "MIT",
   "author": "KennyDizi <chitrung09t2@gmail.com>",
   "type": "module",
+  "engines": {
+    "node": ">=26.15.0"
+  },
   "main": "gateway-rpc.mjs",
   "scripts": {
     "test": "node --test ../../tests/openclaw_gateway_rpc.test.mjs"

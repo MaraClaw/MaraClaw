@@ -10,6 +10,7 @@ import anyio
 import pytest
 
 import test_shared_gateway_postgres as shared_fixtures
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.chat_dao import chat_message_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.openclaw_reply_dao import RECEIPT_PAGE, openclaw_reply_dao
@@ -91,11 +92,17 @@ async def recovery_case(
 
 
 @pytest.mark.parametrize(
-    ("status", "media_only"), [("pending", False), ("delivered", False), ("completed", False), ("completed", True)]
+    ("status", "media_only"),
+    [
+        (GatewayMessageStatus.PENDING, False),
+        (GatewayMessageStatus.DELIVERED, False),
+        (GatewayMessageStatus.COMPLETED, False),
+        (GatewayMessageStatus.COMPLETED, True),
+    ],
 )
 async def test_background_terminal_is_persisted_once_without_settling_native(
     recovery_case: RecoveryCase,
-    status: str,
+    status: GatewayMessageStatus,
     media_only: bool,
 ) -> None:
     case, db = recovery_case, recovery_case.db
@@ -304,7 +311,7 @@ async def test_reclaimed_native_run_stays_native_and_its_model_ref_stays_redacte
     assert row == {
         "content": "",
         "result": None,
-        "status": "completed",
+        "status": GatewayMessageStatus.COMPLETED,
         "guest_model_ref": "provider/secret-model-v3",
         "reply_binding_id": binding_id,
     }

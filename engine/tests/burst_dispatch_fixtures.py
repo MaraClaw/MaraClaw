@@ -9,6 +9,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 import pytest
 from tests.personal_burst_fixtures import LinkedBurst, channel_db, linked, receipt_db, scalar
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.agent_dao import agent_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.personal_burst_dao import personal_burst_dao
@@ -93,7 +94,7 @@ async def legacy_row(lane: Lane, content: str, *, model_ref: str | None = None) 
                 "sender_user_id": lane.linked.f.db.user.id,
                 "conversation_id": str(session_id),
                 "content": content,
-                "status": "pending",
+                "status": GatewayMessageStatus.PENDING,
                 "selected_slot": "primary",
                 "guest_model_ref": model_ref,
                 "routing_reason": "web",

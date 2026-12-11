@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 import psycopg
 import pytest
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.db.errors import DbError
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
@@ -79,7 +80,7 @@ class World:
             UUID(session.messages[index]),
             agent.id,
             "submitted",
-            status="delivered",
+            status=GatewayMessageStatus.DELIVERED,
             conversation_id=str(uuid4()),
             delivered_at=datetime(2026, 11, 1, tzinfo=UTC),
             reply_binding_id=session.binding,
@@ -130,7 +131,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
 def assert_delivered_input_untouched(world: World, *rows: GatewayMessageRecord) -> None:
     world.release.assert_not_awaited()
     world.wake.assert_not_called()
-    assert [row.status for row in rows] == ["delivered"] * len(rows)
+    assert [row.status for row in rows] == [GatewayMessageStatus.DELIVERED] * len(rows)
 
 
 @pytest.mark.parametrize(

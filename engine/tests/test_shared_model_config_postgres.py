@@ -16,6 +16,7 @@ from tests.burst_dispatch_fixtures import (
     transcript,
 )
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.agent_dao import agent_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.db.session import connection_ctx
@@ -52,7 +53,7 @@ async def test_shared_fallback_selection_is_applied_even_with_nonshared_primary_
                 "content": "unrelated work",
                 "conversation_id": "nonshared-work",
                 "selected_slot": "primary",
-                "status": "pending",
+                "status": GatewayMessageStatus.PENDING,
             }
         )
     # When the Shared head is claimed.
@@ -78,7 +79,7 @@ async def test_shared_and_nonshared_claims_preserve_independent_models(lane: Lan
                 "content": "unrelated work",
                 "selected_slot": "primary",
                 "guest_model_ref": primary_ref,
-                "status": "pending",
+                "status": GatewayMessageStatus.PENDING,
             }
         )
     # When the Shared lane claims its own head.
@@ -92,7 +93,11 @@ async def test_shared_and_nonshared_claims_preserve_independent_models(lane: Lan
     assert (shared.guest_model_ref, shared.selected_slot) == (fallback_ref, "fallback")
     assert ordinary is not None
     assert ordinary.id == nonshared.id
-    assert (ordinary.guest_model_ref, ordinary.selected_slot, ordinary.status) == (primary_ref, "primary", "delivered")
+    assert (ordinary.guest_model_ref, ordinary.selected_slot, ordinary.status) == (
+        primary_ref,
+        "primary",
+        GatewayMessageStatus.DELIVERED,
+    )
     assert lane.guest.written == [fallback_ref, primary_ref]
 
 
@@ -153,7 +158,10 @@ async def test_model_unavailable_blocks_the_canonical_lane_without_a_retry_storm
             "SELECT id, status FROM gateway_messages WHERE agent_id = %(agent)s ORDER BY created_at",
             {"agent": lane.agent_id},
         )
-    assert [(row["id"], row["status"]) for row in statuses] == [(head, "pending"), (behind, "pending")]
+    assert [(row["id"], row["status"]) for row in statuses] == [
+        (head, GatewayMessageStatus.PENDING),
+        (behind, GatewayMessageStatus.PENDING),
+    ]
 
 
 async def test_a_head_pinned_to_an_unassigned_model_is_routed_like_a_fresh_turn(lane: Lane) -> None:
@@ -169,10 +177,10 @@ async def test_a_head_pinned_to_an_unassigned_model_is_routed_like_a_fresh_turn(
     # Then the head is delivered on the fresh route, the row and the guest configuration both carry it,
     assert claimed is not None
     assert claimed.id == head
-    selection = ("delivered", "fallback", fallback_ref, "primary_unavailable")
+    selection = (GatewayMessageStatus.DELIVERED, "fallback", fallback_ref, "primary_unavailable")
     assert (claimed.status, claimed.selected_slot, claimed.guest_model_ref, claimed.routing_reason) == selection
     stored = await gateway(lane, head)
     assert (stored.status, stored.selected_slot, stored.guest_model_ref, stored.routing_reason) == selection
     assert lane.guest.written == [fallback_ref]
     # and the turn behind it keeps waiting.
-    assert (await gateway(lane, behind)).status == "pending"
+    assert (await gateway(lane, behind)).status == GatewayMessageStatus.PENDING

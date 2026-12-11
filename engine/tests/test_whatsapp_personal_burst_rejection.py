@@ -13,6 +13,7 @@ from tests.personal_burst_fixtures import (
     use_limits,
 )
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.db.session import transaction
 from app.services.channels.personal_burst_outcome import PersonalRejected, PersonalReplayed
 
@@ -43,7 +44,7 @@ async def test_capacity_rejection_is_durable_uncharged_and_covered_by_one_static
     assert (result.personal.outcome, result.personal.notice_created) == ("capacity_rejected", True)
     # And the static source is a completed machine row with no conversation, sender or content.
     assert (notice["status"], notice["conversation_id"], notice["sender_user_id"], notice["sender_agent_id"]) == (
-        "completed",
+        GatewayMessageStatus.COMPLETED,
         None,
         None,
         None,

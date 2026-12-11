@@ -8,6 +8,7 @@ from tests.test_openclaw_gateway_rpc import _Turn, wire_terminal
 from tests.zalo_media_fixtures import channel_db, media_db, media_message, receipt_db
 
 from app.api.websocket import manager
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao import gateway_message_dao
 from app.dao.channel_event_media_dao import channel_event_media_dao
 from app.db.session import connection_ctx
@@ -114,7 +115,7 @@ async def test_normal_terminal_file_only_completion_is_durable_and_visible(media
         completed = await gateway_message_dao.get_for_agent(message.id, world.agent.id)
         assistant = await db.fetchone("SELECT content, attachments FROM chat_messages WHERE role='assistant'")
     assert completed is not None
-    assert completed.status == "completed"
+    assert completed.status == GatewayMessageStatus.COMPLETED
     assert assistant is not None
     if source in ("wrong_run", "wrong_session"):
         assert completed.result == "The agent completed the request without a text response."

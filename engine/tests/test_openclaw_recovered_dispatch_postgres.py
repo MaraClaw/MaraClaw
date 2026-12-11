@@ -13,6 +13,7 @@ import anyio
 import pytest
 
 import test_openclaw_delayed_replies_postgres as delayed_fixtures
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.chat_dao import chat_message_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.db.session import transaction
@@ -103,7 +104,7 @@ async def test_published_recovery_settles_delivered_head_without_replay_or_dupli
         receipts = await db.first.fetchval("SELECT count(*) FROM openclaw_reply_receipts")
         cursor = await db.first.fetchval("SELECT cursor FROM openclaw_reply_bindings")
     assert stored is not None
-    assert (stored.status, stored.result) == ("completed", "Finished")
+    assert (stored.status, stored.result) == (GatewayMessageStatus.COMPLETED, "Finished")
     assert stored.delivered_at == case.native.delivered_at
     assert stored.completed_at is not None
     assert [row.id for row in pending] == [fixture.successor.id]
@@ -142,7 +143,7 @@ async def test_native_waits_for_independent_recovery_to_finish_persistence_and_p
     async with transaction(db.first):
         stored = await gateway_message_dao.get_for_agent(case.native.id, db.agent.id)
         assert stored is not None
-        assert stored.status == "delivered"
+        assert stored.status == GatewayMessageStatus.DELIVERED
     monkeypatch.setattr(delayed, "_publish", publish)
     if waiting == "media":
         (case.root / "media/result.jpg").write_bytes(b"ready")
@@ -153,7 +154,7 @@ async def test_native_waits_for_independent_recovery_to_finish_persistence_and_p
     async with transaction(db.first):
         stored = await gateway_message_dao.get_for_agent(case.native.id, db.agent.id)
         assert stored is not None
-        assert (stored.status, stored.result) == ("completed", "Finished")
+        assert (stored.status, stored.result) == (GatewayMessageStatus.COMPLETED, "Finished")
         assert await db.first.fetchval("SELECT count(*) FROM chat_messages") == 1
 
 
@@ -168,7 +169,7 @@ async def test_two_recovery_scans_adopt_only_one_report(recovered_dispatch: Reco
     async with transaction(db.first):
         stored = await gateway_message_dao.get_for_agent(case.native.id, db.agent.id)
         assert stored is not None
-        assert (stored.status, stored.result) == ("completed", "Finished")
+        assert (stored.status, stored.result) == (GatewayMessageStatus.COMPLETED, "Finished")
         assert await db.first.fetchval("SELECT count(*) FROM chat_messages") == 1
         assert await db.first.fetchval("SELECT count(*) FROM openclaw_reply_receipts") == 1
     assert len(case.events) == 1
@@ -228,7 +229,7 @@ async def test_recovery_completion_dao_fences_exact_captured_claim(recovered_dis
 
         stored = await gateway_message_dao.get_for_agent(case.native.id, db.agent.id)
         assert stored is not None
-        assert stored.status == "delivered"
+        assert stored.status == GatewayMessageStatus.DELIVERED
         assert stored.result is None
         assert case.native.delivered_at is not None
         assert stored.delivered_at == case.native.delivered_at + timedelta(seconds=1)
