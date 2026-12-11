@@ -6,10 +6,12 @@ from typing import Final
 from app.core.logging import logger
 from app.services.storage_runtime.channel_files import delete_matching_guest_files
 
-# OpenClaw 2026.12.6 and 2026.12.7 copy each database they have to converge (2026.12.6 also openclaw.json) to
+# OpenClaw 2026.12.6, 2026.12.7 and 2026.12.8 copy each database they have to converge (2026.12.6 also openclaw.json) to
 # `<path>.pre-<build id>.convergence` on a start that converges it: a build's first start on a state, and for 2026.12.6
 # also a restart on a state it wrote itself. The copies are the restore preimage of that startup attempt only, and they
 # still hold everything their database held, auth profiles included.
+# 2026.12.7 and 2026.12.8 copy `openclaw.json` too, but only when a startup config migration is planned (read from
+# their packages, not run), so the `openclaw.json` pattern below stays.
 CONVERGENCE_COPIES: Final = (
     "openclaw.json.pre-*.convergence",
     "state/openclaw.sqlite.pre-*.convergence",

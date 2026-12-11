@@ -16,7 +16,9 @@ refuses:
     and the doctor of a login import write it, a gateway boot does not (lab 2026-12-10). The gateway reads it itself and
     exits 1 when its own version is older (``Refusing to run gateway state preparation because this OpenClaw binary (X)
     is older than the config last written by OpenClaw Y.``). 2026.12.7 adds no schema step and leaves the database
-    stamp of a state 2026.12.6 created alone, so this one is the only stamp that tells those two images apart.
+    stamp of a state 2026.12.6 created alone, so this one is the only stamp that tells those two images apart. 2026.12.8
+    adds none either: it left the stamp of a state 2026.12.7 created alone, and a state it creates carries 2026.12.8
+    (lab 2026-12-11).
 * The exact schema. ``PRAGMA user_version`` of each database the agent has (`schema_versions`) must not be above the
   schema the image itself runs, which `openclaw_update_preflight.schema_targets` reads from the image. It is the floor
   that works when the stamp does not.

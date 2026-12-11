@@ -39,7 +39,7 @@ unresumable state fail rather than replacing a guest. A guest in Docker state `r
 way back, so it fails as `readiness_failed` and the start retries on its schedule; paused, dead and other states
 park the start (`configuration_failed`, `next_retry_at` null) until an operator acts.
 If none exists, the engine prepares and creates one, then checks readiness.
-A guest that passes readiness also has the `*.convergence` copies OpenClaw 2026.12.6 and 2026.12.7 left in its state directory removed before `running` is published ([why that is safe](openclaw-updates.md#one-way-schema-floor)).
+A guest that passes readiness also has the `*.convergence` copies OpenClaw 2026.12.6, 2026.12.7 and 2026.12.8 left in its state directory removed before `running` is published ([why that is safe](openclaw-updates.md#one-way-schema-floor)).
 `POST /api/agents/{agent_id}/start` waits for none of this. It answers **202** with the `AgentOut` as it was before
 the start (status unchanged, for example `stopped`) once the start operation is committed or joined, and the start
 then runs as a tracked route background task in the same process
@@ -262,7 +262,7 @@ is handled by the form of its reference, the same rule
 
 | Missing reference | Outcome |
 |---|---|
-| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.12.7`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
+| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.12.8`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
 | Namespaced/registry or digest-pinned reference | Pulled once, bounded by `OPENCLAW_GUEST_IMAGE_PULL_TIMEOUT_SECONDS`. A failed or timed-out pull fails the start with `runtime_failed` |
 
 A refusal is logged as a warning with the image reference and its cause. A Docker
