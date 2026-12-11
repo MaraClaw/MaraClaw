@@ -998,7 +998,7 @@ class WebSocketChatHandler:
             await self._send_error(
                 {
                     "type": ChatEventType.ERROR,
-                    "content": "The /goal command could not be completed. Please send it again.",
+                    "content": "The /goal command could not be completed and may already have started. Send /goal status to check before trying again.",
                 }
             )
             return
