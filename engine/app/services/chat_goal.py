@@ -332,11 +332,11 @@ async def _pause_goal(task: TaskRecord) -> str:
     before = await task_log_dao.latest_for_task(task.id)
     await stop_task_goal(task, PAUSE_NOTE)
     after = await task_log_dao.latest_for_task(task.id)
+    # A goal the supervisor settled during the stop wrote its own log row; only a release that took the task is a pause.
+    if not await _return_to_pending(task):
+        return ENDED_FIRST.format(title=title)
     stop_failed = after is not None and (before is None or after.id != before.id)
-    returned = await _return_to_pending(task)
-    if stop_failed:
-        return COULD_NOT_STOP.format(title=title)
-    return PAUSED.format(title=title) if returned else ENDED_FIRST.format(title=title)
+    return COULD_NOT_STOP.format(title=title) if stop_failed else PAUSED.format(title=title)
 
 
 async def _return_to_pending(task: TaskRecord) -> bool:

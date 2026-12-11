@@ -333,6 +333,29 @@ async def test_pause_reports_a_goal_whose_stop_left_a_failure_row_and_one_that_e
     ]
 
 
+async def test_pause_reports_a_goal_the_supervisor_settled_during_the_stop_as_ended_first(
+    monkeypatch: pytest.MonkeyPatch, fakes: Fakes
+) -> None:
+    _capture_posts(monkeypatch, fakes)
+    settled = _claimed_goal("Done meanwhile")
+    fakes.goals = [settled]
+
+    async def stop(task: TaskRecord, note: str, *, log_failure: bool = True) -> None:
+        # The supervisor settles the goal while the stop runs, and its settle writes a log row of its own.
+        fakes.latest[task.id] = TaskLogRecord(id=uuid4(), task_id=task.id, content="Goal complete")
+
+    async def release(claim: TaskClaim, *, log: str) -> bool:
+        return False
+
+    monkeypatch.setattr(chat_goal, "stop_task_goal", stop)
+    monkeypatch.setattr(chat_goal.task_dao, "release", release)
+
+    _ = await run_goal_command(_command(GoalCommandKind.PAUSE), ORIGIN)
+    await fakes.run_scheduled()
+
+    assert fakes.posted == [("web:message-1:pause", chat_goal.ENDED_FIRST.format(title="Done meanwhile"))]
+
+
 async def test_the_pause_body_never_raises_and_never_posts_exception_text(
     monkeypatch: pytest.MonkeyPatch, fakes: Fakes
 ) -> None:
