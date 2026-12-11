@@ -407,11 +407,19 @@ def lock_transaction(monkeypatch):
     return state
 
 
-async def accept_into(state, submission: ChatSubmission, *, title: str):
+async def accept_into(
+    state, submission: ChatSubmission, *, title: str, source_channel: str = "web", is_group: bool = False
+):
     user = UserRecord(id=uuid4())
     agent = AgentRecord(id=uuid4(), name="Agent", creator_id=uuid4())
     state.session = ChatSessionRecord(
-        id=uuid4(), agent_id=agent.id, user_id=user.id, source_channel="web", is_primary=True, title=title
+        id=uuid4(),
+        agent_id=agent.id,
+        user_id=user.id,
+        source_channel=source_channel,
+        is_primary=source_channel == "web" and not is_group,
+        is_group=is_group,
+        title=title,
     )
     return await chat_submissions.accept_submission(submission, user=user, agent=agent, session_id=state.session.id)
 
@@ -550,4 +558,62 @@ async def test_a_replayed_command_carries_its_command_and_checks_nothing(lock_tr
 
     assert accepted.replayed
     assert accepted.command == GoalCommand(GoalCommandKind.PAUSE)
+    goal_spies.prepare.assert_not_awaited()
+
+
+NON_WEB_SESSIONS = [
+    pytest.param("slack", True, id="slack-group"),
+    pytest.param("agent", False, id="agent"),
+    pytest.param("whatsapp", True, id="whatsapp-group"),
+]
+
+
+@pytest.mark.parametrize(("source_channel", "is_group"), NON_WEB_SESSIONS)
+async def test_a_goal_typed_into_a_provider_or_agent_session_stays_a_plain_turn(
+    lock_transaction, goal_spies, source_channel, is_group
+):
+    submission = ChatSubmission(client_submission_id=uuid4(), content="/goal Do it")
+
+    accepted = await accept_into(
+        lock_transaction, submission, title="Session 7", source_channel=source_channel, is_group=is_group
+    )
+
+    assert accepted.command is None
+    for spy in (goal_spies.prepare, goal_spies.quota, goal_spies.workspace, goal_spies.daily, goal_spies.enqueue):
+        spy.assert_awaited_once()
+
+
+async def test_a_goal_typed_into_a_web_group_session_is_still_a_command(lock_transaction, goal_spies):
+    submission = ChatSubmission(client_submission_id=uuid4(), content="/goal Do it")
+
+    accepted = await accept_into(lock_transaction, submission, title="Session 7", source_channel="web", is_group=True)
+
+    assert accepted.command == GoalCommand(GoalCommandKind.START, "Do it")
+    goal_spies.prepare.assert_awaited_once()
+    for spy in (goal_spies.quota, goal_spies.workspace, goal_spies.daily, goal_spies.enqueue):
+        spy.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("source_channel", "is_group"), NON_WEB_SESSIONS)
+async def test_a_replayed_goal_of_a_provider_or_agent_session_carries_no_command(
+    lock_transaction, goal_spies, monkeypatch, source_channel, is_group
+):
+    submission = ChatSubmission(client_submission_id=uuid4(), content="/goal pause")
+    stored = ChatMessageRecord(
+        id=uuid4(),
+        user_id=uuid4(),
+        agent_id=uuid4(),
+        role="user",
+        content="/goal pause",
+        client_submission_id=submission.client_submission_id,
+        submission_fingerprint=submission.fingerprint(),
+    )
+    monkeypatch.setattr(chat_submissions.chat_message_dao, "find_submission", AsyncMock(return_value=stored))
+
+    accepted = await accept_into(
+        lock_transaction, submission, title="Session 7", source_channel=source_channel, is_group=is_group
+    )
+
+    assert accepted.replayed
+    assert accepted.command is None
     goal_spies.prepare.assert_not_awaited()

@@ -13,7 +13,7 @@ from app.core.acl_locks import lock_tenants
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
 from app.db.session import connection_ctx
 from app.records.agent import AgentRecord
-from app.records.chat import ChatMessageRecord
+from app.records.chat import ChatMessageRecord, ChatSessionRecord
 from app.records.chat_attachment import ChatAttachment
 from app.records.user import UserRecord
 from app.schemas.chat_wire import ChatRejectionReason
@@ -26,6 +26,7 @@ from app.services.quota_guard import charge_conversation_quota, check_agent_expi
 from app.services.shared_chat import (
     SessionNotWritableError,
     is_canonical,
+    is_web_session,
     read_only_refusal,
     require_writable_session,
 )
@@ -96,17 +97,23 @@ class AcceptedSubmission:
     command: GoalCommand | None = None
 
 
-def _goal_command(message: ChatMessageRecord) -> GoalCommand | None:
-    """The `/goal` command a stored web message holds; a message with attachments or an inline image is a plain turn."""
-    if bool(message.attachments) or "[image_data:" in message.content:
+def _goal_command(message: ChatMessageRecord, session: ChatSessionRecord) -> GoalCommand | None:
+    """The `/goal` command a stored message of a web session holds.
+
+    A message in a provider or agent session, or with attachments or an inline image, is a plain turn: an ack could
+    not reach the web socket.
+    """
+    if not is_web_session(session) or bool(message.attachments) or "[image_data:" in message.content:
         return None
     return parse_goal_command(message.content)
 
 
-def _replay(existing: ChatMessageRecord, candidate: ChatMessageRecord, *, canonical: bool) -> AcceptedSubmission:
+def _replay(
+    existing: ChatMessageRecord, candidate: ChatMessageRecord, session: ChatSessionRecord, *, canonical: bool
+) -> AcceptedSubmission:
     if existing.submission_fingerprint != candidate.submission_fingerprint:
         raise SubmissionConflictError
-    return AcceptedSubmission(existing, replayed=True, canonical=canonical, command=_goal_command(existing))
+    return AcceptedSubmission(existing, replayed=True, canonical=canonical, command=_goal_command(existing, session))
 
 
 async def accept_submission(
@@ -148,13 +155,13 @@ async def accept_submission(
             canonical = is_canonical(session)
             existing = await chat_message_dao.find_submission(candidate)
             if existing is not None:
-                return _replay(existing, candidate, canonical=canonical)
+                return _replay(existing, candidate, session, canonical=canonical)
 
             require_writable_session(session, user.id)
             if not attachments_available:
                 raise InvalidChatAttachmentsError
             await check_agent_expired(agent.id, mark=False)
-            command = _goal_command(candidate)
+            command = _goal_command(candidate, session)
             turn = None
             if command is None or command.kind is GoalCommandKind.START:
                 # A start is only checked here, so a missing company model or an update window refuses it for the same
@@ -172,7 +179,7 @@ async def accept_submission(
                 existing = await chat_message_dao.find_submission(candidate)
                 if existing is None:
                     raise SubmissionConflictError
-                return _replay(existing, candidate, canonical=canonical)
+                return _replay(existing, candidate, session, canonical=canonical)
             if command is None:
                 await charge_conversation_quota(user)
                 await ensure_workspace_within_quota(agent)

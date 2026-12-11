@@ -263,6 +263,26 @@ async def test_text_that_is_no_command_stays_a_normal_turn(
     assert await chat.rows(seat, "assistant") == []
 
 
+async def test_a_goal_typed_into_an_agent_session_is_a_plain_turn_with_no_task_and_no_ack(
+    world: World, chat: Chat
+) -> None:
+    seat = world.pro
+    await world.db.execute("UPDATE chat_sessions SET source_channel = 'agent' WHERE id = %(id)s", {"id": seat.web.id})
+
+    said = await chat.say(seat, "/goal Do it")
+
+    assert said.shapes() == [("turn_accepted", None), ("status", None)]
+    assert said.frames[1]["content"] == "thinking"
+    rows = await world.db.fetchall(
+        "SELECT sender_user_id, content FROM gateway_messages WHERE agent_id = %(agent)s", {"agent": seat.agent.id}
+    )
+    assert [(row["sender_user_id"], row["content"]) for row in rows] == [(seat.user.id, "/goal Do it")]
+    assert await chat.tasks(seat) == 0
+    assert await chat.charged(seat) == 1
+    assert await chat.rows(seat, "assistant") == []
+    assert world.runs.executed == []
+
+
 @pytest.mark.parametrize(
     ("text", "reply"),
     [

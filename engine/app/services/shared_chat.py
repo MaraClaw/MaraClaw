@@ -6,6 +6,12 @@ from fastapi import HTTPException
 from app.dao import agent_dao
 from app.dao.chat_dao import chat_session_dao
 from app.records.chat import ChatSessionRecord
+from app.services.channels.types import normalize_channel_type
+
+
+def is_web_session(session: ChatSessionRecord) -> bool:
+    """A chat whose replies reach the web socket."""
+    return normalize_channel_type(session.source_channel) in (None, "web")
 
 
 def is_canonical(session: ChatSessionRecord) -> bool:
