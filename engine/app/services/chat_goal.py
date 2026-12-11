@@ -19,6 +19,7 @@ from app.core.domain.tasks import TaskStatus, TaskType
 from app.core.logging import logger
 from app.dao.agent_dao import agent_dao
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
+from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.participant_dao import participant_dao
 from app.dao.task_dao import task_dao, task_log_dao
 from app.dao.user_dao import user_dao
@@ -29,9 +30,9 @@ from app.records.task import TaskClaim, TaskRecord
 from app.records.user import UserRecord
 from app.schemas.chat_wire import ChatEventType
 from app.services.channels.personal_burst_gateway import create_chat_reply_source
-from app.services.channels.types import normalize_channel_type
 from app.services.chat_goal_command import GoalCommand, GoalCommandKind
 from app.services.response_identity import response_guard
+from app.services.shared_chat import is_web_session
 from app.services.task_executor import OBJECTIVE_MAX_CHARS, execute_task
 from app.services.task_goal_supervisor import NOTE_MAX_CHARS, stop_task_goal
 from app.services.task_lease import GoalEnd, claim_task, lease_seconds, task_goal_limit
@@ -123,6 +124,21 @@ async def run_goal_command(command: GoalCommand, origin: GoalOrigin) -> str:
             assert_never(command.kind)
 
 
+def reply_message_id(key: str) -> UUID:
+    """The id every reply posted under ``key`` carries: the assistant message of a web chat, the gateway row of a provider chat."""
+    return uuid5(_REPLY_NAMESPACE, key)
+
+
+async def posted_reply(session: ChatSessionRecord, key: str) -> str | None:
+    """The text ``post_reply`` already posted into ``session`` under ``key``, or ``None`` when nothing was."""
+    reply_id = reply_message_id(key)
+    if is_web_session(session):
+        message = await chat_message_dao.get(reply_id)
+        return message.content if message is not None else None
+    gateway = await gateway_message_dao.get(reply_id)
+    return gateway.result if gateway is not None else None
+
+
 async def post_reply(session: ChatSessionRecord, agent: AgentRecord, user: UserRecord, text: str, key: str) -> UUID:
     """Post ``text`` from the agent into the chat session, once per ``key``, and return the id of what was posted.
 
@@ -131,8 +147,8 @@ async def post_reply(session: ChatSessionRecord, agent: AgentRecord, user: UserR
     under that id plus a report intent pinned to the session, which the report relay delivers. A second call with the
     same key creates nothing new on either path. A session that is no usable provider chat raises ``ValueError``.
     """
-    reply_id = uuid5(_REPLY_NAMESPACE, key)
-    if normalize_channel_type(session.source_channel) in (None, "", "web"):
+    reply_id = reply_message_id(key)
+    if is_web_session(session):
         participant = await participant_dao.get_by_type_ref("agent", agent.id)
         async with connection_ctx():
             posted = await chat_message_dao.create_assistant_once(

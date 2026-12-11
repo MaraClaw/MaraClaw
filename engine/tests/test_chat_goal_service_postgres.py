@@ -30,7 +30,7 @@ from app.records.task import TaskClaim, TaskRecord
 from app.records.user import UserRecord
 from app.scripts import bootstrap_db
 from app.services import chat_goal
-from app.services.chat_goal import GoalOrigin, post_reply, run_goal_command
+from app.services.chat_goal import GoalOrigin, post_reply, posted_reply, reply_message_id, run_goal_command
 from app.services.chat_goal_command import GoalCommand, GoalCommandKind
 from app.services.task_executor import OBJECTIVE_MAX_CHARS
 
@@ -432,6 +432,21 @@ async def test_a_provider_reply_is_one_completed_conversation_less_gateway_row_a
     assert world.runs.wakes >= 1
     assert await assistant_rows(world, seat.im) == []
     assert world.runs.done == []
+
+
+async def test_a_posted_reply_is_read_back_from_the_row_of_its_own_path_and_nowhere_else(world: World) -> None:
+    seat = world.pro
+    assert await posted_reply(seat.web, "web:m1:ack") is None
+    assert await posted_reply(seat.im, "im:digest") is None
+
+    web = await post_reply(seat.web, seat.agent, seat.user, "Hello web", "web:m1:ack")
+    provider = await post_reply(seat.im, seat.agent, seat.user, "Hello provider", "im:digest")
+
+    assert (web, provider) == (reply_message_id("web:m1:ack"), reply_message_id("im:digest"))
+    assert await posted_reply(seat.web, "web:m1:ack") == "Hello web"
+    assert await posted_reply(seat.im, "im:digest") == "Hello provider"
+    assert await posted_reply(seat.web, "im:digest") is None
+    assert await posted_reply(seat.im, "web:m1:ack") is None
 
 
 async def test_a_provider_reply_to_a_session_that_is_no_provider_chat_raises_and_leaves_no_gateway_row(

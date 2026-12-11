@@ -3,6 +3,7 @@
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import httpx
@@ -325,6 +326,8 @@ async def test_failing_handler_never_fails_the_webhook_and_a_redelivery_repairs_
 ) -> None:
     real = submissions.post_reply
     attempts: list[None] = []
+    handler = AsyncMock(wraps=submissions.run_goal_command)
+    monkeypatch.setattr(submissions, "run_goal_command", handler)
 
     async def flaky(session: ChatSessionRecord, agent: AgentRecord, user: UserRecord, text: str, key: str) -> UUID:
         attempts.append(None)
@@ -342,6 +345,21 @@ async def test_failing_handler_never_fails_the_webhook_and_a_redelivery_repairs_
     assert await _tally(world) == {**_NOTHING, "tasks": 1}
 
     assert (await telegram_chat.say(1, _COMMAND)).status_code == 200
+    assert await _tally(world) == _ACKNOWLEDGED
+    assert handler.await_count == 2
+    await _delivered_once(world)
+
+
+async def test_redelivery_of_a_command_whose_ack_was_posted_never_runs_the_handler_again(
+    world: World, telegram_chat: TelegramChat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handler = AsyncMock(wraps=submissions.run_goal_command)
+    monkeypatch.setattr(submissions, "run_goal_command", handler)
+
+    for _ in range(2):
+        assert (await telegram_chat.say(1, _COMMAND)).status_code == 200
+
+    handler.assert_awaited_once()
     assert await _tally(world) == _ACKNOWLEDGED
     await _delivered_once(world)
 

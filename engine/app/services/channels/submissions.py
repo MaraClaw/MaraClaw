@@ -47,7 +47,7 @@ from app.services.channels.personal_burst_original import PERSONAL_REPLY_TITLE, 
 from app.services.channels.personal_burst_outcome import PersonalAdmission, PersonalReplayed
 from app.services.channels.stream_source import STREAM_MODES, StreamSource, check_stream_source, connection_mode
 from app.services.channels.types import normalize_channel_type
-from app.services.chat_goal import GoalOrigin, post_reply, run_goal_command
+from app.services.chat_goal import GoalOrigin, post_reply, posted_reply, run_goal_command
 from app.services.chat_goal_command import parse_goal_command
 from app.services.openclaw_model_selection import prepare_shared_openclaw_message
 from app.services.openclaw_routing import enqueue_prepared_openclaw_message
@@ -395,9 +395,12 @@ async def _run_goal(run: _GoalRun) -> None:
     """Run a consumed command and answer it in the provider chat, outside any transaction.
 
     Both steps are keyed on the native event, so a provider redelivery repairs a crash after the commit without a second
-    task or acknowledgement. A failure is logged by type only and never fails the webhook.
+    task or acknowledgement. A redelivery whose acknowledgement was already posted runs nothing: the command would act
+    on whatever goals the chat has now. A failure is logged by type only and never fails the webhook.
     """
     try:
+        if run.replayed and await posted_reply(run.reply, run.origin.key) is not None:
+            return
         text = await run_goal_command(run.command, run.origin)
         _ = await post_reply(run.reply, run.origin.agent, run.origin.user, text, run.origin.key)
     except Exception as error:

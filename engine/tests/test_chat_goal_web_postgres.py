@@ -205,6 +205,45 @@ async def test_a_resent_start_re_emits_its_ack_and_creates_nothing_new(world: Wo
     assert await chat.charged(seat) == 0
 
 
+async def test_a_resent_command_whose_ack_was_posted_never_runs_the_handler_again(
+    world: World, chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seat = world.pro
+    handler = AsyncMock(wraps=chat_goal.run_goal_command)
+    monkeypatch.setattr(chat_goal_web, "run_goal_command", handler)
+    first = await chat.say(seat, "/goal Do the thing")
+
+    replay = await chat.say(seat, "/goal Do the thing", submission_id=first.submission_id)
+
+    handler.assert_awaited_once()
+    assert replay.shapes() == [("turn_accepted", None), ("done", "assistant")]
+    assert replay.ack() == first.ack()
+    assert await chat.tasks(seat) == 1
+    assert len(world.runs.executed) == 1
+
+
+async def test_a_resent_pause_pauses_nothing_started_since_and_re_sends_its_ack(world: World, chat: Chat) -> None:
+    seat = world.pro
+    _ = await chat.say(seat, "/goal Do A")
+    pause = await chat.say(seat, "/goal pause")
+    await world.runs.run("pause chat goals")
+    started = await chat.say(seat, "/goal Do B")
+    goal_b = await task_row(world, f"web:{started.message_id()}")
+    assert goal_b["status"] == "doing"
+    stopped = list(world.runs.stopped)
+    assert len(stopped) == 1
+
+    replay = await chat.say(seat, "/goal pause", submission_id=pause.submission_id)
+    await world.runs.run("pause chat goals")
+
+    assert replay.shapes() == [("turn_accepted", None), ("done", "assistant")]
+    assert replay.ack() == pause.ack()
+    assert replay.ack()["content"] == chat_goal.PAUSING.format(count=1)
+    goal_b = await task_row(world, f"web:{started.message_id()}")
+    assert (goal_b["status"], goal_b["claim_token"] is not None) == ("doing", True)
+    assert world.runs.stopped == stopped
+
+
 async def test_status_and_pause_answer_from_the_database_and_return_the_goal_to_pending(
     world: World, chat: Chat
 ) -> None:
@@ -336,8 +375,12 @@ async def test_a_command_that_fails_after_the_commit_tells_the_client_and_stays_
     assert "private failure" not in json.dumps(failed.frames)
     assert await chat.rows(seat, "assistant") == []
 
+    rerun = AsyncMock(wraps=chat_goal.run_goal_command)
+    monkeypatch.setattr(chat_goal_web, "run_goal_command", rerun)
+
     resent = await chat.say(seat, "/goal Do it", submission_id=failed.submission_id)
 
+    rerun.assert_awaited_once()
     assert resent.shapes() == [("turn_accepted", None), ("done", "assistant")]
     assert resent.ack()["content"] == chat_goal.STARTED.format(title="Do it")
     assert len(await chat.rows(seat, "user")) == 1
