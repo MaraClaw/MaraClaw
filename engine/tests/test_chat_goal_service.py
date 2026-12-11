@@ -300,7 +300,9 @@ async def test_pause_answers_at_once_then_stops_each_goal_returns_it_to_pending_
         (TaskClaim(first.id, first.claim_token or uuid4()), chat_goal.PAUSED_LOG),
         (TaskClaim(second.id, second.claim_token or uuid4()), chat_goal.PAUSED_LOG),
     ]
-    assert fakes.posted == [("web:message-1:pause", "Paused: First\nPaused: Second")]
+    assert fakes.posted == [
+        ("web:message-1:pause", "\n".join(chat_goal.PAUSED.format(title=title) for title in ("First", "Second")))
+    ]
 
 
 async def test_pause_reports_a_goal_whose_stop_left_a_failure_row_and_one_that_ended_first(

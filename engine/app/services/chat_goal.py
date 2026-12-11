@@ -39,7 +39,7 @@ from app.services.task_lease import GoalEnd, claim_task, lease_seconds, task_goa
 
 USAGE: Final = (
     "Usage: /goal <what you want done>, for example: /goal Summarise this week's support tickets.\n"
-    "/goal status lists your running goals and /goal pause stops them."
+    "/goal status lists your running goals and /goal pause pauses them."
 )
 TOO_LONG: Final = (
     "That objective is {length:,} characters long and a goal takes at most {limit:,}. Shorten it and send it again."
@@ -58,10 +58,10 @@ STATUS_LINE: Final = "{number}. {title} - running for {elapsed}. Latest: {latest
 STATUS_NO_UPDATE: Final = "no update yet"
 NOTHING_RUNNING: Final = "You have no goals running on this agent. Start one with /goal <what you want done>."
 PAUSING: Final = (
-    "Pausing your running goals ({count}). I'll post here once they have stopped. "
+    "Pausing your running goals ({count}). I'll post here once they are paused. "
     "A paused task goes back to pending; run it again from the Tasks page as a fresh run."
 )
-PAUSED: Final = "Paused: {title}"
+PAUSED: Final = "Paused: {title}. No further step will start; a step that was already running may still finish."
 COULD_NOT_STOP: Final = (
     "Could not stop: {title}. It may keep running in the agent's guest until it ends; its task is back to pending."
 )
