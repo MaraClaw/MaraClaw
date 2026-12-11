@@ -21,14 +21,16 @@ class GoalCommand:
 # alternatives that overlap (`\s+`, `@\S+`) backtracks exponentially on a long run of mentions or blanks.
 _LEADING = re.compile(r"\s+|<at>[^<>]*</at>|<@!?[A-Za-z0-9]+>|@\S+")
 _COMMAND = re.compile(r"/goal(?:@[^\s@]+)?(?:\s+(?P<rest>.*))?", re.IGNORECASE | re.DOTALL)
-_START_WORDS = frozenset({"start", "set", "create"})
+_START_WORDS = frozenset({"start"})
 
 
 def parse_goal_command(text: str) -> GoalCommand | None:
     """Read `/goal` from the start of a message, after blanks and provider mentions of the bot.
 
-    `/goal` and `/goal status` show status; `/goal pause` pauses; `/goal start|set|create <objective>` and
-    `/goal <objective>` start a goal. A status or pause word followed by more text is part of the objective.
+    `/goal` and `/goal status` show status; `/goal pause` pauses; `/goal start <objective>` and `/goal <objective>`
+    start a goal. A status or pause word followed by more text is part of the objective, and so is any first word
+    other than `start` (`/goal Create a report` starts "Create a report"); an objective that itself begins with
+    `start` needs `/goal start start ...`.
     """
     position = 0
     while token := _LEADING.match(text, position):
