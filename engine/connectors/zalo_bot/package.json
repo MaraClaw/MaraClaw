@@ -14,7 +14,7 @@
   },
   "devDependencies": {
     "@tsconfig/node26": "26.0.2",
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "oxlint": "1.97.0",
     "oxlint-tsgolint": "7.0.2009",
     "typescript": "npm:@typescript/typescript6@6.0.2"
