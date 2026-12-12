@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { addTransactionCapability, Curve, generateSignalPubKey, initAuthCreds, proto } from 'baileys';
+import { addTransactionCapability, Curve, generateSignalPubKey, getMessageSecretKeyId, initAuthCreds, MessageSecretStore, proto } from 'baileys';
 import { makeLibSignalRepository } from 'baileys/lib/Signal/libsignal.js';
 import pino from 'pino';
 import { z } from 'zod';
@@ -151,6 +151,26 @@ test('reads SDK protobuf app-state key bytes after an acknowledged parent-store 
     assert.deepEqual(restored['paired']?.fingerprint?.deviceIndexes, [1, 2]);
     assert.equal(restored['paired']?.timestamp?.toString(), '123');
   } finally { auth.close(); store.peer.close(); }
+});
+
+test('keeps SDK message secrets with their send and expiry times through the parent store', async () => {
+  const store = new ParentStore();
+  const auth = new ParentAuth(store.peer, null, () => assert.fail('store failed'));
+  const meId = '10000000001@s.whatsapp.net';
+  const key = { remoteJid: '10000000002@s.whatsapp.net', fromMe: false, id: 'SYNTHETICSECRET1' };
+  const messageSecret = Buffer.alloc(32, 7);
+  const timestampS = Math.floor(Date.now() / 1000);
+  const writer = new MessageSecretStore(auth.state.keys, () => meId);
+  const reader = new MessageSecretStore(auth.state.keys, () => meId);
+  try {
+    writer.remember(key, { conversation: 'synthetic', messageContextInfo: { messageSecret } }, timestampS, 86400);
+    await writer.flush();
+    const id = getMessageSecretKeyId(key, meId) ?? assert.fail('message secret id');
+    assert.deepEqual(await auth.state.keys.get('message-secret', [id]),
+      { [id]: { secret: messageSecret, timestampS, expiresAtS: timestampS + 86400 } });
+    assert.deepEqual(await reader.get(key), { messageSecret, timestampS });
+    assert.throws(() => parseKey('message-secret', { secret: 'not-bytes' }), z.ZodError);
+  } finally { writer.close(); reader.close(); auth.close(); store.peer.close(); }
 });
 
 test('keeps nullable protobuf fields and unknown credential fields while rejecting malformed byte strings', () => {
