@@ -108,6 +108,12 @@ GUESTS = [
         app_version="2026.12.6",
         expected_state_version=(2026, 12, 6),
     ),
+    Guest(
+        fixture=FIXTURES / "openclaw_2026_12_10_schema.sql",
+        state_schema_version=42,
+        app_version="2026.12.10",
+        expected_state_version=(2026, 12, 10),
+    ),
 ]
 
 
