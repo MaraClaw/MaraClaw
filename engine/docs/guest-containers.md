@@ -177,7 +177,26 @@ two staged logins took about 234 seconds on both 2026.12.6 and 2026.12.7, agains
 seconds on a fresh state with the default network and 14 to 28 seconds with no network and
 no logins (lab, 2026-12-10; the import with a network, and a default network without
 outbound access, were not measured), so a worker whose doctor cannot reach the provider
-endpoints may need a deadline above that. A start whose
+endpoints may need a deadline above that. On 2026-12-11 the same doctor on a fresh state
+with no logins and no model row (the engine then writes the default model
+`openai/gpt-6.2-sol`) took 153 to 183 seconds with the default network and 229 to 232
+seconds with no network, on both 2026.12.7 and 2026.12.8, and 169 (2026.12.7) and 174
+(2026.12.8) seconds with the default network when the config also held an `OPENAI_API_KEY`.
+Its output reported `Installed missing configured plugin "codex" from
+@openclaw/codex@<version>` with a network and, with none, `Failed to install missing
+configured plugin "codex"` after an `EAI_AGAIN` error from `registry.npmjs.org`; every one
+of those runs exited 0 and exceeded the 120 second default. On a fresh state whose config
+named a `custom` model the doctor took 17 (2026.12.7) and 19 (2026.12.8) seconds with the
+default network and 15 seconds with no network (2026.12.8), and installed no plugin (lab,
+2026-12-11, Docker Desktop on macOS, one to four runs per image and network, one container
+at a time, the engine's memory and CPU limits; the host's load average was 3.5 to 7.2 with a
+second lab on the same Docker daemon during the first eight no-model runs and 2.65 to 5.57
+with nothing else running on the daemon during the rest; the key in the config was written
+by hand, the lab did not isolate which difference between the two states or which part of
+the doctor accounts for the extra time, and a state with a ChatGPT-subscription login was
+not measured), so a guest whose config names `openai/gpt-6.2-sol` with no provider entry
+(what the engine writes with no model row) may need `OPENCLAW_DOCKER_CLI_TIMEOUT_SECONDS`
+above the default. A start whose
 operation was stopped before the doctor ran, or while it ran, removes the files again, puts
 back what it removed from the store and never starts the guest. A start that is cancelled
 while the stale profiles are being removed or while the doctor runs does the same before the

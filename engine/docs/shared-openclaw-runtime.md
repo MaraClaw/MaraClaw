@@ -459,6 +459,23 @@ recomputed on reload) and a second 617 ms stall profile a second later; on 2026.
 2026.12.3: the socket-loss resume and `in_flight` labs above; the gateway handlers behind `agent`, `agent.wait` and the
 restart resume are byte-identical in the 2026.12.1 and 2026.12.3 packages (hash-normalised chunk comparison).
 
+Re-run on OpenClaw 2026.12.8 (2026-12-11; guest image `arm64-openclaw:2026.12.8` next to a 2026.12.7 control, the real
+adapter unmodified, engine-prepared throwaway state, a mock-only provider, one fresh guest per batch of at most ten
+strings and per image, both images in parallel on one Docker Desktop daemon on macOS). 312 strings went through three
+adapter paths (`agent` without and with streaming, and a goal start through `chat.send`) on both images, 936 turns per
+image: the `/pair` family and its sub-commands, every text alias of the static builtin command registry, every command
+the gateway's `commands.list` returned (113, among them 3 plugin and 63 skill commands), `/new`, `/reset`, `/status`,
+`/help` and the near-misses `/pairs`, `/pairing` and `/unknowncmd`, each also behind U+200B. Every turn ended
+`terminal` with the mock's reply text and none was answered by the gateway in place of the provider, so no gateway
+command ran from adapter text on either image and the guard above was not changed; `/new` and `/reset` reached the
+provider behind U+200B. In all 252 cells (63 skill commands sent without the U+200B prefix, two `agent` paths, two
+images) the gateway put the instruction "Use the following explicitly referenced skills for this request. Read each
+skill's SKILL.md before acting:", the skill's name and "User request:" in front of the command and still called the
+provider; on the goal path the provider received the command unchanged. In 6 cells (` /PAIR` on all three paths, both
+images) the gateway trimmed the leading space. Three cells met a connect, admission or session timeout under load on
+the first attempt and passed on a second attempt in a fresh guest of the same image. Not staged on 2026.12.8: the
+adapter's own deadline abort, the `budget_limited` and `usage_limited` goal statuses and gateway restarts.
+
 Socket `chunk` and `done` correlate through `turn_id` (the gateway message UUID).
 `chunk.seq` orders updates, and `replace` replaces the live text. `done.message_id`
 remains the persisted assistant message UUID. The frontend ignores stale sequence
