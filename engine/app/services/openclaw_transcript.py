@@ -53,7 +53,7 @@ class _Envelope(BaseModel):
 
 
 class GoalStatus(StrEnum):
-    """The statuses OpenClaw 2026.12.7 and 2026.12.8 give a session goal; any other is unreadable, never a guess."""
+    """The statuses OpenClaw 2026.12.7 to 2026.12.10 give a session goal; any other is unreadable, never a guess."""
 
     ACTIVE = "active"
     PAUSED = "paused"

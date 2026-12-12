@@ -1237,7 +1237,7 @@ cache retention removes the generated cache param on the next config write.
 
 | Setting | Generated path and accepted values |
 |---|---|
-| `OPENCLAW_THINKING_DEFAULT` | `agents.defaults.thinkingDefault`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `adaptive`, `max`, `ultra`; model support varies |
+| `OPENCLAW_THINKING_DEFAULT` | `agents.defaults.thinkingDefault`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `adaptive`, `max`, `ultra`; model support varies. OpenClaw 2026.12.10's `persistent` (GPT-6.3 Astra on direct OpenAI Responses or Codex only) is not accepted |
 | `OPENCLAW_ANTHROPIC_CACHE_RETENTION` | Assigned direct Anthropic and Anthropic Vertex `agents.defaults.models[ref].params.cacheRetention`: `long` (one-hour cache TTL; cache writes can cost more) |
 | `OPENCLAW_BOOTSTRAP_MAX_CHARS` | `agents.defaults.bootstrapMaxChars`: positive integer, per-file cap (OpenClaw default 20000) |
 | `OPENCLAW_BOOTSTRAP_TOTAL_MAX_CHARS` | `agents.defaults.bootstrapTotalMaxChars`: positive integer, total cap (OpenClaw default 60000) |
