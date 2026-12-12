@@ -44,6 +44,28 @@ test('closing a peer rejects the pending business RPC', async () => {
   assert.equal(closed['rpc_id'], store.businessFrames[0]?.id);
 });
 
+test('auth RPC diagnostics keep the message-secret category and fold unknown ones to other', async () => {
+  const store = new ParentStore();
+  store.automatic = false;
+  const pending = ['message-secret', 'canary-category'].map(category =>
+    assert.rejects(store.peer.request({ type: 'auth_get', category, ids: ['key'] })));
+  store.peer.close();
+  await Promise.all(pending);
+  const started = store.frames.filter(frame => frame['event'] === 'start').map(frame => frame['category']);
+  assert.deepEqual(started, ['message-secret', 'other']);
+  assert.doesNotMatch(JSON.stringify(store.frames.filter(frame => frame.type === 'diagnostic')), /canary-category/);
+});
+
+test('an auth_set naming every category still emits its diagnostic', async () => {
+  const store = new ParentStore();
+  store.automatic = false;
+  const names = diagnosticSchema.shape.category.unwrap().options;
+  const pending = assert.rejects(store.peer.request({ type: 'auth_set', batches: names.map(category => ({ category, values: {} })) }));
+  store.peer.close();
+  await pending;
+  assert.deepEqual(store.frames.find(frame => frame['event'] === 'start')?.['categories'], names);
+});
+
 test('SDK key decoder failure emits category and shape without private material', async () => {
   const keyId = 'canary-key-id';
   const store = new ParentStore();

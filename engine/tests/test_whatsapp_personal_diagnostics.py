@@ -1,6 +1,7 @@
 import json
 from datetime import UTC, datetime
-from typing import override
+from time import monotonic
+from typing import get_args, override
 from uuid import uuid4
 
 import psycopg
@@ -14,7 +15,7 @@ from app.core.logging.service import LoggingService
 from app.db.errors import DbError
 from app.records.whatsapp_personal import PersonalConnection
 from app.services.channels import whatsapp_personal_diagnostics as diagnostics
-from app.services.channels.whatsapp_personal_protocol import AuthGet, CredsSet
+from app.services.channels.whatsapp_personal_protocol import AuthBatch, AuthGet, AuthSet, CredsSet
 
 CANARIES = (
     "canary-qr",
@@ -101,6 +102,46 @@ def test_diagnostic_rejects_unknown_or_unsafe_metadata(field, value):
     data[field] = value
     with pytest.raises(ValidationError):
         diagnostics.diagnostic_frame.validate_json(json.dumps(data))
+
+
+@pytest.mark.parametrize(("field", "value"), [("category", "message-secret"), ("categories", ["message-secret"])])
+def test_diagnostic_accepts_the_message_secret_category(field, value):
+    data = {"type": "diagnostic", "id": "frame", "token": CANARIES[4], "stage": "auth_rpc", "event": "start"}
+    data[field] = value
+    frame = diagnostics.diagnostic_frame.validate_json(json.dumps(data))
+    assert isinstance(frame, diagnostics.Diagnostic)
+    assert getattr(frame, field) == value
+
+
+@pytest.mark.parametrize(
+    ("sent", "expected"), [("message-secret", "category=message-secret"), (CANARIES[2], "category=other")]
+)
+def test_auth_get_event_logs_the_sdk_category_or_other(connection, capture_logs, sent, expected):
+    _, chunks = capture_logs
+    frame = AuthGet(type="auth_get", id=str(uuid4()), token=CANARIES[4], category=sent, ids=[CANARIES[3]])
+    diagnostics.auth_event(connection, uuid4(), frame, "start", monotonic())
+    rendered = "".join(chunks)
+    assert expected in rendered
+    assert all(secret not in rendered for secret in CANARIES)
+
+
+def test_auth_set_event_logs_each_distinct_category_once(connection, capture_logs):
+    _, chunks = capture_logs
+    batches = [AuthBatch(category=name, values={}) for name in ("message-secret", "message-secret", CANARIES[2])]
+    frame = AuthSet(type="auth_set", id=str(uuid4()), token=CANARIES[4], batches=batches)
+    diagnostics.auth_event(connection, uuid4(), frame, "start", monotonic())
+    rendered = "".join(chunks)
+    assert "categories=['message-secret', 'other']" in rendered
+    assert all(secret not in rendered for secret in CANARIES)
+
+
+def test_auth_set_event_logs_every_category_name_without_overflowing(connection, capture_logs):
+    _, chunks = capture_logs
+    names = list(get_args(diagnostics.Category))
+    batches = [AuthBatch(category=name, values={}) for name in names]
+    frame = AuthSet(type="auth_set", id=str(uuid4()), token=CANARIES[4], batches=batches)
+    diagnostics.auth_event(connection, uuid4(), frame, "start", monotonic())
+    assert f"categories={names}" in "".join(chunks)
 
 
 def test_intake_drop_metadata_is_logged_as_bounded_fields_only(connection, capture_logs):

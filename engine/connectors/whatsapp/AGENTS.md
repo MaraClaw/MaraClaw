@@ -1,6 +1,6 @@
 # connectors/whatsapp
 
-Personal QR WhatsApp bridge: private Node 26 ESM package `@maraclaw/whatsapp-bridge` (Baileys `7.0.0-rc14`, Zod, pino) with its own lockfile, outside the Python project. The engine spawns one bridge per linked agent; the bridge holds no durable state. The Python parent owns credentials, authorization, quota, journals and dispatch. Parent code: `../../app/services/channels/whatsapp_personal_*.py`; operator behavior: `../../docs/channels.md`.
+Personal QR WhatsApp bridge: private Node 26 ESM package `@maraclaw/whatsapp-bridge` (Baileys `7.2.1`, Zod, pino) with its own lockfile, outside the Python project. The engine spawns one bridge per linked agent; the bridge holds no durable state. The Python parent owns credentials, authorization, quota, journals and dispatch. Parent code: `../../app/services/channels/whatsapp_personal_*.py`; operator behavior: `../../docs/channels.md`.
 
 ## Structure
 
@@ -22,7 +22,7 @@ Personal QR WhatsApp bridge: private Node 26 ESM package `@maraclaw/whatsapp-bri
 - The bridge never reads or writes disk. `ParentAuth` implements the Baileys auth state through parent RPCs (`auth_get`, `auth_set`, `creds_set`) answered by `result` (15 s timeout, at most 128 pending). Mutations are serialized.
 - Fail closed: a rejected, timed-out, malformed or undecodable exchange poisons the store and stops with `auth_store_failed`. `ParentAuth.barrier()` then rejects every dependent operation.
 - Credentials are saved before the transport opens, and `transport.ts` wraps `socket.ws.send` so no frame reaches the wire before the barrier resolves (Baileys does not await `creds.update` listeners). Reconnects await the barrier too.
-- `parseKey` has a parser for every `SignalDataTypeMap` category (compile-enforced); a new SDK category needs one. Keep `BufferJSON` round-trips lossless.
+- `parseKey` has a parser for every `SignalDataTypeMap` category (compile-enforced); a new SDK category needs one. It also joins the diagnostic category enums on both sides (`src/diagnostics.ts` `categorySchema`, `../../app/services/channels/whatsapp_personal_diagnostics.py` `Category`; the `categories` cap equals the enum size), or its diagnostics are reported as `other`. Keep `BufferJSON` round-trips lossless.
 
 ## Self-chat and sends
 

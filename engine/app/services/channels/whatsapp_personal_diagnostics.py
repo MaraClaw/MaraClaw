@@ -25,6 +25,7 @@ Category = Literal[
     "device-list",
     "tctoken",
     "identity-key",
+    "message-secret",
     "creds",
     "other",
 ]
@@ -104,7 +105,7 @@ class Diagnostic(Frame):
     operation: Literal["auth_get", "auth_set", "creds_set"] | None = None
     frame_type: Literal["ready", "qr", "identity", "message", "closed", "send_result"] | None = None
     category: Category | None = None
-    categories: list[Category] | None = Field(default=None, max_length=12)
+    categories: list[Category] | None = Field(default=None, max_length=13)
     rpc_id: UUID | None = None
     count: int | None = Field(default=None, ge=0, le=1000000)
     dropped: int | None = Field(default=None, ge=0, le=1000000)
