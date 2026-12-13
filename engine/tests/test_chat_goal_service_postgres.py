@@ -280,8 +280,8 @@ async def test_status_lists_only_the_callers_chat_goals_from_the_database(
     def never_read_the_guest(*args: object) -> None:
         raise AssertionError("status must read the database only")
 
-    monkeypatch.setattr("app.services.task_goal_supervisor.read_session_goal", never_read_the_guest)
-    monkeypatch.setattr("app.services.openclaw_transcript.read_session_goal", never_read_the_guest)
+    monkeypatch.setattr("app.services.task_goal_supervisor.read_session_goals", never_read_the_guest)
+    monkeypatch.setattr("app.services.openclaw_transcript.read_session_goals", never_read_the_guest)
     seat = world.ultra
     assert await say(world, seat, STATUS) == chat_goal.NOTHING_RUNNING
 

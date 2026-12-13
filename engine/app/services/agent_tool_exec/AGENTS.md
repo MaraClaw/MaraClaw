@@ -48,6 +48,7 @@ Tool execution dispatch helpers live here. This package is the split-out registr
 
 ## Channel Context
 
+- Proactive human messages (`platform_messaging._send_platform_message`, `channel_provider_common._save_channel_message`) write the message and the session's `last_message_at` inside one `transaction()` (it joins an ambient connection; without one it commits on its own, so the pair lands or fails together). The read marker, the WebSocket push and every provider call stay outside it. Other provider senders that write the pair separately (Teams in `channel_provider_chat.py`, Feishu in `feishu_message.py`, `a2a_context.py`) are not grouped yet.
 - Engine-side tool calls carry no channel sender: native channel turns run in the OpenClaw guest and never reach these tools, so there are no `channel_*` ContextVars. `send_channel_file` without `member_name` returns the agent's download link; `feishu_calendar_*` and `feishu_doc_create` act only on their arguments (no implicit invite, free/busy lookup or share for "the sender").
 
 ## Workspace File Reads And Edits

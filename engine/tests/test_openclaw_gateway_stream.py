@@ -4,6 +4,7 @@ import sys
 from contextlib import contextmanager, suppress
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, call
 from uuid import uuid4
 
 import pytest
@@ -11,7 +12,7 @@ from pywhales import DockerClient
 
 from app.api.websocket import manager
 from app.config import get_settings
-from app.dao.chat_dao import chat_session_dao
+from app.dao.openclaw_turn_input_dao import TurnInput, openclaw_turn_input_dao
 from app.records.chat import ChatSessionRecord
 from app.records.gateway_message import GatewayMessageRecord
 from app.services import (
@@ -39,15 +40,6 @@ async def test_web_chunks_arrive_in_order_before_authoritative_done(monkeypatch,
     timeline = TurnTimeline(turn.message.id, turn.agent.id, None)
     events = []
     release = Event()
-
-    async def get_session(_id, _agent_id):
-        return session
-
-    async def absent(_id):
-        return None
-
-    async def has_im(_id):
-        return False
 
     async def send(agent_id, conversation_id, event, *, user_id, send_timeout=None):
         if event["type"] == "chunk":
@@ -82,9 +74,9 @@ async def test_web_chunks_arrive_in_order_before_authoritative_done(monkeypatch,
 
         yield chunks()
 
-    monkeypatch.setattr(chat_session_dao, "get_for_agent", get_session)
-    monkeypatch.setattr(streaming.personal_burst_dispatch_dao, "get", absent)
-    monkeypatch.setattr(streaming.gateway_report_delivery_dao, "has_im_origin", has_im)
+    monkeypatch.setattr(
+        openclaw_turn_input_dao, "load", AsyncMock(return_value=TurnInput(session, False, False, False, ()))
+    )
     monkeypatch.setattr(manager, "send_to_session", send)
     monkeypatch.setattr(rpc, "_execute", lambda *_: pytest.fail("web must use streaming exec"))
     monkeypatch.setattr(rpc, "_policy", streaming.EXEC_POLICY)
@@ -127,48 +119,83 @@ async def test_im_and_nonweb_turns_use_final_only_exec(monkeypatch, tmp_path, or
     )
     turn.message.conversation_id = str(session.id)
     turn.message.routing_reason = "selected_model"
-    reads = []
-
-    async def get_session(_id, _agent_id):
-        return None if origin == "missing" else session
-
-    async def batch(message_id):
-        reads.append(message_id)
-        return SimpleNamespace(gateway_id=message_id) if origin == "burst" else None
-
-    async def has_im(_id):
-        return origin == "canonical_im"
-
-    monkeypatch.setattr(chat_session_dao, "get_for_agent", get_session)
-    monkeypatch.setattr(streaming.personal_burst_dispatch_dao, "get", batch)
-    monkeypatch.setattr(streaming.gateway_report_delivery_dao, "has_im_origin", has_im)
+    turn_input = TurnInput(
+        None if origin == "missing" else session, origin == "burst", origin == "canonical_im", False, ()
+    )
+    monkeypatch.setattr(openclaw_turn_input_dao, "load", AsyncMock(return_value=turn_input))
     outcome = await turn.run()
     assert isinstance(outcome, rpc.TerminalOutcome)
     assert turn.executed == 1
-    assert reads == ([turn.message.id] if canonical else [])
 
 
-@pytest.mark.parametrize("read", ["session", "batch", "intent"])
-async def test_origin_read_failure_prevents_dispatch(monkeypatch, tmp_path, read):
+def test_a_provider_turn_on_the_canonical_session_shared_with_web_stays_final_only():
+    canonical = ChatSessionRecord(uuid4(), uuid4(), uuid4(), is_primary=True)
+    web = TurnInput(canonical, False, False, False, ())
+    provider = TurnInput(canonical, False, True, False, ())
+    personal = TurnInput(canonical, True, False, False, ())
+    assert [streaming.streams_to_web(turn_input) for turn_input in (web, provider, personal)] == [True, False, False]
+
+
+@pytest.mark.parametrize(
+    ("kind", "personal", "im", "streams"),
+    [
+        ("none", True, True, False),
+        ("slack", False, False, False),
+        ("web", False, False, True),
+        ("web", True, True, True),
+        ("group", True, True, True),
+        ("canonical", False, False, True),
+        ("canonical", True, False, False),
+        ("canonical", False, True, False),
+        ("canonical", True, True, False),
+    ],
+)
+def test_streaming_reads_personal_and_im_origin_only_for_a_canonical_session(kind, personal, im, streams):
+    agent_id, user_id = uuid4(), uuid4()
+    sessions = {
+        "none": None,
+        "slack": ChatSessionRecord(uuid4(), agent_id, user_id, source_channel="slack"),
+        "web": ChatSessionRecord(uuid4(), agent_id, user_id),
+        "group": ChatSessionRecord(uuid4(), agent_id, user_id, is_primary=True, is_group=True),
+        "canonical": ChatSessionRecord(uuid4(), agent_id, user_id, is_primary=True),
+    }
+    assert streaming.streams_to_web(TurnInput(sessions[kind], personal, im, False, ())) is streams
+
+
+@pytest.mark.parametrize("attempts", [1, 3])
+async def test_every_dispatch_attempt_loads_the_turn_input_once(monkeypatch, tmp_path, attempts):
     turn = _Turn(monkeypatch, tmp_path)
-    canonical = ChatSessionRecord(uuid4(), turn.agent.id, turn.agent.creator_id, is_primary=True)
-    turn.message.conversation_id = str(canonical.id)
+    session = ChatSessionRecord(uuid4(), turn.agent.id, turn.agent.creator_id, is_primary=True)
+    turn.message.conversation_id = str(session.id)
+    load = AsyncMock(return_value=TurnInput(session, False, False, False, ()))
+    versions = []
 
-    async def failed(*_ids):
-        raise RuntimeError("classification read failed")
+    def execute(*args):
+        versions.append(json.loads((tmp_path / args[-2]).read_text())["version"])
+        return wire_terminal(turn.message_id)
 
-    async def absent(_id):
-        return None
+    monkeypatch.setattr(openclaw_turn_input_dao, "load", load)
+    monkeypatch.setattr(rpc, "response_guard", AsyncMock(return_value=None))
+    monkeypatch.setattr(rpc.DeltaRelay, "execute", execute)
+    for attempt in range(1, attempts + 1):
+        outcome = await rpc.execute_gateway_turn(turn.agent, turn.message, attempt=attempt)
+        assert isinstance(outcome, rpc.TerminalOutcome)
+    assert load.await_args_list == [call(turn.message)] * attempts
+    assert versions == [2] * attempts
 
-    async def get_session(_id, _agent_id):
-        return canonical
 
-    monkeypatch.setattr(chat_session_dao, "get_for_agent", failed if read == "session" else get_session)
-    monkeypatch.setattr(streaming.personal_burst_dispatch_dao, "get", absent if read == "intent" else failed)
-    monkeypatch.setattr(streaming.gateway_report_delivery_dao, "has_im_origin", failed)
+async def test_turn_input_failure_prevents_dispatch_without_a_fallback(monkeypatch, tmp_path):
+    turn = _Turn(monkeypatch, tmp_path)
+    turn.message.conversation_id = str(uuid4())
+    load = AsyncMock(side_effect=RuntimeError("projection read failed"))
+    monkeypatch.setattr(openclaw_turn_input_dao, "load", load)
+    monkeypatch.setattr(
+        rpc.DeltaRelay, "execute", lambda *_: pytest.fail("a failed read must not fall back to streaming")
+    )
     outcome = await turn.run()
     assert outcome == rpc.NotAdmittedOutcome(turn.message_id, "not_submitted", "prepare_failed", None)
     assert turn.executed == 0
+    assert load.await_count == 1
     assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
 
 
@@ -251,7 +278,7 @@ async def test_streaming_cancellation_drains_worker_before_payload_cleanup(monke
     release = Event()
     loop = asyncio.get_running_loop()
 
-    async def web(_message):
+    def web(_turn):
         return True
 
     def execute(_self, _container, payload, cancel):
@@ -287,8 +314,7 @@ async def test_configured_model_id_split_across_deltas_never_reaches_the_socket(
     delivered = Event()
     pieces = ["Running on openrouter/nv", "idia/nemotron-3.5-su", "per-vl:fr", "ee, ok."]
 
-    async def get_session(_id, _agent_id):
-        return ChatSessionRecord(uuid4(), turn.agent.id, turn.agent.creator_id)
+    web = TurnInput(ChatSessionRecord(uuid4(), turn.agent.id, turn.agent.creator_id), False, False, False, ())
 
     async def send(_agent_id, _conversation_id, event, *, user_id, send_timeout=None):
         assert send_timeout == delivery.CHUNK_SEND_TIMEOUT_SECONDS
@@ -311,7 +337,7 @@ async def test_configured_model_id_split_across_deltas_never_reaches_the_socket(
 
         yield chunks()
 
-    monkeypatch.setattr(chat_session_dao, "get_for_agent", get_session)
+    monkeypatch.setattr(openclaw_turn_input_dao, "load", AsyncMock(return_value=web))
     monkeypatch.setattr(manager, "send_to_session", send)
     monkeypatch.setattr(rpc, "_policy", streaming.EXEC_POLICY)
     monkeypatch.setattr(

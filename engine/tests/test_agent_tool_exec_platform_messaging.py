@@ -1,6 +1,7 @@
 import sys
 import types
 import uuid
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -73,6 +74,15 @@ def _patch(
             raise RuntimeError("commit failed")
         return SimpleNamespace(id=uuid.uuid4())
 
+    @asynccontextmanager
+    async def transaction():
+        try:
+            yield
+        except BaseException:
+            events.append("rollback")
+            raise
+        events.append("commit")
+
     class _Manager:
         async def send_to_user(self, *_args):
             events.append("websocket")
@@ -102,6 +112,7 @@ def _patch(
     )
     monkeypatch.setattr(platform_messaging.chat_message_dao, "insert_message", insert_message)
     monkeypatch.setattr(platform_messaging.chat_session_dao, "update", session_update)
+    monkeypatch.setattr(platform_messaging, "transaction", transaction)
     monkeypatch.setitem(
         sys.modules, "app.services.chat_session_service", types.SimpleNamespace(ensure_primary_platform_session=primary)
     )
@@ -204,7 +215,7 @@ async def test_persists_before_websocket_and_preserves_success_text(monkeypatch)
     )
 
     assert result == "✅ Message sent to Alex on web platform. It has been saved to their chat history."
-    assert events[-5:] == ["primary", "insert", "session_update", "read", "websocket"]
+    assert events[-6:] == ["primary", "insert", "session_update", "commit", "read", "websocket"]
     assert primary_calls == [(agent.id, target.id)]
     assert session.last_message_at is not None
 
@@ -226,6 +237,8 @@ async def test_insert_failure_prevents_websocket_dispatch(monkeypatch):
 
     assert result == "❌ Web message send error: commit failed"
     assert "insert" in events
+    assert "rollback" in events
+    assert "commit" not in events
     assert "websocket" not in events
 
 

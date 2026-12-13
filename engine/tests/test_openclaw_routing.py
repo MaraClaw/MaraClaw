@@ -22,8 +22,7 @@ async def agent(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[AgentRecord]:
     value = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
     openclaw_hot_cache.reset()
     routing.open_wake_admission()
-    monkeypatch.setattr(routing, "assert_work_allowed", AsyncMock())
-    monkeypatch.setattr(routing, "load_agent_for_new_work", AsyncMock(return_value=value))
+    monkeypatch.setattr(routing, "load_agent_for_gated_work", AsyncMock(return_value=value))
     monkeypatch.setattr(routing, "ensure_agent_company_models", AsyncMock(return_value=value))
     yield value
     await routing.drain_wake_tasks(0)
@@ -60,7 +59,7 @@ def test_routing_entrypoints_take_no_history(prepare) -> None:
 
 
 async def test_preparation_gates_before_model_work(agent: AgentRecord, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(routing, "assert_work_allowed", AsyncMock(side_effect=OpenClawUpdateInProgressError()))
+    monkeypatch.setattr(routing, "load_agent_for_gated_work", AsyncMock(side_effect=OpenClawUpdateInProgressError()))
     load = AsyncMock()
     monkeypatch.setattr(routing, "load_agent_model_bundle", load)
     with pytest.raises(OpenClawUpdateInProgressError):
@@ -132,7 +131,7 @@ async def test_wake_leaves_row_pending_when_the_claim_refuses_after_the_gate_che
     await routing._run_inbox_wake(agent, "", uuid4())
 
     claim.assert_awaited_once()
-    load_agent = routing.load_agent_for_new_work
+    load_agent = routing.load_agent_for_gated_work
     assert isinstance(load_agent, AsyncMock)
     load_agent.assert_not_awaited()
     execute.assert_not_awaited()

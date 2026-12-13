@@ -4,7 +4,7 @@ from pathlib import Path
 import anyio
 
 from app.core.logging import logger
-from app.dao.channel_event_media_dao import channel_event_media_dao
+from app.dao.openclaw_turn_input_dao import TurnInput
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
 from app.services.agent_manager import agent_manager
@@ -13,9 +13,8 @@ from app.services.openclaw_transcript import open_transcript
 from app.services.openclaw_turns import runtime_session_key
 
 
-async def channel_input(agent: AgentRecord, message: GatewayMessageRecord) -> tuple[str, str]:
-    files = await channel_event_media_dao.for_message(message.id, agent.id)
-    refs = tuple([await materialize_for_guest(agent, file) for file in files])
+async def channel_input(agent: AgentRecord, message: GatewayMessageRecord, turn: TurnInput) -> tuple[str, str]:
+    refs = tuple([await materialize_for_guest(agent, file) for file in turn.media])
     paths = "\n".join(f"/home/node/custom-state/{ref.path}" for ref in refs)
     content = (
         f"{message.content}\n\nAttached files available to ordinary file tools:\n{paths}" if refs else message.content
@@ -24,7 +23,7 @@ async def channel_input(agent: AgentRecord, message: GatewayMessageRecord) -> tu
         "For this Zalo turn, return generated files using standalone lines of the exact form "
         "MEDIA:/home/node/custom-state/workspace/<path>. Use real files within this workspace. "
         "The attached files are available to ordinary file tools; no automatic image analysis is implied."
-        if await channel_event_media_dao.is_zalo_turn(message.id, agent.id)
+        if turn.zalo_reply
         else ""
     )
     return content, instruction

@@ -1,26 +1,41 @@
 from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
+from tests.work_admission_fixtures import (
+    ACCEPTED,
+    IN_PROGRESS_REFUSAL,
+    TRANSFER_REFUSAL,
+    Outcome,
+    outcome,
+    required_refusal,
+)
 
-from app.services import company_transfer_runtime_gate, openclaw_update_gate
+from app.dao.agent_work_facts_dao import WorkGateFacts
+from app.services.openclaw_update_gate import enforce_work_gate
+
+NOTICE_ID = uuid4()
 
 
-async def test_shared_work_gate_blocks_transfer_cleanup_before_upgrade_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Given durable transfer cleanup with no active upgrade gate.
-    agent_id = uuid4()
+@pytest.mark.parametrize(
+    ("facts", "expected"),
+    [
+        (WorkGateFacts(transfer_pending=True, active_run=True, required_notice_id=NOTICE_ID), TRANSFER_REFUSAL),
+        (WorkGateFacts(transfer_pending=False, active_run=True, required_notice_id=NOTICE_ID), IN_PROGRESS_REFUSAL),
+        (
+            WorkGateFacts(transfer_pending=False, active_run=False, required_notice_id=NOTICE_ID),
+            required_refusal(NOTICE_ID),
+        ),
+        (WorkGateFacts(transfer_pending=False, active_run=False, required_notice_id=None), ACCEPTED),
+    ],
+)
+async def test_shared_work_gate_blocks_transfer_cleanup_before_any_upgrade_refusal(
+    facts: WorkGateFacts, expected: Outcome
+) -> None:
+    # Given durable transfer cleanup, a running upgrade and a mandatory notice in every combination.
+    async def evaluate() -> None:
+        enforce_work_gate(facts)
 
-    async def pending(_id: object) -> bool:
-        return True
-
-    async def unexpected(_id: object) -> tuple[bool, None]:
-        raise AssertionError("upgrade lookup must not precede the transfer fence")
-
-    monkeypatch.setattr(company_transfer_runtime_gate.company_transfer_cleanup_dao, "is_pending", pending)
-    monkeypatch.setattr(openclaw_update_gate.openclaw_update_notice_dao, "gate_state", unexpected)
-    # When any shared work entry point asks permission to run.
-    with pytest.raises(HTTPException) as raised:
-        await openclaw_update_gate.assert_work_allowed(agent_id)
-    # Then pending transfer cleanup rejects it with the same retry contract as member access.
-    assert raised.value.status_code == 423
-    assert raised.value.detail == {"code": "transfer_cleanup_pending", "retryable": True}
+    # When any shared work entry point evaluates its gate facts.
+    # Then transfer cleanup rejects first with the same retry contract as member access, then the running upgrade (409),
+    # then the outstanding notice (423 with its id), and nothing else rejects.
+    assert await outcome(evaluate) == expected

@@ -34,6 +34,7 @@ from pywhales.exceptions import DockerException, ObservationCancelled, Observati
 
 from app.core.logging import logger
 from app.dao.agent_dao import agent_dao
+from app.dao.openclaw_turn_input_dao import openclaw_turn_input_dao
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
 from app.services.agent_runtime_loss import clear_stopped_guest_loss, report_missing_guest, report_stopped_guest
@@ -564,7 +565,9 @@ async def execute_gateway_turn(
         return NotAdmittedOutcome(message_id, "not_submitted", "guest_unavailable")
     goal = is_task_goal_message(message)
     try:
-        stream_reply = not goal and await streams_to_web(message)
+        # A task goal reads neither origin nor media. Every other attempt reads both once, before any guest work.
+        turn_input = None if goal else await openclaw_turn_input_dao.load(message)
+        stream_reply = turn_input is not None and streams_to_web(turn_input)
         guard = await response_guard(agent, message.guest_model_ref) if stream_reply else None
     except Exception as exc:
         return _prepare_failed(agent, exc).outcome(message_id)
@@ -577,7 +580,9 @@ async def execute_gateway_turn(
             except Exception as exc:
                 return _prepare_failed(agent, exc)
         await _prepare_adapter(agent_dir)
-        input_text, media_instruction = (message.content, "") if goal else await channel_input(fresh, message)
+        input_text, media_instruction = (
+            (message.content, "") if turn_input is None else await channel_input(fresh, message, turn_input)
+        )
         payload: dict[str, object] = {
             "version": 2 if stream_reply else 1,
             "messageId": message_id,

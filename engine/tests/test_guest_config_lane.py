@@ -66,7 +66,7 @@ async def test_an_ordinary_claim_writes_the_guest_config_on_the_lane_before_it_c
     message = GatewayMessageRecord(id=uuid4(), agent_id=agent.id, content="hi", guest_model_ref="xai/grok-4.8")
     _ = guest_dir(guest_root, agent.id)
     blocking.order = lock_order
-    monkeypatch.setattr(claims, "load_agent_for_new_work", AsyncMock(return_value=agent))
+    monkeypatch.setattr(claims, "load_agent_for_gated_work", AsyncMock(return_value=agent))
     monkeypatch.setattr(claims.gateway_message_dao, "claim_ordinary_head", AsyncMock(return_value=message))
     monkeypatch.setattr(claims, "resolve_stored_model", AsyncMock(return_value=resolved(model)))
     with forbid_shared_threads(monkeypatch):
@@ -83,7 +83,7 @@ async def test_an_ordinary_claim_whose_config_cannot_be_written_rolls_back_and_h
     model = api_key_model("opus")
     message = GatewayMessageRecord(id=uuid4(), agent_id=agent.id, content="hi", guest_model_ref="anthropic/opus")
     _ = guest_dir(guest_root, agent.id)
-    monkeypatch.setattr(claims, "load_agent_for_new_work", AsyncMock(return_value=agent))
+    monkeypatch.setattr(claims, "load_agent_for_gated_work", AsyncMock(return_value=agent))
     monkeypatch.setattr(claims.gateway_message_dao, "claim_ordinary_head", AsyncMock(return_value=message))
     monkeypatch.setattr(claims, "resolve_stored_model", AsyncMock(return_value=resolved(model)))
     monkeypatch.setattr(AgentManager, "_atomic_write_json", Mock(side_effect=OSError("private path")))

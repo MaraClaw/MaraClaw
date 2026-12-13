@@ -11,11 +11,13 @@ from uuid import UUID, uuid4
 
 from app.core.domain.tasks import TaskStatus, TaskType
 from app.core.json_types import float_from_row, int_from_row, str_from_row, uuid_from_row, uuid_from_row_opt
+from app.dao.agent_dao import AgentDAO
 from app.dao.base import BaseDAO
 from app.db.connection import DbConnection
 from app.db.pool import get_pool
 from app.db.session import transaction
-from app.records.task import LiveTaskClaim, RecoveredTask, TaskClaim, TaskLogRecord, TaskRecord
+from app.records.agent import AgentRecord
+from app.records.task import LeasePosition, LiveTaskClaim, RecoveredTask, TaskClaim, TaskLogRecord, TaskRecord
 
 _TASK_COLUMNS = (
     "id",
@@ -346,27 +348,49 @@ class TaskDAO(BaseDAO[TaskRecord]):
             for row in rows
         ]
 
-    async def list_live_claims(self, *, limit: int) -> list[LiveTaskClaim]:
+    async def list_live_claims(self, *, limit: int, after: LeasePosition | None = None) -> list[LiveTaskClaim]:
         """Up to ``limit`` ``doing`` tasks under an unexpired lease, oldest lease first, for the goal supervisor.
 
-        Each carries the lease time left, read on the database clock like every lease check, so a process with a skewed
-        clock sees the same elapsed time as the settle statements do.
+        ``after`` continues a walk: only claims past that ``(lease end, task id)`` are read, so a claim never repeats
+        and a tie on the lease end is split by id. Each carries the lease time left, read on the database clock like
+        every lease check, so a process with a skewed clock sees the same elapsed time as the settle statements do,
+        and its agent, joined in the same statement (``None`` when the agent row is gone, so the walk moves past it).
+        The filter and order are written exactly like the partial index ``ix_tasks_live_claims``.
         """
+        agents = ", ".join(f"a.{column} AS agent__{column}" for column in AgentDAO.columns)
+        params: dict[str, object] = {"limit": limit}
+        past = ""
+        if after is not None:
+            past = "AND (t.lease_expires_at, t.id) > (%(after_lease)s, %(after_id)s) "
+            params |= {"after_lease": after[0], "after_id": after[1]}
         async with self.session() as db:
             rows = await db.fetchall(
-                f"SELECT {self._select_list()}, "
-                "EXTRACT(EPOCH FROM lease_expires_at - clock_timestamp())::float8 AS lease_left "
-                "FROM tasks WHERE status = 'doing' AND claim_token IS NOT NULL "
-                "AND lease_expires_at > clock_timestamp() ORDER BY lease_expires_at, id LIMIT %(limit)s",
-                {"limit": limit},
+                f"SELECT {self._select_list('t')}, {agents}, "
+                "EXTRACT(EPOCH FROM t.lease_expires_at - clock_timestamp())::float8 AS lease_left "
+                "FROM tasks t LEFT JOIN agents a ON a.id = t.agent_id "
+                "WHERE t.status = 'doing' AND t.claim_token IS NOT NULL AND t.lease_expires_at > clock_timestamp() "
+                f"{past}ORDER BY t.lease_expires_at, t.id LIMIT %(limit)s",
+                params,
             )
         claims: list[LiveTaskClaim] = []
         for row in rows:
             task = TaskRecord.from_row(row)
-            if task.claim_token is not None:
-                claims.append(
-                    LiveTaskClaim(task, TaskClaim(task.id, task.claim_token), float_from_row(row["lease_left"]))
+            if task.claim_token is None or task.lease_expires_at is None:
+                continue
+            agent = (
+                AgentRecord.from_row({column: row[f"agent__{column}"] for column in AgentDAO.columns})
+                if row["agent__id"] is not None
+                else None
+            )
+            claims.append(
+                LiveTaskClaim(
+                    task,
+                    TaskClaim(task.id, task.claim_token),
+                    float_from_row(row["lease_left"]),
+                    agent,
+                    (task.lease_expires_at, task.id),
                 )
+            )
         return claims
 
     async def delete_with_logs(self, task_id: UUID) -> TaskRecord | None:

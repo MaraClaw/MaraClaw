@@ -1,13 +1,27 @@
 import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock
+from typing import Literal
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import anyio
 import pytest
 from fastapi import HTTPException
+from tests.work_admission_fixtures import (
+    BLOCK_BILLING_SQL,
+    Outcome,
+    checkpoints,
+    codes_refusal,
+    detach_billing_invoices,
+    locks,
+    outcome,
+    real_preparation,
+    trace_statements,
+)
 
 import test_openclaw_scope_locks_postgres as scope_fixtures
+from app.core.acl_locks import lock_tenants
 from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.user_dao import user_dao
@@ -15,10 +29,11 @@ from app.db.errors import DbError, LockNotAvailableError
 from app.db.session import get_connection, transaction
 from app.records.gateway_message import GatewayMessageRecord
 from app.records.user import UserRecord
-from app.services import chat_submissions, quota_guard
+from app.services import chat_submissions, openclaw_routing as routing, quota_guard
 from app.services.chat_goal_command import GoalCommand, GoalCommandKind
 from app.services.chat_submissions import AcceptedSubmission, ChatSubmission
 from app.services.openclaw_native_claims import claim_ordinary_turn
+from app.services.shared_chat import ensure_canonical_session
 from test_openclaw_scope_locks_postgres import (
     FINISHED,
     Gate,
@@ -345,3 +360,149 @@ async def test_goal_command_accept_and_native_settlement_complete_without_a_cycl
         {"user": world.owner.id, "message": message_id},
     )
     assert counts == {"receipts": 1, "queued": 0, "charged": 0, "daily": 0, "native_status": FINISHED["settle"]}
+
+
+WEB_LOCK_ORDER = [
+    "lock:tenants:SHARE",
+    "lock:agents:KEY SHARE",
+    "lock:chat_sessions:UPDATE",
+    "lock:tenants:SHARE",
+    "lock:chat_sessions:UPDATE",
+]
+
+
+async def traced_web_turn(world: ScopeWorld, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The statements of one accepted web turn through the real preparation, quota and enqueue."""
+    real_preparation(monkeypatch)
+    session = await ensure_canonical_session(world.held.id, world.owner.id)
+    statements = trace_statements(monkeypatch)
+    async with transaction(world.db.second):
+        accepted = await chat_submissions.accept_submission(
+            ChatSubmission(client_submission_id=uuid4(), content="count me"),
+            user=world.owner,
+            agent=world.held,
+            session_id=session.id,
+        )
+    assert not accepted.replayed
+    return statements
+
+
+async def test_accepted_web_turn_reads_policy_facts_once_per_checkpoint(
+    world: ScopeWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    statements = await traced_web_turn(world, monkeypatch)
+    # Preparation and enqueue each cost one projection and one billing read; the expiry pre-check keeps its agent read.
+    assert checkpoints(statements) == [["agent", "projection", "billing"], ["projection", "billing"]]
+
+
+async def test_accepted_web_turn_takes_its_locks_in_the_same_order(
+    world: ScopeWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert locks(await traced_web_turn(world, monkeypatch)) == WEB_LOCK_ORDER
+
+
+@pytest.mark.parametrize("branch", ["replay", "goal_status"])
+async def test_replay_and_goal_status_run_no_policy_checkpoint(
+    world: ScopeWorld, monkeypatch: pytest.MonkeyPatch, branch: str
+) -> None:
+    # Given a canonical session, and for a replay the same submission already accepted.
+    real_preparation(monkeypatch)
+    session = await ensure_canonical_session(world.held.id, world.owner.id)
+    submission = ChatSubmission(
+        client_submission_id=uuid4(), content="/goal status" if branch == "goal_status" else "once"
+    )
+
+    async def submit() -> AcceptedSubmission:
+        async with transaction(world.db.second):
+            return await chat_submissions.accept_submission(
+                submission, user=world.owner, agent=world.held, session_id=session.id
+            )
+
+    if branch == "replay":
+        assert not (await submit()).replayed
+    statements = trace_statements(monkeypatch)
+    # When the submission reaches the branch that returns before preparation.
+    accepted = await submit()
+    # Then it ran no checkpoint: the web turn's two billing reads belong to preparation and enqueue alone.
+    assert accepted.replayed is (branch == "replay")
+    assert checkpoints(statements) == []
+
+
+type Stop = Literal["billing", "owner"]
+STOP_REFUSALS: dict[Stop, Outcome] = {
+    "billing": codes_refusal("billing_suspended"),
+    "owner": codes_refusal("owner_inactive"),
+}
+
+
+async def refused_behind_tenant_mutation(
+    world: ScopeWorld, stop: Stop, operation: Callable[[], Awaitable[object]]
+) -> Outcome:
+    """Queue ``operation`` behind an exclusive tenant lock that commits ``stop``, and return how it ended."""
+    async with transaction(world.db.first):
+        await detach_billing_invoices(world.db.first)
+    mutator_pid = world.db.first.raw.info.backend_pid
+    mutated, commit = anyio.Event(), anyio.Event()
+    results: list[Outcome] = []
+
+    async def mutate() -> None:
+        async with transaction(world.db.first):
+            if stop == "billing":
+                await lock_tenants(world.db.first, (world.tenant_id,), shared=False)
+                await world.db.first.execute(BLOCK_BILLING_SQL, {"tenant": world.tenant_id})
+            else:
+                await user_dao.update(db_obj=world.owner, obj_in={"is_active": False})
+            mutated.set()
+            await commit.wait()
+
+    async def run() -> None:
+        results.append(await outcome(operation))
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(mutate)
+            await mutated.wait()
+            tasks.start_soon(run)
+            waiting = await waiters_of(world, mutator_pid)
+            assert "FROM tenants" in str(waiting[0]["query"])
+            assert not results
+            commit.set()
+    return results[0]
+
+
+@pytest.mark.parametrize("stop", ["billing", "owner"])
+@pytest.mark.parametrize("entry", ["accept", "enqueue"])
+async def test_turn_waiting_on_the_tenant_lock_observes_a_committed_stop_and_leaves_nothing(
+    world: ScopeWorld, monkeypatch: pytest.MonkeyPatch, entry: str, stop: Stop
+) -> None:
+    # Given the real preparation, and a wake spy that must never fire for a refused turn.
+    real_preparation(monkeypatch)
+    wake = Mock()
+    monkeypatch.setattr(routing, "_schedule_inbox_wake", wake)
+    session = await ensure_canonical_session(world.held.id, world.owner.id)
+    prepared = routing.PreparedOpenClawMessage(world.held, "queued", "primary", None, "freshness-qa")
+
+    async def operation() -> object:
+        async with transaction(world.db.second):
+            if entry == "enqueue":
+                return await routing.enqueue_prepared_openclaw_message(prepared)
+            return await chat_submissions.accept_submission(
+                ChatSubmission(client_submission_id=uuid4(), content="stopped"),
+                user=world.owner,
+                agent=world.held,
+                session_id=session.id,
+            )
+
+    # When the turn queues behind a transaction that commits the stop after the turn started waiting.
+    refusal = await refused_behind_tenant_mutation(world, stop, operation)
+    # Then the checkpoint read the committed stop and refused with its typed body, leaving no charge, row or wake.
+    assert refusal == STOP_REFUSALS[stop]
+    counts = await world.monitor.fetchone(
+        "SELECT (SELECT count(*) FROM chat_messages WHERE role = 'user') AS receipts, "
+        "(SELECT count(*) FROM gateway_messages) AS queued, "
+        "(SELECT quota_messages_used FROM users WHERE id = %(user)s) AS charged, "
+        "(SELECT count(*) FROM agent_daily_message_usage) AS daily",
+        {"user": world.owner.id},
+    )
+    assert counts == {"receipts": 0, "queued": 0, "charged": 0, "daily": 0}
+    wake.assert_not_called()

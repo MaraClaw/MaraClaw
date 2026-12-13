@@ -9,6 +9,7 @@ from uuid import UUID
 
 from app.core.domain.tasks import TaskPriority, TaskStatus, TaskType
 from app.core.json_types import datetime_from_row, str_from_row, uuid_from_row, uuid_from_row_opt
+from app.records.agent import AgentRecord
 
 
 @dataclass(slots=True)
@@ -72,13 +73,22 @@ class TaskClaim:
     token: UUID
 
 
+type LeasePosition = tuple[datetime, UUID]
+"""Where a walk over live claims stands: the lease end and the task id of the last claim it passed."""
+
+
 @dataclass(frozen=True, slots=True)
 class LiveTaskClaim:
-    """A ``doing`` task under an unexpired lease, with the lease time left as the database clock counts it."""
+    """A ``doing`` task under an unexpired lease, with the lease time left as the database clock counts it.
+
+    ``agent`` is the task's agent as the same statement read it, ``None`` when the agent row is gone.
+    """
 
     task: TaskRecord
     claim: TaskClaim
     lease_left_seconds: float
+    agent: AgentRecord | None
+    position: LeasePosition
 
 
 @dataclass(frozen=True, slots=True)

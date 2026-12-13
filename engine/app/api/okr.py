@@ -88,6 +88,7 @@ from app.services.okr_relationships import sync_okr_agent_relationships as _sync
 
 router = APIRouter(prefix="/api/okr", tags=["okr"])
 regeneration_router = APIRouter(prefix="/api/okr", tags=["okr"])
+collection_router = APIRouter(prefix="/api/okr", tags=["okr"])
 
 
 type TrackedMember = tuple[uuid.UUID, str, uuid.UUID | None, str | None, str | None, str | None]
@@ -1387,7 +1388,7 @@ Contact the {len(members_to_contact)} member(s) below who have NOT set their OKR
     }
 
 
-@router.post("/trigger-daily-collection", response_model=None)
+@collection_router.post("/trigger-daily-collection", response_model=None)
 async def trigger_daily_collection(user: UserRecord = Depends(get_current_user)) -> DailyCollectionResponse:
     """Admin-triggered daily collection for tracked OKR relationships only."""
     if getattr(user, "role", None) not in ("org_admin", "platform_admin"):

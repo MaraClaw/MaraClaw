@@ -11,16 +11,21 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from jose import jwt
 from redis.exceptions import RedisError
+from tests.chat_authorization_fixtures import forbid_separate_reads, pin_agent_projection, pin_fresh_principal
 from tests.membership_generation_fixtures import pin_membership_generation
 from tests.rate_limit_fakes import install_limiter_redis
 
 from app.api import auth as auth_api, chat_sessions, websocket
 from app.config import get_settings
-from app.core import security
+from app.core import permissions, security
 from app.core.domain.agents import AgentType
 from app.core.rate_limit import TOO_MANY_REQUESTS_DETAIL
+from app.dao.agent_dao import agent_dao
+from app.dao.company_transfer_cleanup_dao import company_transfer_cleanup_dao
 from app.dao.user_dao import user_dao
+from app.records.agent import AgentRecord
 from app.records.chat import ChatSessionRecord
+from app.records.user import UserRecord
 from app.services import chat_tickets as tickets
 
 
@@ -56,6 +61,7 @@ def context(monkeypatch):
     user = SimpleNamespace(
         id=binding.user_id,
         tenant_id=binding.tenant_id,
+        is_active=True,
         identity=SimpleNamespace(id=uuid.uuid4(), is_active=True, auth_generation=7),
         display_name="Member",
         role="member",
@@ -72,9 +78,9 @@ def context(monkeypatch):
         creator_id=uuid.uuid4(),
     )
     monkeypatch.setattr(tickets, "get_redis", AsyncMock(return_value=redis))
-    monkeypatch.setattr(tickets, "load_user_principal", AsyncMock(return_value=user))
     monkeypatch.setattr(security.identity_dao, "get_auth_generation", AsyncMock(return_value=7))
     pin_membership_generation(monkeypatch)
+    pin_fresh_principal(monkeypatch, user)
     monkeypatch.setattr(tickets, "check_agent_access", AsyncMock(return_value=(agent, "use")))
     monkeypatch.setattr(
         tickets.chat_session_dao,
@@ -304,7 +310,7 @@ async def test_socket_uses_fresh_session_privileges(context, monkeypatch, source
     issued = await tickets.issue(binding)
     fresh_user = SimpleNamespace(**(vars(user) | {"role": "member"}))
     fresh_agent = SimpleNamespace(**(vars(agent) | {"creator_id": uuid.uuid4()}))
-    load_principal = AsyncMock(return_value=fresh_user)
+    load_principal = []
     agent_access = (
         AsyncMock(side_effect=HTTPException(403, "revoked"))
         if revocation == "agent_access"
@@ -312,7 +318,7 @@ async def test_socket_uses_fresh_session_privileges(context, monkeypatch, source
     )
 
     def revoke():
-        monkeypatch.setattr(tickets, "load_user_principal", load_principal)
+        load_principal.append(pin_fresh_principal(monkeypatch, fresh_user))
         monkeypatch.setattr(tickets, "check_agent_access", agent_access)
 
     if phase == "setup":
@@ -334,7 +340,7 @@ async def test_socket_uses_fresh_session_privileges(context, monkeypatch, source
     with pytest.raises(HTTPException) as error:
         await tickets.redeem(issued.ticket)
     assert error.value.status_code == 400
-    load_principal.assert_awaited_with(binding.user_id, fresh=True)
+    load_principal[0].assert_awaited_with(binding.user_id)
     agent_access.assert_awaited_with(fresh_user, binding.agent_id, fresh=True, user_is_current=True)
 
 
@@ -491,7 +497,7 @@ async def test_create_authorizes_the_principal_it_was_given_once(context, monkey
             id=binding.session_id, agent_id=binding.agent_id, user_id=binding.user_id, source_channel="web"
         )
     )
-    monkeypatch.setattr(tickets, "load_user_principal", principal_load)
+    monkeypatch.setattr(user_dao, "get_fresh_principal", principal_load)
     monkeypatch.setattr(user_dao, "get_generations", generations)
     monkeypatch.setattr(tickets, "check_agent_access", access)
     monkeypatch.setattr(tickets.chat_session_dao, "get_for_agent", session_read)
@@ -544,6 +550,152 @@ async def test_message_authorization_checks_the_binding_and_the_session_together
     assert error.value.status_code == 403
 
 
+@pytest.fixture
+def joined(context, monkeypatch):
+    """The real fresh access check over the two joined reads, with every read they replace forbidden."""
+    _, binding, user, _ = context
+    agent = AgentRecord(id=binding.agent_id, name="Agent", creator_id=uuid.uuid4(), tenant_id=binding.tenant_id)
+    monkeypatch.setattr(tickets, "check_agent_access", permissions.check_agent_access)
+    return SimpleNamespace(
+        binding=binding,
+        user=user,
+        agent=agent,
+        principal=pin_fresh_principal(monkeypatch, user),
+        projection=pin_agent_projection(monkeypatch, agent),
+        separate=forbid_separate_reads(monkeypatch),
+    )
+
+
+async def test_an_admitted_frame_runs_two_fresh_authorization_reads(joined):
+    # Given the real access check, for a company-wide agent whose decision needs no permission rows.
+    # When a frame is authorized with its session check.
+    assert await tickets.authorize_message(joined.binding) == (joined.user, joined.agent, "use")
+
+    # Then one read answered the principal with both generations and one the agent with its transfer gate;
+    # none of the four separate reads they replace ran.
+    joined.principal.assert_awaited_once_with(joined.binding.user_id)
+    joined.projection.assert_awaited_once_with(joined.binding.agent_id)
+    for separate in joined.separate:
+        separate.assert_not_awaited()
+
+
+async def test_every_frame_of_every_socket_runs_its_own_two_reads(joined):
+    # Given two sockets of one principal, each holding its own copy of the binding.
+    sockets = [joined.binding, joined.binding.model_copy()]
+
+    # When each sends two frames, alternating.
+    for binding in sockets * 2:
+        await tickets.authorize_message(binding)
+
+    # Then no frame reused the previous frame's principal and no socket shared another's reads.
+    assert (joined.principal.await_count, joined.projection.await_count) == (4, 4)
+
+
+async def test_the_deadline_is_checked_per_socket_when_sockets_share_a_principal(joined):
+    # Given a live socket and an expired one of the same principal.
+    expired = joined.binding.model_copy(update={"auth_deadline": int(time.time()) - 1})
+
+    # When the expired one sends a frame, it is refused before any read.
+    with pytest.raises(HTTPException) as refused:
+        await tickets.authorize_message(expired)
+    assert refused.value.status_code == 401
+    joined.principal.assert_not_awaited()
+    joined.projection.assert_not_awaited()
+
+    # And the live one is admitted on its own reads; the deadline-free identity check ignores the deadline.
+    assert (await tickets.authorize_message(joined.binding))[0] is joined.user
+    assert (await tickets.authorize_identity(expired))[0] is joined.user
+    assert (joined.principal.await_count, joined.projection.await_count) == (2, 2)
+
+
+async def test_socket_setup_and_every_message_authorize_on_the_same_two_reads(joined):
+    # Given a ticket whose issuance was authorized on its own two reads.
+    issued = await tickets.issue(joined.binding)
+    joined.principal.reset_mock()
+    joined.projection.reset_mock()
+    app = FastAPI()
+    app.include_router(websocket.router)
+
+    # When the socket is set up and sends two messages.
+    with (
+        TestClient(app) as client,
+        client.websocket_connect(
+            f"/ws/chat/{joined.binding.agent_id}?ticket={issued.ticket}&session_id={joined.binding.session_id}"
+        ) as ws,
+    ):
+        assert ws.receive_json()["type"] == "connected"
+        for _ in range(2):
+            ws.send_json({"content": "invalid submission UUID"})
+            assert ws.receive_json()["reason"] == "invalid_submission_id"
+
+    # Then setup and each message ran the principal read and the agent read once each, and nothing else.
+    assert (joined.principal.await_count, joined.projection.await_count) == (3, 3)
+    for separate in joined.separate:
+        separate.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("agent_exists", "transfer_pending", "status"),
+    [(True, True, 423), (False, True, 423), (False, False, 404)],
+    ids=["pending", "pending-and-missing", "missing"],
+)
+async def test_a_pending_transfer_refuses_ahead_of_a_missing_agent(
+    joined, monkeypatch, agent_exists, transfer_pending, status
+):
+    # Given a projection built to show a pending transfer with no agent, which one snapshot of the database cannot
+    # (the cleanup row cascades with its agent).
+    pin_agent_projection(monkeypatch, joined.agent if agent_exists else None, transfer_pending=transfer_pending)
+
+    # When a frame is authorized, then the retryable 423 wins over the 404 that closes a socket.
+    with pytest.raises(HTTPException) as refused:
+        await tickets.authorize_identity(joined.binding)
+    assert refused.value.status_code == status
+    if status == 423:
+        assert refused.value.detail == {"code": "transfer_cleanup_pending", "retryable": True}
+
+
+@pytest.mark.parametrize(
+    ("agent_exists", "transfer_pending", "user_active", "status"),
+    [
+        (True, True, False, 423),
+        (False, True, False, 423),
+        (True, False, False, 403),
+        (False, False, False, 403),
+        (False, False, True, 404),
+    ],
+    ids=["pending", "pending-and-missing", "inactive-user", "inactive-user-and-missing", "missing"],
+)
+async def test_a_fresh_check_that_reloads_the_user_keeps_its_separate_reads_and_their_order(
+    joined, monkeypatch, agent_exists, transfer_pending, user_active, status
+):
+    # Given a caller that did not just load its user, so the check reads the transfer gate, the user and the agent itself.
+    current = UserRecord(id=joined.user.id, tenant_id=joined.user.tenant_id, is_active=user_active)
+    monkeypatch.setattr(company_transfer_cleanup_dao, "is_pending", AsyncMock(return_value=transfer_pending))
+    monkeypatch.setattr(user_dao, "get", AsyncMock(return_value=current))
+    monkeypatch.setattr(agent_dao, "get", AsyncMock(return_value=joined.agent if agent_exists else None))
+
+    # When it checks the agent fresh, then the transfer gate refuses first, the user's state next, a missing agent last,
+    # and the joined agent read is not involved.
+    with pytest.raises(HTTPException) as refused:
+        await permissions.check_agent_access(joined.user, joined.binding.agent_id, fresh=True)
+    assert refused.value.status_code == status
+    joined.projection.assert_not_awaited()
+
+
+async def test_a_check_that_is_not_fresh_still_gates_on_the_transfer_and_reads_the_agent_itself(joined, monkeypatch):
+    # Given the cached form of the check, which keeps its separate gate and agent reads.
+    gate = AsyncMock(return_value=False)
+    load = AsyncMock(return_value=joined.agent)
+    monkeypatch.setattr(company_transfer_cleanup_dao, "is_pending", gate)
+    monkeypatch.setattr(agent_dao, "get", load)
+
+    # When it runs, then the joined agent read is not involved.
+    assert await permissions.check_agent_access(joined.user, joined.binding.agent_id) == (joined.agent, "use")
+    gate.assert_awaited_once_with(joined.binding.agent_id)
+    load.assert_awaited_once_with(joined.binding.agent_id)
+    joined.projection.assert_not_awaited()
+
+
 async def test_ticket_naming_a_session_never_creates_a_conversation(context, monkeypatch):
     _, binding, user, agent = context
     ensure = AsyncMock()
@@ -568,7 +720,7 @@ async def test_socket_redemption_policy_and_redis_failure(context, monkeypatch, 
     if status == 503:
         monkeypatch.setattr(tickets, "get_redis", AsyncMock(side_effect=RedisError()))
     else:
-        monkeypatch.setattr(tickets, "load_user_principal", AsyncMock(side_effect=HTTPException(status, "denied")))
+        monkeypatch.setattr(user_dao, "get_fresh_principal", AsyncMock(side_effect=HTTPException(status, "denied")))
     app = FastAPI()
     app.include_router(websocket.router)
     with (

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import ClassVar, final, override
 from uuid import NIL, UUID
@@ -20,6 +21,7 @@ from app.dao.agent_billing_gate import (
 )
 from app.dao.agent_deletion_sql import AGENT_DELETE_CLEANUP_SQL
 from app.dao.base import BaseDAO
+from app.dao.company_transfer_cleanup_dao import transfer_pending_sql
 from app.dao.deletion_cleanup import execute_cleanup
 from app.dao.mention_patterns import like_patterns
 from app.dao.projection_contracts import AgentNameAvatarProjection
@@ -32,6 +34,7 @@ __all__ = [
     "AGENT_DELETE_CLEANUP_SQL",
     "AgentDAO",
     "AgentPermissionDAO",
+    "AgentWithTransfer",
     "agent_dao",
     "agent_permission_dao",
 ]
@@ -138,6 +141,17 @@ _HEARTBEAT_RUNNABLE_SQL = (
 """The predicate of ``ix_agents_heartbeat_due`` and ``ix_agents_heartbeat_expiry``, which only a query repeating it can read."""
 
 
+@dataclass(frozen=True, slots=True)
+class AgentWithTransfer:
+    """An agent, if it exists, and whether a company-transfer runtime cleanup of it is pending, read together.
+
+    ``transfer_pending`` does not depend on ``agent``, so a missing agent can carry a pending cleanup.
+    """
+
+    agent: AgentRecord | None
+    transfer_pending: bool
+
+
 @final
 class AgentDAO(BaseDAO[AgentRecord]):
     """DAO for Agent records."""
@@ -175,6 +189,26 @@ class AgentDAO(BaseDAO[AgentRecord]):
         if agent is not None:
             memo_set("agent", agent.id, agent)
         return agent
+
+    async def get_with_pending_transfer(self, agent_id: UUID) -> AgentWithTransfer:
+        """The agent and whether its company-transfer cleanup is pending, from one SQL statement and never the memo.
+
+        The statement answers for every id: ``agent`` is ``None`` when no row matches, and the cleanup is looked up on its
+        own rather than through the agent, so a pending one is reported even then. A found agent is memoized as ``get``
+        memoizes it.
+        """
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"SELECT {self._select_list('a')}, {transfer_pending_sql('wanted.id')} AS transfer_pending "
+                "FROM (SELECT %(agent_id)s::uuid AS id) AS wanted LEFT JOIN agents a ON a.id = wanted.id",
+                {"agent_id": agent_id},
+            )
+        if row is None:
+            raise RuntimeError("The agent and transfer read returned no row")
+        agent = AgentRecord.from_row(row) if row["id"] is not None else None
+        if agent is not None:
+            memo_set("agent", agent.id, agent)
+        return AgentWithTransfer(agent, row["transfer_pending"] is True)
 
     @override
     async def update(self, *, db_obj: AgentRecord, obj_in: Mapping[str, object]) -> AgentRecord:

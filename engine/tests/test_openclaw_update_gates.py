@@ -39,7 +39,7 @@ def _closed(error: OpenClawUpdateGateError):
 @pytest.mark.parametrize("error", [OpenClawUpdateRequiredError(NOTICE_ID), OpenClawUpdateInProgressError()])
 async def test_prepare_rejects_before_any_model_or_guest_config_side_effect(monkeypatch, error):
     ensure, bundle, config = AsyncMock(), AsyncMock(), Mock()
-    monkeypatch.setattr(routing, "assert_work_allowed", _closed(error))
+    monkeypatch.setattr(routing, "load_agent_for_gated_work", _closed(error))
     monkeypatch.setattr(routing, "ensure_agent_company_models", ensure)
     monkeypatch.setattr(routing, "load_agent_model_bundle", bundle)
     monkeypatch.setattr(agent_manager, "write_guest_config", config)
@@ -78,7 +78,7 @@ async def test_background_wake_leaves_the_message_pending_and_unclaimed(
     for name in ("lock_tenants", "lock_user", "lock_agent"):
         monkeypatch.setattr(claims, name, AsyncMock())
     monkeypatch.setattr(claims, "get_connection", lambda: None)
-    monkeypatch.setattr(claims, "assert_work_allowed", _closed(error))
+    monkeypatch.setattr(claims, "load_agent_for_gated_work", _closed(error))
     monkeypatch.setattr(routing.gateway_message_dao, "get_for_agent", AsyncMock(return_value=row))
     monkeypatch.setattr(claims.gateway_message_dao, "claim_ordinary_head", claim)
     monkeypatch.setattr(claims.gateway_message_dao, "release_delivery", release)

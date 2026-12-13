@@ -9,6 +9,25 @@ import pytest
 from fastapi import HTTPException
 from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
+from tests.work_admission_fixtures import (
+    ACCEPTED,
+    BILLING_REFUSAL,
+    BLOCK_BILLING_SQL,
+    EVERY_TRIP,
+    EXPIRED_REFUSAL,
+    IN_PROGRESS_REFUSAL,
+    TRANSFER_REFUSAL,
+    Trip,
+    Trips,
+    WorkIds,
+    codes_refusal,
+    detach_billing_invoices,
+    kinds,
+    locks,
+    outcome,
+    required_refusal,
+    trace_statements,
+)
 
 import test_shared_gateway_postgres as shared_fixtures
 from app.core.acl_locks import lock_tenants, lock_user
@@ -27,7 +46,7 @@ from app.services import chat_submissions, openclaw_gateway_delivery as delivery
 from app.services.channels.whatsapp_personal_access import personal_owner
 from app.services.channels.zalo_personal_access import zalo_owner
 from app.services.openclaw_native_claims import claim_ordinary_turn
-from app.services.openclaw_shared_dispatch import claim_ready_shared
+from app.services.openclaw_shared_dispatch import claim_ready_shared, claim_shared_turn
 from app.services.shared_chat import ensure_canonical_session, read_only_detail
 from test_chat_submission_postgres import ReceiptDatabase
 
@@ -462,4 +481,119 @@ async def test_read_only_refusal_behind_a_lane_holder_returns_the_callers_canoni
     assert canonical != session_id
     assert [(refused.status_code, refused.detail) for refused in refusals] == [(409, read_only_detail(canonical))]
     assert [row.id if row is not None else None for row in claimed] == [message_id]
+    assert await status_of(world, message_id) == GatewayMessageStatus.DELIVERED
+
+
+CLAIM_LOCKS = ["lock:tenants:SHARE", "lock:users:KEY SHARE", "lock:agents:UPDATE"]
+
+
+async def traced_claim(world: ScopeWorld, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    message_id = await seed_message(world, world.held, "claim")
+    statements = trace_statements(monkeypatch)
+    assert await claim_ordinary_turn(world.held, message_id) is not None
+    return statements
+
+
+async def test_ordinary_claim_reads_policy_facts_once_after_its_locks(
+    world: ScopeWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ordered = kinds(await traced_claim(world, monkeypatch))
+    # The guest write section's gate reads come before the first lock; after the three locks the claim costs one
+    # projection and one billing read.
+    assert ordered[ordered.index("lock:tenants:SHARE") :] == [*CLAIM_LOCKS, "projection", "billing"]
+
+
+async def test_ordinary_claim_takes_its_locks_in_the_same_order(
+    world: ScopeWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert locks(await traced_claim(world, monkeypatch)) == CLAIM_LOCKS
+
+
+async def test_claim_after_a_committing_billing_stop_observes_it_and_refuses(world: ScopeWorld) -> None:
+    # Given a billing stop holding the tenant's exclusive lock, uncommitted.
+    message = await seed_message(world, world.held, "claim")
+    async with transaction(world.db.first):
+        await detach_billing_invoices(world.db.first)
+    mutator_pid = world.db.second.raw.info.backend_pid
+    mutated, commit = anyio.Event(), anyio.Event()
+    results: list[tuple[object, ...]] = []
+
+    async def stop() -> None:
+        async with transaction(world.db.second):
+            await lock_tenants(world.db.second, (world.tenant_id,), shared=False)
+            await world.db.second.execute(BLOCK_BILLING_SQL, {"tenant": world.tenant_id})
+            mutated.set()
+            await commit.wait()
+
+    async def claim() -> None:
+        results.append(await outcome(lambda: claim_ordinary_turn(world.held, message)))
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(stop)
+            await mutated.wait()
+            # When a claim starts, it queues behind the stop's exclusive tenant lock.
+            tasks.start_soon(claim)
+            waiting = await waiters_of(world, mutator_pid)
+            assert "FROM tenants" in str(waiting[0]["query"])
+            assert not results
+            commit.set()
+    # Then its fresh billing read sees the committed stop, and nothing was claimed.
+    assert results == [BILLING_REFUSAL]
+    assert await status_of(world, message) == GatewayMessageStatus.PENDING
+
+
+async def test_ordinary_claim_refuses_in_todays_order_when_every_fact_trips(world: ScopeWorld) -> None:
+    # Given a claim whose agent trips a transfer, an upgrade run and notice, a billing stop, expiry and a dead owner.
+    message = await seed_message(world, world.held, "claim")
+    trips = Trips(world.db.first, WorkIds(world.held.id, world.owner.id, world.tenant_id))
+    await trips.trip(*EVERY_TRIP)
+    notice_required = required_refusal(trips.notice_id)
+    order: list[tuple[Trip, tuple[object, ...]]] = [
+        ("active_run", IN_PROGRESS_REFUSAL),  # the guest write section's read before the workspace flock
+        ("transfer", TRANSFER_REFUSAL),  # the section's fence after the flock
+        ("required_notice", notice_required),  # the gate under the claim's locks
+        ("billing", BILLING_REFUSAL),
+        ("expired", EXPIRED_REFUSAL),
+        ("owner", codes_refusal("owner_inactive", "tenant_inactive")),
+        ("tenant", codes_refusal("tenant_inactive")),
+    ]
+    # When each fact that wins is cleared in turn, then each next refusal takes over, with nothing claimed meanwhile.
+    for trip, expected in order:
+        assert await outcome(lambda: claim_ordinary_turn(world.held, message)) == expected, trip
+        assert await status_of(world, message) == GatewayMessageStatus.PENDING
+        await trips.clear(trip)
+    # Then with every fact cleared the same claim succeeds.
+    assert await outcome(lambda: claim_ordinary_turn(world.held, message)) == ACCEPTED
+    assert await status_of(world, message) == GatewayMessageStatus.DELIVERED
+
+
+async def test_shared_claim_raises_the_gate_but_swallows_eligibility_into_a_blocked_claim(world: ScopeWorld) -> None:
+    # Given the human lane's head and an agent that trips every fact.
+    session_id, message_id = await canonical_turn(world, "claim")
+    trips = Trips(world.db.first, WorkIds(world.held.id, world.owner.id, world.tenant_id))
+    await trips.trip(*EVERY_TRIP)
+    notice_required = required_refusal(trips.notice_id)
+    blocked: list[str | None] = []
+
+    async def claim() -> None:
+        result = await claim_shared_turn(SharedDispatchRequest(world.held.id, datetime.now(UTC), session_id))
+        blocked.append(result.blocked)
+
+    # When the claim runs, the gate's refusals raise in today's order: the section's, then the claim's own.
+    gate_order: list[tuple[Trip, tuple[object, ...]]] = [
+        ("active_run", IN_PROGRESS_REFUSAL),
+        ("transfer", TRANSFER_REFUSAL),
+        ("required_notice", notice_required),
+    ]
+    for trip, expected in gate_order:
+        assert await outcome(claim) == expected, trip
+        await trips.clear(trip)
+    # Then eligibility refusals no longer raise: authorization swallows them and the claim is blocked, not failed.
+    assert await outcome(claim) == ACCEPTED
+    assert blocked == ["agent_unavailable"]
+    assert await status_of(world, message_id) == GatewayMessageStatus.PENDING
+    await trips.clear("billing", "expired", "owner", "tenant")
+    assert await outcome(claim) == ACCEPTED
+    assert blocked[1:] == [None]
     assert await status_of(world, message_id) == GatewayMessageStatus.DELIVERED

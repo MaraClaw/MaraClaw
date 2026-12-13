@@ -12,7 +12,7 @@ from redis.exceptions import RedisError
 from app.config import get_settings
 from app.core.events import get_redis
 from app.core.permissions import check_agent_access, is_agent_expired
-from app.core.security import check_generations, load_user_principal
+from app.core.security import check_generations, load_user_principal_with_generations, require_identity
 from app.dao.chat_dao import chat_session_dao
 from app.db.session import optional_connection_ctx
 from app.records.agent import AgentRecord
@@ -65,16 +65,13 @@ async def authorize_identity(binding: ChatTicketBinding) -> tuple[UserRecord, Ag
     """Everything ``authorize`` checks except the deadline, which belongs to each socket rather than to its identity.
 
     Human-transcript delivery runs this once for every socket bound to the same identity and checks each socket's own
-    deadline with ``is_expired``.
+    deadline with ``is_expired``. Every call reads afresh: the principal with its identity and both generations in one
+    statement, then the agent with its transfer gate in one more, plus the permission rows a custom-mode decision needs.
     """
-    user = await load_user_principal(binding.user_id, fresh=True)
-    agent, level = await authorize_principal(
-        user,
-        binding.agent_id,
-        tenant_id=binding.tenant_id,
-        auth_generation=binding.auth_generation,
-        membership_generation=binding.membership_generation,
+    user = await load_user_principal_with_generations(
+        binding.user_id, auth=binding.auth_generation, membership=binding.membership_generation
     )
+    agent, level = await _authorize_agent(user, binding.agent_id, tenant_id=binding.tenant_id)
     return user, agent, level
 
 
@@ -82,9 +79,13 @@ async def authorize_principal(
     user: UserRecord, agent_id: uuid.UUID, *, tenant_id: uuid.UUID, auth_generation: int, membership_generation: int
 ) -> tuple[AgentRecord, str]:
     """Authorize a principal the caller has already loaded: both generations, its tenant, then access to the agent."""
-    if user.identity is None:
-        raise HTTPException(401, "Identity unavailable")
-    await check_generations(user.id, user.identity.id, auth=auth_generation, membership=membership_generation)
+    identity = require_identity(user)
+    await check_generations(user.id, identity.id, auth=auth_generation, membership=membership_generation)
+    return await _authorize_agent(user, agent_id, tenant_id=tenant_id)
+
+
+async def _authorize_agent(user: UserRecord, agent_id: uuid.UUID, *, tenant_id: uuid.UUID) -> tuple[AgentRecord, str]:
+    """What both authorizations end with: the membership's tenant, then fresh access to the agent and its expiry."""
     if user.tenant_id != tenant_id:
         raise HTTPException(403, "Membership changed")
     agent, level = await check_agent_access(user, agent_id, fresh=True, user_is_current=True)

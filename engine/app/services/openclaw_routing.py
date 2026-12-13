@@ -17,7 +17,7 @@ from app.records.gateway_message import GatewayMessageRecord
 from app.records.openclaw_dispatch import PreparedOpenClawMessage
 from app.services.agent_manager import guest_model_ref
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError, drain_on_cancel
-from app.services.agent_work_eligibility import load_agent_for_new_work
+from app.services.agent_work_eligibility import load_agent_for_gated_work
 from app.services.enterprise_llm import ensure_agent_company_models
 from app.services.llm.router import load_agent_model_bundle, select_turn_model
 from app.services.openclaw_enqueue import insert_prepared_message as _insert_prepared_message
@@ -40,7 +40,7 @@ from app.services.openclaw_native_capacity import (
 )
 from app.services.openclaw_native_dispatch import NativeDispatcher
 from app.services.openclaw_release_backoff import release_backoff
-from app.services.openclaw_update_gate import OpenClawUpdateGateError, assert_work_allowed
+from app.services.openclaw_update_gate import OpenClawUpdateGateError
 from app.services.openclaw_wake_claim import claim_wake as _claim_wake
 from app.services.quota_guard import AgentExpired
 from app.services.turn_timing import TurnOutcomeKind, TurnTimeline
@@ -62,8 +62,7 @@ async def prepare_openclaw_message(
 
     Raises ``OpenClawUpdateGateError`` before any config or model side effect.
     """
-    await assert_work_allowed(agent.id)
-    agent = await load_agent_for_new_work(agent.id)
+    agent = await load_agent_for_gated_work(agent.id)
     if not recently_ensured(agent):
         agent = await ensure_agent_company_models(agent)
     bundle = get_cached_bundle(agent)

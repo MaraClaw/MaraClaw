@@ -11,14 +11,18 @@ from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from httpx import ASGITransport, AsyncClient
 from pydantic import TypeAdapter, ValidationError
+from tests.rate_limit_fakes import install_limiter_redis
+from tests.route_dispatch import effective_routes
 from typing_extensions import TypeForm  # noqa: UP035 - pydantic TypeAdapter and GetPydanticSchema are typed against typing_extensions.TypeForm
 
+from app import main
 from app.api import advanced, agents, background_tasks, okr, relationships
 from app.core import permissions
 from app.core.domain.agents import AgentAccessReason, AgentSharingMode, PermissionAccessLevel, PermissionGrantScope
 from app.core.domain.users import UserRole
 from app.core.json_types import JsonObject
 from app.core.notification_kinds import NotificationKind
+from app.db.session import bind_crud_connection
 from app.records.agent import AgentPermissionRecord, AgentRecord
 from app.records.agent_agent_relationship import AgentAgentRelationshipRecord
 from app.records.agent_relationship import AgentRelationshipRecord
@@ -54,6 +58,7 @@ ROUTES = tuple(
         agents.runtime_router,
         relationships.router,
         okr.router,
+        okr.collection_router,
         advanced.router,
         advanced.metrics_router,
     )
@@ -92,6 +97,7 @@ async def client(actor: UserRecord) -> AsyncIterator[AsyncClient]:
     ):
         app.include_router(router, prefix="/api")
     app.include_router(okr.router)
+    app.include_router(okr.collection_router)
     app.dependency_overrides[agents.get_current_user] = lambda: actor
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://contracts") as transport:
@@ -440,6 +446,35 @@ async def test_daily_collection_preserves_error_statuses(
         call.assert_not_awaited()
     else:
         assert response.json() == {"detail": "disabled"}
+
+
+def test_only_daily_collection_and_regeneration_skip_the_request_wide_connection_among_okr_routes() -> None:
+    routes = [route for route in effective_routes(main.app) if route.path.startswith("/api/okr/")]
+    bindings = {
+        (route.path, route.methods): sum(
+            dependency.dependency is bind_crud_connection for dependency in route.context.dependencies
+        )
+        for route in routes
+    }
+
+    unbound = {path for (path, _methods), count in bindings.items() if count == 0}
+    assert ("/api/okr/trigger-daily-collection", frozenset({"POST"})) in bindings
+    assert unbound == {"/api/okr/trigger-daily-collection", "/api/okr/company-reports/regenerate"}
+    assert all(count == 1 for (path, _methods), count in bindings.items() if path not in unbound)
+
+
+async def test_daily_collection_still_requires_authentication_when_mounted_without_the_request_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call = AsyncMock()
+    monkeypatch.setattr(okr_daily_collection, "trigger_daily_collection_for_tenant", call)
+    install_limiter_redis(monkeypatch)
+
+    async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://contracts") as anonymous:
+        response = await anonymous.post("/api/okr/trigger-daily-collection")
+
+    assert response.status_code in {401, 403}
+    call.assert_not_awaited()
 
 
 @pytest.mark.parametrize("inspected", [False, True])

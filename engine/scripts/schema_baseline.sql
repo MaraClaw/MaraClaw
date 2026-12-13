@@ -2874,6 +2874,10 @@ END $$;
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_lease_expires_at ON tasks (lease_expires_at) WHERE claim_token IS NOT NULL$ddl$);
 
+-- Serves the goal supervisor's lease-ordered walk over live claims (`TaskDAO.list_live_claims`): its filter and order,
+-- so a page is an index range scan with no sort.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_live_claims ON tasks (lease_expires_at, id) WHERE status = 'doing' AND claim_token IS NOT NULL$ddl$);
+
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_agent_created_id ON tasks (agent_id, created_at DESC, id DESC)$ddl$);
 
 -- Serves the done-task retention purge; a task marked done without completed_at is aged from updated_at.

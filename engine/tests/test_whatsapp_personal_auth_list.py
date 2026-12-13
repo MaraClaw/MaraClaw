@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import anyio
 import pytest
+from anyio.abc import Process
 from fastapi import HTTPException
 from pydantic import ValidationError
 from tests.test_whatsapp_personal_diagnostics import connection
@@ -88,7 +89,7 @@ class RecordingPeer:
         self.connection = connection
         self.run_id = uuid4()
         self.token = "capability"
-        self.process = process
+        self.process: Process | None = process
         self.written = []
         self.media = MediaTransport(self.write, self.token)
 

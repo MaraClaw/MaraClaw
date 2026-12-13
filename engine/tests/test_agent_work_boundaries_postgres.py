@@ -5,6 +5,20 @@ import pytest
 from fastapi import HTTPException
 from tests.channel_submission_fixtures import ChannelDatabase, channel_db, receipt_db
 from tests.test_channel_event_receipts_postgres import counts
+from tests.work_admission_fixtures import (
+    BILLING_REFUSAL,
+    IN_PROGRESS_REFUSAL,
+    Trip,
+    Trips,
+    WorkIds,
+    checkpoints,
+    codes_refusal,
+    locks,
+    outcome,
+    real_preparation,
+    required_refusal,
+    trace_statements,
+)
 
 from app.core.domain.gateway import GatewayMessageStatus
 from app.core.json_types import uuid_from_row
@@ -127,3 +141,68 @@ async def test_accepted_queue_cannot_bypass_later_owner_disable(
         assert await fixture.db.first.fetchval("SELECT status FROM gateway_messages") == GatewayMessageStatus.PENDING
     execute.assert_not_awaited()
     ensure.assert_not_awaited()
+
+
+async def test_accepted_provider_turn_reads_policy_facts_once_per_checkpoint(
+    channel_db: ChannelDatabase, monkeypatch: pytest.MonkeyPatch
+):
+    fixture = channel_db
+    real_preparation(monkeypatch)
+    statements = trace_statements(monkeypatch)
+    async with transaction(fixture.db.first):
+        accepted = await accept_channel_event(fixture.event)
+    assert not accepted.replayed
+    # Eligibility after the receipt, preparation and enqueue each cost one projection and one billing read.
+    assert checkpoints(statements) == [["projection", "billing"]] * 3
+
+
+async def test_accepted_provider_turn_takes_its_locks_in_the_same_order(
+    channel_db: ChannelDatabase, monkeypatch: pytest.MonkeyPatch
+):
+    fixture = channel_db
+    real_preparation(monkeypatch)
+    statements = trace_statements(monkeypatch)
+    async with transaction(fixture.db.first):
+        await accept_channel_event(fixture.event)
+    assert locks(statements) == [
+        "lock:tenants:SHARE",
+        "lock:advisory",
+        "lock:agents:KEY SHARE",
+        "lock:chat_sessions:UPDATE",
+        "lock:tenants:SHARE",
+        "lock:chat_sessions:UPDATE",
+        "lock:agents:KEY SHARE",
+        "lock:chat_sessions:UPDATE",
+    ]
+
+
+@pytest.mark.parametrize("trip", ["billing", "transfer", "active_run", "required_notice"])
+async def test_stopped_or_gated_provider_event_leaves_no_receipt_quota_or_queue(
+    channel_db: ChannelDatabase, monkeypatch: pytest.MonkeyPatch, trip: Trip
+):
+    # Given the real preparation, so the upgrade gate runs, and one fact that refuses new work.
+    fixture = channel_db
+    real_preparation(monkeypatch)
+    trips = Trips(fixture.db.second, WorkIds(fixture.db.agent.id, fixture.db.user.id, fixture.tenant_id))
+    await trips.trip(trip)
+    expected = {
+        "billing": BILLING_REFUSAL,
+        "transfer": codes_refusal("transfer_pending"),
+        "active_run": IN_PROGRESS_REFUSAL,
+        "required_notice": required_refusal(trips.notice_id),
+    }[trip]
+
+    async def accept() -> None:
+        async with transaction(fixture.db.first):
+            await accept_channel_event(fixture.event)
+
+    # When the event arrives, the refusal rolls the whole intake back.
+    assert await outcome(accept) == expected
+    assert await counts(fixture) == {
+        "receipts": 0,
+        "messages": 0,
+        "enqueued": 0,
+        "intents": 0,
+        "charged": 0,
+        "creator_charged": 0,
+    }

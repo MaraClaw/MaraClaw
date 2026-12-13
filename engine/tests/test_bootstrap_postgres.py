@@ -1496,6 +1496,32 @@ async def test_heartbeat_indexes_are_partial_and_a_lost_one_is_rebuilt_without_r
     ]
 
 
+_LIVE_CLAIM_INDEX_ROWS = (
+    "SELECT i.relname AS name, i.oid::text AS oid, pg_relation_filenode(i.oid)::bigint AS node, "
+    "x.indisvalid AS valid, pg_get_indexdef(i.oid) AS definition "
+    "FROM pg_class i JOIN pg_index x ON x.indexrelid = i.oid WHERE x.indrelid = 'tasks'::regclass "
+    "AND i.relname IN ('ix_tasks_lease_expires_at', 'ix_tasks_live_claims') ORDER BY i.relname"
+)
+
+
+async def test_the_live_claim_index_is_partial_beside_the_lease_index_and_a_rerun_leaves_both_alone(
+    schema_db: DbConnection,
+) -> None:
+    # Given the baseline bootstrapped once.
+    await bootstrap_db.main()
+    first = await schema_db.fetchall(_LIVE_CLAIM_INDEX_ROWS)
+    # Then the lease index is still there and the live-claim index is one partial btree in the supervisor's order.
+    assert [row["name"] for row in first] == ["ix_tasks_lease_expires_at", "ix_tasks_live_claims"]
+    live = str(first[1]["definition"])
+    assert ".tasks USING btree (lease_expires_at, id) WHERE" in live
+    for token in ("status = 'doing'", "claim_token IS NOT NULL"):
+        assert token in live, live
+    assert all(row["valid"] for row in first)
+    # When the baseline reruns, Then neither index was dropped, rebuilt or replaced.
+    await bootstrap_db.main()
+    assert await schema_db.fetchall(_LIVE_CLAIM_INDEX_ROWS) == first
+
+
 async def test_clearing_messages_revokes_bindings_only_for_a_canonical_session_id(schema_db: DbConnection) -> None:
     # Given a bootstrapped schema, a bound web session, and a bound agent transfer trigger left as defined.
     await bootstrap_db.main()

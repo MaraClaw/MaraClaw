@@ -11,14 +11,28 @@ from typing import Any, Self, cast
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
+import anyio
+import httpx
 import pytest
 from psycopg import AsyncConnection
 from psycopg.pq import TransactionStatus
 from psycopg.rows import DictRow
+from tests.okr_collection_postgres_fixtures import (
+    CollectionWorld,
+    StalledProvider,
+    collection_world,
+    schema_db,
+    seed_mixed_roster,
+)
+from tests.rate_limit_fakes import install_limiter_redis
 from tests.test_redis_cache import FakeRedis
 
+from app import main
 from app.core import access_cache, redis_cache
+from app.core.security import get_current_user
 from app.dao.cache_invalidation_dao import cache_invalidation_dao
+from app.dao.chat_dao import chat_session_dao
+from app.dao.org_member_dao import org_member_dao
 from app.db import pool as pool_module, session as session_module
 from app.db.connection import DbConnection
 from app.db.session import (
@@ -30,9 +44,13 @@ from app.db.session import (
     transaction,
 )
 from app.records.user import UserRecord
-from app.services import agent_setup_lock, openclaw_update_exclusion as exclusion
+from app.services import agent_setup_lock, okr_daily_collection, openclaw_update_exclusion as exclusion
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError, setup_workspace_lock
+from app.services.agent_tool_exec.channel_provider_common import _save_channel_message
+from app.services.agent_tool_exec.platform_messaging import _send_platform_message
 from transaction_pool_fakes import CountingPool
+
+__all__ = ["collection_world", "schema_db"]
 
 _REAL_FLUSH_VERSIONS = redis_cache.flush_deferred_versions
 _REAL_FLUSH_ACL = access_cache.flush_deferred_acl
@@ -1017,3 +1035,95 @@ async def test_connections_not_bound_to_a_request_never_get_a_lock_timeout(monke
         await db.execute("SELECT 1")
 
     assert all("lock_timeout" not in query for query, _params in raw.executed)
+
+
+@pytest.mark.asyncio
+async def test_manual_okr_collection_leaves_the_only_connection_free_while_a_provider_stalls(
+    collection_world: CollectionWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a pool of size one, a roster that reaches every provider route and a provider that stalls on its first send
+    world = collection_world
+    _ = await seed_mixed_roster(world)
+    provider = StalledProvider()
+    monkeypatch.setattr(okr_daily_collection, "_send_platform_message", provider)
+    monkeypatch.setattr(okr_daily_collection, "_send_channel_message", provider)
+    monkeypatch.setattr(okr_daily_collection, "_send_message_to_agent", provider)
+
+    async def current_user() -> UserRecord:
+        return world.admin
+
+    monkeypatch.setitem(main.app.dependency_overrides, get_current_user, current_user)
+    install_limiter_redis(monkeypatch)
+    responses: list[httpx.Response] = []
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://okr") as client:
+
+        async def collect() -> None:
+            responses.append(await client.post("/api/okr/trigger-daily-collection"))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(collect)
+            try:
+                # When an unrelated query asks for a connection while the first send is blocked
+                with anyio.fail_after(5):
+                    await provider.entered.wait()
+                with anyio.fail_after(2):
+                    async with connection_ctx() as db:
+                        assert await db.fetchval("SELECT 1") == 1
+            finally:
+                provider.release.set()
+
+    # Then it got one, and the route still answered with the synchronous counts
+    assert responses[0].status_code == 200
+    assert responses[0].json()["status"] == "accepted"
+    assert responses[0].json()["member_count"] == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("injected", [True, False], ids=["session update fails", "session update succeeds"])
+@pytest.mark.parametrize("writer", ["platform", "channel"])
+async def test_message_and_session_writes_commit_together_or_not_at_all(
+    collection_world: CollectionWorld, monkeypatch: pytest.MonkeyPatch, writer: str, injected: bool
+) -> None:
+    # Given a session update that fails after the message insert (or does not), with no request transaction around the writers
+    world = collection_world
+    roster = await seed_mixed_roster(world)
+    real_update = chat_session_dao.update
+
+    async def failing_update(*, db_obj, obj_in):
+        if "last_message_at" in obj_in:
+            raise RuntimeError("injected")
+        return await real_update(db_obj=db_obj, obj_in=obj_in)
+
+    if injected:
+        monkeypatch.setattr(chat_session_dao, "update", failing_update)
+    # When the platform helper or the channel save writes its message and session update
+    if writer == "platform":
+        reply = await _send_platform_message(world.agent_id, {"username": "Pia Platform", "message": "hello"})
+        assert reply.startswith("❌" if injected else "✅")
+    else:
+        member = await org_member_dao.get(roster.members["Eve"])
+        assert member is not None
+        save = _save_channel_message(
+            None,
+            agent_id=world.agent_id,
+            org_member=member,
+            external_conv_id="slack_D1",
+            source_channel="slack",
+            message_text="hello",
+            log_label="Slack",
+        )
+        if injected:
+            with pytest.raises(RuntimeError, match="injected"):
+                await save
+        else:
+            await save
+    # Then both rows exist or neither does
+    stored = await world.db.fetchval(
+        "SELECT count(*) FROM chat_messages WHERE agent_id = %(agent)s", {"agent": world.agent_id}
+    )
+    stamped = await world.db.fetchval(
+        "SELECT count(*) FROM chat_sessions WHERE agent_id = %(agent)s AND last_message_at IS NOT NULL",
+        {"agent": world.agent_id},
+    )
+    assert (stored, stamped) == ((0, 0) if injected else (1, 1))

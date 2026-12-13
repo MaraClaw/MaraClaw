@@ -9,6 +9,7 @@ or a lapsed lease) tells the chat the task was started from once, through ``chat
 
 from collections.abc import Sequence
 from enum import StrEnum
+from time import monotonic
 from typing import Final
 from uuid import UUID
 
@@ -28,6 +29,9 @@ TASK_LEASE_GRACE_SECONDS: Final = 120
 # System agents and agents with no organization have no tier to count task goals by.
 UNTIERED_CONCURRENT_TASK_GOALS: Final = 1
 RECOVERY_INTERVAL_SECONDS: Final = 30
+# How long one supervision cycle keeps starting work: the loop starts no further slice after it, a slice starts no
+# further claim after it and gives up on guest reads that have not answered by then. Recovery runs after every cycle.
+SUPERVISION_SLICE_SECONDS: Final = 20.0
 RECOVERY_BATCH: Final = 100
 PROGRESS_BUDGET_SECONDS: Final = 300.0
 RECOVERY_LOG: Final = "⚠️ Execution lease expired; the task was returned to pending and was not rerun"
@@ -100,17 +104,25 @@ async def _tell_chats(recovered: Sequence[RecoveredTask]) -> None:
 
 
 async def supervise_goals() -> None:
-    """One supervisor pass; a failure is logged and never keeps lapsed leases from being recovered right after it."""
+    """One cycle of supervision: slices back to back while the walk over the live claims goes on and time is left.
+
+    The cycle is bounded by ``SUPERVISION_SLICE_SECONDS`` (plus the claim the last slice was in), however slow the guests
+    are, so lapsed leases are recovered right after every cycle; the walk picks up where it stopped on the next cycle.
+    A failure is logged and never keeps them from being recovered.
+    """
     from app.services.task_goal_supervisor import supervise_task_goals
 
+    started = monotonic()
     try:
-        await supervise_task_goals()
+        more = True
+        while more and monotonic() - started < SUPERVISION_SLICE_SECONDS:
+            more = await supervise_task_goals()
     except Exception as error:
         logger.warning("[TaskLease] Task goal supervision pass failed: {}", error)
 
 
 async def task_lease_recovery_loop() -> None:
-    """Worker-role loop: settle live task goals, then recover lapsed leases; no startup sweep.
+    """Worker-role loop: settle live task goals, then recover lapsed leases, every cycle; no startup sweep.
 
     The supervisor settles claims whose lease is live; recovery only returns a claim nobody settled to ``pending``.
     """

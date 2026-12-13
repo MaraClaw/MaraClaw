@@ -136,6 +136,9 @@ class SessionGoalUnreadableError(Exception):
         return self.code
 
 
+type GoalRead = SessionGoal | SessionGoalUnreadableError | None
+
+
 @contextmanager
 def _open_contained(root: Path, relative: PurePosixPath) -> Generator[int]:
     with ExitStack() as stack:
@@ -243,29 +246,32 @@ class TranscriptSource:
             raise ReplyMediaError("ambiguous_terminal_media")
         return candidates[0] if candidates else None
 
-    def goal(self, session_key: str) -> SessionGoal | None:
-        """The goal of one session from its ``session_nodes`` entry, under the same progress deadline as every read.
+    def goals(self, session_keys: Sequence[str]) -> dict[str, GoalRead]:
+        """The goal of every session in ``session_keys`` from its ``session_nodes`` entry, in one read-only snapshot.
 
-        ``None`` when there is nothing to read: no ``session_nodes`` table, no entry for ``session_key``, or an entry
-        without a goal object. An entry or goal that is there but untrustworthy (oversized, ambiguous, malformed, no id
-        or status, an unknown status) raises :class:`SessionGoalUnreadableError` with a code that never carries guest text.
-        SQLite failures propagate.
+        Each key gets its own outcome as a value: a :class:`SessionGoal`, ``None`` when there is nothing to read (no
+        ``session_nodes`` table, no entry for the key, or an entry without a goal object), or a
+        :class:`SessionGoalUnreadableError` for an entry or goal that is there but untrustworthy (oversized, ambiguous,
+        malformed, no id or status, an unknown status) or a SQLite failure on that key alone; its code never carries
+        guest text. One bad key never hides its siblings. Each key reads under its own progress deadline. A failure of
+        the snapshot itself (open, ``BEGIN``, the table check) propagates.
         """
+        found: dict[str, GoalRead] = {}
         with self.connect() as db:
+            _ = db.execute("BEGIN")
             db.set_progress_handler(_deadline_handler(2), 1000)
-            tables = _cells.validate_python(
-                db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_nodes'").fetchall()
-            )
-            if not tables:
-                return None
-            rows = _cells.validate_python(
-                db.execute(
-                    "SELECT CASE WHEN length(entry_json) <= ? THEN entry_json END FROM session_nodes "
-                    "WHERE session_key = ? LIMIT 2",
-                    (MAX_EVENT_BYTES, session_key),
-                ).fetchall()
-            )
-        return _goal_of(rows)
+            has_entries = _has_session_nodes(db)
+            for key in dict.fromkeys(session_keys):
+                db.set_progress_handler(_deadline_handler(2), 1000)
+                try:
+                    found[key] = _goal_of(_goal_rows(db, key) if has_entries else [])
+                except SessionGoalUnreadableError as unreadable:
+                    found[key] = unreadable
+                except ValidationError:
+                    found[key] = SessionGoalUnreadableError("malformed_entry")
+                except sqlite3.Error:
+                    found[key] = SessionGoalUnreadableError("read_failed")
+        return found
 
 
 @contextmanager
@@ -285,10 +291,35 @@ def open_transcript(root: Path) -> Generator[TranscriptSource]:
         yield TranscriptSource(hint, uri)
 
 
-def read_session_goal(agent_dir: Path, session_key: str) -> SessionGoal | None:
-    """The goal of one session in the agent database under ``agent_dir``; blocking, so call it off the event loop."""
-    with open_transcript(agent_dir) as source:
-        return source.goal(session_key)
+def read_session_goals(agent_dir: Path, session_keys: Sequence[str]) -> dict[str, GoalRead]:
+    """The goal of every session in one guest's agent database; blocking, so call it off the event loop.
+
+    A database that cannot be opened or read, a missing file included, leaves every key unreadable
+    (``database_unreadable``): unlike a guest read for evidence, a missing database never means no goal.
+    """
+    try:
+        with open_transcript(agent_dir) as source:
+            return source.goals(session_keys)
+    except OSError, sqlite3.Error:
+        return {key: SessionGoalUnreadableError("database_unreadable") for key in session_keys}
+
+
+def _has_session_nodes(db: sqlite3.Connection) -> bool:
+    return bool(
+        _cells.validate_python(
+            db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_nodes'").fetchall()
+        )
+    )
+
+
+def _goal_rows(db: sqlite3.Connection, session_key: str) -> list[tuple[str | None]]:
+    return _cells.validate_python(
+        db.execute(
+            "SELECT CASE WHEN length(entry_json) <= ? THEN entry_json END FROM session_nodes "
+            "WHERE session_key = ? LIMIT 2",
+            (MAX_EVENT_BYTES, session_key),
+        ).fetchall()
+    )
 
 
 def _goal_of(rows: list[tuple[str | None]]) -> SessionGoal | None:
