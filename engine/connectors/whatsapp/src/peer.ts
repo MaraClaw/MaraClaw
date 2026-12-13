@@ -1,9 +1,22 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
-import { BridgeFault, MAX_FRAME_BYTES, messagePayload } from "./protocol.js";
+import { assertNever, BridgeFault, MAX_FRAME_BYTES, messagePayload } from "./protocol.js";
 import type { ChildFrame, ChildPayload, Json, ParentFrame } from "./protocol.js";
 import { diagnostic, safeCategory } from "./diagnostics.js";
+import type { Diagnostic } from "./diagnostics.js";
 import { mediaPayload } from './media_protocol.js';
 
+type AuthRequest = Extract<ChildPayload, { type: "auth_get" | "auth_set" | "creds_set" | "auth_list_ids" }>;
+/** The fixed-enum category and a count an RPC reports; never ids, cursors or values. */
+function rpcShape(payload: AuthRequest): Pick<Diagnostic, 'category' | 'categories'> & { readonly count: number } {
+  switch (payload.type) {
+    case 'auth_get': return { category: safeCategory(payload.category), categories: [], count: payload.ids.length };
+    case 'auth_list_ids': return { category: safeCategory(payload.category), categories: [], count: payload.limit };
+    case 'creds_set': return { category: 'creds', categories: [], count: 1 };
+    case 'auth_set': return { category: 'other', count: payload.batches.reduce((n, batch) => n + Object.keys(batch.values).length, 0),
+      categories: [...new Set(payload.batches.map(batch => safeCategory(batch.category)))] };
+    default: return assertNever(payload);
+  }
+}
 type Pending = { readonly resolve: (value: Json) => void; readonly reject: (error: BridgeFault) => void; readonly onClose: () => void; readonly timer: NodeJS.Timeout };
 export class Peer {
   private readonly pending = new Map<string, Pending>();
@@ -25,13 +38,11 @@ export class Peer {
     if (Buffer.byteLength(line) > MAX_FRAME_BYTES) throw new BridgeFault();
     this.write(`${line}\n`);
   }
-  request(payload: Extract<ChildPayload, { type: "auth_get" | "auth_set" | "creds_set" }>): Promise<Json> {
+  request(payload: AuthRequest): Promise<Json> {
     if (this.pending.size >= 128 || !this.active) return Promise.reject(new BridgeFault("auth_store_failed"));
     const id = randomUUID();
     const started = performance.now();
-    const category = payload.type === 'auth_get' ? safeCategory(payload.category) : payload.type === 'creds_set' ? 'creds' : 'other';
-    const count = payload.type === 'auth_get' ? payload.ids.length : payload.type === 'creds_set' ? 1 : payload.batches.reduce((n, batch) => n + Object.keys(batch.values).length, 0);
-    const categories = payload.type === 'auth_set' ? [...new Set(payload.batches.map(batch => safeCategory(batch.category)))] : [];
+    const { category, categories, count } = rpcShape(payload);
     const context = { type: 'diagnostic', stage: 'auth_rpc', operation: payload.type, category, categories, count, rpc_id: id } as const;
     diagnostic(this, { ...context, event: 'start' });
     return new Promise<Json>((resolve, reject) => {

@@ -42,6 +42,9 @@ export class ControlledTransport implements Transport {
   async *download(_message: WAMessage, _signal: AbortSignal): AsyncGenerator<Uint8Array> { yield Buffer.from('controlled media'); }
 }
 
+/** The key-id order the bridge expects from the parent: UTF-8 byte order, never a database locale. */
+export const byteOrder = (a: string, b: string): number => Buffer.compare(Buffer.from(a), Buffer.from(b));
+
 export class ParentStore {
   readonly frames: Frame[] = [];
   get businessFrames(): Frame[] { return this.frames.filter(frame => frame.type !== 'diagnostic'); }
@@ -57,7 +60,7 @@ export class ParentStore {
     const raw: unknown = JSON.parse(line);
     const frame = child.parse(raw);
     this.frames.push(frame);
-    if (this.automatic && ['auth_get', 'auth_set', 'creds_set'].includes(frame.type)) {
+    if (this.automatic && ['auth_get', 'auth_set', 'creds_set', 'auth_list_ids'].includes(frame.type)) {
       queueMicrotask(() => this.ack(frame));
     }
   }
@@ -85,6 +88,14 @@ export class ParentStore {
         const result: Record<string, Json> = {};
         for (const id of ids) { const entry = stored[id]; if (entry !== undefined) result[id] = entry; }
         value = result;
+        break;
+      }
+      case 'auth_list_ids': {
+        const category = z.string().parse(frame['category']);
+        const after = z.string().nullable().parse(frame['after']);
+        const limit = z.int().min(1).parse(frame['limit']);
+        value = Object.keys(this.values.get(category) ?? {}).sort(byteOrder)
+          .filter(id => after === null || byteOrder(id, after) > 0).slice(0, limit);
         break;
       }
       case 'creds_set': break;

@@ -4,6 +4,9 @@ import { mediaCommands, mediaOffer } from './media_protocol.js';
 import type { MediaPayload } from './media_protocol.js';
 
 export const MAX_FRAME_BYTES = 1024 * 1024;
+/** `auth_list_ids` page size and the longest key id the parent lists (UTF-8 bytes). JSON escapes one byte to at most six, so a full page of longest ids stays under a fifth of `MAX_FRAME_BYTES`. */
+export const AUTH_LIST_PAGE_LIMIT = 64;
+export const AUTH_LIST_ID_MAX_BYTES = 512;
 export const jsonValue = z.json();
 export type Json = z.infer<typeof jsonValue>;
 export const jsonObject = z.record(z.string().max(512), jsonValue);
@@ -33,6 +36,7 @@ export type ChildPayload =
   | Diagnostic
   | MediaPayload
   | { readonly type: "auth_get"; readonly category: string; readonly ids: readonly string[] }
+  | { readonly type: "auth_list_ids"; readonly category: string; readonly after: string | null; readonly limit: number }
   | { readonly type: "auth_set"; readonly batches: readonly AuthBatch[] }
   | { readonly type: "creds_set"; readonly creds: string }
   | { readonly type: "ready" }

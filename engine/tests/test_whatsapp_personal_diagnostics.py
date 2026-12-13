@@ -15,7 +15,7 @@ from app.core.logging.service import LoggingService
 from app.db.errors import DbError
 from app.records.whatsapp_personal import PersonalConnection
 from app.services.channels import whatsapp_personal_diagnostics as diagnostics
-from app.services.channels.whatsapp_personal_protocol import AuthBatch, AuthGet, AuthSet, CredsSet
+from app.services.channels.whatsapp_personal_protocol import AuthBatch, AuthGet, AuthListIds, AuthSet, CredsSet
 
 CANARIES = (
     "canary-qr",
@@ -123,6 +123,46 @@ def test_auth_get_event_logs_the_sdk_category_or_other(connection, capture_logs,
     rendered = "".join(chunks)
     assert expected in rendered
     assert all(secret not in rendered for secret in CANARIES)
+
+
+def test_diagnostic_accepts_the_list_operation():
+    data = {"type": "diagnostic", "id": "frame", "token": CANARIES[4], "stage": "auth_rpc", "event": "start"}
+    frame = diagnostics.diagnostic_frame.validate_json(json.dumps({**data, "operation": "auth_list_ids"}))
+    assert isinstance(frame, diagnostics.Diagnostic)
+    assert frame.operation == "auth_list_ids"
+
+
+def test_auth_list_ids_event_logs_the_category_and_a_count_but_never_the_cursor(connection, capture_logs):
+    _, chunks = capture_logs
+    frame = AuthListIds(
+        type="auth_list_ids", id=str(uuid4()), token=CANARIES[4], category="message-secret", after=CANARIES[3], limit=64
+    )
+    diagnostics.auth_event(connection, uuid4(), frame, "start", monotonic())
+    rendered = "".join(chunks)
+    for expected in ("operation=auth_list_ids", "category=message-secret", "count=64"):
+        assert expected in rendered
+    assert all(secret not in rendered for secret in CANARIES)
+
+
+async def test_observed_frame_logs_a_page_without_its_ids(connection, capture_logs, monkeypatch):
+    fmt, chunks = capture_logs
+    ids = [CANARIES[3], CANARIES[2]]
+    frame = AuthListIds(
+        type="auth_list_ids", id=str(uuid4()), token=CANARIES[4], category=CANARIES[2], after=CANARIES[3], limit=64
+    )
+
+    async def handle_frame(actual_connection, actual_frame):
+        assert actual_frame is frame
+        return ids
+
+    monkeypatch.setattr(diagnostics, "handle_frame", handle_frame)
+    assert await diagnostics.observed_frame(connection, uuid4(), frame) is ids
+    rendered = "".join(chunks)
+    for expected in ("auth_rpc", "auth_list_ids", "category=other", "committed"):
+        assert expected in rendered
+    assert all(secret not in rendered for secret in CANARIES)
+    if fmt == "json":
+        assert [json.loads(line)["extra"]["event"] for line in chunks] == ["start", "committed"]
 
 
 def test_auth_set_event_logs_each_distinct_category_once(connection, capture_logs):

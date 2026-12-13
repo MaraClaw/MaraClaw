@@ -1,6 +1,6 @@
 import base64
 import re
-from typing import Annotated, ClassVar, Literal, Self
+from typing import Annotated, ClassVar, Final, Literal, Self
 
 from pydantic import (
     AwareDatetime,
@@ -13,6 +13,11 @@ from pydantic import (
     model_validator,
 )
 
+# `auth_list_ids` page size and the longest key id the parent lists, in UTF-8 bytes. JSON escapes one byte to at most six,
+# so a full page of longest ids stays under a fifth of the 1 MiB frame cap. Mirrors `AUTH_LIST_*` in the bridge's protocol.ts.
+AUTH_LIST_PAGE_LIMIT: Final = 64
+AUTH_LIST_ID_MAX_BYTES: Final = 512
+
 
 class Frame(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid", strict=True)
@@ -24,6 +29,13 @@ class AuthGet(Frame):
     type: Literal["auth_get"]
     category: str = Field(min_length=1, max_length=256)
     ids: list[str] = Field(max_length=10000)
+
+
+class AuthListIds(Frame):
+    type: Literal["auth_list_ids"]
+    category: str = Field(min_length=1, max_length=256)
+    after: str | None = Field(max_length=AUTH_LIST_ID_MAX_BYTES)
+    limit: int = Field(ge=1, le=AUTH_LIST_PAGE_LIMIT)
 
 
 class AuthBatch(BaseModel):
@@ -40,6 +52,11 @@ class AuthSet(Frame):
 class CredsSet(Frame):
     type: Literal["creds_set"]
     creds: str = Field(min_length=1, max_length=1000000)
+
+
+type AuthFrame = AuthGet | AuthListIds | AuthSet | CredsSet
+# Child requests the parent answers with a `result` frame; every place that classifies auth frames uses this tuple.
+AUTH_FRAMES: Final = (AuthGet, AuthListIds, AuthSet, CredsSet)
 
 
 class Ready(Frame):
@@ -155,5 +172,7 @@ class SendResult(Frame):
     outcome: Literal["accepted", "rejected", "uncertain"]
 
 
-type ChildFrame = AuthGet | AuthSet | CredsSet | Ready | QR | Identity | Message | Closed | SendResult | TransferFrame
+type ChildFrame = (
+    AuthGet | AuthListIds | AuthSet | CredsSet | Ready | QR | Identity | Message | Closed | SendResult | TransferFrame
+)
 child_frame = TypeAdapter(Annotated[ChildFrame, Field(discriminator="type")])

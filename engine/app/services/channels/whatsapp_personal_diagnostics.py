@@ -12,7 +12,7 @@ from app.core.logging import logger
 from app.db.errors import DbError
 from app.records.whatsapp_personal import PersonalConnection
 from app.services.channels.whatsapp_personal_events import handle_frame
-from app.services.channels.whatsapp_personal_protocol import AuthGet, AuthSet, ChildFrame, CredsSet, Frame
+from app.services.channels.whatsapp_personal_protocol import AUTH_FRAMES, AuthFrame, ChildFrame, Frame
 
 Category = Literal[
     "pre-key",
@@ -102,7 +102,7 @@ class Diagnostic(Frame):
         "parent_frame",
     ]
     event: Literal["start", "committed", "failure", "update", "finished"]
-    operation: Literal["auth_get", "auth_set", "creds_set"] | None = None
+    operation: Literal["auth_get", "auth_set", "creds_set", "auth_list_ids"] | None = None
     frame_type: Literal["ready", "qr", "identity", "message", "closed", "send_result"] | None = None
     category: Category | None = None
     categories: list[Category] | None = Field(default=None, max_length=13)
@@ -173,7 +173,7 @@ def log_diagnostic(connection: PersonalConnection, run_id: UUID, frame: Diagnost
 def auth_event(
     connection: PersonalConnection,
     run_id: UUID,
-    frame: AuthGet | AuthSet | CredsSet,
+    frame: AuthFrame,
     event: Literal["start", "committed", "failure"],
     started: float,
     error: BaseException | None = None,
@@ -182,16 +182,17 @@ def auth_event(
         rpc_id = UUID(frame.id)
     except ValueError:
         rpc_id = None
-    category = frame.category if isinstance(frame, AuthGet) else "creds" if isinstance(frame, CredsSet) else "other"
+    match frame.type:
+        case "auth_get":
+            category, count = frame.category, len(frame.ids)
+        case "auth_list_ids":
+            category, count = frame.category, frame.limit
+        case "creds_set":
+            category, count = "creds", 1
+        case "auth_set":
+            category, count = "other", sum(len(b.values) for b in frame.batches)
     if category not in _CATEGORIES:
         category = "other"
-    count = (
-        len(frame.ids)
-        if isinstance(frame, AuthGet)
-        else 1
-        if isinstance(frame, CredsSet)
-        else sum(len(b.values) for b in frame.batches)
-    )
     data = {
         "type": "diagnostic",
         "id": "internal",
@@ -201,7 +202,7 @@ def auth_event(
         "operation": frame.type,
         "category": category,
         "categories": list(dict.fromkeys(b.category if b.category in _CATEGORIES else "other" for b in frame.batches))
-        if isinstance(frame, AuthSet)
+        if frame.type == "auth_set"
         else [],
         "rpc_id": rpc_id,
         "count": count,
@@ -236,7 +237,7 @@ def failed(connection: PersonalConnection, run_id: UUID, error: BaseException) -
 
 
 async def observed_frame(connection: PersonalConnection, run_id: UUID, frame: ChildFrame) -> JsonValue:
-    if not isinstance(frame, (AuthGet, AuthSet, CredsSet)):
+    if not isinstance(frame, AUTH_FRAMES):
         context = {
             "type": "diagnostic",
             "id": "internal",

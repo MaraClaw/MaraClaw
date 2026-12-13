@@ -14,7 +14,7 @@ export const diagnosticSchema = z.strictObject({
   stage: z.enum(['init', 'auth_initial_decode', 'auth_read', 'auth_key_decode', 'auth_write_encode', 'auth_rpc',
     'connection', 'reconnect', 'identity', 'intake', 'send', 'stop', 'bridge_eof', 'worker_exit']),
   event: z.enum(['start', 'committed', 'failure', 'update', 'finished']),
-  operation: z.enum(['auth_get', 'auth_set', 'creds_set']).optional(),
+  operation: z.enum(['auth_get', 'auth_set', 'creds_set', 'auth_list_ids']).optional(),
   category: categorySchema.optional(), categories: z.array(categorySchema).max(13).optional(), rpc_id: z.uuid().optional(),
   count: z.int().min(0).max(1000000).optional(), dropped: z.int().min(0).max(1000000).optional(),
   drop_reasons: z.array(dropReasonSchema).max(10).optional(), event_kind: z.enum(['notify', 'append']).optional(),
