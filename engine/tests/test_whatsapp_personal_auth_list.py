@@ -1,5 +1,6 @@
 import json
 import sys
+from collections.abc import Mapping
 from uuid import uuid4
 
 import anyio
@@ -8,6 +9,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from tests.test_whatsapp_personal_diagnostics import connection
 
+from app.core.json_types import JsonValue
 from app.services.channels import whatsapp_personal_events as events
 from app.services.channels.whatsapp_personal_child import PersonalChild
 from app.services.channels.whatsapp_personal_media_reader import AuthStoreFailedError, IntakeQueues, read_frames
@@ -33,7 +35,7 @@ LIST = {
 }
 
 
-def without(frame: dict[str, object], field: str) -> dict[str, object]:
+def without(frame: Mapping[str, object], field: str) -> dict[str, object]:
     return {key: value for key, value in frame.items() if key != field}
 
 
@@ -73,7 +75,7 @@ async def test_handle_frame_answers_a_page_request_from_the_dao(connection, monk
         return ["10000000002@s.whatsapp.net_10000000001@s.whatsapp.net_ABC", "a_b_c"]
 
     monkeypatch.setattr(events, "list_auth_ids", page)
-    frame = AuthListIds(**{**LIST, "after": "cursor"})
+    frame = AuthListIds.model_validate({**LIST, "after": "cursor"})
     assert await events.handle_frame(connection, frame) == [
         "10000000002@s.whatsapp.net_10000000001@s.whatsapp.net_ABC",
         "a_b_c",
@@ -137,7 +139,9 @@ async def test_the_frame_reader_fails_closed_when_a_page_cannot_be_read(connecti
 
 async def test_worst_case_page_stays_far_below_the_frame_cap_through_the_real_writer(connection):
     # Control characters expand six-fold in JSON, the worst case for a byte of key id.
-    ids = [f"{index:03d}".ljust(AUTH_LIST_ID_MAX_BYTES, "\x01") for index in range(AUTH_LIST_PAGE_LIMIT)]
+    ids: list[JsonValue] = [
+        f"{index:03d}".ljust(AUTH_LIST_ID_MAX_BYTES, "\x01") for index in range(AUTH_LIST_PAGE_LIMIT)
+    ]
     reader = "import sys; print(len(sys.stdin.buffer.readline()))"
     process = await anyio.open_process([sys.executable, "-I", "-c", reader])
     child = PersonalChild(connection)
