@@ -20,7 +20,7 @@ OKR_BUILTIN_TOOLS: list[BuiltinToolDefinition] = [
         ),
         "category": "okr",
         "icon": "🎯",
-        "is_default": True,
+        "is_default": False,
         "parameters_schema": {
             "type": "object",
             "properties": {
@@ -47,7 +47,7 @@ OKR_BUILTIN_TOOLS: list[BuiltinToolDefinition] = [
         ),
         "category": "okr",
         "icon": "🎯",
-        "is_default": True,
+        "is_default": False,
         "parameters_schema": {
             "type": "object",
             "properties": {},
@@ -65,7 +65,7 @@ OKR_BUILTIN_TOOLS: list[BuiltinToolDefinition] = [
         ),
         "category": "okr",
         "icon": "📈",
-        "is_default": True,
+        "is_default": False,
         "parameters_schema": {
             "type": "object",
             "properties": {

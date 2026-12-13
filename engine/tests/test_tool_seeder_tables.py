@@ -6,7 +6,7 @@ from app.core.json_types import is_json_object
 from app.services import tool_seeder
 
 TABLE_COUNTS = {
-    "BUILTIN_TOOLS": 93,
+    "BUILTIN_TOOLS": 89,
     "OKR_BUILTIN_TOOLS": 3,
     "DEPLOY_BUILTIN_TOOLS": 6,
 }
@@ -21,13 +21,6 @@ REQUIRED_TOOL_KEYS = {
     "parameters_schema",
     "config",
     "config_schema",
-}
-
-CURRENT_DUPLICATE_SEEDED_NAMES = {
-    "get_okr": 2,
-    "get_my_okr": 2,
-    "update_kr_content": 2,
-    "update_kr_progress": 2,
 }
 
 AGENT_TOOLS_ONLY_NAMES = {
@@ -128,14 +121,14 @@ def test_each_public_tool_table_uses_the_current_required_key_shape():
             assert isinstance(entry["config_schema"], dict)
 
 
-def test_seeded_tool_names_record_current_duplicate_names():
-    # Given: current composed seeded names are not unique yet.
+def test_seeded_tool_names_are_unique():
+    # Given: the composed seed table.
     duplicate_counts = {
         name: count for name, count in Counter(_table_names(tool_seeder.BUILTIN_TOOLS)).items() if count > 1
     }
 
-    # When / Then: lock the existing duplicate surface for the later refactor wave.
-    assert duplicate_counts == CURRENT_DUPLICATE_SEEDED_NAMES
+    # When / Then: a second definition would rewrite the first one's row on every start.
+    assert duplicate_counts == {}
 
 
 def test_agent_tools_catalog_name_diff_is_documented_when_invariant_does_not_hold():
@@ -220,10 +213,6 @@ BUILTIN_TOOL_NAME_ORDER = [
     "send_email",
     "read_emails",
     "reply_email",
-    "get_okr",
-    "get_my_okr",
-    "update_kr_progress",
-    "update_kr_content",
     "collect_okr_progress",
     "generate_okr_report",
     "get_okr_settings",

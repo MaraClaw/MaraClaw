@@ -20,6 +20,7 @@ class SeedStore:
         self.tools: dict[str, ToolRecord] = {}
         self.agents = [uuid4(), uuid4()]
         self.assignments: set[tuple[UUID, UUID]] = set()
+        self.updated: list[str] = []
 
     async def get_by_name(self, name: str) -> ToolRecord | None:
         assert name != "send_web_message", "fresh startup must not inspect old names"
@@ -41,6 +42,7 @@ class SeedStore:
 
     async def update(self, *, db_obj: ToolRecord, obj_in: Mapping[str, object]) -> ToolRecord:
         assert "name" not in obj_in, "startup must not rename persisted tools"
+        self.updated.append(db_obj.name)
         for key, value in obj_in.items():
             setattr(db_obj, key, deepcopy(value))
         return db_obj
@@ -107,11 +109,13 @@ async def test_current_seed_rerun_preserves_ids_configs_and_assignments(store: S
     await tool_seeder.seed_builtin_tools()
     before = {name: asdict(row) for name, row in store.tools.items()}
     assignments = store.assignments.copy()
+    store.updated.clear()
     # When: startup runs again.
     await tool_seeder.seed_builtin_tools()
-    # Then: no duplicate tools/grants or changed defaults.
+    # Then: no duplicate tools/grants, changed defaults or rewritten rows.
     assert {name: asdict(row) for name, row in store.tools.items()} == before
     assert store.assignments == assignments
+    assert store.updated == []
 
 
 async def test_seed_updates_current_metadata_and_fills_missing_config_defaults(store: SeedStore) -> None:
