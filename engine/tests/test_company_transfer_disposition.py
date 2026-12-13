@@ -67,7 +67,7 @@ async def test_final_disposition_stops_runtime_without_rewriting_history_ownersh
     async def foreign_model(_db: DbConnection, _sql: str, _params: object = None) -> bool:
         return False
 
-    async def no_runtime() -> None:
+    async def no_runtime(_intents: object = None) -> None:
         return None
 
     monkeypatch.setattr(disposition, "transfers", fixture.transfers)

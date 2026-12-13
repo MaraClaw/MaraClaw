@@ -36,7 +36,7 @@ def revocations(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[UUID]:
         seen.append(agent_id)
         return await original(agent_id, purge=purge)
 
-    async def no_runtime() -> None:
+    async def no_runtime(_intents: object = None) -> None:
         return None
 
     monkeypatch.setattr(whatsapp_dao, "revoke", spy)

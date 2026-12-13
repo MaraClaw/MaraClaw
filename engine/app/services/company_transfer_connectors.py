@@ -4,6 +4,11 @@ from app.config import get_settings
 from app.process_roles import parse_process_roles, role_enabled
 
 
+def can_attest_connector_shutdown() -> bool:
+    """Whether this process owns the connectors, so only it can attest that none of them still runs for an agent."""
+    return role_enabled(parse_process_roles(get_settings().PROCESS_ROLE), "connector")
+
+
 async def stop_free_transfer_connectors(agent_id: UUID) -> str | None:
     from app.services.dingtalk_stream import dingtalk_stream_manager
     from app.services.discord_gateway import discord_gateway_manager
@@ -28,6 +33,6 @@ async def stop_free_transfer_connectors(agent_id: UUID) -> str | None:
     if dingtalk_stream_manager.status().get(str(agent_id), False):
         return "connector_still_running"
     # API/worker singletons cannot attest that the separate connector owner stopped.
-    if not role_enabled(parse_process_roles(get_settings().PROCESS_ROLE), "connector"):
+    if not can_attest_connector_shutdown():
         return "connector_cleanup_pending"
     return None

@@ -83,7 +83,7 @@ The restore container extracts onto the same disk. Reported disk-full errors sta
 Both delete the agent's whole `state-snapshots/<agent id>/` prefix whenever the storage backend has an S3 primary, whatever `AGENT_STATE_SNAPSHOT_ENABLED` and `WORKSPACE_MIRROR_ENABLED` say, under the snapshot flock taken without waiting.
 
 - [Deletion cleanup](../app/services/agent_deletion_cleanup.py) deletes it after publishing the deletion archive, still under the setup lock. A busy flock or a storage error leaves the job pending with the error recorded, and the outbox retries it; the job completes only after the delete.
-- [Company-transfer cleanup](../app/services/company_transfer_cleanup.py) deletes it after the credential scrub. A busy flock records `snapshot_busy`, a storage error `snapshot_delete_failed`, and cleanup stays pending. The worker later snapshots the scrubbed state under the new tenant. Keys of the old tenant would never be restored anyway, because a restore requires the agent's current tenant.
+- [Company-transfer cleanup](../app/services/company_transfer_cleanup.py) deletes it after the credential scrub. A busy flock defers the cleanup for 30 seconds without spending an attempt, a storage error records `snapshot_delete_failed` and backs off before the next attempt, and cleanup stays pending either way. The worker later snapshots the scrubbed state under the new tenant. Keys of the old tenant would never be restored anyway, because a restore requires the agent's current tenant.
 
 The delete removes current objects only. On a versioned bucket the noncurrent versions stay until the lifecycle rule below expires them.
 

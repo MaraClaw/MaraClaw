@@ -1233,12 +1233,16 @@ CREATE TABLE IF NOT EXISTS company_transfer_runtime_cleanup (
     state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','completed')),
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     completed_at TIMESTAMPTZ
 );
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_company_transfer_cleanup_pending
 ON company_transfer_runtime_cleanup(created_at,agent_id) WHERE state='pending'$ddl$);
+-- The retry scan reads pending intents in the order they fall due.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_company_transfer_cleanup_due
+ON company_transfer_runtime_cleanup(next_attempt_at,agent_id) WHERE state='pending'$ddl$);
 
 -- No foreign keys: cleanup must survive agent, user and tenant deletion.
 CREATE TABLE IF NOT EXISTS agent_deletion_cleanup (

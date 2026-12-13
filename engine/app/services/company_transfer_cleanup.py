@@ -1,4 +1,5 @@
 import sqlite3
+from collections.abc import Sequence
 from typing import Final, assert_never
 
 from anyio import sleep, to_thread
@@ -19,18 +20,30 @@ from app.runtime.tasks import loop_progress
 from app.services.agent_manager import _guest_config_fingerprints, agent_manager
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError, setup_workspace_lock
 from app.services.agent_state_snapshot import SnapshotBusyError, SnapshotDeleteError, delete_agent_snapshots
-from app.services.company_transfer_connectors import stop_free_transfer_connectors
+from app.services.company_transfer_connectors import can_attest_connector_shutdown, stop_free_transfer_connectors
 from app.services.company_transfer_credentials import scrub_credentials
 from app.services.docker_capacity import DockerBusyError, background_docker
 from app.services.enterprise_llm import company_provider_rows
-from app.services.openclaw_update_gate import OpenClawUpdateGateError, assert_no_active_run
+from app.services.openclaw_update_gate import (
+    IN_PROGRESS_CODE,
+    OpenClawUpdateGateError,
+    OpenClawUpdateInProgressError,
+    assert_no_active_run,
+)
 
 PROGRESS_BUDGET_SECONDS: Final = 300.0
+# Busy or unavailable rather than broken: the intent waits a short fixed delay and spends no attempt.
+DEFERRED_ERRORS: Final = frozenset(
+    {"workspace_busy", "docker_busy", "snapshot_busy", "docker_unavailable", IN_PROGRESS_CODE}
+)
 
 
 async def complete_cleanup(item: TransferCleanupRecord) -> str | None:
+    if item.choice is TransferChoice.FREE and not can_attest_connector_shutdown():
+        # Only the connector owner can attest that every connector and bridge stopped; any other process leaves it be.
+        return None
     async with setup_workspace_lock(agent_manager._agent_dir(item.agent_id), timeout_seconds=0):
-        if not await cleanup.is_pending(item.agent_id):
+        if not await cleanup.claimable(item.agent_id, item.transfer_request_id):
             return None
         await assert_no_active_run(item.agent_id)
         memo_drop("agent", item.agent_id)
@@ -79,18 +92,19 @@ async def complete_cleanup(item: TransferCleanupRecord) -> str | None:
                 assert_never(item.choice)
         await delete_agent_snapshots(agent_manager._agent_dir(agent.id), agent.id)
         _ = await agent_dao.update(db_obj=agent, obj_in={"container_id": None, "container_port": None})
-        await cleanup.record_attempt(item.agent_id, None)
+        await cleanup.complete(item.agent_id, item.transfer_request_id)
     return None
 
 
-async def reconcile_transfer_cleanup() -> bool:
-    """Run one pass; ``False`` only when the pending queue could not be read."""
-    try:
-        pending = await cleanup.pending()
-    except (DbError, RuntimeError, OSError) as exc:
-        logger.opt(exception=exc).warning("Transfer runtime cleanup queue unavailable")
-        return False
-    for item in pending:
+async def reconcile_transfer_cleanup(intents: Sequence[TransferCleanupRecord] | None = None) -> bool:
+    """Run one pass over ``intents``, or over the due queue; ``False`` only when the queue could not be read."""
+    if intents is None:
+        try:
+            intents = await cleanup.due(connector=can_attest_connector_shutdown())
+        except (DbError, RuntimeError, OSError) as exc:
+            logger.opt(exception=exc).warning("Transfer runtime cleanup queue unavailable")
+            return False
+    for item in intents:
         try:
             with background_docker():
                 error = await complete_cleanup(item)
@@ -100,6 +114,8 @@ async def reconcile_transfer_cleanup() -> bool:
             error = "docker_busy"
         except SnapshotBusyError:
             error = "snapshot_busy"
+        except OpenClawUpdateInProgressError:
+            error = IN_PROGRESS_CODE
         except SnapshotDeleteError as exc:
             error = "snapshot_delete_failed"
             logger.opt(exception=exc).warning("Transfer runtime cleanup failed agent_id={}", item.agent_id)
@@ -117,10 +133,13 @@ async def reconcile_transfer_cleanup() -> bool:
         if error is not None:
             logger.warning("Transfer runtime cleanup pending agent_id={} error={}", item.agent_id, error)
             try:
-                await cleanup.record_attempt(item.agent_id, error)
+                if error in DEFERRED_ERRORS:
+                    await cleanup.defer(item.agent_id, item.transfer_request_id)
+                else:
+                    await cleanup.retry(item.agent_id, item.transfer_request_id, error)
             except (DbError, RuntimeError, OSError) as exc:
                 logger.opt(exception=exc).warning(
-                    "Transfer runtime cleanup attempt recording failed agent_id={} error={}", item.agent_id, error
+                    "Transfer runtime cleanup settlement failed agent_id={} error={}", item.agent_id, error
                 )
     return True
 
