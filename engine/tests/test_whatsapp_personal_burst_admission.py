@@ -24,6 +24,7 @@ from app.core.domain.gateway import GatewayMessageStatus
 from app.core.json_types import uuid_from_row
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.gateway_report_delivery_dao import gateway_report_delivery_dao
+from app.dao.openclaw_turn_input_dao import openclaw_turn_input_dao
 from app.dao.personal_burst_dao import personal_burst_dao
 from app.db.session import transaction
 from app.services.channels.personal_burst_outcome import PersonalAccepted, PersonalReplayed
@@ -93,7 +94,10 @@ async def test_personal_anchor_never_streams_to_web_unlike_a_web_turn_on_the_sam
         # When the stream classification reads each row.
         personal_anchor = await gateway_message_dao.get_for_agent(accepted.gateway_id, linked.owner.agent_id)
         assert personal_anchor is not None
-        streams = (await streams_to_web(personal_anchor), await streams_to_web(web))
+        streams = (
+            streams_to_web(await openclaw_turn_input_dao.load(personal_anchor)),
+            streams_to_web(await openclaw_turn_input_dao.load(web)),
+        )
     # Then only the web turn streams to the owner's browser.
     assert streams == (False, True)
 

@@ -19,6 +19,7 @@ from jose import JWTError, jwt
 from app.config import get_settings
 from app.core.internal_contracts import AccessTokenClaims, AccessTokenPayload, RoleChecker
 from app.dao import identity_dao, user_dao
+from app.dao.projection_contracts import UserGenerationsProjection
 from app.records.identity import IdentityRecord
 from app.records.user import UserRecord
 
@@ -224,15 +225,19 @@ async def check_token_generation(identity_id: uuid.UUID, claimed: int) -> None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or revoked token")
 
 
-async def check_generations(user_id: uuid.UUID, identity_id: uuid.UUID, *, auth: int, membership: int) -> None:
-    """Compare both claimed generations with one SQL statement on every call; the session snapshot carries neither."""
-    generations = await user_dao.get_generations(user_id, identity_id)
+def _require_generations(generations: UserGenerationsProjection | None, *, auth: int, membership: int) -> None:
+    """Refuse unless both counters, read from SQL, equal the claimed ones; ``None`` means the membership lost the identity."""
     if (
         generations is None
         or generations["auth_generation"] != auth
         or generations["membership_generation"] != membership
     ):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or revoked token")
+
+
+async def check_generations(user_id: uuid.UUID, identity_id: uuid.UUID, *, auth: int, membership: int) -> None:
+    """Compare both claimed generations with one SQL statement on every call; the session snapshot carries neither."""
+    _require_generations(await user_dao.get_generations(user_id, identity_id), auth=auth, membership=membership)
 
 
 PASSWORD_CHANGE_REQUIRED_DETAIL: dict[str, object] = {
@@ -284,6 +289,28 @@ async def load_user_from_access_token(
     return user
 
 
+def _require_principal(
+    user: UserRecord | None, *, require_active: bool, enforce_password_change: bool, fresh: bool
+) -> UserRecord:
+    """The checks every principal load shares, in order: found, active, an active identity when fresh, no password change."""
+    if not user:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive")
+    if require_active and not user.is_active:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive")
+    if fresh and user.identity is not None and not user.identity.is_active:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity is inactive")
+    if enforce_password_change:
+        raise_if_password_change_required(user)
+    return user
+
+
+def require_identity(user: UserRecord) -> IdentityRecord:
+    """The identity a principal's generations are counted on; 401 when its membership has none."""
+    if user.identity is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity unavailable")
+    return user.identity
+
+
 async def load_user_principal(
     uid: uuid.UUID,
     *,
@@ -293,14 +320,24 @@ async def load_user_principal(
 ) -> UserRecord:
     """Load current membership and identity independently of credential transport."""
     user = await user_dao.get_with_identity(uid, fresh=True) if fresh else await user_dao.get_with_identity(uid)
-    if not user:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive")
-    if require_active and not user.is_active:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive")
-    if fresh and user.identity is not None and not user.identity.is_active:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity is inactive")
-    if enforce_password_change:
-        raise_if_password_change_required(user)
+    return _require_principal(
+        user, require_active=require_active, enforce_password_change=enforce_password_change, fresh=fresh
+    )
+
+
+async def load_user_principal_with_generations(uid: uuid.UUID, *, auth: int, membership: int) -> UserRecord:
+    """Load a chat socket's fresh principal and compare its claimed generations, all from one SQL statement.
+
+    The checks of ``load_user_principal(uid, fresh=True)`` run first and then those of ``check_generations``, in that
+    order, on the facts of that one read: an inactive user or identity and a pending password change refuse before either
+    counter is compared. Nothing is cached, and no counter is put on the returned record.
+    """
+    principal = await user_dao.get_fresh_principal(uid)
+    user = _require_principal(
+        None if principal is None else principal.user, require_active=True, enforce_password_change=True, fresh=True
+    )
+    _ = require_identity(user)
+    _require_generations(None if principal is None else principal.generations, auth=auth, membership=membership)
     return user
 
 

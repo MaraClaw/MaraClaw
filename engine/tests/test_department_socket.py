@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 from starlette.websockets import WebSocket
+from tests.chat_authorization_fixtures import fresh_principal, pin_agent_projection
 
 from app.api import websocket as ws_api
 from app.core import access_cache, permissions, security
@@ -46,9 +47,8 @@ async def test_open_loop_revocation_blocks_next_turn_before_persistence(monkeypa
     async def send(message):
         sent.append(message)
 
-    async def identity(_id, *, fresh=False):
-        assert fresh
-        return user
+    async def principal(_id):
+        return fresh_principal(user, {"auth_generation": 0, "membership_generation": 0})
 
     async def department_access(_user, _agent):
         return state["granted"]
@@ -99,10 +99,8 @@ async def test_open_loop_revocation_blocks_next_turn_before_persistence(monkeypa
     )
     monkeypatch.setattr(chat_submissions.chat_message_dao, "reserve_submission", persist)
     monkeypatch.setattr(chat_tickets, "authorized_session", AsyncMock())
-    monkeypatch.setattr(chat_tickets, "check_generations", AsyncMock())
-    monkeypatch.setattr(security.user_dao, "get_with_identity", identity)
-    monkeypatch.setattr(permissions.user_dao, "get", AsyncMock(return_value=user))
-    monkeypatch.setattr(permissions.agent_dao, "get", AsyncMock(return_value=agent))
+    monkeypatch.setattr(security.user_dao, "get_fresh_principal", principal)
+    pin_agent_projection(monkeypatch, agent)
     monkeypatch.setattr(permissions.agent_permission_dao, "list_for_agent", AsyncMock(return_value=[]))
     monkeypatch.setattr(permissions.org_department_dao, "has_agent_access", department_access)
     # A stale Redis allow must not override the fresh turn's database policy.

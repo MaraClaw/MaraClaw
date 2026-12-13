@@ -89,8 +89,7 @@ class NativeQueue:
 @pytest.fixture(params=["thread", "canonical", "group"])
 def queue(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> NativeQueue:
     value = NativeQueue(request.param)
-    monkeypatch.setattr(routing, "assert_work_allowed", AsyncMock())
-    monkeypatch.setattr(routing, "load_agent_for_new_work", AsyncMock(return_value=value.agent))
+    monkeypatch.setattr(routing, "load_agent_for_gated_work", AsyncMock(return_value=value.agent))
     monkeypatch.setattr(routing.gateway_message_dao, "get_for_agent", value.get_for_agent)
     monkeypatch.setattr(chat_session_dao, "get_for_agent", value.get_session)
     monkeypatch.setattr(routing.gateway_message_dao, "release_delivery", value.release)

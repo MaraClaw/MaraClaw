@@ -13,8 +13,10 @@ from uuid import UUID, uuid4
 import pytest
 from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
+from tests.chat_authorization_fixtures import fresh_principal
 
 from app.dao.chat_dao import chat_message_dao
+from app.dao.projection_contracts import UserGenerationsProjection
 from app.dao.user_dao import user_dao
 from app.db import session as session_module
 from app.db.connection import DbConnection
@@ -117,16 +119,15 @@ async def test_a_socket_message_is_authorized_on_one_pool_checkout(
     session = ChatSessionRecord(
         id=binding.session_id, agent_id=binding.agent_id, user_id=binding.user_id, source_channel="web"
     )
-    generations = {"auth_generation": 7, "membership_generation": 0}
-    monkeypatch.setattr(chat_tickets, "load_user_principal", read_on_a_session(user))
-    monkeypatch.setattr(user_dao, "get_generations", read_on_a_session(generations))
+    generations = UserGenerationsProjection(auth_generation=7, membership_generation=0)
+    monkeypatch.setattr(user_dao, "get_fresh_principal", read_on_a_session(fresh_principal(user, generations)))
     monkeypatch.setattr(chat_tickets, "check_agent_access", read_on_a_session((agent, "manage")))
     monkeypatch.setattr(chat_tickets.chat_session_dao, "get_for_agent", read_on_a_session(session))
 
     # When one message is authorized read by read, each read checks out its own connection.
     await chat_tickets.authorize(binding)
     await chat_tickets.authorized_session(binding, user, agent)
-    assert raw.checkouts == 4
+    assert raw.checkouts == 3
     raw.checkouts = 0
 
     # And when it is authorized as a socket message, one checkout serves all of them.

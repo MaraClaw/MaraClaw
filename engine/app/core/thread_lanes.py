@@ -16,7 +16,7 @@ work. A `ThreadLane` owns its threads, so slow work in one subsystem never queue
   and the queue full raises `SlotsBusyError` before it starts anything and holds nothing.
 - `close` refuses queued and new calls without joining running threads. A new lifespan can `reopen` the lane.
 
-Users: S3, document conversion, agent and system email, and guest config (see `app/services/AGENTS.md`).
+Users: S3, document conversion, agent and system email, guest config, and the task goal reads (see `app/services/AGENTS.md`).
 """
 
 from __future__ import annotations

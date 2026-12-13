@@ -4,18 +4,27 @@ import asyncio
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
-from types import SimpleNamespace
+from dataclasses import dataclass
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException, WebSocket
 from starlette.types import Message
-from tests.membership_generation_fixtures import pin_membership_generation
+from tests.chat_authorization_fixtures import (
+    CHANGES,
+    ChatDatabase,
+    JoinedReads,
+    chat_database,
+    executed,
+    only,
+    pin_agent_projection,
+    stand_in_for_joined_reads,
+)
 
 from app.api.websocket import ConnectionManager
-from app.core import access_cache, security
-from app.dao.user_dao import user_dao
+from app.core import access_cache, permissions
+from app.core.domain.agents import AgentSharingMode
 from app.services import chat_tickets
 from app.services.realtime_runtime import chat_authorization
 from app.services.realtime_runtime.chat_authorization import (
@@ -27,6 +36,8 @@ from app.services.realtime_runtime.chat_authorization import (
 from app.services.realtime_runtime.fanout import LOCAL_FANOUT_CONCURRENCY
 from app.services.realtime_runtime.router import PresenceLookup, RealtimeRouter
 from test_chunk_live_delivery import TRANSIENT_FAILURES, Gate
+
+__all__ = ["chat_database", "executed"]
 
 REAL_AUTHORIZE_IDENTITY = chat_tickets.authorize_identity
 ALLOWED = DeliveryVerdict.ALLOWED
@@ -241,30 +252,147 @@ async def test_only_401_403_and_404_revoke_and_no_failure_is_cached(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class Cold:
+    """A flagged socket, and the doubles for the two joined fresh reads of its cold decision."""
+
+    env: Env
+    socket: WebSocket
+    agent_id: str
+    session_id: str
+    binding: chat_tickets.ChatTicketBinding
+    reads: JoinedReads
+
+
+@pytest.fixture
+def cold(env: Env, monkeypatch: pytest.MonkeyPatch) -> Cold:
+    """The real identity authorization over the two joined fresh reads, for a socket flagged for its canonical session."""
+    monkeypatch.setattr(chat_tickets, "authorize_identity", REAL_AUTHORIZE_IDENTITY)
+    socket, agent_id, session_id = canonical_socket()
+    binding = socket.state.chat_binding
+    assert isinstance(binding, chat_tickets.ChatTicketBinding)
+    return Cold(env, socket, agent_id, session_id, binding, stand_in_for_joined_reads(monkeypatch, binding))
+
+
 @pytest.mark.parametrize(
     ("stored", "verdict"),
     [(0, ALLOWED), (1, DeliveryVerdict.UNAUTHENTICATED)],
     ids=["unchanged", "membership-replaced"],
 )
-async def test_delivery_compares_the_bound_generations_with_one_sql_read(
-    env: Env, monkeypatch: pytest.MonkeyPatch, stored: int, verdict: DeliveryVerdict
+async def test_delivery_compares_the_bound_generations_with_the_principal_read(
+    cold: Cold, stored: int, verdict: DeliveryVerdict
 ) -> None:
-    # Given the real identity authorization over a principal whose stored membership generation is ``stored``.
-    monkeypatch.setattr(chat_tickets, "authorize_identity", REAL_AUTHORIZE_IDENTITY)
-    socket, agent_id, session_id = canonical_socket()
-    binding = socket.state.chat_binding
-    principal = SimpleNamespace(id=binding.user_id, tenant_id=binding.tenant_id, identity=SimpleNamespace(id=uuid4()))
-    agent = SimpleNamespace(is_expired=False, expires_at=None)
-    monkeypatch.setattr(chat_tickets, "load_user_principal", AsyncMock(return_value=principal))
-    monkeypatch.setattr(chat_tickets, "check_agent_access", AsyncMock(return_value=(agent, "use")))
-    monkeypatch.setattr(security.identity_dao, "get_auth_generation", AsyncMock(return_value=binding.auth_generation))
-    pin_membership_generation(monkeypatch, stored)
-    generations = AsyncMock(wraps=user_dao.get_generations)
-    monkeypatch.setattr(user_dao, "get_generations", generations)
+    # Given a member whose stored membership generation is ``stored``.
+    cold.reads.membership.return_value = stored
 
-    # When a delivery is authorized, then the verdict follows the stored value and both counters came from one read.
-    assert await check(socket, agent_id, session_id) is verdict
-    generations.assert_awaited_once_with(binding.user_id, principal.identity.id)
+    # When a delivery is authorized, then the verdict follows the stored value and both counters came with the
+    # principal in the one read, with no separate generation read.
+    assert await check(cold.socket, cold.agent_id, cold.session_id) is verdict
+    cold.reads.principal_read.assert_awaited_once_with(cold.binding.user_id)
+    assert cold.reads.agent_read.await_count == (1 if verdict is ALLOWED else 0)
+    for separate in cold.reads.separate:
+        separate.assert_not_awaited()
+
+
+async def test_a_cold_decision_runs_the_same_two_fresh_reads_as_a_frame(cold: Cold) -> None:
+    assert await check(cold.socket, cold.agent_id, cold.session_id) is ALLOWED
+
+    cold.reads.principal_read.assert_awaited_once_with(cold.binding.user_id)
+    cold.reads.agent_read.assert_awaited_once_with(cold.binding.agent_id)
+    cold.env.authorized_session.assert_awaited_once()
+    for separate in cold.reads.separate:
+        separate.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("fault", "verdict"),
+    [
+        ("inactive user", DeliveryVerdict.UNAUTHENTICATED),
+        ("inactive identity", DeliveryVerdict.UNAUTHENTICATED),
+        ("generation", DeliveryVerdict.UNAUTHENTICATED),
+        ("password change", FORBIDDEN),
+        ("tenant", FORBIDDEN),
+        ("no access", FORBIDDEN),
+        ("agent expired", FORBIDDEN),
+        ("missing agent", FORBIDDEN),
+        ("transfer pending", DeliveryVerdict.SKIPPED),
+        ("transfer pending and missing agent", DeliveryVerdict.SKIPPED),
+    ],
+)
+async def test_the_joined_reads_keep_the_verdict_of_every_refusal(
+    monkeypatch: pytest.MonkeyPatch, cold: Cold, fault: str, verdict: DeliveryVerdict
+) -> None:
+    # Given a refusal at one stage of the authorization.
+    reads = cold.reads
+    match fault:
+        case "inactive user":
+            reads.principal.is_active = False
+        case "inactive identity":
+            reads.identity.is_active = False
+        case "generation":
+            reads.membership.return_value = 1
+        case "password change":
+            reads.identity.must_change_password = True
+        case "tenant":
+            reads.principal.tenant_id = uuid4()
+        case "no access":
+            reads.agent.access_mode = AgentSharingMode.PRIVATE
+            monkeypatch.setattr(permissions.agent_permission_dao, "list_for_agent", AsyncMock(return_value=[]))
+        case "agent expired":
+            reads.agent.is_expired = True
+        case "missing agent":
+            pin_agent_projection(monkeypatch, None)
+        case "transfer pending":
+            pin_agent_projection(monkeypatch, reads.agent, transfer_pending=True)
+        case _:
+            # One snapshot never shows both, since the cleanup row cascades with its agent; a 404 here would close
+            # the socket for good, where the retryable 423 only skips the event.
+            pin_agent_projection(monkeypatch, None, transfer_pending=True)
+
+    # When a delivery is authorized, then each is refused as before, and nothing is remembered.
+    assert await check(cold.socket, cold.agent_id, cold.session_id) is verdict
+    assert cold.socket.state.chat_delivery_authorization is None
+
+
+@pytest.mark.parametrize("stage", ["principal", "agent"])
+@pytest.mark.parametrize("failure", list(TRANSIENT_FAILURES))
+async def test_a_transient_failure_of_either_joined_read_skips_the_event_and_is_never_cached(
+    cold: Cold, stage: str, failure: str
+) -> None:
+    read = cold.reads.principal_read if stage == "principal" else cold.reads.agent_read
+    read.side_effect = TRANSIENT_FAILURES[failure]()
+
+    assert [await check(cold.socket, cold.agent_id, cold.session_id) for _ in range(2)] == [DeliveryVerdict.SKIPPED] * 2
+
+    assert read.await_count == 2
+    assert cold.socket.state.chat_delivery_authorization is None
+
+
+async def test_an_expired_binding_is_unauthenticated_before_either_joined_read(cold: Cold) -> None:
+    cold.binding.auth_deadline = int(time.time()) - 1
+
+    assert await check(cold.socket, cold.agent_id, cold.session_id) is DeliveryVerdict.UNAUTHENTICATED
+
+    cold.reads.principal_read.assert_not_awaited()
+    cold.reads.agent_read.assert_not_awaited()
+
+
+async def test_sockets_of_one_viewer_share_one_cold_decision_over_the_joined_reads(cold: Cold) -> None:
+    # Given a second socket of the same viewer, whose binding is a copy.
+    second, _, _ = canonical_socket()
+    second.state.chat_binding = cold.binding.model_copy()
+
+    # When both are decided while the first decision is in flight.
+    verdicts = await asyncio.gather(
+        check(cold.socket, cold.agent_id, cold.session_id), check(second, cold.agent_id, cold.session_id)
+    )
+
+    # Then they shared one decision, which ran each joined read once; each socket caches its own result.
+    assert verdicts == [ALLOWED, ALLOWED]
+    cold.reads.principal_read.assert_awaited_once()
+    cold.reads.agent_read.assert_awaited_once()
+    assert cold.socket.state.chat_delivery_authorization is not None
+    assert second.state.chat_delivery_authorization is not None
 
 
 async def test_cold_decisions_never_exceed_the_fanout_bound_across_deliveries(env: Env) -> None:
@@ -336,3 +464,54 @@ async def test_revoked_viewer_stops_receiving_after_acl_bump(
         await send()
         assert (sends(), closes()) == (2, [4003])
     assert manager.active_connections[agent_id] == []
+
+
+# Real PostgreSQL: a cold decision costs the statements of a frame and ends in the verdict of the same checks.
+
+_STATUS_VERDICTS = {401: DeliveryVerdict.UNAUTHENTICATED, 403: FORBIDDEN, 404: FORBIDDEN}
+
+
+def database_socket(db: ChatDatabase) -> tuple[WebSocket, str, str]:
+    """A socket bound to the member and session of ``db``, flagged to authorize every delivery."""
+    socket, _, _ = canonical_socket()
+    socket.state.chat_binding = db.binding(authorize_deliveries=True)
+    return socket, str(db.agent_id), str(db.session_id)
+
+
+async def test_a_cold_outbound_decision_runs_the_same_two_fresh_statements_as_a_frame_on_real_sql(
+    chat_database: ChatDatabase, executed: list[str]
+) -> None:
+    socket, agent_id, session_id = database_socket(chat_database)
+
+    executed.clear()
+    assert await check(socket, agent_id, session_id, acl_version="1") is ALLOWED
+
+    statements = [statement for statement in executed if "set_config" not in statement]
+    assert len(only(statements, "users", "identities", "agents", "company_transfer_runtime_cleanup")) == 2, statements
+    assert len(only(statements, "chat_sessions")) == 1, statements
+    assert len(statements) == 3, statements
+
+
+@pytest.mark.parametrize(("statements", "status"), list(CHANGES.values()), ids=list(CHANGES))
+async def test_a_change_refuses_the_next_cold_decision_with_the_verdict_of_its_status_on_real_sql(
+    chat_database: ChatDatabase, statements: tuple[str, ...], status: int
+) -> None:
+    # Given a socket decided and allowed under ACL version 1.
+    socket, agent_id, session_id = database_socket(chat_database)
+    assert await check(socket, agent_id, session_id, acl_version="1") is ALLOWED
+
+    # When a change commits, which bumps the version, then the next event is decided afresh and refused.
+    await chat_database.execute(*statements)
+    assert await check(socket, agent_id, session_id, acl_version="2") is _STATUS_VERDICTS[status]
+    assert socket.state.chat_delivery_authorization is None
+
+
+async def test_a_pending_transfer_cleanup_only_skips_a_cold_decision_on_real_sql(chat_database: ChatDatabase) -> None:
+    socket, agent_id, session_id = database_socket(chat_database)
+
+    await chat_database.start_transfer_cleanup()
+    assert await check(socket, agent_id, session_id, acl_version="1") is DeliveryVerdict.SKIPPED
+    assert socket.state.chat_delivery_authorization is None
+
+    await chat_database.finish_transfer_cleanup()
+    assert await check(socket, agent_id, session_id, acl_version="2") is ALLOWED

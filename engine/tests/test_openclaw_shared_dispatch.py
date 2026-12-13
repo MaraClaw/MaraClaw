@@ -82,7 +82,6 @@ def lock_order(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         monkeypatch.setattr(module, "lock_agent", agent_lock)
     monkeypatch.setattr(claims, "guest_write_section", guest)
     monkeypatch.setattr(claims, "get_connection", lambda: None)
-    monkeypatch.setattr(claims, "assert_work_allowed", AsyncMock())
     return order
 
 
@@ -104,7 +103,7 @@ async def test_ordinary_claim_uses_locked_scope_and_exact_model(
         return message
 
     apply = AsyncMock()
-    monkeypatch.setattr(claims, "load_agent_for_new_work", fresh)
+    monkeypatch.setattr(claims, "load_agent_for_gated_work", fresh)
     monkeypatch.setattr(claims.gateway_message_dao, "claim_ordinary_head", claim)
     resolve = AsyncMock(return_value=resolved)
     monkeypatch.setattr(claims, "resolve_stored_model", resolve)
@@ -122,7 +121,7 @@ async def test_claim_preparation_failure_rolls_back_delivery(
 ) -> None:
     message = GatewayMessageRecord(id=uuid4(), agent_id=agent.id, content="hi", guest_model_ref="openai/frozen")
     model = LLMModelRecord(uuid4(), "openai", "frozen", "key", "Selected")
-    monkeypatch.setattr(claims, "load_agent_for_new_work", AsyncMock(return_value=agent))
+    monkeypatch.setattr(claims, "load_agent_for_gated_work", AsyncMock(return_value=agent))
     monkeypatch.setattr(claims.gateway_message_dao, "claim_ordinary_head", AsyncMock(return_value=message))
     monkeypatch.setattr(
         claims,
@@ -164,7 +163,7 @@ async def test_ordinary_claim_rejects_changed_scope_before_message_lock(
     agent: AgentRecord, lock_order: list[str], monkeypatch: pytest.MonkeyPatch, changed: str
 ) -> None:
     fresh = replace(agent, creator_id=uuid4()) if changed == "owner" else replace(agent, tenant_id=uuid4())
-    monkeypatch.setattr(claims, "load_agent_for_new_work", AsyncMock(return_value=fresh))
+    monkeypatch.setattr(claims, "load_agent_for_gated_work", AsyncMock(return_value=fresh))
     claim = AsyncMock()
     monkeypatch.setattr(claims.gateway_message_dao, "claim_ordinary_head", claim)
     assert await claims.claim_ordinary_turn(agent, uuid4()) is None

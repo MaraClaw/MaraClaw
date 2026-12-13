@@ -9,11 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, ValidationErr
 from pywhales import InspectionPolicy, observation
 
 from app.core.logging import logger
-from app.dao.gateway_report_delivery_dao import gateway_report_delivery_dao
-from app.dao.personal_burst_dispatch_dao import personal_burst_dispatch_dao
+from app.dao.openclaw_turn_input_dao import TurnInput
 from app.records.gateway_message import GatewayMessageRecord
 from app.services.guest_bootstrap import guarded_argv
-from app.services.openclaw_human_lane import conversation_session
 from app.services.response_identity import ResponseGuard
 from app.services.shared_chat import is_canonical
 from app.services.turn_timing import TurnTimeline
@@ -34,17 +32,15 @@ class GatewayDelta(BaseModel):
     replace: bool = False
 
 
-async def streams_to_web(message: GatewayMessageRecord) -> bool:
-    """Read origin before dispatch; a failed classification read must propagate."""
-    session = await conversation_session(message.agent_id, message.conversation_id)
+def streams_to_web(turn: TurnInput) -> bool:
+    """Whether the reply streams to the web: the session alone cannot say, because web and provider turns share it."""
+    session = turn.session
     if session is None:
         return False
     if is_canonical(session):
         # IM and Personal turns share the canonical transcript. Claim overwrites routing_reason, so the retained
         # header is the durable Personal origin.
-        if await personal_burst_dispatch_dao.get(message.id) is not None:
-            return False
-        return not await gateway_report_delivery_dao.has_im_origin(message.id)
+        return not (turn.personal_burst or turn.im_origin)
     return session.source_channel == "web"
 
 

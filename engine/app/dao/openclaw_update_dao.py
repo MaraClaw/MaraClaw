@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import ClassVar, final
 from uuid import NIL, UUID, uuid4
 
-from app.core.json_types import int_from_row
+from app.core.json_types import int_from_row, uuid_from_row_opt
 from app.core.notification_kinds import NotificationKind
 from app.core.row_memo import memo_drop
 from app.dao.base import BaseDAO
@@ -26,6 +26,13 @@ _OUTSTANDING = (
     "SELECT 1 FROM openclaw_update_runs r JOIN openclaw_update_notices done ON done.id = r.notice_id "
     "WHERE r.agent_id = a.id AND r.state = 'succeeded' "
     "AND (done.created_at, done.id) >= (n.created_at, n.id))"
+)
+# The gate predicates, bound to ``%(agent_id)s``, shared by ``gate_state`` and the agent work projection.
+ACTIVE_RUN_SQL = (
+    "EXISTS (SELECT 1 FROM openclaw_update_runs WHERE agent_id = %(agent_id)s AND state IN ('pending', 'cutover'))"
+)
+REQUIRED_NOTICE_SQL = (
+    f"(SELECT n.id {_OUTSTANDING} AND n.mandatory IS TRUE ORDER BY n.created_at DESC, n.id DESC LIMIT 1)"
 )
 _FANOUT = (
     "WITH inserted AS ("
@@ -132,15 +139,12 @@ class OpenClawUpdateNoticeDAO(BaseDAO[OpenClawUpdateNoticeRecord]):
     async def gate_state(self, agent_id: UUID) -> tuple[bool, UUID | None]:
         """``(active run exists, newest outstanding mandatory notice id)`` for one agent."""
         async with self.session() as db:
-            active = await db.fetchval(
-                "SELECT 1 FROM openclaw_update_runs WHERE agent_id = %(agent_id)s AND state IN ('pending', 'cutover')",
-                {"agent_id": agent_id},
+            row = await db.fetchone(
+                f"SELECT {ACTIVE_RUN_SQL} AS active, {REQUIRED_NOTICE_SQL} AS required", {"agent_id": agent_id}
             )
-            required = await db.fetchval(
-                f"SELECT n.id {_OUTSTANDING} AND n.mandatory IS TRUE ORDER BY n.created_at DESC, n.id DESC LIMIT 1",
-                {"agent_id": agent_id},
-            )
-            return active is not None, UUID(str(required)) if required is not None else None
+        if row is None:
+            raise RuntimeError("openclaw update gate read returned no row")
+        return row["active"] is True, uuid_from_row_opt(row["required"])
 
 
 @final

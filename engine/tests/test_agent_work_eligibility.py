@@ -6,9 +6,24 @@ from uuid import uuid4
 
 import pytest
 from tests.channel_submission_fixtures import ChannelDatabase, channel_db, receipt_db
+from tests.work_admission_fixtures import (
+    ACCEPTED,
+    BILLING_REFUSAL,
+    EVERY_TRIP,
+    EXPIRED_REFUSAL,
+    IN_PROGRESS_REFUSAL,
+    TRANSFER_REFUSAL,
+    Trip,
+    Trips,
+    WorkIds,
+    codes_refusal,
+    outcome,
+    real_preparation,
+    required_refusal,
+)
 
 from app.core.domain.agents import AgentStatus
-from app.core.row_memo import clear_entity_memo
+from app.core.row_memo import clear_entity_memo, memo_get, memo_set
 from app.dao.user_dao import user_dao
 from app.db.session import transaction
 from app.records.agent import AgentRecord
@@ -16,7 +31,7 @@ from app.records.identity import IdentityRecord
 from app.records.organization_plan import OrganizationPlanId
 from app.records.tenant import TenantRecord
 from app.records.user import UserRecord
-from app.services import agent_work_eligibility as eligibility
+from app.services import agent_work_eligibility as eligibility, openclaw_model_selection, openclaw_routing as routing
 
 __all__ = ["channel_db", "receipt_db"]
 
@@ -203,3 +218,83 @@ async def test_policy_reads_committed_postgres_state_despite_cached_principal(ch
         "transfer": ("transfer_pending",),
     }
     assert codes == expected[state]
+
+
+async def test_eligibility_ignores_a_stale_request_memo_and_leaves_the_fresh_agent_in_it(
+    channel_db: ChannelDatabase,
+) -> None:
+    # Given a request memo that still holds an outdated copy of the agent.
+    fixture = channel_db
+    agent_id = fixture.db.agent.id
+    memo_set("agent", agent_id, replace(fixture.db.agent, name="stale copy"))
+    # When eligibility runs, it reads the committed row instead of the memo.
+    async with transaction(fixture.db.first):
+        loaded = await eligibility.load_agent_for_new_work(agent_id)
+    assert loaded.name == fixture.db.agent.name
+    # Then later readers of this request see the row this checkpoint just read, as they always did.
+    assert memo_get("agent", agent_id) == loaded
+    clear_entity_memo()
+
+
+@pytest.mark.parametrize("entry", ["web", "provider"])
+async def test_preparation_refuses_in_todays_order_when_every_fact_trips(
+    channel_db: ChannelDatabase, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    # Given an agent that trips a transfer cleanup, an upgrade run and notice, a billing stop, expiry and a dead owner.
+    fixture = channel_db
+    real_preparation(monkeypatch)
+    agent = replace(fixture.db.agent, tenant_id=fixture.tenant_id)
+    trips = Trips(fixture.db.second, WorkIds(agent.id, fixture.db.user.id, fixture.tenant_id))
+    await trips.trip(*EVERY_TRIP)
+
+    async def prepare() -> None:
+        async with transaction(fixture.db.first):
+            if entry == "web":
+                _ = await routing.prepare_openclaw_message(agent=agent, content="hello")
+            else:
+                _ = await openclaw_model_selection.prepare_shared_openclaw_message(agent=agent, content="hello")
+
+    order: list[tuple[Trip, tuple[object, ...]]] = [
+        ("transfer", TRANSFER_REFUSAL),
+        ("active_run", IN_PROGRESS_REFUSAL),
+        ("required_notice", required_refusal(trips.notice_id)),
+        ("billing", BILLING_REFUSAL),
+        ("expired", EXPIRED_REFUSAL),
+        ("owner", codes_refusal("owner_inactive", "tenant_inactive")),
+        ("tenant", codes_refusal("tenant_inactive")),
+    ]
+    # When each fact that wins is cleared in turn, then the next one takes over, in this order.
+    for trip, expected in order:
+        assert await outcome(prepare) == expected, trip
+        await trips.clear(trip)
+    # Then with every fact cleared preparation succeeds.
+    assert await outcome(prepare) == ACCEPTED
+
+
+async def test_enqueue_refuses_in_todays_order_and_never_consults_the_upgrade_gate(
+    channel_db: ChannelDatabase,
+) -> None:
+    # Given the same agent, queued as an already prepared message.
+    fixture = channel_db
+    agent = replace(fixture.db.agent, tenant_id=fixture.tenant_id)
+    prepared = routing.PreparedOpenClawMessage(agent, "queued", "primary", None, "precedence-qa")
+    trips = Trips(fixture.db.second, WorkIds(agent.id, fixture.db.user.id, fixture.tenant_id))
+    await trips.trip(*EVERY_TRIP)
+
+    async def enqueue() -> None:
+        async with transaction(fixture.db.first):
+            _ = await routing.enqueue_prepared_openclaw_message(prepared)
+
+    order: list[tuple[Trip, tuple[object, ...]]] = [
+        ("billing", BILLING_REFUSAL),
+        ("expired", EXPIRED_REFUSAL),
+        ("owner", codes_refusal("owner_inactive", "tenant_inactive", "transfer_pending")),
+        ("tenant", codes_refusal("tenant_inactive", "transfer_pending")),
+        ("transfer", codes_refusal("transfer_pending")),
+    ]
+    # When each winning fact is cleared in turn, the transfer shows up as a blocking code, not as the gate's 423.
+    for trip, expected in order:
+        assert await outcome(enqueue) == expected, trip
+        await trips.clear(trip)
+    # Then the message is queued although an upgrade run and a mandatory notice are still outstanding.
+    assert await outcome(enqueue) == ACCEPTED

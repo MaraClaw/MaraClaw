@@ -5,6 +5,7 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
+from app.dao.openclaw_turn_input_dao import TurnInput
 from app.records.agent import AgentRecord
 from app.records.channel_media import StoredFile
 from app.records.chat_attachment import ChatAttachment
@@ -147,39 +148,53 @@ def test_stored_file_boundary_rejects_noncanonical_paths():
         )
 
 
-@pytest.mark.parametrize("conversation", ["canonical", "group", "none"])
-async def test_channel_input_attaches_event_files_for_every_conversation(monkeypatch, conversation):
-    agent = AgentRecord(id=uuid4(), name="Media", creator_id=uuid4())
-    message = GatewayMessageRecord(
-        id=uuid4(),
-        agent_id=agent.id,
-        content="see file",
-        conversation_id=None if conversation == "none" else str(uuid4()),
+def stored(agent: AgentRecord, name: str) -> StoredFile:
+    return StoredFile(
+        storage_key=f"{agent.id}/workspace/uploads/zalo/{name}",
+        path=f"workspace/uploads/zalo/{name}",
+        name=name,
+        size=1,
+        sha256="a" * 64,
+        kind="file",
     )
-    stored = object()
-    lookups = []
 
-    async def for_message(message_id, agent_id):
-        lookups.append((message_id, agent_id))
-        return [stored]
 
-    async def materialize(owner, file):
-        assert (owner, file) == (agent, stored)
-        return SimpleNamespace(path="workspace/inbound/report.pdf")
+@pytest.fixture
+def materialized(monkeypatch) -> list[StoredFile]:
+    files: list[StoredFile] = []
 
-    async def not_zalo(_message_id, _agent_id):
-        return False
+    async def materialize(_owner, file):
+        files.append(file)
+        return SimpleNamespace(path=file.path)
 
-    monkeypatch.setattr(openclaw_channel_media.channel_event_media_dao, "for_message", for_message)
-    monkeypatch.setattr(openclaw_channel_media.channel_event_media_dao, "is_zalo_turn", not_zalo)
     monkeypatch.setattr(openclaw_channel_media, "materialize_for_guest", materialize)
-    content, instruction = await openclaw_channel_media.channel_input(agent, message)
-    assert lookups == [(message.id, agent.id)]
+    return files
+
+
+async def test_channel_input_attaches_the_projections_files_in_ordinal_order(materialized):
+    agent = AgentRecord(id=uuid4(), name="Media", creator_id=uuid4())
+    message = GatewayMessageRecord(id=uuid4(), agent_id=agent.id, content="see files")
+    first, second = stored(agent, "z-first.pdf"), stored(agent, "a-second.pdf")
+    turn = TurnInput(None, False, False, False, (first, second))
+    content, instruction = await openclaw_channel_media.channel_input(agent, message, turn)
+    assert materialized == [first, second]
     assert content == (
-        "see file\n\nAttached files available to ordinary file tools:\n"
-        "/home/node/custom-state/workspace/inbound/report.pdf"
+        "see files\n\nAttached files available to ordinary file tools:\n"
+        f"/home/node/custom-state/{first.path}\n/home/node/custom-state/{second.path}"
     )
     assert instruction == ""
+
+
+@pytest.mark.parametrize("zalo", [False, True])
+async def test_zalo_instruction_follows_the_projection_even_without_attachments(materialized, zalo):
+    agent = AgentRecord(id=uuid4(), name="Media", creator_id=uuid4())
+    message = GatewayMessageRecord(id=uuid4(), agent_id=agent.id, content="no files")
+    content, instruction = await openclaw_channel_media.channel_input(
+        agent, message, TurnInput(None, False, zalo, zalo, ())
+    )
+    assert (content, materialized) == ("no files", [])
+    assert ("MEDIA:/home/node/custom-state/workspace/" in instruction) is zalo
+    assert (instruction == "") is not zalo
 
 
 async def test_a_locked_guest_database_leaves_the_rpc_text_as_the_reply(local_media):

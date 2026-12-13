@@ -13,11 +13,10 @@ from app.records.agent import AgentRecord
 from app.records.llm import LLMModelRecord
 from app.records.openclaw_dispatch import PreparedOpenClawMessage
 from app.services.agent_manager import guest_model_ref
-from app.services.agent_work_eligibility import load_agent_for_new_work
+from app.services.agent_work_eligibility import load_agent_for_gated_work
 from app.services.llm.router import load_agent_model_bundle, select_turn_model
 from app.services.llm.turn import ModelBundle, ModelSlot
 from app.services.openclaw_hot_cache import get_cached_bundle
-from app.services.openclaw_update_gate import assert_work_allowed
 
 
 class NoCompanyModelError(RuntimeError):
@@ -61,8 +60,7 @@ async def prepare_shared_openclaw_message(*, agent: AgentRecord, content: str) -
 
     Raises ``OpenClawUpdateGateError`` before any selection, like the nonshared preparation.
     """
-    await assert_work_allowed(agent.id)
-    agent = await load_agent_for_new_work(agent.id)
+    agent = await load_agent_for_gated_work(agent.id)
     choice = await choose_route(agent)
     return PreparedOpenClawMessage(agent, content, choice.slot, choice.ref, choice.reason)
 

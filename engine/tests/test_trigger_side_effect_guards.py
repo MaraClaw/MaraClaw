@@ -6,10 +6,22 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import anyio
 import pytest
+from tests.okr_collection_postgres_fixtures import (
+    CollectionWorld,
+    StalledProvider,
+    add_member,
+    add_provider,
+    add_tracked_agent,
+    collection_world,
+    schema_db,
+    seed_mixed_roster,
+)
 from tests.test_background_llm import background_case, tool_response
 
 from app.dao.agent_dao import agent_dao
+from app.db.session import connection_ctx
 from app.records.agent import AgentRecord
 from app.records.chat import ChatSessionRecord
 from app.records.okr import OKRSettingsRecord
@@ -19,7 +31,10 @@ from app.services.llm import caller
 from app.services.llm.background_guard import ScheduleLeaseLostError
 from app.services.llm.types import LLMResponse
 from app.services.trigger_runtime.executions import ExecutionLeaseLostError
+from app.services.trigger_runtime.okr import OKR_COLLECTION_TRIGGER, OKR_PERIOD_KEY, run_okr_firing
 from test_finish_protocol import FakeStreamClient, _async_return, _model
+
+__all__ = ["collection_world", "schema_db"]
 
 
 def lost():
@@ -325,3 +340,116 @@ async def test_okr_collection_stops_sending_when_the_lease_is_lost_between_messa
         await collection.trigger_daily_collection_for_tenant(tenant_id, date(2026, 11, 25), guard=guard)
     # Then only the message sent while the lease was held went out
     send.assert_awaited_once()
+
+
+def _collection_firing(world: CollectionWorld, day: str) -> AgentTriggerRecord:
+    return AgentTriggerRecord(uuid4(), world.agent_id, name=OKR_COLLECTION_TRIGGER, config={OKR_PERIOD_KEY: day})
+
+
+async def test_scheduled_collection_leaves_the_only_connection_free_while_a_provider_stalls(
+    collection_world: CollectionWorld, monkeypatch
+):
+    # Given a pool of size one, the stored period of a due firing and a provider that stalls on its first send
+    world = collection_world
+    _ = await seed_mixed_roster(world)
+    provider = StalledProvider()
+    for sender in ("_send_platform_message", "_send_channel_message", "_send_message_to_agent"):
+        monkeypatch.setattr(collection, sender, provider)
+
+    async def fire():
+        await run_okr_firing(_collection_firing(world, "2026-11-25"), guard=lambda: None)
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(fire)
+        try:
+            # When an unrelated query asks for a connection while that send is blocked
+            with anyio.fail_after(5):
+                await provider.entered.wait()
+            with anyio.fail_after(2):
+                async with connection_ctx() as db:
+                    assert await db.fetchval("SELECT 1") == 1
+        finally:
+            provider.release.set()
+    # Then it got one, and every message names the stored day
+    assert provider.messages
+    assert all("2026-11-25" in str(message) for message in provider.messages)
+
+
+async def test_scheduled_collection_checks_the_guard_right_before_each_send(
+    collection_world: CollectionWorld, monkeypatch
+):
+    # Given a mixed roster and a firing whose guard and senders log into one timeline
+    world = collection_world
+    _ = await seed_mixed_roster(world)
+    events: list[str] = []
+
+    async def send(_agent_id, _args):
+        events.append("send")
+        return "✅"
+
+    for sender in ("_send_platform_message", "_send_channel_message", "_send_message_to_agent"):
+        monkeypatch.setattr(collection, sender, send)
+    # When the execution runs
+    await run_okr_firing(_collection_firing(world, "2026-11-25"), guard=lambda: events.append("guard"))
+    # Then the firing checks once, then each of the five targets checks before its turn, and every send follows a check
+    assert events.count("guard") == 1 + 4 + 1
+    assert events.count("send") == 4
+    assert all(events[index - 1] == "guard" for index, event in enumerate(events) if event == "send")
+
+
+async def test_scheduled_collection_stops_at_the_first_guard_that_reports_a_lost_lease(
+    collection_world: CollectionWorld, monkeypatch
+):
+    # Given two external recipients, a tracked agent and a lease that is lost at the second recipient's check
+    world = collection_world
+    provider = await add_provider(world, "slack")
+    for index in range(2):
+        _ = await add_member(world, f"External {index}", provider_id=provider, external_id=f"U{index}")
+    _ = await add_tracked_agent(world, "Worker")
+    sends: list[str] = []
+    checks = 0
+
+    async def send(_agent_id, args):
+        sends.append(str(args.get("member_name") or args.get("agent_name")))
+        return "✅"
+
+    def guard():
+        nonlocal checks
+        checks += 1
+        if checks == 3:
+            lost()
+
+    for sender in ("_send_platform_message", "_send_channel_message", "_send_message_to_agent"):
+        monkeypatch.setattr(collection, sender, send)
+    # When the execution runs
+    with pytest.raises(ExecutionLeaseLostError):
+        await run_okr_firing(_collection_firing(world, "2026-11-25"), guard=guard)
+    # Then only the recipient checked while the lease was held was messaged
+    assert len(sends) == 1
+
+
+async def test_a_relationship_removed_after_preparation_refuses_that_recipient(
+    collection_world: CollectionWorld, monkeypatch
+):
+    # Given a roster whose platform recipient loses her relationship after preparation, just before her send
+    world = collection_world
+    roster = await seed_mixed_roster(world)
+    real_send = collection._send_platform_message
+
+    async def removed_then_sent(agent_id, args):
+        await world.db.execute(
+            "DELETE FROM agent_relationships WHERE member_id = %(member)s", {"member": roster.members["Pia"]}
+        )
+        return await real_send(agent_id, args)
+
+    monkeypatch.setattr(collection, "_send_platform_message", removed_then_sent)
+    monkeypatch.setattr(collection, "_send_channel_message", AsyncMock(return_value="✅"))
+    monkeypatch.setattr(collection, "_send_message_to_agent", AsyncMock(return_value="✅"))
+    # When collection runs through the real platform helper
+    result = await collection.trigger_daily_collection_for_tenant(world.tenant_id, date(2026, 11, 25))
+    # Then the helper's own guard refuses her: no message is stored and only the channel recipients count as sent
+    stored = await world.db.fetchval(
+        "SELECT count(*) FROM chat_messages WHERE agent_id = %(agent)s", {"agent": world.agent_id}
+    )
+    assert stored == 0
+    assert (result["human_targets"], result["sent_humans"]) == (4, 2)

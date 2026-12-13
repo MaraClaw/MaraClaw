@@ -5,9 +5,9 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
-from app.core.row_memo import memo_drop
+from app.core.row_memo import memo_drop, memo_set
 from app.dao.agent_billing_gate import billing_refusal, work_allowed
-from app.dao.agent_dao import agent_dao
+from app.dao.agent_work_facts_dao import agent_work_facts_dao
 from app.dao.company_admission_dao import company_admission_dao
 from app.dao.company_transfer_cleanup_dao import company_transfer_cleanup_dao
 from app.dao.user_dao import user_dao
@@ -15,6 +15,7 @@ from app.db.session import connection_ctx
 from app.records.agent import AgentRecord
 from app.records.tenant import TenantRecord
 from app.records.user import UserRecord
+from app.services.openclaw_update_gate import enforce_work_gate
 from app.services.quota_guard import AgentExpired
 
 type AgentWorkBlockCode = Literal[
@@ -63,14 +64,36 @@ async def agent_work_blocking_codes(agent: AgentRecord) -> tuple[AgentWorkBlockC
 
 
 async def load_agent_for_new_work(agent_id: UUID) -> AgentRecord:
-    memo_drop("agent", agent_id)
-    agent = await agent_dao.get(agent_id)
-    if agent is None or agent.setup_pending:
-        raise HTTPException(403, "Agent is unavailable")
+    """The agent as read now, if it may take new work; the upgrade and transfer gate is not part of this check."""
+    return await _admit(agent_id, gated=False)
+
+
+async def load_agent_for_gated_work(agent_id: UUID) -> AgentRecord:
+    """The upgrade and transfer gate, then fresh eligibility, evaluated over one read of the facts behind both."""
+    return await _admit(agent_id, gated=True)
+
+
+async def _admit(agent_id: UUID, *, gated: bool) -> AgentRecord:
+    """Refusals come in this order: gate, unavailable, billing, then the blocking codes with expiry first.
+
+    Every call reads the facts afresh; none of them is ever handed to another checkpoint.
+    """
     async with connection_ctx() as db:
+        facts = await agent_work_facts_dao.load(db, agent_id)
+        if gated:
+            enforce_work_gate(facts.gate)
+        agent = facts.agent
+        # Later readers of this request see the row this checkpoint read, never an older memo of it.
+        if agent is None:
+            memo_drop("agent", agent_id)
+        else:
+            memo_set("agent", agent_id, agent)
+        if agent is None or agent.setup_pending:
+            raise HTTPException(403, "Agent is unavailable")
         if not await work_allowed(db, agent.id, agent.tenant_id):
             raise billing_refusal()
-    codes = await agent_work_blocking_codes(agent)
+    context = AgentWorkPolicyContext(facts.owner, facts.tenant, facts.gate.transfer_pending, datetime.now(UTC))
+    codes = policy_blocking_codes(agent, context)
     if "expired" in codes:
         raise AgentExpired(agent.name)
     if codes:

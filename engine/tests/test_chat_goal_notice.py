@@ -8,7 +8,7 @@ rows and the gateway rows are real.
 import os
 import subprocess
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,14 +31,14 @@ from app.records.agent import AgentRecord
 from app.records.chat import ChatSessionRecord
 from app.records.gateway_message import CHAT_REPLY_ROUTING_REASON
 from app.records.llm import LLMModelRecord
-from app.records.task import TaskClaim, TaskRecord
+from app.records.task import LeasePosition, LiveTaskClaim, TaskClaim, TaskRecord
 from app.records.user import UserRecord
 from app.scripts import bootstrap_db
 from app.services import chat_goal, response_identity, task_executor, task_goal_supervisor as supervisor, task_lease
 from app.services.chat_goal import post_end_notice
 from app.services.llm.turn import ModelBundle
 from app.services.openclaw_gateway_rpc import GoalPauseOutcome, GoalPauseResult
-from app.services.openclaw_transcript import GoalStatus, SessionGoal
+from app.services.openclaw_transcript import GoalRead, GoalStatus, SessionGoal, SessionGoalUnreadableError
 from app.services.response_identity import ResponseGuard
 from app.services.task_lease import GoalEnd
 from progress_fakes import FakeClock
@@ -61,12 +61,13 @@ class Seat:
 
 @dataclass(slots=True)
 class Guest:
-    """The goal reader: answers the one goal set for every session it is asked about."""
+    """The goal reader: answers the one outcome set for every session it is asked about."""
 
-    state: SessionGoal | None = None
+    state: SessionGoal | SessionGoalUnreadableError | None = None
 
-    def read(self, _agent_dir: Path, _session_key: str) -> SessionGoal | None:
-        return self.state
+    def read(self, _agent_dir: Path, session_keys: Sequence[str]) -> dict[str, GoalRead]:
+        outcomes: dict[str, GoalRead] = dict.fromkeys(session_keys, self.state)
+        return outcomes
 
 
 @dataclass(slots=True)
@@ -113,7 +114,7 @@ async def world(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AsyncIterato
     monkeypatch.setattr(supervisor, "_memory", supervisor._Memory())
     monkeypatch.setattr(supervisor, "monotonic", clock)
     monkeypatch.setattr(supervisor, "_guest_dir", lambda _agent: tmp_path)
-    monkeypatch.setattr(supervisor, "read_session_goal", guest.read)
+    monkeypatch.setattr(supervisor, "read_session_goals", guest.read)
     monkeypatch.setattr(supervisor, "pause_task_goal", AsyncMock(return_value=paused))
     monkeypatch.setattr("app.api.websocket.manager", SimpleNamespace(send_to_session=send_to_session))
     monkeypatch.setattr("app.services.channels.personal_burst_gateway.wake_gateway_report_relay", wake)
@@ -230,6 +231,18 @@ async def revoke(world: World, task_id: UUID) -> None:
     )
 
 
+def after_listing(monkeypatch: pytest.MonkeyPatch, action: Callable[[], Awaitable[None]]) -> None:
+    """Run ``action`` between a slice listing its live claims and settling them."""
+    list_live_claims = supervisor.task_dao.list_live_claims
+
+    async def listed(*, limit: int, after: LeasePosition | None = None) -> list[LiveTaskClaim]:
+        claims = await list_live_claims(limit=limit, after=after)
+        await action()
+        return claims
+
+    monkeypatch.setattr(supervisor.task_dao, "list_live_claims", listed)
+
+
 async def expire(world: World, task_id: UUID) -> None:
     await world.db.execute(
         "UPDATE tasks SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = %(id)s", {"id": task_id}
@@ -300,17 +313,63 @@ async def test_a_settle_that_lost_the_claim_fence_posts_nothing(
 ) -> None:
     started = await launch(world, world.seat.web)
     world.guest.state = goal(status, "Done")
-    real_get = agent_dao.get
-
-    async def revoked_by_a_patch(agent_id: UUID) -> AgentRecord | None:
-        await revoke(world, started.task.id)
-        return await real_get(agent_id)
-
-    monkeypatch.setattr(supervisor.agent_dao, "get", revoked_by_a_patch)
+    after_listing(monkeypatch, lambda: revoke(world, started.task.id))
 
     await supervisor.supervise_task_goals()
 
     assert await task_state(world, started.task.id) == (TaskStatus.PENDING, 0)
+    assert await all_notices(world) == 0
+    assert world.sockets.done == []
+
+
+async def test_a_claim_taken_again_after_the_slice_listed_it_gets_no_notice_from_the_old_attempt(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = await launch(world, world.seat.web)
+    world.guest.state = goal(GoalStatus.COMPLETE, "Done")
+    again: list[TaskClaim | None] = []
+
+    async def taken_again() -> None:
+        await revoke(world, started.task.id)
+        again.append(
+            await task_dao.claim(
+                started.task.id, world.seat.agent.id, lease_seconds=task_lease.lease_seconds(), max_active=10
+            )
+        )
+
+    after_listing(monkeypatch, taken_again)
+
+    await supervisor.supervise_task_goals()
+
+    assert len(again) == 1
+    assert again[0] is not None
+    assert again[0].token != started.claim.token
+    assert await task_state(world, started.task.id) == (TaskStatus.DOING, 0)
+    assert await all_notices(world) == 0
+    assert world.sockets.done == []
+
+
+async def test_each_claim_of_one_page_gets_its_own_notice_and_a_second_slice_adds_nothing(world: World) -> None:
+    _ = await launch(world, world.seat.web)
+    _ = await launch(world, world.seat.im)
+    world.guest.state = goal(GoalStatus.COMPLETE, "Sent")
+
+    await supervisor.supervise_task_goals()
+    await supervisor.supervise_task_goals()
+
+    assert len(await web_notices(world)) == 1
+    assert len(await im_notices(world)) == 1
+    assert len(world.sockets.done) == 1
+
+
+@pytest.mark.parametrize("code", ["read_timed_out", "database_unreadable", "malformed_entry"])
+async def test_a_goal_that_could_not_be_read_posts_no_notice_and_settles_nothing(world: World, code: str) -> None:
+    started = await launch(world, world.seat.web)
+    world.guest.state = SessionGoalUnreadableError(code)
+
+    await supervisor.supervise_task_goals()
+
+    assert await task_state(world, started.task.id) == (TaskStatus.DOING, 0)
     assert await all_notices(world) == 0
     assert world.sockets.done == []
 

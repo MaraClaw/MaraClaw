@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from threading import Event, current_thread
 from types import SimpleNamespace
 from typing import Literal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -16,7 +16,7 @@ from pywhales.client_config import ParsingError
 from pywhales.exceptions import DockerException, ObservationCancelled, ObservationLimitError, ObservationTimeout
 
 from app.config import get_settings
-from app.dao.channel_event_media_dao import channel_event_media_dao
+from app.dao.openclaw_turn_input_dao import TurnInput, openclaw_turn_input_dao
 from app.dao.user_dao import user_dao
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
@@ -46,8 +46,9 @@ def stopped_clear(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_channel_media(monkeypatch):
-    monkeypatch.setattr(channel_event_media_dao, "for_message", AsyncMock(return_value=()))
-    monkeypatch.setattr(channel_event_media_dao, "is_zalo_turn", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        openclaw_turn_input_dao, "load", AsyncMock(return_value=TurnInput(None, False, False, False, ()))
+    )
 
 
 def running_client():
@@ -799,7 +800,7 @@ async def test_native_inspects_and_exec_use_dedicated_capacity(monkeypatch, tmp_
 
     from unittest.mock import AsyncMock
 
-    monkeypatch.setattr(rpc, "streams_to_web", AsyncMock(return_value=streaming))
+    monkeypatch.setattr(rpc, "streams_to_web", Mock(return_value=streaming))
     monkeypatch.setattr(rpc, "response_guard", AsyncMock(return_value=None))
     monkeypatch.setattr(rpc, "resolve_guest", resolve)
     client = running_client()
@@ -845,7 +846,7 @@ async def test_fresh_guest_state_gates_execution(monkeypatch, tmp_path, streamin
     inspections = []
     executed = []
 
-    async def streams(_message):
+    def streams(_turn):
         return streaming
 
     async def guard(*_args):
@@ -957,7 +958,8 @@ async def test_only_the_engine_queued_marker_stages_a_goal_start(monkeypatch, tm
     )
     turn.message_id = str(turn.message.id)
     staged = {}
-    streams = AsyncMock(return_value=False)
+    load = AsyncMock(return_value=TurnInput(None, False, False, False, ()))
+    streams = Mock(return_value=False)
     identity = AsyncMock(return_value="identity sentinel")
     media = AsyncMock(return_value=("Write the weekly summary", ""))
 
@@ -965,6 +967,7 @@ async def test_only_the_engine_queued_marker_stages_a_goal_start(monkeypatch, tm
         staged.update(json.loads((tmp_path / payload_name).read_text()))
         return wire_terminal(turn.message_id)
 
+    monkeypatch.setattr(openclaw_turn_input_dao, "load", load)
     monkeypatch.setattr(rpc, "streams_to_web", streams)
     monkeypatch.setattr(rpc, "build_identity_context", identity)
     monkeypatch.setattr(rpc, "channel_input", media)
@@ -984,8 +987,8 @@ async def test_only_the_engine_queued_marker_stages_a_goal_start(monkeypatch, tm
     else:
         assert "goal" not in staged
         assert "identity sentinel" in staged["extraSystemPrompt"]
-    counts = (streams.await_count, identity.await_count, media.await_count)
-    assert counts == ((0, 0, 0) if goal else (1, 1, 1))
+    counts = (load.await_count, streams.call_count, identity.await_count, media.await_count)
+    assert counts == ((0, 0, 0, 0) if goal else (1, 1, 1, 1))
 
 
 @pytest.mark.asyncio
@@ -1041,7 +1044,7 @@ async def test_exec_observation_failure_is_uncertain_and_drops_guest(monkeypatch
     turn = _Turn(monkeypatch, tmp_path, exec_error=error)
     turn.cache.put(turn.agent, GuestIdentity("owned", "owned", str(turn.agent.id), ()))
 
-    async def streams(_message):
+    def streams(_turn):
         return streaming
 
     async def guard(*_args):
@@ -1088,11 +1091,11 @@ async def test_identity_preparation_failure_is_not_submitted(monkeypatch, tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("boundary", ["streams_to_web", "response_guard", "agent_get"])
+@pytest.mark.parametrize("boundary", ["turn_input", "response_guard", "agent_get"])
 async def test_preparation_read_failure_is_not_submitted(monkeypatch, tmp_path, boundary):
     turn = _Turn(monkeypatch, tmp_path)
 
-    async def streams(_message):
+    def streams(_turn):
         return True
 
     async def fail(*_args):
@@ -1105,6 +1108,8 @@ async def test_preparation_read_failure_is_not_submitted(monkeypatch, tmp_path, 
     monkeypatch.setattr(rpc, "response_guard", guard)
     if boundary == "agent_get":
         monkeypatch.setattr(rpc.agent_dao, "get", fail)
+    elif boundary == "turn_input":
+        monkeypatch.setattr(openclaw_turn_input_dao, "load", fail)
     else:
         monkeypatch.setattr(rpc, boundary, fail)
     outcome = await turn.run()

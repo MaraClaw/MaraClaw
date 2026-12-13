@@ -11,8 +11,10 @@ from __future__ import annotations
 from typing import override
 from uuid import UUID
 
+from app.dao.agent_work_facts_dao import WorkGateFacts, agent_work_facts_dao
 from app.dao.openclaw_update_dao import openclaw_update_notice_dao
-from app.services.company_transfer_runtime_gate import assert_transfer_ready
+from app.db.session import connection_ctx
+from app.services.company_transfer_runtime_gate import transfer_cleanup_refusal
 
 REQUIRED_CODE = "openclaw_update_required"
 IN_PROGRESS_CODE = "openclaw_update_in_progress"
@@ -72,11 +74,18 @@ async def assert_no_active_run(agent_id: UUID) -> None:
         raise OpenClawUpdateInProgressError
 
 
+def enforce_work_gate(facts: WorkGateFacts) -> None:
+    """Reject new user work during transfer cleanup or an outstanding upgrade, in that order."""
+    if facts.transfer_pending:
+        raise transfer_cleanup_refusal()
+    if facts.active_run:
+        raise OpenClawUpdateInProgressError
+    if facts.required_notice_id is not None:
+        raise OpenClawUpdateRequiredError(facts.required_notice_id)
+
+
 async def assert_work_allowed(agent_id: UUID) -> None:
     """Reject new user work during transfer cleanup or an outstanding upgrade."""
-    await assert_transfer_ready(agent_id)
-    active, required = await openclaw_update_notice_dao.gate_state(agent_id)
-    if active:
-        raise OpenClawUpdateInProgressError
-    if required is not None:
-        raise OpenClawUpdateRequiredError(required)
+    async with connection_ctx() as db:
+        facts = await agent_work_facts_dao.load_gate(db, agent_id)
+    enforce_work_gate(facts)

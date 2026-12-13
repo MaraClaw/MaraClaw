@@ -1,18 +1,35 @@
 import asyncio
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from dataclasses import dataclass, replace
 from unittest.mock import AsyncMock, Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+from tests.work_admission_fixtures import (
+    BILLING_REFUSAL,
+    EXPIRED_REFUSAL,
+    IN_PROGRESS_REFUSAL,
+    TRANSFER_REFUSAL,
+    Outcome,
+    codes_refusal,
+    outcome,
+    required_refusal,
+)
 
 from app.api import background_tasks
 from app.core.domain.gateway import GatewayMessageStatus
+from app.dao.agent_work_facts_dao import AgentWorkFacts, WorkGateFacts, agent_work_facts_dao
 from app.dao.chat_dao import chat_message_dao
 from app.dao.gateway_message_dao import PendingDuplicateProbe
 from app.db import session
+from app.db.connection import DbConnection
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
-from app.services import openclaw_enqueue, openclaw_routing as routing
+from app.records.openclaw_dispatch import PreparedOpenClawMessage
+from app.records.organization_plan import OrganizationPlanId
+from app.records.tenant import TenantRecord
+from app.records.user import UserRecord
+from app.services import agent_work_eligibility as eligibility, openclaw_enqueue, openclaw_routing as routing
 from test_db_session import _FakePool, _FakeRawConnection
 
 
@@ -167,3 +184,141 @@ async def test_shutdown_between_enqueue_and_commit_refuses_deferred_drain(
     run.assert_not_awaited()
     assert raw.commits == 1
     assert not routing._wake_tasks
+
+
+UNAVAILABLE: Outcome = ("http", 403, "Agent is unavailable")
+
+
+@dataclass(slots=True)
+class CommittedFacts:
+    """The committed state behind the work-admission reads, which each checkpoint reads afresh."""
+
+    agent: AgentRecord | None
+    owner: UserRecord | None
+    tenant: TenantRecord | None
+    gate: WorkGateFacts
+    billing_allowed: bool = True
+    reads: int = 0
+    billing_reads: int = 0
+
+    async def load(self, _db: DbConnection, _agent_id: UUID) -> AgentWorkFacts:
+        self.reads += 1
+        return AgentWorkFacts(self.agent, self.owner, self.tenant, self.gate)
+
+    async def work_allowed(self, _db: DbConnection, _agent_id: UUID, _tenant_id: UUID | None) -> bool:
+        self.billing_reads += 1
+        return self.billing_allowed
+
+
+def committed(monkeypatch: pytest.MonkeyPatch, *, tenant_id: UUID | None, tripped: bool) -> CommittedFacts:
+    agent = AgentRecord(
+        id=uuid4(),
+        name="Destination",
+        creator_id=uuid4(),
+        tenant_id=tenant_id,
+        is_expired=tripped,
+        setup_pending=tripped,
+    )
+    tenant = (
+        TenantRecord(
+            id=tenant_id, name="Destination", slug="destination", tier=OrganizationPlanId.PRO, is_active=not tripped
+        )
+        if tenant_id is not None
+        else None
+    )
+    owner = UserRecord(id=agent.creator_id, tenant_id=tenant_id, is_active=not tripped)
+    gate = WorkGateFacts(tripped, tripped, uuid4() if tripped else None)
+    facts = CommittedFacts(agent, owner, tenant, gate, billing_allowed=not tripped)
+    monkeypatch.setattr(agent_work_facts_dao, "load", facts.load)
+    monkeypatch.setattr(eligibility, "work_allowed", facts.work_allowed)
+    return facts
+
+
+@pytest.mark.parametrize("entry", ["prepare", "enqueue"])
+async def test_refusal_precedence_when_every_fact_trips(
+    monkeypatch: pytest.MonkeyPatch, raw: _FakeRawConnection, entry: str
+) -> None:
+    # Given an agent tripping the transfer, the upgrade run and notice, setup, billing, expiry, owner and tenant at once.
+    facts = committed(monkeypatch, tenant_id=uuid4() if entry == "prepare" else None, tripped=True)
+    assert facts.agent is not None
+    assert facts.gate.required_notice_id is not None
+    agent = facts.agent
+    notice = required_refusal(facts.gate.required_notice_id)
+
+    async def run() -> None:
+        if entry == "prepare":
+            _ = await routing.prepare_openclaw_message(agent=agent, content="hello")
+        else:
+            _ = await openclaw_enqueue.insert_prepared_message(
+                PreparedOpenClawMessage(agent, "hello", "primary", None, "rule"),
+                sender_user_id=None,
+                sender_agent_id=None,
+                conversation_id=None,
+            )
+
+    def clear(*names: str) -> Callable[[], None]:
+        def apply() -> None:
+            for name in names:
+                match name:
+                    case "transfer":
+                        facts.gate = replace(facts.gate, transfer_pending=False)
+                    case "active_run":
+                        facts.gate = replace(facts.gate, active_run=False)
+                    case "required_notice":
+                        facts.gate = replace(facts.gate, required_notice_id=None)
+                    case "setup":
+                        facts.agent = replace(facts.agent or agent, setup_pending=False)
+                    case "billing":
+                        facts.billing_allowed = True
+                    case "expired":
+                        facts.agent = replace(facts.agent or agent, is_expired=False)
+                    case "owner":
+                        facts.owner = replace(facts.owner or UserRecord(id=agent.creator_id), is_active=True)
+                    case "tenant":
+                        facts.tenant = replace(facts.tenant, is_active=True) if facts.tenant is not None else None
+
+        return apply
+
+    # The gate wins on the preparation paths, in the order transfer, running upgrade, outstanding notice; enqueue has none.
+    gate_steps: list[tuple[Callable[[], None], Outcome]] = (
+        [
+            (clear("transfer"), TRANSFER_REFUSAL),
+            (clear("active_run"), IN_PROGRESS_REFUSAL),
+            (clear("required_notice"), notice),
+        ]
+        if entry == "prepare"
+        else []
+    )
+    owner_codes = ["owner_inactive", "tenant_inactive"] if entry == "prepare" else ["owner_inactive"]
+    pending = [] if entry == "prepare" else ["transfer_pending"]
+    steps = [
+        *gate_steps,
+        (clear("setup"), UNAVAILABLE),
+        (clear("billing"), BILLING_REFUSAL),
+        (clear("expired"), EXPIRED_REFUSAL),
+        (clear("owner"), codes_refusal(*owner_codes, *pending)),
+        (clear("tenant"), codes_refusal(*owner_codes[1:], *pending)),
+    ]
+    # When each fact that wins is cleared in turn, then the next refusal takes over, in today's order.
+    for index, (apply, expected) in enumerate(steps):
+        assert await outcome(run) == expected, index
+        apply()
+    # Then a vanished agent is unavailable once nothing gates it, exactly as before.
+    facts.agent = None
+    facts.gate = WorkGateFacts(False, False, None)
+    assert await outcome(run) == UNAVAILABLE
+
+
+async def test_two_checkpoints_in_one_transaction_each_read_the_facts_afresh(
+    monkeypatch: pytest.MonkeyPatch, raw: _FakeRawConnection
+) -> None:
+    facts = committed(monkeypatch, tenant_id=uuid4(), tripped=False)
+    assert facts.agent is not None
+    agent = facts.agent
+    async with session.connection_ctx():
+        first = await eligibility.load_agent_for_gated_work(agent.id)
+        # The row changes between the checkpoints: the second one must see it, so it cannot reuse the first read.
+        facts.agent = replace(agent, name="Renamed")
+        second = await eligibility.load_agent_for_new_work(agent.id)
+    assert (first.name, second.name) == ("Destination", "Renamed")
+    assert (facts.reads, facts.billing_reads) == (2, 2)

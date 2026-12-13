@@ -90,6 +90,19 @@ class DirectoryPagePosition:
     user_id: UUID
 
 
+@dataclass(frozen=True, slots=True)
+class FreshPrincipal:
+    """A membership with its identity and both revocation counters, read together in one statement.
+
+    Only ``UserDAO.get_fresh_principal`` builds it, and it never reaches a cache. ``UserRecord`` stays the snapshot
+    shape without counters, so a cached principal cannot stand in for one. ``generations`` is ``None`` when the
+    membership has no identity row to count.
+    """
+
+    user: UserRecord
+    generations: UserGenerationsProjection | None
+
+
 _DIRECTORY_SEARCH_SQL = (
     "("
     + " OR ".join(
@@ -233,17 +246,41 @@ class UserDAO(BaseDAO[UserRecord]):
     ) -> UserRecord | None:
         # Generations are observed before the row and the fill is written after the connection is back in the pool,
         # so no Redis call runs while a checkout is held.
-        async with self.session() as db:
-            row = await db.fetchone(
-                f"SELECT {self._select_list('u')}, {self._identity_select()} "
-                "FROM users u LEFT JOIN identities i ON i.id = u.identity_id "
-                "WHERE u.id = %(user_id)s LIMIT 1",
-                {"user_id": user_id},
-            )
+        row = await self._fetch_with_identity(user_id)
         user = _user_from_joined_row(row) if row is not None else None
         if user is not None and not fresh:
             await set_cached_user(user, observed=observed)
         return user
+
+    async def _fetch_with_identity(self, user_id: UUID, extra_columns: str = "") -> Mapping[str, object] | None:
+        """The membership joined to its identity row (all of its columns), and ``extra_columns`` when given."""
+        async with self.session() as db:
+            return await db.fetchone(
+                f"SELECT {self._select_list('u')}, {self._identity_select()}{extra_columns} "
+                "FROM users u LEFT JOIN identities i ON i.id = u.identity_id "
+                "WHERE u.id = %(user_id)s LIMIT 1",
+                {"user_id": user_id},
+            )
+
+    async def get_fresh_principal(self, user_id: UUID) -> FreshPrincipal | None:
+        """The membership, its identity and both revocation counters from one SQL statement, never from a cache.
+
+        What ``get_with_identity(fresh=True)`` and ``get_generations`` read in two statements, from one snapshot. It
+        fills no session snapshot, and the counters stay beside the record rather than on it.
+        """
+        row = await self._fetch_with_identity(
+            user_id,
+            ", i.auth_generation AS i_auth_generation, u.membership_generation AS u_membership_generation",
+        )
+        if row is None:
+            return None
+        generations: UserGenerationsProjection | None = None
+        if row.get("i_id") is not None:
+            generations = {
+                "auth_generation": int_from_row(row["i_auth_generation"]),
+                "membership_generation": int_from_row(row["u_membership_generation"]),
+            }
+        return FreshPrincipal(_user_from_joined_row(row), generations)
 
     async def _identity_id_of(self, user_id: UUID) -> UUID | None:
         async with self.session() as db:

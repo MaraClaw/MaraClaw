@@ -15,6 +15,15 @@ from app.db import session as session_module
 from app.records.user import UserRecord
 
 
+async def pinned_generations(user_id: UUID, identity_id: UUID) -> UserGenerationsProjection | None:
+    """Both counters as one statement answers them, from the pins and ``identity_dao.get_auth_generation``."""
+    auth_generation = await identity_dao.get_auth_generation(identity_id)
+    membership_generation = await user_dao.get_membership_generation(user_id)
+    if auth_generation is None or membership_generation is None:
+        return None
+    return {"auth_generation": auth_generation, "membership_generation": membership_generation}
+
+
 def pin_membership_generation(monkeypatch: pytest.MonkeyPatch, value: int | None = 0) -> AsyncMock:
     """Make the membership read return ``value`` (0 matches tokens minted by the same fixture).
 
@@ -23,15 +32,7 @@ def pin_membership_generation(monkeypatch: pytest.MonkeyPatch, value: int | None
     """
     read = AsyncMock(return_value=value)
     monkeypatch.setattr(user_dao, "get_membership_generation", read)
-
-    async def generations(user_id: UUID, identity_id: UUID) -> UserGenerationsProjection | None:
-        auth_generation = await identity_dao.get_auth_generation(identity_id)
-        membership_generation = await user_dao.get_membership_generation(user_id)
-        if auth_generation is None or membership_generation is None:
-            return None
-        return {"auth_generation": auth_generation, "membership_generation": membership_generation}
-
-    monkeypatch.setattr(user_dao, "get_generations", generations)
+    monkeypatch.setattr(user_dao, "get_generations", pinned_generations)
     return read
 
 

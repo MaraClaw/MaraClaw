@@ -6,6 +6,13 @@ from app.db.session import connection_ctx, optional_connection_ctx
 from app.records.company_transfer_cleanup import TransferCleanupRecord
 
 
+def transfer_pending_sql(agent_id_sql: str) -> str:
+    """Predicate that holds while the agent named by ``agent_id_sql`` has runtime cleanup pending after a transfer."""
+    return (
+        f"EXISTS (SELECT 1 FROM company_transfer_runtime_cleanup WHERE agent_id = {agent_id_sql} AND state = 'pending')"
+    )
+
+
 @final
 class CompanyTransferCleanupDAO(BaseDAO[TransferCleanupRecord]):
     table = "company_transfer_runtime_cleanup"
@@ -25,14 +32,7 @@ class CompanyTransferCleanupDAO(BaseDAO[TransferCleanupRecord]):
         async with optional_connection_ctx() as db:
             if db is None:
                 return False
-            return (
-                await db.fetchval(
-                    "SELECT EXISTS(SELECT 1 FROM company_transfer_runtime_cleanup "
-                    "WHERE agent_id=%(id)s AND state='pending')",
-                    {"id": agent_id},
-                )
-                is True
-            )
+            return await db.fetchval(f"SELECT {transfer_pending_sql('%(id)s')}", {"id": agent_id}) is True
 
     async def record_attempt(self, agent_id: UUID, error: str | None) -> None:
         async with connection_ctx() as db:

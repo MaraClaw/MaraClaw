@@ -8,6 +8,16 @@ _UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _TASK_GOAL_CONVERSATION = re.compile(f"task:{_UUID}:{_UUID}")
 
 
+def conversation_session_id(conversation_id: str | None) -> UUID | None:
+    """The chat session a gateway ``conversation_id`` spells; ``None`` for a missing or non-session id."""
+    if conversation_id is None:
+        return None
+    try:
+        return UUID(conversation_id)
+    except ValueError:
+        return None
+
+
 def runtime_session_key(message: GatewayMessageRecord) -> str:
     return f"{_SESSION_PREFIX}{message.reply_binding_id or message.conversation_id or message.id}"
 

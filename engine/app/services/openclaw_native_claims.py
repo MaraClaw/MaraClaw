@@ -8,11 +8,10 @@ from app.dao.gateway_message_dao import gateway_message_dao
 from app.db.session import connection_ctx, get_connection
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
-from app.services.agent_work_eligibility import load_agent_for_new_work
+from app.services.agent_work_eligibility import load_agent_for_gated_work
 from app.services.openclaw_guest_config import GuestConfigWriteError, apply_guest_model
 from app.services.openclaw_model_selection import NoCompanyModelError, choose_route, resolve_stored_model
 from app.services.openclaw_update_exclusion import guest_write_section
-from app.services.openclaw_update_gate import assert_work_allowed
 
 
 class NativeClaimTransactionError(RuntimeError):
@@ -28,8 +27,7 @@ async def claim_ordinary_turn(agent: AgentRecord, message_id: UUID) -> GatewayMe
         await lock_tenants(db, (agent.tenant_id,), shared=True)
         await lock_user(db, agent.creator_id, agent.tenant_id, shared=True)
         await lock_agent(db, agent.id, agent.tenant_id)
-        await assert_work_allowed(agent.id)
-        fresh = await load_agent_for_new_work(agent.id)
+        fresh = await load_agent_for_gated_work(agent.id)
         if (fresh.creator_id, fresh.tenant_id) != (agent.creator_id, agent.tenant_id):
             return None
         message = await gateway_message_dao.claim_ordinary_head(message_id, agent.id)

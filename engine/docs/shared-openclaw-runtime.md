@@ -142,7 +142,7 @@ Only a proven pre-submission refusal or request rejection releases the exact cla
 using its `delivered_at` compare-and-set. An accepted or uncertain request, a lost
 connection after submission, cancellation or an unknown transport failure retains
 `delivered` in every lane. There is no delivered-age retry, upgrade replay or
-automatic reconnect/replay. A failed engine-side preparation read (stream origin,
+automatic reconnect/replay. A failed engine-side preparation read (turn input: stream origin and media refs,
 response guard, fresh agent, identity context) happens before any payload is staged,
 so it is `not_submitted`/`prepare_failed` and releases the claim. A Docker
 observation timeout, output-limit breach or cancellation during execution is
@@ -506,7 +506,7 @@ An agent task (`todo` or `supervision`) runs as an OpenClaw goal inside the agen
 for it: it claims the task, queues one gateway message that starts the goal, and a supervisor settles the task from
 the goal's own status. The code is `task_lease.py` (claim, lease, recovery loop), `task_executor.py` (start),
 `task_goal_supervisor.py` (settle, ceilings, stop), `openclaw_turns.py` (conversation id, session key and marker),
-`openclaw_gateway_rpc.py` (`execute_gateway_turn`, `pause_task_goal`), `openclaw_transcript.py` (`read_session_goal`)
+`openclaw_gateway_rpc.py` (`execute_gateway_turn`, `pause_task_goal`), `openclaw_transcript.py` (`read_session_goals`)
 and the adapter `connectors/openclaw-dispatcher/gateway-rpc.mjs`.
 
 A task can also be started from a chat, and a claim that ends without a person stopping it tells that chat; see
@@ -547,11 +547,20 @@ queued start and returns the task to `pending` with a log row. At the default th
 
 ### Settling
 
-The worker loop `task_lease_recovery` runs `supervise_task_goals` every 30 seconds and then recovers lapsed leases. A
-pass reads up to 200 `doing` tasks under a live lease, oldest lease first. For each it opens the guest's agent database
-read-only (`read_session_goal`: the `$.goal` object of the `session_nodes` entry of the attempt's session key) and
-settles the task from the goal's own `status`, never from the start message, whose outcome only describes the goal's
-first run:
+The worker loop `task_lease_recovery` runs supervision every 30 seconds and then recovers lapsed leases. Supervision is a
+walk over the `doing` tasks under a live lease in `(lease_expires_at, id)` order, taken a slice at a time: a slice reads
+the next page of up to 200 after the claim the previous slice ended on (one statement that joins the agent and is served
+by the partial index `ix_tasks_live_claims`), and a page shorter than 200 ends the walk, which starts again on the
+next slice. A cycle runs slices back to back while the walk goes on, stops starting new work after 20 seconds
+(`SUPERVISION_SLICE_SECONDS`) and leaves the rest to the next cycle, so recovery runs after every cycle however slow
+the guests are. A slice opens each guest's agent database once, read-only, for all of that guest's claims in one
+snapshot (`read_session_goals`: the `$.goal` object of the `session_nodes` entry of each attempt's session key), at most
+8 guests at a time on a dedicated thread lane, each read bounded to 10 seconds with the wait for a slot included. A read
+that misses its bound is abandoned but keeps its slot until its thread returns, and a guest whose last read has not
+returned is not read again: its claims stay unreadable and settle nothing, so a guest that never answers holds one slot,
+never the lane. Every snapshot is closed before the slice settles or pauses
+anything. The task is settled from the goal's own `status`, never from the start message, whose outcome only describes
+the goal's first run:
 
 - `complete`: the task becomes `done`, or `pending` for a `supervision` task. The log row carries the goal's turn and
   token counts and its last status note, and an activity entry is written.
@@ -561,7 +570,8 @@ first run:
 - No goal (no `session_nodes` table, no entry, or an entry without a goal object): the task is left alone until the
   start deadline.
 - Goal state that cannot be trusted or read (an oversized, ambiguous or malformed entry, an unknown status, an SQLite
-  or OS error): nothing is settled, however old the claim, and at most one warning per task is logged every 10 minutes.
+  or OS error, a missing or unopenable database file, a read past its bound): nothing is settled, however old the
+  claim, only the claims it concerns are affected, and at most one warning per claim is logged every 10 minutes.
 
 Every settle is fenced on the claim token and a live lease, so a task someone else already moved is not touched. The
 goal's note is text the guest wrote: it is cut to 500 characters, stored in the task log and never interpreted or
@@ -574,8 +584,8 @@ Three settings bound a goal. The supervisor measures all of them; the adapter me
 - `TASK_RUN_BUDGET_SECONDS` (default 1800) is the wall-clock ceiling, counted from the claim on the database clock. An
   active goal past it is paused.
 - `TASK_GOAL_STALL_SECONDS` (default 900): an active goal whose `updatedAt` (compared as stored), `continuationTurns`
-  and `tokensUsed` all stay the same for this long is paused. The clock is the supervisor's memory: a first sighting
-  starts it, and an engine restart restarts it.
+  and `tokensUsed` all stay the same for this long is paused. The clock is the supervisor's memory, kept per claim: a first
+  sighting starts it, a new claim of the same task starts a new one, and an engine restart restarts it.
 - `TASK_GOAL_START_DEADLINE_SECONDS` (default 120) is how old a claim may be with no goal in the guest. Its start
   message is cancelled while it is still `pending`; a start the guest already took is not cancelled, and one the
   dispatcher claims during the cancel is left for the next pass. The task returns to `pending` with a log row that

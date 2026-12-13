@@ -15,6 +15,7 @@ from fastapi import HTTPException, WebSocket
 from psycopg_pool import PoolTimeout
 from redis.exceptions import RedisError
 from starlette.types import Message
+from tests.chat_authorization_fixtures import JoinedReads, pin_agent_projection, stand_in_for_joined_reads
 
 from app.api import websocket
 from app.core import access_cache
@@ -1029,7 +1030,7 @@ async def test_terminal_drain_is_bounded_when_chunk_delivery_never_answers(monke
     turn.message.conversation_id = str(uuid4())
     abandoned = []
 
-    async def web(_message):
+    def web(_message):
         return True
 
     async def never_answers(*_args, **_kwargs):
@@ -1092,3 +1093,118 @@ async def test_slow_routing_delivers_the_first_and_the_latest_chunk_without_a_ba
         },
     ]
     assert relay.dropped == 0
+
+
+REAL_AUTHORIZE_IDENTITY = chat_tickets.authorize_identity
+
+
+def joined_viewer(monkeypatch: pytest.MonkeyPatch, pipe: Pipeline, viewer: UUID) -> JoinedReads:
+    """Let the pipeline's sockets of one viewer run the real identity authorization over the two joined fresh reads."""
+    monkeypatch.setattr(chat_tickets, "authorize_identity", REAL_AUTHORIZE_IDENTITY)
+    binding = chat_tickets.ChatTicketBinding(
+        user_id=pipe.user_id,
+        tenant_id=viewer,
+        agent_id=pipe.agent_id,
+        session_id=pipe.session_id,
+        auth_deadline=int(time.time()) + 3600,
+        auth_generation=0,
+    )
+    return stand_in_for_joined_reads(monkeypatch, binding)
+
+
+async def test_one_viewers_sockets_are_decided_once_on_the_two_joined_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given three tabs of one viewer, whose decision is held at its principal read.
+    pipe = Pipeline(monkeypatch, canonical=True)
+    viewer = uuid4()
+    reads = joined_viewer(monkeypatch, pipe, viewer)
+    gate = Gate()
+    principal_read = reads.principal_read.side_effect
+
+    async def held(user_id: UUID) -> object:
+        await gate.pass_through()
+        return await principal_read(user_id)
+
+    reads.principal_read.side_effect = held
+    tabs = [await pipe.connect(tenant_id=viewer) for _ in range(3)]
+
+    # When a chunk goes out while the decision is held, then another after it allowed.
+    first = asyncio.create_task(pipe.publish(0))
+    await asyncio.wait_for(gate.saturated.wait(), 5)
+    gate.open.set()
+    await asyncio.wait_for(first, 5)
+    await asyncio.wait_for(pipe.publish(1), 5)
+
+    # Then the tabs shared one decision on one checkout: each joined read ran once, the second chunk came from
+    # each socket's cache, and none of the four separate reads ran.
+    assert [tab.seqs() for tab in tabs] == [[0, 1]] * 3
+    assert pipe.checkouts == 1
+    reads.principal_read.assert_awaited_once()
+    reads.agent_read.assert_awaited_once()
+    for separate in reads.separate:
+        separate.assert_not_awaited()
+
+
+async def test_a_socket_past_its_deadline_closes_before_either_joined_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given two sockets of one viewer on the real authorization, one past its own deadline.
+    pipe = Pipeline(monkeypatch, canonical=True)
+    viewer = uuid4()
+    reads = joined_viewer(monkeypatch, pipe, viewer)
+    live = await pipe.connect(tenant_id=viewer)
+    expired = await pipe.connect(tenant_id=viewer, auth_deadline=int(time.time()) - 1)
+
+    # When a chunk goes out.
+    await asyncio.wait_for(pipe.publish(0), 5)
+    await asyncio.wait_for(pipe.manager.drain_evictions(), 5)
+
+    # Then the deadline was checked per socket: the live one was decided once, the expired one closed with 4001.
+    assert (live.seqs(), expired.seqs()) == ([0], [])
+    assert (live.closes, expired.closes) == ([], [4001])
+    reads.principal_read.assert_awaited_once()
+    reads.agent_read.assert_awaited_once()
+
+
+async def test_a_membership_change_closes_the_viewers_socket_at_the_next_chunk_on_the_joined_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a viewer decided and allowed for a first chunk.
+    pipe = Pipeline(monkeypatch, canonical=True)
+    viewer = uuid4()
+    reads = joined_viewer(monkeypatch, pipe, viewer)
+    link = await pipe.connect(tenant_id=viewer)
+    await asyncio.wait_for(pipe.publish(0), 5)
+
+    # When the membership is deactivated and reactivated, which also bumps the agent's ACL version.
+    reads.membership.return_value = 1
+    pipe.version = "2"
+    await asyncio.wait_for(pipe.publish(1, 2), 5)
+    await asyncio.wait_for(pipe.manager.drain_evictions(), 5)
+
+    # Then the next chunk was decided afresh on the principal read, refused as an expired credential, and the
+    # agent was never read for it.
+    assert link.seqs() == [0]
+    assert link.closes == [4001]
+    assert reads.principal_read.await_count == 2
+    reads.agent_read.assert_awaited_once()
+
+
+async def test_a_pending_transfer_skips_one_chunk_while_a_missing_agent_closes_the_socket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a viewer whose agent is mid-transfer.
+    pipe = Pipeline(monkeypatch, canonical=True)
+    viewer = uuid4()
+    reads = joined_viewer(monkeypatch, pipe, viewer)
+    link = await pipe.connect(tenant_id=viewer)
+    pin_agent_projection(monkeypatch, reads.agent, transfer_pending=True)
+
+    # When a chunk goes out, then the agent is gone and another goes out.
+    await asyncio.wait_for(pipe.publish(0), 5)
+    skipped = (link.seqs(), list(link.closes), pipe.manager.is_live(link.socket))
+    pin_agent_projection(monkeypatch, None)
+    await asyncio.wait_for(pipe.publish(1), 5)
+    await asyncio.wait_for(pipe.manager.drain_evictions(), 5)
+
+    # Then the retryable 423 only skipped the first chunk and kept the socket, and the 404 closed it with 4003.
+    assert skipped == ([], [], True)
+    assert [(outcome.skipped, outcome.dropped) for outcome in pipe.outcomes[:1]] == [(1, True)]
+    assert (link.seqs(), link.closes) == ([], [4003])

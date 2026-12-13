@@ -7,6 +7,7 @@ from app.dao.agent_dao import agent_dao
 from app.dao.agent_relationship_dao import agent_relationship_dao
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
 from app.dao.user_dao import user_dao
+from app.db.session import transaction
 from app.schemas.chat_wire import ChatEventType
 from app.services.access_relationships import ensure_access_granted_platform_relationships
 
@@ -54,15 +55,16 @@ async def _send_platform_message(agent_id: uuid.UUID, args: ToolArgumentMapping)
 
         session = await ensure_primary_platform_session(agent_id, target_user.id)
 
-        _ = await chat_message_dao.insert_message(
-            agent_id=agent_id,
-            user_id=target_user.id,
-            role="assistant",
-            content=message_text,
-            conversation_id=str(session.id),
-        )
-        now = datetime.now(UTC)
-        _ = await chat_session_dao.update(db_obj=session, obj_in={"last_message_at": now})
+        # The message and the session's last-message time commit together; the read marker and the push follow the commit.
+        async with transaction():
+            _ = await chat_message_dao.insert_message(
+                agent_id=agent_id,
+                user_id=target_user.id,
+                role="assistant",
+                content=message_text,
+                conversation_id=str(session.id),
+            )
+            _ = await chat_session_dao.update(db_obj=session, obj_in={"last_message_at": datetime.now(UTC)})
         try:
             from app.api.websocket import maybe_mark_session_read_for_active_viewer
 

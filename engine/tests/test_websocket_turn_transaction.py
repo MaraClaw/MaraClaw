@@ -11,7 +11,9 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import HTTPException
 from starlette.websockets import WebSocket, WebSocketDisconnect
+from tests.work_admission_fixtures import checkpoints, real_preparation, trace_statements
 
+import test_openclaw_scope_locks_postgres as scope_fixtures
 from app.api import background_tasks, websocket as ws_api
 from app.config import get_settings
 from app.core.domain.users import UserRole
@@ -40,6 +42,12 @@ from app.services.quota_guard import AgentExpired, QuotaExceeded
 from app.services.shared_chat import read_only_detail
 from app.services.storage import LocalStorageBackend
 from test_db_session import _FakePool, _FakeRawConnection
+from test_openclaw_scope_locks_postgres import ScopeWorld
+
+# The PostgreSQL case below skips without CHAT_SUBMISSION_TEST_DATABASE_URL; the fake-pool cases above never need it.
+receipt_database = scope_fixtures.receipt_database
+pooled_database = scope_fixtures.pooled_database
+world = scope_fixtures.world
 
 NOTICE_ID = uuid4()
 
@@ -226,7 +234,7 @@ async def turn(monkeypatch: pytest.MonkeyPatch, tmp_path) -> AsyncIterator[tuple
     monkeypatch.setattr(
         openclaw_enqueue.gateway_message_dao, "earliest_pending_duplicate", AsyncMock(return_value=None)
     )
-    monkeypatch.setattr(routing, "load_agent_for_new_work", AsyncMock(side_effect=lambda _agent_id: state.agent))
+    monkeypatch.setattr(routing, "load_agent_for_gated_work", AsyncMock(side_effect=lambda _agent_id: state.agent))
     monkeypatch.setattr(
         openclaw_enqueue, "load_agent_for_new_work", AsyncMock(side_effect=lambda _agent_id: state.agent)
     )
@@ -435,7 +443,6 @@ async def test_real_model_preparation_accepts_without_writing_guest_config(
     model = LLMModelRecord(uuid4(), "anthropic", "opus", "encrypted-key", "Primary")
     monkeypatch.setattr(chat_submissions, "prepare_openclaw_message", routing.prepare_openclaw_message)
     monkeypatch.setattr(ws_api, "prepare_openclaw_message", routing.prepare_openclaw_message)
-    monkeypatch.setattr(routing, "assert_work_allowed", AsyncMock())
     monkeypatch.setattr(routing, "ensure_agent_company_models", AsyncMock(return_value=state.agent))
     monkeypatch.setattr(routing, "get_cached_bundle", lambda _agent: ModelBundle(primary=model))
     writer = Mock(side_effect=OSError("private config path"))
@@ -643,3 +650,56 @@ def test_submission_window_recovers_when_the_oldest_admitted_submission_leaves_i
 
     now[0] = 10.0
     assert window.admit() is True
+
+
+async def test_postgres_accepted_turn_reads_policy_facts_once_per_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, world: ScopeWorld
+) -> None:
+    # Given the real socket handler over a real pool, with the real preparation, quota and enqueue.
+    real_preparation(monkeypatch)
+    owner, agent = world.owner, world.held
+    canonical = await shared_chat.ensure_canonical_session(agent.id, owner.id)
+    submission_id = uuid4()
+    frames: list[dict[str, object]] = []
+    received = 0
+
+    async def receive():
+        nonlocal received
+        received += 1
+        if received == 1:
+            return {"type": "websocket.connect"}
+        if received == 2:
+            text = json.dumps({"content": "count me", "client_submission_id": str(submission_id)})
+            return {"type": "websocket.receive", "text": text}
+        raise WebSocketDisconnect
+
+    async def send(message):
+        if message["type"] == "websocket.send":
+            frames.append(json.loads(message["text"]))
+
+    socket = WebSocket({"type": "websocket", "path": "/ws/chat", "headers": []}, receive, send)
+    await socket.accept()
+    handler = ws_api.WebSocketChatHandler(socket, agent.id, "ticket")
+    handler.user = UserRecord(id=owner.id, role=UserRole.MEMBER)
+    handler.conv_id = str(canonical.id)
+    assert owner.tenant_id is not None
+    handler.binding = chat_tickets.ChatTicketBinding(
+        user_id=owner.id,
+        tenant_id=owner.tenant_id,
+        agent_id=agent.id,
+        session_id=canonical.id,
+        auth_deadline=int(time.time()) + 3600,
+        auth_generation=0,
+        authorize_deliveries=True,
+    )
+    monkeypatch.setattr(chat_tickets, "authorize_message", AsyncMock(return_value=(owner, agent, "use")))
+    monkeypatch.setattr(ws_api.manager, "send_to_session", AsyncMock())
+    statements = trace_statements(monkeypatch)
+    # When the owner's turn arrives on the socket.
+    with pytest.raises(WebSocketDisconnect):
+        await handler.message_loop()
+    # Then the turn was accepted, and preparation and enqueue each cost one projection and one billing read.
+    assert [frame["type"] for frame in frames if frame["type"] in ("turn_accepted", "turn_rejected")] == [
+        "turn_accepted"
+    ]
+    assert checkpoints(statements) == [["agent", "projection", "billing"], ["projection", "billing"]]

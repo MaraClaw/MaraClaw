@@ -31,7 +31,6 @@ async def test_session_acceptance_commits_without_writing_guest_configuration(
     db = writable_receipt_db
     model = LLMModelRecord(uuid4(), "anthropic", "opus", "encrypted-key", "Primary")
     writer = Mock(side_effect=OSError("private config path"))
-    monkeypatch.setattr(routing, "assert_work_allowed", AsyncMock())
     monkeypatch.setattr(routing, "ensure_agent_company_models", AsyncMock(side_effect=lambda agent: agent))
     monkeypatch.setattr(routing, "get_cached_bundle", lambda _agent: ModelBundle(primary=model))
     monkeypatch.setattr(exclusion.agent_manager, "write_guest_config", writer)
@@ -58,7 +57,6 @@ async def test_channel_acceptance_commits_without_touching_the_guest_configurati
     fixture = channel_db
     model = LLMModelRecord(uuid4(), "anthropic", "opus", "encrypted-key", "Primary")
     write = Mock(side_effect=OSError("private config path"))
-    monkeypatch.setattr(selection, "assert_work_allowed", AsyncMock())
     monkeypatch.setattr(selection, "get_cached_bundle", lambda _agent: ModelBundle(primary=model))
     monkeypatch.setattr(exclusion.agent_manager, "write_guest_config", write)
     monkeypatch.setattr(submissions, "prepare_shared_openclaw_message", selection.prepare_shared_openclaw_message)
