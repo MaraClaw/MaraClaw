@@ -1450,6 +1450,8 @@ CREATE TABLE IF NOT EXISTS agent_agent_relationships (
 	FOREIGN KEY(updated_by_user_id) REFERENCES users (id)
 );
 
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_agent_relationships_agent_id ON agent_agent_relationships (agent_id)$ddl$);
+
 CREATE TABLE IF NOT EXISTS agent_focus_items (
 	id UUID NOT NULL, 
 	agent_id UUID NOT NULL, 
@@ -1513,6 +1515,8 @@ CREATE TABLE IF NOT EXISTS agent_relationships (
 	FOREIGN KEY(created_by_user_id) REFERENCES users (id), 
 	FOREIGN KEY(updated_by_user_id) REFERENCES users (id)
 );
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_relationships_agent_member ON agent_relationships (agent_id, member_id)$ddl$);
 
 CREATE TABLE IF NOT EXISTS agent_schedules (
 	id UUID NOT NULL, 

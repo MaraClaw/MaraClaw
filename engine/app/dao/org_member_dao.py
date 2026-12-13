@@ -11,7 +11,6 @@ from app.core.json_types import (
     str_from_row_opt,
     uuid_from_row,
     uuid_from_row_opt,
-    uuid_list_from_rows,
 )
 from app.dao.base import BaseDAO
 from app.records.org import OrgMemberRecord
@@ -205,23 +204,6 @@ class OrgMemberDAO(BaseDAO[OrgMemberRecord]):
                 {"agent_id": agent_id, "name": name},
             )
             return OrgMemberRecord.from_row(row) if row is not None else None
-
-    async def list_active_with_user_for_tenant(self, tenant_id: UUID) -> Sequence[OrgMemberRecord]:
-        async with self.session() as db:
-            rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM org_members "
-                "WHERE tenant_id = %(tenant_id)s AND status = 'active' AND user_id IS NOT NULL",
-                {"tenant_id": tenant_id},
-            )
-            return [OrgMemberRecord.from_row(row) for row in rows]
-
-    async def list_active_ids_for_tenant(self, tenant_id: UUID) -> Sequence[UUID]:
-        async with self.session() as db:
-            rows = await db.fetchall(
-                "SELECT id FROM org_members WHERE tenant_id = %(tenant_id)s AND status = 'active'",
-                {"tenant_id": tenant_id},
-            )
-            return uuid_list_from_rows(rows)
 
     async def names_for_ids(self, member_ids: Sequence[UUID]) -> dict[UUID, str]:
         if not member_ids:

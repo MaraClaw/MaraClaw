@@ -857,31 +857,12 @@ class AgentDAO(BaseDAO[AgentRecord]):
                 found[key] = AgentRecord.from_row(row)
         return found
 
-    async def list_active_nonsystem_for_tenant(
-        self,
-        tenant_id: UUID,
-        *,
-        exclude_id: UUID | None = None,
-        company_only: bool = False,
-    ) -> Sequence[AgentRecord]:
-        params: dict[str, object] = {
-            "tenant_id": tenant_id,
-            "exclude_statuses": ["stopped", "error"],
-        }
-        clauses = [
-            "tenant_id = %(tenant_id)s",
-            "is_system IS FALSE",
-            "NOT (status = ANY(%(exclude_statuses)s))",
-        ]
-        if exclude_id is not None:
-            clauses.append("id <> %(exclude_id)s")
-            params["exclude_id"] = exclude_id
-        if company_only:
-            clauses.append("access_mode = 'company'")
+    async def list_active_nonsystem_for_tenant(self, tenant_id: UUID) -> Sequence[AgentRecord]:
         async with self.session() as db:
             rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM agents WHERE {' AND '.join(clauses)}",
-                params,
+                f"SELECT {self._select_list()} FROM agents "
+                "WHERE tenant_id = %(tenant_id)s AND is_system IS FALSE AND NOT (status = ANY(%(exclude_statuses)s))",
+                {"tenant_id": tenant_id, "exclude_statuses": ["stopped", "error"]},
             )
             return [AgentRecord.from_row(row) for row in rows]
 
