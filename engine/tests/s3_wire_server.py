@@ -16,6 +16,8 @@ HEAD and listings still show them.
 A GET with ``If-Match`` answers 412 ``PreconditionFailed`` unless the header names the object's ETag (or ``*``).
 ``state.short_bodies`` maps a key to the number of bytes its whole-object GET sends after announcing the full length,
 and ``state.read_gates`` holds a whole-object GET of a key after its first ``after_bytes`` bytes until the gate is released.
+``state.replace_next_get`` maps a key to the bytes it holds from just before its next GET is answered, so a test can
+replace an object after it was listed and before it is read.
 
 ``state.throttles`` scripts a brownout: a ``Throttle`` keyed by (verb, key) refuses the next ``remaining`` GET, HEAD, PUT
 or DELETE (key) or LIST (prefix) requests with a throttling error and no effect, then serves them normally. Every refused request
@@ -73,6 +75,7 @@ class S3State:
     silent_deletes: set[str] = field(default_factory=set)
     short_bodies: dict[str, int] = field(default_factory=dict)
     read_gates: dict[str, Gate] = field(default_factory=dict)
+    replace_next_get: dict[str, bytes] = field(default_factory=dict)
     multi_delete_status: int = 200
     versioning: str = ""
     lifecycle: bytes | None = None
@@ -305,6 +308,8 @@ class _Handler(BaseHTTPRequestHandler):
                 state.calls.append(("GET", key))
                 if requested is not None:
                     state.calls.append(("RANGE", f"{requested}@{key}"))
+                if (replacement := state.replace_next_get.pop(key, None)) is not None:
+                    state.objects[key] = replacement
                 data, archived = state.objects.get(key), key in state.archived
             if self._throttled("GET", key):
                 return

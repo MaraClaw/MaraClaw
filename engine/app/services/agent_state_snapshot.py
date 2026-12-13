@@ -22,7 +22,7 @@ from pywhales.exceptions import DockerException, DockerTimeout
 
 from app.config import get_settings
 from app.services.agent_setup_lock import agent_flock
-from app.services.storage_runtime.base import StorageBackend
+from app.services.storage_runtime.base import StorageBackend, StorageVersion
 from app.services.storage_runtime.channel_files import lstat_guest_path
 from app.services.workspace_mirror import durable_store, primary_store
 from app.services.workspace_mirror_local import MARKER
@@ -98,19 +98,19 @@ class SnapshotName:
 
 @dataclass(frozen=True, slots=True)
 class SnapshotListing:
-    sizes: Mapping[SnapshotName, int]
+    versions: Mapping[SnapshotName, StorageVersion]
     held: frozenset[SnapshotName]
 
     def newest(self) -> SnapshotName | None:
-        return max(self.sizes, default=None)
+        return max(self.versions, default=None)
 
     def restorable(self, tenant: str) -> SnapshotName | None:
         """The newest snapshot of `tenant` that carries no held marker."""
-        return max((name for name in self.sizes if name.tenant == tenant and name not in self.held), default=None)
+        return max((name for name in self.versions if name.tenant == tenant and name not in self.held), default=None)
 
     def superseded(self, current: SnapshotName) -> list[SnapshotName]:
         """Snapshots older than `current` that a prune may delete: every one without a held marker."""
-        return sorted(name for name in self.sizes if name < current and name not in self.held)
+        return sorted(name for name in self.versions if name < current and name not in self.held)
 
 
 def agent_prefix(agent_id: UUID) -> str:
@@ -139,9 +139,9 @@ def parse_name(file_name: str) -> tuple[SnapshotName, bool] | None:
 
 
 async def list_snapshots(store: StorageBackend, agent_id: UUID) -> SnapshotListing:
-    """One flat listing of the agent's prefix; keys that do not parse are ignored."""
+    """One flat listing of the agent's prefix, keeping each snapshot's size and ETag; keys that do not parse are ignored."""
     prefix = agent_prefix(agent_id)
-    sizes: dict[SnapshotName, int] = {}
+    versions: dict[SnapshotName, StorageVersion] = {}
     held: set[SnapshotName] = set()
     async with aclosing(store.list_files_flat(prefix)) as entries:
         async for entry in entries:
@@ -152,8 +152,8 @@ async def list_snapshots(store: StorageBackend, agent_id: UUID) -> SnapshotListi
             if marker:
                 held.add(name)
             else:
-                sizes[name] = entry.size
-    return SnapshotListing(sizes, frozenset(held))
+                versions[name] = entry.version()
+    return SnapshotListing(versions, frozenset(held))
 
 
 def snapshot_store() -> StorageBackend | None:

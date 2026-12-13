@@ -11,6 +11,7 @@ from typing import BinaryIO, override
 from app.services.storage_runtime.base import (
     ConditionalWriteResult,
     CopyRequest,
+    DownloadedObject,
     MaterializedFile,
     StorageBackend,
     StorageConditionalRaceError,
@@ -308,6 +309,14 @@ class FallbackStorageBackend(StorageBackend):
         if await self._primary_serves(key):
             return await self.primary.open_read_stream(key, version)
         return await self.fallback.open_read_stream(key, version)
+
+    @override
+    async def download_to(
+        self, key: str, destination: BinaryIO, *, expected: StorageVersion, max_bytes: int
+    ) -> DownloadedObject:
+        if await self._primary_serves(key):
+            return await self.primary.download_to(key, destination, expected=expected, max_bytes=max_bytes)
+        return await self.fallback.download_to(key, destination, expected=expected, max_bytes=max_bytes)
 
     @override
     async def materialize(self, key: str) -> MaterializedFile | None:

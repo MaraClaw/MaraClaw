@@ -1,10 +1,17 @@
 """The default `open_read_stream`: ranged reads, each checked against the version the caller resolved."""
 
+import hashlib
+import io
 from typing import override
 
 import pytest
 
-from app.services.storage_runtime.base import StorageBackend, StorageReadChangedError, StorageVersion
+from app.services.storage_runtime.base import (
+    StorageBackend,
+    StorageReadChangedError,
+    StorageReadLimitExceededError,
+    StorageVersion,
+)
 
 KEY = "agent/report.bin"
 DATA = b"0123456789ab"
@@ -108,3 +115,34 @@ async def test_an_object_deleted_since_it_was_resolved_is_refused_at_open_before
         _ = await store.open_read_stream(KEY, version)
 
     assert store.reads == []
+
+
+async def test_the_default_download_copies_the_object_hashes_it_and_names_the_version_it_read():
+    store, destination = RangedStore(), io.BytesIO()
+    version = await store.get_version(KEY)
+
+    downloaded = await store.download_to(KEY, destination, expected=version, max_bytes=len(DATA))
+
+    assert destination.getvalue() == DATA
+    assert (downloaded.sha256, downloaded.version) == (hashlib.sha256(DATA).hexdigest(), version)
+
+
+async def test_the_default_download_refuses_a_replaced_object_before_writing_a_byte():
+    store, destination = RangedStore(), io.BytesIO()
+    version = await store.get_version(KEY)
+    store.etag = "v2"
+
+    with pytest.raises(StorageReadChangedError):
+        _ = await store.download_to(KEY, destination, expected=version, max_bytes=len(DATA))
+
+    assert (destination.getvalue(), store.reads) == (b"", [])
+
+
+async def test_the_default_download_refuses_an_object_over_the_cap_before_reading_a_byte():
+    store, destination = RangedStore(), io.BytesIO()
+    version = await store.get_version(KEY)
+
+    with pytest.raises(StorageReadLimitExceededError):
+        _ = await store.download_to(KEY, destination, expected=version, max_bytes=len(DATA) - 1)
+
+    assert (destination.getvalue(), store.reads) == (b"", [])

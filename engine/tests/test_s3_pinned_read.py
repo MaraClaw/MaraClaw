@@ -1,7 +1,10 @@
 """`open_pinned`: one GET pinned to an ETag, refused before a byte is used, and read to exactly its declared length."""
 
+import errno
+import hashlib
 from collections.abc import Mapping
 from io import BytesIO
+from threading import Event
 from typing import override
 
 import pytest
@@ -9,7 +12,7 @@ from botocore.exceptions import ClientError, IncompleteReadError
 
 from app.services.storage_runtime.base import StorageReadChangedError, StorageReadLimitExceededError, StorageVersion
 from app.services.storage_runtime.object_failures import StorageObjectRefusedError
-from app.services.storage_runtime.s3_read import PinnedBody, open_pinned
+from app.services.storage_runtime.s3_read import DownloadStoppedError, PinnedBody, copy_pinned, open_pinned
 
 DATA = b"0123456789"
 EXPECTED = StorageVersion(key="k", exists=True, is_dir=False, size=len(DATA), etag="e1")
@@ -59,6 +62,7 @@ def test_a_body_with_the_expected_identity_reads_to_exactly_its_length_and_then_
 
     assert drain(pinned) == DATA
     assert pinned.read(4) == b""
+    assert (pinned.version.etag, pinned.version.size) == ("e1", len(DATA))
     pinned.close()
     assert body.closed
 
@@ -114,3 +118,98 @@ def test_a_body_that_runs_past_its_declared_length_is_over_the_cap():
 
     with pytest.raises(StorageReadLimitExceededError):
         _ = drain(pinned)
+
+
+class Destination(BytesIO):
+    """A file that runs out of room after `room` bytes, and can note when its first write happened."""
+
+    def __init__(self, room: int | None = None, on_first_write: Event | None = None) -> None:
+        super().__init__()
+        self.room: int | None = room
+        self.on_first_write: Event | None = on_first_write
+
+    @override
+    def write(self, buffer, /) -> int:
+        if self.on_first_write is not None:
+            self.on_first_write.set()
+        size = memoryview(buffer).nbytes
+        if self.room is not None and size > self.room:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        if self.room is not None:
+            self.room -= size
+        return super().write(buffer)
+
+
+def copy(body: Body, destination: Destination, stop: Event | None = None, *, length: int | None = None):
+    return copy_pinned(
+        lambda: answer(body, length=len(DATA) if length is None else length),
+        "k",
+        destination,
+        EXPECTED if length is None else StorageVersion("k", True, False, size=length, etag="e1"),
+        1 << 30,
+        Event() if stop is None else stop,
+    )
+
+
+def test_a_pinned_copy_writes_every_byte_once_hashes_it_and_closes_the_body():
+    body, destination = Body(DATA), Destination()
+
+    downloaded = copy(body, destination)
+
+    assert destination.getvalue() == DATA
+    assert downloaded.sha256 == hashlib.sha256(DATA).hexdigest()
+    assert (downloaded.version.etag, downloaded.version.size) == ("e1", len(DATA))
+    assert body.closed
+
+
+def test_a_pinned_copy_to_a_full_destination_fails_with_the_body_closed():
+    body, destination = Body(DATA), Destination(room=len(DATA) - 1)
+
+    with pytest.raises(OSError, match="No space left") as full:
+        _ = copy(body, destination)
+
+    assert (full.value.errno, body.closed) == (errno.ENOSPC, True)
+
+
+def test_a_pinned_copy_asked_to_stop_writes_no_further_chunk_and_closes_the_body():
+    chunks = 2 * (1 << 20) + 1
+    body, stop = Body(bytes(chunks)), Event()
+    destination = Destination(on_first_write=stop)
+
+    with pytest.raises(DownloadStoppedError):
+        _ = copy(body, destination, stop, length=chunks)
+
+    assert (destination.tell(), body.closed) == (1 << 20, True)
+
+
+def test_a_pinned_copy_asked_to_stop_before_it_starts_sends_no_request():
+    stop, requests = Event(), []
+    stop.set()
+
+    def get() -> Mapping[str, object]:
+        requests.append("GET")
+        return answer(Body(DATA))
+
+    with pytest.raises(DownloadStoppedError):
+        _ = copy_pinned(get, "k", Destination(), EXPECTED, 1 << 30, stop)
+
+    assert requests == []
+
+
+@pytest.mark.parametrize("etag", ["e2"])
+def test_a_pinned_copy_of_a_replaced_object_writes_nothing(etag: str):
+    body, destination = Body(DATA), Destination()
+
+    with pytest.raises(StorageReadChangedError):
+        _ = copy_pinned(lambda: answer(body, etag=etag), "k", destination, EXPECTED, 1 << 30, Event())
+
+    assert (destination.getvalue(), body.closed) == (b"", True)
+
+
+def test_a_pinned_copy_of_a_body_that_ends_early_is_a_changed_object_with_the_body_closed():
+    body = Body(DATA[:6], incomplete=True)
+
+    with pytest.raises(StorageReadChangedError):
+        _ = copy(body, Destination())
+
+    assert body.closed

@@ -1,17 +1,22 @@
 """Blocking S3 response ownership, including cancellation of the awaiter."""
 
+import asyncio
+import hashlib
 import re
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from functools import partial
-from threading import Lock
-from typing import Protocol, TypeIs, override
+from threading import Event, Lock
+from typing import BinaryIO, Protocol, TypeIs, override
 
+import anyio
 from botocore.exceptions import ClientError, IncompleteReadError, ResponseStreamingError
 
 from app.core.json_types import json_as_int
 from app.core.thread_lanes import ThreadLane
 from app.services.storage_runtime.base import (
+    DOWNLOAD_CHUNK_BYTES,
+    DownloadedObject,
     MaterializedFile,
     StorageReadChangedError,
     StorageReadLimitExceededError,
@@ -136,11 +141,12 @@ async def materialize_object(
 class PinnedBody:
     """A GET body that delivers exactly the length its response declared: never more, and an early end is a change."""
 
-    def __init__(self, key: str, body: _ResponseBody, length: int) -> None:
+    def __init__(self, key: str, body: _ResponseBody, version: StorageVersion) -> None:
+        self.version: StorageVersion = version
         self._key: str = key
         self._body: _ResponseBody = body
-        self._length: int = length
-        self._remaining: int = length
+        self._length: int = version.size
+        self._remaining: int = version.size
 
     def read(self, amt: int) -> bytes:
         """At most `amt` bytes; `b""` only after the declared length was delivered.
@@ -180,15 +186,74 @@ def open_pinned(
         raise
     body = _response_body(response)
     try:
-        length = json_as_int(response.get("ContentLength"))
-        if _response_version(response, key, length).etag != expected.etag or length != expected.size:
+        stated = _response_version(response, key, json_as_int(response.get("ContentLength")))
+        if stated.etag != expected.etag or stated.size != expected.size:
             raise StorageReadChangedError(key)
-        if max_bytes is not None and length > max_bytes:
-            raise StorageReadLimitExceededError(max_bytes, length)
+        if max_bytes is not None and stated.size > max_bytes:
+            raise StorageReadLimitExceededError(max_bytes, stated.size)
     except BaseException:
         body.close()
         raise
-    return PinnedBody(key, body, length)
+    return PinnedBody(key, body, stated)
+
+
+class DownloadStoppedError(Exception):
+    """A pinned copy was told to stop between two chunks, by a caller that no longer wants the object."""
+
+
+def copy_pinned(
+    get_object: Callable[[], Mapping[str, object]],
+    key: str,
+    destination: BinaryIO,
+    expected: StorageVersion,
+    max_bytes: int,
+    stop: Event,
+) -> DownloadedObject:
+    """Own one pinned GET, its copy into `destination` with a SHA-256 of the bytes, and the close, on one worker.
+
+    `destination` is written by this worker only, one chunk at a time. `stop` is checked before the request and after
+    every chunk is read, so a caller that gave up gets `DownloadStoppedError` within a chunk; the body is closed on
+    every exit. The identity returned is the one the GET stated.
+    """
+    if stop.is_set():
+        raise DownloadStoppedError
+    with closing(open_pinned(get_object, key, expected, max_bytes)) as body:
+        digest = hashlib.sha256()
+        while chunk := body.read(DOWNLOAD_CHUNK_BYTES):
+            if stop.is_set():
+                raise DownloadStoppedError
+            digest.update(chunk)
+            _ = destination.write(chunk)
+        return DownloadedObject(body.version, digest.hexdigest())
+
+
+async def download_pinned(
+    lane: ThreadLane,
+    get_object: Callable[[], Mapping[str, object]],
+    key: str,
+    destination: BinaryIO,
+    expected: StorageVersion,
+    max_bytes: int,
+) -> DownloadedObject:
+    """Run `copy_pinned` as one lane call; return or raise only once no worker can still write to `destination`.
+
+    A cancelled caller tells the worker to stop and waits for it (shielded), so the caller can close `destination`
+    or remove what holds it as soon as this raises.
+    """
+    stop = Event()
+    call = asyncio.ensure_future(
+        lane.run(partial(copy_pinned, get_object, key, destination, expected, max_bytes, stop))
+    )
+    try:
+        return await asyncio.shield(call)
+    except asyncio.CancelledError:
+        stop.set()
+        _ = call.cancel()
+        with anyio.CancelScope(shield=True):
+            _ = await asyncio.wait((call,))
+        if not call.cancelled():
+            _ = call.exception()
+        raise
 
 
 class _LaneReadStream(StorageReadStream):

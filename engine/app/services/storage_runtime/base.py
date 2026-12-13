@@ -7,7 +7,7 @@ import os
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, override
+from typing import BinaryIO, Final, override
 
 import anyio
 from fastapi import HTTPException, status
@@ -108,6 +108,18 @@ class CopyRequest:
 
     source: StorageVersion
     destination_key: str
+
+
+DOWNLOAD_CHUNK_BYTES: Final = 1024 * 1024
+"""The step every bounded download copies in: one read, one hash update and one write per chunk."""
+
+
+@dataclass(frozen=True, slots=True)
+class DownloadedObject:
+    """What ``download_to`` actually read: the identity the provider stated for it and the SHA-256 of its bytes."""
+
+    version: StorageVersion
+    sha256: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -475,6 +487,31 @@ class StorageBackend:
         if current.token != version.token:
             raise StorageReadChangedError(key)
         return _RangedReadStream(self, key, version)
+
+    async def download_to(
+        self, key: str, destination: BinaryIO, *, expected: StorageVersion, max_bytes: int
+    ) -> DownloadedObject:
+        """Copy the whole object ``expected`` describes into ``destination`` in bounded chunks, hashing as it goes.
+
+        ``expected`` is the version a listing showed (size and ETag, ``version_id`` when known), so an object replaced
+        since is ``StorageReadChangedError`` and one over ``max_bytes`` is ``StorageReadLimitExceededError``, both
+        before any byte is written; a missing key is ``FileNotFoundError``. A body that ends early is
+        ``StorageReadChangedError`` after some bytes were written, so a caller publishes ``destination`` only
+        when this returns. The caller owns ``destination``, which no worker touches once this returns or raises, and
+        closes it. The default copies ``open_read_stream`` with writes on a worker thread; a native backend pins one
+        provider read to ``expected`` and copies on its own lane.
+        """
+        if expected.size > max_bytes:
+            raise StorageReadLimitExceededError(max_bytes, expected.size)
+        digest = hashlib.sha256()
+        stream = await self.open_read_stream(key, expected)
+        try:
+            while chunk := await stream.read(DOWNLOAD_CHUNK_BYTES):
+                digest.update(chunk)
+                _ = await anyio.to_thread.run_sync(destination.write, chunk)
+        finally:
+            await stream.aclose()
+        return DownloadedObject(expected, digest.hexdigest())
 
     async def open_local_file(self, key: str) -> tuple[BinaryIO, os.stat_result] | None:
         """The key's regular file as an open read stream with the `fstat` of the same descriptor, or None.

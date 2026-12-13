@@ -14,6 +14,7 @@ from app.services.storage_runtime.channel_files import (
     delete_guest_file_if_unchanged,
     delete_matching_guest_files,
     open_guest_file,
+    open_guest_stage,
     read_guest_file_stamped,
     stat_guest_file,
     write_guest_file,
@@ -386,3 +387,42 @@ def test_delete_matching_reports_a_missing_directory_and_refuses_a_symlinked_one
         _ = delete_matching_guest_files(root, "state/deeper", "*.copy")
 
     assert (outside / "a.copy").exists()
+
+
+def test_a_stage_filled_first_replaces_the_target_only_when_it_is_published(tmp_path: Path):
+    root = _agent(tmp_path)
+    target = root / "workspace" / "a.txt"
+    _ = target.write_bytes(b"old")
+    expected = stat_guest_file(root, "workspace/a.txt")
+
+    with open_guest_stage(root, "workspace/a.txt") as stage:
+        _ = stage.stream.write(b"staged")
+        assert (target.read_bytes(), len(_leftovers(target.parent))) == (b"old", 1)
+        stamp = stage.publish(expected=expected)
+
+    assert (target.read_bytes(), _leftovers(target.parent)) == (b"staged", [])
+    assert stamp.matches(stat_guest_file(root, "workspace/a.txt"))
+
+
+def test_a_stage_that_is_not_published_leaves_neither_a_file_nor_a_target(tmp_path: Path):
+    root = _agent(tmp_path)
+
+    with open_guest_stage(root, "workspace/deep/a.txt") as stage:
+        _ = stage.stream.write(b"never published")
+
+    assert (_leftovers(root / "workspace" / "deep"), (root / "workspace" / "deep" / "a.txt").exists()) == ([], False)
+
+
+def test_a_stage_refuses_to_replace_a_target_that_changed_after_it_was_staged(tmp_path: Path):
+    root = _agent(tmp_path)
+    target = root / "workspace" / "a.txt"
+    _ = target.write_bytes(b"old")
+    expected = stat_guest_file(root, "workspace/a.txt")
+
+    with open_guest_stage(root, "workspace/a.txt") as stage:
+        _ = stage.stream.write(b"staged")
+        _ = target.write_bytes(b"guest wrote this meanwhile")
+        with pytest.raises(GuestFileChangedError):
+            _ = stage.publish(expected=expected)
+
+    assert (target.read_bytes(), _leftovers(target.parent)) == (b"guest wrote this meanwhile", [])

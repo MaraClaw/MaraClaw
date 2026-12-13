@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING, BinaryIO
 from uuid import UUID
 
 import pytest
@@ -16,9 +17,9 @@ from agent_deletion_fixtures import deletion_scenario
 from app.api import files
 from app.config import get_settings
 from app.db.errors import DbError
-from app.services import workspace_mirror
+from app.services import workspace_mirror, workspace_mirror_ops
 from app.services.storage_runtime import quota_s3
-from app.services.storage_runtime.base import MaterializedFile, StorageConditionalRaceError
+from app.services.storage_runtime.base import MaterializedFile, StorageConditionalRaceError, StorageVersion
 from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.storage_runtime.object_failures import StorageObjectRefusedError
 from app.services.storage_runtime.quota_errors import StorageAccountingUnavailableError, StorageKeyPendingError
@@ -36,6 +37,7 @@ from app.services.workspace_mirror import (
 from app.services.workspace_mirror_plan import conflict_path
 from app.services.workspace_mirror_sides import RemoteListings
 from managed_storage_fixtures import quota_world
+from materialize_fixtures import temp_files, temp_root
 from s3_wire_server import Gate, PutFault, Throttle
 from workspace_mirror_fixtures import (
     AGED_NS,
@@ -50,7 +52,10 @@ from workspace_mirror_fixtures import (
     sha256_hex,
 )
 
-__all__ = ["deletion_scenario", "member_redis", "member_storage", "mirror", "quota_world"]
+if TYPE_CHECKING:
+    from app.services.storage_runtime.base import DownloadedObject
+
+__all__ = ["deletion_scenario", "member_redis", "member_storage", "mirror", "quota_world", "temp_root"]
 
 
 async def test_a_new_guest_file_is_uploaded(mirror: Mirror):
@@ -684,11 +689,11 @@ async def _synced_then_edited_in_storage(mirror: Mirror, rel: str, *, guest_edit
 
 @contextmanager
 def _downloads_that_race(mirror: Mirror, monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
-    async def raced(key: str) -> MaterializedFile:
+    async def raced(key: str, destination: BinaryIO, *, expected: StorageVersion, max_bytes: int) -> DownloadedObject:
         raise StorageConditionalRaceError(key, 3)
 
     with monkeypatch.context() as patched:
-        patched.setattr(mirror.world.backend, "materialize", raced)
+        patched.setattr(mirror.world.backend, "download_to", raced)
         yield
 
 
@@ -978,3 +983,83 @@ async def test_mirror_agent_passes_the_worker_listings_to_its_pass(mirror: Mirro
 
     assert [report.pulled if report else None for report in [*reports, third]] == [1, 0, 0]
     assert (mirror.listing_requests(), set(listings.kept)) == (before, {mirror.agent_id})
+
+
+def staged(mirror: Mirror) -> list[Path]:
+    """The mirror's temporary stage files anywhere below the guest directory."""
+    return sorted(mirror.agent_dir.rglob(".mirror-*"))
+
+
+@pytest.mark.parametrize("guest_edit", [False, True], ids=["pull", "compare"])
+async def test_a_changed_object_is_fetched_with_one_get_no_head_and_no_process_temp_file(
+    mirror: Mirror, monkeypatch: pytest.MonkeyPatch, temp_root: Path, guest_edit: bool
+):
+    rel = "workspace/a.txt"
+    await _synced_then_edited_in_storage(mirror, rel, guest_edit=guest_edit)
+    state, key = mirror.world.s3.state, mirror.key(rel)
+    gets, heads = state.count("GET", key), state.count("HEAD", key)
+
+    async def forbidden(key: str) -> MaterializedFile:
+        raise AssertionError("a pull never copies the object into process scratch")
+
+    monkeypatch.setattr(mirror.world.backend, "materialize", forbidden)
+    report = await mirror.run()
+
+    assert (report.pulled, report.conflicts, report.failed) == (int(not guest_edit), int(guest_edit), 0)
+    assert (state.count("GET", key) - gets, state.count("HEAD", key) - heads, state.ranges(key)) == (1, 0, [])
+    assert (mirror.read(rel), temp_files(temp_root), staged(mirror)) == (b"v2", [], [])
+
+
+async def test_an_object_replaced_by_same_size_bytes_after_the_listing_is_not_published_and_its_path_freezes(
+    mirror: Mirror,
+):
+    rel = "workspace/a.txt"
+    await _synced_then_edited_in_storage(mirror, rel, guest_edit=False)
+    rows = await mirror.entries()
+    mirror.world.s3.state.replace_next_get[mirror.key(rel)] = b"v3"
+
+    report = await mirror.run()
+
+    assert (report.pulled, report.frozen, report.failed) == (0, 1, 0)
+    assert (mirror.read(rel), await mirror.entries(), staged(mirror)) == (b"v1", rows, [])
+
+
+async def test_a_body_that_ends_short_leaves_the_guest_file_unchanged_and_no_stage_behind(mirror: Mirror):
+    rel = "workspace/a.txt"
+    await _synced_then_edited_in_storage(mirror, rel, guest_edit=False)
+    rows = await mirror.entries()
+    mirror.world.s3.state.short_bodies[mirror.key(rel)] = 1
+
+    report = await mirror.run()
+
+    assert (report.pulled, report.frozen, report.failed) == (0, 1, 0)
+    assert (mirror.read(rel), await mirror.entries(), staged(mirror)) == (b"v1", rows, [])
+
+
+async def test_an_object_past_the_mirror_cap_freezes_its_path_without_leaving_a_stage(
+    mirror: Mirror, monkeypatch: pytest.MonkeyPatch
+):
+    await mirror.put("workspace/big.bin", b"abcdef")
+    monkeypatch.setattr(workspace_mirror_ops, "MAX_FILE_BYTES", 5)
+
+    report = await mirror.run()
+
+    assert (report.pulled, report.frozen, report.failed) == (0, 1, 0)
+    assert (mirror.read("workspace/big.bin"), staged(mirror), await mirror.entries()) == (None, [], {})
+
+
+async def test_a_pass_cancelled_during_a_gated_download_leaves_no_stage_and_no_file(mirror: Mirror):
+    rel = "workspace/a.txt"
+    await mirror.put(rel, b"payload")
+    gate = mirror.world.s3.state.read_gates[mirror.key(rel)] = Gate(after_bytes=1)
+
+    running = asyncio.create_task(mirror.run())
+    await asyncio.to_thread(gate.arrived.wait, 10)
+    assert len(staged(mirror)) == 1
+    running.cancel()
+    gate.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+    assert (staged(mirror), mirror.read(rel), await mirror.entries()) == ([], None, {})
+    assert await asyncio.wait_for(mirror.world.backend.lane.run(lambda: 1), 10) == 1

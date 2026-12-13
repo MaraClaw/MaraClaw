@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from functools import partial
 from itertools import batched
 from pathlib import Path
-from typing import override
+from typing import BinaryIO, override
 
 from botocore.exceptions import ClientError
 
@@ -15,6 +15,7 @@ from app.services.storage_runtime.base import (
     BATCH_KEY_LIMIT,
     ConditionalWriteResult,
     CopyRequest,
+    DownloadedObject,
     MaterializedFile,
     StorageDeleteFailedError,
     StorageEntry,
@@ -45,6 +46,7 @@ from app.services.storage_runtime.s3_connection import (
 )
 from app.services.storage_runtime.s3_create import S3CreateBackend
 from app.services.storage_runtime.s3_read import (
+    download_pinned,
     materialize_object,
     open_pinned_stream,
     read_object,
@@ -238,8 +240,8 @@ class S3StorageBackend(S3CreateBackend):
             partial(read_object_snapshot, get_object, normalize_storage_key(key), max_bytes), abandon_on_cancel=True
         )
 
-    @override
-    async def open_read_stream(self, key: str, version: StorageVersion) -> StorageReadStream:
+    def _pinned_get(self, key: str, version: StorageVersion) -> Callable[[], Mapping[str, object]]:
+        """One GET of ``key`` that only the object ``version`` describes may answer: ``IfMatch``, and its ``VersionId``."""
         client = self._read_client_or_raise()
         arguments: S3GetArguments = {
             "Bucket": self.bucket,
@@ -248,8 +250,22 @@ class S3StorageBackend(S3CreateBackend):
         }
         if version.version_id:
             arguments["VersionId"] = version.version_id
-        return await open_pinned_stream(
-            self.lane, partial(client.get_object, **arguments), normalize_storage_key(key), version
+
+        def get_object() -> Mapping[str, object]:
+            return client.get_object(**arguments)
+
+        return get_object
+
+    @override
+    async def open_read_stream(self, key: str, version: StorageVersion) -> StorageReadStream:
+        return await open_pinned_stream(self.lane, self._pinned_get(key, version), normalize_storage_key(key), version)
+
+    @override
+    async def download_to(
+        self, key: str, destination: BinaryIO, *, expected: StorageVersion, max_bytes: int
+    ) -> DownloadedObject:
+        return await download_pinned(
+            self.lane, self._pinned_get(key, expected), normalize_storage_key(key), destination, expected, max_bytes
         )
 
     @override

@@ -1,3 +1,4 @@
+import io
 import os
 from pathlib import Path
 from tempfile import mkstemp
@@ -862,3 +863,20 @@ async def test_fallback_opens_the_read_stream_on_the_side_that_holds_the_key():
     assert (primary.opened, fallback.opened) == (["agent/held.bin"], ["agent/legacy.bin"])
     await held.aclose()
     await legacy.aclose()
+
+
+async def test_fallback_downloads_from_the_side_that_holds_the_key():
+    primary = StreamingBackend({"agent/held.bin": b"primary"})
+    fallback = StreamingBackend({"agent/held.bin": b"legacy!", "agent/legacy.bin": b"legacy"})
+    storage = FallbackStorageBackend(primary=primary, fallback=fallback, promote=False)
+    held, legacy = io.BytesIO(), io.BytesIO()
+
+    _ = await storage.download_to(
+        "agent/held.bin", held, expected=await storage.get_version("agent/held.bin"), max_bytes=100
+    )
+    _ = await storage.download_to(
+        "agent/legacy.bin", legacy, expected=await storage.get_version("agent/legacy.bin"), max_bytes=100
+    )
+
+    assert (held.getvalue(), legacy.getvalue()) == (b"primary", b"legacy")
+    assert (primary.opened, fallback.opened) == (["agent/held.bin"], ["agent/legacy.bin"])

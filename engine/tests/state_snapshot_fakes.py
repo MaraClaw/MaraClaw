@@ -2,6 +2,7 @@
 
 import builtins
 import fcntl
+import hashlib
 import io
 import json
 import sqlite3
@@ -16,7 +17,13 @@ from pywhales.exceptions import DockerException
 
 from app.services.agent_state_snapshot import AGENT_DB, ARCHIVE_NAME, GUEST_STATE_DIR
 from app.services.agent_state_snapshot_archive import ASSET_PAYLOAD
-from app.services.storage_runtime.base import ConditionalWriteResult, StorageBackend, StorageEntry, WriteCondition
+from app.services.storage_runtime.base import (
+    ConditionalWriteResult,
+    StorageBackend,
+    StorageEntry,
+    StorageVersion,
+    WriteCondition,
+)
 from app.services.storage_runtime.upload_source import UploadSource
 
 ARCHIVE_ROOT = "2026-11-27T14-44-39.138+00-00-openclaw-backup"
@@ -47,7 +54,22 @@ class MemoryStore(StorageBackend):
         self._fail("list")
         for key in sorted(self.objects):
             if key.startswith(prefix):
-                yield StorageEntry(name=key.rsplit("/", 1)[-1], key=key, is_dir=False, size=len(self.objects[key]))
+                yield StorageEntry(
+                    name=key.rsplit("/", 1)[-1],
+                    key=key,
+                    is_dir=False,
+                    size=len(self.objects[key]),
+                    etag=self.etag_of(key),
+                )
+
+    def etag_of(self, key: str) -> str:
+        return hashlib.md5(self.objects[key], usedforsecurity=False).hexdigest()
+
+    @override
+    async def get_version(self, key: str) -> StorageVersion:
+        if key not in self.objects:
+            return StorageVersion(key=key, exists=False, is_dir=False)
+        return StorageVersion(key=key, exists=True, is_dir=False, size=len(self.objects[key]), etag=self.etag_of(key))
 
     @override
     async def write_source_if_match(

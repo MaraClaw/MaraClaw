@@ -1,8 +1,10 @@
 import asyncio
+import errno
+import io
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from threading import Event, Lock, Semaphore
-from typing import Unpack
+from typing import Unpack, override
 
 import pytest
 from botocore.response import StreamingBody
@@ -166,6 +168,11 @@ async def test_every_s3_operation_runs_on_the_lane_and_none_on_shared_threads(
         assert await stream.read(10) == b"beta"
         assert await stream.read(10) == b""
         await stream.aclose()
+        copied = io.BytesIO()
+        _ = await backend.download_to(
+            "dir/b.txt", copied, expected=await backend.get_version("dir/b.txt"), max_bytes=10
+        )
+        assert copied.getvalue() == b"beta"
         materialized = await backend.materialize("dir/c.bin")
         try:
             assert materialized.path.read_bytes() == b"from a file"
@@ -213,6 +220,7 @@ class SpyClient:
     def __init__(self, client: S3Client) -> None:
         self._client = client
         self.bodies: list[SpyBody] = []
+        self.opened = Event()
 
     def get_object(self, **request: Unpack[S3GetArguments]) -> Mapping[str, object]:
         response = self._client.get_object(**request)
@@ -220,17 +228,23 @@ class SpyClient:
         assert isinstance(provider_body, StreamingBody)
         body = SpyBody(provider_body)
         self.bodies.append(body)
+        self.opened.set()
         return {**response, "Body": body}
+
+
+def spied_backend(server: S3Server, monkeypatch: pytest.MonkeyPatch) -> tuple[S3StorageBackend, SpyClient]:
+    """A lane of one thread over the 2 MiB object stored under `KEY`, reading through a spying client."""
+    server.state.objects[KEY] = STREAMED
+    backend = backend_for(server, lane_size=1)
+    spy = SpyClient(backend._read_client_or_raise())
+    monkeypatch.setattr(backend, "_read_client_or_raise", lambda: spy)
+    return backend, spy
 
 
 async def open_stream(
     server: S3Server, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[S3StorageBackend, StorageReadStream, SpyClient]:
-    """A lane of one thread, and the open stream of the 2 MiB object stored under `KEY` through a spying client."""
-    server.state.objects[KEY] = STREAMED
-    backend = backend_for(server, lane_size=1)
-    spy = SpyClient(backend._read_client_or_raise())
-    monkeypatch.setattr(backend, "_read_client_or_raise", lambda: spy)
+    backend, spy = spied_backend(server, monkeypatch)
     return backend, await backend.open_read_stream(KEY, await backend.get_version(KEY)), spy
 
 
@@ -283,3 +297,53 @@ async def test_a_disconnect_during_a_read_leaves_the_close_to_the_worker_still_r
     assert await asyncio.wait_for(follower, 10) == 7
     assert body.closed.is_set()
     assert not body.closed_mid_read
+
+
+class FullDisk(io.BytesIO):
+    """A destination that is out of room."""
+
+    @override
+    def write(self, buffer, /) -> int:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+
+async def test_a_download_cancelled_during_a_gated_get_leaves_a_closed_body_a_quiet_destination_and_a_free_slot(
+    server: S3Server, monkeypatch: pytest.MonkeyPatch
+):
+    gate = server.state.read_gates[KEY] = Gate(after_bytes=MIB)
+    backend, spy = spied_backend(server, monkeypatch)
+    destination = io.BytesIO()
+    download = asyncio.create_task(
+        backend.download_to(KEY, destination, expected=await backend.get_version(KEY), max_bytes=4 * MIB)
+    )
+    await asyncio.to_thread(spy.opened.wait, 10)
+    body = spy.bodies[0]
+    await asyncio.to_thread(body.entered.acquire, True, 10)
+    await asyncio.to_thread(body.entered.acquire, True, 10)
+
+    download.cancel()
+    await asyncio.sleep(0)
+    assert not download.done(), "the destination is not handed back while a worker may still write to it"
+    gate.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await download
+
+    written = len(destination.getvalue())
+    assert (body.closed.is_set(), body.closed_mid_read) == (True, False)
+    assert await asyncio.wait_for(backend.lane.run(lambda: 7), 10) == 7
+    assert len(destination.getvalue()) == written
+    assert written < len(STREAMED)
+
+
+async def test_a_download_to_a_full_destination_fails_with_the_body_closed_and_the_slot_free(
+    server: S3Server, monkeypatch: pytest.MonkeyPatch
+):
+    backend, spy = spied_backend(server, monkeypatch)
+
+    with pytest.raises(OSError, match="No space left") as full:
+        _ = await backend.download_to(KEY, FullDisk(), expected=await backend.get_version(KEY), max_bytes=4 * MIB)
+
+    assert full.value.errno == errno.ENOSPC
+    assert spy.bodies[0].closed.is_set()
+    assert await asyncio.wait_for(backend.lane.run(lambda: 7), 10) == 7
+    assert server.state.count("GET", KEY) == 1

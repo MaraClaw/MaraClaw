@@ -20,16 +20,20 @@ from app.records.workspace_mirror_entry import WorkspaceMirrorEntryRecord
 from app.services.storage_runtime.agent_files import agent_storage_key
 from app.services.storage_runtime.base import (
     ConditionalWriteResult,
+    DownloadedObject,
     StorageBackend,
+    StorageReadChangedError,
     StorageReadLimitExceededError,
     StorageVersion,
     WriteCondition,
 )
 from app.services.storage_runtime.channel_files import (
     GuestFileChangedError,
+    GuestStage,
     GuestStamp,
     delete_guest_file_if_unchanged,
     open_guest_file,
+    open_guest_stage,
     stat_guest_file,
     write_guest_file,
 )
@@ -176,52 +180,50 @@ async def _unchanged_since(work: PathWork, stamp: GuestStamp) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
-class Fetched:
-    """A stored object streamed into a temporary local file: where it is, what storage reported and its SHA-256."""
+class Staged:
+    """A stored object streamed into a stage beside its guest destination: what storage reported and its SHA-256."""
 
-    path: Path
+    stage: GuestStage
     version: StorageVersion
     sha256: str
 
 
-def _measure(path: Path) -> tuple[int, str]:
-    with path.open("rb") as stream:
-        size = os.fstat(stream.fileno()).st_size
-        return size, _sha256_of_prefix(stream, size)
+async def _download(work: PathWork, stage: GuestStage) -> DownloadedObject:
+    """One GET of the object the listing named, conditioned on its ETag, copied into the stage while it is hashed.
+
+    Freezes the path when the object vanished, changed since the listing (another ETag or size, or a body that ended
+    early) or exceeds the cap, so a change under the download is never recorded as the version that was read.
+    """
+    remote = work.remote
+    if remote is None:
+        raise RuntimeError(f"Mirror download of {work.rel} without a listed stored object")
+    listed = StorageVersion(
+        key=work.key, exists=True, is_dir=False, size=remote.size, modified_at=remote.modified_at, etag=remote.etag
+    )
+    try:
+        return await work.store.download_to(work.key, stage.stream, expected=listed, max_bytes=MAX_FILE_BYTES)
+    except FileNotFoundError as exc:
+        raise FrozenPathError("stored object vanished since the listing") from exc
+    except StorageReadChangedError as exc:
+        raise FrozenPathError("stored object changed since the listing") from exc
+    except StorageReadLimitExceededError as exc:
+        raise FrozenPathError("stored object grew past the mirror cap") from exc
 
 
 @asynccontextmanager
-async def _fetched(work: PathWork) -> AsyncGenerator[Fetched]:
-    """Stream the stored object into a temp file through the store's own worker; the file is removed on exit.
+async def _staged(work: PathWork) -> AsyncGenerator[Staged]:
+    """Stream the stored object into a contained stage beside its destination; the stage is gone on exit.
 
-    Freezes the path when the object vanished or exceeds the cap, or when its size is not the one storage reported
-    for the listing's version, so a change under the download is never recorded as the version that was read.
+    Nothing replaces the destination until the caller publishes the stage. The download returns only once no worker can
+    still write to the stage, so removing it here, shielded from a cancellation, never races a write.
     """
+    stage = await _guest(partial(open_guest_stage, work.agent_dir, work.rel))
     try:
-        version = await work.store.get_version_bounded(work.key, MAX_FILE_BYTES)
-        if not version.exists:
-            raise FileNotFoundError(work.key)
-        copy = await work.store.materialize(work.key)
-    except FileNotFoundError as exc:
-        raise FrozenPathError("stored object vanished since the listing") from exc
-    except StorageReadLimitExceededError as exc:
-        raise FrozenPathError("stored object grew past the mirror cap") from exc
-    if copy is None:
-        raise RuntimeError(f"{type(work.store).__name__} cannot stream a stored object to a local file")
-    try:
-        size, sha256 = await anyio.to_thread.run_sync(_measure, copy.path)
-        if size != version.size:
-            raise FrozenPathError("stored object changed while it was being fetched")
-        yield Fetched(copy.path, version, sha256)
+        downloaded = await _download(work, stage)
+        yield Staged(stage, downloaded.version, downloaded.sha256)
     finally:
-        copy.close()
-
-
-def _write_from(
-    path: Path, agent_dir: Path, rel: str, *, expected: GuestStamp | None, require_absent: bool, mode: int | None
-) -> GuestStamp:
-    with path.open("rb") as stream:
-        return write_guest_file(agent_dir, rel, stream, expected=expected, require_absent=require_absent, mode=mode)
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(stage.discard)
 
 
 def _too_large(work: PathWork, local: GuestStamp | LocalFile, refusal: StorageFileTooLargeError | None) -> Done:
@@ -340,38 +342,35 @@ def _restored_mode(prior: WorkspaceMirrorEntryRecord | None, version: StorageVer
 async def pull(work: PathWork) -> Done:
     """Bring the stored bytes to the guest, unless they are the bytes the guest already holds.
 
-    The object streams into a temp file and from there into a temp file beside its destination, which is renamed into
-    place, so the guest sees the old file or the whole new one.
+    The object streams once into a temp file beside its destination, which is renamed into place, so the guest sees
+    the old file or the whole new one.
     """
-    async with _fetched(work) as fetched:
+    async with _staged(work) as staged:
         entry, local = work.entry, work.local
         if (
             local is not None
             and entry is not None
             and entry.skip_reason is None
             and local_matches(entry, local)
-            and entry.content_sha256 == fetched.sha256
+            and entry.content_sha256 == staged.sha256
         ):
             return Done(
                 Outcome.RECORDED,
-                entry=work.record(local, fetched.sha256, fetched.version),
+                entry=work.record(local, staged.sha256, staged.version),
                 size_bytes=local.size,
             )
-        write = partial(
-            _write_from,
-            fetched.path,
-            work.agent_dir,
-            work.rel,
+        publish = partial(
+            staged.stage.publish,
             expected=None if local is None else _stamp(local),
             require_absent=local is None,
-            mode=_restored_mode(work.prior, fetched.version) if local is None else None,
+            mode=_restored_mode(work.prior, staged.version) if local is None else None,
         )
-        stamp = await _guest(write)
+        stamp = await _guest(publish)
         return Done(
             Outcome.PULLED,
-            entry=work.record(stamp, fetched.sha256, fetched.version),
+            entry=work.record(stamp, staged.sha256, staged.version),
             changed=(work.rel,),
-            size_bytes=fetched.version.size,
+            size_bytes=staged.version.size,
         )
 
 
@@ -398,19 +397,16 @@ async def compare(work: PathWork, local: LocalFile, now: datetime) -> Done:
         raise FrozenPathError("guest file too large to compare")
     source, stamp, sha256 = await _guest(partial(_open_hashed, work.agent_dir, work.rel, _stamp(local)))
     source.close()
-    async with _fetched(work) as fetched:
-        if fetched.sha256 == sha256:
-            return Done(Outcome.RECORDED, entry=work.record(stamp, sha256, fetched.version), size_bytes=stamp.size)
+    async with _staged(work) as staged:
+        if staged.sha256 == sha256:
+            return Done(Outcome.RECORDED, entry=work.record(stamp, sha256, staged.version), size_bytes=stamp.size)
         copy = await _guest(partial(_save_conflict_copy, work.agent_dir, work.rel, stamp, now))
-        write = partial(
-            _write_from, fetched.path, work.agent_dir, work.rel, expected=stamp, require_absent=False, mode=None
-        )
-        written = await _guest(write)
+        written = await _guest(partial(staged.stage.publish, expected=stamp))
         return Done(
             Outcome.CONFLICT,
-            entry=work.record(written, fetched.sha256, fetched.version),
+            entry=work.record(written, staged.sha256, staged.version),
             changed=(work.rel, copy),
-            size_bytes=fetched.version.size,
+            size_bytes=staged.version.size,
             conflict_path=copy,
         )
 

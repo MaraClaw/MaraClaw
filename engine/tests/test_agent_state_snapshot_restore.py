@@ -2,8 +2,9 @@
 
 import errno
 import fcntl
+import random
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,8 +37,10 @@ from app.services.agent_state_snapshot import (
 )
 from app.services.agent_state_snapshot_restore import AgentStateRestoreError, place_restored_state
 from app.services.docker_capacity import DockerBusyError
+from app.services.storage_runtime.s3 import S3StorageBackend
 from app.services.workspace_mirror_scope import WalkLimitError
 from host_disk_fakes import FLOOR, fake_disk, full_disk
+from s3_wire_server import S3Server
 from state_snapshot_fakes import (
     IMAGE_VERSION,
     STATE_ASSET,
@@ -83,12 +86,15 @@ class Host:
         runtime_version: str = IMAGE_VERSION,
         assets: Sequence[Mapping[str, object]] = (STATE_ASSET,),
         held: bool = False,
+        padding: int = 0,
     ) -> SnapshotName:
-        """Store the snapshot of an idle agent whose gateway token is `token`."""
+        """Store the snapshot of an idle agent whose gateway token is `token`, plus `padding` incompressible bytes."""
         tenant = tenant_token(self.agent.tenant_id) if tenant is None else tenant
         name = new_snapshot_name("0" * 16, tenant, datetime(2026, 11, day, tzinfo=UTC))
         state = openclaw_state(self.tmp / "sources" / name.file_name)
         _ = write_file(state / ".openclaw-gateway-token", token, mode=0o600)
+        if padding:
+            _ = write_file(state / "knowledge" / "blob.bin", random.Random(1).randbytes(padding))
         archive = self.tmp / "archives" / name.file_name
         _ = write_archive(archive, state, runtime_version=runtime_version, assets=assets)
         self.store.objects[name.key(self.agent.id)] = archive.read_bytes()
@@ -489,3 +495,88 @@ async def test_a_rehydrating_start_restores_with_the_guest_image_before_the_mirr
         ("pull", agent_dir),
         ("materialize", frozenset({AGENT_DB})),
     ]
+
+
+MIB = 1024 * 1024
+
+
+@pytest.fixture
+def wire(monkeypatch: pytest.MonkeyPatch) -> Iterator[S3Server]:
+    """A loopback S3 provider the restore reads its snapshots from, with the snapshot store pointed at it."""
+    server = S3Server()
+    server.start()
+    store = S3StorageBackend(
+        bucket="bucket", endpoint_url=server.endpoint, access_key_id="key", secret_access_key="secret"
+    )
+    monkeypatch.setattr(restore, "snapshot_store", lambda: store)
+    try:
+        yield server
+    finally:
+        server.stop()
+
+
+def ship(host: Host, server: S3Server) -> None:
+    """Move what `host.publish` stored in memory onto the provider."""
+    server.state.objects.update(host.store.objects)
+    host.store.objects.clear()
+
+
+def held_on(server: S3Server) -> list[str]:
+    return sorted(key for key in server.state.objects if key.endswith(".held"))
+
+
+@pytest.mark.parametrize("padding", [0, 16 * MIB], ids=["small", "16-MiB"])
+async def test_a_restore_downloads_its_archive_with_one_get_and_no_range(host: Host, wire: S3Server, padding: int):
+    name = host.publish(1, padding=padding)
+    ship(host, wire)
+    key = name.key(host.agent.id)
+
+    placed = await host.restore()
+
+    assert placed == STATE_FILES | ({"knowledge/blob.bin"} if padding else set())
+    assert (wire.state.count("GET", key), wire.state.ranges(key), wire.state.count("HEAD", key)) == (1, [], 0)
+    assert (held_on(wire), host.leftovers()) == ([], [])
+
+
+@pytest.mark.parametrize("archive", [b"x", b""], ids=["one-byte", "empty"])
+async def test_an_invalid_archive_is_downloaded_with_one_get_and_held(host: Host, wire: S3Server, archive: bytes):
+    name = host.publish(1)
+    key = name.key(host.agent.id)
+    host.store.objects[key] = archive
+    ship(host, wire)
+    host.docker.act = restore_by(exit_code=1)
+
+    placed = await host.restore()
+
+    assert placed == frozenset()
+    assert (wire.state.count("GET", key), wire.state.ranges(key)) == (1, [])
+    assert (held_on(wire), host.files(), host.leftovers()) == ([name.held_key(host.agent.id)], [], [])
+
+
+async def test_an_archive_replaced_after_the_listing_is_not_restored_and_stays_retryable(host: Host, wire: S3Server):
+    listed = host.publish(1, token=b"listed")
+    replacement = host.publish(2, token=b"replacement")
+    key = listed.key(host.agent.id)
+    wire.state.replace_next_get[key] = host.store.objects.pop(replacement.key(host.agent.id))
+    ship(host, wire)
+
+    with pytest.raises(AgentStateRestoreError):
+        _ = await host.restore()
+
+    assert (held_on(wire), host.files(), host.leftovers()) == ([], [], [])
+    assert wire.state.count("GET", key) == 1
+    # And the next start, with the listing current, restores what is stored now.
+    assert await host.restore() == STATE_FILES
+
+
+async def test_an_archive_that_ends_short_is_a_transient_failure_with_nothing_placed_or_held(
+    host: Host, wire: S3Server
+):
+    name = host.publish(1)
+    ship(host, wire)
+    wire.state.short_bodies[name.key(host.agent.id)] = 100
+
+    with pytest.raises(AgentStateRestoreError):
+        _ = await host.restore()
+
+    assert (held_on(wire), host.files(), host.leftovers()) == ([], [], [])
