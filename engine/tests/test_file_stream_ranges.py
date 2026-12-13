@@ -1,7 +1,12 @@
-"""`file_response`: validators, single byte ranges, conditional requests and descriptor ownership."""
+"""`file_response`: validators, single byte ranges, conditional requests and descriptor ownership.
 
+`storage_response` serves a stored object from one version-pinned read, opened before the response starts.
+"""
+
+import asyncio
 import os
 import time
+from collections.abc import Iterator, MutableMapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import formatdate
@@ -15,7 +20,10 @@ from fastapi.testclient import TestClient
 from starlette.datastructures import Headers
 from starlette.responses import StreamingResponse
 
-from app.services.storage_runtime.file_stream import file_response
+from app.services.storage_runtime.base import StorageReadChangedError
+from app.services.storage_runtime.file_stream import file_response, storage_response
+from app.services.storage_runtime.s3 import S3StorageBackend
+from s3_wire_server import S3Server
 
 BODY = b"0123456789"
 DISPOSITION = 'attachment; filename="report.txt"'
@@ -255,3 +263,136 @@ def test_the_validators_follow_the_modification_time(served: Served):
 
     assert response.headers["etag"] not in {first, ""}
     assert response.headers["last-modified"] == "Mon, 01 Jan 2001 00:00:00 GMT"
+
+
+MIB = 1024 * 1024
+KEY = "agent/report.bin"
+STORED = bytes(range(256)) * (3 * MIB // 256) + b"!"  # 3 MiB and one byte: four chunks of a 1 MiB step
+
+
+@pytest.fixture
+def wire() -> Iterator[S3Server]:
+    server = S3Server()
+    server.start()
+    try:
+        yield server
+    finally:
+        server.stop()
+
+
+@pytest.fixture
+def stored(wire: S3Server) -> S3StorageBackend:
+    wire.state.objects[KEY] = STORED
+    return S3StorageBackend(
+        bucket="bucket", endpoint_url=wire.endpoint, access_key_id="key", secret_access_key="secret"
+    )
+
+
+@dataclass
+class Played:
+    """What an ASGI server saw of one response: the start message, every body frame and how the call ended."""
+
+    start: MutableMapping[str, object]
+    frames: list[bytes]
+    failure: Exception | None
+
+    @property
+    def body(self) -> bytes:
+        return b"".join(self.frames)
+
+    @property
+    def headers(self) -> dict[str, str]:
+        raw = self.start["headers"]
+        assert isinstance(raw, list)
+        return {name.decode(): value.decode() for name, value in raw}
+
+
+async def serve_stored(storage: S3StorageBackend) -> Response:
+    version = await storage.get_version(KEY)
+    return await storage_response(
+        storage, KEY, version, media_type="application/octet-stream", headers={"Content-Disposition": DISPOSITION}
+    )
+
+
+async def play(response: Response) -> Played:
+    start: MutableMapping[str, object] = {}
+    frames: list[bytes] = []
+
+    async def receive() -> MutableMapping[str, object]:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    async def send(message: MutableMapping[str, object]) -> None:
+        if message["type"] == "http.response.start":
+            start.update(message)
+        elif isinstance(body := message["body"], bytes) and body:
+            frames.append(body)
+
+    failure: Exception | None = None
+    try:
+        await response({"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send)
+    except Exception as exc:
+        failure = exc
+    return Played(start, frames, failure)
+
+
+async def test_a_whole_download_is_one_pinned_get_after_the_version_lookup(wire: S3Server, stored: S3StorageBackend):
+    played = await play(await serve_stored(stored))
+
+    assert (played.failure, played.body) == (None, STORED)
+    assert [call for call in wire.state.calls if call[1] == KEY] == [("HEAD", KEY), ("GET", KEY)]
+    assert wire.state.ranges(KEY) == []
+
+
+async def test_the_announced_length_and_caller_headers_are_unchanged(stored: S3StorageBackend):
+    played = await play(await serve_stored(stored))
+
+    assert played.start["status"] == 200
+    assert played.headers["content-length"] == str(len(STORED))
+    assert played.headers["content-type"] == "application/octet-stream"
+    assert played.headers["content-disposition"] == DISPOSITION
+
+
+async def test_an_object_replaced_after_the_version_lookup_is_refused_before_a_response_exists(
+    wire: S3Server, stored: S3StorageBackend
+):
+    version = await stored.get_version(KEY)
+    wire.state.objects[KEY] = STORED[::-1]
+
+    with pytest.raises(StorageReadChangedError):
+        _ = await storage_response(stored, KEY, version, media_type="text/plain", headers={})
+
+
+async def test_an_object_deleted_after_the_version_lookup_is_refused_before_a_response_exists(
+    wire: S3Server, stored: S3StorageBackend
+):
+    version = await stored.get_version(KEY)
+    del wire.state.objects[KEY]
+
+    with pytest.raises(FileNotFoundError):
+        _ = await storage_response(stored, KEY, version, media_type="text/plain", headers={})
+
+
+async def test_a_body_that_ends_short_mid_transfer_ends_the_response_short_without_foreign_bytes(
+    wire: S3Server, stored: S3StorageBackend
+):
+    wire.state.short_bodies[KEY] = MIB
+
+    played = await play(await serve_stored(stored))
+
+    assert isinstance(played.failure, StorageReadChangedError)
+    assert played.body == STORED[:MIB]
+    assert played.headers["content-length"] == str(len(STORED))
+
+
+@pytest.mark.parametrize("size", [0, 1, MIB, 2 * MIB, 2 * MIB + 1])
+async def test_every_object_size_down_to_none_is_one_get_and_arrives_whole(
+    wire: S3Server, stored: S3StorageBackend, size: int
+):
+    wire.state.objects[KEY] = STORED[:size]
+
+    played = await play(await serve_stored(stored))
+
+    assert (played.failure, played.body) == (None, STORED[:size])
+    assert played.headers["content-length"] == str(size)
+    assert wire.state.count("GET", KEY) == 1

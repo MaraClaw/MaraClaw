@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import ClassVar, final
 from uuid import UUID
 
-from app.core.json_types import str_from_row, uuid_from_row, uuid_from_row_opt
+from app.core.json_types import int_from_row, str_from_row, uuid_from_row, uuid_from_row_opt
 from app.dao.base import BaseDAO
 from app.records.agent_relationship import AgentRelationshipRecord
 from app.records.org import OrgMemberRecord
@@ -21,6 +21,13 @@ _COLUMNS = (
     "updated_by_user_id",
     "created_at",
     "updated_at",
+)
+
+# The login behind an org member, read by the statement that links it: same tenant, active, and an active identity
+# if it has one.
+_ELIGIBLE_LOGIN_SQL = (
+    "EXISTS (SELECT 1 FROM users u LEFT JOIN identities i ON i.id = u.identity_id "
+    "WHERE u.id = m.user_id AND u.tenant_id = %(tenant_id)s AND u.is_active AND (i.id IS NULL OR i.is_active))"
 )
 
 
@@ -72,13 +79,43 @@ class AgentRelationshipDAO(BaseDAO[AgentRelationshipRecord]):
             )
             return AgentRelationshipRecord.from_row(row) if row is not None else None
 
-    async def list_member_ids_for_agent(self, agent_id: UUID) -> set[UUID]:
+    async def insert_eligible_members(
+        self, *, agent_id: UUID, tenant_id: UUID, relation: str, description: str
+    ) -> None:
+        """Link the agent to every active member of the tenant in one statement.
+
+        A member with a login is linked only while that login is eligible; members without one are always linked.
+        Eligibility is read by the statement itself, so callers hold their locks first.
+        """
         async with self.session() as db:
-            rows = await db.fetchall(
-                "SELECT member_id FROM agent_relationships WHERE agent_id = %(agent_id)s",
-                {"agent_id": agent_id},
+            await db.execute(
+                "INSERT INTO agent_relationships (id, agent_id, member_id, relation, description) "
+                "SELECT gen_random_uuid(), %(agent_id)s, m.id, %(relation)s, %(description)s FROM org_members m "
+                "WHERE m.tenant_id = %(tenant_id)s AND m.status = 'active' "
+                f"AND (m.user_id IS NULL OR {_ELIGIBLE_LOGIN_SQL})",
+                {"agent_id": agent_id, "tenant_id": tenant_id, "relation": relation, "description": description},
             )
-            return {uuid_from_row(row["member_id"]) for row in rows if row.get("member_id")}
+
+    async def insert_missing_linked_members(
+        self, *, agent_id: UUID, tenant_id: UUID, relation: str, description: str
+    ) -> int:
+        """Link the agent to active members with an eligible login that it has no relationship with, in one statement.
+
+        A member with any existing relationship to the agent is left as it is. Returns the number of rows added.
+        """
+        async with self.session() as db:
+            added = await db.fetchval(
+                "WITH added AS ("
+                "INSERT INTO agent_relationships (id, agent_id, member_id, relation, description) "
+                "SELECT gen_random_uuid(), %(agent_id)s, m.id, %(relation)s, %(description)s FROM org_members m "
+                "WHERE m.tenant_id = %(tenant_id)s AND m.status = 'active' AND m.user_id IS NOT NULL "
+                f"AND {_ELIGIBLE_LOGIN_SQL} "
+                "AND NOT EXISTS (SELECT 1 FROM agent_relationships r "
+                "WHERE r.agent_id = %(agent_id)s AND r.member_id = m.id) "
+                "RETURNING 1) SELECT count(*) FROM added",
+                {"agent_id": agent_id, "tenant_id": tenant_id, "relation": relation, "description": description},
+            )
+            return int_from_row(added)
 
     async def list_for_agent(self, agent_id: UUID) -> Sequence[AgentRelationshipRecord]:
         async with self.session() as db:

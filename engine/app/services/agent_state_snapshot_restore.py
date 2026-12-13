@@ -44,12 +44,11 @@ from app.services.agent_state_snapshot import (
 from app.services.agent_state_snapshot_archive import ASSET_PAYLOAD
 from app.services.docker_capacity import DockerBusyError, run_docker
 from app.services.host_disk_headroom import require_headroom
-from app.services.storage_runtime.base import StorageBackend
+from app.services.storage_runtime.base import StorageBackend, StorageVersion
 from app.services.storage_runtime.channel_files import delete_guest_file, link_guest_file
 from app.services.workspace_mirror_scope import WalkLimitError
 
 RESTORE_ROLE: Final = "restore"
-DOWNLOAD_CHUNK_BYTES: Final = 8 * 1024 * 1024
 REPORT_MAX_BYTES: Final = 1024 * 1024
 _KILLED = 137
 _RESTORE_SCRIPT: Final = (
@@ -110,13 +109,14 @@ async def _restore(
     if chosen is None:
         return frozenset()
     max_bytes = get_settings().AGENT_STATE_SNAPSHOT_MAX_BYTES
-    if listing.sizes[chosen] > max_bytes:
+    listed = listing.versions[chosen]
+    if listed.size > max_bytes:
         await to_thread.run_sync(require_headroom, work_root(agent_dir.parent))
         await _hold(store, agent.id, chosen, f"the archive is over the {max_bytes} byte limit")
         return frozenset()
-    work = await to_thread.run_sync(_new_restore_dir, agent_dir.parent, agent.id, listing.sizes[chosen])
+    work = await to_thread.run_sync(_new_restore_dir, agent_dir.parent, agent.id, listed.size)
     try:
-        await _download(store, chosen.key(agent.id), work / "in" / ARCHIVE_NAME, max_bytes)
+        await _download(store, chosen.key(agent.id), listed, work / "in" / ARCHIVE_NAME, max_bytes)
         try:
             await run_docker(_restore_container, client, guest_image, agent.id, work)
         except (DockerBusyError, ClientNotFoundError, DockerException) as exc:
@@ -150,21 +150,18 @@ def _new_restore_dir(agents: Path, agent_id: UUID, archive_bytes: int) -> Path:
     return work
 
 
-async def _download(store: StorageBackend, key: str, target: Path, max_bytes: int) -> None:
-    """Copy the archive into the work directory in ranged reads; the process temp directory is invisible to Docker."""
-    with target.open("xb") as stream:
-        offset = 0
-        while True:
-            try:
-                chunk = await store.read_bytes_bounded(key, DOWNLOAD_CHUNK_BYTES, offset=offset)
-            except STORAGE_ERRORS as exc:
-                raise AgentStateRestoreError(f"Downloading the state snapshot failed: {type(exc).__name__}") from exc
-            offset += len(chunk)
-            if offset > max_bytes:
-                raise AgentStateRestoreError("The state snapshot grew past the size limit while it was downloaded")
-            _ = await to_thread.run_sync(stream.write, chunk)
-            if len(chunk) < DOWNLOAD_CHUNK_BYTES:
-                return
+async def _download(store: StorageBackend, key: str, listed: StorageVersion, target: Path, max_bytes: int) -> None:
+    """Stream the archive into the work directory in one read pinned to the ETag the listing showed.
+
+    The process temp directory is invisible to Docker, so this writes into the private work directory. A replaced
+    object, a short body or a failing disk fails the restore as a transient error: no worker is writing to the
+    file by then, and the caller removes the work directory.
+    """
+    try:
+        with target.open("xb") as stream:
+            _ = await store.download_to(key, stream, expected=listed, max_bytes=max_bytes)
+    except STORAGE_ERRORS as exc:
+        raise AgentStateRestoreError(f"Downloading the state snapshot failed: {type(exc).__name__}") from exc
 
 
 def _restore_container(client: DockerClient, image: str, agent_id: UUID, work: Path) -> None:

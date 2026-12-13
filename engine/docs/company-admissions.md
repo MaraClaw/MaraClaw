@@ -202,9 +202,18 @@ attribution; former-user IDs are not bulk-reassigned in historical rows.
 `company_transfer_runtime_cleanup` durably records pending container and
 credential-artifact teardown. After commit, cleanup uses exact owned-container
 removal and per-agent workspace/update exclusion, never whole-workspace removal
-or archive moves. Failures remain pending for the existing stopped-container
-worker's reconcile retry. Until cleanup completes, agent access and guest writes
-return **423** `{"detail":{"code":"transfer_cleanup_pending","retryable":true}}`.
+or archive moves. Each row carries a `next_attempt_at` due time. The approval
+commit kicks only the rows it wrote, and the connector loop and the
+stopped-container worker run the rows that are due, so a failing row never holds
+back the rows behind it. The n-th failure waits `min(5 s * 2^(n-1), 15 min)` on
+the database clock. A busy workspace, Docker lane or snapshot lock, an
+unavailable Docker client or a running upgrade waits 30 s and spends no attempt.
+Every settle is fenced on the row's transfer request, so a stale attempt cannot
+settle an intent that replaced its row. Only the connector-owning process tears
+a free transfer down (it alone can attest the connectors stopped); other roles
+leave the row untouched and spend no attempt. Until cleanup completes, agent
+access and guest writes return **423**
+`{"detail":{"code":"transfer_cleanup_pending","retryable":true}}`.
 Final approval and its data changes remain committed if this asynchronous
 cleanup needs retry. Creator-keyed inbox, approval and quota queries are scoped
 to current membership tenant; sealed notification references are excluded even

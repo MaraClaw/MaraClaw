@@ -81,7 +81,10 @@ async def test_the_listing_restores_the_newest_unheld_snapshot_of_a_tenant_and_p
     # When the prefix is listed.
     listing = await list_snapshots(store, agent_id)
     # Then only the agent's snapshots count, restores skip held ones, and a prune never touches a held one.
-    assert set(listing.sizes) == {oldest, held, former, newest_held}
+    assert set(listing.versions) == {oldest, held, former, newest_held}
+    assert {(version.size, version.etag) for version in listing.versions.values()} == {
+        (7, store.etag_of(oldest.key(agent_id)))
+    }
     assert listing.newest() == newest_held
     assert listing.restorable("none") == oldest
     assert listing.restorable(TENANT) == former

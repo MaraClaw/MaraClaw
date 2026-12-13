@@ -7,6 +7,7 @@ behaviour an S3 provider shows, and the tools are checked end to end against it.
 
 import hashlib
 import http.client
+import io
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -20,7 +21,12 @@ from app.services import agent_tools
 from app.services.agent_tool_exec import workspace_read, workspace_search_spill
 from app.services.agent_tool_exec.registry import ToolArguments, ToolExecutionContext, resolve, use_execution_context
 from app.services.agent_tool_exec.workspace_search_cursor import FILE_BYTES
-from app.services.storage_runtime.base import StorageBackend
+from app.services.storage_runtime.base import (
+    StorageBackend,
+    StorageReadChangedError,
+    StorageReadLimitExceededError,
+    StorageVersion,
+)
 from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.storage_runtime.s3 import S3StorageBackend
 from s3_wire_server import S3Server, S3State
@@ -57,10 +63,15 @@ def s3_backend(server: S3Server) -> S3StorageBackend:
     )
 
 
-def fetch(server: S3Server, key: str, byte_range: str | None = None) -> tuple[int, http.client.HTTPMessage, bytes]:
+def fetch(
+    server: S3Server, key: str, byte_range: str | None = None, if_match: str | None = None
+) -> tuple[int, http.client.HTTPMessage, bytes]:
+    request_headers = {} if byte_range is None else {"Range": byte_range}
+    if if_match is not None:
+        request_headers["If-Match"] = if_match
     connection = http.client.HTTPConnection(urlsplit(server.endpoint).netloc, timeout=10)
     try:
-        connection.request("GET", f"/bucket/{key}", headers={} if byte_range is None else {"Range": byte_range})
+        connection.request("GET", f"/bucket/{key}", headers=request_headers)
         response = connection.getresponse()
         return response.status, response.headers, response.read()
     finally:
@@ -297,3 +308,85 @@ async def test_search_files_finds_a_match_in_the_last_window_of_a_file_larger_th
     assert wire.state.ranges(key) == local.ranges
     assert wire.state.count("GET", key) == len(local.ranges)
     assert len(local.ranges) > 1
+
+
+@pytest.mark.parametrize(
+    ("if_match", "status"),
+    [(f'"{hashlib.md5(OBJECT, usedforsecurity=False).hexdigest()}"', 200), ("*", 200), ('"another"', 412)],
+)
+def test_a_get_is_refused_with_412_unless_if_match_names_the_etag(wire: S3Server, if_match: str, status: int):
+    wire.state.objects["k"] = OBJECT
+
+    answered, _, body = fetch(wire, "k", if_match=if_match)
+
+    assert answered == status
+    assert (b"<Code>PreconditionFailed</Code>" in body) == (status == 412)
+
+
+def test_a_short_body_announces_the_full_length_and_sends_fewer_bytes(wire: S3Server):
+    wire.state.objects["k"] = OBJECT
+    wire.state.short_bodies["k"] = 4
+
+    with pytest.raises(http.client.IncompleteRead) as cut:
+        _ = fetch(wire, "k")
+
+    assert cut.value.partial == OBJECT[:4]
+
+
+MIB = 1024 * 1024
+
+
+def listed(data: bytes) -> StorageVersion:
+    """The version a flat listing shows for `data`: its size and ETag, nothing else."""
+    return StorageVersion(
+        key="k", exists=True, is_dir=False, size=len(data), etag=hashlib.md5(data, usedforsecurity=False).hexdigest()
+    )
+
+
+@pytest.mark.parametrize("size", [2 * 8 * MIB, MIB, 1, 0], ids=["two-8MiB-steps", "one-MiB", "one-byte", "empty"])
+async def test_download_to_is_one_get_without_a_range_and_reports_what_it_read(wire: S3Server, size: int):
+    data = (bytes(range(256)) * (size // 256 + 1))[:size]
+    wire.state.objects["k"] = data
+    destination = io.BytesIO()
+
+    downloaded = await s3_backend(wire).download_to("k", destination, expected=listed(data), max_bytes=32 * MIB)
+
+    assert destination.getvalue() == data
+    assert downloaded.sha256 == hashlib.sha256(data).hexdigest()
+    assert (downloaded.version.etag, downloaded.version.size) == (listed(data).etag, size)
+    assert (wire.state.count("GET", "k"), wire.state.ranges("k"), wire.state.count("HEAD", "k")) == (1, [], 0)
+
+
+async def test_download_to_refuses_an_object_replaced_after_it_was_listed_and_writes_nothing(wire: S3Server):
+    wire.state.objects["k"] = OBJECT
+    stale = listed(OBJECT)
+    wire.state.objects["k"] = OBJECT[::-1]
+    destination = io.BytesIO()
+
+    with pytest.raises(StorageReadChangedError):
+        _ = await s3_backend(wire).download_to("k", destination, expected=stale, max_bytes=MIB)
+
+    assert (destination.getvalue(), wire.state.count("GET", "k")) == (b"", 1)
+
+
+async def test_download_to_refuses_a_body_that_ends_before_its_announced_length(wire: S3Server):
+    wire.state.objects["k"] = OBJECT
+    wire.state.short_bodies["k"] = 4
+
+    with pytest.raises(StorageReadChangedError):
+        _ = await s3_backend(wire).download_to("k", io.BytesIO(), expected=listed(OBJECT), max_bytes=MIB)
+
+
+async def test_download_to_refuses_an_object_over_the_cap_before_reading_a_byte(wire: S3Server):
+    wire.state.objects["k"] = OBJECT
+    destination = io.BytesIO()
+
+    with pytest.raises(StorageReadLimitExceededError):
+        _ = await s3_backend(wire).download_to("k", destination, expected=listed(OBJECT), max_bytes=len(OBJECT) - 1)
+
+    assert destination.getvalue() == b""
+
+
+async def test_download_to_reports_a_missing_object_as_not_found(wire: S3Server):
+    with pytest.raises(FileNotFoundError):
+        _ = await s3_backend(wire).download_to("k", io.BytesIO(), expected=listed(OBJECT), max_bytes=MIB)

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { z } from 'zod'
 
-import { fetchInvitationCodes, invitationCodeSchema, invitationSendFailure, inviteUsersSchema, revokeInvitation, sendInvitations } from '../src/lib/invitations-api.ts'
+import { fetchInvitationPage, invitationCodeSchema, invitationPageSchema, invitationSendFailure, inviteUsersSchema, revokeInvitation, sendInvitations } from '../src/lib/invitations-api.ts'
 import { ApiError } from '../src/lib/http.ts'
 import { canManageInvitations } from '../src/lib/types/auth-guards.ts'
 import { adminUser } from './helpers.ts'
@@ -60,20 +60,59 @@ test('invalid invitation payloads fail before issuing HTTP', async (t) => {
   assert.equal(fetch.mock.callCount(), 0)
 })
 
-test('history reads requested pagination and forwards query cancellation', async (t) => {
+function requestedUrl(call: { readonly arguments: readonly unknown[] } | undefined) {
+  return new URL(String(call?.arguments[0]), 'http://admin.test')
+}
+
+test('history reads the first cursor page without a cursor and forwards query cancellation', async (t) => {
   // Given
-  const response = { items: [item], total: 21, page: 2, page_size: 20 }
+  const response = { items: [item], next_cursor: 'opaque-next' }
   const fetch = t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, _options?: RequestInit) => Response.json(response))
   const controller = new AbortController()
   // When
-  const result = await fetchInvitationCodes(2, controller.signal)
+  const result = await fetchInvitationPage(null, controller.signal)
   // Then
   assert.deepEqual(result, response)
-  assert.equal(fetch.mock.calls[0]?.arguments[0], '/api/enterprise/invitation-codes?page=2&page_size=20')
+  const url = requestedUrl(fetch.mock.calls[0])
+  assert.equal(url.pathname, '/api/enterprise/invitation-codes/page')
+  assert.deepEqual([...url.searchParams], [['limit', '20']])
   const signal = fetch.mock.calls[0]?.arguments[1]?.signal
   controller.abort()
   assert.equal(signal?.aborted, true)
 })
+
+test('history sends the stored cursor unchanged and encodes it exactly once', async (t) => {
+  // Given
+  const cursor = 'v1.ab+/=&?#% cd'
+  const fetch = t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, _options?: RequestInit) => Response.json({ items: [], next_cursor: null }))
+  // When
+  await fetchInvitationPage(cursor)
+  // Then
+  const url = requestedUrl(fetch.mock.calls[0])
+  assert.equal(url.pathname, '/api/enterprise/invitation-codes/page')
+  assert.equal(url.searchParams.get('cursor'), cursor)
+  assert.equal(url.searchParams.get('limit'), '20')
+  assert.equal(url.searchParams.getAll('cursor').length, 1)
+})
+
+test('the last history page reports no next cursor and carries no total', async (t) => {
+  // Given
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [item], next_cursor: null }))
+  // When
+  const result = await fetchInvitationPage('opaque-last')
+  // Then
+  assert.deepEqual(result, { items: [item], next_cursor: null })
+})
+
+for (const malformed of [null, {}, { items: [item] }, { items: [item], next_cursor: 7 }, { items: 'rows', next_cursor: null }, { items: [{ ...item, status: 'pending' }], next_cursor: null }]) {
+  test(`history rejects malformed pages ${JSON.stringify(malformed)}`, async (t) => {
+    // Given
+    t.mock.method(globalThis, 'fetch', async () => Response.json(malformed))
+    // When / Then
+    assert.equal(invitationPageSchema.safeParse(malformed).success, false)
+    await assert.rejects(fetchInvitationPage(null), z.ZodError)
+  })
+}
 
 for (const malformed of [null, {}, { ...item, status: 'pending' }, { ...item, used_count: -1 }, { ...item, expires_at: 'tomorrow' }]) {
   test(`history rejects malformed records ${JSON.stringify(malformed)}`, () => {

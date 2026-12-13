@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from botocore.exceptions import ClientError
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
@@ -114,15 +115,15 @@ async def test_local_preview_never_removes_the_workspace_file(monkeypatch, tmp_p
     assert temp_files(temp_root) == []
 
 
-class RangedObject(GatedObject):
-    """The object of `GatedObject` answering ranged GETs as S3 does; `replaced_after_get` maps a GET number to the ETag
-    HEAD reports from then on."""
+class PinnedObject(GatedObject):
+    """The object of `GatedObject` answering a whole GET the way S3 answers a conditional one: 412 unless `IfMatch`
+    names the current ETag. `replaced_before_get` maps a GET number to the ETag the object holds from then on."""
 
     def __init__(self, key: str, data: bytes):
         super().__init__(key, data)
         self.etag = '"e"'
-        self.ranges: list[str] = []
-        self.replaced_after_get: dict[int, str] = {}
+        self.if_match: list[str] = []
+        self.replaced_before_get: dict[int, str] = {}
 
     @override
     def head_object(self, **request: str) -> dict[str, object]:
@@ -131,12 +132,17 @@ class RangedObject(GatedObject):
     @override
     def get_object(self, **request: str) -> dict[str, object]:
         assert request["Key"] == self.key
+        assert "Range" not in request
         self.get_calls += 1
-        self.ranges.append(request["Range"])
-        first, _, last = request["Range"].removeprefix("bytes=").partition("-")
-        start, stop = int(first), min(int(last), len(self.data) - 1)
-        self.etag = self.replaced_after_get.get(self.get_calls, self.etag)
-        return {"Body": BytesIO(self.data[start : stop + 1]), "ContentRange": f"bytes {start}-{stop}/{len(self.data)}"}
+        self.if_match.append(request["IfMatch"])
+        self.etag = self.replaced_before_get.get(self.get_calls, self.etag)
+        if request["IfMatch"] != self.etag:
+            failure = {
+                "Error": {"Code": "PreconditionFailed", "Message": ""},
+                "ResponseMetadata": {"HTTPStatusCode": 412},
+            }
+            raise ClientError(failure, "GetObject")
+        return {"Body": BytesIO(self.data), "ETag": self.etag, "ContentLength": len(self.data)}
 
 
 async def test_download_without_a_presigned_url_streams_the_object_instead_of_copying_to_disk(
@@ -144,7 +150,7 @@ async def test_download_without_a_presigned_url_streams_the_object_instead_of_co
 ):
     # Given: an S3 backend that cannot presign, so the response must come from the object store itself
     key = f"{download.agent_id}/workspace/report.pdf"
-    source = RangedObject(key, b"report-bytes")
+    source = PinnedObject(key, b"report-bytes")
     storage = source.backend(monkeypatch)
     monkeypatch.setattr(files_api, "get_storage_backend", lambda: storage)
     # When
@@ -156,24 +162,27 @@ async def test_download_without_a_presigned_url_streams_the_object_instead_of_co
     assert temp_files(temp_root) == []
 
 
-@pytest.mark.parametrize(("replaced_after_get", "delivered"), [(None, b"0123456789ab"), (2, b"01234")])
-async def test_s3_download_without_a_presigned_url_reads_chunk_ranges_and_stops_on_a_new_etag(
-    monkeypatch, download, replaced_after_get, delivered
+@pytest.mark.parametrize("replaced_before_get", [None, 1])
+async def test_s3_download_without_a_presigned_url_is_one_get_pinned_to_the_etag_it_read(
+    monkeypatch, download, replaced_before_get
 ):
-    # Given: a 12 byte object read 5 bytes at a time, replaced (new ETag) right after the second ranged GET or never
-    monkeypatch.setattr("app.services.storage_runtime.file_stream._CHUNK_BYTES", 5)
-    source = RangedObject(f"{download.agent_id}/workspace/report.pdf", b"0123456789ab")
-    if replaced_after_get is not None:
-        source.replaced_after_get[replaced_after_get] = '"v2"'
+    # Given: a 12 byte object that is replaced (new ETag) just before the GET, or never
+    source = PinnedObject(f"{download.agent_id}/workspace/report.pdf", b"0123456789ab")
+    if replaced_before_get is not None:
+        source.replaced_before_get[replaced_before_get] = '"v2"'
     storage = source.backend(monkeypatch)
     monkeypatch.setattr(files_api, "get_storage_backend", lambda: storage)
-    response = await _download(download, "bearer")
-    # When the body is read
-    received, failure = await _drain(response)
-    # Then every GET asked for one chunk, and a replaced object delivers only what the first ETag covered
-    assert (failure is None) == (replaced_after_get is None)
-    assert source.ranges == ["bytes=0-4", "bytes=5-9", "bytes=10-11"][: replaced_after_get or 3]
-    assert b"".join(received) == delivered
+    # When the file is downloaded
+    if replaced_before_get is None:
+        response = await _download(download, "bearer")
+        assert await _body(response) == b"0123456789ab"
+    else:
+        with pytest.raises(HTTPException) as exc:
+            await _download(download, "bearer")
+        assert (exc.value.status_code, exc.value.detail) == (404, "File not found")
+    # Then the one GET asked for the ETag the version lookup returned, and a replaced object was never served
+    assert source.get_calls == 1
+    assert source.if_match == ['"e"']
 
 
 async def test_cancelled_office_sidecar_keeps_attachment_without_markdown(monkeypatch, tmp_path):
@@ -297,6 +306,28 @@ async def test_manage_access_can_delete_agent_workspace_file(monkeypatch, tmp_pa
     assert not workspace_file.exists()
 
 
+class DownloadStream:
+    """The open read a store hands out: chunks of its data, failing like a replaced object once `fail_after` is passed."""
+
+    def __init__(self, data: bytes, fail_after: int | None) -> None:
+        self.data = data
+        self.fail_after = fail_after
+        self.position = 0
+        self.asked: list[int] = []
+        self.closed = False
+
+    async def read(self, size: int) -> bytes:
+        self.asked.append(size)
+        if self.fail_after is not None and self.position >= self.fail_after:
+            raise StorageReadChangedError("report")
+        chunk = self.data[self.position : self.position + size]
+        self.position += len(chunk)
+        return chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
 class DownloadStorage:
     """A remote store: no presigned URL and no local descriptor unless a test gives one, and no whole-object read."""
 
@@ -308,10 +339,10 @@ class DownloadStorage:
         self.data = data
         self.etag = "v1"
         self.vanished = False
-        self.reads: list[tuple[int, int | None]] = []
-        # Read ordinal (1-based) -> (data, etag) the object holds from just before / just after that read.
-        self.replaced_before: dict[int, tuple[bytes, str]] = {}
-        self.replaced_after: dict[int, tuple[bytes, str]] = {}
+        self.open_error: Exception | None = None
+        self.fail_after: int | None = None
+        self.opened: list[str] = []
+        self.streams: list[DownloadStream] = []
 
     async def exists(self, key):
         return key == self.key
@@ -334,15 +365,12 @@ class DownloadStorage:
             key=key, exists=key == self.key and not self.vanished, is_dir=False, size=len(self.data), etag=self.etag
         )
 
-    async def read_bytes_bounded(self, _key, max_bytes, *, offset=None):
-        self.reads.append((max_bytes, offset))
-        if replacement := self.replaced_before.get(len(self.reads)):
-            self.data, self.etag = replacement
-        start = offset or 0
-        chunk = self.data[start : start + max_bytes]
-        if replacement := self.replaced_after.get(len(self.reads)):
-            self.data, self.etag = replacement
-        return chunk
+    async def open_read_stream(self, key, version):
+        self.opened.append(version.etag)
+        if self.open_error is not None:
+            raise self.open_error
+        self.streams.append(DownloadStream(self.data, self.fail_after))
+        return self.streams[-1]
 
 
 class DownloadRedis:
@@ -487,66 +515,59 @@ async def test_download_last_resort_streams_with_the_announced_length_and_dispos
 
 
 @pytest.mark.parametrize("auth", ["bearer", "ticket"])
-async def test_download_last_resort_reads_ranged_chunks_and_never_the_whole_object(monkeypatch, download, auth):
-    # Given a 12 byte object and a 5 byte chunk size, on a store with no whole-object read at all
+async def test_download_last_resort_pulls_chunks_of_the_shipped_size_from_one_open_stream(monkeypatch, download, auth):
+    # Given a 12 byte object and a 5 byte chunk size
     monkeypatch.setattr("app.services.storage_runtime.file_stream._CHUNK_BYTES", 5)
     storage = DownloadStorage(f"{download.agent_id}/workspace/report.pdf", data=b"0123456789ab")
     monkeypatch.setattr(files_api, "get_storage_backend", lambda: storage)
     # When it is downloaded
     response = await _download(download, auth)
-    # Then every read is one chunk at its offset and the body is the object
+    # Then the stream was opened once, before the body, and answers every chunk the response sends
+    assert storage.opened == ["v1"]
     assert await _body(response) == b"0123456789ab"
-    assert storage.reads == [(5, 0), (5, 5), (2, 10)]
+    assert storage.streams[0].asked == [5, 5, 5, 5]
     assert response.headers["content-length"] == "12"
 
 
-async def test_download_last_resort_reads_at_most_one_mebibyte_at_a_time(monkeypatch, download):
-    # Given an object of 2.5 MiB and four bytes, whose reads the store records
+async def test_download_last_resort_asks_the_stream_for_at_most_one_mebibyte_at_a_time(monkeypatch, download):
+    # Given an object of 2.5 MiB and four bytes
     data = bytes(range(256)) * 10240 + b"tail"
     storage = DownloadStorage(f"{download.agent_id}/workspace/report.pdf", data=data)
     monkeypatch.setattr(files_api, "get_storage_backend", lambda: storage)
     # When it is downloaded with the shipped chunk size
     response = await _download(download, "bearer")
-    # Then the body is the object, read as two whole mebibytes and the rest
+    # Then the body is the object, asked for in steps of one mebibyte
     assert await _body(response) == data
     assert response.headers["content-length"] == str(len(data))
-    assert [(size, offset) for size, offset in storage.reads] == [
-        (1048576, 0),
-        (1048576, 1048576),
-        (len(data) - 2097152, 2097152),
-    ]
+    assert storage.streams[0].asked == [1048576] * 4
 
 
-@pytest.mark.parametrize(
-    ("when", "ordinal", "delivered"),
-    [("before", 2, [b"01234"]), ("after", 1, []), ("after", 2, [b"01234"])],
-)
-async def test_download_last_resort_stops_when_the_object_changes_instead_of_mixing_versions(
-    monkeypatch, download, when, ordinal, delivered
-):
-    # Given an object that is replaced by one of the same size just before or just after a ranged read
+async def test_download_last_resort_ends_the_response_short_when_the_stream_fails_mid_transfer(monkeypatch, download):
+    # Given a stream that reports a changed object after its first chunk
     monkeypatch.setattr("app.services.storage_runtime.file_stream._CHUNK_BYTES", 5)
     storage = DownloadStorage(f"{download.agent_id}/workspace/report.pdf", data=b"0123456789ab")
-    getattr(storage, f"replaced_{when}")[ordinal] = (b"ABCDEFGHIJKL", "v2")
+    storage.fail_after = 5
     monkeypatch.setattr(files_api, "get_storage_backend", lambda: storage)
     response = await _download(download, "bearer")
     received, failure = await _drain(response)
-    # Then only chunks of the first version were sent, so the transfer ends short of its Content-Length
+    # Then only the first version's chunk was sent, so the transfer ends short of its Content-Length
     assert failure is not None
-    assert received == delivered
+    assert received == [b"01234"]
     assert sum(map(len, received)) < int(response.headers["content-length"])
 
 
-async def test_download_last_resort_stops_on_a_short_read_even_when_the_version_is_unchanged(monkeypatch, download):
-    # Given an object that comes back shorter than announced under the same version
-    monkeypatch.setattr("app.services.storage_runtime.file_stream._CHUNK_BYTES", 5)
-    storage = DownloadStorage(f"{download.agent_id}/workspace/report.pdf", data=b"0123456789ab")
-    storage.replaced_before[2] = (b"0123456", "v1")
+@pytest.mark.parametrize(
+    "failure", [FileNotFoundError(), StorageReadChangedError("report")], ids=["missing", "replaced"]
+)
+async def test_download_last_resort_answers_404_when_the_stream_cannot_open(monkeypatch, download, failure):
+    # Given an object that vanished or was replaced after its version was read
+    storage = DownloadStorage(f"{download.agent_id}/workspace/report.pdf")
+    storage.open_error = failure
     monkeypatch.setattr(files_api, "get_storage_backend", lambda: storage)
-    response = await _download(download, "bearer")
-    received, failure = await _drain(response)
-    assert failure is not None
-    assert received == [b"01234"]
+    # Then the answer is the 404 of a missing file, with no response body started
+    with pytest.raises(HTTPException) as exc:
+        await _download(download, "bearer")
+    assert (exc.value.status_code, exc.value.detail) == (404, "File not found")
 
 
 async def test_download_last_resort_answers_404_for_an_object_that_vanished_after_the_checks(monkeypatch, download):
@@ -556,7 +577,7 @@ async def test_download_last_resort_answers_404_for_an_object_that_vanished_afte
     with pytest.raises(HTTPException) as exc:
         await _download(download, "bearer")
     assert exc.value.status_code == 404
-    assert storage.reads == []
+    assert storage.opened == []
 
 
 @pytest.mark.parametrize("changed", [False, True])
@@ -565,7 +586,7 @@ async def test_download_last_resort_over_http_is_a_whole_200_or_a_failed_transfe
     monkeypatch.setattr("app.services.storage_runtime.file_stream._CHUNK_BYTES", 5)
     storage = DownloadStorage(f"{download.agent_id}/workspace/report.pdf", data=b"0123456789ab")
     if changed:
-        storage.replaced_before[3] = (b"ABCDEFGHIJKL", "v2")
+        storage.fail_after = 10
     monkeypatch.setattr(files_api, "get_storage_backend", lambda: storage)
     app = FastAPI()
     app.include_router(files_api.router, prefix="/api")
@@ -582,6 +603,8 @@ async def test_download_last_resort_over_http_is_a_whole_200_or_a_failed_transfe
             assert (response.status_code, response.content) == (200, b"0123456789ab")
             assert response.headers["content-length"] == "12"
             assert response.headers["content-disposition"] == content_disposition("report.pdf", "attachment")
+        # And the stream is closed whichever way the transfer ended
+        assert [stream.closed for stream in storage.streams] == [True]
 
 
 async def test_bearer_wins_without_consuming_ticket(monkeypatch, download):

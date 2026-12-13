@@ -21,7 +21,7 @@ __all__ = ["admission_scenario", "transfer_scenario"]
 
 @pytest.fixture
 def isolated_transfer_runtime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    async def no_runtime() -> None:
+    async def no_runtime(_intents: object = None) -> None:
         return None
 
     monkeypatch.setattr(company_transfer_fence.agent_manager, "_agent_dir", lambda agent_id: tmp_path / str(agent_id))

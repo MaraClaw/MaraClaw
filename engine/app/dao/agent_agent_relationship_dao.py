@@ -104,6 +104,23 @@ class AgentAgentRelationshipDAO(BaseDAO[AgentAgentRelationshipRecord]):
             )
             return [_relationship_with_target(row, agent_dao.columns) for row in rows]
 
+    async def insert_company_agents(self, *, agent_id: UUID, tenant_id: UUID, relation: str, description: str) -> None:
+        """Link the agent to every other company-visible, non-system, live agent of the tenant."""
+        async with self.session() as db:
+            await db.execute(
+                "INSERT INTO agent_agent_relationships (id, agent_id, target_agent_id, relation, description) "
+                "SELECT gen_random_uuid(), %(agent_id)s, a.id, %(relation)s, %(description)s FROM agents a "
+                "WHERE a.tenant_id = %(tenant_id)s AND a.is_system IS FALSE AND NOT (a.status = ANY(%(excluded)s)) "
+                "AND a.id <> %(agent_id)s AND a.access_mode = 'company'",
+                {
+                    "agent_id": agent_id,
+                    "tenant_id": tenant_id,
+                    "relation": relation,
+                    "description": description,
+                    "excluded": ["stopped", "error"],
+                },
+            )
+
     async def delete_for_agent(self, agent_id: UUID) -> int:
         async with self.session() as db:
             rows = await db.fetchall(

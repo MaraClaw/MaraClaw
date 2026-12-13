@@ -91,6 +91,7 @@ from app.services.storage import (
 from app.services.storage_runtime.base import (
     StorageBackend,
     StorageEntry,
+    StorageReadChangedError,
     StorageReadLimitExceededError,
     WriteCondition,
 )
@@ -970,7 +971,10 @@ async def _download_response(key: str, path: str, inline: bool, request_headers:
     version = await storage.get_version(key)
     if not version.exists or version.is_dir:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
-    return storage_response(storage, key, version, media_type=media_type, headers=headers)
+    try:
+        return await storage_response(storage, key, version, media_type=media_type, headers=headers)
+    except FileNotFoundError, StorageReadChangedError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found") from None
 
 
 @router.post(

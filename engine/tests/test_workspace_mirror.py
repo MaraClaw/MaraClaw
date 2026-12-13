@@ -4,12 +4,11 @@ import hashlib
 import itertools
 import os
 import stat
-import tempfile
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import override
+from typing import BinaryIO, override
 from uuid import UUID, uuid4
 
 import pytest
@@ -19,8 +18,9 @@ from app.records.workspace_mirror_entry import WorkspaceMirrorEntryRecord
 from app.services import workspace_mirror_sides
 from app.services.storage_runtime.agent_files import agent_storage_key
 from app.services.storage_runtime.base import (
-    MaterializedFile,
+    DownloadedObject,
     StorageBackend,
+    StorageReadChangedError,
     StorageSnapshot,
     StorageVersion,
     content_hash_bytes,
@@ -328,11 +328,18 @@ class _VersionedStore(StorageBackend):
         return await self.get_version(key)
 
     @override
-    async def materialize(self, key: str) -> MaterializedFile:
-        handle, name = tempfile.mkstemp()
-        with os.fdopen(handle, "wb") as stream:
-            _ = stream.write(self.objects[key][0])
-        return MaterializedFile(Path(name), owned=True)
+    async def download_to(
+        self, key: str, destination: BinaryIO, *, expected: StorageVersion, max_bytes: int
+    ) -> DownloadedObject:
+        """What S3 answers a GET conditioned on the listed ETag: the bytes while it still holds, else a changed object."""
+        if key not in self.objects:
+            raise FileNotFoundError(key)
+        current = await self.get_version(key)
+        if current.etag != expected.etag:
+            raise StorageReadChangedError(key)
+        data = self.objects[key][0]
+        _ = destination.write(data)
+        return DownloadedObject(current, content_hash_bytes(data))
 
     @override
     async def write_bytes(self, key: str, data: bytes, content_type: str | None = None) -> None:

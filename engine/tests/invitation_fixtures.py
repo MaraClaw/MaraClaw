@@ -25,12 +25,16 @@ async def put_code(
     used_count: int = 0,
     is_active: bool = True,
     tenant_id: UUID | None = None,
-) -> None:
+    created_at: datetime | None = None,
+) -> UUID:
+    """Insert one code and return its id; ``created_at`` defaults to the database clock."""
+    code_id = uuid4()
     await scenario.db.execute(
-        "INSERT INTO invitation_codes (id,code,tenant_id,max_uses,used_count,is_active,invited_email,expires_at) "
-        "VALUES (%(id)s,%(code)s,%(tenant)s,%(max)s,%(used)s,%(active)s,%(email)s,%(expires)s)",
+        "INSERT INTO invitation_codes (id,code,tenant_id,max_uses,used_count,is_active,invited_email,expires_at,"
+        "created_at) VALUES (%(id)s,%(code)s,%(tenant)s,%(max)s,%(used)s,%(active)s,%(email)s,%(expires)s,"
+        "COALESCE(%(created)s, now()))",
         {
-            "id": uuid4(),
+            "id": code_id,
             "code": code,
             "tenant": tenant_id or scenario.target_id,
             "max": max_uses,
@@ -38,8 +42,10 @@ async def put_code(
             "active": is_active,
             "email": invited_email,
             "expires": datetime.now(UTC) + timedelta(hours=hours),
+            "created": created_at,
         },
     )
+    return code_id
 
 
 async def new_member(

@@ -1,16 +1,16 @@
 import { queryOptions, type QueryClient } from '@tanstack/react-query'
 
-import { fetchInvitationCodes, revokeInvitation, sendInvitations } from '../lib/invitations-api.ts'
+import { fetchInvitationPage, revokeInvitation, sendInvitations } from '../lib/invitations-api.ts'
 
 export const invitationKeys = {
   tenant: (tenant: string | null) => ['admin-invitations', tenant] as const,
-  list: (tenant: string | null, page: number) => ['admin-invitations', tenant, page] as const,
+  list: (tenant: string | null, cursor: string | null) => ['admin-invitations', tenant, 'page', cursor] as const,
 }
 
-export function invitationHistoryOptions(tenant: string | null, page: number, enabled: boolean) {
+export function invitationHistoryOptions(tenant: string | null, cursor: string | null, enabled: boolean) {
   return queryOptions({
-    queryKey: invitationKeys.list(tenant, page),
-    queryFn: ({ signal }) => fetchInvitationCodes(page, signal),
+    queryKey: invitationKeys.list(tenant, cursor),
+    queryFn: ({ signal }) => fetchInvitationPage(cursor, signal),
     enabled: enabled && tenant !== null,
     retry: false,
   })

@@ -550,6 +550,8 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ix_i
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_invitation_codes_tenant_id ON invitation_codes (tenant_id)$ddl$);
 
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_invitation_codes_tenant_created ON invitation_codes (tenant_id, created_at, id)$ddl$);
+
 CREATE TABLE IF NOT EXISTS company_admission_requests (
     id UUID PRIMARY KEY,
     applicant_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1233,12 +1235,16 @@ CREATE TABLE IF NOT EXISTS company_transfer_runtime_cleanup (
     state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','completed')),
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     completed_at TIMESTAMPTZ
 );
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_company_transfer_cleanup_pending
 ON company_transfer_runtime_cleanup(created_at,agent_id) WHERE state='pending'$ddl$);
+-- The retry scan reads pending intents in the order they fall due.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_company_transfer_cleanup_due
+ON company_transfer_runtime_cleanup(next_attempt_at,agent_id) WHERE state='pending'$ddl$);
 
 -- No foreign keys: cleanup must survive agent, user and tenant deletion.
 CREATE TABLE IF NOT EXISTS agent_deletion_cleanup (
@@ -1450,6 +1456,8 @@ CREATE TABLE IF NOT EXISTS agent_agent_relationships (
 	FOREIGN KEY(updated_by_user_id) REFERENCES users (id)
 );
 
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_agent_relationships_agent_id ON agent_agent_relationships (agent_id)$ddl$);
+
 CREATE TABLE IF NOT EXISTS agent_focus_items (
 	id UUID NOT NULL, 
 	agent_id UUID NOT NULL, 
@@ -1513,6 +1521,8 @@ CREATE TABLE IF NOT EXISTS agent_relationships (
 	FOREIGN KEY(created_by_user_id) REFERENCES users (id), 
 	FOREIGN KEY(updated_by_user_id) REFERENCES users (id)
 );
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_relationships_agent_member ON agent_relationships (agent_id, member_id)$ddl$);
 
 CREATE TABLE IF NOT EXISTS agent_schedules (
 	id UUID NOT NULL, 

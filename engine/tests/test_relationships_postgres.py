@@ -48,6 +48,7 @@ from app.records.agent_agent_relationship import AgentAgentRelationshipRecord
 from app.records.agent_relationship import AgentRelationshipRecord
 from app.records.user import UserRecord
 from app.schemas.schemas import GatewaySendMessageRequest
+from app.scripts import bootstrap_db
 from app.services import access_relationships, okr_agent_hook
 from app.services.agent_context import _load_relationships_from_db
 
@@ -823,3 +824,34 @@ async def test_batch_reads_take_no_row_locks_and_do_not_wait_on_the_gateway_agen
     assert not [
         sql for sql in issued if re.search(r"\bFOR\s+(NO\s+KEY\s+|KEY\s+)?(UPDATE|SHARE)\b", sql, re.IGNORECASE)
     ]
+
+
+_AGENT_LEADING_INDEXES = {
+    "ix_agent_agent_relationships_agent_id": ("agent_agent_relationships", "(agent_id)"),
+    "ix_agent_relationships_agent_member": ("agent_relationships", "(agent_id, member_id)"),
+}
+_AGENT_LEADING_INDEX_ROWS = (
+    "SELECT i.relname AS name, t.relname AS tbl, x.indisunique AS is_unique, i.oid::text AS oid, "
+    "pg_relation_filenode(i.oid)::bigint AS node, pg_get_indexdef(i.oid) AS definition "
+    "FROM pg_class i JOIN pg_index x ON x.indexrelid = i.oid JOIN pg_class t ON t.oid = x.indrelid "
+    "WHERE i.relnamespace = current_schema()::regnamespace AND i.relname = ANY(%(names)s) ORDER BY i.relname"
+)
+
+
+async def test_relationship_tables_have_nonunique_agent_leading_indexes_that_a_rerun_leaves_alone(
+    relationship_database: RelationshipDatabase,
+) -> None:
+    names = {"names": list(_AGENT_LEADING_INDEXES)}
+    async with connection_ctx() as db:
+        first = await db.fetchall(_AGENT_LEADING_INDEX_ROWS, names)
+    assert {row["name"]: row["tbl"] for row in first} == {
+        name: table for name, (table, _) in _AGENT_LEADING_INDEXES.items()
+    }
+    for row in first:
+        assert row["is_unique"] is False
+        assert str(row["definition"]).endswith(f" USING btree {_AGENT_LEADING_INDEXES[str(row['name'])][1]}")
+
+    await bootstrap_db._apply_sql_script(bootstrap_db.SCHEMA_BASELINE)
+
+    async with connection_ctx() as db:
+        assert await db.fetchall(_AGENT_LEADING_INDEX_ROWS, names) == first

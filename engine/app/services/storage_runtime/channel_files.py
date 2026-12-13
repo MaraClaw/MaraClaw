@@ -9,7 +9,7 @@ from collections.abc import Generator
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO, Final
+from typing import BinaryIO, Final, Self
 from uuid import uuid4
 
 from app.records.channel_media import StoredFile
@@ -140,6 +140,92 @@ def publish_guest_file(root: Path, file: StoredFile, data: bytes) -> None:
                 os.unlink(temporary, dir_fd=directory)
 
 
+class GuestStage:
+    """A `.mirror-*` temporary file beside its destination, filled before it replaces anything.
+
+    The destination's parent directory is held open by descriptor, so the stage cannot be redirected by what the guest
+    does to the path meanwhile. Fill `stream`, then `publish`; leaving the `with` block (or `discard`) always removes
+    whatever is left of the temporary file and closes the descriptors, so nothing may still write to `stream` then.
+    """
+
+    def __init__(
+        self, relative: str, path: PurePosixPath, stack: ExitStack, directory: int, temporary: str, stream: BinaryIO
+    ) -> None:
+        self.stream: BinaryIO = stream
+        self._relative: str = relative
+        self._path: PurePosixPath = path
+        self._stack: ExitStack = stack
+        self._directory: int = directory
+        self._temporary: str = temporary
+        self._discarded: bool = False
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.discard()
+
+    def publish(
+        self, *, expected: GuestStamp | None = None, require_absent: bool = False, mode: int | None = None
+    ) -> GuestStamp:
+        """Atomically replace or create the destination with the staged bytes; return the stamp of what was written.
+
+        An existing destination keeps its permission bits; a new file gets exactly `mode` when one is given (set on the
+        descriptor, so the umask does not mask it), else 0o644 less the umask. With `expected`, the destination must
+        still be that file; with `require_absent`, nothing may sit there yet. Either check runs once the data is on
+        disk, immediately before the replace, and raises `GuestFileChangedError` without replacing anything.
+        """
+        stream = self.stream
+        stream.flush()
+        os.fsync(stream.fileno())
+        try:
+            current: os.stat_result | None = os.stat(self._path.name, dir_fd=self._directory, follow_symlinks=False)
+        except FileNotFoundError:
+            current = None
+        if current is not None and not stat.S_ISREG(current.st_mode):
+            raise OSError(f"Refusing to replace a non-file guest path: {self._relative}")
+        if expected is not None and (current is None or not GuestStamp.of(current).matches(expected)):
+            raise GuestFileChangedError(f"Guest file changed before it was replaced: {self._relative}")
+        if require_absent and current is not None:
+            raise GuestFileChangedError(f"Guest file appeared before it was created: {self._relative}")
+        if current is not None:
+            os.fchmod(stream.fileno(), stat.S_IMODE(current.st_mode))
+        elif mode is not None:
+            os.fchmod(stream.fileno(), mode)
+        os.replace(self._temporary, self._path.name, src_dir_fd=self._directory, dst_dir_fd=self._directory)
+        os.fsync(self._directory)
+        return GuestStamp.of(os.fstat(stream.fileno()))
+
+    def discard(self) -> None:
+        """Close the stage and remove its temporary file if it is still there; calling it again does nothing."""
+        if self._discarded:
+            return
+        self._discarded = True
+        try:
+            self.stream.close()
+            with suppress(FileNotFoundError):
+                os.unlink(self._temporary, dir_fd=self._directory)
+        finally:
+            self._stack.close()
+
+
+def open_guest_stage(root: Path, relative: str) -> GuestStage:
+    """Create the `.mirror-*` temporary file for the guest path `relative`, making missing parent directories.
+
+    A symlink or directory on the path is refused without being touched. The caller closes the stage.
+    """
+    path = _relative(relative)
+    stack = ExitStack()
+    try:
+        directory = _enter_parent(stack, root, path, create=True)
+        temporary = f".mirror-{uuid4().hex}"
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=directory)
+        return GuestStage(relative, path, stack, directory, temporary, os.fdopen(fd, "wb"))
+    except BaseException:
+        stack.close()
+        raise
+
+
 def write_guest_file(
     root: Path,
     relative: str,
@@ -153,45 +239,14 @@ def write_guest_file(
 
     `data` is bytes or a readable stream, which is copied in bounded chunks from its current position and left open.
     Missing parent directories are created. A symlink or directory on the path is refused without being touched.
-    An existing destination keeps its permission bits; a new file gets exactly `mode` when one is given (set on the
-    descriptor, so the umask does not mask it), else 0o644 less the umask. With `expected`, the destination must
-    still be that file;
-    with `require_absent`, nothing may sit there yet. Either check runs once the data is on disk, immediately
-    before the replace, and raises `GuestFileChangedError` without replacing anything.
+    `expected`, `require_absent` and `mode` are `GuestStage.publish`'s.
     """
-    path = _relative(relative)
-    with ExitStack() as stack:
-        directory = _enter_parent(stack, root, path, create=True)
-        temporary = f".mirror-{uuid4().hex}"
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=directory)
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                if isinstance(data, bytes):
-                    _ = stream.write(data)
-                else:
-                    shutil.copyfileobj(data, stream, _COPY_CHUNK_BYTES)
-                stream.flush()
-                os.fsync(stream.fileno())
-                try:
-                    current: os.stat_result | None = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
-                except FileNotFoundError:
-                    current = None
-                if current is not None and not stat.S_ISREG(current.st_mode):
-                    raise OSError(f"Refusing to replace a non-file guest path: {relative}")
-                if expected is not None and (current is None or not GuestStamp.of(current).matches(expected)):
-                    raise GuestFileChangedError(f"Guest file changed before it was replaced: {relative}")
-                if require_absent and current is not None:
-                    raise GuestFileChangedError(f"Guest file appeared before it was created: {relative}")
-                if current is not None:
-                    os.fchmod(stream.fileno(), stat.S_IMODE(current.st_mode))
-                elif mode is not None:
-                    os.fchmod(stream.fileno(), mode)
-                os.replace(temporary, path.name, src_dir_fd=directory, dst_dir_fd=directory)
-                os.fsync(directory)
-                return GuestStamp.of(os.fstat(stream.fileno()))
-        finally:
-            with suppress(FileNotFoundError):
-                os.unlink(temporary, dir_fd=directory)
+    with open_guest_stage(root, relative) as stage:
+        if isinstance(data, bytes):
+            _ = stage.stream.write(data)
+        else:
+            shutil.copyfileobj(data, stage.stream, _COPY_CHUNK_BYTES)
+        return stage.publish(expected=expected, require_absent=require_absent, mode=mode)
 
 
 def delete_guest_file(root: Path, relative: str) -> None:

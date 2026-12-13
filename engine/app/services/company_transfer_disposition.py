@@ -16,6 +16,7 @@ from app.db.session import connection_ctx
 from app.records.agent import AgentRecord
 from app.records.company_admission import CompanyAdmissionRecord
 from app.records.company_transfer import CompanyTransferRecord, TransferChoice
+from app.records.company_transfer_cleanup import TransferCleanupRecord
 from app.records.user import UserRecord
 from app.services.company_capacity import CompanyAgentLimitReachedError, require_agent_slots
 from app.services.company_transfer_guards import require_admission_transfer, require_default_source
@@ -39,6 +40,7 @@ async def apply_disposition(request: CompanyAdmissionRecord, user: UserRecord, f
             await require_destination_storage(transfer.target_tenant_id, [agent.id for agent in agents])
         except StorageTransferBlockedError as exc:
             raise HTTPException(409, exc.detail) from exc
+    intents: list[TransferCleanupRecord] = []
     async with connection_ctx() as db:
         for agent in sorted(agents, key=lambda item: item.id):
             from app.dao.whatsapp_personal_dao import revoke
@@ -57,14 +59,16 @@ async def apply_disposition(request: CompanyAdmissionRecord, user: UserRecord, f
                 "INSERT INTO company_transfer_runtime_cleanup(agent_id,transfer_request_id,choice) "
                 "VALUES(%(agent)s,%(request)s,%(choice)s) "
                 "ON CONFLICT(agent_id) DO UPDATE SET transfer_request_id=EXCLUDED.transfer_request_id, "
-                "choice=EXCLUDED.choice,state='pending',attempts=0,last_error=NULL,completed_at=NULL",
+                "choice=EXCLUDED.choice,state='pending',attempts=0,last_error=NULL,next_attempt_at=now(),"
+                "completed_at=NULL",
                 {"agent": agent.id, "request": transfer.id, "choice": transfer.choice.value},
             )
-    if agents:
+            intents.append(TransferCleanupRecord(agent.id, transfer.id, transfer.choice))
+    if intents:
         from app.api.background_tasks import schedule_background_task
         from app.services.company_transfer_cleanup import reconcile_transfer_cleanup
 
-        schedule_background_task(reconcile_transfer_cleanup(), description="complete transfer runtime cleanup")
+        schedule_background_task(reconcile_transfer_cleanup(intents), description="complete transfer runtime cleanup")
 
 
 async def require_destination_capacity(

@@ -66,7 +66,7 @@ Scope: query-option factories, context providers, session ownership and consumer
    when not allowed. Queue pages key on `['admin-transfer-payments','list',view,cursor]`. Success cancels polls, sets detail, removes the decided request from every cached `pending` page, replaces it in `recent` pages and invalidates transfers plus notifications;
    only a 409 invalidates on error.
 10. Agent transfer reads (`gcTime: 0`, `staleTime: 0`, no retry) fetch the source detail and every recipient page. Success cancels and invalidates transfers, users, user, companies, deletion queries and notifications; a 403 or 409 invalidates only transfers. No automatic retry.
-11. Invitation reads need a non-null tenant and key on `[tenant, page]`; send and revoke invalidate `invitationKeys.tenant`.
+11. Invitation reads need a non-null tenant and key on `[tenant, 'page', cursor]` (`null` cursor = first page); send and revoke invalidate `invitationKeys.tenant`, which covers every cached page of that tenant only.
 12. Capacity reads use `useCapacityAccess`; company-scoped reads omit `tenant_id` for OAs and send the selected company for PAs.
     Order lists key on the view and the page boundary (`capacityKeys.orders(tenant, limit, cursor)`, `capacityKeys.reviewList(status, cursor)`; `null` is the first page); the cursor is the server's opaque `next_cursor`, never parsed.
     Every capacity mutation guards before requesting with local 403 `CapacityGuardError` (translation key via `capacityGuardKey`) and disables retries.

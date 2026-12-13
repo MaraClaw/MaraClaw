@@ -143,7 +143,7 @@ try {
     await harness.capture(page, 'page-two-1440-light')
     await page.getByRole('button', { name: 'Previous', exact: true }).click()
     await expect(page.getByText('person-0@example.test', { exact: true })).toBeVisible()
-    assert.ok(state.lists.includes('?page=2&page_size=20'))
+    assert.ok(state.lists.includes('?limit=20&cursor=cursor-20'))
   })
   await harness.scenario({ name: 'one day converts to 24 wire hours' }, async (page, state) => {
     await page.getByRole('textbox', { name: 'Recipient emails' }).fill('one-day@example.test')

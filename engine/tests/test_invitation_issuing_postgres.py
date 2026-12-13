@@ -1,7 +1,12 @@
+import base64
+import csv
+import io
+import json
 import re
-from collections.abc import AsyncIterator
-from datetime import UTC, datetime
-from typing import TypedDict
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Literal, TypedDict
 from unittest.mock import AsyncMock
 from urllib.parse import urlsplit
 
@@ -9,10 +14,16 @@ import anyio
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from starlette.requests import ClientDisconnect
+from starlette.responses import StreamingResponse
+from starlette.types import Message, Scope
 
 from app.api import enterprise
+from app.dao.invitation_code_dao import invitation_code_dao
 from app.dao.tenant_email_dao import tenant_email_dao
 from app.db.errors import DbError
+from app.db.pool import get_pool
+from app.db.session import get_connection
 from app.schemas.tenant_email import TenantEmailUpdate
 from app.services import email_config
 from company_admission_fixtures import AdmissionScenario, admission_scenario
@@ -22,6 +33,9 @@ from smtp_sink_fixtures import SMTPSink, smtp_sink
 __all__ = ["admission_scenario", "smtp_sink"]
 
 CODES = "/api/enterprise/invitation-codes"
+PAGE = f"{CODES}/page"
+EXPORT = f"{CODES}/export"
+EARLIER = datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=UTC)
 
 
 @pytest.fixture
@@ -251,3 +265,460 @@ async def test_emailed_invitation_reaches_the_recipient_over_smtp_and_redeems_on
     assert (await scenario.db.fetchval("SELECT tenant_id FROM users WHERE id=%(i)s", {"i": recipient.id})) == (
         scenario.target_id
     )
+
+
+@dataclass(frozen=True)
+class SeekPage:
+    ids: list[str]
+    codes: list[str]
+    next_cursor: str | None
+
+
+async def walk(client: AsyncClient, headers: dict[str, str], *, limit: int, search: str = "") -> list[SeekPage]:
+    """Follow next_cursor from the first page to the last."""
+    pages: list[SeekPage] = []
+    cursor: str | None = None
+    for _ in range(50):
+        params: dict[str, str | int] = {"limit": limit, "search": search}
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = await client.get(PAGE, params=params, headers=headers)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        items = body["items"]
+        pages.append(SeekPage([item["id"] for item in items], [item["code"] for item in items], body["next_cursor"]))
+        cursor = pages[-1].next_cursor
+        if cursor is None:
+            return pages
+    raise AssertionError("seek paging did not reach its last page")
+
+
+async def mint_cursor(scenario: AdmissionScenario, client: AsyncClient, search: str = "") -> str:
+    for number in range(3):
+        await put_code(scenario, f"CODE-{number}", created_at=EARLIER + timedelta(minutes=number))
+    response = await client.get(PAGE, params={"limit": 1, "search": search}, headers=scenario.headers(scenario.genesis))
+    assert response.status_code == 200, response.text
+    cursor = response.json()["next_cursor"]
+    assert isinstance(cursor, str)
+    return cursor
+
+
+def forged(cursor: str, **changes: object) -> str:
+    padded = cursor + "=" * (-len(cursor) % 4)
+    payload = json.loads(base64.urlsafe_b64decode(padded))
+    payload.update(changes)
+    return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+
+
+async def test_seek_pages_return_rows_with_tied_timestamps_exactly_once_newest_first(
+    admission_scenario: AdmissionScenario, admin_client: AsyncClient
+):
+    # Given five rows sharing one timestamp, a row one microsecond newer and another company's row at the same instant.
+    scenario = admission_scenario
+    tied = [str(await put_code(scenario, f"TIED-{number}", created_at=EARLIER)) for number in range(5)]
+    await put_code(scenario, "ONE-MICROSECOND-LATER", created_at=EARLIER + timedelta(microseconds=1))
+    await put_code(scenario, "OTHER-COMPANY", created_at=EARLIER, tenant_id=scenario.source_id)
+    expected = [
+        str(row["id"])
+        for row in await scenario.db.fetchall(
+            "SELECT id FROM invitation_codes WHERE tenant_id=%(t)s ORDER BY created_at DESC, id DESC",
+            {"t": scenario.target_id},
+        )
+    ]
+
+    # When the history is walked two rows at a time, so page boundaries fall inside the tied group.
+    pages = await walk(admin_client, scenario.headers(scenario.genesis), limit=2)
+
+    # Then every row of the company appears exactly once, newest first with ids breaking the tie, and only the
+    # last page lacks a cursor.
+    seen = [row_id for page in pages for row_id in page.ids]
+    assert [len(page.ids) for page in pages] == [2, 2, 2, 1]
+    assert [page.next_cursor is None for page in pages] == [False, False, False, True]
+    assert seen == expected
+    assert [row_id for row_id in seen if row_id in tied] == sorted(tied, reverse=True)
+
+
+async def test_seek_page_ending_exactly_at_the_last_row_has_no_cursor(
+    admission_scenario: AdmissionScenario, admin_client: AsyncClient
+):
+    scenario = admission_scenario
+    await put_code(scenario, "SECOND", created_at=EARLIER)
+
+    pages = await walk(admin_client, scenario.headers(scenario.genesis), limit=2)
+
+    assert [page.codes for page in pages] == [["JOIN", "SECOND"]]
+    assert pages[0].next_cursor is None
+
+
+async def test_cursor_from_another_company_or_search_or_garbage_is_refused_with_400(
+    admission_scenario: AdmissionScenario, admin_client: AsyncClient
+):
+    # Given a cursor the target company's administrator received for the search "CODE".
+    scenario = admission_scenario
+    cursor = await mint_cursor(scenario, admin_client, search="CODE")
+    genesis = scenario.headers(scenario.genesis)
+    foreign = scenario.headers(scenario.outsider)
+    assert (await admin_client.get(PAGE, headers=foreign)).status_code == 200
+
+    # When it is presented by another company, for another search, or altered.
+    attempts: dict[str, tuple[dict[str, str], str, str]] = {
+        "other company": (foreign, "CODE", cursor),
+        "no search": (genesis, "", cursor),
+        "other search": (genesis, "code", cursor),
+        "not base64": (genesis, "CODE", "!!not-base64!!"),
+        "empty object": (genesis, "CODE", "e30"),
+        "unknown version": (genesis, "CODE", forged(cursor, version=2)),
+        "extra field": (genesis, "CODE", forged(cursor, extra=1)),
+        "naive timestamp": (genesis, "CODE", forged(cursor, created_at="2026-01-01T00:00:00")),
+        "bad id": (genesis, "CODE", forged(cursor, id="nope")),
+    }
+
+    # Then every one is a 400 and the genuine cursor still works for its own company and search.
+    for label, (headers, search, presented) in attempts.items():
+        response = await admin_client.get(PAGE, params={"search": search, "cursor": presented}, headers=headers)
+        assert response.status_code == 400, label
+    genuine = await admin_client.get(PAGE, params={"search": "CODE", "cursor": cursor}, headers=genesis)
+    assert genuine.status_code == 200, genuine.text
+
+
+async def test_seek_limit_is_bounded_to_1_through_100(admission_scenario: AdmissionScenario, admin_client: AsyncClient):
+    headers = admission_scenario.headers(admission_scenario.genesis)
+
+    statuses = {
+        limit: (await admin_client.get(PAGE, params={"limit": limit}, headers=headers)).status_code
+        for limit in ("0", "-1", "101", "1000", "many", "1", "100")
+    }
+
+    assert statuses == {"0": 422, "-1": 422, "101": 422, "1000": 422, "many": 422, "1": 200, "100": 200}
+    default = await admin_client.get(PAGE, headers=headers)
+    assert default.status_code == 200
+    assert default.json()["items"][0]["code"] == "JOIN"
+
+
+async def test_numbered_history_keeps_its_total_offset_paging_and_search(
+    admission_scenario: AdmissionScenario, admin_client: AsyncClient
+):
+    # Given the seeded JOIN code and four older codes.
+    scenario = admission_scenario
+    for number in range(4):
+        await put_code(scenario, f"NUM-{number}", created_at=EARLIER + timedelta(minutes=number))
+    headers = scenario.headers(scenario.genesis)
+
+    # When page 2 of size 2 is read, then a search, then an oversized page.
+    second = (await admin_client.get(CODES, params={"page": 2, "page_size": 2}, headers=headers)).json()
+    searched = (await admin_client.get(CODES, params={"search": "num-"}, headers=headers)).json()
+    oversized = await admin_client.get(CODES, params={"page_size": 500}, headers=headers)
+
+    # Then the body is the numbered shape with the exact total, ordered newest first, and nothing was cursored.
+    assert set(second) == {"items", "total", "page", "page_size"}
+    assert (second["total"], second["page"], second["page_size"]) == (5, 2, 2)
+    assert [item["code"] for item in second["items"]] == ["NUM-2", "NUM-1"]
+    assert (searched["total"], len(searched["items"])) == (4, 4)
+    assert oversized.status_code == 200
+    assert oversized.json()["page_size"] == 500
+    assert (await admin_client.get(CODES, headers=scenario.headers(scenario.applicant))).status_code == 403
+
+
+async def test_seek_history_lists_the_numbered_items_and_search_and_refuses_members(
+    admission_scenario: AdmissionScenario, admin_client: AsyncClient
+):
+    # Given one code per lifecycle state with distinct creation times.
+    scenario = admission_scenario
+    await put_code(scenario, "ACTIVE-ONE", hours=5, created_at=EARLIER)
+    await put_code(scenario, "EXPIRED-ONE", hours=-5, created_at=EARLIER + timedelta(minutes=1))
+    await put_code(scenario, "USED-ONE", used_count=1, created_at=EARLIER + timedelta(minutes=2))
+    await put_code(scenario, "REVOKED-ONE", is_active=False, used_count=1, created_at=EARLIER + timedelta(minutes=3))
+    headers = scenario.headers(scenario.genesis)
+
+    # When both endpoints list everything, and search for "one".
+    numbered = (await admin_client.get(CODES, params={"page_size": 100}, headers=headers)).json()
+    seek = (await admin_client.get(PAGE, params={"limit": 100}, headers=headers)).json()
+    numbered_search = (await admin_client.get(CODES, params={"search": "one"}, headers=headers)).json()
+    seek_search = (await admin_client.get(PAGE, params={"search": "one"}, headers=headers)).json()
+
+    # Then the seek items are the numbered items, search narrows the same way, and the body has no total.
+    assert set(seek) == {"items", "next_cursor"}
+    assert seek["next_cursor"] is None
+    assert seek["items"] == numbered["items"]
+    assert {item["status"] for item in seek["items"]} == {"active", "expired", "used", "revoked"}
+    assert seek_search["items"] == numbered_search["items"]
+    assert "JOIN" not in [item["code"] for item in seek_search["items"]]
+    # And members are refused while another company's administrator sees none of these codes.
+    assert (await admin_client.get(PAGE, headers=scenario.headers(scenario.applicant))).status_code == 403
+    assert (await admin_client.get(PAGE, headers=scenario.headers(scenario.outsider))).json()["items"] == []
+
+
+def legacy_csv(rows: Sequence[Mapping[str, object]]) -> bytes:
+    """The export as it was built before it streamed: one writer over one buffer, oldest first."""
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Code", "Max Uses", "Used Count", "Active", "Created At"])
+    for row in rows:
+        created_at = row["created_at"]
+        assert isinstance(created_at, datetime)
+        writer.writerow(
+            [
+                row["code"],
+                row["max_uses"],
+                row["used_count"],
+                "Yes" if row["is_active"] else "No",
+                created_at.strftime("%Y-%m-%d %H:%M:%S"),
+            ]
+        )
+    return output.getvalue().encode()
+
+
+async def seed_export(scenario: AdmissionScenario) -> None:
+    codes = [
+        ("PLAIN", True, 0, 1),
+        ("WITH,COMMA", True, 0, 1),
+        ('WITH"QUOTE', False, 1, 1),
+        ("REVOKED", False, 0, 1),
+        ("USED", True, 1, 1),
+        ("EXPIRED", True, 0, -5),
+    ]
+    for number, (code, is_active, used_count, hours) in enumerate(codes):
+        await put_code(
+            scenario,
+            code,
+            is_active=is_active,
+            used_count=used_count,
+            hours=hours,
+            created_at=EARLIER + timedelta(minutes=number),
+        )
+
+
+async def export_rows(scenario: AdmissionScenario) -> list[Mapping[str, object]]:
+    return list(
+        await scenario.db.fetchall(
+            "SELECT code,max_uses,used_count,is_active,created_at FROM invitation_codes "
+            "WHERE tenant_id=%(t)s ORDER BY created_at ASC",
+            {"t": scenario.target_id},
+        )
+    )
+
+
+async def test_export_bytes_are_the_historical_csv_oldest_first(
+    admission_scenario: AdmissionScenario, admin_client: AsyncClient
+):
+    # Given codes whose quoting, Active column (is_active, not status) and timestamps all differ.
+    scenario = admission_scenario
+    await seed_export(scenario)
+
+    # When the company administrator exports.
+    response = await admin_client.get(EXPORT, headers=scenario.headers(scenario.genesis))
+
+    # Then the download is byte for byte what the one-buffer export produced.
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/csv")
+    assert response.headers["content-disposition"] == "attachment; filename=invitation_codes.csv"
+    assert response.content == legacy_csv(await export_rows(scenario))
+    assert response.content.startswith(b"Code,Max Uses,Used Count,Active,Created At\r\nPLAIN,1,0,Yes,")
+
+
+@pytest.fixture
+def export_batch(monkeypatch: pytest.MonkeyPatch) -> Callable[[int], None]:
+    from app.services import invitation_export
+
+    def use(size: int) -> None:
+        monkeypatch.setattr(invitation_export, "EXPORT_BATCH_SIZE", size)
+
+    return use
+
+
+@pytest.mark.parametrize("batch_size", [1, 3, 7, 8])
+async def test_export_bytes_do_not_depend_on_the_batch_size(
+    admission_scenario: AdmissionScenario,
+    admin_client: AsyncClient,
+    export_batch: Callable[[int], None],
+    batch_size: int,
+):
+    # Given seven rows read in batches of 1, 3, exactly 7 and more than 7.
+    scenario = admission_scenario
+    await seed_export(scenario)
+    export_batch(batch_size)
+
+    response = await admin_client.get(EXPORT, headers=scenario.headers(scenario.genesis))
+
+    assert response.status_code == 200
+    assert response.content == legacy_csv(await export_rows(scenario))
+
+
+async def test_export_is_refused_to_members_and_is_only_a_header_for_a_company_without_codes(
+    admission_scenario: AdmissionScenario, admin_client: AsyncClient
+):
+    scenario = admission_scenario
+
+    member = await admin_client.get(EXPORT, headers=scenario.headers(scenario.applicant))
+    empty = await admin_client.get(EXPORT, headers=scenario.headers(scenario.outsider))
+
+    assert member.status_code == 403
+    assert member.headers["content-type"].startswith("application/json")
+    assert empty.status_code == 200
+    assert empty.content == b"Code,Max Uses,Used Count,Active,Created At\r\n"
+
+
+@dataclass
+class Streamed:
+    chunks: list[bytes] = field(default_factory=list)
+    checked_out: list[int] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class Disconnect:
+    kind: Literal["receive", "send"]
+    after_chunks: int
+
+
+async def stream_export(
+    response: StreamingResponse,
+    streamed: Streamed,
+    *,
+    on_chunk: Callable[[int], Awaitable[None]] | None = None,
+    disconnect: Disconnect | None = None,
+) -> None:
+    """Drive the response through ASGI, looking at the pool and the context connection at every body frame."""
+    gone = anyio.Event()
+
+    async def send(message: Message) -> None:
+        if message["type"] != "http.response.body":
+            return
+        assert get_connection() is None
+        # The pool takes a returned connection back in a task of its own: let it finish before looking.
+        await anyio.wait_all_tasks_blocked()
+        stats = get_pool().get_stats()
+        streamed.checked_out.append(stats["pool_size"] - stats["pool_available"])
+        streamed.chunks.append(message["body"])
+        if on_chunk is not None:
+            await on_chunk(len(streamed.chunks))
+        if disconnect is not None and len(streamed.chunks) == disconnect.after_chunks:
+            if disconnect.kind == "send":
+                raise OSError("client went away")
+            gone.set()
+            await anyio.sleep_forever()
+
+    async def receive() -> Message:
+        await gone.wait()
+        return {"type": "http.disconnect"}
+
+    spec = "2.4" if disconnect is not None and disconnect.kind == "send" else "2.0"
+    scope: Scope = {"type": "http", "asgi": {"spec_version": spec}}
+    with anyio.fail_after(10):
+        await response(scope, receive, send)
+
+
+async def test_export_holds_no_connection_or_transaction_while_a_chunk_is_yielded(
+    admission_scenario: AdmissionScenario, export_batch: Callable[[int], None]
+):
+    # Given seven rows read one per batch.
+    scenario = admission_scenario
+    await seed_export(scenario)
+    export_batch(1)
+    response = await enterprise.export_invitation_codes_csv(scenario.genesis)
+    streamed = Streamed()
+
+    # When the body is delivered frame by frame.
+    await stream_export(response, streamed)
+
+    # Then it came as several chunks, and at every one the pool had nothing checked out and no connection was bound.
+    assert len(streamed.chunks) > 1
+    assert streamed.checked_out == [0] * len(streamed.chunks)
+    assert b"".join(streamed.chunks) == legacy_csv(await export_rows(scenario))
+
+
+@pytest.fixture
+def reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every export read the DAO serves, in order."""
+    log: list[str] = []
+
+    def counting(name: str) -> Callable[..., Awaitable[object]]:
+        original = getattr(invitation_code_dao, name)
+
+        async def read(*args: object, **kwargs: object) -> object:
+            log.append(name)
+            return await original(*args, **kwargs)
+
+        return read
+
+    for name in ("newest_position_for_tenant", "list_export_batch"):
+        monkeypatch.setattr(invitation_code_dao, name, counting(name))
+    return log
+
+
+@pytest.mark.parametrize("kind", ["receive", "send"])
+async def test_client_disconnect_stops_further_reads(
+    admission_scenario: AdmissionScenario,
+    export_batch: Callable[[int], None],
+    reads: list[str],
+    kind: Literal["receive", "send"],
+):
+    # Given seven rows read one per batch, and a client that goes away after the first chunk.
+    scenario = admission_scenario
+    await seed_export(scenario)
+    export_batch(1)
+    response = await enterprise.export_invitation_codes_csv(scenario.genesis)
+    streamed = Streamed()
+    reads_at_first_chunk: list[int] = []
+
+    async def note(chunks: int) -> None:
+        reads_at_first_chunk.append(len(reads))
+
+    # When it disconnects, by a failed send or by the receive channel.
+    run = stream_export(response, streamed, on_chunk=note, disconnect=Disconnect(kind, 1))
+    if kind == "send":
+        with pytest.raises(ClientDisconnect):
+            await run
+    else:
+        await run
+
+    # Then no read happened after that chunk, and fewer were made than the seven batches the whole export needs.
+    assert len(streamed.chunks) == 1
+    assert len(reads) == reads_at_first_chunk[0]
+    assert len(reads) < 1 + 7
+
+
+async def test_row_created_during_the_export_is_not_exported(
+    admission_scenario: AdmissionScenario, export_batch: Callable[[int], None]
+):
+    # Given a one-row batch size and the export response already created.
+    scenario = admission_scenario
+    await seed_export(scenario)
+    before = await export_rows(scenario)
+    export_batch(1)
+    response = await enterprise.export_invitation_codes_csv(scenario.genesis)
+    streamed = Streamed()
+
+    async def create_late_code(chunks: int) -> None:
+        if chunks == 1:
+            await put_code(scenario, "LATE-ONE")
+
+    # When a code is created after the first chunk was delivered.
+    await stream_export(response, streamed, on_chunk=create_late_code)
+
+    # Then the export is exactly the rows that existed when it started.
+    assert await scenario.db.fetchval("SELECT count(*) FROM invitation_codes WHERE code='LATE-ONE'") == 1
+    assert b"".join(streamed.chunks) == legacy_csv(before)
+
+
+async def test_baseline_declares_the_tenant_created_at_id_index_and_rebuilds_it_when_missing(
+    admission_scenario: AdmissionScenario,
+):
+    db = admission_scenario.db
+    index = (
+        "SELECT i.indisunique, pg_get_indexdef(i.indexrelid) AS ddl FROM pg_index i "
+        "JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'ix_invitation_codes_tenant_created' "
+        "AND c.relnamespace = to_regnamespace(current_schema())"
+    )
+    baseline = await anyio.Path("scripts/schema_baseline.sql").read_text()
+
+    created = await db.fetchall(index)
+    await db.execute("DROP INDEX ix_invitation_codes_tenant_created")
+    await db.execute(baseline)
+    replayed = await db.fetchall(index)
+    await db.execute(baseline)
+
+    assert [(row["indisunique"], "(tenant_id, created_at, id)" in str(row["ddl"])) for row in created] == [
+        (False, True)
+    ]
+    assert replayed == created
+    assert await db.fetchall(index) == created

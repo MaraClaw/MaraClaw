@@ -140,3 +140,12 @@ async def test_a_mass_delete_restore_keeps_the_modes(mirror: Mirror):
     assert {rel: mode_of(mirror, rel) for rel in scripts} == scripts
     assert await recorded_modes(mirror, *scripts) == scripts
     assert [mirror.read(rel) for rel in scripts] == [rel.encode() for rel in scripts]
+
+
+async def test_a_compare_that_replaces_a_guest_executable_keeps_its_mode(mirror: Mirror):
+    guest_file(mirror, SCRIPT, BODY, 0o750)
+    await mirror.put(SCRIPT, CHANGED)
+
+    report = await mirror.run()
+
+    assert (report.conflicts, mirror.read(SCRIPT), mode_of(mirror, SCRIPT)) == (1, CHANGED, 0o750)

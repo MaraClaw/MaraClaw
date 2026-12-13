@@ -13,6 +13,12 @@ HEAD and listings still show them.
 
 ``state.silent_deletes`` holds keys a DeleteObjects answer lists neither as deleted nor as an error.
 
+A GET with ``If-Match`` answers 412 ``PreconditionFailed`` unless the header names the object's ETag (or ``*``).
+``state.short_bodies`` maps a key to the number of bytes its whole-object GET sends after announcing the full length,
+and ``state.read_gates`` holds a whole-object GET of a key after its first ``after_bytes`` bytes until the gate is released.
+``state.replace_next_get`` maps a key to the bytes it holds from just before its next GET is answered, so a test can
+replace an object after it was listed and before it is read.
+
 ``state.throttles`` scripts a brownout: a ``Throttle`` keyed by (verb, key) refuses the next ``remaining`` GET, HEAD, PUT
 or DELETE (key) or LIST (prefix) requests with a throttling error and no effect, then serves them normally. Every refused request
 is still recorded in ``state.calls``, so a test counts the attempts the client made.
@@ -21,6 +27,7 @@ is still recorded in ``state.calls``, so a test counts the attempts the client m
 import hashlib
 import re
 import threading
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from html import escape, unescape
@@ -37,11 +44,12 @@ BUCKET_CONFIGS = ("versioning", "lifecycle")
 
 @dataclass
 class Gate:
-    """Hold one PutObject after it arrived until the test releases it."""
+    """Hold one PutObject after it arrived (or a read after its first `after_bytes`) until the test releases it."""
 
     arrived: threading.Event = field(default_factory=threading.Event)
     release: threading.Event = field(default_factory=threading.Event)
     apply_before_hold: bool = False
+    after_bytes: int = 0
 
 
 @dataclass
@@ -65,6 +73,9 @@ class S3State:
     throttles: dict[tuple[str, str], Throttle] = field(default_factory=dict)
     archived: set[str] = field(default_factory=set)
     silent_deletes: set[str] = field(default_factory=set)
+    short_bodies: dict[str, int] = field(default_factory=dict)
+    read_gates: dict[str, Gate] = field(default_factory=dict)
+    replace_next_get: dict[str, bytes] = field(default_factory=dict)
     multi_delete_status: int = 200
     versioning: str = ""
     lifecycle: bytes | None = None
@@ -297,6 +308,8 @@ class _Handler(BaseHTTPRequestHandler):
                 state.calls.append(("GET", key))
                 if requested is not None:
                     state.calls.append(("RANGE", f"{requested}@{key}"))
+                if (replacement := state.replace_next_get.pop(key, None)) is not None:
+                    state.objects[key] = replacement
                 data, archived = state.objects.get(key), key in state.archived
             if self._throttled("GET", key):
                 return
@@ -304,8 +317,10 @@ class _Handler(BaseHTTPRequestHandler):
                 self._error(404, "NoSuchKey")
             elif archived:
                 self._error(403, "InvalidObjectState")
+            elif (wanted := self.headers.get("If-Match")) is not None and wanted.strip('"') not in {"*", _etag(data)}:
+                self._error(412, "PreconditionFailed")
             else:
-                self._serve_object(data, requested)
+                self._serve_object(key, data, requested)
             return
         prefix = query.get("prefix", [""])[0]
         after = query.get("continuation-token", [""])[0]
@@ -328,13 +343,35 @@ class _Handler(BaseHTTPRequestHandler):
         )
         self._reply(200, xml.encode(), {"Content-Type": "application/xml"})
 
-    def _serve_object(self, data: bytes, requested: str | None) -> None:
+    def _serve_whole(self, key: str, data: bytes, headers: dict[str, str]) -> None:
+        """A whole-object 200, cut short or held after its first bytes when the test scripted that for ``key``."""
+        state = self._state()
+        with state.lock:
+            short, gate = state.short_bodies.get(key), state.read_gates.get(key)
+        if short is not None:
+            self.close_connection = True
+            self._reply(200, data[:short], headers, length=len(data))
+        elif gate is None:
+            self._reply(200, data, headers)
+        else:
+            self.send_response(200)
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            _ = self.wfile.write(data[: gate.after_bytes])
+            gate.arrived.set()
+            _ = gate.release.wait(30)
+            with suppress(OSError):
+                _ = self.wfile.write(data[gate.after_bytes :])
+
+    def _serve_object(self, key: str, data: bytes, requested: str | None) -> None:
         headers = {"ETag": f'"{_etag(data)}"'}
         selected = "ignored" if requested is None else _select_range(requested, len(data))
         if selected == "unsatisfiable":
             self._error(416, "InvalidRange", {"Content-Range": f"bytes */{len(data)}"})
         elif selected == "ignored":
-            self._reply(200, data, headers)
+            self._serve_whole(key, data, headers)
         else:
             first, last = selected
             self._reply(206, data[first : last + 1], {**headers, "Content-Range": f"bytes {first}-{last}/{len(data)}"})

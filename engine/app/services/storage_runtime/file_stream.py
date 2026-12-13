@@ -1,4 +1,4 @@
-"""Serve an open local file, or a stored object read in ranged chunks, as an HTTP response."""
+"""Serve an open local file, or a stored object relayed from one version-pinned read, as an HTTP response."""
 
 import os
 import re
@@ -6,14 +6,16 @@ import time
 from collections.abc import AsyncIterator, Iterator, Mapping
 from datetime import UTC
 from email.utils import formatdate, parsedate_to_datetime
-from typing import BinaryIO
+from typing import BinaryIO, override
 
+import anyio
 from starlette.background import BackgroundTask
 from starlette.datastructures import Headers
 from starlette.responses import Response, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from app.core.logging import logger
-from app.services.storage_runtime.base import StorageBackend, StorageReadChangedError, StorageVersion
+from app.services.storage_runtime.base import StorageBackend, StorageReadChangedError, StorageReadStream, StorageVersion
 
 _CHUNK_BYTES = 1024 * 1024
 # One `bytes=` range of `a-b`, `a-` or `-n`. Eighteen digits per bound keep `int` far from any limit; a longer number is
@@ -79,33 +81,53 @@ def file_response(
     )
 
 
-def storage_response(
+async def storage_response(
     storage: StorageBackend, key: str, version: StorageVersion, *, media_type: str, headers: Mapping[str, str]
 ) -> Response:
-    """Answer a GET with the whole object `version` describes, announcing its size and reading it chunk by chunk."""
-    return StreamingResponse(
-        _storage_chunks(storage, key, version),
-        media_type=media_type,
-        headers={**headers, "Content-Length": str(version.size)},
+    """Answer a GET with the whole object `version` describes, announcing its size and relaying one read of it.
+
+    The read is opened and checked against `version` before the response exists, so an object that is gone or was
+    replaced raises `FileNotFoundError` or `StorageReadChangedError` here, for the caller to answer with its own
+    status, instead of becoming a truncated 200. The response owns the stream and closes it however the transfer ends.
+    """
+    stream = await storage.open_read_stream(key, version)
+    return _StoredObjectResponse(
+        stream, key, version.size, media_type=media_type, headers={**headers, "Content-Length": str(version.size)}
     )
 
 
-async def _storage_chunks(storage: StorageBackend, key: str, version: StorageVersion) -> AsyncIterator[bytes]:
-    """Read `version.size` bytes in ranged reads of at most `_CHUNK_BYTES`, every one from `version`.
+class _StoredObjectResponse(StreamingResponse):
+    """A streaming response that owns its read stream and closes it when the transfer ends, however it ends."""
 
-    A chunk is sent only after the key is looked up again and still carries `version`'s token, so bytes of two
-    versions never reach the client. A changed key or a short read raises before the chunk goes out, and the
-    transfer ends short of its `Content-Length`.
+    def __init__(
+        self, stream: StorageReadStream, key: str, size: int, *, media_type: str, headers: Mapping[str, str]
+    ) -> None:
+        super().__init__(_stored_chunks(stream, key, size), media_type=media_type, headers=headers)
+        self._stream: StorageReadStream = stream
+
+    @override
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self._stream.aclose()
+
+
+async def _stored_chunks(stream: StorageReadStream, key: str, size: int) -> AsyncIterator[bytes]:
+    """Pull a chunk of at most `_CHUNK_BYTES` each time the client has taken the last one.
+
+    A replaced object or a body that ends early raises before the next chunk goes out, so the transfer ends short of
+    its `Content-Length` and bytes of two versions never reach the client.
     """
-    position = 0
-    while position < version.size:
-        wanted = min(_CHUNK_BYTES, version.size - position)
-        chunk = await storage.read_bytes_bounded(key, wanted, offset=position)
-        if len(chunk) != wanted or (await storage.get_version(key)).token != version.token:
-            logger.warning(f"Download of {key} stopped at byte {position} of {version.size}: the file changed")
-            raise StorageReadChangedError(key)
-        position += wanted
-        yield chunk
+    sent = 0
+    try:
+        while chunk := await stream.read(_CHUNK_BYTES):
+            sent += len(chunk)
+            yield chunk
+    except StorageReadChangedError:
+        logger.warning("Download of {} stopped at byte {} of {}: the file changed", key, sent, size)
+        raise
 
 
 def _is_not_modified(request_headers: Headers, etag: str, mtime: float) -> bool:

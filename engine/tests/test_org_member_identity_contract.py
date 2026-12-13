@@ -206,8 +206,8 @@ async def test_relationship_keyset_pages_keep_unique_relationship_keys_and_agent
     assert final == [UUID(int=503)]
 
 
-@pytest.mark.parametrize("purpose", ["permissions", "okr", "relationships"])
-async def test_permission_and_okr_membership_remains_tenant_scoped(store: IdentityStore, purpose: str):
+@pytest.mark.parametrize("purpose", ["permissions", "relationships"])
+async def test_permission_and_relationship_membership_remains_tenant_scoped(store: IdentityStore, purpose: str):
     # Given
     store.insert("users", {"id": USER_ID, "tenant_id": TENANT_ID, "is_active": 1})
     expected = store.member(1, user_id=USER_ID)
@@ -216,10 +216,8 @@ async def test_permission_and_okr_membership_remains_tenant_scoped(store: Identi
     # When
     if purpose == "relationships":
         members = [member for member, _, _, _ in await org_member_dao.list_relationship_candidates(tenant_id=TENANT_ID)]
-    elif purpose == "permissions":
-        members = await org_member_dao.list_permission_candidates(tenant_id=TENANT_ID)
     else:
-        members = await org_member_dao.list_active_with_user_for_tenant(TENANT_ID)
+        members = await org_member_dao.list_permission_candidates(tenant_id=TENANT_ID)
     # Then
     assert [member.id for member in members] == [expected]
 

@@ -5,41 +5,98 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import override
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import anyio
 import pytest
 from botocore.exceptions import ClientError
 
+from app.config import get_settings
 from app.db.errors import DbError
 from app.records.agent import AgentRecord
 from app.records.company_transfer import TransferChoice
 from app.records.company_transfer_cleanup import TransferCleanupRecord
 from app.records.llm import LLMModelRecord
 from app.services import company_transfer_cleanup as service, workspace_mirror
-from app.services.agent_state_snapshot import agent_prefix
+from app.services.agent_setup_lock import WorkspaceLockTimeoutError
+from app.services.agent_state_snapshot import SnapshotBusyError, SnapshotDeleteError, agent_prefix
+from app.services.docker_capacity import DockerBusyError
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
 from state_snapshot_fakes import MemoryStore
 
+type Settlement = tuple[str, UUID, UUID] | tuple[str, UUID, UUID, str]
 
-async def test_upgrade_exclusion_leaves_durable_cleanup_pending(monkeypatch: pytest.MonkeyPatch) -> None:
+
+@pytest.fixture(autouse=True)
+def connector_role(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a connector owner tears a free transfer down; a test that needs another role sets it itself."""
+    monkeypatch.setattr(get_settings(), "PROCESS_ROLE", "connector")
+
+
+@pytest.fixture
+def settlements(monkeypatch: pytest.MonkeyPatch) -> list[Settlement]:
+    """The calls that settle an intent, in order: complete, retry (with its error) or defer."""
+    calls: list[Settlement] = []
+
+    async def complete(agent_id: UUID, request_id: UUID) -> None:
+        calls.append(("complete", agent_id, request_id))
+
+    async def retry(agent_id: UUID, request_id: UUID, error: str) -> None:
+        calls.append(("retry", agent_id, request_id, error))
+
+    async def defer(agent_id: UUID, request_id: UUID) -> None:
+        calls.append(("defer", agent_id, request_id))
+
+    monkeypatch.setattr(service.cleanup, "complete", complete)
+    monkeypatch.setattr(service.cleanup, "retry", retry)
+    monkeypatch.setattr(service.cleanup, "defer", defer)
+    return calls
+
+
+def queued(monkeypatch: pytest.MonkeyPatch, *items: TransferCleanupRecord) -> list[bool]:
+    """Serve ``items`` as the due queue; the result records the ``connector`` flag of every read."""
+    reads: list[bool] = []
+
+    async def due(*, connector: bool) -> list[TransferCleanupRecord]:
+        reads.append(connector)
+        return list(items)
+
+    monkeypatch.setattr(service.cleanup, "due", due)
+    return reads
+
+
+@pytest.mark.parametrize(
+    ("outcome", "settled"),
+    [
+        ("container_removal_failed", ("retry", "container_removal_failed")),
+        ("connector_cleanup_pending", ("retry", "connector_cleanup_pending")),
+        (SnapshotDeleteError("storage failed"), ("retry", "snapshot_delete_failed")),
+        (OSError("disk failed"), ("retry", "OSError")),
+        ("docker_unavailable", ("defer",)),
+        (WorkspaceLockTimeoutError("workspace busy"), ("defer",)),
+        (DockerBusyError(), ("defer",)),
+        (SnapshotBusyError("snapshot busy"), ("defer",)),
+        (OpenClawUpdateInProgressError(), ("defer",)),
+    ],
+)
+async def test_contention_defers_an_intent_and_a_failure_retries_it(
+    monkeypatch: pytest.MonkeyPatch, settlements: list[Settlement], outcome: str | Exception, settled: tuple[str, ...]
+) -> None:
+    # Given a due item whose attempt ends one way.
     item = TransferCleanupRecord(uuid4(), uuid4(), TransferChoice.FREE)
-    attempts: list[tuple[object, str | None]] = []
+    _ = queued(monkeypatch, item)
 
-    async def pending() -> list[TransferCleanupRecord]:
-        return [item]
+    async def attempt(_item: TransferCleanupRecord) -> str | None:
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
-    async def blocked(_item: TransferCleanupRecord) -> str | None:
-        raise OpenClawUpdateInProgressError
-
-    async def record(agent_id: object, error: str | None) -> None:
-        attempts.append((agent_id, error))
-
-    monkeypatch.setattr(service.cleanup, "pending", pending)
-    monkeypatch.setattr(service, "complete_cleanup", blocked)
-    monkeypatch.setattr(service.cleanup, "record_attempt", record)
-    await service.reconcile_transfer_cleanup()
-    assert attempts == [(item.agent_id, "OpenClawUpdateInProgressError")]
+    monkeypatch.setattr(service, "complete_cleanup", attempt)
+    # When the pass settles it.
+    assert await service.reconcile_transfer_cleanup() is True
+    # Then contention waits without spending an attempt, while a real failure counts and backs off.
+    kind, *error = settled
+    assert settlements == [(kind, item.agent_id, item.transfer_request_id, *error)]
 
 
 async def test_missing_docker_cannot_complete_recorded_container_cleanup(
@@ -48,7 +105,7 @@ async def test_missing_docker_cannot_complete_recorded_container_cleanup(
     item = TransferCleanupRecord(uuid4(), uuid4(), TransferChoice.FREE)
     agent = AgentRecord(id=item.agent_id, name="Retained", creator_id=uuid4(), container_id="owned-container")
 
-    async def pending(_id: object) -> bool:
+    async def claimable(_agent_id: object, _request_id: object) -> bool:
         return True
 
     async def allowed(_id: object) -> None:
@@ -59,23 +116,21 @@ async def test_missing_docker_cannot_complete_recorded_container_cleanup(
 
     monkeypatch.setattr(service.agent_manager, "_agent_dir", lambda _id: tmp_path / str(item.agent_id))
     monkeypatch.setattr(service.agent_manager, "docker_client", None)
-    monkeypatch.setattr(service.cleanup, "is_pending", pending)
+    monkeypatch.setattr(service.cleanup, "claimable", claimable)
     monkeypatch.setattr(service, "assert_no_active_run", allowed)
     monkeypatch.setattr(service.agent_dao, "get", get)
     assert await service.complete_cleanup(item) == "docker_unavailable"
 
 
 @pytest.mark.parametrize("failure", [DbError("database failed"), RuntimeError("runtime failed")])
-async def test_item_and_attempt_recording_failures_do_not_abort_remaining_items(
+async def test_item_and_settlement_failures_do_not_abort_remaining_items(
     monkeypatch: pytest.MonkeyPatch, failure: Exception
 ) -> None:
-    # Given two queued items, with a failed first operation and failed attempt persistence.
+    # Given two queued items, with a failed first operation and failed settlement persistence.
     items = [TransferCleanupRecord(uuid4(), uuid4(), TransferChoice.FREE) for _ in range(2)]
     visited: list[TransferCleanupRecord] = []
     attempts: list[object] = []
-
-    async def pending() -> list[TransferCleanupRecord]:
-        return items
+    _ = queued(monkeypatch, *items)
 
     async def complete(item: TransferCleanupRecord) -> str | None:
         visited.append(item)
@@ -83,56 +138,45 @@ async def test_item_and_attempt_recording_failures_do_not_abort_remaining_items(
             raise failure
         return None
 
-    async def record(agent_id: object, _error: str | None) -> None:
+    async def retry(agent_id: object, _request_id: object, _error: str) -> None:
         attempts.append(agent_id)
         raise DbError("attempt persistence failed")
 
-    monkeypatch.setattr(service.cleanup, "pending", pending)
     monkeypatch.setattr(service, "complete_cleanup", complete)
-    monkeypatch.setattr(service.cleanup, "record_attempt", record)
+    monkeypatch.setattr(service.cleanup, "retry", retry)
     # When the heartbeat reconciles this batch.
-    await service.reconcile_transfer_cleanup()
+    assert await service.reconcile_transfer_cleanup() is True
     # Then the second item is still reached despite both first-item failures.
     assert visited == items
     assert attempts == [items[0].agent_id]
 
 
-async def test_unavailable_queue_does_not_abort_heartbeat(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_unavailable_queue_does_not_abort_heartbeat_or_count_as_progress(monkeypatch: pytest.MonkeyPatch) -> None:
     # Given a temporarily unavailable cleanup queue.
-    async def unavailable() -> list[TransferCleanupRecord]:
+    async def unavailable(*, connector: bool) -> list[TransferCleanupRecord]:
         raise DbError("queue unavailable")
 
-    monkeypatch.setattr(service.cleanup, "pending", unavailable)
-    # When the heartbeat reaches cleanup.
-    await service.reconcile_transfer_cleanup()
-    # Then it returns normally so unrelated heartbeat work can proceed.
+    monkeypatch.setattr(service.cleanup, "due", unavailable)
+    # When the heartbeat reaches cleanup, Then it returns normally, without claiming a finished pass.
+    assert await service.reconcile_transfer_cleanup() is False
 
 
-async def test_contended_workspace_is_recorded_for_retry_without_waiting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_contended_workspace_is_deferred_without_waiting_or_spending_an_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settlements: list[Settlement]
 ) -> None:
     # Given a real flock held by an in-flight workspace writer.
     item = TransferCleanupRecord(uuid4(), uuid4(), TransferChoice.FREE)
     locks = tmp_path / "_setup_locks"
     locks.mkdir()
-    attempts: list[str | None] = []
-
-    async def pending() -> list[TransferCleanupRecord]:
-        return [item]
-
-    async def record(_id: object, error: str | None) -> None:
-        attempts.append(error)
-
+    _ = queued(monkeypatch, item)
     monkeypatch.setattr(service.agent_manager, "_agent_dir", lambda _id: tmp_path / str(item.agent_id))
-    monkeypatch.setattr(service.cleanup, "pending", pending)
-    monkeypatch.setattr(service.cleanup, "record_attempt", record)
     with (locks / f"{item.agent_id}.lock").open("a+b") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # When cleanup encounters the busy workspace.
         with anyio.fail_after(1):
             await service.reconcile_transfer_cleanup()
-    # Then the item remains retryable instead of blocking the batch.
-    assert attempts == ["workspace_busy"]
+    # Then the item waits for a later pass instead of blocking the batch or spending an attempt.
+    assert settlements == [("defer", item.agent_id, item.transfer_request_id)]
 
 
 class RecordingStore(MemoryStore):
@@ -160,10 +204,7 @@ def snapshot_transfer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapsh
     events: list[object] = []
     store = RecordingStore(events, {f"{agent_prefix(agent.id)}snapshot": b"archive", f"{uuid4()}/AGENTS.md": b"kept"})
 
-    async def pending() -> list[TransferCleanupRecord]:
-        return [item]
-
-    async def yes(_id: object) -> bool:
+    async def claimable(_agent_id: object, _request_id: object) -> bool:
         return True
 
     async def allowed(_id: object) -> None:
@@ -192,14 +233,22 @@ def snapshot_transfer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapsh
         events.append("detach")
         return db_obj
 
-    async def record(_id: object, error: str | None) -> None:
-        events.append(("attempt", error))
+    async def complete(_agent_id: object, _request_id: object) -> None:
+        events.append("complete")
 
+    async def retry(_agent_id: object, _request_id: object, error: str) -> None:
+        events.append(("retry", error))
+
+    async def defer(_agent_id: object, _request_id: object) -> None:
+        events.append("defer")
+
+    _ = queued(monkeypatch, item)
     monkeypatch.setattr(service.agent_manager, "_agent_dir", lambda _id: agent_dir)
     monkeypatch.setattr(service.agent_manager, "remove_container", removed)
-    monkeypatch.setattr(service.cleanup, "pending", pending)
-    monkeypatch.setattr(service.cleanup, "is_pending", yes)
-    monkeypatch.setattr(service.cleanup, "record_attempt", record)
+    monkeypatch.setattr(service.cleanup, "claimable", claimable)
+    monkeypatch.setattr(service.cleanup, "complete", complete)
+    monkeypatch.setattr(service.cleanup, "retry", retry)
+    monkeypatch.setattr(service.cleanup, "defer", defer)
     monkeypatch.setattr(service, "assert_no_active_run", allowed)
     monkeypatch.setattr(service.agent_dao, "get", get)
     monkeypatch.setattr(service.agent_dao, "update", detach)
@@ -219,16 +268,18 @@ async def test_transfer_cleanup_deletes_the_agents_snapshots_after_the_scrub(
     # When the cleanup runs.
     _ = await service.reconcile_transfer_cleanup()
     # Then the snapshots go after the credentials are scrubbed and before the agent is detached and the item done.
-    assert events == ["scrub", "delete snapshots", "detach", ("attempt", None)]
+    assert events == ["scrub", "delete snapshots", "detach", "complete"]
     assert not any(key.startswith(agent_prefix(item.agent_id)) for key in store.objects)
     assert len(store.objects) == 1
 
 
+@pytest.mark.parametrize("role", ["worker", "connector"])
 async def test_a_paid_transfer_writes_the_catalog_of_the_target_company_into_the_guest_config(
-    snapshot_transfer: SnapshotTransfer, monkeypatch: pytest.MonkeyPatch
+    snapshot_transfer: SnapshotTransfer, monkeypatch: pytest.MonkeyPatch, role: str
 ) -> None:
     # Given a paid transfer whose target company lists a keyed row, a keyless row and a subscription row.
     item, _events, _store, _agent_dir = snapshot_transfer
+    monkeypatch.setattr(get_settings(), "PROCESS_ROLE", role)
     target = uuid4()
 
     def listed(auth_kind: str, key: str) -> LLMModelRecord:
@@ -236,9 +287,7 @@ async def test_a_paid_transfer_writes_the_catalog_of_the_target_company_into_the
 
     keyed = listed("api_key", "sealed")
     written: list[tuple[LLMModelRecord, ...]] = []
-
-    async def pending() -> list[TransferCleanupRecord]:
-        return [replace(item, choice=TransferChoice.PAID)]
+    _ = queued(monkeypatch, replace(item, choice=TransferChoice.PAID))
 
     async def transfer_row(_id: object) -> SimpleNamespace:
         return SimpleNamespace(source_tenant_id=uuid4(), target_tenant_id=target)
@@ -250,19 +299,18 @@ async def test_a_paid_transfer_writes_the_catalog_of_the_target_company_into_the
     def write(_agent: AgentRecord, *, primary: object, fallback: object, catalog: tuple[LLMModelRecord, ...]) -> None:
         written.append(catalog)
 
-    monkeypatch.setattr(service.cleanup, "pending", pending)
     monkeypatch.setattr(service.company_transfer_dao, "get", transfer_row)
     monkeypatch.setattr(service.llm_model_dao, "list_enabled", enabled)
     monkeypatch.setattr(service.agent_manager, "write_guest_config", write)
-    # When the cleanup rewrites the guest's configuration.
+    # When the cleanup rewrites the guest's configuration, in a process with or without the connector role.
     _ = await service.reconcile_transfer_cleanup()
     # Then it carries the key of the keyed row only.
     assert written == [(keyed,)]
 
 
-@pytest.mark.parametrize(("failure", "error"), [("busy", "snapshot_busy"), ("storage", "snapshot_delete_failed")])
+@pytest.mark.parametrize(("failure", "settled"), [("busy", "defer"), ("storage", ("retry", "snapshot_delete_failed"))])
 async def test_a_busy_or_failed_snapshot_deletion_leaves_the_transfer_cleanup_pending(
-    snapshot_transfer: SnapshotTransfer, failure: str, error: str
+    snapshot_transfer: SnapshotTransfer, failure: str, settled: str | tuple[str, str]
 ) -> None:
     # Given a snapshot of the agent in progress, or storage failing to delete.
     _item, events, store, agent_dir = snapshot_transfer
@@ -276,6 +324,108 @@ async def test_a_busy_or_failed_snapshot_deletion_leaves_the_transfer_cleanup_pe
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # When the cleanup runs.
         _ = await service.reconcile_transfer_cleanup()
-    # Then the item stays pending under its own error, with the agent still attached and the snapshots kept.
-    assert events == ["scrub", ("attempt", error)]
+    # Then the item stays pending, waiting for a later pass or backing off under its error, with the agent still
+    # attached and the snapshots kept.
+    assert events == ["scrub", settled]
     assert store.objects == before
+
+
+@pytest.mark.parametrize(("role", "connector"), [("api", False), ("worker", False), ("connector", True), ("all", True)])
+async def test_the_queue_read_asks_only_for_the_work_the_role_can_finish(
+    monkeypatch: pytest.MonkeyPatch, role: str, connector: bool
+) -> None:
+    monkeypatch.setattr(get_settings(), "PROCESS_ROLE", role)
+    reads = queued(monkeypatch)
+    assert await service.reconcile_transfer_cleanup() is True
+    assert reads == [connector]
+
+
+@pytest.mark.parametrize(("role", "torn_down"), [("api", False), ("worker", False), ("connector", True), ("all", True)])
+async def test_only_a_process_that_can_attest_connector_shutdown_tears_down_a_kicked_free_transfer(
+    snapshot_transfer: SnapshotTransfer, monkeypatch: pytest.MonkeyPatch, role: str, torn_down: bool
+) -> None:
+    # Given a free transfer's post-commit kick in a process with this role.
+    item, events, _store, agent_dir = snapshot_transfer
+    monkeypatch.setattr(get_settings(), "PROCESS_ROLE", role)
+    removals: list[AgentRecord] = []
+
+    async def removed(agent: AgentRecord) -> bool:
+        removals.append(agent)
+        return True
+
+    async def claimable(_agent_id: object, _request_id: object) -> bool:
+        events.append("claimable")
+        return True
+
+    monkeypatch.setattr(service.agent_manager, "remove_container", removed)
+    monkeypatch.setattr(service.cleanup, "claimable", claimable)
+    # When the kick runs.
+    assert await service.reconcile_transfer_cleanup([item]) is True
+    # Then a process that cannot attest the connector owner's shutdown touches nothing: no workspace lock, no
+    # database read, no Docker removal, and no attempt or deferral recorded.
+    assert [agent.id for agent in removals] == ([item.agent_id] if torn_down else [])
+    assert events == (["claimable", "scrub", "delete snapshots", "detach", "complete"] if torn_down else [])
+    assert (agent_dir.parent / "_setup_locks").exists() == torn_down
+
+
+async def test_a_kick_runs_exactly_the_intents_it_was_given_and_never_reads_the_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a queue holding another intent, and a kick for one that its transaction produced.
+    kicked = TransferCleanupRecord(uuid4(), uuid4(), TransferChoice.PAID)
+    reads = queued(monkeypatch, TransferCleanupRecord(uuid4(), uuid4(), TransferChoice.PAID))
+    visited: list[TransferCleanupRecord] = []
+
+    async def complete(item: TransferCleanupRecord) -> str | None:
+        visited.append(item)
+        return None
+
+    monkeypatch.setattr(service, "complete_cleanup", complete)
+    # When the kick runs.
+    assert await service.reconcile_transfer_cleanup([kicked]) is True
+    # Then only its own intent was attempted.
+    assert visited == [kicked]
+    assert reads == []
+
+
+async def test_concurrent_kick_and_queue_passes_over_one_intent_tear_it_down_once_and_spend_no_attempt(
+    snapshot_transfer: SnapshotTransfer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a kick and two queue passes (the heartbeat child and the connector loop) over one free intent, whose
+    # winner holds the real workspace lock while its Docker work is in flight.
+    item, events, _store, _agent_dir = snapshot_transfer
+    entered = anyio.Event()
+    release = anyio.Event()
+    both_lost = anyio.Event()
+    removals: list[AgentRecord] = []
+
+    async def gated_removal(agent: AgentRecord) -> bool:
+        removals.append(agent)
+        entered.set()
+        await release.wait()
+        return True
+
+    async def defer(_agent_id: object, _request_id: object) -> None:
+        events.append("defer")
+        if events.count("defer") == 2:
+            both_lost.set()
+
+    async def release_once_both_losers_deferred() -> None:
+        with anyio.fail_after(5):
+            await entered.wait()
+            await both_lost.wait()
+        release.set()
+
+    monkeypatch.setattr(service.agent_manager, "remove_container", gated_removal)
+    monkeypatch.setattr(service.cleanup, "defer", defer)
+    # When the three passes run at once.
+    async with anyio.create_task_group() as group:
+        group.start_soon(service.reconcile_transfer_cleanup, [item])
+        group.start_soon(service.reconcile_transfer_cleanup)
+        group.start_soon(service.reconcile_transfer_cleanup)
+        group.start_soon(release_once_both_losers_deferred)
+    # Then exactly one of them tore the transfer down and completed it, and the others waited without a retry.
+    assert [agent.id for agent in removals] == [item.agent_id]
+    assert events.count("defer") == 2
+    assert events.count("complete") == 1
+    assert not [event for event in events if isinstance(event, tuple)]

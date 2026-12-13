@@ -65,33 +65,9 @@ async def _sync_locked_platform_members(tenant_id: uuid.UUID) -> int:
 
     async with connection_ctx() as db:
         await lock_agent(db, okr_agent.id, tenant_id)
-    existing_member_ids = await agent_relationship_dao.list_member_ids_for_agent(okr_agent.id)
-    members = await org_member_dao.list_active_with_user_for_tenant(tenant_id)
-    added = 0
-    for member in members:
-        if member.id in existing_member_ids:
-            continue
-        if member.user_id is None:
-            continue
-        user = await user_dao.get_with_identity(member.user_id, fresh=True)
-        if (
-            user is None
-            or not user.is_active
-            or user.tenant_id != tenant_id
-            or (user.identity is not None and not user.identity.is_active)
-        ):
-            continue
-        _ = await agent_relationship_dao.create(
-            obj_in={
-                "agent_id": okr_agent.id,
-                "member_id": member.id,
-                "relation": "okr_coordinator",
-                "description": "",
-            }
-        )
-        existing_member_ids.add(member.id)
-        added += 1
-
+    added = await agent_relationship_dao.insert_missing_linked_members(
+        agent_id=okr_agent.id, tenant_id=tenant_id, relation="okr_coordinator", description=""
+    )
     if added:
         logger.info(f"[OKR Hook] Backfilled {added} platform member(s) to OKR Agent {okr_agent.id}")
 

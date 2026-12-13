@@ -81,7 +81,7 @@ async def test_final_approval_retains_history_and_seals_or_migrates_agents(
         {"agent": agent_id},
     )
 
-    async def no_runtime() -> None:
+    async def no_runtime(_intents: object = None) -> None:
         return None
 
     monkeypatch.setattr(company_transfer_fence.agent_manager, "_agent_dir", lambda _id: tmp_path / str(_id))
