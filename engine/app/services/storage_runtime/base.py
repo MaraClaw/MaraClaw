@@ -7,7 +7,7 @@ import os
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, override
 
 import anyio
 from fastapi import HTTPException, status
@@ -161,6 +161,48 @@ class StorageReadChangedError(OSError):
     def __init__(self, key: str):
         self.key: str = key
         super().__init__(f"Storage file changed while reading: {key}")
+
+
+class StorageReadStream:
+    """An open read of one version of a stored object, owned by whoever opened it.
+
+    ``read(size)`` returns the next chunk of at most ``size`` bytes and ``b""`` only after every byte the version
+    announced was delivered. A replaced object, or a body that ends before its length, raises
+    ``StorageReadChangedError`` and never yields bytes of another version. ``aclose()`` releases the provider read;
+    call it exactly once per stream, on completion, failure and cancellation alike.
+    """
+
+    async def read(self, size: int) -> bytes:
+        raise NotImplementedError
+
+    async def aclose(self) -> None:
+        raise NotImplementedError
+
+
+class _RangedReadStream(StorageReadStream):
+    """The default stream: a ranged read per chunk, each sent only while the key still carries the opened version."""
+
+    def __init__(self, storage: StorageBackend, key: str, version: StorageVersion) -> None:
+        self._storage: StorageBackend = storage
+        self._key: str = key
+        self._version: StorageVersion = version
+        self._position: int = 0
+
+    @override
+    async def read(self, size: int) -> bytes:
+        remaining = self._version.size - self._position
+        if remaining == 0:
+            return b""
+        wanted = min(size, remaining)
+        chunk = await self._storage.read_bytes_bounded(self._key, wanted, offset=self._position)
+        if len(chunk) != wanted or (await self._storage.get_version(self._key)).token != self._version.token:
+            raise StorageReadChangedError(self._key)
+        self._position += wanted
+        return chunk
+
+    @override
+    async def aclose(self) -> None:
+        return None
 
 
 class StorageLinkRefusedError(HTTPException):
@@ -418,6 +460,21 @@ class StorageBackend:
                 ok=True, current_version=await self.get_version(copy.destination_key)
             )
         return results
+
+    async def open_read_stream(self, key: str, version: StorageVersion) -> StorageReadStream:
+        """Open the whole object ``version`` describes as a chunked read the caller owns and closes.
+
+        The version is checked first: a key that is missing (or a directory) raises ``FileNotFoundError``, and one that
+        no longer carries ``version`` raises ``StorageReadChangedError``, both before any byte is read. The default
+        reads each chunk as a ranged read followed by a version lookup that must still match; a native backend pins one
+        provider read to the version instead.
+        """
+        current = await self.get_version(key)
+        if not current.exists or current.is_dir:
+            raise FileNotFoundError(key)
+        if current.token != version.token:
+            raise StorageReadChangedError(key)
+        return _RangedReadStream(self, key, version)
 
     async def open_local_file(self, key: str) -> tuple[BinaryIO, os.stat_result] | None:
         """The key's regular file as an open read stream with the `fstat` of the same descriptor, or None.

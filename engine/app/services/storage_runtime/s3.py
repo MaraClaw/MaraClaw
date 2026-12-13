@@ -20,6 +20,7 @@ from app.services.storage_runtime.base import (
     StorageEntry,
     StoragePage,
     StorageReadLimitExceededError,
+    StorageReadStream,
     StorageSnapshot,
     StorageVersion,
     checked_page_limit,
@@ -43,7 +44,12 @@ from app.services.storage_runtime.s3_connection import (
     response_version_id,
 )
 from app.services.storage_runtime.s3_create import S3CreateBackend
-from app.services.storage_runtime.s3_read import materialize_object, read_object, read_object_snapshot
+from app.services.storage_runtime.s3_read import (
+    materialize_object,
+    open_pinned_stream,
+    read_object,
+    read_object_snapshot,
+)
 from app.services.storage_runtime.s3_types import client_error_response, mapping_items
 from app.services.storage_runtime.utils import normalize_storage_key
 
@@ -230,6 +236,20 @@ class S3StorageBackend(S3CreateBackend):
         get_object = partial(client.get_object, Bucket=self.bucket, Key=self._object_key(key))
         return await self.lane.run(
             partial(read_object_snapshot, get_object, normalize_storage_key(key), max_bytes), abandon_on_cancel=True
+        )
+
+    @override
+    async def open_read_stream(self, key: str, version: StorageVersion) -> StorageReadStream:
+        client = self._read_client_or_raise()
+        arguments: S3GetArguments = {
+            "Bucket": self.bucket,
+            "Key": self._object_key(key),
+            "IfMatch": quoted_etag(version.etag),
+        }
+        if version.version_id:
+            arguments["VersionId"] = version.version_id
+        return await open_pinned_stream(
+            self.lane, partial(client.get_object, **arguments), normalize_storage_key(key), version
         )
 
     @override

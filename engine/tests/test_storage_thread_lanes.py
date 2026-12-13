@@ -1,14 +1,18 @@
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from threading import Event, Lock, Semaphore
+from typing import Unpack
 
 import pytest
+from botocore.response import StreamingBody
 
 from app.core.thread_lanes import ThreadLane
 from app.core.thread_slots import SlotsBusyError
+from app.services.storage_runtime.base import StorageReadStream
 from app.services.storage_runtime.s3 import S3StorageBackend
-from s3_wire_server import S3Server
+from app.services.storage_runtime.s3_connection import S3Client, S3GetArguments
+from s3_wire_server import Gate, S3Server
 from thread_lane_fixtures import forbid_shared_threads
 
 
@@ -22,9 +26,13 @@ def server() -> Iterator[S3Server]:
         wire.stop()
 
 
-def backend_for(server: S3Server) -> S3StorageBackend:
+def backend_for(server: S3Server, lane_size: int = 32) -> S3StorageBackend:
     return S3StorageBackend(
-        bucket="bucket", endpoint_url=server.endpoint, access_key_id="key", secret_access_key="secret"
+        bucket="bucket",
+        endpoint_url=server.endpoint,
+        access_key_id="key",
+        secret_access_key="secret",
+        thread_lane_size=lane_size,
     )
 
 
@@ -154,6 +162,10 @@ async def test_every_s3_operation_runs_on_the_lane_and_none_on_shared_threads(
         assert [entry.name async for entry in backend.walk("dir")] == ["a.txt", "b.txt", "c.bin"]
         assert [entry.name async for entry in backend.list_files_flat("dir")] == ["a.txt", "b.txt", "c.bin"]
         assert await backend.presign_download_url("dir/a.txt", "a.txt") is not None
+        stream = await backend.open_read_stream("dir/b.txt", await backend.get_version("dir/b.txt"))
+        assert await stream.read(10) == b"beta"
+        assert await stream.read(10) == b""
+        await stream.aclose()
         materialized = await backend.materialize("dir/c.bin")
         try:
             assert materialized.path.read_bytes() == b"from a file"
@@ -162,3 +174,112 @@ async def test_every_s3_operation_runs_on_the_lane_and_none_on_shared_threads(
         await backend.delete("dir/a.txt")
         await backend.delete_tree("dir")
     assert server.state.objects == {}
+
+
+MIB = 1024 * 1024
+STREAMED = bytes(range(256)) * (2 * MIB // 256)
+KEY = "dir/big.bin"
+
+
+class SpyBody:
+    """A provider body that notes when it is closed, and whether a read was still running at that moment."""
+
+    def __init__(self, body: StreamingBody) -> None:
+        self._body = body
+        self.closed = Event()
+        self.closed_mid_read = False
+        self.entered = Semaphore(0)
+        self._reading = False
+
+    def read(self, amt: int | None = None) -> bytes:
+        self._reading = True
+        self.entered.release()
+        try:
+            chunk = self._body.read(amt)
+            assert isinstance(chunk, bytes)
+            return chunk
+        finally:
+            self._reading = False
+
+    def close(self) -> None:
+        self.closed_mid_read = self.closed_mid_read or self._reading
+        self._body.close()
+        self.closed.set()
+
+
+class SpyClient:
+    """Stands in for the read client and wraps the body of every GET it makes."""
+
+    def __init__(self, client: S3Client) -> None:
+        self._client = client
+        self.bodies: list[SpyBody] = []
+
+    def get_object(self, **request: Unpack[S3GetArguments]) -> Mapping[str, object]:
+        response = self._client.get_object(**request)
+        provider_body = response["Body"]
+        assert isinstance(provider_body, StreamingBody)
+        body = SpyBody(provider_body)
+        self.bodies.append(body)
+        return {**response, "Body": body}
+
+
+async def open_stream(
+    server: S3Server, monkeypatch: pytest.MonkeyPatch
+) -> tuple[S3StorageBackend, StorageReadStream, SpyClient]:
+    """A lane of one thread, and the open stream of the 2 MiB object stored under `KEY` through a spying client."""
+    server.state.objects[KEY] = STREAMED
+    backend = backend_for(server, lane_size=1)
+    spy = SpyClient(backend._read_client_or_raise())
+    monkeypatch.setattr(backend, "_read_client_or_raise", lambda: spy)
+    return backend, await backend.open_read_stream(KEY, await backend.get_version(KEY)), spy
+
+
+async def test_a_slow_receiver_holds_no_lane_slot_between_chunks(server: S3Server, monkeypatch: pytest.MonkeyPatch):
+    backend, stream, _ = await open_stream(server, monkeypatch)
+
+    assert await stream.read(MIB) == STREAMED[:MIB]
+    assert await asyncio.wait_for(backend.lane.run(lambda: 7), 10) == 7  # the receiver is slow: nothing is read ahead
+    assert await stream.read(MIB) == STREAMED[MIB:]
+    assert await stream.read(MIB) == b""
+    await stream.aclose()
+    assert server.state.count("GET", KEY) == 1
+    assert server.state.ranges(KEY) == []
+
+
+async def test_a_disconnect_between_chunks_closes_the_provider_body_and_frees_the_slot(
+    server: S3Server, monkeypatch: pytest.MonkeyPatch
+):
+    backend, stream, spy = await open_stream(server, monkeypatch)
+    _ = await stream.read(MIB)
+
+    await stream.aclose()
+    await stream.aclose()
+
+    assert spy.bodies[0].closed.is_set()
+    assert await asyncio.wait_for(backend.lane.run(lambda: 7), 10) == 7
+
+
+async def test_a_disconnect_during_a_read_leaves_the_close_to_the_worker_still_reading(
+    server: S3Server, monkeypatch: pytest.MonkeyPatch
+):
+    gate = server.state.read_gates[KEY] = Gate(after_bytes=MIB)
+    backend, stream, spy = await open_stream(server, monkeypatch)
+    body = spy.bodies[0]
+    assert await stream.read(MIB) == STREAMED[:MIB]
+    pending = asyncio.create_task(stream.read(MIB))
+    await asyncio.to_thread(body.entered.acquire, True, 10)
+    await asyncio.to_thread(body.entered.acquire, True, 10)
+
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    await stream.aclose()
+    follower = asyncio.create_task(backend.lane.run(lambda: 7))
+    await asyncio.sleep(0)
+
+    assert not body.closed.is_set(), "the body is never closed under a worker that is reading it"
+    assert not follower.done(), "the abandoned read still holds the only slot"
+    gate.release.set()
+    assert await asyncio.wait_for(follower, 10) == 7
+    assert body.closed.is_set()
+    assert not body.closed_mid_read

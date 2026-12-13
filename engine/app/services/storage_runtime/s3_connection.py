@@ -29,6 +29,8 @@ class S3ObjectArguments(TypedDict):
 
 class S3GetArguments(S3ObjectArguments):
     Range: NotRequired[str]
+    IfMatch: NotRequired[str]
+    VersionId: NotRequired[str]
 
 
 class S3ListArguments(TypedDict):

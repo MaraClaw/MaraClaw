@@ -25,10 +25,10 @@ from app.services.file_share_tokens import FileShareStoreUnavailableError, issue
 from app.services.platform_service import PublicBaseUrlNotConfiguredError, platform_service
 from app.services.storage import guess_content_type
 from app.services.storage_runtime.agent_files import agent_storage_key
-from app.services.storage_runtime.base import MaterializedFile
+from app.services.storage_runtime.base import StorageReadChangedError
 from app.services.storage_runtime.channel_files import GuestStamp, open_guest_file, stat_guest_file
 from app.services.storage_runtime.disposition import content_disposition
-from app.services.storage_runtime.file_stream import stream_chunks
+from app.services.storage_runtime.file_stream import storage_response, stream_chunks
 from app.services.workspace_mirror import (
     MirrorBusyError,
     MirrorConflictError,
@@ -136,15 +136,6 @@ def _open_local(root: Path, rel: str) -> tuple[BinaryIO, int]:
         raise
 
 
-def _open_materialized(materialized: MaterializedFile) -> tuple[BinaryIO, int]:
-    """Open the copy and release an owned one at once: the open handle keeps its bytes readable until it closes."""
-    try:
-        stream = materialized.path.open("rb")
-    finally:
-        materialized.close()
-    return stream, os.fstat(stream.fileno()).st_size
-
-
 def _download_headers(filename: str) -> dict[str, str]:
     return {
         "Content-Disposition": content_disposition(filename, "attachment"),
@@ -198,10 +189,6 @@ async def open_share(token: str, filename: str, *, head: bool) -> Response:
     if url is not None and url.startswith(("http://", "https://")):
         return Response(status_code=302, headers={**headers, "Location": url})
     try:
-        materialized = await store.materialize(key)
-    except FileNotFoundError as exc:
-        raise _gone() from exc
-    if materialized is None:
-        raise _gone()
-    stream, size = await asyncio.to_thread(_open_materialized, materialized)
-    return _file_response(stream, size, headers, head=head)
+        return await storage_response(store, key, version, media_type=headers["Content-Type"], headers=headers)
+    except FileNotFoundError, StorageReadChangedError:
+        raise _gone() from None

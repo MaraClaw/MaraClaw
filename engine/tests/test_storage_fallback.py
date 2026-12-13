@@ -13,6 +13,8 @@ from app.services.storage_runtime.base import (
     StorageConditionalRaceError,
     StorageEntry,
     StorageReadLimitExceededError,
+    StorageReadStream,
+    StorageVersion,
     WriteCondition,
     walk_order,
 )
@@ -828,3 +830,35 @@ async def test_fallback_batch_copy_takes_legacy_only_sources_without_promoting_t
     assert (results["s/new"].ok, results["s/old"].ok) == (True, True)
     assert (await primary.read_bytes("t/new"), await primary.read_bytes("t/old")) == (b"in primary", b"in legacy")
     assert not await primary.exists("s/old")
+
+
+class StreamingBackend(MemoryStorageBackend):
+    """A memory backend that reports versions and notes which keys it was asked to open a read stream for."""
+
+    def __init__(self, files: dict[str, bytes]):
+        super().__init__(files)
+        self.opened: list[str] = []
+
+    @override
+    async def get_version(self, key: str) -> StorageVersion:
+        size = len(self.files.get(key, b""))
+        return StorageVersion(key=key, exists=key in self.files, is_dir=False, size=size, etag=f"e{size}")
+
+    @override
+    async def open_read_stream(self, key: str, version: StorageVersion) -> StorageReadStream:
+        self.opened.append(key)
+        return await super().open_read_stream(key, version)
+
+
+async def test_fallback_opens_the_read_stream_on_the_side_that_holds_the_key():
+    primary = StreamingBackend({"agent/held.bin": b"primary"})
+    fallback = StreamingBackend({"agent/held.bin": b"legacy!", "agent/legacy.bin": b"legacy"})
+    storage = FallbackStorageBackend(primary=primary, fallback=fallback, promote=False)
+
+    held = await storage.open_read_stream("agent/held.bin", await storage.get_version("agent/held.bin"))
+    legacy = await storage.open_read_stream("agent/legacy.bin", await storage.get_version("agent/legacy.bin"))
+
+    assert (await held.read(100), await legacy.read(100)) == (b"primary", b"legacy")
+    assert (primary.opened, fallback.opened) == (["agent/held.bin"], ["agent/legacy.bin"])
+    await held.aclose()
+    await legacy.aclose()

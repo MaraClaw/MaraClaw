@@ -57,10 +57,15 @@ def s3_backend(server: S3Server) -> S3StorageBackend:
     )
 
 
-def fetch(server: S3Server, key: str, byte_range: str | None = None) -> tuple[int, http.client.HTTPMessage, bytes]:
+def fetch(
+    server: S3Server, key: str, byte_range: str | None = None, if_match: str | None = None
+) -> tuple[int, http.client.HTTPMessage, bytes]:
+    request_headers = {} if byte_range is None else {"Range": byte_range}
+    if if_match is not None:
+        request_headers["If-Match"] = if_match
     connection = http.client.HTTPConnection(urlsplit(server.endpoint).netloc, timeout=10)
     try:
-        connection.request("GET", f"/bucket/{key}", headers={} if byte_range is None else {"Range": byte_range})
+        connection.request("GET", f"/bucket/{key}", headers=request_headers)
         response = connection.getresponse()
         return response.status, response.headers, response.read()
     finally:
@@ -297,3 +302,26 @@ async def test_search_files_finds_a_match_in_the_last_window_of_a_file_larger_th
     assert wire.state.ranges(key) == local.ranges
     assert wire.state.count("GET", key) == len(local.ranges)
     assert len(local.ranges) > 1
+
+
+@pytest.mark.parametrize(
+    ("if_match", "status"),
+    [(f'"{hashlib.md5(OBJECT, usedforsecurity=False).hexdigest()}"', 200), ("*", 200), ('"another"', 412)],
+)
+def test_a_get_is_refused_with_412_unless_if_match_names_the_etag(wire: S3Server, if_match: str, status: int):
+    wire.state.objects["k"] = OBJECT
+
+    answered, _, body = fetch(wire, "k", if_match=if_match)
+
+    assert answered == status
+    assert (b"<Code>PreconditionFailed</Code>" in body) == (status == 412)
+
+
+def test_a_short_body_announces_the_full_length_and_sends_fewer_bytes(wire: S3Server):
+    wire.state.objects["k"] = OBJECT
+    wire.state.short_bodies["k"] = 4
+
+    with pytest.raises(http.client.IncompleteRead) as cut:
+        _ = fetch(wire, "k")
+
+    assert cut.value.partial == OBJECT[:4]

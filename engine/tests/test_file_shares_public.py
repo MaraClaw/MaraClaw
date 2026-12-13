@@ -1,5 +1,6 @@
 """GET and HEAD /f/{token}/{filename}: live-token checks, contained local streaming, durable-store redirect and stream."""
 
+import asyncio
 import io
 import os
 import uuid
@@ -12,12 +13,19 @@ from urllib.parse import quote
 import pytest
 from httpx import ASGITransport, AsyncClient, Response
 from redis.exceptions import RedisError
+from starlette.types import Message
 
 from app.services import file_share_links as links, file_share_tokens as shares
 from app.services.storage_runtime import file_stream
-from app.services.storage_runtime.base import MaterializedFile, StorageVersion
+from app.services.storage_runtime.base import MaterializedFile, StorageReadChangedError, StorageVersion
+from app.services.storage_runtime.s3 import S3StorageBackend
+from materialize_fixtures import temp_files, temp_root
+from s3_wire_server import Gate, S3Server
+
+__all__ = ["temp_root"]
 
 TTL_SECONDS = 900
+MIB = 1024 * 1024
 GONE = {"detail": "Not found"}
 PAYLOAD = bytes(range(256)) * 10_240  # 2.5 MiB: more than one streamed chunk
 PRESENT = StorageVersion(key="object", exists=True, is_dir=False, size=len(PAYLOAD))
@@ -40,23 +48,38 @@ class ShareRedis:
         return self.values.get(key)
 
 
+class FakeStream:
+    """An open read of `PAYLOAD`, served in chunks of at most the size asked for."""
+
+    def __init__(self) -> None:
+        self.position = 0
+        self.closed = False
+
+    async def read(self, size: int) -> bytes:
+        chunk = PAYLOAD[self.position : self.position + size]
+        self.position += len(chunk)
+        return chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
 class FakeStore:
-    """The slice of a durable store the download route uses: a scripted version, presign and materialize."""
+    """The slice of a durable store the download route uses: a scripted version, presign and read stream."""
 
     def __init__(
         self,
         presigned: str | None = None,
-        materialized: MaterializedFile | None = None,
         error: Exception | None = None,
         version: StorageVersion = PRESENT,
     ) -> None:
         self.presigned = presigned
-        self.materialized = materialized
         self.error = error
         self.version = version
         self.version_calls: list[str] = []
         self.presign_calls: list[tuple[str, str | None, bool, int | None]] = []
-        self.materialize_calls: list[str] = []
+        self.stream_calls: list[str] = []
+        self.streams: list[FakeStream] = []
 
     async def get_version(self, key: str) -> StorageVersion:
         self.version_calls.append(key)
@@ -68,11 +91,15 @@ class FakeStore:
         self.presign_calls.append((key, filename, inline, expires_in_seconds))
         return self.presigned
 
-    async def materialize(self, key: str) -> MaterializedFile | None:
-        self.materialize_calls.append(key)
+    async def open_read_stream(self, key: str, version: StorageVersion) -> FakeStream:
+        self.stream_calls.append(key)
         if self.error is not None:
             raise self.error
-        return self.materialized
+        self.streams.append(FakeStream())
+        return self.streams[-1]
+
+    async def materialize(self, key: str) -> MaterializedFile | None:
+        raise AssertionError("a share relay never copies the object into scratch")
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,17 +337,15 @@ async def test_head_is_answered_from_the_stored_size_without_a_redirect(
     assert_download_headers(response, disposition=REPORT_DISPOSITION, content_type="application/pdf")
     assert store.version_calls == [f"{env.agent_id}/workspace/Q3 report.pdf"]
     assert store.presign_calls == []
-    assert store.materialize_calls == []
+    assert store.stream_calls == []
 
 
 @pytest.mark.parametrize("presigned", ["/minio/bucket/key?sig=1", None])
-@pytest.mark.parametrize("owned", [True, False])
-async def test_object_without_an_absolute_presigned_url_is_streamed_from_the_store(
-    env: Env, monkeypatch: pytest.MonkeyPatch, presigned: str | None, owned: bool
+async def test_object_without_an_absolute_presigned_url_is_relayed_from_one_open_stream(
+    env: Env, monkeypatch: pytest.MonkeyPatch, presigned: str | None
 ) -> None:
-    copy = env.scratch / "copy.bin"
-    _ = copy.write_bytes(PAYLOAD)
-    monkeypatch.setattr(links, "durable_store", lambda: FakeStore(presigned, MaterializedFile(copy, owned=owned)))
+    store = FakeStore(presigned)
+    monkeypatch.setattr(links, "durable_store", lambda: store)
     token = await share(env, "workspace/Q3 report.pdf")
 
     response = await fetch(token, "Q3 report.pdf")
@@ -329,13 +354,14 @@ async def test_object_without_an_absolute_presigned_url_is_streamed_from_the_sto
     assert response.content == PAYLOAD
     assert response.headers["content-length"] == str(len(PAYLOAD))
     assert_download_headers(response, disposition=REPORT_DISPOSITION, content_type="application/pdf")
-    assert copy.exists() is not owned, "only a temporary copy made for this request is removed"
+    assert store.stream_calls == [f"{env.agent_id}/workspace/Q3 report.pdf"]
+    assert [stream.closed for stream in store.streams] == [True]
 
 
 @pytest.mark.parametrize(
     "store",
-    [FakeStore("/rel", error=FileNotFoundError()), FakeStore("/rel", materialized=None)],
-    ids=["missing-object", "cannot-materialize"],
+    [FakeStore("/rel", error=FileNotFoundError()), FakeStore("/rel", error=StorageReadChangedError("object"))],
+    ids=["missing-object", "replaced-at-open"],
 )
 async def test_object_the_store_cannot_provide_is_gone(
     env: Env, monkeypatch: pytest.MonkeyPatch, store: FakeStore
@@ -352,3 +378,85 @@ async def test_token_store_outage_is_unavailable_not_gone(env: Env, monkeypatch:
 
     assert response.status_code == 503
     assert response.json() == {"detail": "File sharing is temporarily unavailable"}
+
+
+@dataclass
+class Relay:
+    """One GET of a share driven straight through the app, so each body frame is seen as it leaves."""
+
+    frames: list[bytes]
+    first_frame: asyncio.Event
+    finished: asyncio.Task[None]
+
+
+async def relay(token: str, name: str) -> Relay:
+    from app.main import app
+
+    seen = Relay([], asyncio.Event(), asyncio.create_task(asyncio.sleep(0)))
+    raw_path = f"/f/{token}/{quote(name, safe='')}"
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": f"/f/{token}/{name}",
+        "raw_path": raw_path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"test")],
+        "client": ("127.0.0.1", 50000),
+        "server": ("test", 80),
+    }
+    requested = False
+
+    async def receive() -> Message:
+        nonlocal requested
+        if not requested:
+            requested = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body" and isinstance(body := message["body"], bytes) and body:
+            seen.frames.append(body)
+            seen.first_frame.set()
+
+    seen.finished = asyncio.create_task(app(scope, receive, send))
+    return seen
+
+
+async def test_relative_url_share_sends_its_first_frame_before_the_provider_finishes_and_copies_nothing(
+    env: Env, monkeypatch: pytest.MonkeyPatch, temp_root: Path
+) -> None:
+    key = f"{env.agent_id}/workspace/Q3 report.pdf"
+    server = S3Server()
+    server.start()
+    try:
+        server.state.objects[key] = PAYLOAD
+        gate = server.state.read_gates[key] = Gate(after_bytes=MIB)
+        backend = S3StorageBackend(
+            bucket="bucket", endpoint_url=server.endpoint, access_key_id="key", secret_access_key="secret"
+        )
+
+        async def forbidden(self: S3StorageBackend, key: str) -> MaterializedFile:
+            raise AssertionError("a share relay never copies the object into scratch")
+
+        monkeypatch.setattr(S3StorageBackend, "materialize", forbidden)
+        monkeypatch.setattr(links, "durable_store", lambda: backend)
+        token = await share(env, "workspace/Q3 report.pdf")
+
+        sent = await relay(token, "Q3 report.pdf")
+        await asyncio.wait_for(sent.first_frame.wait(), 10)
+
+        assert not sent.finished.done(), "the first frame left while the provider still holds the rest of the object"
+        assert sent.frames[0] == PAYLOAD[: len(sent.frames[0])]
+        assert temp_files(temp_root) == []
+        gate.release.set()
+        await asyncio.wait_for(sent.finished, 10)
+        assert b"".join(sent.frames) == PAYLOAD
+        assert server.state.count("GET", key) == 1
+        assert server.state.ranges(key) == []
+    finally:
+        server.stop()

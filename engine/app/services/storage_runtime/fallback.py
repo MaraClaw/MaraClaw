@@ -17,6 +17,7 @@ from app.services.storage_runtime.base import (
     StorageEntry,
     StoragePage,
     StorageReadLimitExceededError,
+    StorageReadStream,
     StorageSnapshot,
     StorageVersion,
     WriteCondition,
@@ -301,6 +302,12 @@ class FallbackStorageBackend(StorageBackend):
         if await self._primary_serves(key):
             return await self.primary.open_local_file(key)
         return await self.fallback.open_local_file(key)
+
+    @override
+    async def open_read_stream(self, key: str, version: StorageVersion) -> StorageReadStream:
+        if await self._primary_serves(key):
+            return await self.primary.open_read_stream(key, version)
+        return await self.fallback.open_read_stream(key, version)
 
     @override
     async def materialize(self, key: str) -> MaterializedFile | None:
