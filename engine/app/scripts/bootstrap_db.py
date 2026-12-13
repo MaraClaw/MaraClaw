@@ -19,6 +19,7 @@ import anyio
 import psycopg
 
 from app.core.json_types import uuid_from_row
+from app.core.logging import logger
 from app.dao.trigger_dao import agent_trigger_dao
 from app.db.connection import DbConnection
 from app.db.errors import DbError
@@ -216,7 +217,7 @@ async def _apply_sql_script(path: Path) -> None:
         except (DbError, psycopg.Error) as exc:
             if attempt == _MAX_ATTEMPTS or not _is_retryable(exc):
                 raise
-            print(f"[bootstrap] Attempt {attempt}/{_MAX_ATTEMPTS} rolled back ({exc}); retrying", flush=True)
+            logger.warning(f"[bootstrap] Attempt {attempt}/{_MAX_ATTEMPTS} rolled back ({exc}); retrying")
             await anyio.sleep(_RETRY_DELAY_SECONDS * attempt)
         else:
             return
@@ -225,9 +226,9 @@ async def _apply_sql_script(path: Path) -> None:
 async def main() -> None:
     try:
         _ = await init_pool()
-        print(f"[bootstrap] Applying baseline schema from {SCHEMA_BASELINE}", flush=True)
+        logger.info(f"[bootstrap] Applying baseline schema from {SCHEMA_BASELINE}")
         await _apply_sql_script(SCHEMA_BASELINE)
-        print("[bootstrap] Done", flush=True)
+        logger.info("[bootstrap] Done")
     finally:
         await close_pool()
 
