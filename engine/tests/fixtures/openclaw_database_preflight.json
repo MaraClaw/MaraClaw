@@ -1,5 +1,5 @@
 {
-  "_source": "RT/lab/results/B2-DB (matrix, failures, sidecars and mounts pf.jsonl): stdout and exit code of `openclaw database preflight` and `preflight-agent` as 2026.12.1 (6a27c35) and 2026.11.13 (4325eea) printed them, Lab-5, 2026-12-03. Case names follow the lab's tags; the target is 2026.12.1 unless a name says 1113.",
+  "_source": "RT/lab/results/B2-DB (matrix, failures, sidecars and mounts pf.jsonl): stdout and exit code of `openclaw database preflight` and `preflight-agent` as 2026.12.1 (6a27c35) and 2026.11.13 (4325eea) printed them, Lab-5, 2026-12-03. Case names follow the lab's tags; the target is 2026.12.1 unless a name says 1113. `older-1205-state-on-1206` and `newer-1206-state-on-1205` are RT/lab/l2/results/s1/C/capture/01-preflight.stdout and RT/lab/l2/results/s4/preflight-A-on-migrated/capture/01-preflight.stdout (one stdout per script, split at its `@@exit` markers) as 2026.12.6 (d2bdde9) and 2026.12.5 (7dea2a3) printed them, Lab-2, 2026-12-09: the 2026.12.6 image on a state directory 2026.12.5 created, and the 2026.12.5 image on that directory after 2026.12.6 migrated it; the target of these two is the image that printed it.",
   "exact": {
     "state": {
       "exit": 0,
@@ -20,6 +20,16 @@
       "stdout": "{\n  \"schema\": \"openclaw.agent-schema-preflight.v1\",\n  \"databasePath\": \"/pf/openclaw-agent.sqlite\",\n  \"agentId\": \"main\",\n  \"targetVersion\": 43,\n  \"requiresWrite\": false,\n  \"issues\": [],\n  \"foundVersion\": 42,\n  \"status\": \"incompatible\",\n  \"reason\": \"OpenClaw agent database /pf/openclaw-agent.sqlite uses schema version 42; run openclaw doctor --fix before compacting it.\"\n}\n"
     }
   },
+  "older-1205-state-on-1206": {
+    "state": {
+      "exit": 0,
+      "stdout": "{\n  \"schema\": \"openclaw.state-schema-preflight.v1\",\n  \"databasePath\": \"/pf/openclaw.sqlite\",\n  \"targetVersion\": 42,\n  \"foundVersion\": 41,\n  \"ownership\": null,\n  \"issues\": [],\n  \"status\": \"migration-required\",\n  \"requiresWrite\": true\n}\n"
+    },
+    "agent": {
+      "exit": 1,
+      "stdout": "{\n  \"schema\": \"openclaw.agent-schema-preflight.v1\",\n  \"databasePath\": \"/pf/openclaw-agent.sqlite\",\n  \"agentId\": \"main\",\n  \"targetVersion\": 45,\n  \"requiresWrite\": false,\n  \"issues\": [],\n  \"foundVersion\": 43,\n  \"status\": \"incompatible\",\n  \"reason\": \"OpenClaw agent database /pf/openclaw-agent.sqlite uses schema version 43; run openclaw doctor --fix before compacting it.\"\n}\n"
+    }
+  },
   "newer-state-on-1113": {
     "state": {
       "exit": 1,
@@ -28,6 +38,16 @@
     "agent": {
       "exit": 1,
       "stdout": "{\n  \"schema\": \"openclaw.agent-schema-preflight.v1\",\n  \"databasePath\": \"/pf/openclaw-agent.sqlite\",\n  \"agentId\": \"main\",\n  \"targetVersion\": 42,\n  \"requiresWrite\": false,\n  \"issues\": [],\n  \"foundVersion\": 43,\n  \"status\": \"incompatible\",\n  \"reason\": \"This OpenClaw build cannot open your existing data.\\nOpenClaw agent database /pf/openclaw-agent.sqlite uses newer schema version 43; this build supports 42.\\nIt was written by OpenClaw 2026.12.1; it is newer than this Gateway (2026.11.13).\\nRefused by OpenClaw 2026.11.13 (4325eea) installed at /opt/openclaw/node_modules/openclaw.\\nUse the newer install that supports schema 43 or newer, or run openclaw update to update this Gateway service before restarting. To use an older build, restore your pre-update backup created with openclaw backup create.\\nSee https://docs.openclaw.ai/reference/database-schemas.\"\n}\n"
+    }
+  },
+  "newer-1206-state-on-1205": {
+    "state": {
+      "exit": 1,
+      "stdout": "{\n  \"schema\": \"openclaw.state-schema-preflight.v1\",\n  \"databasePath\": \"/pf/openclaw.sqlite\",\n  \"targetVersion\": 41,\n  \"foundVersion\": 42,\n  \"ownership\": null,\n  \"issues\": [],\n  \"status\": \"incompatible\",\n  \"requiresWrite\": false,\n  \"reason\": \"This OpenClaw build cannot open your existing data.\\nOpenClaw state database /pf/openclaw.sqlite uses newer schema version 42; this build supports 41.\\nIt was written by OpenClaw 2026.12.5; run openclaw doctor --fix to inspect this database.\\nRefused by OpenClaw 2026.12.5 (7dea2a3) installed at /opt/openclaw/node_modules/openclaw.\\nUse a build that supports schema 42 or newer with this state directory. To use an older build, restore your pre-update backup created with openclaw backup create.\\nSee https://docs.openclaw.ai/reference/database-schemas.\"\n}\n"
+    },
+    "agent": {
+      "exit": 0,
+      "stdout": "{\n  \"schema\": \"openclaw.agent-schema-preflight.v1\",\n  \"databasePath\": \"/pf/openclaw-agent.sqlite\",\n  \"agentId\": \"main\",\n  \"targetVersion\": 43,\n  \"requiresWrite\": false,\n  \"issues\": [],\n  \"foundVersion\": 45,\n  \"status\": \"exact\"\n}\n"
     }
   },
   "empty": {

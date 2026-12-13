@@ -14,7 +14,7 @@ from fastapi import FastAPI
 from nacl.signing import SigningKey
 from pydantic import TypeAdapter, ValidationError
 from tests.im_webhook_fixtures import AGENT_ID, channel_config
-from typing_extensions import TypeForm
+from typing_extensions import TypeForm  # noqa: UP035 - pydantic TypeAdapter and GetPydanticSchema are typed against typing_extensions.TypeForm
 
 from app.api import discord_bot, feishu, google_chat, messages, slack, teams, webhooks, wecom, whatsapp
 from app.core.security import get_current_user

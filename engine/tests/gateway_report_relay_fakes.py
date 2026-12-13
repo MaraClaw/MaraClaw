@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 import anyio
 import pytest
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.records.agent import AgentRecord
 from app.records.channel_config import ChannelConfigRecord
 from app.records.chat import ChatSessionRecord
@@ -39,7 +40,7 @@ class RelayStore:
             uuid4(),
             self.source.id,
             "request",
-            status="completed",
+            status=GatewayMessageStatus.COMPLETED,
             result="authoritative",
             sender_agent_id=self.destination.id,
             conversation_id=str(self.session.id),

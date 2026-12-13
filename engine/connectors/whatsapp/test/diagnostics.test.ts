@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { proto } from 'baileys';
 import { ParentAuth } from '../src/auth.js';
 import { diagnosticSchema, failure } from '../src/diagnostics.js';
+import { AUTH_LIST_PAGE_LIMIT } from '../src/protocol.js';
 import { Runtime } from '../src/runtime.js';
 import { ControlledTransport, ParentStore, settle, token } from './support.js';
 
@@ -42,6 +43,53 @@ test('closing a peer rejects the pending business RPC', async () => {
   const closed = store.frames.find(frame => frame['error_kind'] === 'closed');
   assert.ok(closed);
   assert.equal(closed['rpc_id'], store.businessFrames[0]?.id);
+});
+
+test('auth RPC diagnostics keep the message-secret category and fold unknown ones to other', async () => {
+  const store = new ParentStore();
+  store.automatic = false;
+  const pending = ['message-secret', 'canary-category'].map(category =>
+    assert.rejects(store.peer.request({ type: 'auth_get', category, ids: ['key'] })));
+  store.peer.close();
+  await Promise.all(pending);
+  const started = store.frames.filter(frame => frame['event'] === 'start').map(frame => frame['category']);
+  assert.deepEqual(started, ['message-secret', 'other']);
+  assert.doesNotMatch(JSON.stringify(store.frames.filter(frame => frame.type === 'diagnostic')), /canary-category/);
+});
+
+test('listing diagnostics carry the operation, safe category and a count but never ids or the cursor', async () => {
+  const store = new ParentStore();
+  const ids = Array.from({ length: AUTH_LIST_PAGE_LIMIT + 6 }, (_, index) => `canary-id-${String(index).padStart(3, '0')}`);
+  store.values.set('message-secret', Object.fromEntries(ids.map(id => [id, 1])));
+  const auth = new ParentAuth(store.peer, null, () => assert.fail('store failed'));
+  try {
+    const keys = auth.state.keys;
+    if (!keys.listIds) assert.fail('the parent-backed key store implements listIds');
+    const listed: string[] = [];
+    for await (const id of keys.listIds('message-secret')) listed.push(id);
+    assert.deepEqual(listed, ids);
+    const events = store.frames.filter(frame => frame.type === 'diagnostic').map(frame => {
+      const { id: _id, token: _token, ...payload } = frame;
+      return diagnosticSchema.parse(payload);
+    });
+    assert.deepEqual(events.map(event => [event.stage, event.event, event.operation, event.category, event.count]), [
+      ['auth_rpc', 'start', 'auth_list_ids', 'message-secret', AUTH_LIST_PAGE_LIMIT],
+      ['auth_rpc', 'committed', 'auth_list_ids', 'message-secret', AUTH_LIST_PAGE_LIMIT],
+      ['auth_rpc', 'start', 'auth_list_ids', 'message-secret', AUTH_LIST_PAGE_LIMIT],
+      ['auth_rpc', 'committed', 'auth_list_ids', 'message-secret', AUTH_LIST_PAGE_LIMIT],
+    ]);
+    assert.doesNotMatch(JSON.stringify(events), /canary-id/);
+  } finally { auth.close(); store.peer.close(); }
+});
+
+test('an auth_set naming every category still emits its diagnostic', async () => {
+  const store = new ParentStore();
+  store.automatic = false;
+  const names = diagnosticSchema.shape.category.unwrap().options;
+  const pending = assert.rejects(store.peer.request({ type: 'auth_set', batches: names.map(category => ({ category, values: {} })) }));
+  store.peer.close();
+  await pending;
+  assert.deepEqual(store.frames.find(frame => frame['event'] === 'start')?.['categories'], names);
 });
 
 test('SDK key decoder failure emits category and shape without private material', async () => {

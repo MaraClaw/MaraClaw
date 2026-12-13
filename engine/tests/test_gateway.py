@@ -18,6 +18,7 @@ from pydantic import ValidationError
 
 from app.api import gateway
 from app.config import get_settings
+from app.core.domain.gateway import GatewayMessageStatus
 from app.core.logging import configure_logging
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.llm_dao import llm_model_dao
@@ -105,7 +106,7 @@ def _row(**overrides: object) -> dict[str, Any]:
         "sender_user_id": None,
         "conversation_id": None,
         "content": "hello",
-        "status": "delivered",
+        "status": GatewayMessageStatus.DELIVERED,
         "result": None,
         "selected_slot": None,
         "guest_model_ref": None,
@@ -124,7 +125,7 @@ async def test_claim_ordinary_head_is_scoped_to_message_and_agent(raw: _FakeRawC
     raw.rows = [_row(id=message_id, agent_id=agent_id)]
     claimed = await gateway_message_dao.claim_ordinary_head(message_id, agent_id)
     assert claimed is not None
-    assert (claimed.id, claimed.agent_id, claimed.status) == (message_id, agent_id, "delivered")
+    assert (claimed.id, claimed.agent_id, claimed.status) == (message_id, agent_id, GatewayMessageStatus.DELIVERED)
     assert raw.executed[0][1] == {"id": message_id, "agent": agent_id}
 
 
@@ -147,7 +148,7 @@ async def test_release_delivery_requires_the_same_claim(raw: _FakeRawConnection)
         id=uuid.uuid4(),
         agent_id=uuid.uuid4(),
         content="hello",
-        status="delivered",
+        status=GatewayMessageStatus.DELIVERED,
         delivered_at=datetime(2026, 10, 14, 9, 1, tzinfo=UTC),
     )
 
@@ -408,9 +409,13 @@ class _DeliveryStore:
         self, message_id: uuid.UUID, agent_id: uuid.UUID, *, result: str, now: datetime
     ) -> GatewayMessageRecord | None:
         row = self.rows.get(message_id)
-        if row is None or row.agent_id != agent_id or row.status not in ("pending", "delivered"):
+        if (
+            row is None
+            or row.agent_id != agent_id
+            or row.status not in (GatewayMessageStatus.PENDING, GatewayMessageStatus.DELIVERED)
+        ):
             return None
-        row.status, row.result, row.completed_at = "completed", result, now
+        row.status, row.result, row.completed_at = GatewayMessageStatus.COMPLETED, result, now
         return replace(row)
 
     async def get_for_agent(self, message_id: uuid.UUID, agent_id: uuid.UUID) -> GatewayMessageRecord | None:
@@ -662,7 +667,7 @@ async def test_late_report_for_uncertain_delivery_wins_over_duplicate(
     delivery_store: _DeliveryStore, report_env: SimpleNamespace
 ) -> None:
     env = report_env
-    env.row.status = "delivered"
+    env.row.status = GatewayMessageStatus.DELIVERED
     env.row.delivered_at = env.at - timedelta(days=1)
 
     await gateway.report_result(GatewayReportRequest(message_id=env.row.id, result="A"), "key")
@@ -670,7 +675,7 @@ async def test_late_report_for_uncertain_delivery_wins_over_duplicate(
 
     assert response == {"status": "ok"}
     assert delivery_store.rows[env.row.id].result == "A"
-    assert delivery_store.rows[env.row.id].status == "completed"
+    assert delivery_store.rows[env.row.id].status == GatewayMessageStatus.COMPLETED
     assert all(len(calls) == 1 for calls in env.calls.values())
     assert len(delivery_store.chat) == 1
     assert delivery_store.chat[0]["content"] == "A"
@@ -681,11 +686,11 @@ async def test_report_wins_while_requeued_row_is_still_pending(
     delivery_store: _DeliveryStore, report_env: SimpleNamespace
 ) -> None:
     env = report_env
-    assert delivery_store.rows[env.row.id].status == "pending"
+    assert delivery_store.rows[env.row.id].status == GatewayMessageStatus.PENDING
 
     await gateway.report_result(GatewayReportRequest(message_id=env.row.id, result="late"), "key")
 
-    assert delivery_store.rows[env.row.id].status == "completed"
+    assert delivery_store.rows[env.row.id].status == GatewayMessageStatus.COMPLETED
     assert delivery_store.rows[env.row.id].result == "late"
     assert all(len(calls) == 1 for calls in env.calls.values())
     assert len(delivery_store.chat) == 1
@@ -705,7 +710,7 @@ async def test_assistant_insert_failure_rolls_back_completion_and_never_publishe
         await gateway.report_result(GatewayReportRequest(message_id=report_env.row.id, result="answer"), "key")
 
     row = delivery_store.rows[report_env.row.id]
-    assert row.status == "pending"
+    assert row.status == GatewayMessageStatus.PENDING
     assert row.result is None
     assert row.completed_at is None
     assert delivery_store.events == ["enter", "rollback"]
@@ -732,7 +737,7 @@ async def test_failed_ws_publisher_preserves_durable_im_and_sender_intents(
     assert len(delivery_store.chat) == 1
     assert delivery_store.chat[0]["content"] == "answer"
     _assert_report_intents(delivery_store, report_env)
-    assert delivery_store.rows[report_env.row.id].status == "completed"
+    assert delivery_store.rows[report_env.row.id].status == GatewayMessageStatus.COMPLETED
 
 
 async def test_report_http_missing_key_unknown_id_and_duplicate(
@@ -741,7 +746,7 @@ async def test_report_http_missing_key_unknown_id_and_duplicate(
     from app.main import app
 
     env = report_env
-    env.row.status, env.row.result, env.row.completed_at = "completed", "original", env.at
+    env.row.status, env.row.result, env.row.completed_at = GatewayMessageStatus.COMPLETED, "original", env.at
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         missing = await client.post("/api/gateway/report", json={"message_id": str(env.row.id), "result": "new"})
         unknown = await client.post(
@@ -778,7 +783,7 @@ async def test_second_intent_failure_rolls_back_chat_completion_and_first_intent
         attempted.append(kwargs["destination_kind"])
         if len(attempted) == 2:
             assert len(delivery_store.intents) == len(delivery_store.chat) == 1
-            assert delivery_store.rows[env.row.id].status == "completed"
+            assert delivery_store.rows[env.row.id].status == GatewayMessageStatus.COMPLETED
             raise RuntimeError("second intent failed")
         return await delivery_store.create_intent(**kwargs)
 
@@ -789,7 +794,7 @@ async def test_second_intent_failure_rolls_back_chat_completion_and_first_intent
 
     assert attempted == ["im", "agent"]
     row = delivery_store.rows[env.row.id]
-    assert (row.status, row.result, row.completed_at) == ("pending", None, None)
+    assert (row.status, row.result, row.completed_at) == (GatewayMessageStatus.PENDING, None, None)
     assert not delivery_store.chat
     assert not delivery_store.intents
     assert delivery_store.events == ["enter", "rollback"]
@@ -829,7 +834,7 @@ async def test_report_for_another_agents_message_is_not_found_and_writes_nothing
         await gateway.report_result(GatewayReportRequest(message_id=env.row.id, result="answer"), "key")
 
     assert caught.value.status_code == 404
-    assert (env.row.status, env.row.result, env.row.completed_at) == ("pending", None, None)
+    assert (env.row.status, env.row.result, env.row.completed_at) == (GatewayMessageStatus.PENDING, None, None)
     assert not delivery_store.chat
     assert not delivery_store.intents
     assert all(not calls for calls in env.calls.values())
@@ -850,7 +855,7 @@ async def test_empty_report_keeps_delivery_intents_without_empty_assistant_chat(
     assert await delivery.record_report(env.agent, env.row.id, "late") is None
 
     assert delivery_store.rows[env.row.id].result == ""
-    assert delivery_store.rows[env.row.id].status == "completed"
+    assert delivery_store.rows[env.row.id].status == GatewayMessageStatus.COMPLETED
     assert not delivery_store.chat
     assert not env.calls["insert"]
     assert len(env.calls["ws"]) == 1
@@ -863,7 +868,7 @@ async def test_publish_report_only_sends_authoritative_ws_without_creating_or_de
 ) -> None:
     env = report_env
     delivery_store.events.append("commit")
-    message = replace(env.row, status="completed", result="authoritative")
+    message = replace(env.row, status=GatewayMessageStatus.COMPLETED, result="authoritative")
 
     await delivery.publish_report(env.agent, delivery.RecordedReport(message, None))
 

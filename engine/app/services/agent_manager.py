@@ -864,8 +864,12 @@ class AgentManager:
         # from running the openclaw CLI, and it leaves automations created earlier running.
         # sessions_create is denied because a model read the user text `/new` as a request and opened a session nobody
         # sees; the engine creates sessions with the sessions.create RPC, which the deny does not touch.
+        # skill_library is denied beside skill_workshop: OpenClaw 2026.12.6 split that tool in two, and its startup
+        # migration adds skill_library to tools.deny once, when it finds skill_workshop denied. The guest config writer
+        # drops the guest's tools block on every rewrite and the gateway never adds the entry again, so without it here
+        # the model reaches skill_library through tool_search and dispatch_action (2026.12.5 offers the tool as well).
         config["tools"] = {
-            "deny": ["web_search", "web_fetch", "skill_workshop", "automations", "sessions_create"],
+            "deny": ["web_search", "web_fetch", "skill_workshop", "automations", "sessions_create", "skill_library"],
             "web": {
                 "search": {
                     "enabled": False,

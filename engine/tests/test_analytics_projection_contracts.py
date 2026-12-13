@@ -6,7 +6,7 @@ from uuid import UUID
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
-from typing_extensions import TypeForm
+from typing_extensions import TypeForm  # noqa: UP035 - pydantic TypeAdapter and GetPydanticSchema are typed against typing_extensions.TypeForm
 
 from app.dao.analytics_projection_contracts import (
     ClawbookStatsProjection,

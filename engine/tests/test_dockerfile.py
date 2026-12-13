@@ -12,7 +12,7 @@ from app.core.domain.documents import DocumentType
 from app.services.document_parser.docling_adapter import ParseOptions, _format_option, _ocr_options
 
 DOCKERFILE: Final = Path(__file__).resolve().parents[1] / "Dockerfile"
-PRODUCTION_STAGE: Final = "FROM python:3.15.2-slim-trixie AS production"
+PRODUCTION_STAGE: Final = "FROM python:3.15.3-slim-trixie AS production"
 MODELS_STAGE: Final = "FROM deps AS models"
 MODEL_WEIGHTS: Final = "/opt/docling-models"
 FETCH_SCRIPT: Final = "/tmp/fetch_docling_models.py"
@@ -22,13 +22,13 @@ APPROVED_DIRECT_PINS: Final = (
     "tini=0.19.0-3+b8",
     "curl=8.14.1-2+deb13u7",
     "bubblewrap=0.12.0-1~deb13u1",
-    "chromium=156.0.8078.129-1~deb13u1",
+    "chromium=156.0.8078.149-1~deb13u1",
 )
 REGRESSION_CASES: Final = (
     ("ARG TINI_VERSION=0.19.0-3+b8", "ARG TINI_VERSION=0.19.0-3+b7", "stale tini pin"),
     ("curl=8.14.1-2+deb13u7", "curl=8.14.1-2+deb13u5", "stale curl pin"),
     ("bubblewrap=0.12.0-1~deb13u1", "bubblewrap=0.11.0-2+deb13u1", "stale bubblewrap pin"),
-    ("chromium=156.0.8078.129-1~deb13u1", "chromium=156.0.8078.114-1~deb13u1", "stale Chromium pin"),
+    ("chromium=156.0.8078.149-1~deb13u1", "chromium=156.0.8078.129-1~deb13u1", "stale Chromium pin"),
     ("curl=8.14.1-2+deb13u7", "", "missing curl direct entry"),
     ("curl=8.14.1-2+deb13u7", "curl", "unpinned curl direct entry"),
     (
@@ -37,8 +37,8 @@ REGRESSION_CASES: Final = (
         "duplicate curl direct entry",
     ),
     (
-        "chromium=156.0.8078.129-1~deb13u1",
-        "chromium=156.0.8078.129-1",
+        "chromium=156.0.8078.149-1~deb13u1",
+        "chromium=156.0.8078.149-1",
         "non-security Chromium replacement",
     ),
 )
@@ -155,7 +155,7 @@ def _dependency_run(source: str) -> str:
 
 def _assert_locked_dependencies(source: str) -> None:
     deps, _, production = source.partition(PRODUCTION_STAGE)
-    assert "libc6-dev=2.41-12+deb13u5" in deps
+    assert "libc6-dev=2.41-12+deb13u6" in deps
     assert "g++=4:14.2.0-1" in deps
     copies = [shlex.split(line) for line in deps.splitlines() if line.startswith("COPY ")]
     assert ["COPY", "pyproject.toml", "uv.lock", "./"] in copies
@@ -166,7 +166,7 @@ def _assert_locked_dependencies(source: str) -> None:
     ]
     bootstrap, export, install, cleanup = commands
     assert bootstrap[:2] == ["pip", "install"]
-    assert {"--no-cache-dir", "uv==0.13.13"} <= set(bootstrap)
+    assert {"--no-cache-dir", "uv==0.13.15"} <= set(bootstrap)
     assert export[:2] == ["uv", "export"]
     assert {"--locked", "--no-dev", "--no-emit-project"} <= set(export)
     assert export[export.index("--format") + 1] == "requirements.txt"
@@ -220,7 +220,7 @@ def _assert_locked_dependencies(source: str) -> None:
         expected = (["--index-url", index] if index not in (None, "") else []) + (
             ["--trusted-host", host] if host not in (None, "") else []
         )
-        assert observed[0] == ["pip", "install", "--no-cache-dir", *expected, "uv==0.13.13"]
+        assert observed[0] == ["pip", "install", "--no-cache-dir", *expected, "uv==0.13.15"]
         assert observed[1] == export
         assert observed[2] == [
             "uv",
@@ -277,7 +277,7 @@ def test_dependencies_are_locked_system_installs() -> None:
 @pytest.mark.parametrize(
     ("needle", "replacement"),
     [
-        ("libc6-dev=2.41-12+deb13u5", ""),
+        ("libc6-dev=2.41-12+deb13u6", ""),
         ("g++=4:14.2.0-1", ""),
         ("COPY pyproject.toml uv.lock ./", "COPY pyproject.toml ./"),
         ("--locked", "--frozen"),
@@ -285,7 +285,7 @@ def test_dependencies_are_locked_system_installs() -> None:
         ("--no-dev", "--only-dev"),
         ("--no-dev", "--no-dev --extra dev"),
         ("--no-dev", "--no-dev --all-extras"),
-        ("uv==0.13.13", "uv"),
+        ("uv==0.13.15", "uv"),
         ("--require-hashes", ""),
         ('--extra-index-url "${MARACLAW_TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}"', ""),
         ("--index-strategy unsafe-best-match", ""),

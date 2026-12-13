@@ -44,7 +44,7 @@ npm run build           # tsc -p tsconfig.json
 npm start               # built bridge on dedicated stdin/stdout pipes
 ```
 
-`../../../.github/workflows/engine-ci.yml` has a separate `zalo_personal-bridge` job on Node 26.14.0 (`npm ci`, `npm test`). The `zalo_personal` stage in `../../Dockerfile` builds through `npm test` before pruning dev dependencies. Tests exercise the typed SDK seam and subprocess pipes without a live Zalo account.
+`../../../.github/workflows/engine-ci.yml` has a separate `zalo_personal-bridge` job on Node 26.15.0 (`npm ci`, `npm test`). The `zalo_personal` stage in `../../Dockerfile` builds through `npm test` before pruning dev dependencies. Tests exercise the typed SDK seam and subprocess pipes without a live Zalo account.
 
 - Keep `.js` import suffixes, NodeNext resolution and strict compiler flags. `tsconfig.json` maps `zca-js` to its shipped `dist/index.d.ts` because the package root declaration has an extensionless directory export; emitted runtime imports remain `zca-js`.
 - Do not log raw frames, QR data, cookies, credentials, tokens, message bodies or SDK error/event payloads. Never write banners or diagnostics to stdout or move SDK execution into the main thread.

@@ -20,10 +20,8 @@ from app.services.channels.whatsapp_personal_diagnostics import (
 )
 from app.services.channels.whatsapp_personal_media_transport import MediaTransferError, MediaTransport
 from app.services.channels.whatsapp_personal_protocol import (
-    AuthGet,
-    AuthSet,
+    AUTH_FRAMES,
     Closed,
-    CredsSet,
     Identity,
     MediaChunk,
     MediaEnd,
@@ -101,7 +99,7 @@ async def read_frames(peer: ParentPeer, messages: IntakeQueues) -> Closed | None
             try:
                 result = await observed_frame(peer.connection, peer.run_id, frame)
             except HTTPException as error:
-                if isinstance(frame, (AuthGet, AuthSet, CredsSet)):
+                if isinstance(frame, AUTH_FRAMES):
                     await peer.write(
                         {
                             "type": "result",
@@ -114,10 +112,10 @@ async def read_frames(peer: ParentPeer, messages: IntakeQueues) -> Closed | None
                     )
                 if error.status_code not in {403, 404, 409, 429}:
                     raise
-                if isinstance(frame, (AuthGet, AuthSet, CredsSet)):
+                if isinstance(frame, AUTH_FRAMES):
                     raise AuthStoreFailedError from None
             else:
-                if isinstance(frame, (AuthGet, AuthSet, CredsSet)):
+                if isinstance(frame, AUTH_FRAMES):
                     await peer.write(
                         {
                             "type": "result",

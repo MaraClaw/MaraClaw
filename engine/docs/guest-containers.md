@@ -39,6 +39,7 @@ unresumable state fail rather than replacing a guest. A guest in Docker state `r
 way back, so it fails as `readiness_failed` and the start retries on its schedule; paused, dead and other states
 park the start (`configuration_failed`, `next_retry_at` null) until an operator acts.
 If none exists, the engine prepares and creates one, then checks readiness.
+A guest that passes readiness also has the `*.convergence` copies OpenClaw 2026.12.6, 2026.12.7 and 2026.12.8 left in its state directory removed before `running` is published ([why that is safe](openclaw-updates.md#one-way-schema-floor)).
 `POST /api/agents/{agent_id}/start` waits for none of this. It answers **202** with the `AgentOut` as it was before
 the start (status unchanged, for example `stopped`) once the start operation is committed or joined, and the start
 then runs as a tracked route background task in the same process
@@ -170,7 +171,32 @@ a database error, a Docker error while the engine checks which image the doctor 
 from, a busy config lane at the check before the import or at the cleanup after it, and
 a failed doctor that cannot be removed (next paragraph).
 `OPENCLAW_DOCKER_CLI_TIMEOUT_SECONDS` bounds the doctor (about 30 seconds on a fresh
-state); raise it when the doctor times out on a large state directory. A start whose
+state); raise it when the doctor times out on a large state directory. The doctor runs on
+Docker's default network. With no network at all (`--network none`) a doctor that imported
+two staged logins took about 234 seconds on both 2026.12.6 and 2026.12.7, against 12 to 15
+seconds on a fresh state with the default network and 14 to 28 seconds with no network and
+no logins (lab, 2026-12-10; the import with a network, and a default network without
+outbound access, were not measured), so a worker whose doctor cannot reach the provider
+endpoints may need a deadline above that. On 2026-12-11 the same doctor on a fresh state
+with no logins and no model row (the engine then writes the default model
+`openai/gpt-6.2-sol`) took 153 to 183 seconds with the default network and 229 to 232
+seconds with no network, on both 2026.12.7 and 2026.12.8, and 169 (2026.12.7) and 174
+(2026.12.8) seconds with the default network when the config also held an `OPENAI_API_KEY`.
+Its output reported `Installed missing configured plugin "codex" from
+@openclaw/codex@<version>` with a network and, with none, `Failed to install missing
+configured plugin "codex"` after an `EAI_AGAIN` error from `registry.npmjs.org`; every one
+of those runs exited 0 and exceeded the 120 second default. On a fresh state whose config
+named a `custom` model the doctor took 17 (2026.12.7) and 19 (2026.12.8) seconds with the
+default network and 15 seconds with no network (2026.12.8), and installed no plugin (lab,
+2026-12-11, Docker Desktop on macOS, one to four runs per image and network, one container
+at a time, the engine's memory and CPU limits; the host's load average was 3.5 to 7.2 with a
+second lab on the same Docker daemon during the first eight no-model runs and 2.65 to 5.57
+with nothing else running on the daemon during the rest; the key in the config was written
+by hand, the lab did not isolate which difference between the two states or which part of
+the doctor accounts for the extra time, and a state with a ChatGPT-subscription login was
+not measured), so a guest whose config names `openai/gpt-6.2-sol` with no provider entry
+(what the engine writes with no model row) may need `OPENCLAW_DOCKER_CLI_TIMEOUT_SECONDS`
+above the default. A start whose
 operation was stopped before the doctor ran, or while it ran, removes the files again, puts
 back what it removed from the store and never starts the guest. A start that is cancelled
 while the stale profiles are being removed or while the doctor runs does the same before the
@@ -255,7 +281,7 @@ is handled by the form of its reference, the same rule
 
 | Missing reference | Outcome |
 |---|---|
-| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.12.5`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
+| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.12.8`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
 | Namespaced/registry or digest-pinned reference | Pulled once, bounded by `OPENCLAW_GUEST_IMAGE_PULL_TIMEOUT_SECONDS`. A failed or timed-out pull fails the start with `runtime_failed` |
 
 A refusal is logged as a warning with the image reference and its cause. A Docker
@@ -1127,6 +1153,13 @@ entry without that marker. Skills a guest already learned stay untouched and vis
 hides them. No setting stops an agent with `exec` from writing a `SKILL.md` into the agent's `workshop-skills`
 directory, which every later session of that agent loads.
 
+OpenClaw 2026.12.6 moved personal-library authoring from `skill_workshop` to its own `skill_library` tool, which the
+generated `tools.deny` lists too. The gateway's first boot adds the entry to an existing config by itself and records
+`meta.migrations.skillLibraryToolSplit: true`, but the generated `tools` block replaces the guest's on every engine
+write while that marker stays, so the gateway never adds the entry again (lab, 2026-12-09: before the engine's first
+write `dispatch_action` answered `Unknown tool id: skill_library`; after it, and after a stop and start, `tool_search`
+found the tool and `dispatch_action` reached its argument validation. A 2026.12.5 guest has the tool in every phase).
+
 On a running guest these keys, like `gateway.controlUi.enabled`, hot-apply when the engine replaces
 `openclaw.json`: no gateway restart (lab: same process, `RestartCount` 0). While a turn is in flight OpenClaw
 defers the whole batch (the plugin entry waits for retained work) and applies it by itself once the guest is idle,
@@ -1204,7 +1237,7 @@ cache retention removes the generated cache param on the next config write.
 
 | Setting | Generated path and accepted values |
 |---|---|
-| `OPENCLAW_THINKING_DEFAULT` | `agents.defaults.thinkingDefault`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `adaptive`, `max`, `ultra`; model support varies |
+| `OPENCLAW_THINKING_DEFAULT` | `agents.defaults.thinkingDefault`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `adaptive`, `max`, `ultra`; model support varies. OpenClaw 2026.12.10's `persistent` (GPT-6.3 Astra on direct OpenAI Responses or Codex only) is not accepted |
 | `OPENCLAW_ANTHROPIC_CACHE_RETENTION` | Assigned direct Anthropic and Anthropic Vertex `agents.defaults.models[ref].params.cacheRetention`: `long` (one-hour cache TTL; cache writes can cost more) |
 | `OPENCLAW_BOOTSTRAP_MAX_CHARS` | `agents.defaults.bootstrapMaxChars`: positive integer, per-file cap (OpenClaw default 20000) |
 | `OPENCLAW_BOOTSTRAP_TOTAL_MAX_CHARS` | `agents.defaults.bootstrapTotalMaxChars`: positive integer, total cap (OpenClaw default 60000) |

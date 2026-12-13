@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.chat_dao import chat_session_dao
 from app.db.session import get_connection
 from app.records.agent import AgentRecord
@@ -57,9 +58,9 @@ class NativeQueue:
         return self.session if (self.session.id, self.session.agent_id) == (session_id, agent_id) else None
 
     def _claim(self) -> GatewayMessageRecord | None:
-        if self.row.status != "pending":
+        if self.row.status != GatewayMessageStatus.PENDING:
             return None
-        self.row = replace(self.row, status="delivered", delivered_at=datetime.now(UTC))
+        self.row = replace(self.row, status=GatewayMessageStatus.DELIVERED, delivered_at=datetime.now(UTC))
         self.claims.append(self.row)
         return self.row
 
@@ -76,9 +77,9 @@ class NativeQueue:
 
     async def release(self, claimed: GatewayMessageRecord) -> GatewayMessageRecord | None:
         self.releases.append(claimed)
-        if self.row.status != "delivered" or self.row.delivered_at != claimed.delivered_at:
+        if self.row.status != GatewayMessageStatus.DELIVERED or self.row.delivered_at != claimed.delivered_at:
             return None
-        self.row = replace(self.row, status="pending", delivered_at=None)
+        self.row = replace(self.row, status=GatewayMessageStatus.PENDING, delivered_at=None)
         return self.row
 
     async def run(self) -> None:
@@ -117,7 +118,7 @@ async def test_proven_refusal_releases_exact_claim(
     execute = AsyncMock(return_value=rpc.NotAdmittedOutcome(str(queue.row.id), admission, code))
     monkeypatch.setattr(rpc, "execute_gateway_turn", execute)
     await queue.run()
-    assert queue.row.status == "pending"
+    assert queue.row.status == GatewayMessageStatus.PENDING
     assert queue.row.delivered_at is None
     assert queue.releases == queue.claims
     execute.assert_awaited_once_with(queue.agent, queue.claims[0], timing=ANY)
@@ -135,7 +136,7 @@ async def test_uncertain_admission_is_never_replayed(
     monkeypatch.setattr(rpc, "execute_gateway_turn", execute)
     await queue.run()
     await queue.run()
-    assert queue.row.status == "delivered"
+    assert queue.row.status == GatewayMessageStatus.DELIVERED
     assert queue.releases == []
     assert execute.await_count == 1
 
@@ -150,7 +151,7 @@ async def test_interruption_retains_delivery(
             await queue.run()
     else:
         await queue.run()
-    assert queue.row.status == "delivered"
+    assert queue.row.status == GatewayMessageStatus.DELIVERED
     assert queue.releases == []
 
 
@@ -168,7 +169,7 @@ async def test_refusal_release_cannot_overwrite_newer_state(
     ) -> rpc.NativeTurnOutcome:
         assert claimed.delivered_at is not None
         queue.row = (
-            replace(queue.row, status="completed")
+            replace(queue.row, status=GatewayMessageStatus.COMPLETED)
             if newer == "completed"
             else replace(queue.row, delivered_at=claimed.delivered_at + timedelta(seconds=1))
         )
@@ -177,7 +178,9 @@ async def test_refusal_release_cannot_overwrite_newer_state(
     monkeypatch.setattr(rpc, "execute_gateway_turn", execute)
     await queue.run()
     assert queue.releases == queue.claims
-    assert queue.row.status == ("completed" if newer == "completed" else "delivered")
+    assert queue.row.status == (
+        GatewayMessageStatus.COMPLETED if newer == GatewayMessageStatus.COMPLETED else GatewayMessageStatus.DELIVERED
+    )
     if newer != "completed":
         assert queue.row.delivered_at != queue.releases[0].delivered_at
 
@@ -244,7 +247,7 @@ async def test_repeated_cancellation_joins_exact_refusal_release(
         finish.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-    assert queue.row.status == "pending"
+    assert queue.row.status == GatewayMessageStatus.PENDING
     assert queue.releases == queue.claims
 
 
@@ -333,7 +336,7 @@ async def test_unsettled_turns_emit_one_timeline_with_their_outcome(
 async def test_unclaimed_wake_emits_no_timeline(
     queue: NativeQueue, monkeypatch: pytest.MonkeyPatch, timing_lines: list[dict[str, str | int]]
 ) -> None:
-    queue.row = replace(queue.row, status="completed")
+    queue.row = replace(queue.row, status=GatewayMessageStatus.COMPLETED)
     monkeypatch.setattr(rpc, "execute_gateway_turn", AsyncMock())
     await queue.run()
     assert timing_lines == []
@@ -370,7 +373,7 @@ async def test_a_turn_the_guest_allowlist_refused_runs_again_in_the_same_claim(
     assert [call.args[1] for call in execute.await_args_list] == queue.claims * 2
     assert [call.args[0] for call in sleeps.await_args_list] == [2.0]
     assert queue.releases == []
-    assert queue.row.status == "delivered"
+    assert queue.row.status == GatewayMessageStatus.DELIVERED
     settle.assert_awaited_once()
     assert settle.await_args is not None
     assert settle.await_args.args[2] == "answer"
@@ -388,7 +391,7 @@ async def test_a_refusal_that_persists_is_settled_after_three_attempts_like_any_
     assert [call.kwargs.get("attempt", 1) for call in execute.await_args_list] == [1, 2, 3]
     assert [call.args[0] for call in sleeps.await_args_list] == [2.0, 4.0]
     assert queue.releases == []
-    assert queue.row.status == "delivered"
+    assert queue.row.status == GatewayMessageStatus.DELIVERED
     settle.assert_awaited_once_with(queue.agent, queue.row.id, routing._unanswered_notice("error", refusal.gateway))
 
 
@@ -409,7 +412,7 @@ async def test_only_the_allowlist_refusal_of_an_unstarted_turn_is_run_again(
     execute.assert_awaited_once()
     sleeps.assert_not_awaited()
     assert queue.releases == []
-    assert queue.row.status == "delivered"
+    assert queue.row.status == GatewayMessageStatus.DELIVERED
 
 
 async def test_the_capacity_slot_is_held_until_the_last_attempt_returns(
@@ -437,7 +440,7 @@ async def test_a_refusal_before_any_request_on_a_later_attempt_releases_the_clai
     await queue.run()
     assert execute.await_count == 2
     assert queue.releases == queue.claims
-    assert queue.row.status == "pending"
+    assert queue.row.status == GatewayMessageStatus.PENDING
 
 
 async def test_cancellation_while_waiting_to_run_again_keeps_the_claim_delivered(
@@ -462,4 +465,4 @@ async def test_cancellation_while_waiting_to_run_again_keeps_the_claim_delivered
     execute.assert_awaited_once()
     settle.assert_not_awaited()
     assert queue.releases == []
-    assert queue.row.status == "delivered"
+    assert queue.row.status == GatewayMessageStatus.DELIVERED

@@ -84,6 +84,11 @@ const parsers: { readonly [K in keyof SignalDataTypeMap]: (value: unknown) => Si
       ...(token.senderTimestamp === undefined ? {} : { senderTimestamp: token.senderTimestamp }) };
   },
   'identity-key': value => bytes.parse(value),
+  'message-secret': value => {
+    const record = z.object({ secret: bytes, timestampS: z.number().optional(), expiresAtS: z.number().optional() }).parse(value);
+    return { secret: record.secret, ...(record.timestampS === undefined ? {} : { timestampS: record.timestampS }),
+      ...(record.expiresAtS === undefined ? {} : { expiresAtS: record.expiresAtS }) };
+  },
 };
 export function parseKey<K extends keyof SignalDataTypeMap>(category: K, value: unknown): SignalDataTypeMap[K] {
   return parsers[category](value);

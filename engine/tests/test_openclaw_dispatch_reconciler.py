@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from app.config import get_settings
+from app.core.domain.gateway import GatewayMessageStatus
 from app.db.session import get_connection
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
@@ -267,7 +268,11 @@ async def test_dispatch_suspended_dependency_keeps_delivered_input_and_recovers_
 ) -> None:
     agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
     delivered = GatewayMessageRecord(
-        id=uuid4(), agent_id=agent.id, content="already submitted", status="delivered", reply_binding_id=uuid4()
+        id=uuid4(),
+        agent_id=agent.id,
+        content="already submitted",
+        status=GatewayMessageStatus.DELIVERED,
+        reply_binding_id=uuid4(),
     )
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -320,14 +325,14 @@ async def test_dispatch_suspended_dependency_keeps_delivered_input_and_recovers_
         await asyncio.wait_for(entered.wait(), 2)
         worker_http.pacing.now += 301
         await worker_http.ready(expected=False)
-        assert delivered.status == "delivered"
+        assert delivered.status == GatewayMessageStatus.DELIVERED
         wake.assert_not_called()
         assert not worker_http.runtime.tasks.required["dispatch"][0].done()
     finally:
         release.set()
     await worker_http.pacing.paused()
     await worker_http.ready(expected=True)
-    assert delivered.status == "delivered"
+    assert delivered.status == GatewayMessageStatus.DELIVERED
     wake.assert_not_called()
 
 
@@ -337,7 +342,11 @@ async def test_dispatch_unreadable_guest_evidence_leaves_the_turn_delivered_and_
 ) -> None:
     agent = AgentRecord(id=uuid4(), name="Guest", creator_id=uuid4())
     delivered = GatewayMessageRecord(
-        id=uuid4(), agent_id=agent.id, content="already submitted", status="delivered", reply_binding_id=uuid4()
+        id=uuid4(),
+        agent_id=agent.id,
+        content="already submitted",
+        status=GatewayMessageStatus.DELIVERED,
+        reply_binding_id=uuid4(),
     )
     cursor = (datetime(2026, 1, 1, tzinfo=UTC), delivered.id)
 
@@ -366,7 +375,7 @@ async def test_dispatch_unreadable_guest_evidence_leaves_the_turn_delivered_and_
     for _ in range(4):
         await worker_http.pacing.step()
         await worker_http.ready(expected=True)
-    assert delivered.status == "delivered"
+    assert delivered.status == GatewayMessageStatus.DELIVERED
     settle.assert_not_awaited()
     release.assert_not_awaited()
     wake.assert_not_called()

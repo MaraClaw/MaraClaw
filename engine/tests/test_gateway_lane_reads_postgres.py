@@ -8,6 +8,7 @@ import pytest
 from psycopg import sql
 
 import test_shared_gateway_postgres as shared_fixtures
+from app.core.domain.gateway import GatewayMessageStatus
 from app.core.json_types import JsonObject, is_json_object
 from app.dao.gateway_message_dao import PendingDuplicateProbe, gateway_message_dao
 from app.db.connection import DbConnection, Params, Row
@@ -27,7 +28,7 @@ schedule_inbox_wake = routing._schedule_inbox_wake
 
 
 async def seed(
-    db: ReceiptDatabase, *rows: tuple[str | None, str, int], content: str = "turn"
+    db: ReceiptDatabase, *rows: tuple[str | None, GatewayMessageStatus, int], content: str = "turn"
 ) -> list[GatewayMessageRecord]:
     """Insert ``(conversation, status, second offset)`` rows for the fixture agent, in the given order."""
     async with transaction(db.first):
@@ -40,7 +41,7 @@ async def seed(
                     "content": content,
                     "status": status,
                     "created_at": AT + timedelta(seconds=offset),
-                    "delivered_at": AT if status == "delivered" else None,
+                    "delivered_at": AT if status == GatewayMessageStatus.DELIVERED else None,
                 }
             )
             for lane, status, offset in rows
@@ -84,7 +85,7 @@ async def seed_lane(db: ReceiptDatabase, lane: str, first: int, last: int) -> No
         await db.first.execute("ANALYZE gateway_messages")
 
 
-async def seed_bound(db: ReceiptDatabase, count: int, status: str) -> None:
+async def seed_bound(db: ReceiptDatabase, count: int, status: GatewayMessageStatus) -> None:
     """Insert ``count`` rows, each bound to the reply binding of its own web session, then refresh planner stats."""
     async with transaction(db.first):
         await db.first.execute(
@@ -213,14 +214,14 @@ async def test_lane_heads_are_the_oldest_pending_row_of_each_lane_in_order(poole
     db = pooled_database
     a1, b1, none1, a2, empty1, none2, busy, delivered = await seed(
         db,
-        ("a", "pending", 1),
-        ("b", "pending", 2),
-        (None, "pending", 3),
-        ("a", "pending", 4),
-        ("", "pending", 5),
-        (None, "pending", 6),
-        ("busy", "pending", 8),
-        ("busy", "delivered", 7),
+        ("a", GatewayMessageStatus.PENDING, 1),
+        ("b", GatewayMessageStatus.PENDING, 2),
+        (None, GatewayMessageStatus.PENDING, 3),
+        ("a", GatewayMessageStatus.PENDING, 4),
+        ("", GatewayMessageStatus.PENDING, 5),
+        (None, GatewayMessageStatus.PENDING, 6),
+        ("busy", GatewayMessageStatus.PENDING, 8),
+        ("busy", GatewayMessageStatus.DELIVERED, 7),
     )
     # And a not-yet-ready Personal burst on the head of lane "b", which the head read must not honour.
     await hold_in_burst(db, b1.id, ready=AT + timedelta(days=3650))
@@ -228,7 +229,7 @@ async def test_lane_heads_are_the_oldest_pending_row_of_each_lane_in_order(poole
     expected = [a1.id, b1.id, none1.id, empty1.id, none2.id, busy.id]
     # Then each lane contributes only its oldest pending row, NULL and '' rows each form their own lane, and neither
     # the delivered row nor the lane's busy state hides the pending head.
-    assert delivered.status == "delivered"
+    assert delivered.status == GatewayMessageStatus.DELIVERED
     assert a2.id not in expected
     for limit in (1, 2, 4, 50):
         assert await all_heads(db, limit) == expected
@@ -239,11 +240,11 @@ async def test_lane_head_follows_the_row_lane_and_only_returns_pending_rows(pool
     db = pooled_database
     oldest, newer, null_row, other_null, empty_row = await seed(
         db,
-        ("lane", "pending", 1),
-        ("lane", "pending", 2),
-        (None, "pending", 3),
-        (None, "pending", 4),
-        ("", "pending", 5),
+        ("lane", GatewayMessageStatus.PENDING, 1),
+        ("lane", GatewayMessageStatus.PENDING, 2),
+        (None, GatewayMessageStatus.PENDING, 3),
+        (None, GatewayMessageStatus.PENDING, 4),
+        ("", GatewayMessageStatus.PENDING, 5),
     )
     # When reading from the newer member of the lane, and from conversationless members.
     # Then the lane's oldest pending row is returned, and per-message lanes return only the member itself.
@@ -282,7 +283,7 @@ async def test_earliest_pending_duplicate_is_the_oldest_match_and_sees_the_calle
                     "sender_user_id": db.user.id,
                     "conversation_id": "thread",
                     "content": "hello",
-                    "status": "pending",
+                    "status": GatewayMessageStatus.PENDING,
                     "created_at": AT + timedelta(seconds=offset),
                 }
             )
@@ -353,7 +354,11 @@ async def test_wake_starts_lanes_beyond_a_page_of_running_lanes(
     # Given a running lane whose queued follow-up heads the first page, then two more lanes and a per-message lane.
     db = pooled_database
     running_next, two, three, loose = await seed(
-        db, ("one", "pending", 1), ("two", "pending", 2), ("three", "pending", 3), (None, "pending", 4)
+        db,
+        ("one", GatewayMessageStatus.PENDING, 1),
+        ("two", GatewayMessageStatus.PENDING, 2),
+        ("three", GatewayMessageStatus.PENDING, 3),
+        (None, GatewayMessageStatus.PENDING, 4),
     )
     started: list[UUID] = []
 
@@ -419,7 +424,7 @@ async def test_pending_order_index_starts_the_dispatch_walk_at_its_cursor(pooled
 async def test_pending_page_past_the_last_head_scans_a_bounded_stretch(pooled_database: ReceiptDatabase) -> None:
     # Given the last lane head, with 300 pending rows of its lane queued behind it.
     db = pooled_database
-    [head] = await seed(db, ("deep", "pending", 0))
+    [head] = await seed(db, ("deep", GatewayMessageStatus.PENDING, 0))
     await seed_lane(db, "deep", 1, 300)
     assert head.created_at is not None
     after = (head.created_at, head.id)
@@ -453,8 +458,8 @@ async def test_pending_page_past_the_last_head_scans_a_bounded_stretch(pooled_da
 async def test_delivered_page_starts_at_its_cursor_as_reply_bindings_grow(pooled_database: ReceiptDatabase) -> None:
     # Given three bound in-flight turns among 500 completed turns that each kept their reply binding.
     db = pooled_database
-    await seed_bound(db, 3, "delivered")
-    await seed_bound(db, 500, "completed")
+    await seed_bound(db, 3, GatewayMessageStatus.DELIVERED)
+    await seed_bound(db, 500, GatewayMessageStatus.COMPLETED)
 
     async def page_plan() -> Plan:
         (rows, cursor), [statement] = await dao_statements(lambda: gateway_message_dao.delivered_dispatch_page(50))
@@ -464,7 +469,7 @@ async def test_delivered_page_starts_at_its_cursor_as_reply_bindings_grow(pooled
 
     small = await page_plan()
     # When reply bindings grow tenfold.
-    await seed_bound(db, 4500, "completed")
+    await seed_bound(db, 4500, GatewayMessageStatus.COMPLETED)
     large = await page_plan()
     # Then the generic plan starts at the cursor inside the bound delivered-row index, and reads the same buffers.
     for plan in (small, large):
@@ -480,21 +485,21 @@ async def test_pending_pages_return_every_head_once_in_order(pooled_database: Re
     db = pooled_database
     a1, none1, a2, empty1, _done, after_done, _busy, _busy_next, held, due, cancelled, deep = await seed(
         db,
-        ("a", "pending", 1),
-        (None, "pending", 2),
-        ("a", "pending", 3),
-        ("", "pending", 4),
-        ("done", "completed", 5),
-        ("done", "pending", 6),
-        ("busy", "delivered", 7),
-        ("busy", "pending", 8),
-        ("held", "pending", 9),
-        ("due", "pending", 10),
-        ("cancelled", "pending", 11),
-        ("deep", "pending", 12),
+        ("a", GatewayMessageStatus.PENDING, 1),
+        (None, GatewayMessageStatus.PENDING, 2),
+        ("a", GatewayMessageStatus.PENDING, 3),
+        ("", GatewayMessageStatus.PENDING, 4),
+        ("done", GatewayMessageStatus.COMPLETED, 5),
+        ("done", GatewayMessageStatus.PENDING, 6),
+        ("busy", GatewayMessageStatus.DELIVERED, 7),
+        ("busy", GatewayMessageStatus.PENDING, 8),
+        ("held", GatewayMessageStatus.PENDING, 9),
+        ("due", GatewayMessageStatus.PENDING, 10),
+        ("cancelled", GatewayMessageStatus.PENDING, 11),
+        ("deep", GatewayMessageStatus.PENDING, 12),
     )
     await seed_lane(db, "deep", 13, 60)
-    none2, z1 = await seed(db, (None, "pending", 100), ("z", "pending", 101))
+    none2, z1 = await seed(db, (None, GatewayMessageStatus.PENDING, 100), ("z", GatewayMessageStatus.PENDING, 101))
     await hold_in_burst(db, held.id, ready=AT + timedelta(days=3650))
     await hold_in_burst(db, due.id, ready=AT)
     await hold_in_burst(db, cancelled.id, ready=AT + timedelta(days=3650), cancelled=True)

@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -7,13 +8,15 @@ import pytest
 from fastapi import HTTPException
 
 import test_openclaw_scope_locks_postgres as scope_fixtures
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.user_dao import user_dao
 from app.db.errors import DbError, LockNotAvailableError
-from app.db.session import transaction
+from app.db.session import get_connection, transaction
 from app.records.gateway_message import GatewayMessageRecord
 from app.records.user import UserRecord
 from app.services import chat_submissions, quota_guard
+from app.services.chat_goal_command import GoalCommand, GoalCommandKind
 from app.services.chat_submissions import AcceptedSubmission, ChatSubmission
 from app.services.openclaw_native_claims import claim_ordinary_turn
 from test_openclaw_scope_locks_postgres import (
@@ -200,7 +203,7 @@ async def test_identity_attachment_waits_for_native_scope_and_blocks_later_work(
         {"code": "agent_work_blocked", "blocking_codes": ["identity_inactive"]},
     )
     assert await scope_fixtures.status_of(world, message_id) == FINISHED[operation]
-    assert await scope_fixtures.status_of(world, later_message_id) == "pending"
+    assert await scope_fixtures.status_of(world, later_message_id) == GatewayMessageStatus.PENDING
 
 
 @pytest.mark.parametrize("operation", ["claim", "settle"])
@@ -212,10 +215,10 @@ async def test_submission_locks_the_agent_before_the_session_native_work_writes(
         "agent_id": world.held.id,
         "conversation_id": str(world.db.session_id),
         "content": "earlier turn",
-        "status": "pending",
+        "status": GatewayMessageStatus.PENDING,
     }
     if operation == "settle":
-        values |= {"status": "delivered", "delivered_at": datetime.now(UTC)}
+        values |= {"status": GatewayMessageStatus.DELIVERED, "delivered_at": datetime.now(UTC)}
     async with transaction(world.db.first):
         await world.db.first.execute(
             "UPDATE chat_sessions SET is_group = TRUE WHERE id = %(id)s", {"id": world.db.session_id}
@@ -267,3 +270,78 @@ async def test_submission_locks_the_agent_before_the_session_native_work_writes(
     assert len(accepted) == 1
     assert accepted[0].replayed is False
     assert await scope_fixtures.status_of(world, earlier) == FINISHED[operation]
+
+
+@pytest.mark.parametrize(
+    ("text", "command"),
+    [
+        ("/goal status", GoalCommand(GoalCommandKind.STATUS)),
+        ("/goal start Summarise", GoalCommand(GoalCommandKind.START, "Summarise")),
+    ],
+)
+async def test_goal_command_accept_and_native_settlement_complete_without_a_cycle(
+    world: ScopeWorld, monkeypatch: pytest.MonkeyPatch, text: str, command: GoalCommand
+) -> None:
+    # Given a command paused after its receipt INSERT has taken the agent FK KEY SHARE lock, and a delivered turn.
+    message_id = await seed_message(world, world.held, "settle")
+    async with transaction(world.db.first):
+        await world.db.first.execute(
+            "UPDATE chat_sessions SET is_group = TRUE WHERE id = %(id)s", {"id": world.db.session_id}
+        )
+    reserved, resume = anyio.Event(), anyio.Event()
+    original_update = chat_submissions.chat_session_dao.update
+    accepted: list[AcceptedSubmission] = []
+    failures: list[DbError] = []
+    submitter_pid = world.db.second.raw.info.backend_pid
+
+    async def paused_update(*, db_obj, obj_in):
+        if get_connection() is world.db.second:
+            reserved.set()
+            await resume.wait()
+        return await original_update(db_obj=db_obj, obj_in=obj_in)
+
+    async def submit() -> None:
+        try:
+            async with transaction(world.db.second):
+                accepted.append(
+                    await chat_submissions.accept_submission(
+                        ChatSubmission(client_submission_id=uuid4(), content=text),
+                        user=world.owner,
+                        agent=world.held,
+                        session_id=world.db.session_id,
+                    )
+                )
+        except DbError as error:
+            failures.append(error)
+
+    async def native() -> None:
+        try:
+            await finish("settle", world.held, message_id)
+        except DbError as error:
+            failures.append(error)
+
+    async def contend() -> None:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(submit)
+            await reserved.wait()
+            tasks.start_soon(native)
+            assert len(await waiters_of(world, submitter_pid)) == 1
+            resume.set()
+
+    monkeypatch.setattr(chat_submissions.chat_session_dao, "update", paused_update)
+    # When the real settlement queues behind that transaction, both finish well inside five seconds.
+    await asyncio.wait_for(contend(), timeout=5)
+
+    # Then the command took no exclusive agent lock: one receipt, the settlement committed, no turn and no charge.
+    assert not failures, [str(error) for error in failures]
+    assert len(accepted) == 1
+    assert (accepted[0].replayed, accepted[0].command) == (False, command)
+    counts = await world.monitor.fetchone(
+        "SELECT (SELECT count(*) FROM chat_messages WHERE role = 'user') AS receipts, "
+        "(SELECT count(*) FROM gateway_messages WHERE status = 'pending') AS queued, "
+        "(SELECT quota_messages_used FROM users WHERE id = %(user)s) AS charged, "
+        "(SELECT count(*) FROM agent_daily_message_usage) AS daily, "
+        "(SELECT status FROM gateway_messages WHERE id = %(message)s) AS native_status",
+        {"user": world.owner.id, "message": message_id},
+    )
+    assert counts == {"receipts": 1, "queued": 0, "charged": 0, "daily": 0, "native_status": FINISHED["settle"]}

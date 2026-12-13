@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 const requiredScopes = ["operator.read", "operator.write", "operator.admin"];
+const goalCapability = "session-goal-start-v1";
 const request = JSON.parse(readFileSync(process.argv[2], "utf8"));
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // Without a correlatable messageId the caller cannot attribute any outcome, so only this case still throws.
@@ -14,17 +15,36 @@ function notAdmitted(code) {
   return { version: 1, messageId: request.messageId, kind: "not_admitted", admission: "not_submitted", code };
 }
 
+// A pause answers with its own line, which carries neither timing nor admission: only what became of the goal.
+function goalControl(result, status, code) {
+  return { version: 1, kind: "goal_control", messageId: request.messageId, result, status, code };
+}
+
+const pause = request.op === "goal_pause";
+
+// A turn that failed before any socket was opened was not admitted; a pause failed. Both are conclusive.
+function refused(code) {
+  return pause ? goalControl("failed", null, code) : notAdmitted(code);
+}
+
 let early = null;
 let token = "";
-if ((request.version !== 1 && request.version !== 2) || (request.version === 2 && typeof request.stream !== "boolean") || typeof request.sessionKey !== "string" ||
+// A pause carries no message, timeout or model, so it is validated on its own.
+const invalidPause = request.version !== 1 || typeof request.sessionKey !== "string" || !request.sessionKey ||
+  typeof request.note !== "string";
+const invalidTurn = (request.version !== 1 && request.version !== 2) || (request.version === 2 && typeof request.stream !== "boolean") || typeof request.sessionKey !== "string" ||
     !request.sessionKey || typeof request.message !== "string" || !request.message ||
     !Number.isInteger(request.timeoutSeconds) || request.timeoutSeconds <= 0 ||
     !(request.modelRef === null || (typeof request.modelRef === "string" && /^[^/]+\/.+/.test(request.modelRef))) ||
     (request.extraSystemPrompt !== undefined && (typeof request.extraSystemPrompt !== "string" || !request.extraSystemPrompt)) ||
     (request.reportGateway !== undefined && typeof request.reportGateway !== "boolean") ||
-    (request.attempt !== undefined && !(Number.isInteger(request.attempt) && request.attempt >= 1 && request.attempt <= 3))) {
+    (request.attempt !== undefined && !(Number.isInteger(request.attempt) && request.attempt >= 1 && request.attempt <= 3)) ||
+    (request.goal !== undefined && typeof request.goal !== "boolean") ||
+    // The gateway refuses the identity prompt on a goal start, so a caller that sends both is wrong.
+    (request.goal === true && request.extraSystemPrompt !== undefined);
+if (pause ? invalidPause : invalidTurn) {
   process.stderr.write("invalid request\n");
-  early = notAdmitted("invalid_request");
+  early = refused("invalid_request");
 } else {
   try {
     token = readFileSync(new URL(".openclaw-gateway-token", import.meta.url), "utf8").trim();
@@ -33,7 +53,7 @@ if ((request.version !== 1 && request.version !== 2) || (request.version === 2 &
   }
   if (!token) {
     process.stderr.write("missing gateway token\n");
-    early = notAdmitted("missing_gateway_token");
+    early = refused("missing_gateway_token");
   }
 }
 
@@ -42,6 +62,9 @@ const streaming = request.version === 2 && request.stream === true;
 // `reportGateway: true` adds a `gateway` object with the gateway's own answer to terminal and uncertain outcomes. It is
 // opt-in because an older engine rejects unknown outcome keys and can still run turns through this file mid-deploy.
 const reportGateway = request.reportGateway === true;
+// `goal: true` starts an OpenClaw goal (`chat.send` with a goal intent) instead of an `agent` turn. Its first run is waited
+// on through agent.wait; the engine's own supervisor, not this adapter, ends a goal that never finishes.
+const goal = request.goal === true;
 // The gateway replays the cached terminal of a duplicate idempotency key, so a retry (`attempt` 2 or 3) of a turn it refused
 // unseen runs under its own key and run id. Attempt 1 and an absent `attempt` keep the message id. Everything this adapter
 // prints still reports the message id as the run id.
@@ -59,12 +82,16 @@ const abortWaitMs = 10_000;
 const totalMs = 950_000;
 // Each agent.wait asks the gateway for at most this long; it answers a bare timeout only after that long.
 const waitSliceMs = 20_000;
+// A pause is one describe and one update, so its whole run is bounded far inside any turn deadline.
+const pauseMs = 30_000;
 
 const result = early ?? await new Promise((resolve) => {
   let socket;
   const connectId = randomUUID();
   const sessionRequestId = randomUUID();
   const agentId = randomUUID();
+  const describeId = randomUUID();
+  const updateId = randomUUID();
   let phase = "challenge";
   let runId = null;
   let timer;
@@ -87,7 +114,7 @@ const result = early ?? await new Promise((resolve) => {
   let abortId = null;
   let abortCode = null;
   const totalAt = performance.now() + totalMs - abortWaitMs;
-  const totalTimer = setTimeout(() => fail("total_timeout"), totalMs - abortWaitMs);
+  const totalTimer = setTimeout(() => fail("total_timeout"), pause ? pauseMs : totalMs - abortWaitMs);
 
   function stamp(step) {
     timing[step] = Math.round(performance.now());
@@ -178,6 +205,10 @@ const result = early ?? await new Promise((resolve) => {
     } catch {
       // The outcome is already decided; a failing close must not keep it from being reported.
     }
+    if (pause) {
+      resolve(outcome);
+      return;
+    }
     // A copy, so a close after the answer cannot change what is reported.
     const answer = reportGateway && outcome.kind !== "not_admitted" ? { gateway: { ...gateway } } : {};
     const reported = outcome.runId === runKey ? { ...outcome, runId: request.messageId } : outcome;
@@ -185,13 +216,18 @@ const result = early ?? await new Promise((resolve) => {
   }
 
   function fail(code) {
+    if (pause) {
+      finish(goalControl("failed", null, code));
+      return;
+    }
     const deadlineCode = code === "terminal_timeout" || code === "total_timeout";
-    if (phase === "accepted" && !aborted && deadlineCode && (reconcile === null || reconcile.step === "wait")) {
+    // A goal is never aborted here: an abort pauses it, and only the engine's supervisor decides to stop one.
+    if (phase === "accepted" && !aborted && !goal && deadlineCode && (reconcile === null || reconcile.step === "wait")) {
       abortRun(code);
       return;
     }
     // A failed agent.wait path ends the turn exactly as the loss that started it would have.
-    const ended = reconcile !== null && !deadlineCode ? reconcile.lossCode : code;
+    const ended = reconcile?.lossCode && !deadlineCode ? reconcile.lossCode : code;
     if (phase === "challenge" || phase === "connect" || phase === "session") {
       finish({ kind: "not_admitted", admission: "not_submitted", code: ended });
     } else {
@@ -242,14 +278,35 @@ const result = early ?? await new Promise((resolve) => {
       params.provider = request.modelRef.slice(0, separator);
       params.model = request.modelRef.slice(separator + 1);
     }
+    submit("agent", params);
+  }
+
+  // The goal objective is text a user wrote, so it gets the same reset guard. The gateway refuses every other field on a
+  // goal start (identity prompt, provider, model, timeout, thinking): the model is pinned on the session instead.
+  function submitGoal() {
+    submit("chat.send", { sessionKey: request.sessionKey, message: neutralizeResetCommand(request.message),
+      idempotencyKey: runKey, intent: { kind: "session-goal-start", version: 1, issuedAtMs: Date.now() } });
+  }
+
+  function send(id, method, params) {
     try {
-      socket.send(JSON.stringify({ type: "req", id: agentId, method: "agent", params }));
+      socket.send(JSON.stringify({ type: "req", id, method, params }));
+      return true;
     } catch {
       fail("send_failed");
-      return;
+      return false;
     }
+  }
+
+  function submit(method, params) {
+    if (!send(agentId, method, params)) return;
     phase = "submitted";
     deadline(20_000, "admission_timeout");
+  }
+
+  // A refusal before anything was submitted: a turn was not admitted, a pause failed.
+  function reject(code) {
+    finish(pause ? goalControl("failed", null, code) : { kind: "not_admitted", admission: "rejected", code });
   }
 
   function sendConnect(id) {
@@ -280,7 +337,7 @@ const result = early ?? await new Promise((resolve) => {
   // gateway is restarting and a missing bootId leaves no way to tell, so neither resumes. The own abort ends the run.
   function lost(code, closeCode) {
     if (finished) return;
-    if (reconcile !== null || phase !== "accepted" || aborted || closeCode === 1012 ||
+    if ((reconcile !== null && !reconcile.original) || phase !== "accepted" || aborted || closeCode === 1012 ||
         typeof gateway.bootId !== "string" || gateway.bootId === "") {
       fail(code);
       return;
@@ -366,6 +423,69 @@ const result = early ?? await new Promise((resolve) => {
     if (reconcile.step === "wait" && frame.id === reconcile.waitId) waitAnswer(frame);
   }
 
+  // chat.send answers once, when the goal is started. The first run then goes on without this socket, so its terminal
+  // result comes from agent.wait on the original socket, with the one reconnect of a lost socket in `lost`.
+  function goalAnswer(frame) {
+    if (!frame.ok) {
+      const message = frame.error?.message;
+      reject(frame.error?.details?.reason === "goal-session-busy" ? "goal_busy" :
+        typeof message === "string" && message.includes("goal already exists") ? "goal_exists" : "goal_rejected");
+      return;
+    }
+    const payload = frame.payload;
+    if (!payload || typeof payload !== "object" || Array.isArray(payload) || payload.runId !== runKey ||
+        payload.status !== "started" || typeof payload.goalId !== "string" || !payload.goalId) {
+      fail("invalid_agent_response");
+      return;
+    }
+    runId = payload.runId;
+    stamp("accepted");
+    phase = "accepted";
+    // No per-run deadline: chat.send takes no timeout, so only the total deadline bounds the wait.
+    clearTimeout(timer);
+    reconcile = { lossCode: null, step: "wait", connectId: null, waitId: null, original: true };
+    waitForRun();
+  }
+
+  // goal_pause: describe the session and pause its goal only when it is active. An answer that cannot be read is a failure,
+  // never a "no_goal", because the caller releases a task on the strength of that answer. The one explicit "no_goal" is
+  // the gateway's own answer for a session key it does not know: ok with a session that is null.
+  function pauseAnswer(frame) {
+    if (phase === "describe" && frame.id === describeId) {
+      if (!frame.ok) {
+        fail("describe_rejected");
+        return;
+      }
+      const session = frame.payload?.session;
+      if (session === null) {
+        finish(goalControl("no_goal", null, null));
+        return;
+      }
+      const current = session?.goal ?? null;
+      if (!session || typeof session !== "object" || Array.isArray(session) ||
+          (current !== null && (typeof current !== "object" || Array.isArray(current) || typeof current.id !== "string" ||
+            !current.id || typeof current.status !== "string"))) {
+        fail("describe_invalid");
+        return;
+      }
+      if (current === null) {
+        finish(goalControl("no_goal", null, null));
+      } else if (current.status !== "active") {
+        finish(goalControl("not_active", current.status, null));
+      } else {
+        const params = { action: "pause", sessionKey: request.sessionKey, goalId: current.id, operationId: request.messageId,
+          issuedAtMs: Date.now() };
+        if (request.note !== "") params.note = request.note;
+        if (send(updateId, "sessions.goal.update", params)) phase = "update";
+      }
+      return;
+    }
+    if (phase === "update" && frame.id === updateId) {
+      if (frame.ok) finish(goalControl("paused", "paused", null));
+      else fail("update_rejected");
+    }
+  }
+
   // Only the socket currently in use may end the outcome: a late error or close on a replaced one is ignored.
   function open() {
     const ws = new WebSocket("ws://127.0.0.1:18789");
@@ -423,19 +543,34 @@ const result = early ?? await new Promise((resolve) => {
     }
     if (phase === "connect" && frame.id === connectId) {
       if (!isHelloOk(frame)) {
-        finish({ kind: "not_admitted", admission: "rejected", code: "connect_rejected" });
+        reject("connect_rejected");
         return;
       }
       stamp("helloOk");
       // A new bootId means a new gateway process, which no longer knows the runs of the old one.
       gateway.bootId = frame.payload.server?.bootId;
+      if (pause) {
+        // The connect deadline is spent; the pause deadline set at start covers the two steps that follow.
+        if (send(describeId, "sessions.describe", { key: request.sessionKey })) {
+          phase = "describe";
+          clearTimeout(timer);
+        }
+        return;
+      }
+      if (goal && !(Array.isArray(frame.payload.features?.capabilities) &&
+          frame.payload.features.capabilities.includes(goalCapability))) {
+        reject("goal_unsupported");
+        return;
+      }
       // Knowledge grants memory only to sessions with a durable chat type, which an `agent` request never records.
       // An operator `sessions.create` gives a new key one and adopts an existing one unchanged. A key that an earlier
       // bare `agent` request created never gains one and may be refused, so any answer sends the turn (that session
       // runs without Knowledge); until `agent` is sent nothing was submitted, so a missing answer is retryable.
+      const created = { key: request.sessionKey, idempotencyKey: `${request.messageId}:session` };
+      // A goal start runs on the model its session is pinned to, because chat.send takes none.
+      if (goal && request.modelRef !== null) created.model = request.modelRef;
       try {
-        socket.send(JSON.stringify({ type: "req", id: sessionRequestId, method: "sessions.create",
-          params: { key: request.sessionKey, idempotencyKey: `${request.messageId}:session` } }));
+        socket.send(JSON.stringify({ type: "req", id: sessionRequestId, method: "sessions.create", params: created }));
       } catch {
         fail("send_failed");
         return;
@@ -444,8 +579,23 @@ const result = early ?? await new Promise((resolve) => {
       deadline(20_000, "session_timeout");
       return;
     }
+    if (pause) {
+      pauseAnswer(frame);
+      return;
+    }
     if (phase === "session" && frame.id === sessionRequestId) {
-      submitAgent();
+      if (!goal) {
+        submitAgent();
+      } else if (frame.ok) {
+        submitGoal();
+      } else {
+        // Unlike a turn, a goal start gains nothing from a session without its pinned model, so a refusal ends it.
+        reject("session_rejected");
+      }
+      return;
+    }
+    if (goal && frame.id === agentId) {
+      if (phase === "submitted") goalAnswer(frame);
       return;
     }
     if ((phase !== "submitted" && phase !== "accepted") || frame.id !== agentId) return;

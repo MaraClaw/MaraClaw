@@ -6,6 +6,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from app.core.acl_locks import lock_tenants
+from app.core.domain.gateway import GatewayMessageStatus
 from app.core.logging import logger
 from app.dao.chat_dao import chat_session_dao
 from app.dao.gateway_message_dao import PendingDuplicateProbe, gateway_message_dao
@@ -57,7 +58,7 @@ async def insert_prepared_message(
         "sender_agent_id": sender_agent_id,
         "conversation_id": conversation_id,
         "content": content,
-        "status": "pending",
+        "status": GatewayMessageStatus.PENDING,
         "selected_slot": prepared.selected_slot,
         "guest_model_ref": prepared.guest_model_ref,
         "routing_reason": prepared.routing_reason,

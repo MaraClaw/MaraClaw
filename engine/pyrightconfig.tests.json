@@ -2,7 +2,7 @@
   "include": ["tests"],
   "extraPaths": [".", "tests"],
   "typeCheckingMode": "standard",
-  "pythonVersion": "3.14",
+  "pythonVersion": "3.15",
   "venvPath": ".",
   "venv": ".venv",
   "reportAny": "none",

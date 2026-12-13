@@ -2,7 +2,7 @@
 
 Centralizes provider URLs and provider-specific API parameters
 so they don't need to be duplicated across websocket.py, scheduler.py,
-task_executor.py, agent_tools.py, and feishu.py.
+agent_tools.py, and feishu.py.
 
 This module also exports shared LLM types, clients, and factory helpers
 from their owning modules for convenient access.

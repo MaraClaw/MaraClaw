@@ -12,6 +12,7 @@ from app.services.storage_runtime.channel_files import (
     GuestFileChangedError,
     GuestStamp,
     delete_guest_file_if_unchanged,
+    delete_matching_guest_files,
     open_guest_file,
     read_guest_file_stamped,
     stat_guest_file,
@@ -341,3 +342,47 @@ def test_delete_if_unchanged_refuses_a_symlinked_directory_on_the_path(tmp_path:
         _ = delete_guest_file_if_unchanged(root, "workspace/keep.txt", expected)
 
     assert (outside / "keep.txt").read_text() == "keep"
+
+
+def test_delete_matching_removes_only_the_regular_files_that_match(tmp_path: Path):
+    root = _agent(tmp_path)
+    outside = _outside(tmp_path)
+    directory = root / "state"
+    directory.mkdir()
+    _ = (directory / "a.copy").write_bytes(b"12345")
+    _ = (directory / "b.copy").write_bytes(b"")
+    _ = (directory / "a.keep").write_bytes(b"keep")
+    (directory / "dir.copy").mkdir()
+    (directory / "link.copy").symlink_to(outside / "keep.txt")
+
+    removed = delete_matching_guest_files(root, "state", "*.copy")
+
+    assert sorted(removed) == [("a.copy", 5), ("b.copy", 0)]
+    assert sorted(entry.name for entry in directory.iterdir()) == ["a.keep", "dir.copy", "link.copy"]
+    assert (outside / "keep.txt").read_text() == "keep"
+
+
+def test_delete_matching_with_an_empty_directory_works_in_the_agent_directory_itself(tmp_path: Path):
+    root = _agent(tmp_path)
+    _ = (root / "a.copy").write_bytes(b"12")
+    _ = (root / "workspace" / "b.copy").write_bytes(b"12")
+
+    assert delete_matching_guest_files(root, "", "*.copy") == [("a.copy", 2)]
+
+    assert (root / "workspace" / "b.copy").exists()
+
+
+def test_delete_matching_reports_a_missing_directory_and_refuses_a_symlinked_one(tmp_path: Path):
+    root = _agent(tmp_path)
+    outside = _outside(tmp_path)
+    (root / "state").symlink_to(outside, target_is_directory=True)
+    _ = (outside / "a.copy").write_bytes(b"12")
+
+    with pytest.raises(FileNotFoundError):
+        _ = delete_matching_guest_files(root, "missing", "*.copy")
+    with pytest.raises(OSError):
+        _ = delete_matching_guest_files(root, "state", "*.copy")
+    with pytest.raises(OSError):
+        _ = delete_matching_guest_files(root, "state/deeper", "*.copy")
+
+    assert (outside / "a.copy").exists()

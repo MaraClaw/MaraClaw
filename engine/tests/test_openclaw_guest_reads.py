@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
 from app.services import openclaw_guest_reads as guest_reads
@@ -48,7 +49,9 @@ def guests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def turn_of(agent: AgentRecord, session: Session) -> GatewayMessageRecord:
     """The engine row of ``session``'s turn: its message id and the reply binding its session key is made of."""
-    return GatewayMessageRecord(session.message, agent.id, "turn", status="delivered", reply_binding_id=session.binding)
+    return GatewayMessageRecord(
+        session.message, agent.id, "turn", status=GatewayMessageStatus.DELIVERED, reply_binding_id=session.binding
+    )
 
 
 def test_one_open_answers_every_turn_of_an_agent(tmp_path: Path, opens: list[Path]) -> None:

@@ -7,6 +7,7 @@ import anyio
 import pytest
 
 import test_chat_submission_postgres as receipt_fixtures
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.chat_dao import chat_session_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.gateway_report_delivery_dao import gateway_report_delivery_dao
@@ -51,7 +52,7 @@ async def seed_human_lane(db: ReceiptDatabase, user_id: UUID | None = None) -> l
                     "sender_user_id": member,
                     "conversation_id": str(session.id),
                     "content": str(index),
-                    "status": "pending",
+                    "status": GatewayMessageStatus.PENDING,
                     "created_at": datetime(2026, 10, 20, tzinfo=UTC) + timedelta(seconds=index),
                 }
             )

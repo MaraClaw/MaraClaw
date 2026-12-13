@@ -20,6 +20,7 @@ from tests.test_whatsapp_personal_surfaces import use_pool
 from tests.zalo_personal_fixtures import bind, channel_db, claimed, connected, message_for, receipt_db, route_for
 from tests.zalo_personal_lifecycle_fixtures import BRIDGE
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.agent_dao import agent_dao
 from app.dao.gateway_report_delivery_dao import gateway_report_delivery_dao
 from app.dao.zalo_personal_auth_dao import read_auth
@@ -125,7 +126,7 @@ async def test_pair_to_reply_relink_and_disconnect_commits_across_real_child(
                     )
                     gateway = await f.db.second.fetchone("SELECT id,sender_user_id,status FROM gateway_messages")
                     assert gateway is not None
-                    assert (gateway["sender_user_id"], gateway["status"]) == (f.sender_id, "pending")
+                    assert (gateway["sender_user_id"], gateway["status"]) == (f.sender_id, GatewayMessageStatus.PENDING)
                     assert await f.db.second.fetchval("SELECT count(*) FROM gateway_messages") == 1
                     intent = await f.db.second.fetchone("SELECT id,destination_id FROM gateway_report_deliveries")
                     assert intent is not None

@@ -3,6 +3,7 @@ from uuid import uuid4
 import pytest
 
 import test_openclaw_recovered_dispatch_postgres as fixtures
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.chat_dao import chat_message_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.db.session import transaction
@@ -106,7 +107,7 @@ async def test_unproven_or_revoked_receipt_preserves_delivered_head(
         stored = await gateway_message_dao.get_for_agent(case.native.id, db.agent.id)
         pending, _ = await gateway_message_dao.pending_dispatch_page(50)
     assert stored is not None
-    assert (stored.status, stored.result) == ("delivered", None)
+    assert (stored.status, stored.result) == (GatewayMessageStatus.DELIVERED, None)
     assert pending == []
 
 
@@ -146,4 +147,4 @@ async def test_recovery_reauthorizes_after_reading_guest_witness(
     async with transaction(db.first):
         stored = await gateway_message_dao.get_for_agent(case.native.id, db.agent.id)
     assert stored is not None
-    assert (stored.status, stored.result) == ("delivered", None)
+    assert (stored.status, stored.result) == (GatewayMessageStatus.DELIVERED, None)

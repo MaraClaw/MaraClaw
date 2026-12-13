@@ -169,6 +169,14 @@ def test_catalog_grants_scanned_pdf_ocr_pages():
     assert [plan.ocr_max_pages for plan in ORGANIZATION_PLANS] == list(OrganizationOcrPageLimit)
 
 
+def test_tiers_run_one_task_goal_per_agent_except_ultra_which_runs_three():
+    assert [(tier, tier.concurrent_task_goals) for tier in OrganizationPlanId] == [
+        (OrganizationPlanId.PRO, 1),
+        (OrganizationPlanId.MAX, 1),
+        (OrganizationPlanId.ULTRA, 3),
+    ]
+
+
 def test_catalog_prices_the_organization_fee_per_month():
     assert [(plan.id, plan.monthly_price_usd, plan.included_accounts) for plan in ORGANIZATION_PLANS] == [
         (OrganizationPlanId.PRO, 79, 5),

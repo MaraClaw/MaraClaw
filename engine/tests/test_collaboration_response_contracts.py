@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from httpx import ASGITransport, AsyncClient
 from pydantic import TypeAdapter, ValidationError
-from typing_extensions import TypeForm
+from typing_extensions import TypeForm  # noqa: UP035 - pydantic TypeAdapter and GetPydanticSchema are typed against typing_extensions.TypeForm
 
 from app.api import advanced, agents, background_tasks, okr, relationships
 from app.core import permissions

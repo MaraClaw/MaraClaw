@@ -82,5 +82,5 @@ async def test_google_sso_callback_redacts_invalid_token_payload(monkeypatch: py
     assert response.body == b"Auth failed: Token exchange error"
     assert provider.user_info_calls == 0
     assert len(log_recorder.error_messages) == 1
-    assert all(sentinel not in message for message in log_recorder.error_messages for sentinel in secret_sentinels)
+    assert all(secret not in message for message in log_recorder.error_messages for secret in secret_sentinels)
     assert "access token" in log_recorder.error_messages[0].lower()

@@ -3,28 +3,28 @@
 # Linux docker CLI for pywhales (host binaries are the wrong OS).
 FROM docker:29.10.1-cli AS dockercli
 
-FROM node:26.14.0-trixie-slim AS whatsapp
+FROM node:26.15.0-trixie-slim AS whatsapp
 WORKDIR /bridge
 COPY connectors/whatsapp/package.json connectors/whatsapp/package-lock.json ./
 RUN npm ci
 COPY connectors/whatsapp/ ./
 RUN npm test && npm run build && npm prune --omit=dev
 
-FROM node:26.14.0-trixie-slim AS zalo_personal
+FROM node:26.15.0-trixie-slim AS zalo_personal
 WORKDIR /bridge
 COPY connectors/zalo_personal/package.json connectors/zalo_personal/package-lock.json ./
 RUN npm ci
 COPY connectors/zalo_personal/ ./
 RUN npm test && npm prune --omit=dev
 
-FROM node:26.14.0-trixie-slim AS zalo_bot
+FROM node:26.15.0-trixie-slim AS zalo_bot
 WORKDIR /bridge
 COPY connectors/zalo_bot/package.json connectors/zalo_bot/package-lock.json ./
 RUN npm ci --ignore-scripts
 COPY connectors/zalo_bot/ ./
 RUN npm test
 
-FROM python:3.15.2-slim-trixie AS deps
+FROM python:3.15.3-slim-trixie AS deps
 
 ARG APT_MIRROR=deb.debian.org
 WORKDIR /app
@@ -37,7 +37,7 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
     apt-get install -y --no-install-recommends \
         gcc=4:14.2.0-1 \
         g++=4:14.2.0-1 \
-        libc6-dev=2.41-12+deb13u5 \
+        libc6-dev=2.41-12+deb13u6 \
         libpq-dev=17.12-0+deb13u1 \
         libcairo2=1.18.4-1+b1 \
         libpango-1.0-0=1.56.3-1 \
@@ -56,7 +56,7 @@ ARG MARACLAW_TORCH_INDEX_URL
 RUN set -eu; set --; \
     if [ -n "${MARACLAW_PIP_INDEX_URL:-}" ]; then set -- "$@" --index-url "$MARACLAW_PIP_INDEX_URL"; fi; \
     if [ -n "${MARACLAW_PIP_TRUSTED_HOST:-}" ]; then set -- "$@" --trusted-host "$MARACLAW_PIP_TRUSTED_HOST"; fi; \
-    pip install --no-cache-dir "$@" uv==0.13.13 && \
+    pip install --no-cache-dir "$@" uv==0.13.15 && \
     uv export --locked --no-dev --no-emit-project --format requirements.txt --output-file /tmp/requirements.txt && \
     uv pip install --system --no-cache --require-hashes "$@" \
         --extra-index-url "${MARACLAW_TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}" \
@@ -77,7 +77,7 @@ RUN --mount=type=secret,id=hf_token,env=HF_TOKEN \
     rm -f /tmp/fetch_docling_models.py
 
 # ─── Production ─────────────────────────────────────────
-FROM python:3.15.2-slim-trixie AS production
+FROM python:3.15.3-slim-trixie AS production
 
 ARG APT_MIRROR=deb.debian.org
 ARG TINI_VERSION=0.19.0-3+b8
@@ -107,7 +107,7 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
         fonts-wqy-microhei=0.2.0-beta-4 \
         fonts-wqy-zenhei=0.9.45-8 \
         fonts-noto-cjk=1:20240730+repack1-1 \
-        chromium=156.0.8078.129-1~deb13u1 && \
+        chromium=156.0.8078.149-1~deb13u1 && \
     fc-cache -f && \
     rm -rf /var/lib/apt/lists/*
 
@@ -137,7 +137,7 @@ COPY --from=zalo_personal --chown=maraclaw:maraclaw /bridge/node_modules/ /app/c
 COPY --from=zalo_bot --chown=maraclaw:maraclaw /bridge/package.json /app/connectors/zalo_bot/package.json
 COPY --from=zalo_bot --chown=maraclaw:maraclaw /bridge/dist/src/ /app/connectors/zalo_bot/dist/src/
 COPY --from=zalo_bot --chown=maraclaw:maraclaw /bridge/dist/vendor/ /app/connectors/zalo_bot/dist/vendor/
-RUN test "$(node --version)" = "v26.14.0"
+RUN test "$(node --version)" = "v26.15.0"
 
 # Prove docling converts in this image, offline from the baked weights (not host-only).
 RUN python /app/scripts/verify_docling.py

@@ -6,7 +6,7 @@ from pathlib import Path
 from app.api.background_tasks import schedule_background_task
 from app.core.domain.tasks import TaskPriority, TaskStatus, TaskType
 from app.core.logging import logger
-from app.dao.task_dao import task_dao
+from app.dao.task_dao import task_dao, task_log_dao
 from app.db.session import connection_ctx
 from app.services.agent_tool_exec.registry import ToolArguments, tool_arg_str
 
@@ -57,9 +57,10 @@ async def _manage_tasks(
             priority = TaskPriority(args.get("priority", "medium"))
         except ValueError:
             return "Invalid task type or priority"
-        from app.services.task_lease import claim_task
+        from app.services.task_lease import BUSY_AGENT_LOG, claim_task
 
-        # Claimed with the row in one transaction, so a start that never runs is recovered through the lease.
+        # Claimed with the row in one transaction, so a start that never runs is recovered through the lease. An agent
+        # already at its limit of task goals leaves the new task pending, with a log row saying why.
         async with connection_ctx():
             task = await task_dao.create(
                 obj_in={
@@ -76,12 +77,17 @@ async def _manage_tasks(
                 }
             )
             claim = await claim_task(task.id, agent_id) if task_type == "todo" else None
+            if task_type == "todo" and claim is None:
+                _ = await task_log_dao.create(obj_in={"task_id": task.id, "content": BUSY_AGENT_LOG})
 
         if task_type == "todo":
-            from app.services.task_executor import execute_task
+            if claim is not None:
+                from app.services.task_executor import execute_task
 
-            schedule_background_task(execute_task(task.id, agent_id, claim), f"execute task {task.id}")
+                schedule_background_task(execute_task(task.id, agent_id, claim), f"execute task {task.id}")
             await _sync_tasks_to_file(agent_id, ws)
+            if claim is None:
+                return f"✅ Task created: {title} - {BUSY_AGENT_LOG}"
             return f"✅ Task created: {title} - auto-execution started"
         # Supervision task - reminder engine will pick it up
         target = args.get("supervision_target_name", "someone")
@@ -98,6 +104,10 @@ async def _manage_tasks(
         if not task:
             return f"No task found matching '{title}'"
         old = task.status
+        if task_status != old:
+            from app.services.task_goal_supervisor import CHANGED_PAUSE_NOTE, stop_task_goal
+
+            await stop_task_goal(task, CHANGED_PAUSE_NOTE)
         updates: dict[str, object] = {"status": task_status}
         if args["status"] == "done":
             updates["completed_at"] = datetime.now(UTC)
@@ -110,6 +120,9 @@ async def _manage_tasks(
         if not task:
             return f"No task found matching '{title}'"
         task_title = task.title
+        from app.services.task_goal_supervisor import DELETED_PAUSE_NOTE, stop_task_goal
+
+        await stop_task_goal(task, DELETED_PAUSE_NOTE, log_failure=False)
         _ = await task_dao.delete_with_logs(task.id)
         await _sync_tasks_to_file(agent_id, ws)
         return f"✅ Task deleted: {task_title}"

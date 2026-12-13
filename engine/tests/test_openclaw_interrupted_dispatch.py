@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
 from app.services import (
@@ -49,8 +50,8 @@ class Lane:
     predecessor: GatewayMessageRecord
     successor: GatewayMessageRecord
     rows: dict[UUID, GatewayMessageRecord] = field(default_factory=dict)
-    statuses: list[str] = field(default_factory=list)
-    wakes: list[tuple[str, list[UUID]]] = field(default_factory=list)
+    statuses: list[GatewayMessageStatus] = field(default_factory=list)
+    wakes: list[tuple[GatewayMessageStatus, list[UUID]]] = field(default_factory=list)
     released: AsyncMock = field(default_factory=AsyncMock)
 
     def __post_init__(self) -> None:
@@ -60,9 +61,9 @@ class Lane:
     def pending_heads(self) -> list[UUID]:
         """Mirror of ``pending_dispatch_page``: a pending row is a head only when nothing earlier holds the lane."""
         rows = sorted(self.rows.values(), key=lambda r: (r.created_at, r.id))
-        if any(row.status == "delivered" for row in rows):
+        if any(row.status == GatewayMessageStatus.DELIVERED for row in rows):
             return []
-        return [row.id for row in rows if row.status == "pending"][:1]
+        return [row.id for row in rows if row.status == GatewayMessageStatus.PENDING][:1]
 
     async def pending_dispatch_page(
         self, limit: int, *, after: tuple[datetime, UUID] | None = None
@@ -75,7 +76,7 @@ class Lane:
     ) -> tuple[list[GatewayMessageRecord], None]:
         """Stand-in for whichever delivered-lane read the scanner gains; same shape as the pending page."""
         assert after is None
-        return [row for row in self.rows.values() if row.status == "delivered"][:limit], None
+        return [row for row in self.rows.values() if row.status == GatewayMessageStatus.DELIVERED][:limit], None
 
     async def get_for_agent(self, message_id: UUID, agent_id: UUID) -> GatewayMessageRecord | None:
         row = self.rows.get(message_id)
@@ -85,14 +86,14 @@ class Lane:
         self, message_id: UUID, agent_id: UUID, *, result: str, now: datetime, binding_id: UUID | None = None
     ) -> GatewayMessageRecord | None:
         row = await self.get_for_agent(message_id, agent_id)
-        if row is None or row.status not in ("pending", "delivered"):
+        if row is None or row.status not in (GatewayMessageStatus.PENDING, GatewayMessageStatus.DELIVERED):
             return None
         if binding_id is not None and row.reply_binding_id != binding_id:
             return None
-        done = replace(row, status="completed", result=result, completed_at=now)
+        done = replace(row, status=GatewayMessageStatus.COMPLETED, result=result, completed_at=now)
         self.rows[message_id] = done
         if message_id == self.predecessor.id:
-            self.statuses.append("completed")
+            self.statuses.append(GatewayMessageStatus.COMPLETED)
         return done
 
     def wake(self, _agent: AgentRecord, _message_id: UUID) -> None:
@@ -115,7 +116,7 @@ def _lane(monkeypatch: pytest.MonkeyPatch, session: Session, index: int) -> Lane
         id=UUID(session.messages[index]),
         agent_id=agent.id,
         content="first",
-        status="delivered",
+        status=GatewayMessageStatus.DELIVERED,
         conversation_id=LANE,
         created_at=T0,
         delivered_at=T0 + timedelta(seconds=1),
@@ -195,11 +196,11 @@ async def test_a_turn_a_restart_ended_is_settled_and_its_successor_woken(
     scanner = module.OpenClawDispatchReconciler()
     assert lane.pending_heads() == []
     _ = await scanner.scan_once()
-    assert lane.rows[lane.predecessor.id].status == "completed"
+    assert lane.rows[lane.predecessor.id].status == GatewayMessageStatus.COMPLETED
     assert lane.rows[lane.predecessor.id].result == notice
-    assert lane.rows[lane.successor.id].status == "pending"
-    assert ("completed", [lane.successor.id]) in lane.wakes
-    assert lane.statuses == ["delivered", "completed"]
+    assert lane.rows[lane.successor.id].status == GatewayMessageStatus.PENDING
+    assert (GatewayMessageStatus.COMPLETED, [lane.successor.id]) in lane.wakes
+    assert lane.statuses == [GatewayMessageStatus.DELIVERED, GatewayMessageStatus.COMPLETED]
     assert_never_resubmitted(lane)
 
 
@@ -224,7 +225,7 @@ async def test_uncertain_evidence_leaves_the_predecessor_delivered(
     lane = lane_of(session, index)
     guest(guest_root, guest_rows)
     _ = await module.OpenClawDispatchReconciler().scan_once()
-    assert lane.rows[lane.predecessor.id].status == "delivered"
-    assert lane.statuses == ["delivered"]
+    assert lane.rows[lane.predecessor.id].status == GatewayMessageStatus.DELIVERED
+    assert lane.statuses == [GatewayMessageStatus.DELIVERED]
     assert lane.wakes == []
     assert_never_resubmitted(lane)

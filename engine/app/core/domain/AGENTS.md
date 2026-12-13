@@ -16,6 +16,7 @@ Domain modules import only the standard library; `__init__.py` contains only a d
 | `notifications.py` | `BroadcastJobStatus` | `broadcast_jobs.status` check in `scripts/schema_baseline.sql`; registered in `scripts/api_contract_registry.py` |
 | `tasks.py` | `TaskType`, `TaskStatus`, `TaskPriority` | `task_type_enum`, `task_status_enum`, `task_priority_enum` |
 | `triggers.py` | `TriggerExecutionStatus` | `trigger_executions.status` |
+| `gateway.py` | `GatewayMessageStatus` | `gateway_messages.status` is `VARCHAR(20)` with no `CHECK`; DAO SQL and the partial indexes in `scripts/schema_baseline.sql` spell the three literals, keep them in step |
 | `focus.py` | `FocusStatus`, `FocusKind` | `agent_focus_items.status` / `kind` |
 | `okr.py` | `PeriodFrequency`, `KeyResultStatus` | OKR period and key-result rows |
 | `documents.py` | `DocumentScope`, `DocumentType`, `DocumentOcrState` | `document_ocr_jobs.scope` and `state` checks in `scripts/schema_baseline.sql`; `DocumentType` is also the `kind` of the document previews returned by `api/files.py`; not registered in the API contract |
@@ -34,7 +35,7 @@ Domain modules import only the standard library; `__init__.py` contains only a d
 ## Changing a value
 
 - A new or renamed member mirrors into every place in the table: the Postgres `CREATE TYPE` (or `CHECK`/default) in `scripts/schema_baseline.sql`, every `Enum(str_from_row(...))` decode in `records/`, and the routes and schemas that type it. Editing a fresh definition does not alter an existing database; guarded legacy upgrades are explicitly listed in `../../scripts/AGENTS.md`.
-- `scripts/api_contract_registry.py` `ENUM_TYPES` registers every enum here except `PeriodFrequency`, `DocumentScope`, `DocumentType` and `DocumentOcrState`. Adding a member changes `contracts/api-contract.json` and the generated frontend validators; refresh and check them as described in `contracts/README.md`.
+- `scripts/api_contract_registry.py` `ENUM_TYPES` registers every enum here except `PeriodFrequency`, `DocumentScope`, `DocumentType`, `DocumentOcrState` and `GatewayMessageStatus` (the only schema typing it, the gateway-messages route response, is outside the contract closure). Adding a member changes `contracts/api-contract.json` and the generated frontend validators; refresh and check them as described in `contracts/README.md`.
 - Decoding records with `Enum(value)` raises `ValueError` on an unknown stored value. Treat a rejected row as a schema/baseline mismatch, not something to coerce.
 - A new channel: add `ChannelType` and `channel_type_enum` together, then follow the registry steps in `services/channels/AGENTS.md`.
 

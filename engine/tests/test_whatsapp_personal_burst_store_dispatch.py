@@ -14,6 +14,7 @@ from tests.test_whatsapp_personal_burst_store_fixtures import (
     receive,
 )
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.personal_burst_dao import personal_burst_dao
 from app.dao.personal_burst_dispatch_dao import personal_burst_dispatch_dao as dispatch
@@ -134,7 +135,11 @@ async def test_cancel_preserves_originals_quota_and_transcript_and_removes_queue
         )
         head = await dispatch.head(f.scope.agent_id, f.scope.transcript_session_id)
     # Then the row leaves the FIFO and chat history, the undelivered intent is gone, nothing is refunded.
-    assert gateway == {"status": "completed", "conversation_id": None, "result": BURST_CANCELLED_RESULT}
+    assert gateway == {
+        "status": GatewayMessageStatus.COMPLETED,
+        "conversation_id": None,
+        "result": BURST_CANCELLED_RESULT,
+    }
     assert left == {"intents": 0, "transcript": 2, "quota": before["q"]}
     assert head is None
     assert [m.text for m in await members_of(f, batch.gateway_id)] == ["a", "b"]

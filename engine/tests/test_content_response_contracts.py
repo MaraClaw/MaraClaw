@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import TypeAdapter, ValidationError
 from tests.rate_limit_fakes import install_limiter_redis
 from tests.transaction_pool_fakes import CountingPool
-from typing_extensions import TypeForm
+from typing_extensions import TypeForm  # noqa: UP035 - pydantic TypeAdapter and GetPydanticSchema are typed against typing_extensions.TypeForm
 
 from app.api import clawbook, files, pages, skills, upload
 from app.core.domain.users import UserRole

@@ -9,6 +9,7 @@ from tests.channel_submission_fixtures import ChannelDatabase, channel_db, recei
 from tests.personal_burst_fixtures import rows, scalar
 from tests.test_whatsapp_personal_integration import connected, message_for, target_for
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.db.session import transaction
 from app.records.outbound_plan import OutboundChunk
 from app.records.whatsapp_personal import PersonalConnection
@@ -40,7 +41,7 @@ async def exchange(lane: Lane, native: str) -> str:
     turn = (await claim(lane)).message
     assert turn is not None
     assert (turn.status, turn.content, turn.conversation_id) == (
-        "delivered",
+        GatewayMessageStatus.DELIVERED,
         "self message",
         str(lane.linked.transcript),
     )
@@ -150,7 +151,11 @@ async def test_replay_and_assistant_echo_add_no_charge_after_quota_is_exhausted(
     assert await scalar(lane.linked, "SELECT count(*) FROM personal_burst_inputs WHERE outcome = 'accepted'") == 3
     notices = await rows(lane.linked, "SELECT * FROM gateway_messages WHERE routing_reason = 'whatsapp_busy'")
     assert len(notices) == 1
-    assert (notices[0]["status"], notices[0]["conversation_id"], notices[0]["content"]) == ("completed", None, "")
+    assert (notices[0]["status"], notices[0]["conversation_id"], notices[0]["content"]) == (
+        GatewayMessageStatus.COMPLETED,
+        None,
+        "",
+    )
     assert rejected[0]["notice_id"] == await scalar(
         lane.linked, "SELECT id FROM personal_busy_notices WHERE reason = 'quota'"
     )

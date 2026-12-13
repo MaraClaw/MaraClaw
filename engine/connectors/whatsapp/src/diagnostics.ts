@@ -2,7 +2,8 @@ import { z } from 'zod';
 import type { Peer } from './peer.js';
 
 const categorySchema = z.enum(['pre-key', 'session', 'sender-key', 'sender-key-memory', 'app-state-sync-key',
-  'app-state-sync-version', 'lid-mapping', 'device-list', 'tctoken', 'identity-key', 'creds', 'other']);
+  'app-state-sync-version', 'lid-mapping', 'device-list', 'tctoken', 'identity-key', 'message-secret', 'creds',
+  'other']);
 const issueSchema = z.enum(['invalid_type', 'too_big', 'too_small', 'invalid_format', 'not_multiple_of',
   'unrecognized_keys', 'invalid_union', 'invalid_key', 'invalid_element', 'invalid_value', 'custom']);
 const dropReasonSchema = z.enum(['not_notify', 'identity_unavailable', 'non_self', 'missing_content', 'stub',
@@ -13,8 +14,8 @@ export const diagnosticSchema = z.strictObject({
   stage: z.enum(['init', 'auth_initial_decode', 'auth_read', 'auth_key_decode', 'auth_write_encode', 'auth_rpc',
     'connection', 'reconnect', 'identity', 'intake', 'send', 'stop', 'bridge_eof', 'worker_exit']),
   event: z.enum(['start', 'committed', 'failure', 'update', 'finished']),
-  operation: z.enum(['auth_get', 'auth_set', 'creds_set']).optional(),
-  category: categorySchema.optional(), categories: z.array(categorySchema).max(12).optional(), rpc_id: z.uuid().optional(),
+  operation: z.enum(['auth_get', 'auth_set', 'creds_set', 'auth_list_ids']).optional(),
+  category: categorySchema.optional(), categories: z.array(categorySchema).max(13).optional(), rpc_id: z.uuid().optional(),
   count: z.int().min(0).max(1000000).optional(), dropped: z.int().min(0).max(1000000).optional(),
   drop_reasons: z.array(dropReasonSchema).max(10).optional(), event_kind: z.enum(['notify', 'append']).optional(),
   has_request_id: z.boolean().optional(),

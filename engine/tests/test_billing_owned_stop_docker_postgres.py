@@ -87,8 +87,8 @@ async def test_paid_checkpoint_stops_only_owned_guest_and_observes_absence(
     monkeypatch.setattr(stops.agent_manager, "docker_client", client)
     workspace = tmp_path / str(first) / "workspace"
     workspace.mkdir(parents=True)
-    sentinel = workspace / "keep.txt"
-    sentinel.write_text("retained", encoding="utf-8")
+    keep_file = workspace / "keep.txt"
+    keep_file.write_text("retained", encoding="utf-8")
     await s.db.execute("UPDATE agents SET heartbeat_enabled=false, status='running' WHERE id=%(a)s", {"a": first})
     assert await worker.run_overdue_pass(now=cutoff) is None
     await pay(s, payer, cutoff)
@@ -133,7 +133,7 @@ async def test_paid_checkpoint_stops_only_owned_guest_and_observes_absence(
         foreign_state = client.container.inspect(foreign).state
         assert foreign_state is not None
         assert foreign_state.running is True
-        assert sentinel.read_text(encoding="utf-8") == "retained"
+        assert keep_file.read_text(encoding="utf-8") == "retained"
         assert await s.db.fetchone("SELECT heartbeat_enabled,status FROM agents WHERE id=%(a)s", {"a": first}) == {
             "heartbeat_enabled": False,
             "status": "stopped",

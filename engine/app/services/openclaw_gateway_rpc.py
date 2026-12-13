@@ -6,13 +6,16 @@ import asyncio
 import json
 import os
 import re
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
+from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from threading import Event
 from time import monotonic
 from typing import Annotated, ClassVar, Literal, assert_never, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import anyio
 from pydantic import (
@@ -25,7 +28,7 @@ from pydantic import (
     ValidatorFunctionWrapHandler,
     field_validator,
 )
-from pywhales import CancelToken, ClientNotFoundError, observation
+from pywhales import CancelToken, ClientNotFoundError, DockerClient, observation
 from pywhales.client_config import ParsingError
 from pywhales.exceptions import DockerException, ObservationCancelled, ObservationLimitError, ObservationTimeout
 
@@ -42,10 +45,10 @@ from app.services.onboarding_greeting import build_identity_context
 from app.services.openclaw_channel_media import channel_input
 from app.services.openclaw_gateway_stream import EXEC_POLICY, DeltaRelay, streams_to_web
 from app.services.openclaw_native_capacity import native_capacity
-from app.services.openclaw_turns import runtime_session_key
-from app.services.openclaw_update_exclusion import guest_write_section
+from app.services.openclaw_turns import is_task_goal_message, runtime_session_key, task_goal_session_key
+from app.services.openclaw_update_exclusion import guest_busy, guest_write_section
 from app.services.openclaw_update_gate import assert_work_allowed
-from app.services.response_identity import identity_prompt, response_guard
+from app.services.response_identity import ResponseGuard, identity_prompt, response_guard
 from app.services.turn_timing import AdapterTiming, TurnTimeline
 
 
@@ -111,6 +114,28 @@ class UncertainOutcome:
 
 
 NativeTurnOutcome = TerminalOutcome | NotAdmittedOutcome | UncertainOutcome
+
+
+class GoalPauseResult(StrEnum):
+    """How one goal pause ended: the goal was paused, was not there, was not active, or the pause could not be made."""
+
+    PAUSED = "paused"
+    NO_GOAL = "no_goal"
+    NOT_ACTIVE = "not_active"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class GoalPauseOutcome:
+    """What one goal pause settled: the adapter's answer, or ``failed`` with a ``code`` naming what went wrong.
+
+    ``status`` is the goal's status as the adapter read it, when it did.
+    """
+
+    result: GoalPauseResult
+    status: str | None
+    code: str | None
+
 
 # The guest hot-reloads a changed model allowlist 1 to 2.6 s after the engine writes it, and the gateway refuses a turn
 # that reaches it inside that window. Such a turn never started, so it runs again after each of these waits (three
@@ -238,6 +263,19 @@ _wire = TypeAdapter(Annotated[_WireTerminal | _WireNotAdmitted | _WireUncertain,
 _policy = EXEC_POLICY
 
 
+class _WireGoalControl(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True, strict=True)
+    version: Literal[1]
+    kind: Literal["goal_control"]
+    message_id: str = Field(alias="messageId")
+    result: GoalPauseResult
+    status: str | None
+    code: str | None
+
+
+_goal_control_wire = TypeAdapter(_WireGoalControl)
+
+
 def _adapter_timing(wire: _WireTiming | None) -> AdapterTiming | None:
     return None if wire is None else AdapterTiming(wire.hello_ok, wire.accepted, wire.terminal)
 
@@ -290,7 +328,22 @@ def _parse_outcome(output: str, message_id: str) -> NativeTurnOutcome:
             assert_never(outcome)
 
 
-def _execute(container_id: str, payload_name: str, cancel: Event) -> str:
+def _parse_goal_control(output: str, operation_id: str) -> GoalPauseOutcome:
+    try:
+        wire = _goal_control_wire.validate_json(output)
+    except ValidationError:
+        return GoalPauseOutcome(GoalPauseResult.FAILED, None, "invalid_output")
+    if wire.message_id != operation_id:
+        return GoalPauseOutcome(GoalPauseResult.FAILED, None, "invalid_output")
+    return GoalPauseOutcome(wire.result, wire.status, wire.code)
+
+
+_TURN_EXEC_SECONDS = 960
+# The adapter ends a goal pause by itself after 30 s; this is the exec deadline around it, far below a turn's.
+GOAL_PAUSE_EXEC_SECONDS = 45
+
+
+def _execute(container_id: str, payload_name: str, cancel: Event, seconds: int = _TURN_EXEC_SECONDS) -> str:
     from app.services.agent_manager import agent_manager
 
     client = agent_manager.docker_client
@@ -299,47 +352,76 @@ def _execute(container_id: str, payload_name: str, cancel: Event) -> str:
     argv = guarded_argv(
         ["node", "/home/node/custom-state/.maraclaw-rpc.mjs", f"/home/node/custom-state/{payload_name}"]
     )
-    with observation(_policy, deadline=monotonic() + 960, cancel=cancel):
-        return client.container.execute(container_id, argv, stream=False, timeout=960)
+    with observation(_policy, deadline=monotonic() + seconds, cancel=cancel):
+        return client.container.execute(container_id, argv, stream=False, timeout=seconds)
 
 
-async def execute_gateway_turn(
-    agent: AgentRecord, message: GatewayMessageRecord, *, timing: TurnTimeline | None = None, attempt: int = 1
-) -> NativeTurnOutcome:
-    """Execute one claimed turn without settling or replaying the durable message.
+@dataclass(frozen=True, slots=True)
+class _Refused:
+    """A guest call that never reached the guest (``not_submitted``) or whose result is unknown; ``code`` says why."""
 
-    ``attempt`` above 1 is a rerun of a turn the gateway refused unseen: the adapter submits it under its own
-    idempotency key because the gateway replays the cached refusal of a duplicate one.
-    """
-    from app.services.agent_manager import agent_manager
+    admission: Literal["not_submitted", "unknown"]
+    code: str
+
+    def outcome(self, message_id: str) -> NativeTurnOutcome:
+        if self.admission == "not_submitted":
+            return NotAdmittedOutcome(message_id, "not_submitted", self.code)
+        return UncertainOutcome(message_id, "unknown", None, self.code)
+
+
+@dataclass(frozen=True, slots=True)
+class _TurnContext:
+    """What only a claimed turn adds to a guest call: platform loss events, the work gate, timings and streaming."""
+
+    message: GatewayMessageRecord
+    timing: TurnTimeline | None
+    stream_reply: bool
+    guard: ResponseGuard | None
+
+
+type _BuildPayload = Callable[[AgentRecord, Path], Awaitable[dict[str, object] | _Refused]]
+
+
+def _prepare_failed(agent: AgentRecord, exc: Exception) -> _Refused:
+    logger.warning(
+        "[OpenClaw] native turn preparation failed agent={} code=prepare_failed error={}",
+        agent.id,
+        type(exc).__name__,
+    )
+    return _Refused("not_submitted", "prepare_failed")
+
+
+async def _prepare_adapter(agent_dir: Path) -> None:
     from app.services.openclaw_gateway_config import prepare_native_gateway_files
 
-    message_id = str(message.id)
-    client = agent_manager.docker_client
-    if client is None:
-        return NotAdmittedOutcome(message_id, "not_submitted", "guest_unavailable")
-    try:
-        stream_reply = await streams_to_web(message)
-        guard = await response_guard(agent, message.guest_model_ref) if stream_reply else None
-    except Exception as exc:
-        logger.warning(
-            "[OpenClaw] native turn preparation failed agent={} code=prepare_failed error={}",
-            agent.id,
-            type(exc).__name__,
-        )
-        return NotAdmittedOutcome(message_id, "not_submitted", "prepare_failed", None)
+    await drain_on_cancel(anyio.to_thread.run_sync(prepare_native_gateway_files, agent_dir))
+
+
+async def _call_guest(
+    client: DockerClient,
+    agent: AgentRecord,
+    build: _BuildPayload,
+    *,
+    turn: _TurnContext | None = None,
+    exec_seconds: int | None = None,
+) -> str | _Refused:
+    """Run one adapter request in the agent's owned guest and return the adapter's output.
+
+    Shared by a claimed turn and a background goal pause: the guest-write exclusion, the agent re-read, the owned
+    running guest, the request file staged beside the adapter and the bounded exec. ``build`` makes the request
+    once the guest is known to run. A ``turn`` adds what only a claimed turn does: report a lost guest, hold the
+    work gate right before the exec, mark timings and relay streamed deltas. ``exec_seconds`` replaces a turn's
+    exec deadline with a shorter one.
+    """
+    from app.services.agent_manager import agent_manager
+
     async with guest_write_section(agent.id):
         try:
             fresh = await agent_dao.get(agent.id)
         except Exception as exc:
-            logger.warning(
-                "[OpenClaw] native turn preparation failed agent={} code=prepare_failed error={}",
-                agent.id,
-                type(exc).__name__,
-            )
-            return NotAdmittedOutcome(message_id, "not_submitted", "prepare_failed", None)
+            return _prepare_failed(agent, exc)
         if fresh is None or fresh.creator_id != agent.creator_id or fresh.tenant_id != agent.tenant_id:
-            return NotAdmittedOutcome(message_id, "not_submitted", "agent_changed")
+            return _Refused("not_submitted", "agent_changed")
         guest = guest_resolutions.get(fresh)
         try:
             if guest is None:
@@ -350,8 +432,9 @@ async def execute_gateway_turn(
 
                 guest = await drain_on_cancel(native_capacity().run(inspect))
                 if guest is None:
-                    await report_missing_guest(fresh)
-                    return NotAdmittedOutcome(message_id, "not_submitted", "guest_unavailable")
+                    if turn is not None:
+                        await report_missing_guest(fresh)
+                    return _Refused("not_submitted", "guest_unavailable")
                 guest_resolutions.put(fresh, guest)
 
             def inspect_state() -> tuple[bool, bool]:
@@ -379,49 +462,26 @@ async def execute_gateway_turn(
             ValidationError,
         ):
             guest_resolutions.drop(agent.id)
-            return NotAdmittedOutcome(message_id, "not_submitted", "guest_unavailable")
+            return _Refused("not_submitted", "guest_unavailable")
         if not running:
             guest_resolutions.drop(agent.id)
-            if stopped:
+            if stopped and turn is not None:
                 await report_stopped_guest(fresh)
-            return NotAdmittedOutcome(message_id, "not_submitted", "guest_unavailable")
-        await clear_stopped_guest_loss(fresh.id)
-        try:
-            identity_context = await build_identity_context(fresh, message.sender_user_id)
-        except Exception as exc:
-            logger.warning(
-                "[OpenClaw] native turn preparation failed agent={} code=prepare_failed error={}",
-                agent.id,
-                type(exc).__name__,
-            )
-            return NotAdmittedOutcome(message_id, "not_submitted", "prepare_failed", None)
+            return _Refused("not_submitted", "guest_unavailable")
+        if turn is not None:
+            await clear_stopped_guest_loss(fresh.id)
         try:
             agent_dir = agent_manager._agent_dir(agent.id)
-            await drain_on_cancel(anyio.to_thread.run_sync(prepare_native_gateway_files, agent_dir))
-            input_text, media_instruction = await channel_input(fresh, message)
+            payload = await build(fresh, agent_dir)
+            if isinstance(payload, _Refused):
+                return payload
             payload_name = f".maraclaw-rpc-{uuid4()}.json"
             payload_path = Path(agent_dir) / payload_name
-            payload = {
-                "version": 2 if stream_reply else 1,
-                "messageId": message_id,
-                "sessionKey": runtime_session_key(message),
-                "message": input_text,
-                "modelRef": message.guest_model_ref,
-                "extraSystemPrompt": f"{identity_prompt()}\n\n{identity_context}"
-                + (f"\n\n{media_instruction}" if media_instruction else ""),
-                "timeoutSeconds": 840,
-                # An adapter staged before this field existed ignores it and reports no gateway answer.
-                "reportGateway": True,
-            }
-            if stream_reply:
-                payload["stream"] = True
-            if attempt > 1:
-                payload["attempt"] = attempt
             fd = os.open(payload_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except OSError:
-            return NotAdmittedOutcome(message_id, "not_submitted", "filesystem_error")
+            return _Refused("not_submitted", "filesystem_error")
         except ChannelMediaError:
-            return NotAdmittedOutcome(message_id, "not_submitted", "media_unavailable")
+            return _Refused("not_submitted", "media_unavailable")
         try:
             try:
                 try:
@@ -430,14 +490,18 @@ async def execute_gateway_turn(
                 finally:
                     os.close(fd)
             except OSError:
-                return NotAdmittedOutcome(message_id, "not_submitted", "filesystem_error")
-            await assert_work_allowed(agent.id)
+                return _Refused("not_submitted", "filesystem_error")
+            if turn is not None:
+                await assert_work_allowed(agent.id)
             cancel = CancelToken()
-            if timing is not None:
-                timing.mark("exec_started")
-            relay = DeltaRelay(message, timing, guard) if stream_reply else None
+            if turn is not None and turn.timing is not None:
+                turn.timing.mark("exec_started")
+            relay = (
+                DeltaRelay(turn.message, turn.timing, turn.guard) if turn is not None and turn.stream_reply else None
+            )
             consumer = asyncio.create_task(relay.publish()) if relay is not None else None
-            execute = relay.execute if relay is not None else _execute
+            run = _execute if exec_seconds is None else partial(_execute, seconds=exec_seconds)
+            execute: Callable[[str, str, Event], str] = relay.execute if relay is not None else run
             task = asyncio.create_task(native_capacity().run(execute, guest.id, payload_name, cancel))
             try:
                 output = await asyncio.shield(task)
@@ -456,25 +520,122 @@ async def execute_gateway_turn(
                 raise
             except ObservationTimeout:
                 guest_resolutions.drop(agent.id)
-                return UncertainOutcome(message_id, "unknown", None, "exec_timeout")
+                return _Refused("unknown", "exec_timeout")
             except ObservationLimitError:
                 guest_resolutions.drop(agent.id)
-                return UncertainOutcome(message_id, "unknown", None, "output_limit")
+                return _Refused("unknown", "output_limit")
             except ObservationCancelled:
                 guest_resolutions.drop(agent.id)
-                return UncertainOutcome(message_id, "unknown", None, "exec_cancelled")
+                return _Refused("unknown", "exec_cancelled")
             except DockerException as exc:
                 guest_resolutions.drop(agent.id)
                 if exc.return_code == BOOTSTRAP_PENDING_EXIT and (exc.stderr or "").startswith(
                     BOOTSTRAP_PENDING_STDERR
                 ):
-                    return NotAdmittedOutcome(message_id, "not_submitted", "bootstrap_pending")
-                return UncertainOutcome(message_id, "unknown", None, "exec_failed")
+                    return _Refused("not_submitted", "bootstrap_pending")
+                return _Refused("unknown", "exec_failed")
             finally:
                 if consumer is not None:
                     consumer.cancel()
                     with suppress(asyncio.CancelledError):
                         await consumer
-            return _parse_outcome(output, message_id)
+            return output
         finally:
             payload_path.unlink(missing_ok=True)
+
+
+async def execute_gateway_turn(
+    agent: AgentRecord, message: GatewayMessageRecord, *, timing: TurnTimeline | None = None, attempt: int = 1
+) -> NativeTurnOutcome:
+    """Execute one claimed turn without settling or replaying the durable message.
+
+    ``attempt`` above 1 is a rerun of a turn the gateway refused unseen: the adapter submits it under its own
+    idempotency key because the gateway replays the cached refusal of a duplicate one.
+
+    A task goal message (``is_task_goal_message``) starts a goal instead: the request carries ``goal`` and no
+    ``extraSystemPrompt``, which the gateway refuses for a goal start, so there is no identity context, media
+    instruction or streaming either.
+    """
+    from app.services.agent_manager import agent_manager
+
+    message_id = str(message.id)
+    client = agent_manager.docker_client
+    if client is None:
+        return NotAdmittedOutcome(message_id, "not_submitted", "guest_unavailable")
+    goal = is_task_goal_message(message)
+    try:
+        stream_reply = not goal and await streams_to_web(message)
+        guard = await response_guard(agent, message.guest_model_ref) if stream_reply else None
+    except Exception as exc:
+        return _prepare_failed(agent, exc).outcome(message_id)
+
+    async def build(fresh: AgentRecord, agent_dir: Path) -> dict[str, object] | _Refused:
+        identity_context = ""
+        if not goal:
+            try:
+                identity_context = await build_identity_context(fresh, message.sender_user_id)
+            except Exception as exc:
+                return _prepare_failed(agent, exc)
+        await _prepare_adapter(agent_dir)
+        input_text, media_instruction = (message.content, "") if goal else await channel_input(fresh, message)
+        payload: dict[str, object] = {
+            "version": 2 if stream_reply else 1,
+            "messageId": message_id,
+            "sessionKey": runtime_session_key(message),
+            "message": input_text,
+            "modelRef": message.guest_model_ref,
+        }
+        if goal:
+            payload["goal"] = True
+        else:
+            payload["extraSystemPrompt"] = f"{identity_prompt()}\n\n{identity_context}" + (
+                f"\n\n{media_instruction}" if media_instruction else ""
+            )
+        payload["timeoutSeconds"] = 840
+        # An adapter staged before this field existed ignores it and reports no gateway answer.
+        payload["reportGateway"] = True
+        if stream_reply:
+            payload["stream"] = True
+        if attempt > 1:
+            payload["attempt"] = attempt
+        return payload
+
+    output = await _call_guest(client, agent, build, turn=_TurnContext(message, timing, stream_reply, guard))
+    if isinstance(output, _Refused):
+        return output.outcome(message_id)
+    return _parse_outcome(output, message_id)
+
+
+async def pause_task_goal(agent: AgentRecord, task_id: UUID, token: UUID, note: str) -> GoalPauseOutcome:
+    """Pause the goal of one task attempt in the agent's guest, once and without waiting for its turns.
+
+    Background cleanup, not user work: a missing or stopped guest is no platform event and the work gate does not
+    apply. The guest-write exclusion does, because the request file and the adapter are written beside the guest's
+    own state. Every refusal is a ``failed`` outcome whose ``code`` says why, and the caller tries again later.
+    """
+    from app.services.agent_manager import agent_manager
+
+    client = agent_manager.docker_client
+    if client is None:
+        return GoalPauseOutcome(GoalPauseResult.FAILED, None, "guest_unavailable")
+    operation_id = str(uuid4())
+
+    async def build(_fresh: AgentRecord, agent_dir: Path) -> dict[str, object] | _Refused:
+        await _prepare_adapter(agent_dir)
+        return {
+            "version": 1,
+            "op": "goal_pause",
+            "messageId": operation_id,
+            "sessionKey": task_goal_session_key(task_id, token),
+            "note": note,
+        }
+
+    try:
+        output = await _call_guest(client, agent, build, exec_seconds=GOAL_PAUSE_EXEC_SECONDS)
+    except Exception as exc:
+        if not guest_busy(exc):
+            raise
+        return GoalPauseOutcome(GoalPauseResult.FAILED, None, "guest_busy")
+    if isinstance(output, _Refused):
+        return GoalPauseOutcome(GoalPauseResult.FAILED, None, output.code)
+    return _parse_goal_control(output, operation_id)

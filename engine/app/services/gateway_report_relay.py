@@ -14,6 +14,7 @@ import anyio
 from anyio.abc import TaskGroup
 
 from app.config import get_settings
+from app.core.domain.gateway import GatewayMessageStatus
 from app.core.logging import logger
 from app.dao.agent_dao import agent_dao
 from app.dao.chat_dao import chat_session_dao
@@ -114,7 +115,12 @@ async def _finish_failed(
 
 async def _source(claim: GatewayReportDeliveryRecord) -> tuple[GatewayMessageRecord, AgentRecord]:
     message = await gateway_message_dao.get(claim.message_id)
-    if message is None or message.status != "completed" or message.result is None or not message.result.strip():
+    if (
+        message is None
+        or message.status != GatewayMessageStatus.COMPLETED
+        or message.result is None
+        or not message.result.strip()
+    ):
         raise InvalidReportDestinationError("Completed source report is unavailable")
     agent = next(iter(await agent_dao.get_many([message.agent_id])), None)
     if agent is None:

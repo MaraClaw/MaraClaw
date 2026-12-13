@@ -1,10 +1,21 @@
 import type { AuthenticationCreds, AuthenticationState, SignalDataTypeMap, SignalDataSet } from 'baileys';
 import { z } from 'zod';
 import { decode, decodeCreds, encode, parseKey } from './auth-codec.js';
-import { BridgeFault } from './protocol.js';
+import { AUTH_LIST_ID_MAX_BYTES, AUTH_LIST_PAGE_LIMIT, BridgeFault } from './protocol.js';
 import type { AuthBatch } from './protocol.js';
 import type { Peer } from './peer.js';
 import { diagnostic, failure, safeCategory } from './diagnostics.js';
+
+const idPage = z.array(z.string().refine(id => Buffer.byteLength(id) <= AUTH_LIST_ID_MAX_BYTES)).max(AUTH_LIST_PAGE_LIMIT);
+/** The parent pages in UTF-8 byte order (its database collation never matters), so a page must start past the cursor and only rise. */
+function ascending(ids: readonly string[], after: string | null): boolean {
+  let previous = after;
+  for (const id of ids) {
+    if (previous !== null && Buffer.compare(Buffer.from(previous), Buffer.from(id)) >= 0) return false;
+    previous = id;
+  }
+  return true;
+}
 
 /** Serializes durable mutations; rejection poisons every subsequent dependent operation. */
 export class ParentAuth {
@@ -18,6 +29,7 @@ export class ParentAuth {
     this.state = { creds, keys: {
       get: <K extends keyof SignalDataTypeMap>(category: K, ids: string[]) => this.get(category, ids),
       set: data => this.set(data),
+      listIds: category => this.listIds(category),
     } };
   }
   async barrier(): Promise<void> {
@@ -62,6 +74,29 @@ export class ParentAuth {
       }
       return result;
     } catch { // Parent-store boundary: malformed or failed reads revoke the socket as well.
+      this.closed = true; this.failed(); throw new BridgeFault('auth_store_failed');
+    }
+  }
+
+  /** Baileys' optional enumeration: keyset pages through the parent, one page per RPC and never a lock held across pages. */
+  private async *listIds(category: keyof SignalDataTypeMap): AsyncGenerator<string> {
+    let after: string | null = null;
+    for (;;) {
+      const page = await this.listPage(category, after);
+      yield* page;
+      const last = page.at(-1);
+      if (last === undefined || page.length < AUTH_LIST_PAGE_LIMIT) return;
+      after = last;
+    }
+  }
+
+  private async listPage(category: keyof SignalDataTypeMap, after: string | null): Promise<string[]> {
+    await this.barrier();
+    try {
+      const value = await this.pipe.request({ type: 'auth_list_ids', category, after, limit: AUTH_LIST_PAGE_LIMIT });
+      try { return idPage.refine(ids => ascending(ids, after)).parse(value); }
+      catch (error) { diagnostic(this.pipe, { type: 'diagnostic', stage: 'auth_read', event: 'failure', operation: 'auth_list_ids', category: safeCategory(category), count: AUTH_LIST_PAGE_LIMIT, ...failure(error, value) }); throw error; }
+    } catch { // Parent-store boundary: malformed or failed pages revoke the socket as well.
       this.closed = true; this.failed(); throw new BridgeFault('auth_store_failed');
     }
   }

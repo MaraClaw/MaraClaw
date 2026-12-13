@@ -34,6 +34,8 @@ class TaskRecord:
     completed_at: datetime | None = None
     claim_token: UUID | None = None
     lease_expires_at: datetime | None = None
+    origin_session_id: UUID | None = None
+    origin_key: str | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, object]) -> TaskRecord:
@@ -57,6 +59,8 @@ class TaskRecord:
             completed_at=datetime_from_row(row.get("completed_at")),
             claim_token=uuid_from_row_opt(row.get("claim_token")),
             lease_expires_at=datetime_from_row(row.get("lease_expires_at")),
+            origin_session_id=uuid_from_row_opt(row.get("origin_session_id")),
+            origin_key=str_from_row(row.get("origin_key")) or None,
         )
 
 
@@ -66,6 +70,25 @@ class TaskClaim:
 
     task_id: UUID
     token: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class LiveTaskClaim:
+    """A ``doing`` task under an unexpired lease, with the lease time left as the database clock counts it."""
+
+    task: TaskRecord
+    claim: TaskClaim
+    lease_left_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveredTask:
+    """A task whose expired lease was returned to ``pending``, with the chat session it was started from and the
+    claim token of the attempt that lapsed (it names that attempt, as it did while the attempt held the claim)."""
+
+    id: UUID
+    origin_session_id: UUID | None
+    claim_token: UUID
 
 
 @dataclass(slots=True)

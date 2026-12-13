@@ -10,6 +10,7 @@ import anyio
 from fastapi import HTTPException
 
 from app.core.acl_locks import lock_agent, lock_tenants, lock_user
+from app.core.domain.gateway import GatewayMessageStatus
 from app.core.logging import logger
 from app.core.row_memo import memo_drop
 from app.dao.agent_dao import agent_dao
@@ -66,7 +67,7 @@ async def settle_native_report(
             if current is None or current.creator_id != agent.creator_id or current.tenant_id != agent.tenant_id:
                 return None
             candidate = await gateway_message_dao.get_for_agent(message_id, current.id)
-            if candidate is None or candidate.status != "delivered":
+            if candidate is None or candidate.status != GatewayMessageStatus.DELIVERED:
                 return None
             if binding_id is not None and candidate.reply_binding_id != binding_id:
                 return None
@@ -103,7 +104,7 @@ async def record_report(
             # completed before the gateway row moves, so no path ever takes the batch and the lane in reverse.
             _ = await gateway_message_dao.lock_human_lane(agent.id, lane.id)
             candidate = await gateway_message_dao.get_for_agent(message_id, agent.id)
-            if candidate is None or candidate.status != "delivered":
+            if candidate is None or candidate.status != GatewayMessageStatus.DELIVERED:
                 return None
             _ = await personal_burst_dispatch_dao.mark_completed(message_id)
         # Every durable and live destination reads this stored result, so concealment happens once, here.

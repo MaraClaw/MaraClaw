@@ -9,11 +9,16 @@ from app.config import get_settings
 from app.db.session import connection_ctx
 from app.records.whatsapp_personal import PersonalConnection
 from app.services.channels.whatsapp_personal_crypto import AuthCipher, AuthKey
+from app.services.channels.whatsapp_personal_protocol import AUTH_LIST_ID_MAX_BYTES
 
 
 class _EncryptedRow(BaseModel):
     key_id: str
     ciphertext: bytes
+
+
+class _KeyIdRow(BaseModel):
+    key_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +59,33 @@ async def read_auth(connection: PersonalConnection, category: str, ids: list[str
                 AuthKey(connection.config_id, connection.auth_epoch, category, row.key_id), row.ciphertext
             )
         return result
+
+
+async def list_auth_ids(connection: PersonalConnection, category: str, after: str | None, limit: int) -> list[str]:
+    """One keyset page of key ids, fenced like ``read_auth``; the fence's row lock ends with this call, never across pages.
+
+    Ids are ordered and compared by UTF-8 bytes (``COLLATE "C"``), so the bridge can check the order whatever the database
+    collation. Nothing is decrypted. An id past ``AUTH_LIST_ID_MAX_BYTES`` is not listed (Baileys writes none, and a page
+    of them could outgrow the frame cap); ``read_auth`` still reads it. With a non-"C" database collation the
+    primary-key prefix narrows the scan to the category but the cursor is a filter, not an index range.
+    """
+    async with connection_ctx() as db:
+        await _fence(connection)
+        rows = await db.fetchall(
+            "SELECT key_id FROM whatsapp_personal_auth WHERE config_id=%(id)s AND auth_epoch=%(epoch)s "
+            "AND category=%(category)s AND octet_length(key_id)<=%(max_bytes)s "
+            'AND (%(after)s::text IS NULL OR key_id COLLATE "C" > %(after)s::text) '
+            'ORDER BY key_id COLLATE "C" LIMIT %(limit)s',
+            {
+                "id": connection.config_id,
+                "epoch": connection.auth_epoch,
+                "category": category,
+                "max_bytes": AUTH_LIST_ID_MAX_BYTES,
+                "after": after,
+                "limit": limit,
+            },
+        )
+        return [_KeyIdRow.model_validate(raw).key_id for raw in rows]
 
 
 async def write_auth(connection: PersonalConnection, mutation: AuthMutation) -> None:

@@ -11,7 +11,7 @@ from pydantic import JsonValue, TypeAdapter
 from app.config import get_settings
 from app.core.logging import logger
 from app.core.permissions import is_agent_expired
-from app.dao.whatsapp_personal_auth_dao import AuthMutation, read_auth, write_auth, write_auth_batch
+from app.dao.whatsapp_personal_auth_dao import AuthMutation, list_auth_ids, read_auth, write_auth, write_auth_batch
 from app.dao.whatsapp_personal_dao import get_personal, renew, revoke
 from app.dao.whatsapp_personal_runtime_dao import has_auth, schedule_retry
 from app.db.session import connection_ctx
@@ -22,6 +22,7 @@ from app.services.channels.whatsapp_personal_intake import accept_message
 from app.services.channels.whatsapp_personal_protocol import (
     QR,
     AuthGet,
+    AuthListIds,
     AuthSet,
     ChildFrame,
     Closed,
@@ -50,6 +51,8 @@ async def handle_frame(connection: PersonalConnection, frame: ChildFrame) -> Jso
         case AuthGet():
             values = await read_auth(connection, frame.category, frame.ids)
             return {key: _json.validate_json(value) for key, value in values.items()}
+        case AuthListIds():
+            return [*await list_auth_ids(connection, frame.category, frame.after, frame.limit)]
         case AuthSet():
             await write_auth_batch(connection, [AuthMutation(batch.category, batch.values) for batch in frame.batches])
         case CredsSet():

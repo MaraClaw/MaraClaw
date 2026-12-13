@@ -6,6 +6,7 @@ from fastapi import HTTPException
 from tests.channel_submission_fixtures import ChannelDatabase, channel_db, receipt_db
 from tests.test_channel_event_receipts_postgres import counts
 
+from app.core.domain.gateway import GatewayMessageStatus
 from app.core.json_types import uuid_from_row
 from app.dao.agent_dao import agent_dao
 from app.db.pool import close_pool, init_pool
@@ -123,6 +124,6 @@ async def test_accepted_queue_cannot_bypass_later_owner_disable(
     finally:
         await close_pool()
     async with transaction(fixture.db.first):
-        assert await fixture.db.first.fetchval("SELECT status FROM gateway_messages") == "pending"
+        assert await fixture.db.first.fetchval("SELECT status FROM gateway_messages") == GatewayMessageStatus.PENDING
     execute.assert_not_awaited()
     ensure.assert_not_awaited()

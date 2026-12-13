@@ -19,6 +19,7 @@ from psycopg.rows import DictRow, dict_row
 from advisory_lock_fixtures import held_advisory_lock, wait_for_advisory_waiters
 from app.config import get_settings
 from app.core.domain.channels import ChannelType
+from app.core.domain.gateway import GatewayMessageStatus
 from app.core.domain.users import UserRole
 from app.core.json_types import int_from_row
 from app.core.row_memo import clear_row_memo
@@ -641,7 +642,9 @@ async def test_legacy_gateway_messages_without_reply_binding_are_upgraded_in_pla
     await bootstrap_db.main()
     # Then the row survives unbound and the column, type, nullability and foreign key match the fresh definition.
     rows = await schema_db.fetchall("SELECT id, content, status, reply_binding_id FROM gateway_messages")
-    assert rows == [{"id": legacy_id, "content": "Keep me", "status": "pending", "reply_binding_id": None}]
+    assert rows == [
+        {"id": legacy_id, "content": "Keep me", "status": GatewayMessageStatus.PENDING, "reply_binding_id": None}
+    ]
     assert await schema_db.fetchall(_GATEWAY_COLUMNS) == fresh_columns
     assert await schema_db.fetchall(_GATEWAY_REPLY_FK) == fresh_fk
     # And the gateway DAO can scan, claim (binding the reply) and create rows again.

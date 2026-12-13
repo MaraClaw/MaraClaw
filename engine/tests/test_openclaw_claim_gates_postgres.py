@@ -6,6 +6,7 @@ from uuid import UUID
 import pytest
 
 import test_openclaw_update_postgres as fixtures
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.agent_dao import agent_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.db.connection import DbConnection
@@ -51,4 +52,4 @@ async def test_mandatory_notice_refuses_claim_without_delivering_the_head(
     rows = await db.fetchall(
         "SELECT status, delivered_at FROM gateway_messages WHERE agent_id = %(id)s", {"id": agent_id}
     )
-    assert [(row["status"], row["delivered_at"]) for row in rows] == [("pending", None)] * 3
+    assert [(row["status"], row["delivered_at"]) for row in rows] == [(GatewayMessageStatus.PENDING, None)] * 3

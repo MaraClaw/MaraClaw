@@ -25,6 +25,17 @@ class OrganizationPlanId(StrEnum):
             case _:
                 assert_never(self)
 
+    @property
+    def concurrent_task_goals(self) -> int:
+        """Task goals one agent of an organization on this tier may run at the same time; the only place the numbers live."""
+        match self:
+            case OrganizationPlanId.PRO | OrganizationPlanId.MAX:
+                return 1
+            case OrganizationPlanId.ULTRA:
+                return 3
+            case _:
+                assert_never(self)
+
 
 class OrganizationPlanName(StrEnum):
     """Display names of the public organization tiers."""

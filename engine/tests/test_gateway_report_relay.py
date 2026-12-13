@@ -11,6 +11,7 @@ import anyio
 import pytest
 
 from app.config import get_settings
+from app.core.domain.gateway import GatewayMessageStatus
 from app.db.errors import DbError
 from app.records.agent import AgentRecord
 from app.records.chat import ChatSessionRecord
@@ -141,7 +142,7 @@ async def test_unavailable_report_remains_retryable(store: RelayStore, kind: str
     if unready == "missing":
         store.message.id = uuid4()
     elif unready == "pending":
-        store.message.status = "pending"
+        store.message.status = GatewayMessageStatus.PENDING
     else:
         store.message.result = None if unready == "null" else "   "
     # When

@@ -6,6 +6,7 @@ from fastapi import FastAPI
 
 import test_shared_gateway_postgres as shared_fixtures
 from app.api import gateway
+from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.db.session import get_connection, transaction
 from app.records.agent import AgentRecord
@@ -44,7 +45,7 @@ async def test_shared_wake_dispatches_fifo_head_and_retains_uncertain_claim(
     async with transaction(db.second):
         head = await gateway_message_dao.get_for_agent(messages[0].id, db.agent.id)
     assert head is not None
-    assert head.status == "delivered"
+    assert head.status == GatewayMessageStatus.DELIVERED
 
 
 async def test_shared_http_report_advances_queue_with_same_session_key(pooled_database: ReceiptDatabase) -> None:
