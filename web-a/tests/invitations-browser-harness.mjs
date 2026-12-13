@@ -68,12 +68,14 @@ export async function createInvitationsHarness() {
         else if (path === '/api/auth/login') body = { access_token: state.token, token_type: 'bearer', user: state.user }
         else if (path === '/api/notifications/unread-count') body = { unread_count: 0 }
         else if (path === '/api/enterprise/transfer-review-access') body = { can_review: false }
-        else if (path === '/api/enterprise/invitation-codes' && request.method() === 'GET') {
+        else if (path === '/api/enterprise/invitation-codes/page' && request.method() === 'GET') {
           state.lists.push(url.search)
           gate = state.listGate
           status = state.listStatus
-          const number = Number(url.searchParams.get('page'))
-          body = { items: state.items.slice((number - 1) * 20, number * 20), total: state.total, page: number, page_size: 20 }
+          const cursor = url.searchParams.get('cursor')
+          const offset = cursor === null ? 0 : Number(cursor.slice('cursor-'.length))
+          const end = offset + Number(url.searchParams.get('limit'))
+          body = { items: state.items.slice(offset, end), next_cursor: end < state.items.length ? `cursor-${end}` : null }
         } else if (path === '/api/enterprise/invite-users') {
           gate = state.sendGate
           status = state.sendStatus

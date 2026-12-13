@@ -1,5 +1,6 @@
 import { z } from 'zod'
 
+import { InvitationCodePayloadSchema, InvitationCodesPageResponseSchema } from './engine-contracts.generated.ts'
 import { ApiError, apiRequest } from './http.ts'
 
 export const INVITATIONS_PAGE_SIZE = 20
@@ -12,15 +13,14 @@ export const inviteUsersSchema = z.object({
 }).readonly()
 export const invitationIdSchema = z.string().min(1).brand<'InvitationId'>()
 const timestampSchema = z.iso.datetime({ offset: true, local: true })
-export const invitationCodeSchema = z.object({
+export const invitationCodeSchema = InvitationCodePayloadSchema.strip().extend({
   id: invitationIdSchema, code: z.string().min(1), max_uses: z.int().nonnegative(),
-  used_count: z.int().nonnegative(), is_active: z.boolean(), created_at: timestampSchema,
+  used_count: z.int().nonnegative(), created_at: timestampSchema,
   expires_at: timestampSchema.nullable(), invited_email: z.string().nullable(),
-  redeemed_at: timestampSchema.nullable(), status: z.enum(['active', 'expired', 'used', 'revoked']),
+  redeemed_at: timestampSchema.nullable(),
 }).readonly()
-export const invitationPageSchema = z.object({
-  items: z.array(invitationCodeSchema).readonly(), total: z.int().nonnegative(),
-  page: z.int().positive(), page_size: z.int().positive(),
+export const invitationPageSchema = InvitationCodesPageResponseSchema.strip().extend({
+  items: z.array(invitationCodeSchema).readonly(),
 }).readonly()
 const inviteResultSchema = z.object({ invited: z.int().nonnegative(), message: z.string() }).readonly()
 
@@ -36,9 +36,10 @@ export async function sendInvitations(payload: InviteUsersRequest) {
   })
 }
 
-export async function fetchInvitationCodes(page: number, signal?: AbortSignal) {
-  const query = new URLSearchParams({ page: String(z.int().positive().parse(page)), page_size: String(INVITATIONS_PAGE_SIZE) })
-  return apiRequest(`/api/enterprise/invitation-codes?${query}`, { schema: invitationPageSchema, signal })
+export async function fetchInvitationPage(cursor: string | null, signal?: AbortSignal) {
+  const query = new URLSearchParams({ limit: String(INVITATIONS_PAGE_SIZE) })
+  if (cursor !== null) query.set('cursor', cursor)
+  return apiRequest(`/api/enterprise/invitation-codes/page?${query}`, { schema: invitationPageSchema, signal })
 }
 
 export async function revokeInvitation(id: InvitationId) {
