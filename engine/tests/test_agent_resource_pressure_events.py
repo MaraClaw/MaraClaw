@@ -457,7 +457,7 @@ async def test_a_guest_without_a_memory_limit_is_not_recorded(world: World):
     assert world.episodes.calls == []
 
 
-async def test_the_child_is_started_without_a_shell_stdin_or_stderr_and_filtered_to_oom_events_of_labelled_guests(
+async def test_the_child_is_started_in_its_own_session_without_a_shell_stdin_or_stderr_and_filtered_to_oom_events(
     world: World, run_reader: Callable[[], asyncio.Task[None]]
 ):
     child = FakeProcess(park=True)
@@ -479,7 +479,12 @@ async def test_the_child_is_started_without_a_shell_stdin_or_stderr_and_filtered
         "--format",
         "{{json .}}",
     ]
-    assert options == {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL}
+    assert options == {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+        "start_new_session": True,
+    }
 
 
 async def test_one_event_line_becomes_one_row(world: World, run_reader: Callable[[], asyncio.Task[None]]):

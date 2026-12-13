@@ -8,8 +8,9 @@ as a ``kind='oom_kill'`` row keyed ``<container id>:<timeNano>``. The key makes 
 table's partial unique index, so a replayed line or several worker processes never duplicate a row.
 
 Lifecycle. ``read_oom_events`` runs as a child of the worker loop, so it starts with the worker and is cancelled with
-it. The child is spawned shielded, and on cancellation or exit it is terminated, then killed after a grace period, and
-always reaped. When the child exits or cannot start (Docker down, CLI missing) the reader restarts it with capped
+it. The child is spawned shielded in its own session, so a terminal's Ctrl-C (the launcher's foreground ``-it`` mode)
+reaches only the engine, and on cancellation or exit it is terminated, then killed after a grace period, and always
+reaped. When the child exits or cannot start (Docker down, CLI missing) the reader restarts it with capped
 backoff, which starts over once a child lived long enough to count as healthy.
 
 Isolation. The reader never beats the loop's progress budget and never raises, so a slow, failing or absent reader
@@ -203,7 +204,9 @@ async def _pump(stdout: ByteReceiveStream, handle: OomHandler) -> None:
 
 async def spawn_events_process(client: DockerClient) -> Process:
     command = [*(str(argument) for argument in client.docker_cmd), *EVENTS_ARGUMENTS]
-    return await open_process(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return await open_process(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True
+    )
 
 
 async def _reap(process: Process) -> None:
