@@ -15,6 +15,7 @@ defaults:
 
 env:
   UV_LOCKED: "true"
+  UV_PYTHON: "3.15.2"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
@@ -144,7 +145,7 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           working-directory: engine
-          version: "0.13.14"
+          version: "0.13.15"
           enable-cache: true
       - name: Sync dependencies
         id: sync
@@ -166,7 +167,7 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           working-directory: engine
-          version: "0.13.14"
+          version: "0.13.15"
           enable-cache: true
       - name: Sync dependencies
         id: sync
@@ -194,7 +195,7 @@ jobs:
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           working-directory: engine
-          version: "0.13.14"
+          version: "0.13.15"
           enable-cache: true
       - name: Sync dependencies
         id: sync
@@ -290,7 +291,7 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           working-directory: engine
-          version: "0.13.14"
+          version: "0.13.15"
           enable-cache: true
       - name: Sync dependencies
         run: uv sync --locked --extra dev
