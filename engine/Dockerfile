@@ -37,7 +37,7 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
     apt-get install -y --no-install-recommends \
         gcc=4:14.2.0-1 \
         g++=4:14.2.0-1 \
-        libc6-dev=2.41-12+deb13u5 \
+        libc6-dev=2.41-12+deb13u6 \
         libpq-dev=17.12-0+deb13u1 \
         libcairo2=1.18.4-1+b1 \
         libpango-1.0-0=1.56.3-1 \
@@ -107,7 +107,7 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
         fonts-wqy-microhei=0.2.0-beta-4 \
         fonts-wqy-zenhei=0.9.45-8 \
         fonts-noto-cjk=1:20240730+repack1-1 \
-        chromium=156.0.8078.129-1~deb13u1 && \
+        chromium=156.0.8078.149-1~deb13u1 && \
     fc-cache -f && \
     rm -rf /var/lib/apt/lists/*
 

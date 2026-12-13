@@ -22,13 +22,13 @@ APPROVED_DIRECT_PINS: Final = (
     "tini=0.19.0-3+b8",
     "curl=8.14.1-2+deb13u7",
     "bubblewrap=0.12.0-1~deb13u1",
-    "chromium=156.0.8078.129-1~deb13u1",
+    "chromium=156.0.8078.149-1~deb13u1",
 )
 REGRESSION_CASES: Final = (
     ("ARG TINI_VERSION=0.19.0-3+b8", "ARG TINI_VERSION=0.19.0-3+b7", "stale tini pin"),
     ("curl=8.14.1-2+deb13u7", "curl=8.14.1-2+deb13u5", "stale curl pin"),
     ("bubblewrap=0.12.0-1~deb13u1", "bubblewrap=0.11.0-2+deb13u1", "stale bubblewrap pin"),
-    ("chromium=156.0.8078.129-1~deb13u1", "chromium=156.0.8078.114-1~deb13u1", "stale Chromium pin"),
+    ("chromium=156.0.8078.149-1~deb13u1", "chromium=156.0.8078.129-1~deb13u1", "stale Chromium pin"),
     ("curl=8.14.1-2+deb13u7", "", "missing curl direct entry"),
     ("curl=8.14.1-2+deb13u7", "curl", "unpinned curl direct entry"),
     (
@@ -37,8 +37,8 @@ REGRESSION_CASES: Final = (
         "duplicate curl direct entry",
     ),
     (
-        "chromium=156.0.8078.129-1~deb13u1",
-        "chromium=156.0.8078.129-1",
+        "chromium=156.0.8078.149-1~deb13u1",
+        "chromium=156.0.8078.149-1",
         "non-security Chromium replacement",
     ),
 )
@@ -155,7 +155,7 @@ def _dependency_run(source: str) -> str:
 
 def _assert_locked_dependencies(source: str) -> None:
     deps, _, production = source.partition(PRODUCTION_STAGE)
-    assert "libc6-dev=2.41-12+deb13u5" in deps
+    assert "libc6-dev=2.41-12+deb13u6" in deps
     assert "g++=4:14.2.0-1" in deps
     copies = [shlex.split(line) for line in deps.splitlines() if line.startswith("COPY ")]
     assert ["COPY", "pyproject.toml", "uv.lock", "./"] in copies
@@ -277,7 +277,7 @@ def test_dependencies_are_locked_system_installs() -> None:
 @pytest.mark.parametrize(
     ("needle", "replacement"),
     [
-        ("libc6-dev=2.41-12+deb13u5", ""),
+        ("libc6-dev=2.41-12+deb13u6", ""),
         ("g++=4:14.2.0-1", ""),
         ("COPY pyproject.toml uv.lock ./", "COPY pyproject.toml ./"),
         ("--locked", "--frozen"),
