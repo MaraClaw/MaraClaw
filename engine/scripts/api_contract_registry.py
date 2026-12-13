@@ -5,6 +5,7 @@ from enum import IntEnum, StrEnum
 from pydantic import JsonValue, TypeAdapter
 
 from app.api.admin import list_company_picker_options, toggle_company
+from app.api.enterprise import list_invitation_codes_page
 from app.api.files import list_files_page, read_file
 from app.api.skills import install_from_clawhub, refresh_registry_skill
 from app.api.upload import UploadPolicy
@@ -189,6 +190,7 @@ AUDITED_HTTP_ENDPOINTS = frozenset(
         refresh_registry_skill,
         list_company_picker_options,
         toggle_company,
+        list_invitation_codes_page,
     }
 )
 

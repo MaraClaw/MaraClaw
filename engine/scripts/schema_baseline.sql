@@ -550,6 +550,8 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ix_i
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_invitation_codes_tenant_id ON invitation_codes (tenant_id)$ddl$);
 
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_invitation_codes_tenant_created ON invitation_codes (tenant_id, created_at, id)$ddl$);
+
 CREATE TABLE IF NOT EXISTS company_admission_requests (
     id UUID PRIMARY KEY,
     applicant_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,

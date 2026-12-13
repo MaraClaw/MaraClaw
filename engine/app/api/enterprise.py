@@ -7,11 +7,12 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from functools import partial
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, EmailStr, Field
 from starlette.background import BackgroundTask
 
+from app.api.invitation_cursor import decode_invitation_cursor, encode_invitation_cursor
 from app.config import get_settings
 from app.core.domain.agents import AgentStatus
 from app.core.domain.approvals import ApprovalStatus
@@ -37,6 +38,7 @@ from app.dao.tenant_dao import tenant_dao
 from app.dao.user_dao import user_dao
 from app.db.session import optional_connection_ctx, run_after_commit
 from app.records.identity import IdentityProviderRecord
+from app.records.invitation import InvitationCodeRecord
 from app.records.llm import LLMModelRecord
 from app.records.tenant import TenantRecord
 from app.records.user import UserRecord
@@ -47,7 +49,9 @@ from app.schemas.organization_response_enterprise import (
     EmptyTenantQuotas,
     EnterpriseStatsResponse,
     IdentityProviderPayload,
+    InvitationCodePayload,
     InvitationCodesCreatedResponse,
+    InvitationCodesPageResponse,
     InvitationCodesResponse,
     InvitationDeactivatedResponse,
     LLMProbeResponse,
@@ -114,6 +118,7 @@ from app.services.invitation_codes import (
     new_invitation_code,
     normalize_invite_email,
 )
+from app.services.invitation_export import invitation_csv_chunks
 from app.services.llm import (
     LLMMessage,
     create_llm_client,
@@ -1665,24 +1670,45 @@ async def _list_invitation_codes(
     )
     now = datetime.now(UTC)
     return {
-        "items": [
-            {
-                "id": str(c.id),
-                "code": c.code,
-                "max_uses": c.max_uses,
-                "used_count": c.used_count,
-                "is_active": c.is_active,
-                "created_at": c.created_at.isoformat() if c.created_at else None,
-                "expires_at": c.expires_at.isoformat() if c.expires_at else None,
-                "invited_email": c.invited_email,
-                "redeemed_at": c.redeemed_at.isoformat() if c.redeemed_at else None,
-                "status": invitation_status(c, now),
-            }
-            for c in codes
-        ],
+        "items": [_invitation_payload(c, now) for c in codes],
         "total": total,
         "page": page,
         "page_size": page_size,
+    }
+
+
+def _invitation_payload(code: InvitationCodeRecord, now: datetime) -> InvitationCodePayload:
+    return {
+        "id": str(code.id),
+        "code": code.code,
+        "max_uses": code.max_uses,
+        "used_count": code.used_count,
+        "is_active": code.is_active,
+        "created_at": code.created_at.isoformat() if code.created_at else None,
+        "expires_at": code.expires_at.isoformat() if code.expires_at else None,
+        "invited_email": code.invited_email,
+        "redeemed_at": code.redeemed_at.isoformat() if code.redeemed_at else None,
+        "status": invitation_status(code, now),
+    }
+
+
+@router.get("/invitation-codes/page")
+async def list_invitation_codes_page(
+    search: str = "",
+    cursor: str | None = Query(default=None, max_length=1024),
+    limit: int = Query(default=20, ge=1, le=100),
+    current_user: UserRecord = Depends(get_current_user),
+) -> InvitationCodesPageResponse:
+    """Seek-page the company's invitation history, newest first, without a total (the numbered route keeps it)."""
+    tenant_id = _require_tenant_admin(current_user)
+    before = decode_invitation_cursor(cursor, tenant_id, search) if cursor is not None else None
+    page = await invitation_code_dao.list_page_for_tenant(tenant_id, search=search or None, before=before, limit=limit)
+    now = datetime.now(UTC)
+    return {
+        "items": [_invitation_payload(c, now) for c in page.items],
+        "next_cursor": (
+            encode_invitation_cursor(tenant_id, search, page.next_position) if page.next_position is not None else None
+        ),
     }
 
 
@@ -1690,28 +1716,9 @@ async def _list_invitation_codes(
 async def export_invitation_codes_csv(current_user: UserRecord = Depends(get_current_user)) -> StreamingResponse:
     """Export invitation codes for the current user's company as CSV."""
     tenant_id = _require_tenant_admin(current_user)
-    import csv
-    import io
-
-    codes = await invitation_code_dao.list_all_for_tenant(tenant_id)
-
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow(["Code", "Max Uses", "Used Count", "Active", "Created At"])
-    for c in codes:
-        writer.writerow(
-            [
-                c.code,
-                c.max_uses,
-                c.used_count,
-                "Yes" if c.is_active else "No",
-                c.created_at.strftime("%Y-%m-%d %H:%M:%S") if c.created_at else "",
-            ]
-        )
-
-    _ = output.seek(0)
+    through = await invitation_code_dao.newest_position_for_tenant(tenant_id)
     return StreamingResponse(
-        iter([output.getvalue()]),
+        invitation_csv_chunks(tenant_id, through),
         media_type="text/csv",
         headers={"Content-Disposition": "attachment; filename=invitation_codes.csv"},
     )

@@ -113,5 +113,10 @@ class InvitationCodesResponse(TypedDict):
     page_size: int
 
 
+class InvitationCodesPageResponse(TypedDict):
+    items: list[InvitationCodePayload]
+    next_cursor: str | None
+
+
 class InvitationDeactivatedResponse(TypedDict):
     status: Literal["deactivated"]

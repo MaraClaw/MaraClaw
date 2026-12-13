@@ -9839,6 +9839,119 @@
         "title": "InvitationCodeCreate",
         "type": "object"
       },
+      "InvitationCodePayload": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "invited_email": {
+            "title": "Invited Email",
+            "type": "string"
+          },
+          "is_active": {
+            "title": "Is Active",
+            "type": "boolean"
+          },
+          "max_uses": {
+            "title": "Max Uses",
+            "type": "integer"
+          },
+          "redeemed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Redeemed At"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "expired",
+              "used",
+              "revoked"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "used_count": {
+            "title": "Used Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "code",
+          "max_uses",
+          "used_count",
+          "is_active",
+          "created_at",
+          "expires_at",
+          "invited_email",
+          "redeemed_at",
+          "status"
+        ],
+        "title": "InvitationCodePayload",
+        "type": "object"
+      },
+      "InvitationCodesPageResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/InvitationCodePayload"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "InvitationCodesPageResponse",
+        "type": "object"
+      },
       "InvitationPreviewRequest": {
         "properties": {
           "invitation_code": {
@@ -39505,6 +39618,84 @@
         ]
       }
     },
+    "/api/enterprise/invitation-codes/page": {
+      "get": {
+        "description": "Seek-page the company's invitation history, newest first, without a total (the numbered route keeps it).",
+        "operationId": "get_2f6170692f656e74657270726973652f696e7669746174696f6e2d636f6465732f70616765",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "search",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Search",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvitationCodesPageResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Invitation Codes Page",
+        "tags": [
+          "enterprise"
+        ]
+      }
+    },
     "/api/enterprise/invitation-codes/{code_id}": {
       "delete": {
         "operationId": "delete_2f6170692f656e74657270726973652f696e7669746174696f6e2d636f6465732f7b636f64655f69647d",
@@ -50067,6 +50258,7 @@
       "IdentityBindRequest",
       "IdentityUnbindRequest",
       "InterAgentMessage",
+      "InvitationCodesPageResponse",
       "JsonObject-Output",
       "KeyResultCreate",
       "KeyResultOut",
@@ -50432,6 +50624,8 @@
       "IdentityUnbindRequest",
       "InterAgentMessage",
       "InvalidSubmissionRejectedEvent",
+      "InvitationCodePayload",
+      "InvitationCodesPageResponse",
       "JsonObject-Input",
       "JsonObject-Output",
       "JsonValue",

@@ -709,6 +709,12 @@ export type IdentityUnbindRequest = z.infer<typeof IdentityUnbindRequestSchema>;
 export const InterAgentMessageSchema = z.looseObject({ ["message"]: z.string(), ["msg_type"]: z.string().optional(), ["to_agent_id"]: z.guid() });
 export type InterAgentMessage = z.infer<typeof InterAgentMessageSchema>;
 
+export const InvitationCodePayloadSchema = z.looseObject({ ["code"]: z.string(), ["created_at"]: z.union([z.string(), z.null()]), ["expires_at"]: z.union([z.string(), z.null()]), ["id"]: z.string(), ["invited_email"]: z.string(), ["is_active"]: z.boolean(), ["max_uses"]: z.number().refine(Number.isInteger), ["redeemed_at"]: z.union([z.string(), z.null()]), ["status"]: z.intersection(z.union([z.literal("active"), z.literal("expired"), z.literal("used"), z.literal("revoked")]), z.string()), ["used_count"]: z.number().refine(Number.isInteger) });
+export type InvitationCodePayload = z.infer<typeof InvitationCodePayloadSchema>;
+
+export const InvitationCodesPageResponseSchema = z.looseObject({ ["items"]: z.array(InvitationCodePayloadSchema), ["next_cursor"]: z.union([z.string(), z.null()]) });
+export type InvitationCodesPageResponse = z.infer<typeof InvitationCodesPageResponseSchema>;
+
 export const KeyResultCreateSchema = z.looseObject({ ["focus_ref"]: z.union([z.string(), z.null()]).optional(), ["target_value"]: z.number().optional(), ["title"]: z.string(), ["unit"]: z.union([z.string(), z.null()]).optional() });
 export type KeyResultCreate = z.infer<typeof KeyResultCreateSchema>;
 

@@ -21,6 +21,7 @@ Pure-psycopg repositories returning `app.records` dataclasses.
 - Partial JSONB state (e.g. trigger `_last_value` / `_poll_seq`) uses a conditional `config || jsonb_build_object(...)` UPDATE with a `WHERE` on the expected value, not `BaseDAO.update` (whole-row replace loses concurrent writes).
 - Keyset paging over nullable sort keys needs an explicit NULL branch in the cursor predicate (`chat_dao.list_page`); never OFFSET.
 - Activity and audit timestamps are `NOT NULL`, so their keyset bounds use a straight `(created_at, id)` comparison. Keep the single-column cutoff indexes for retention.
+- `invitation_code_dao` seeks `(tenant_id, created_at, id)` (`ix_invitation_codes_tenant_created`): `list_page_for_tenant` (newest first) and `list_export_batch` (oldest first, up to the position `newest_position_for_tenant` returned when the export began) read `limit + 1` rows and return an `InvitationPage` whose `next_position` is the last kept row's `(created_at, id)` or None, with no count. The search is `code ILIKE '%…%'`, which no B-tree index serves; do not claim the seek index covers it. The numbered `list_for_tenant` / `count_for_tenant` still page by OFFSET for the existing route.
 - `tavily_api_key.py` holds `TavilyApiKeyRecord`, the key-ring row type, beside its DAO instead of in `app/records/`.
 - New table: baseline SQL → record → DAO singleton → `dao/__init__.py`. If the table FKs to tenants/agents/users **without** `ON DELETE CASCADE`, add a static delete in `tenant_dao.delete_cascade` **before** the parent row.
 
