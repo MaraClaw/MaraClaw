@@ -155,14 +155,15 @@ class AgentResourcePressureEpisodeDAO(BaseDAO[AgentResourcePressureEpisodeRecord
                 return None
             row = await db.fetchone(
                 f"""
+                WITH t AS MATERIALIZED (SELECT clock_timestamp() AS at)
                 INSERT INTO {self.table} AS e
                     (id, tenant_id, agent_id, agent_name, tier, resource, kind, limit_value, peak_value, peak_ratio,
                      threshold_ratio, started_at, last_seen_at, sample_count, detail)
-                VALUES (
+                SELECT
                     %(id)s, %(tenant_id)s, %(agent_id)s, %(agent_name)s, %(tier)s, %(resource)s, 'threshold',
                     %(limit_value)s, %(peak_value)s, %(peak_ratio)s, %(threshold_ratio)s,
-                    clock_timestamp(), clock_timestamp(), 1, %(detail)s
-                )
+                    t.at, t.at, 1, %(detail)s
+                FROM t
                 ON CONFLICT (tenant_id, (COALESCE(agent_id, '{_NIL_UUID}'::uuid)), resource)
                     WHERE ended_at IS NULL AND kind = 'threshold'
                 DO UPDATE SET
