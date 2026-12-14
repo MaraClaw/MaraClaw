@@ -43,13 +43,18 @@ _OOXML_MARKERS: Final[tuple[tuple[bytes, DocumentType], ...]] = (
 )
 
 
+def has_pdf_magic(data: bytes) -> bool:
+    """Whether the first 1 KiB of ``data``, all an owned input's ``head`` keeps, carries the PDF marker."""
+    return _PDF_MAGIC in data[:_PDF_MAGIC_WINDOW]
+
+
 def sniff_document(data: bytes) -> DocumentType | None:
     """Return the kind the bytes are, or None when they are no format this parser reads.
 
     Raises a typed failure for what the bytes already prove: an encrypted container, a legacy binary Office file, or
     an archive past the safety limits. The filename never decides, so a mis-named file still parses.
     """
-    if _PDF_MAGIC in data[:_PDF_MAGIC_WINDOW]:
+    if has_pdf_magic(data):
         return DocumentType.PDF
     if data.startswith(_CFB_MAGIC):
         if _CFB_ENCRYPTED_PACKAGE in data:

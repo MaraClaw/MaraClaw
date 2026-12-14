@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
+import tempfile
 from collections.abc import Awaitable, Callable
-from io import BytesIO
+from dataclasses import dataclass
+from io import BytesIO, FileIO
 from pathlib import Path
-from typing import Final
+from types import TracebackType
+from typing import TYPE_CHECKING, Final, Self
+
+import anyio
 
 from app.config import get_settings
 from app.core.domain.documents import DocumentType
@@ -31,6 +38,9 @@ from app.services.document_parser.errors import (
     UnsupportedDocumentError,
 )
 from app.services.document_parser.sniff import sniff_document
+
+if TYPE_CHECKING:
+    from app.services.storage_runtime.upload_source import UploadSource
 
 # Ordinary text stays local; CSV is never sent through docling.
 TEXT_EXTENSIONS: Final[set[str]] = {
@@ -88,6 +98,12 @@ _PREVIEW_KINDS: Final[dict[DocumentType, PreviewDocumentType]] = {
 }
 
 _READ_DOCUMENT_SUPPORTED = "PDF, DOCX, XLSX, PPTX, TXT, MD, CSV"
+# The file name of a job's input inside its scratch directory; a spool is made under it so a child reads it in place.
+INPUT_FILENAME: Final = "input.bin"
+# One read from the source, and so one write and one hash step off the event loop.
+SPOOL_CHUNK_BYTES: Final = 1024 * 1024
+# The leading bytes an input keeps for sniffing its kind without reading the spool again.
+_HEAD_BYTES: Final = 1024
 _BLANK_LINE_RE = re.compile(r"\n{3,}")
 MAX_INPUT_BYTES: Final = 50 * 1024 * 1024
 MAX_OUTPUT_CHARS: Final = 2_000_000
@@ -172,6 +188,161 @@ async def read_bytes_limited(
             )
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+def _too_large(size_bytes: int) -> DocumentTooLargeError:
+    return DocumentTooLargeError(
+        f"Document is too large to read safely ({size_bytes / 1024 / 1024:.1f} MB).", size_bytes=size_bytes
+    )
+
+
+class _Spool:
+    """The writing end of one input: a fresh private directory, its 0600 file, and the size and digests so far.
+
+    ``append`` and ``finish`` run on worker threads or the loop one at a time, never together. The file is opened
+    afresh for every chunk and never created again, so a spool that was deleted meanwhile stays deleted.
+    """
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes: int = max_bytes
+        self.directory: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory(prefix="docling-")
+        self.path: Path = Path(self.directory.name) / INPUT_FILENAME
+        self.size: int = 0
+        self.head: bytes = b""
+        self.sha256: hashlib._Hash = hashlib.sha256()
+        self.md5: hashlib._Hash = hashlib.md5(usedforsecurity=False)
+        try:
+            os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        except BaseException:
+            self.directory.cleanup()
+            raise
+
+    def append(self, chunk: bytes) -> None:
+        """Write one chunk and hash it; a chunk that would take the input past ``max_bytes`` is refused unwritten."""
+        if self.size + len(chunk) > self.max_bytes:
+            raise _too_large(self.size + len(chunk))
+        with os.fdopen(os.open(self.path, os.O_WRONLY | os.O_APPEND), "wb") as spool:
+            _ = spool.write(chunk)
+        _ = self.sha256.update(chunk)
+        _ = self.md5.update(chunk)
+        self.head += chunk[: _HEAD_BYTES - len(self.head)]
+        self.size += len(chunk)
+
+    def finish(self) -> OwnedDocumentInput:
+        return OwnedDocumentInput(
+            self.path, self.size, self.sha256.hexdigest(), self.md5.hexdigest(), self.head, self.directory
+        )
+
+
+@dataclass(eq=False, slots=True)
+class OwnedDocumentInput:
+    """One document's bytes in a private spool, with their size and digests, deleted by whoever owns it last.
+
+    The spool is a 0600 file in a 0700 ``TemporaryDirectory`` made by ``prepare_document_input``, so a document waiting
+    for a parse slot or being parsed costs disk, not memory. Use it as a context manager: leaving the block deletes it.
+    Handing it to the parser (``convert_document_input_async``, ``extract_xlsx_sheets_input_async``) transfers the
+    spool to the runtime through ``take``, which deletes it once no worker can read it; ``close`` then does nothing.
+    ``sha256``, ``md5``, ``size_bytes`` and ``head`` (the first bytes) stay readable either way.
+    """
+
+    path: Path
+    size_bytes: int
+    sha256: str
+    md5: str
+    head: bytes
+    _directory: tempfile.TemporaryDirectory[str] | None
+
+    def take(self) -> tempfile.TemporaryDirectory[str]:
+        """The spool's directory, for the parser runtime that deletes it; it is not this input's to delete any more."""
+        directory, self._directory = self._directory, None
+        if directory is None:
+            raise ValueError("The document input was already taken or closed")
+        return directory
+
+    def close(self) -> None:
+        """Delete the spool unless the runtime took it; calling it again does nothing."""
+        directory, self._directory = self._directory, None
+        if directory is not None:
+            directory.cleanup()
+
+    async def share(self) -> OwnedDocumentInput:
+        """A second input over the same bytes: a hard link in a spool of its own, so no byte is copied."""
+        return await anyio.to_thread.run_sync(self._share)
+
+    def _share(self) -> OwnedDocumentInput:
+        directory = tempfile.TemporaryDirectory(prefix="docling-")
+        try:
+            path = Path(directory.name) / INPUT_FILENAME
+            os.link(self.path, path)
+        except BaseException:
+            directory.cleanup()
+            raise
+        return OwnedDocumentInput(path, self.size_bytes, self.sha256, self.md5, self.head, directory)
+
+    async def upload_source(self) -> UploadSource:
+        """The spool opened as a storage upload, with its MD5 known; the caller closes it."""
+        return await anyio.to_thread.run_sync(self._upload_source)
+
+    def _upload_source(self) -> UploadSource:
+        from app.services.storage_runtime.upload_source import UploadSource
+
+        return UploadSource(FileIO(self.path, "rb"), self.size_bytes, self.md5)
+
+    async def read_bytes(self) -> bytes:
+        """The whole spool in memory, for a small input a caller decodes or encodes itself."""
+        return await anyio.to_thread.run_sync(self.path.read_bytes)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        self.close()
+
+
+async def prepare_document_input(
+    read_chunk: Callable[[int], Awaitable[bytes]],
+    max_bytes: int = MAX_INPUT_BYTES,
+    *,
+    chunk_size: int = SPOOL_CHUNK_BYTES,
+) -> OwnedDocumentInput:
+    """Spool an upload or stream into an owned input, a chunk at a time, with a hard byte ceiling.
+
+    Size and digests are taken from the bytes that were written. The reader is asked for one byte past ``max_bytes``
+    at most, and ``DocumentTooLargeError`` follows as soon as one arrives. No byte of the document is kept in memory
+    beyond the chunk in hand, and a failed or cancelled call leaves no spool behind.
+    """
+    spool = await anyio.to_thread.run_sync(_Spool, max_bytes)
+    try:
+        while chunk := await read_chunk(min(chunk_size, max_bytes + 1 - spool.size)):
+            await anyio.to_thread.run_sync(spool.append, chunk)
+    except BaseException:
+        spool.directory.cleanup()
+        raise
+    return spool.finish()
+
+
+async def prepare_document_input_from_path(path: Path, max_bytes: int = MAX_INPUT_BYTES) -> OwnedDocumentInput:
+    """Copy a local file into an owned input in one worker thread; a file larger than ``max_bytes`` is refused unread.
+
+    The size comes from the open handle, so a file that is replaced meanwhile is still read whole from the one it was.
+    """
+    return await anyio.to_thread.run_sync(_spool_file, path, max_bytes)
+
+
+def _spool_file(path: Path, max_bytes: int) -> OwnedDocumentInput:
+    spool = _Spool(max_bytes)
+    try:
+        with path.open("rb") as stream:
+            if (size := os.fstat(stream.fileno()).st_size) > max_bytes:
+                raise _too_large(size)
+            while chunk := stream.read(SPOOL_CHUNK_BYTES):
+                spool.append(chunk)
+    except BaseException:
+        spool.directory.cleanup()
+        raise
+    return spool.finish()
 
 
 def preview_kind(filename: str) -> PreviewDocumentType | None:
