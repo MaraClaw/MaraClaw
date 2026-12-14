@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -17,13 +18,12 @@ from app.services.channels import submissions, wechat_media
 from app.services.channels.media_limits import skipped_attachments_note
 from app.services.storage_runtime import facade
 from channel_media_fixtures import set_attachment_limit
-from im_webhook_fixtures import channel_config
+from wechat_poll_fixtures import wechat_poll
 
 
 @pytest.fixture
 def intake(monkeypatch, tmp_path):
-    config = channel_config("wechat")
-    config.extra_config = {"bot_token": "bot-secret"}
+    poll = wechat_poll(credential="bot-secret")
     monkeypatch.setattr(facade, "_storage_backend", None)
     monkeypatch.setattr(
         facade,
@@ -44,7 +44,7 @@ def intake(monkeypatch, tmp_path):
     monkeypatch.setattr(
         wechat_media, "public_http_client", lambda **_: original(transport=httpx.MockTransport(respond))
     )
-    return config, wire, replay, accept, context
+    return poll, wire, replay, accept, context
 
 
 def message(kind=4, key_encoding="raw", count=1, caption="", url=""):
@@ -79,20 +79,18 @@ def message(kind=4, key_encoding="raw", count=1, caption="", url=""):
 )
 @pytest.mark.parametrize("caption", ["", "review this"])
 async def test_ilink_processor_stores_decrypted_refs_without_credentials(intake, kind, encoding, caption):
-    config, wire, replay, accept, _ = intake
+    poll, wire, replay, accept, _ = intake
     plaintext = b"original-office-image-video"
     wire.payload = (
         plaintext if encoding == "plain" else AES.new(b"0123456789abcdef", AES.MODE_ECB).encrypt(pad(plaintext, 16))
     )
-    await wechat_message_processor.process_wechat_message(
-        config.agent_id, message(kind, encoding, caption=caption), config
-    )
+    await wechat_message_processor.process_wechat_message(poll.agent_id, message(kind, encoding, caption=caption), poll)
     native, accepted = replay.await_args.args[0], accept.await_args.args[0]
     assert accepted.fingerprint() == native.fingerprint()
     assert native.text == caption
     assert native.media_ids
     attachment = accepted.attachments[0]
-    assert await facade.get_storage_backend().read_bytes(f"{config.agent_id}/{attachment.path}") == plaintext
+    assert await facade.get_storage_backend().read_bytes(f"{poll.agent_id}/{attachment.path}") == plaintext
     assert attachment.name == attachment.path.rsplit("/", 1)[1]
     assert "/" not in attachment.name
     content = accept.await_args.kwargs["saved_content"]
@@ -105,7 +103,7 @@ async def test_ilink_processor_stores_decrypted_refs_without_credentials(intake,
 
 @pytest.mark.parametrize("gate", ["replay", "authorization", "missing_context", "missing_token"])
 async def test_ilink_media_auth_and_replay_precede_downloads(intake, gate):
-    config, wire, replay, accept, context = intake
+    poll, wire, replay, accept, context = intake
     raw = message()
     if gate == "replay":
         replay.return_value = True
@@ -114,24 +112,24 @@ async def test_ilink_media_auth_and_replay_precede_downloads(intake, gate):
     if gate == "missing_context":
         raw.pop("context_token")
     if gate == "missing_token":
-        config.extra_config = {}
+        poll = replace(poll, token="")
     if gate == "authorization":
         with pytest.raises(HTTPException):
-            await wechat_message_processor.process_wechat_message(config.agent_id, raw, config)
+            await wechat_message_processor.process_wechat_message(poll.agent_id, raw, poll)
     else:
-        await wechat_message_processor.process_wechat_message(config.agent_id, raw, config)
+        await wechat_message_processor.process_wechat_message(poll.agent_id, raw, poll)
     assert wire.requests == []
     accept.assert_not_awaited()
     context.assert_not_awaited()
 
 
 async def test_ilink_media_without_a_message_id_is_skipped_with_a_warning_before_any_work(intake, monkeypatch):
-    config, wire, replay, accept, context = intake
+    poll, wire, replay, accept, context = intake
     logs = Mock()
     monkeypatch.setattr(wechat_message_processor, "logger", logs)
     raw = message()
     raw["message_id"] = ""
-    await wechat_message_processor.process_wechat_message(config.agent_id, raw, config)
+    await wechat_message_processor.process_wechat_message(poll.agent_id, raw, poll)
     logs.warning.assert_called_once()
     assert wire.requests == []
     replay.assert_not_awaited()
@@ -143,12 +141,12 @@ async def test_ilink_media_without_a_message_id_is_skipped_with_a_warning_before
 async def test_ilink_media_from_an_unlinked_sender_is_skipped_with_an_info_log_and_nothing_raised(
     intake, monkeypatch, stage
 ):
-    config, wire, replay, accept, _ = intake
+    poll, wire, replay, accept, _ = intake
     wire.payload = AES.new(b"0123456789abcdef", AES.MODE_ECB).encrypt(pad(b"file", 16))
     logs = Mock()
     monkeypatch.setattr(wechat_message_processor, "logger", logs)
     {"replay": replay, "accept": accept}[stage].side_effect = ChannelUserResolutionError("unlinked")
-    await wechat_message_processor.process_wechat_message(config.agent_id, message(), config)
+    await wechat_message_processor.process_wechat_message(poll.agent_id, message(), poll)
     logs.info.assert_called_once()
     logs.warning.assert_not_called()
     # An unlinked sender is refused by the replay check before the file is fetched.
@@ -165,17 +163,17 @@ async def test_ilink_media_from_an_unlinked_sender_is_skipped_with_an_info_log_a
     ],
 )
 async def test_ilink_full_url_is_pinned_to_provider_origin(intake, url):
-    config, wire, _, accept, _ = intake
+    poll, wire, _, accept, _ = intake
     raw = message(url=url)
     with pytest.raises(OutboundPolicyError):
-        await wechat_message_processor.process_wechat_message(config.agent_id, raw, config)
+        await wechat_message_processor.process_wechat_message(poll.agent_id, raw, poll)
     assert wire.requests == []
     accept.assert_not_awaited()
 
 
 @pytest.mark.parametrize("failure", ["redirect", "provider", "crypto", "storage"])
 async def test_ilink_provider_crypto_and_storage_failures_propagate(intake, monkeypatch, failure):
-    config, wire, _, accept, _ = intake
+    poll, wire, _, accept, _ = intake
     wire.payload = AES.new(b"0123456789abcdef", AES.MODE_ECB).encrypt(pad(b"payload", 16))
     expected = HTTPException
     if failure == "redirect":
@@ -189,17 +187,17 @@ async def test_ilink_provider_crypto_and_storage_failures_propagate(intake, monk
             facade.get_storage_backend(), "create_bytes_if_absent", AsyncMock(side_effect=HTTPException(507, "quota"))
         )
     with pytest.raises(expected):
-        await wechat_message_processor.process_wechat_message(config.agent_id, message(), config)
+        await wechat_message_processor.process_wechat_message(poll.agent_id, message(), poll)
     assert len(wire.requests) == 1
     accept.assert_not_awaited()
 
 
 @pytest.mark.parametrize("overflow", [False, True])
 async def test_ilink_image_exact_10mib_limit_after_decryption(intake, overflow):
-    config, wire, _, accept, _ = intake
+    poll, wire, _, accept, _ = intake
     plaintext = b"x" * (10 * 1024 * 1024 + int(overflow))
     wire.payload = AES.new(b"0123456789abcdef", AES.MODE_ECB).encrypt(pad(plaintext, 16))
-    await wechat_message_processor.process_wechat_message(config.agent_id, message(2), config)
+    await wechat_message_processor.process_wechat_message(poll.agent_id, message(2), poll)
     event = accept.await_args.args[0]
     assert len(event.attachments) == (0 if overflow else 1)
     if overflow:
@@ -208,10 +206,10 @@ async def test_ilink_image_exact_10mib_limit_after_decryption(intake, overflow):
 
 @pytest.mark.parametrize("cap", ["count", "event"])
 async def test_ilink_count_and_50mib_event_limits_stop_more_downloads(intake, cap):
-    config, wire, _, accept, _ = intake
+    poll, wire, _, accept, _ = intake
     count = 11 if cap == "count" else 6
     wire.payload = b"x" if cap == "count" else b"x" * (10 * 1024 * 1024)
-    await wechat_message_processor.process_wechat_message(config.agent_id, message(2, "plain", count=count), config)
+    await wechat_message_processor.process_wechat_message(poll.agent_id, message(2, "plain", count=count), poll)
     event = accept.await_args.args[0]
     assert len(wire.requests) == len(event.attachments) == (10 if cap == "count" else 5)
     assert len({item.path for item in event.attachments}) == len(event.attachments)
@@ -220,12 +218,12 @@ async def test_ilink_count_and_50mib_event_limits_stop_more_downloads(intake, ca
 
 async def test_ilink_limit_stops_downloads_keeps_the_caption_and_the_original_fingerprint(intake, monkeypatch):
     # Given: a caption with three small images and a limit of two
-    config, wire, replay, accept, _ = intake
+    poll, wire, replay, accept, _ = intake
     set_attachment_limit(monkeypatch, 2)
     wire.payload = b"x"
     # When
     await wechat_message_processor.process_wechat_message(
-        config.agent_id, message(2, "plain", count=3, caption="question first"), config
+        poll.agent_id, message(2, "plain", count=3, caption="question first"), poll
     )
     # Then: only two downloads and stored files, the caption first and one notice last
     native = replay.await_args.args[0]
@@ -242,13 +240,13 @@ async def test_ilink_limit_stops_downloads_keeps_the_caption_and_the_original_fi
 
 @pytest.mark.parametrize("storage_fails", [False, True])
 async def test_poll_cursor_commits_only_after_media_storage(intake, monkeypatch, storage_fails):
-    config, wire, _, accept, _ = intake
+    poll, wire, _, accept, _ = intake
     wire.payload = AES.new(b"0123456789abcdef", AES.MODE_ECB).encrypt(pad(b"file", 16))
     manager = wechat_channel.WeChatPollManager()
-    monkeypatch.setattr(manager, "_load_config", AsyncMock(return_value=config))
+    monkeypatch.setattr(wechat_channel.channel_config_dao, "poll_state", AsyncMock(return_value=poll))
     monkeypatch.setattr(manager, "_set_connected", AsyncMock())
-    update = AsyncMock()
-    monkeypatch.setattr(manager, "_update_extra", update)
+    record = AsyncMock(return_value=True)
+    monkeypatch.setattr(wechat_channel.channel_config_dao, "record_poll", record)
     monkeypatch.setattr(
         manager,
         "_fetch_updates",
@@ -260,10 +258,10 @@ async def test_poll_cursor_commits_only_after_media_storage(intake, monkeypatch,
         )
         monkeypatch.setattr(wechat_channel.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError()))
     with pytest.raises(asyncio.CancelledError):
-        await manager._run_client(config.agent_id)
+        await manager._run_client(poll.agent_id)
     if storage_fails:
-        update.assert_not_awaited()
+        record.assert_not_awaited()
         accept.assert_not_awaited()
     else:
-        update.assert_awaited_once_with(config.agent_id, {"get_updates_buf": "next"})
+        record.assert_awaited_once_with(poll, cursor="next")
         assert accept.await_args.args[0].attachments

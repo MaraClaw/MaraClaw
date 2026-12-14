@@ -54,11 +54,6 @@ async def active_connectors(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Ac
     monkeypatch.setattr(feishu_ws_manager, "_ping_tasks", {})
     monkeypatch.setattr(wecom_stream_manager, "_connected", {agent_id: True})
     monkeypatch.setattr(wechat_poll_manager, "_connected", {agent_id: True})
-
-    async def set_connected(_agent_id: UUID, _connected: bool) -> None:
-        return None
-
-    monkeypatch.setattr(wechat_poll_manager, "_set_connected", set_connected)
     stop = threading.Event()
     thread = threading.Thread(target=stop.wait)
     thread.start()

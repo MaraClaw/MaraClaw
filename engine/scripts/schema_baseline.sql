@@ -1734,6 +1734,7 @@ CREATE TABLE IF NOT EXISTS channel_configs (
 	is_connected BOOLEAN NOT NULL, 
 	last_tested_at TIMESTAMP WITH TIME ZONE, 
 	extra_config JSON NOT NULL DEFAULT '{}', 
+	login_generation TEXT NOT NULL DEFAULT '', -- the login a WeChat poll runs under; every QR confirmation writes a new one
 	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
 	updated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
 	PRIMARY KEY (id), 

@@ -167,6 +167,24 @@ and skips the message before any context cache write, media download or acceptan
 Storage, database, Redis and provider HTTP failures still propagate: the batch is fetched again from the old cursor
 and the receipts dedupe the messages already accepted.
 
+Each WeChat account keeps its own poll loop and cursor, and every loop shares one HTTP client that is built on first use
+on the running event loop (a client of another loop is dropped unclosed, never reused) and closed by `stop_all`, which lets go of
+it before it awaits anything and again once its pollers stopped (`stop_client` leaves it open; it has no connection cap, because each account holds a long
+poll open). A per-agent lifecycle lock serializes start, stop and reconcile decisions, so a reconcile pass during
+a restart never starts a second poller. Each lifespan (`open()`) has its own locks, and a stop the runtime abandoned from an
+earlier one never blocks or clears a later one (a health write it already had in flight can still land; the new poller
+rewrites it on its next poll). A poll reads only its poll fields and opens only the bot token, so an empty poll
+costs one narrow read and no write: connector health is written only when it changes, and the cursor, the session flag and the context cache are
+merged into the JSON in place without touching `updated_at`. Every one of those writes is fenced on
+`channel_configs.login_generation`, which each QR confirmation replaces, and deleting the channel removes the row
+before the connector role stops its poller. A poll that was suspended across either gets `WeChatLoginChangedError`,
+drops its page without accepting a message or backing off, and reads the row again, so a stale cursor, token, context
+or health value never lands on the new login. A message that waited on its media across a relink is refused the same
+way: its event carries the login generation, and acceptance, under the channel row lock, rejects another one. The column
+has no guarded upgrade, and every channel type's reads select
+it: an existing database needs `ALTER TABLE channel_configs ADD COLUMN login_generation TEXT NOT NULL DEFAULT ''`
+before any channel configuration can be read.
+
 WhatsApp free-form replies require a signed inbound `metadata.phone_number_id`
 matching the configured receiving phone number. Its Unix-second message timestamp,
 account, and conversation are immutable receipt evidence committed with acceptance;

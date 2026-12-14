@@ -5,21 +5,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.core.domain.channels import ChannelType
 from app.core.json_types import JsonObject
-from app.records.channel_config import ChannelConfigRecord
+from app.records.wechat_poll import WeChatPollState
 from app.services import wechat_channel, wechat_message_processor
 from app.services.channels import submissions
-
-
-def _channel_config(extra_config: JsonObject) -> ChannelConfigRecord:
-    return ChannelConfigRecord(
-        id=uuid.uuid4(),
-        agent_id=uuid.uuid4(),
-        channel_type=ChannelType.WECHAT,
-        app_id="wechat-bot",
-        extra_config=extra_config,
-    )
+from wechat_poll_fixtures import wechat_poll
 
 
 def _valid_message() -> JsonObject:
@@ -70,33 +60,45 @@ def test_parse_wechat_message_falls_back_to_sender_for_invalid_session() -> None
     assert parsed["session_id"] == "wechat-user"
 
 
-def test_parse_wechat_delivery_config_defaults_malformed_optional_values() -> None:
-    parsed = wechat_message_processor._parse_wechat_delivery_config(
-        _channel_config({"bot_token": "token", "baseurl": False, "route_tag": ["invalid"]}),
-        wechat_channel.WECHAT_ILINK_BASE_URL,
+def test_poll_state_defaults_malformed_optional_values() -> None:
+    state = WeChatPollState.from_row(
+        {
+            "id": uuid.uuid4(),
+            "agent_id": uuid.uuid4(),
+            "app_id": "wechat-bot",
+            "is_connected": False,
+            "login_generation": "g1",
+            "bot_token": " token ",
+            "baseurl": False,
+            "route_tag": ["invalid"],
+            "get_updates_buf": None,
+            "session_expired": None,
+        }
     )
 
-    assert parsed == {
-        "token": "token",
-        "base_url": wechat_channel.WECHAT_ILINK_BASE_URL,
-        "route_tag": None,
-    }
+    assert (state.token, state.base_url, state.route_tag, state.cursor, state.session_expired) == (
+        "token",
+        None,
+        None,
+        "",
+        False,
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("raw_message", "config"),
+    ("raw_message", "poll"),
     [
-        (_valid_message() | {"from_user_id": 1}, _channel_config({"bot_token": "token"})),
-        (_valid_message() | {"context_token": []}, _channel_config({"bot_token": "token"})),
-        (_valid_message() | {"item_list": "invalid"}, _channel_config({"bot_token": "token"})),
-        (_valid_message(), _channel_config({"bot_token": False})),
+        (_valid_message() | {"from_user_id": 1}, wechat_poll(app_id="wechat-bot")),
+        (_valid_message() | {"context_token": []}, wechat_poll(app_id="wechat-bot")),
+        (_valid_message() | {"item_list": "invalid"}, wechat_poll(app_id="wechat-bot")),
+        (_valid_message(), wechat_poll(app_id="wechat-bot", credential="")),
     ],
 )
 async def test_process_wechat_message_returns_before_database_for_malformed_boundary_values(
     monkeypatch: pytest.MonkeyPatch,
     raw_message: JsonObject,
-    config: ChannelConfigRecord,
+    poll: WeChatPollState,
 ) -> None:
     replay = AsyncMock(return_value=False)
     accept = AsyncMock()
@@ -105,7 +107,7 @@ async def test_process_wechat_message_returns_before_database_for_malformed_boun
     monkeypatch.setattr(submissions, "accept_channel_event", accept)
     monkeypatch.setattr(wechat_channel, "remember_wechat_context", remember)
 
-    await wechat_message_processor.process_wechat_message(config.agent_id, raw_message, config)
+    await wechat_message_processor.process_wechat_message(poll.agent_id, raw_message, poll)
 
     replay.assert_not_called()
     accept.assert_not_called()
