@@ -17,7 +17,7 @@ from app.services.storage_runtime.base import (
     StorageVersion,
     WriteCondition,
 )
-from app.services.storage_runtime.quota_conditional import ManagedWrite, conditional_delete, conditional_write
+from app.services.storage_runtime.quota_conditional import ManagedWrite, Payload, conditional_delete, conditional_write
 from app.services.storage_runtime.quota_copy_batch import copy_managed_batch
 from app.services.storage_runtime.quota_delete_batch import delete_versions_batch
 from app.services.storage_runtime.quota_errors import (
@@ -165,6 +165,7 @@ class ManagedS3StorageBackend(S3StorageBackend):
             admit=lambda: self._admit_write(key, managed, data),
             create=lambda claim, created: self._create(claim, created, data, content_type),
             overwrite=lambda stored: S3StorageBackend.write_bytes(self, stored, data, content_type),
+            payload=Payload(data, content_type),
         )
         return await conditional_write(self, managed, write, condition=condition)
 
@@ -192,6 +193,7 @@ class ManagedS3StorageBackend(S3StorageBackend):
                 claim, created, lambda: self.create_from_source(created, source, content_type)
             ),
             overwrite=lambda stored: self.put_source(stored, source, content_type),
+            payload=Payload(source, content_type),
         )
         return await conditional_write(self, managed, write, condition=condition)
 
