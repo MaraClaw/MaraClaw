@@ -906,6 +906,7 @@ export const workspace = {
   "Skip for now": "Bỏ qua bây giờ",
   "Back to Inbox": "Quay lại Hộp thư đến",
   "Loading update notice…": "Đang tải thông báo cập nhật…",
+  "Loading agents…": "Đang tải trợ lý…",
   "Unable to load this update notice. Check your connection and try again.": "Không thể tải thông báo cập nhật này. Hãy kiểm tra kết nối của bạn và thử lại.",
   "Agents for this update": "Trợ lý cho bản cập nhật này",
   "Your agents": "Trợ lý của bạn",

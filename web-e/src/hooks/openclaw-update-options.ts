@@ -1,15 +1,13 @@
 import { queryOptions, type QueryFunctionContext } from '@tanstack/react-query'
 
-import { getAgentOpenClawUpdate, getOpenClawUpdate, upgradeAgentOpenClaw, type AgentUpdate, type OpenClawRun } from '../lib/openclaw-updates-api.ts'
+import { getAgentOpenClawUpdate, getOpenClawUpdatePage, upgradeAgentOpenClaw, type AgentUpdate, type NoticeAgentsPage, type OpenClawRun } from '../lib/openclaw-updates-api.ts'
 import { isActiveUpdate } from '../lib/openclaw-update-policy.ts'
 import { queryPollInterval } from '../lib/poll-policy.ts'
 import type { SessionQueryScope } from './session-query-scope.ts'
 
 export function agentUpdateKey(agentId: string) { return ['openclaw-update', agentId] as const }
 export function upgradeMutationKey(agentId: string) { return ['openclaw-upgrade', agentId] as const }
-export function updateDetailKey(noticeId: string) { return ['openclaw-update-detail', noticeId] as const }
-
-type UpdateDetail = Awaited<ReturnType<typeof getOpenClawUpdate>>
+export function updateDetailPageKey(noticeId: string, cursor: string | null) { return ['openclaw-update-detail', noticeId, cursor] as const }
 
 function refreshAgent(scope: SessionQueryScope, agentId: string) {
   scope.assertCurrent()
@@ -39,17 +37,19 @@ export function agentUpdateOptions(scope: SessionQueryScope, agentId: string) {
   }), queryFn }
 }
 
-export function updateDetailOptions(scope: SessionQueryScope, noticeId: string) {
-  const queryFn = ({ signal }: QueryFunctionContext<ReturnType<typeof updateDetailKey>>) =>
-    scope.run(() => getOpenClawUpdate(noticeId, { owner: scope.owner, signal }))
+/** One page of a notice's agents; only the page being shown has an observer, so only it polls. */
+export function updateDetailPageOptions(scope: SessionQueryScope, noticeId: string, cursor: string | null) {
+  const queryFn = ({ signal }: QueryFunctionContext<ReturnType<typeof updateDetailPageKey>>) =>
+    scope.run(() => getOpenClawUpdatePage(noticeId, cursor, { owner: scope.owner, signal }))
   return { ...queryOptions({
-    queryKey: updateDetailKey(noticeId),
+    queryKey: updateDetailPageKey(noticeId, cursor),
     queryFn,
     enabled: Boolean(noticeId),
-    // The workspace stale time keeps a notice polled every 1.5 s fresh, so returning to the page must refetch to restart it.
+    // A page that was left stopped polling and its snapshot ages, so showing it again must refetch, as must focus.
+    staleTime: 0,
     refetchOnWindowFocus: 'always',
-    refetchInterval: queryPollInterval((detail: UpdateDetail | undefined) =>
-      detail?.agents.some((agent) => isActiveUpdate(agent.update.run)) ? 1500 : 30_000),
+    refetchInterval: queryPollInterval((page: NoticeAgentsPage | undefined) =>
+      page?.agents.some((agent) => isActiveUpdate(agent.update.run)) ? 1500 : false),
   }), queryFn }
 }
 
