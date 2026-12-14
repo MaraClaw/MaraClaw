@@ -46,7 +46,7 @@ async function prepareOrganization(page: Page, tenant: {
           period_start: '2026-10-01', period_end: '2026-12-31', created_at: '2026-10-01T00:00:00Z',
         },
       ], next_cursor: null } })
-      case '/api/okr/member-daily-reports':
+      case '/api/okr/member-daily-reports/page': return route.fulfill({ json: { items: [], next_cursor: null } })
       case '/api/okr/company-reports': return route.fulfill({ json: [] })
       case '/api/departments/options': return route.fulfill({ json: { departments: [] } })
       case '/api/org/users/page': return route.fulfill({ json: { items: [], next_cursor: null } })

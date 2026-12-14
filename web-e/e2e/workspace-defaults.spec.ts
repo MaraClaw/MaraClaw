@@ -24,6 +24,9 @@ for (const selection of ['default', 'explicit'] as const) {
             period_start: period.start, period_end: period.end, created_at: '2026-10-01T00:00:00Z', status: 'active', key_results: [] }], next_cursor: null } })
           break
         }
+        case '/api/okr/member-daily-reports/page':
+          await route.fulfill({ json: { items: [], next_cursor: null } })
+          break
         default:
           await route.fulfill({ json: [] })
       }
