@@ -17,7 +17,7 @@ from time import monotonic
 from typing import TypedDict, overload
 from xml.parsers.expat import ExpatError, ParserCreate
 
-import httpx
+import anyio
 from Crypto.Cipher import AES
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
@@ -25,13 +25,7 @@ from fastapi.responses import HTMLResponse
 from app.api.background_tasks import schedule_background_task
 from app.config import get_settings
 from app.core.domain.channels import ChannelType
-from app.core.json_types import (
-    JsonObject,
-    json_as_str,
-    json_as_str_or,
-    json_object_from,
-    json_object_from_response,
-)
+from app.core.json_types import JsonObject, json_object_from
 from app.core.logging import logger
 from app.core.permissions import check_agent_access, is_agent_creator
 from app.core.request_body import CHANNEL_WEBHOOK_MAX_BODY_SIZE, read_bounded_body
@@ -44,18 +38,14 @@ from app.records.channel_config import ChannelConfigRecord
 from app.records.user import UserRecord
 from app.schemas.channel_response_contracts import WebhookUrlResponse
 from app.schemas.schemas import ChannelConfigOut
-from app.services import im_token_cache
 from app.services.channel_user_service import ChannelUserResolutionError
 from app.services.channels.config import get_channel_config_metadata
-from app.services.channels.media_limits import MediaBudget
 from app.services.channels.redact import channel_config_out
-from app.services.channels.submissions import ChannelEventInFlightError, claim_channel_event
-from app.services.channels.wecom_kf import KFBudgetStoppedError, KFDeadline, KFMessage, KFPage, report_budget_stop
+from app.services.channels.wecom_kf import KFDeadline, KFOutcome, KFPull, pull
 from app.services.channels.wecom_media import WeComMedia, accept_wecom_media
 from app.services.platform_service import platform_service
 from app.services.sso_scan_authority import capture_scan_authority
 from app.services.sso_scan_sessions import finalize_scan_login, load_authorizable_session, parse_scan_state
-from app.services.wecom_service import get_wecom_access_token
 from app.services.wecom_stream import wecom_stream_manager
 
 router = APIRouter(tags=["wecom"])
@@ -447,7 +437,7 @@ async def wecom_event_webhook(
         if event == "kf_msg_or_event":
             try:
                 deadline = KFDeadline.from_entry(monotonic, entered_at, get_settings().WECOM_KF_CALLBACK_BUDGET_SECONDS)
-                await _process_wecom_kf_event(agent_id, config, token, open_kfid, deadline=deadline)
+                await _process_wecom_kf_event(config, token, open_kfid, deadline=deadline)
             except Exception as error:
                 logger.warning("[WeCom] KF acceptance failed for agent {}: {}", agent_id, type(error).__name__)
                 return Response(status_code=503)
@@ -487,109 +477,24 @@ def _require_message_id(message_id: str) -> None:
         raise HTTPException(status_code=400, detail="WeCom message ID is required")
 
 
-async def _fetch_kf_page(
-    client: httpx.AsyncClient, config: ChannelConfigRecord, payload: dict[str, int | str], deadline: KFDeadline
-) -> KFPage:
-    corp_id, secret = config.app_id or "", config.app_secret or ""
-    async with deadline.window():
-        for _ in range(2):
-            token_data = await get_wecom_access_token(corp_id, secret)
-            access_token = json_as_str(token_data.get("access_token"))
-            if access_token in (None, ""):
-                raise HTTPException(503, "WeCom KF token unavailable")
-            response = await client.post(
-                "https://qyapi.weixin.qq.com/cgi-bin/kf/sync_msg",
-                params={"access_token": access_token},
-                json=payload,
-                timeout=deadline.remaining(),
-            )
-            _ = response.raise_for_status()
-            data = json_object_from_response(response)
-            if data.get("errcode") == 0:
-                return KFPage.parse(data, json_as_str_or(payload["cursor"]))
-            if data.get("errcode") not in (40014, 42001, 40001):
-                break
-            await im_token_cache.drop_rejected_im_token(
-                im_token_cache.ImTokenKey("wecom", corp_id, secret), access_token
-            )
-    raise HTTPException(503, "WeCom KF sync failed")
-
-
 async def _process_wecom_kf_event(
-    agent_id: uuid.UUID,
-    config: ChannelConfigRecord,
-    token: str,
-    open_kfid: str,
-    *,
-    deadline: KFDeadline,
+    config: ChannelConfigRecord, token: str, open_kfid: str, *, deadline: KFDeadline
 ) -> None:
+    """Pull with the callback's token; pages left unread or unsettled become backlog before the callback answers.
+
+    The backlog write runs after the pull, outside its budget, like acceptance: a callback whose budget ran out (before
+    the first page included) or that failed must still leave the account for the worker's resumed pass.
+    """
     key = WeComKFCursorKey(config.id, config.app_id or "", open_kfid)
+    spec = KFPull(config, key, deadline, token=token, media_seconds=get_settings().CHANNEL_MEDIA_ACK_BUDGET_SECONDS)
+    outcome = KFOutcome.STOPPED
     try:
-        async with deadline.window():
-            observed = await wecom_kf_cursor_dao.read(key)
-    except KFBudgetStoppedError:
-        report_budget_stop(key)
-        return
-
-    cursor = observed or ""
-    held = False
-    stopped = False
-    async with httpx.AsyncClient(timeout=10) as client:
-        try:
-            while True:
-                payload: dict[str, int | str] = {"limit": 20, "token": token, "cursor": cursor}
-                if key.open_kfid:
-                    payload["open_kfid"] = key.open_kfid
-                page = await _fetch_kf_page(client, config, payload, deadline)
-                for raw in page.messages:
-                    remaining = deadline.remaining()
-                    message = KFMessage.parse(raw, key)
-                    if message is None:
-                        continue
-                    media_budget = None
-                    if message.media:
-                        media_budget = MediaBudget.for_acknowledgement(deadline.clock)
-                        media_budget.deadline = min(media_budget.deadline or deadline.end, deadline.clock() + remaining)
-                    try:
-                        await _process_wecom_text(
-                            agent_id,
-                            config,
-                            message.sender,
-                            message.text,
-                            is_kf=True,
-                            open_kfid=message.open_kfid,
-                            kf_msg_id=message.message_id,
-                            kind=message.kind,
-                            media=message.media,
-                            media_budget=media_budget,
-                        )
-                    except ChannelEventInFlightError:
-                        held = True
-                cursor = page.next_cursor or cursor
-                if not page.has_more:
-                    break
-        except KFBudgetStoppedError:
-            stopped = True
-        except httpx.TimeoutException:
-            # HTTPX can report the deadline as a request timeout before the outer cancel scope fires.
-            try:
-                _ = deadline.remaining()
-            except KFBudgetStoppedError:
-                stopped = True
-            if not stopped:
-                raise
-
-    # One CAS for the latest fully settled page. Defer it so a held media claim anywhere in
-    # this callback leaves the original checkpoint in place, even on a later page.
-    if not held and cursor and cursor != observed:
-        try:
-            async with deadline.window(checkpoint=True):
-                if not await wecom_kf_cursor_dao.compare_and_set(key, observed, cursor):
-                    logger.info("[WeCom KF] Another callback advanced the cursor for channel {}", config.id)
-        except KFBudgetStoppedError:
-            stopped = True
-    if stopped:
-        report_budget_stop(key)
+        outcome = await pull(spec)
+    finally:
+        if outcome is not KFOutcome.DRAINED:
+            # A cancelled provider read still needs a durable wake. Shield only this write, never the pull.
+            with anyio.CancelScope(shield=True):
+                await wecom_kf_cursor_dao.wake(key)
 
 
 async def _process_wecom_text(
@@ -597,35 +502,27 @@ async def _process_wecom_text(
     config: ChannelConfigRecord,
     from_user: str,
     user_text: str,
-    is_kf: bool = False,
-    open_kfid: str | None = None,
-    kf_msg_id: str | None = None,
     chat_id: str = "",
     message_id: str = "",
     kind: str = "text",
     media: tuple[WeComMedia, ...] = (),
-    media_budget: MediaBudget | None = None,
 ) -> None:
-    native_id = kf_msg_id or message_id
     from app.services.channels.submissions import ChannelEvent, accept_channel_event
 
     native = ChannelEvent(
         config_id=config.id,
         agent_id=agent_id,
         provider="wecom",
-        event_key=json.dumps([config.app_id, open_kfid or chat_id, native_id], separators=(",", ":")),
+        event_key=json.dumps([config.app_id, chat_id, message_id], separators=(",", ":")),
         sender_id=from_user,
         conversation_id=f"wecom_group_{chat_id}" if chat_id else f"wecom_p2p_{from_user}",
         text=user_text,
-        kind=f"kf_{kind}" if is_kf else kind,
+        kind=kind,
         media_ids=tuple(item.fingerprint_id() for item in media),
         is_group=bool(chat_id),
     )
     try:
-        if is_kf and media:
-            async with claim_channel_event(native):
-                await accept_wecom_media(native, config, media, budget=media_budget)
-        elif media:
+        if media:
             await accept_wecom_media(native, config, media)
         else:
             await accept_channel_event(native)
