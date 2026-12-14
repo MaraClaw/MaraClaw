@@ -5,6 +5,7 @@ import { useSessionCurrent } from '@/hooks/use-auth'
 import { useTranslation } from '@/hooks/use-translation'
 import type { PlainMessageKey } from '@/lib/translations'
 import { ToolsEditorPending } from './tools-editor-pending'
+import { refreshToolsCatalog } from './tools-forms'
 
 /** View-local work: credentials never become mutation variables or cached options. */
 export function useToolsSecretAction<Result = unknown>({ success, failure, onAccepted, invalidate = true, invalidateOnError = false }: {
@@ -32,13 +33,13 @@ export function useToolsSecretAction<Result = unknown>({ success, failure, onAcc
       try {
         const result = await action()
         if (!sessionCurrent()) return
-        if (invalidate) await queryClient.invalidateQueries({ queryKey: ['admin-tools'] })
+        if (invalidate) await refreshToolsCatalog(queryClient)
         if (!isCurrent()) return
         toast.success(t(success))
         onAccepted(result)
       } catch (error) {
         if (!(error instanceof Error)) throw error
-        if (sessionCurrent() && invalidateOnError) await queryClient.invalidateQueries({ queryKey: ['admin-tools'] })
+        if (sessionCurrent() && invalidateOnError) await refreshToolsCatalog(queryClient)
         if (isCurrent()) setError(typeof failure === 'string' ? failure : failure(error))
       } finally {
         running.current = false
