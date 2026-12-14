@@ -603,6 +603,9 @@ export type DepartmentMemberOut = z.infer<typeof DepartmentMemberOutSchema>;
 export const DepartmentMembersOutSchema = z.looseObject({ ["members"]: z.array(DepartmentMemberOutSchema) });
 export type DepartmentMembersOut = z.infer<typeof DepartmentMembersOutSchema>;
 
+export const DepartmentMembersPageOutSchema = z.looseObject({ ["items"]: z.array(DepartmentMemberOutSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1), z.null()]) });
+export type DepartmentMembersPageOut = z.infer<typeof DepartmentMembersPageOutSchema>;
+
 export const DepartmentMergeConfirmationSchema = z.string().regex(new RegExp("^v1:[0-9a-f]{64}$", "u"));
 export type DepartmentMergeConfirmation = z.infer<typeof DepartmentMergeConfirmationSchema>;
 

@@ -21,6 +21,7 @@ from app.schemas.department import (
     DepartmentCreate,
     DepartmentDeletionPreviewOut,
     DepartmentMembersOut,
+    DepartmentMembersPageOut,
     DepartmentMergePreviewOut,
     DepartmentMergeRequest,
     DepartmentMergeSelection,
@@ -37,6 +38,7 @@ from app.services.org_departments import (
     assign_departments,
     delete_department,
     list_department_members,
+    list_department_members_page,
     merge_departments,
     preview_department_deletion,
     rename_department,
@@ -123,6 +125,16 @@ async def get_department_members(
     department_id: UUID, current_user: UserRecord = Depends(get_current_user)
 ) -> DepartmentMembersOut:
     return await list_department_members(current_user, department_id)
+
+
+@router.get("/departments/{department_id}/members/page", response_model=DepartmentMembersPageOut)
+async def get_department_members_page(
+    department_id: UUID,
+    limit: int = Query(50, ge=1, le=100),
+    cursor: str | None = Query(None),
+    current_user: UserRecord = Depends(get_current_user),
+) -> DepartmentMembersPageOut:
+    return await list_department_members_page(current_user, department_id, limit, cursor)
 
 
 @router.get("/departments/{department_id}/deletion-preview", response_model=DepartmentDeletionPreviewOut)

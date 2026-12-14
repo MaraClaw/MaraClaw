@@ -7750,6 +7750,36 @@
         "title": "DepartmentMembersOut",
         "type": "object"
       },
+      "DepartmentMembersPageOut": {
+        "description": "One roster page; ``next_cursor`` is present only when more members follow.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DepartmentMemberOut"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "DepartmentMembersPageOut",
+        "type": "object"
+      },
       "DepartmentMergeConfirmation": {
         "pattern": "^v1:[0-9a-f]{64}$",
         "type": "string"
@@ -38804,6 +38834,82 @@
         ]
       }
     },
+    "/api/departments/{department_id}/members/page": {
+      "get": {
+        "operationId": "get_2f6170692f6465706172746d656e74732f7b6465706172746d656e745f69647d2f6d656d626572732f70616765",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "department_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Department Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DepartmentMembersPageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Department Members Page",
+        "tags": [
+          "departments"
+        ]
+      }
+    },
     "/api/departments/{department_id}/merge": {
       "post": {
         "operationId": "post_2f6170692f6465706172746d656e74732f7b6465706172746d656e745f69647d2f6d65726765",
@@ -50535,6 +50641,7 @@
       "DepartmentCreate",
       "DepartmentDeletionPreviewOut",
       "DepartmentMembersOut",
+      "DepartmentMembersPageOut",
       "DepartmentMergePreviewOut",
       "DepartmentMergeRequest",
       "DepartmentOptionsOut",
@@ -50894,6 +51001,7 @@
       "DepartmentDeletionPreviewOut",
       "DepartmentMemberOut",
       "DepartmentMembersOut",
+      "DepartmentMembersPageOut",
       "DepartmentMergeConfirmation",
       "DepartmentMergePreviewOut",
       "DepartmentMergeRequest",
