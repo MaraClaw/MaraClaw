@@ -18,7 +18,7 @@ from app.core.incident_reporting import report_exception
 from app.core.logging import configure_logging, intercept_standard_logging, logger, shutdown_logging
 from app.db.pool import close_pool, init_pool
 from app.process_roles import parse_process_roles, role_enabled
-from app.runtime.bootstrap import bootstrap, sync_default_skills
+from app.runtime.bootstrap import bootstrap, refresh_atlassian_rovo, sync_default_skills
 from app.runtime.connectors import ConnectorManager, ReconcileRuntime
 from app.runtime.diagnostics import log_bwrap_startup_status
 from app.runtime.incident_alerts import IncidentAlerts
@@ -100,6 +100,7 @@ class Runtime:
         if role_enabled(roles, "bootstrap"):
             await bootstrap()
             self.tasks.start("default_skill_sync", sync_default_skills())
+            self.tasks.start("atlassian_rovo_refresh", refresh_atlassian_rovo())
         if any(role_enabled(roles, role) for role in ("api", "worker", "connector")):
             _ = await get_redis()
             self.tasks.start(

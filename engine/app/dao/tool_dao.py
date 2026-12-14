@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from functools import cache
 from typing import ClassVar, Final, final, override
 from uuid import UUID
@@ -50,6 +51,32 @@ _AGENT_TOOL_COLUMNS = (
 _VISIBLE_TOOL_ROW: Final = (
     "(tools.source <> 'builtin' OR tools.type <> 'builtin' OR tools.name = ANY(%(builtin_names)s::text[]))"
 )
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedMCPCatalog:
+    """The global MCP rows one engine-managed server inventory owns, matched exactly (see ``_MANAGED_MCP_ROW``)."""
+
+    server_name: str
+    server_url: str
+    name_prefix: str
+
+
+# Global admin MCP rows of exactly this server name and URL, named prefix + remote tool name. NULL never matches, so
+# ``(...) IS NOT TRUE`` keeps a look-alike row collectable.
+_MANAGED_MCP_ROW: Final = (
+    "(tools.type = 'mcp' AND tools.tenant_id IS NULL AND tools.source = 'admin'"
+    " AND tools.mcp_server_name = %(catalog_server)s AND tools.mcp_server_url = %(catalog_url)s"
+    " AND tools.name = %(catalog_prefix)s || tools.mcp_tool_name)"
+)
+
+
+def _catalog_params(catalog: ManagedMCPCatalog) -> dict[str, object]:
+    return {
+        "catalog_server": catalog.server_name,
+        "catalog_url": catalog.server_url,
+        "catalog_prefix": catalog.name_prefix,
+    }
 
 
 @cache
@@ -163,24 +190,45 @@ class ToolDAO(BaseDAO[ToolRecord]):
             )
             return [ToolRecord.from_row(row) for row in rows]
 
-    async def delete_orphan_mcp_tools(self, assigned_ids: Sequence[UUID]) -> int:
+    async def delete_orphan_mcp_tools(self, assigned_ids: Sequence[UUID], kept: ManagedMCPCatalog | None) -> int:
+        """Delete global MCP rows outside ``assigned_ids``, except the rows ``kept`` owns."""
+        params: dict[str, object] = {"assigned_ids": list(assigned_ids)}
+        kept_sql = ""
+        if kept is not None:
+            kept_sql = f" AND {_MANAGED_MCP_ROW} IS NOT TRUE"
+            params |= _catalog_params(kept)
         async with self.session() as db:
-            if assigned_ids:
-                result = await db.fetchone(
-                    "WITH deleted AS ("
-                    "  DELETE FROM tools "
-                    "  WHERE type = 'mcp' AND tenant_id IS NULL AND NOT (id = ANY(%(assigned_ids)s)) "
-                    "  RETURNING 1"
-                    ") SELECT COUNT(*) AS cnt FROM deleted",
-                    {"assigned_ids": list(assigned_ids)},
-                )
-            else:
-                result = await db.fetchone(
-                    "WITH deleted AS ("
-                    "  DELETE FROM tools WHERE type = 'mcp' AND tenant_id IS NULL RETURNING 1"
-                    ") SELECT COUNT(*) AS cnt FROM deleted"
-                )
+            result = await db.fetchone(
+                "WITH deleted AS ("
+                "  DELETE FROM tools "
+                f"  WHERE type = 'mcp' AND tenant_id IS NULL AND NOT (id = ANY(%(assigned_ids)s::uuid[])){kept_sql} "
+                "  RETURNING 1"
+                ") SELECT COUNT(*) AS cnt FROM deleted",
+                params,
+            )
             return int_from_row(result["cnt"] if result is not None else 0)
+
+    async def list_managed_mcp(self, catalog: ManagedMCPCatalog) -> Sequence[ToolRecord]:
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT {self._select_list()} FROM tools WHERE {_MANAGED_MCP_ROW}", _catalog_params(catalog)
+            )
+            return [ToolRecord.from_row(row) for row in rows]
+
+    async def lock_by_name(self, name: str) -> None:
+        """Hold the named row against updates until the caller's transaction ends."""
+        async with self.session() as db:
+            await db.execute("SELECT 1 FROM tools WHERE name = %(name)s FOR NO KEY UPDATE", {"name": name})
+
+    async def delete_unassigned(self, tool_ids: Sequence[UUID]) -> int:
+        """Delete the rows of ``tool_ids`` that no agent is assigned; assigned rows stay."""
+        async with self.session() as db:
+            rows = await db.fetchall(
+                "DELETE FROM tools WHERE id = ANY(%(ids)s::uuid[]) "
+                "AND NOT EXISTS (SELECT 1 FROM agent_tools WHERE agent_tools.tool_id = tools.id) RETURNING id",
+                {"ids": list(tool_ids)},
+            )
+            return len(rows)
 
     async def list_platform_for_tenant(self, tenant_id: UUID | None) -> Sequence[ToolRecord]:
         params: dict[str, object] = {}
@@ -313,17 +361,6 @@ class ToolDAO(BaseDAO[ToolRecord]):
         if tool is None:
             return None
         return await self.update(db_obj=tool, obj_in={"mcp_server_url": mcp_server_url})
-
-    async def update_config_for_mcp_server(self, server_name: str, config: JsonObject) -> int:
-        from app.db.types import as_jsonb
-
-        async with self.session() as db:
-            rows = await db.fetchall(
-                "UPDATE tools SET config = %(config)s, updated_at = NOW() "
-                "WHERE mcp_server_name = %(server_name)s AND type = 'mcp' RETURNING id",
-                {"server_name": server_name, "config": as_jsonb(config)},
-            )
-            return len(rows)
 
 
 @final

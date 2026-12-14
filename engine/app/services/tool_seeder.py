@@ -1,5 +1,6 @@
 """Seed builtin tools into the database on startup."""
 
+import os
 from collections.abc import Sequence
 from typing import TypedDict, TypeIs
 
@@ -7,6 +8,7 @@ from app.core.json_types import JsonObject, is_json_object, object_attr
 from app.core.logging import logger
 from app.core.tool_types import ToolConfigSchema, ToolParameterSchema
 from app.dao import agent_tool_dao, tool_dao
+from app.dao.tool_dao import ManagedMCPCatalog
 from app.db.session import connection_ctx
 from app.records.tool import ToolRecord
 from app.services import tool_definitions
@@ -157,15 +159,11 @@ async def seed_builtin_tools():
 
 
 async def clean_orphaned_mcp_tools():
-    """Clean up orphan MCP tools that lost all their AgentTool assignments.
-
-    This happens when an Agent is deleted (cascade deletes AgentTool) but the
-    shared Tool record remains. We run this periodically/on-startup to prevent
-    the database from filling up with abandoned tool records.
-    """
+    """Delete unassigned global MCP tools, except the managed Rovo catalog while a platform key is current."""
     async with connection_ctx():
         assigned_ids = await agent_tool_dao.list_distinct_tool_ids()
-        deleted_count = await tool_dao.delete_orphan_mcp_tools(assigned_ids)
+        kept = ATLASSIAN_ROVO_CATALOG if await get_atlassian_api_key() else None
+        deleted_count = await tool_dao.delete_orphan_mcp_tools(assigned_ids, kept)
         if deleted_count > 0:
             logger.info(f"[ToolSeeder] Cleaned up {deleted_count} orphaned MCP tools")
 
@@ -173,6 +171,8 @@ async def clean_orphaned_mcp_tools():
 # ── Atlassian Rovo MCP Server Integration ──────────────────────────────────
 
 ATLASSIAN_ROVO_MCP_URL = "https://mcp.atlassian.com/v1/mcp"
+# The platform inventory discovery publishes: exactly these global rows are Rovo's, not every MCP row.
+ATLASSIAN_ROVO_CATALOG = ManagedMCPCatalog("Atlassian Rovo", ATLASSIAN_ROVO_MCP_URL, "atlassian_rovo_")
 
 ATLASSIAN_ROVO_CONFIG_TOOL: AtlassianRovoConfigTool = {
     "name": "atlassian_rovo",
@@ -211,8 +211,6 @@ async def seed_atlassian_rovo_config():
     If the env var ATLASSIAN_API_KEY is set, it will be written into the tool config
     so the platform is immediately ready without manual UI setup.
     """
-    import os
-
     env_key = os.environ.get("ATLASSIAN_API_KEY", "").strip()
 
     async with connection_ctx():
@@ -238,7 +236,7 @@ async def seed_atlassian_rovo_config():
                     "config": initial_config,
                     "config_schema": config_schema,
                     "mcp_server_url": ATLASSIAN_ROVO_MCP_URL,
-                    "mcp_server_name": "Atlassian Rovo",
+                    "mcp_server_name": ATLASSIAN_ROVO_CATALOG.server_name,
                     "source": "admin",
                 }
             )
@@ -258,10 +256,7 @@ async def seed_atlassian_rovo_config():
 
 
 async def get_atlassian_api_key() -> str:
-    """Read the Atlassian API key from the platform config tool."""
-    tool = await tool_dao.get_by_name("atlassian_rovo")
-    if tool and tool.config:
-        api_key = tool.config.get("api_key")
-        if isinstance(api_key, str):
-            return api_key
-    return ""
+    """The platform Rovo key: the config tool's stored key, else the ATLASSIAN_API_KEY env fallback."""
+    tool = await tool_dao.get_by_name(ATLASSIAN_ROVO_CONFIG_TOOL["name"])
+    stored = tool.config.get("api_key") if tool else None
+    return stored if isinstance(stored, str) and stored else os.environ.get("ATLASSIAN_API_KEY", "").strip()

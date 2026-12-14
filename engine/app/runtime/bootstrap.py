@@ -1,6 +1,11 @@
 """Ordered genesis and optional seeds, preserving their startup failure policy."""
 
+import asyncio
+
 from app.core.logging import logger
+
+# The whole platform Rovo refresh, listing and publish, ends by then; the listing alone may page up to 50 times.
+ATLASSIAN_ROVO_REFRESH_SECONDS = 120.0
 
 
 async def sync_default_skills() -> None:
@@ -11,6 +16,18 @@ async def sync_default_skills() -> None:
         _ = await push_default_skills_to_existing_agents()
     except Exception as exc:
         logger.warning("[startup] Default skill sync failed: {}", exc)
+
+
+async def refresh_atlassian_rovo() -> None:
+    """Refresh the platform Rovo inventory within ATLASSIAN_ROVO_REFRESH_SECONDS; startup does not wait for it, so an
+    overrun or failure only logs. Cancellation propagates and publishes nothing (the publish is one transaction)."""
+    try:
+        from app.services.resource_discovery import refresh_atlassian_rovo_tools
+
+        async with asyncio.timeout(ATLASSIAN_ROVO_REFRESH_SECONDS):
+            await refresh_atlassian_rovo_tools()
+    except Exception as exc:
+        logger.warning("[startup] Atlassian Rovo refresh failed: {!r}", exc)
 
 
 async def bootstrap() -> None:
@@ -42,16 +59,12 @@ async def bootstrap() -> None:
     except Exception as exc:
         logger.warning("[startup] Builtin tools seed or cleanup failed: {}", exc)
     try:
-        from app.services.tool_seeder import get_atlassian_api_key, seed_atlassian_rovo_config
+        from app.services.tool_seeder import seed_atlassian_rovo_config
 
+        # Local configuration only: the remote inventory is the runtime-owned refresh_atlassian_rovo task.
         await seed_atlassian_rovo_config()
-        key = await get_atlassian_api_key()
-        if key:
-            from app.services.resource_discovery import seed_atlassian_rovo_tools
-
-            await seed_atlassian_rovo_tools(key)
     except Exception as exc:
-        logger.warning("[startup] Atlassian tools seed failed: {}", exc)
+        logger.warning("[startup] Atlassian Rovo config seed failed: {}", exc)
     try:
         from app.services.template_seeder import seed_agent_templates
 
