@@ -13,7 +13,7 @@ task someone else already moved is left alone, and goal state that cannot be rea
 
 The note a goal carries is text the guest wrote: it is cut, stored in the task log and never interpreted or logged. A
 settle that won its fence also tells the chat a task was started from, once, after the settle committed
-(`chat_goal.post_end_notice`, which redacts the note); a failed notice never changes the settle.
+(`chat_goal_reply.post_end_notice`, which redacts the note); a failed notice never changes the settle.
 """
 
 from dataclasses import dataclass
@@ -412,8 +412,8 @@ async def _tell_chat(task: TaskRecord, claim: TaskClaim, end: GoalEnd, note: str
     """Tell the chat the task was started from, if any, that the claim ended; the settle has already committed."""
     if task.origin_session_id is None:
         return
-    # chat_goal imports this module (stop_task_goal), so it can only be imported here, once this module has loaded.
-    from app.services.chat_goal import post_end_notice
+    # chat_goal_reply imports this module (NOTE_MAX_CHARS), so it can only be imported here, once this module has loaded.
+    from app.services.chat_goal_reply import post_end_notice
 
     await post_end_notice(task.id, claim.token, end, note)
 

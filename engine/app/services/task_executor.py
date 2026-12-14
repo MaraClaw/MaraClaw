@@ -16,6 +16,7 @@ from app.dao.task_dao import task_dao, task_log_dao
 from app.db.session import connection_ctx
 from app.records.task import TaskClaim, TaskRecord
 from app.services.agent_setup_lock import drain_on_cancel
+from app.services.chat_goal_reply import post_end_notice
 from app.services.openclaw_routing import enqueue_prepared_openclaw_message, prepare_openclaw_message
 from app.services.openclaw_turns import task_goal_conversation_id
 from app.services.task_lease import GoalEnd, claim_task
@@ -119,7 +120,4 @@ async def _release(claim: TaskClaim, reason: str) -> None:
     if not released:
         logger.warning(f"[TaskExec] Task {claim.task_id} no longer belongs to this run; nothing was released")
         return
-    # chat_goal imports this module (execute_task), so it can only be imported here, once this module has loaded.
-    from app.services.chat_goal import post_end_notice
-
     await post_end_notice(claim.task_id, claim.token, GoalEnd.NOT_STARTED)

@@ -34,8 +34,14 @@ from app.records.llm import LLMModelRecord
 from app.records.task import LeasePosition, LiveTaskClaim, TaskClaim, TaskRecord
 from app.records.user import UserRecord
 from app.scripts import bootstrap_db
-from app.services import chat_goal, response_identity, task_executor, task_goal_supervisor as supervisor, task_lease
-from app.services.chat_goal import post_end_notice
+from app.services import (
+    chat_goal_reply,
+    response_identity,
+    task_executor,
+    task_goal_supervisor as supervisor,
+    task_lease,
+)
+from app.services.chat_goal_reply import post_end_notice
 from app.services.llm.turn import ModelBundle
 from app.services.openclaw_gateway_rpc import GoalPauseOutcome, GoalPauseResult
 from app.services.openclaw_transcript import GoalRead, GoalStatus, SessionGoal, SessionGoalUnreadableError
@@ -193,7 +199,7 @@ def goal(status: GoalStatus, note: str | None = None) -> SessionGoal:
 
 def notice(template: str, note: str = "") -> str:
     text = template.format(title=TITLE)
-    return chat_goal.END_NOTE.format(notice=text, note=note) if note else text
+    return chat_goal_reply.END_NOTE.format(notice=text, note=note) if note else text
 
 
 async def web_notices(world: World) -> list[dict[str, object]]:
@@ -259,7 +265,7 @@ async def test_a_completed_web_goal_posts_one_notice_with_the_guest_note_and_a_d
 
     rows = await web_notices(world)
     assert [(row["role"], row["user_id"], row["agent_id"], row["content"]) for row in rows] == [
-        ("assistant", world.seat.user.id, world.seat.agent.id, notice(chat_goal.END_COMPLETE, "Sent to the team"))
+        ("assistant", world.seat.user.id, world.seat.agent.id, notice(chat_goal_reply.END_COMPLETE, "Sent to the team"))
     ]
     assert len(world.sockets.done) == 1
     agent_id, session_id, event, user_id = world.sockets.done[0]
@@ -282,7 +288,7 @@ async def test_a_completed_provider_goal_posts_one_gateway_notice_and_one_pinned
 
     rows = await im_notices(world)
     assert [(row["status"], row["result"]) for row in rows] == [
-        (GatewayMessageStatus.COMPLETED, notice(chat_goal.END_COMPLETE, "Sent to the team"))
+        (GatewayMessageStatus.COMPLETED, notice(chat_goal_reply.END_COMPLETE, "Sent to the team"))
     ]
     intents = await world.db.fetchall(
         "SELECT message_id, destination_kind, destination_id FROM gateway_report_deliveries"
@@ -392,16 +398,16 @@ async def test_each_end_class_posts_its_own_template(world: World, ending: str) 
         case "blocked":
             _ = await launch(world, world.seat.web)
             world.guest.state = goal(GoalStatus.BLOCKED, note)
-            template, expected_note = chat_goal.END_GUEST_STOPPED, note
+            template, expected_note = chat_goal_reply.END_GUEST_STOPPED, note
         case "stalled":
             _ = await launch(world, world.seat.web)
             world.guest.state = goal(GoalStatus.ACTIVE, note)
             await supervisor.supervise_task_goals()
             world.clock.now += STALL
-            template, expected_note = chat_goal.END_CEILING, note
+            template, expected_note = chat_goal_reply.END_CEILING, note
         case _:
             _ = await launch(world, world.seat.web, shortfall=task_lease.lease_seconds() / 2)
-            template, expected_note = chat_goal.END_NOT_STARTED, ""
+            template, expected_note = chat_goal_reply.END_NOT_STARTED, ""
 
     await supervisor.supervise_task_goals()
 
@@ -426,7 +432,7 @@ async def test_the_guest_note_is_redacted_before_it_is_cut(
     await supervisor.supervise_task_goals()
 
     posted = str((await web_notices(world))[0]["content"])
-    lead = chat_goal.END_NOTE.format(notice=chat_goal.END_COMPLETE.format(title=TITLE), note="")
+    lead = chat_goal_reply.END_NOTE.format(notice=chat_goal_reply.END_COMPLETE.format(title=TITLE), note="")
     assert posted.startswith(lead)
     note = posted.removeprefix(lead)
     assert note.startswith(kept.format(brand=ResponseGuard.build(["acme/orion-7b-pro"]).replacement))
@@ -442,7 +448,7 @@ async def test_a_failed_start_posts_one_not_started_notice_and_a_start_that_lost
 
     await task_executor.execute_task(started.task.id, world.seat.agent.id, started.claim)
 
-    assert [row["content"] for row in await web_notices(world)] == [notice(chat_goal.END_NOT_STARTED)]
+    assert [row["content"] for row in await web_notices(world)] == [notice(chat_goal_reply.END_NOT_STARTED)]
     assert await task_state(world, started.task.id) == (TaskStatus.PENDING, 1)
 
     lost = await launch(world, world.seat.web)
@@ -468,7 +474,7 @@ async def test_recovery_posts_one_lease_expired_notice_for_a_chat_goal_and_none_
     assert await task_lease.recover_expired_leases() == 2
     assert await task_lease.recover_expired_leases() == 0
 
-    assert [row["result"] for row in await im_notices(world)] == [notice(chat_goal.END_LEASE_EXPIRED)]
+    assert [row["result"] for row in await im_notices(world)] == [notice(chat_goal_reply.END_LEASE_EXPIRED)]
     assert await web_notices(world) == []
     assert await task_state(world, rest.task.id) == (TaskStatus.PENDING, 1)
 
@@ -493,8 +499,8 @@ async def test_a_poster_that_raises_leaves_the_settled_task_unchanged_and_logs_o
     started = await launch(world, world.seat.web)
     world.guest.state = goal(GoalStatus.COMPLETE, "Done")
     logger = Mock()
-    monkeypatch.setattr(chat_goal, "logger", logger)
-    monkeypatch.setattr(chat_goal, "post_reply", AsyncMock(side_effect=RuntimeError("private detail")))
+    monkeypatch.setattr(chat_goal_reply, "logger", logger)
+    monkeypatch.setattr(chat_goal_reply, "post_reply", AsyncMock(side_effect=RuntimeError("private detail")))
 
     await supervisor.supervise_task_goals()
 
@@ -508,7 +514,7 @@ async def test_a_poster_that_raises_leaves_the_settled_task_unchanged_and_logs_o
 async def test_a_poster_that_raises_does_not_stop_the_recovery(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     started = await launch(world, world.seat.web)
     await expire(world, started.task.id)
-    monkeypatch.setattr(chat_goal, "post_reply", AsyncMock(side_effect=RuntimeError("private detail")))
+    monkeypatch.setattr(chat_goal_reply, "post_reply", AsyncMock(side_effect=RuntimeError("private detail")))
 
     assert await task_lease.recover_expired_leases() == 1
 
@@ -520,7 +526,7 @@ async def test_a_sender_who_is_gone_gets_no_notice_and_the_settle_stands(
 ) -> None:
     started = await launch(world, world.seat.web)
     world.guest.state = goal(GoalStatus.COMPLETE, "Done")
-    monkeypatch.setattr(chat_goal.user_dao, "get", AsyncMock(return_value=None))
+    monkeypatch.setattr(chat_goal_reply.user_dao, "get", AsyncMock(return_value=None))
 
     await supervisor.supervise_task_goals()
 

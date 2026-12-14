@@ -4,7 +4,7 @@ A run owns its task only while it holds the row's claim token. The lease is set 
 ``TASK_RUN_BUDGET_SECONDS`` by ``TASK_LEASE_GRACE_SECONDS``, because settling a run is fenced on it. The claim also
 counts against the agent's tier (``concurrent_task_goals``). A lease nobody settles is returned to ``pending`` by the
 worker-role loop; recovery never reruns a task. A claim that ends without a person stopping it (a settle, a failed start
-or a lapsed lease) tells the chat the task was started from once, through ``chat_goal.post_end_notice``.
+or a lapsed lease) tells the chat the task was started from once, through ``chat_goal_reply.post_end_notice``.
 """
 
 from collections.abc import Sequence
@@ -96,8 +96,8 @@ async def _tell_chats(recovered: Sequence[RecoveredTask]) -> None:
     from_chat = [item for item in recovered if item.origin_session_id is not None]
     if not from_chat:
         return
-    # chat_goal imports this module, so it can only be imported here, once this module has loaded.
-    from app.services.chat_goal import post_end_notice
+    # chat_goal_reply imports this module (GoalEnd), so it can only be imported here, once this module has loaded.
+    from app.services.chat_goal_reply import post_end_notice
 
     for item in from_chat:
         await post_end_notice(item.id, item.claim_token, GoalEnd.LEASE_EXPIRED)
