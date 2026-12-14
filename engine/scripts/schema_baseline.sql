@@ -1777,6 +1777,24 @@ CREATE TABLE IF NOT EXISTS wecom_kf_cursors (
     PRIMARY KEY (channel_config_id, corp_id, open_kfid)
 );
 
+-- KF accounts a callback left with unread pages, resumed by the worker's wecom_kf pass. The position stays in
+-- wecom_kf_cursors (none is needed here); `wake` counts notifications so a pass never clears a newer one.
+CREATE TABLE IF NOT EXISTS wecom_kf_backlog (
+    channel_config_id UUID NOT NULL REFERENCES channel_configs(id) ON DELETE CASCADE,
+    corp_id TEXT NOT NULL,
+    open_kfid TEXT NOT NULL,
+    wake BIGINT NOT NULL DEFAULT 1,
+    woken_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    due_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    throttled_until TIMESTAMPTZ,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    claim_token UUID,
+    lease_until TIMESTAMPTZ,
+    PRIMARY KEY (channel_config_id, corp_id, open_kfid),
+    CHECK ((claim_token IS NULL) = (lease_until IS NULL))
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_wecom_kf_backlog_due ON wecom_kf_backlog (due_at)$ddl$);
+
 CREATE TABLE IF NOT EXISTS whatsapp_personal_connections (
     config_id UUID PRIMARY KEY,
     agent_id UUID NOT NULL UNIQUE,
