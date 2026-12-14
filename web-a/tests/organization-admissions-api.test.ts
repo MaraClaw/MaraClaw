@@ -25,33 +25,49 @@ test('organization review access requires an active genesis platform administrat
 })
 
 for (const status of ['pending', 'approved', 'rejected'] as const) {
-  test(`${status} organization queue sends offset pagination and parses the quoted plan`, async (t) => {
-    const page = { items: [{ ...organizationAdmission, status }], has_more: true }
+  test(`${status} organization queue starts at the head without any offset and parses the quoted plan`, async (t) => {
+    const page = { items: [{ ...organizationAdmission, status }], has_more: true, next_cursor: 'position-50' }
     const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(page))
     const controller = new AbortController()
-    const result = await fetchOrganizationAdmissions(status, 50, controller.signal)
-    assert.equal(fetch.mock.calls[0]?.arguments[0], `/api/admin/organization-admissions?status=${status}&limit=50&offset=50`)
+    const result = await fetchOrganizationAdmissions(status, null, controller.signal)
+    assert.equal(fetch.mock.calls[0]?.arguments[0], `/api/admin/organization-admissions?status=${status}&limit=50`)
     assertForwardsCancellation(fetch.mock.calls[0]?.arguments[1]?.signal, controller)
     assert.deepEqual(result, page)
     assert.equal(Object.isFrozen(result.items[0]?.plan), true)
   })
 }
 
-test('organization listing begins at offset zero', async (t) => {
-  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [], has_more: false }))
+test('organization listing begins at the head by default', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [], has_more: false, next_cursor: null }))
   await fetchOrganizationAdmissions('pending')
-  assert.equal(fetch.mock.calls[0]?.arguments[0], '/api/admin/organization-admissions?status=pending&limit=50&offset=0')
+  assert.equal(fetch.mock.calls[0]?.arguments[0], '/api/admin/organization-admissions?status=pending&limit=50')
+})
+
+test('the server position is submitted unchanged and encoded once, never beside an offset', async (t) => {
+  const position = 'gAAAAABr+/=_-position'
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [], has_more: false, next_cursor: null }))
+  await fetchOrganizationAdmissions('approved', position)
+  const sent = String(fetch.mock.calls[0]?.arguments[0])
+  const query = new URL(sent, 'http://admin.test').searchParams
+  assert.equal(sent, '/api/admin/organization-admissions?status=approved&limit=50&cursor=gAAAAABr%2B%2F%3D_-position')
+  assert.deepEqual([query.get('cursor'), query.has('offset')], [position, false])
+})
+
+test('an empty position is refused before transport', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [], has_more: false, next_cursor: null }))
+  await assert.rejects(fetchOrganizationAdmissions('pending', ''), z.ZodError)
+  assert.equal(fetch.mock.callCount(), 0)
 })
 
 test('organization queue accepts backend-valid international email addresses', async (t) => {
   const item = { ...organizationAdmission, email: 'ü@example.com' }
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [item], has_more: false }))
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [item], has_more: false, next_cursor: null }))
   assert.equal((await fetchOrganizationAdmissions('pending')).items[0]?.email, item.email)
 })
 
 test('organization queue preserves legacy null names without inventing a name', async (t) => {
   const item = { ...organizationAdmission, organization_name: null }
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [item], has_more: false }))
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [item], has_more: false, next_cursor: null }))
   assert.equal((await fetchOrganizationAdmissions('pending')).items[0]?.organization_name, null)
 })
 
@@ -59,38 +75,40 @@ for (const allocation of [6, 15]) {
   test(`organization queue rejects obsolete organization allocation ${allocation}`, async (t) => {
     const { max_agents_per_account: _cap, ...plan } = organizationAdmission.plan
     const legacyPlan = { ...plan, max_digital_employees: allocation }
-    t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [{ ...organizationAdmission, plan: legacyPlan }], has_more: false }))
+    t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [{ ...organizationAdmission, plan: legacyPlan }], has_more: false, next_cursor: null }))
     await assert.rejects(fetchOrganizationAdmissions('pending'), z.ZodError)
   })
 }
 
 for (const invalid of [
-  { items: [], has_more: 'yes' }, { items: [] },
-  { items: [{ ...organizationAdmission, tier: 'enterprise' }], has_more: false },
-  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, currency: 'EUR' } }], has_more: false },
-  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, monthly_price_usd: '249' } }], has_more: false },
-  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, storage_limit_bytes: undefined } }], has_more: false },
-  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, storage_limit_bytes: '1073741824' } }], has_more: false },
-  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, max_file_size_bytes: undefined } }], has_more: false },
-  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, max_file_size_bytes: '26214400' } }], has_more: false },
-  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, annual_price_usd: undefined } }], has_more: false },
-  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, annual_price_usd: 588 } }], has_more: false },
-  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, included_agents: undefined } }], has_more: false },
-  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, additional_agent_monthly_usd: '49' } }], has_more: false },
-  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, storage_addon_bytes: undefined } }], has_more: false },
-  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, workspace_disk_addon_monthly_usd: '3' } }], has_more: false },
-  { items: [{ ...organizationAdmission, created_at: 'yesterday' }], has_more: false },
-  { items: [{ ...organizationAdmission, organization_name: undefined }], has_more: false },
-  { items: [{ ...organizationAdmission, organization_name: 17 }], has_more: false },
-  { items: [{ ...organizationAdmission, credential_email_status: undefined }], has_more: false },
-  { items: [{ ...organizationAdmission, credential_email_status: 'delivered' }], has_more: false },
-  { items: [{ ...organizationAdmission, credential_email_error: undefined }], has_more: false },
-  { items: [{ ...organizationAdmission, credential_email_error: 17 }], has_more: false },
-  { items: [{ ...organizationAdmission, billing: 'weekly' }], has_more: false },
-  { items: [{ ...organizationAdmission, amount_vnd: '6225000' }], has_more: false },
-  { items: [{ ...organizationAdmission, recipient: undefined }], has_more: false },
-  { items: [{ ...organizationAdmission, payment_reference: undefined }], has_more: false },
-  { items: [{ ...organizationAdmission, evidence: undefined }], has_more: false },
+  { items: [], has_more: 'yes', next_cursor: null }, { items: [] }, { items: [], has_more: false },
+  { items: [], has_more: true, next_cursor: null }, { items: [], has_more: false, next_cursor: 'position-1' },
+  { items: [], has_more: true, next_cursor: '' }, { items: [], has_more: true, next_cursor: 7 },
+  { items: [{ ...organizationAdmission, tier: 'enterprise' }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, currency: 'EUR' } }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, monthly_price_usd: '249' } }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, storage_limit_bytes: undefined } }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, storage_limit_bytes: '1073741824' } }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, max_file_size_bytes: undefined } }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, max_file_size_bytes: '26214400' } }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, annual_price_usd: undefined } }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, annual_price_usd: 588 } }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, included_agents: undefined } }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, additional_agent_monthly_usd: '49' } }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, storage_addon_bytes: undefined } }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, plan: { ...organizationAdmission.plan, workspace_disk_addon_monthly_usd: '3' } }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, created_at: 'yesterday' }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, organization_name: undefined }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, organization_name: 17 }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, credential_email_status: undefined }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, credential_email_status: 'delivered' }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, credential_email_error: undefined }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, credential_email_error: 17 }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, billing: 'weekly' }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, amount_vnd: '6225000' }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, recipient: undefined }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, payment_reference: undefined }], has_more: false, next_cursor: null },
+  { items: [{ ...organizationAdmission, evidence: undefined }], has_more: false, next_cursor: null },
 ]) {
   test('organization listing rejects malformed responses at the transport boundary', async (t) => {
     t.mock.method(globalThis, 'fetch', async () => Response.json(invalid))

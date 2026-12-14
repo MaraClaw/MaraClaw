@@ -11,14 +11,16 @@ import { notificationKeys } from './notification-options.ts'
 
 export const organizationAdmissionKeys = {
   all: ['admin-organization-admissions'] as const,
-  list: (status: OrganizationAdmissionStatus, offset: number) => ['admin-organization-admissions', status, offset] as const,
+  /** `cursor` is the server's position of the page, `null` for the newest requests. */
+  list: (status: OrganizationAdmissionStatus, cursor: string | null) => ['admin-organization-admissions', status, cursor] as const,
 }
 
-export function organizationAdmissionsOptions(status: OrganizationAdmissionStatus, offset: number, enabled: boolean) {
+export function organizationAdmissionsOptions(status: OrganizationAdmissionStatus, cursor: string | null, enabled: boolean) {
   return queryOptions({
-    queryKey: organizationAdmissionKeys.list(status, offset),
-    queryFn: ({ signal }) => fetchOrganizationAdmissions(status, offset, signal),
-    enabled, ...polledQuery(30_000),
+    queryKey: organizationAdmissionKeys.list(status, cursor),
+    queryFn: ({ signal }) => fetchOrganizationAdmissions(status, cursor, signal),
+    // A decision is made from this page: a page cached for a status left earlier must not stand in for the queue.
+    enabled, staleTime: 0, ...polledQuery(30_000),
   })
 }
 

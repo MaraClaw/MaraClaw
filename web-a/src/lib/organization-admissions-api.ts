@@ -14,7 +14,8 @@ export const organizationAdmissionSchema = OrganizationAdmissionItemSchema.strip
 }).readonly()
 const organizationAdmissionPageSchema = OrganizationAdmissionPageSchema.strip().extend({
   items: z.array(organizationAdmissionSchema).readonly(),
-}).readonly()
+}).refine((page) => page.has_more === (page.next_cursor !== null), 'A page names its next position exactly when more requests follow').readonly()
+const organizationAdmissionCursorSchema = z.string().min(1)
 export const organizationAdmissionNoteSchema = z.string().max(ORGANIZATION_ADMISSION_NOTE_LIMIT, 'Use 1,000 characters or fewer.')
 export const organizationAdmissionDecisionSchema = OrganizationAdmissionDecisionRequestSchema.extend({
   note: organizationAdmissionNoteSchema.optional(),
@@ -26,11 +27,12 @@ export type OrganizationAdmissionStatus = z.infer<typeof organizationAdmissionSt
 export type OrganizationAdmissionPage = z.infer<typeof organizationAdmissionPageSchema>
 export type OrganizationAdmissionDecision = z.infer<typeof organizationAdmissionDecisionSchema>
 
-export async function fetchOrganizationAdmissions(status: OrganizationAdmissionStatus, offset = 0, signal?: AbortSignal) {
+/** The newest requests of a status, or the page after `cursor`: the server's `next_cursor`, sent unchanged. */
+export async function fetchOrganizationAdmissions(status: OrganizationAdmissionStatus, cursor: string | null = null, signal?: AbortSignal) {
   const query = new URLSearchParams({
     status: organizationAdmissionStatusSchema.parse(status), limit: String(ORGANIZATION_ADMISSIONS_PAGE_SIZE),
-    offset: String(z.int().nonnegative().parse(offset)),
   })
+  if (cursor !== null) query.set('cursor', organizationAdmissionCursorSchema.parse(cursor))
   return apiRequest(`/api/admin/organization-admissions?${query}`, { schema: organizationAdmissionPageSchema, signal })
 }
 

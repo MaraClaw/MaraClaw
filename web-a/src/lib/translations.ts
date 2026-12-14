@@ -632,6 +632,7 @@ export const vietnamese = {
   'New requests will appear here after submission.': 'Yêu cầu mới sẽ xuất hiện ở đây sau khi gửi.',
   'Organization admission requests': 'Yêu cầu tạo tổ chức',
   'Organization admission pages': 'Các trang yêu cầu tạo tổ chức',
+  'Newest requests': 'Yêu cầu mới nhất',
   'Invite someone to your current organization by email.': 'Mời người khác vào tổ chức hiện tại qua email.',
   'Send invitations': 'Gửi lời mời',
   'Recipient emails': 'Email người nhận',

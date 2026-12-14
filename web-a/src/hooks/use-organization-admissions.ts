@@ -6,9 +6,9 @@ import { organizationAdmissionDecisionOptions, organizationAdmissionEmailRetryOp
 import { useAuth } from './use-auth'
 import { useSessionMutation } from './use-session-mutation'
 
-export function useOrganizationAdmissions(status: OrganizationAdmissionStatus, offset: number) {
+export function useOrganizationAdmissions(status: OrganizationAdmissionStatus, cursor: string | null) {
   const { user, mustChangePassword } = useAuth()
-  return useQuery(organizationAdmissionsOptions(status, offset, canReviewOrganizationAdmissions(user) && !mustChangePassword))
+  return useQuery(organizationAdmissionsOptions(status, cursor, canReviewOrganizationAdmissions(user) && !mustChangePassword))
 }
 
 export function useOrganizationAdmissionDecision(id: OrganizationAdmissionId) {
