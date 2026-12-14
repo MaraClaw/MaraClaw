@@ -1,13 +1,21 @@
+from collections.abc import Sequence
 from uuid import UUID, uuid4
 
 import pytest
 
+from app.api import tools
+from app.core.json_types import JsonObject
+from app.dao.tenant_dao import tenant_dao
 from app.dao.tool_dao import agent_tool_dao, tool_dao
 from app.db.connection import DbConnection
+from app.records.organization_plan import OrganizationPlanId
+from app.records.tool import ToolRecord
 from app.services import mcp_client, resource_discovery
 from app.services.agent_tools import execute_tool, get_agent_tools_for_llm
+from app.services.tool_config import set_tenant_tool_config
 from app.services.tool_seeder import ATLASSIAN_ROVO_MCP_URL, clean_orphaned_mcp_tools, seed_atlassian_rovo_config
 from test_mcp_recovery import FakeMCPServer, rovo_listing
+from test_tools_catalog_capabilities import walk
 from tool_management_fixtures import ToolScenario, organization_scenario, tool_scenario
 
 __all__ = ["organization_scenario", "tool_scenario"]
@@ -187,3 +195,92 @@ async def test_once_no_platform_key_is_current_the_sweep_collects_unassigned_rov
     assignment = await agent_tool_dao.get_assignment(agent.id, compass.id)
     assert assignment is not None
     assert assignment.config == {"api_key": "agent-key"}
+
+
+async def test_tool_pages_walk_each_company_view_with_the_unpaged_rows_and_only_their_own_configuration(
+    tool_scenario: ToolScenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scenario = tool_scenario
+    tenant_a = scenario.agent.tenant_id
+    assert tenant_a is not None
+    beta = await tenant_dao.create(obj_in={"name": "Beta", "slug": "beta", "tier": OrganizationPlanId.ULTRA})
+    # Given retired built-ins that sort before every visible tool, and visible tools of two companies.
+    for number in range(3):
+        _ = await tool_dao.create(obj_in={"name": f"retired_{number}", "category": "aaa"})
+    for name in ("read_webpage", "vercel_deploy"):
+        _ = await tool_dao.create(obj_in={"name": name})
+    for name, owner in (("a_one", tenant_a), ("a_two", tenant_a), ("b_one", beta.id), ("shared_one", None)):
+        _ = await tool_dao.create(
+            obj_in={"name": name, "type": "mcp", "source": "admin", "category": "custom", "tenant_id": owner}
+        )
+    await set_tenant_tool_config(tenant_a, "read_webpage", {"region": "eu"})
+    lookups: list[list[str]] = []
+    read_configs = tools.get_tenant_tool_configs
+
+    async def spy(tenant_id: UUID | None, catalog: Sequence[ToolRecord]) -> dict[str, JsonObject]:
+        lookups.append([tool.name for tool in catalog])
+        return await read_configs(tenant_id, catalog)
+
+    monkeypatch.setattr(tools, "get_tenant_tool_configs", spy)
+
+    # When the organization admin reads two tools at a time.
+    pages = await walk(scenario.client, 2, headers=scenario.headers)
+    rows = [row for page in pages for row in page]
+    walked = list(lookups)
+    unpaged = (await scenario.client.get("/api/tools", headers=scenario.headers)).json()
+
+    # Then retired rows never consume a slot, the company's view ends with a closed final page, and every row
+    # (ownership, capabilities, configuration) equals the unpaged one.
+    assert [row["name"] for row in rows] == ["a_one", "a_two", "shared_one", "read_webpage", "vercel_deploy"]
+    assert [len(page) for page in pages] == [2, 2, 1]
+    assert rows == unpaged
+    assert next(row for row in rows if row["name"] == "read_webpage")["config"] == {"region": "eu"}
+    # And built-in configuration was read for the returned rows only: one lookup per window, never the catalog.
+    assert [names for names in walked if names] == [["read_webpage"], ["vercel_deploy"]]
+
+    # When a platform admin walks the other company, the first company's configuration and tools are absent.
+    admin = scenario.organization.headers(scenario.organization.genesis)
+    other = await walk(scenario.client, 2, {"tenant_id": str(beta.id)}, admin)
+    other_rows = [row for page in other for row in page]
+    assert [row["name"] for row in other_rows] == ["b_one", "shared_one", "read_webpage", "vercel_deploy"]
+    assert next(row for row in other_rows if row["name"] == "read_webpage")["config"] == {}
+
+    # And a continuation issued for one company is refused for the other.
+    first = await scenario.client.get("/api/tools/page", params={"limit": 1, "tenant_id": str(tenant_a)}, headers=admin)
+    crossed = await scenario.client.get(
+        "/api/tools/page",
+        params={"limit": 1, "tenant_id": str(beta.id), "cursor": first.json()["next_cursor"]},
+        headers=admin,
+    )
+    assert crossed.status_code == 400
+
+
+async def test_tools_that_sort_alike_are_walked_in_id_order(tool_scenario: ToolScenario) -> None:
+    # Given four tools with one category and name; the baseline's UNIQUE (name) keeps that from happening today,
+    # so it is dropped in this throwaway schema to exercise the order the page contract guarantees.
+    await tool_scenario.organization.db.execute("ALTER TABLE tools DROP CONSTRAINT tools_name_key")
+    # They are inserted in descending id order, so storage order is the opposite of the order the page must follow.
+    twins = [UUID(int=number) for number in (4, 3, 2, 1)]
+    for twin in twins:
+        _ = await tool_dao.create(
+            obj_in={"id": twin, "name": "twin", "type": "mcp", "source": "admin", "category": "custom"}
+        )
+    # When read one at a time, then each twin appears once, ordered by id.
+    pages = await walk(tool_scenario.client, 1, headers=tool_scenario.headers)
+    assert [UUID(row["id"]) for page in pages for row in page] == sorted(twins)
+
+
+async def test_a_cursor_whose_successors_were_deleted_reads_an_empty_closed_page(tool_scenario: ToolScenario) -> None:
+    # Given a first page of three tools whose continuation points at the fourth.
+    for name in ("one", "two", "three", "four"):
+        _ = await tool_dao.create(obj_in={"name": name, "type": "mcp", "source": "admin", "category": "custom"})
+    scenario = tool_scenario
+    first = await scenario.client.get("/api/tools/page", params={"limit": 3}, headers=scenario.headers)
+    cursor = first.json()["next_cursor"]
+    assert len(first.json()["items"]) == 3
+    assert cursor
+    # When the tool it would continue with is deleted before the client asks for it.
+    await scenario.organization.db.execute("DELETE FROM tools WHERE name = 'two'")
+    # Then the page is empty and closed rather than an error.
+    rest = await scenario.client.get("/api/tools/page", params={"limit": 3, "cursor": cursor}, headers=scenario.headers)
+    assert (rest.status_code, rest.json()) == (200, {"items": [], "next_cursor": None})
