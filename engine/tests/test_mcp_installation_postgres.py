@@ -3,7 +3,8 @@
 import json
 import os
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
 from uuid import UUID, uuid4
 
 import anyio
@@ -13,15 +14,22 @@ from psycopg import AsyncConnection, sql
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import DictRow, dict_row
 
+from app.core.json_types import JsonObject
 from app.core.security import decrypt_data
 from app.dao.tool_dao import agent_tool_dao, tool_dao
-from app.db.connection import DbConnection
-from app.db.errors import ForeignKeyViolationError
+from app.db.connection import DbConnection, Row
+from app.db.errors import DbError, ForeignKeyViolationError
 from app.db.pool import close_pool, init_pool
-from app.db.session import connection_ctx
-from app.services import resource_discovery
+from app.db.session import connection_ctx, get_connection
+from app.services import resource_discovery, smithery_import
 from app.services.agent_tool_exec.mcp_tools import _execute_mcp_tool
+from app.services.mcp_client import MCPClient
+from app.services.mcp_installation import MCPInstallation, persist_mcp_installation
+from app.services.resource_discovery import DiscoveredMCPTool
 from app.services.tool_config import get_settings
+from catalog_seed_fixtures import recorded_statements, wait_for_lock_waiters, writers_held
+
+_TOOL_STATEMENT = re.compile(r"\b(agent_)?tools\b", re.IGNORECASE)
 
 
 @pytest.fixture
@@ -64,7 +72,9 @@ def mcp_wire(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
         method = payload.get("method")
         result = {"content": [{"type": "text", "text": "pong"}]} if method == "tools/call" else {}
         if method == "tools/list":
-            result = {"tools": [{"name": "ping", "inputSchema": {"type": "object", "properties": {}}}]}
+            many = re.fullmatch(r"/many/(\d+)", request.url.path)
+            names = [f"tool_{index:04d}" for index in range(int(many[1]))] if many else ["ping"]
+            result = {"tools": [{"name": name, "inputSchema": {"type": "object", "properties": {}}} for name in names]}
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload.get("id", 1), "result": result})
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
@@ -164,3 +174,216 @@ async def test_smithery_promotion_preserves_other_agents(installation_db, monkey
     survivor = await agent_tool_dao.get_assignment(other, generic.id)
     assert survivor is not None
     assert survivor.config == {"marker": "b"}
+
+
+def tool_statements(statements: list[str]) -> list[str]:
+    """The statements that read or write ``tools`` or ``agent_tools``."""
+    return [statement for statement in statements if _TOOL_STATEMENT.search(statement)]
+
+
+async def measured_install(agent: UUID, size: int, server: str) -> tuple[list[str], list[int]]:
+    """Install a ``size``-tool server directly: the statements sent, and how many had been sent when discovery ran."""
+    discovered_after: list[int] = []
+    list_tools = MCPClient.list_tools
+    with recorded_statements() as log, pytest.MonkeyPatch.context() as patch:
+
+        async def observed(client: MCPClient) -> list[JsonObject]:
+            assert get_connection() is None
+            discovered_after.append(len(log.statements))
+            return await list_tools(client)
+
+        patch.setattr(MCPClient, "list_tools", observed)
+        _ = await resource_discovery.import_mcp_direct(f"https://8.8.8.8/many/{size}", agent, server_name=server)
+    return log.statements, discovered_after
+
+
+async def inventory(db: DbConnection) -> list[Row]:
+    return await db.fetchall(
+        "SELECT t.name, t.mcp_server_url, t.enabled, t.description, a.agent_id, a.enabled AS assigned, "
+        "a.config::text AS config FROM tools t LEFT JOIN agent_tools a ON a.tool_id = t.id ORDER BY t.name, a.id"
+    )
+
+
+@asynccontextmanager
+async def refused_assignments(conninfo: str, tool_name: str) -> AsyncGenerator[DbConnection]:
+    """Have the database refuse every ``agent_tools`` write of ``tool_name``; yields an autocommit session."""
+    async with await AsyncConnection[DictRow].connect(conninfo, autocommit=True, row_factory=dict_row) as raw:
+        db = DbConnection(raw)
+        await db.execute(
+            "CREATE FUNCTION refuse_assignment() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+            "IF NEW.tool_id IN (SELECT id FROM tools WHERE name = TG_ARGV[0]) THEN "
+            "RAISE EXCEPTION 'injected assignment failure'; END IF; RETURN NEW; END $$"
+        )
+        trigger = sql.SQL(
+            "CREATE TRIGGER refuse_assignment BEFORE INSERT OR UPDATE ON agent_tools "
+            "FOR EACH ROW EXECUTE FUNCTION refuse_assignment({})"
+        ).format(sql.Literal(tool_name))
+        await db.execute(trigger.as_string(raw))
+        yield db
+
+
+async def test_install_statements_stay_flat_from_10_to_500_tools(installation_db, mcp_wire) -> None:
+    # Given one agent installing a 10-tool and a 500-tool server, each fresh and then again.
+    agent, _, _ = installation_db
+    counts: dict[int, list[tuple[int, int]]] = {}
+    for size in (10, 500):
+        runs = [await measured_install(agent, size, f"flat{size}") for _ in range(2)]
+        # Then discovery ran before the first statement, with no connection bound.
+        assert [discovered_after for _, discovered_after in runs] == [[0], [0]]
+        counts[size] = [(len(statements), len(tool_statements(statements))) for statements, _ in runs]
+        assert len(await tool_dao.list_mcp_by_name_prefixes([f"mcp_flat{size}_"])) == size
+    # Then the fresh install and the reinstall each send as many statements for 500 tools as for 10.
+    assert counts[500] == counts[10]
+    assert len(await agent_tool_dao.list_for_agent(agent)) == 510
+
+
+async def test_competing_installs_for_one_agent_leave_one_row_per_tool(installation_db, mcp_wire) -> None:
+    # Given two installs of one new server for the same agent, both past discovery and queued behind a held write.
+    agent, _, isolated = installation_db
+    outputs: list[str] = []
+
+    async def install() -> None:
+        outputs.append(await resource_discovery.import_mcp_direct("https://8.8.8.8/many/3", agent, server_name="race"))
+
+    async with await AsyncConnection[DictRow].connect(isolated, autocommit=True, row_factory=dict_row) as raw:
+        observer = DbConnection(raw)
+        async with anyio.create_task_group() as group, writers_held(isolated, ["agent_tools"]):
+            group.start_soon(install)
+            group.start_soon(install)
+            await wait_for_lock_waiters(observer, 2)
+        # Then both complete, and the agent holds exactly one assignment of each discovered tool.
+        rows = await observer.fetchall(
+            "SELECT t.name, count(a.id) AS assignments FROM tools t LEFT JOIN agent_tools a ON a.tool_id = t.id "
+            "AND a.agent_id = %(agent)s GROUP BY t.name ORDER BY t.name",
+            {"agent": agent},
+        )
+    assert len(outputs) == 2
+    assert [(row["name"], row["assignments"]) for row in rows] == [
+        ("mcp_race_tool_0000", 1),
+        ("mcp_race_tool_0001", 1),
+        ("mcp_race_tool_0002", 1),
+    ]
+
+
+async def test_failed_assignment_write_keeps_the_previous_inventory(installation_db, mcp_wire) -> None:
+    # Given an installed two-tool server and a reinstall whose new tool the database refuses to assign.
+    agent, _, isolated = installation_db
+    await resource_discovery.import_mcp_direct("https://8.8.8.8/many/2", agent, server_name="atomic", api_key="old")
+    async with refused_assignments(isolated, "mcp_atomic_tool_0002") as db:
+        before = await inventory(db)
+        # When the reinstall from a moved server fails while writing assignments.
+        with pytest.raises(DbError):
+            await resource_discovery.import_mcp_direct(
+                "https://9.9.9.9/many/3", agent, server_name="atomic", api_key="new"
+            )
+        # Then no tool, URL refresh or configuration of the failed attempt is left behind.
+        assert await inventory(db) == before
+    assert len(before) == 2
+
+
+async def test_reinstall_merges_every_row_of_a_pair_without_enabling_it(installation_db, mcp_wire) -> None:
+    # Given an installed tool whose assignment was disabled, and a legacy duplicate row of the same pair.
+    agent, _, _ = installation_db
+    await resource_discovery.import_mcp_direct("https://8.8.8.8/many/1", agent, server_name="merge", api_key="old")
+    tool = await tool_dao.get_by_name("mcp_merge_tool_0000")
+    assert tool is not None
+    (assignment,) = await agent_tool_dao.list_for_agent(agent)
+    await agent_tool_dao.update(
+        db_obj=assignment, obj_in={"enabled": False, "config": {**assignment.config, "kept": "a"}}
+    )
+    await agent_tool_dao.create(
+        obj_in={"agent_id": agent, "tool_id": tool.id, "enabled": False, "config": {"kept": "b"}}
+    )
+    # When the server is installed again with a new key.
+    await resource_discovery.import_mcp_direct("https://8.8.8.8/many/1", agent, server_name="merge", api_key="new")
+    # Then both rows stay, stay disabled, keep their own keys and hold the new key encrypted.
+    rows = await agent_tool_dao.list_for_agent(agent)
+    assert sorted((row.enabled, row.config.get("kept")) for row in rows) == [(False, "a"), (False, "b")]
+    keys = [row.config.get("api_key") for row in rows]
+    assert all(isinstance(key, str) and decrypt_data(key, get_settings().SECRET_KEY) == "new" for key in keys)
+
+
+async def test_discovery_removes_only_this_agents_placeholder_rows(installation_db, mcp_wire) -> None:
+    # Given a failed discovery that left a disabled placeholder for two agents, one of them with a duplicate row.
+    agent, other, _ = installation_db
+    for owner in (agent, other):
+        await resource_discovery.import_mcp_direct("https://8.8.8.8/broken", owner, server_name="promote")
+    generic = await tool_dao.get_by_name("mcp_promote")
+    assert generic is not None
+    assert generic.enabled is False
+    await agent_tool_dao.create(obj_in={"agent_id": agent, "tool_id": generic.id, "config": {"legacy": True}})
+    # When one agent's discovery succeeds.
+    await resource_discovery.import_mcp_direct("https://8.8.8.8/many/2", agent, server_name="promote")
+    # Then every placeholder row of that agent is gone, and the other agent's row and the generic tool remain.
+    assert [row.tool_id for row in await agent_tool_dao.list_for_agent(agent)].count(generic.id) == 0
+    assert [row.agent_id for row in await agent_tool_dao.list_for_tool(generic.id)] == [other]
+    assert await tool_dao.get_by_name("mcp_promote") == generic
+
+
+async def test_discovery_keeps_another_servers_tool_named_like_its_placeholder(installation_db, mcp_wire) -> None:
+    # Given an agent holding tool_0000 of server sales, whose name is also server sales_tool_0000's placeholder name.
+    agent, _, _ = installation_db
+    await resource_discovery.import_mcp_direct("https://8.8.8.8/many/1", agent, server_name="sales")
+    concrete = await tool_dao.get_by_name("mcp_sales_tool_0000")
+    assert concrete is not None
+    # When the agent installs server sales_tool_0000 and its discovery succeeds.
+    await resource_discovery.import_mcp_direct("https://8.8.8.8/mcp", agent, server_name="sales_tool_0000")
+    # Then the agent keeps its assignment of the other server's tool beside the new server's tool.
+    promoted = await tool_dao.get_by_name("mcp_sales_tool_0000_ping")
+    assert promoted is not None
+    assigned = [row.tool_id for row in await agent_tool_dao.list_for_agent(agent)]
+    assert sorted(map(str, assigned)) == sorted([str(concrete.id), str(promoted.id)])
+
+
+async def test_repeated_remote_names_keep_the_first_definition(installation_db) -> None:
+    # Given a discovery that repeats one remote name.
+    agent, _, _ = installation_db
+    discovered: list[DiscoveredMCPTool] = [
+        {"name": "ping", "description": "first", "parameters_schema": {"type": "object", "properties": {}}},
+        {"name": "ping", "description": "second", "parameters_schema": {"type": "object", "properties": {}}},
+    ]
+    installation = MCPInstallation("mcp_repeat", "Repeat", "https://8.8.8.8/mcp", "Repeat", {})
+    # When it is installed.
+    imported = await persist_mcp_installation(agent, installation, discovered)
+    # Then the first copy is stored once and assigned once, and the report lists both copies as before.
+    assert imported == ["✅ Repeat: ping", "⏭️ Repeat: ping"]
+    tool = await tool_dao.get_by_name("mcp_repeat_ping")
+    assert tool is not None
+    assert tool.description == "first"
+    assert [row.tool_id for row in await agent_tool_dao.list_for_agent(agent)] == [tool.id]
+
+
+async def seed_saved_configs(agent: UUID, other: UUID, prefix: str, unconfigured: int) -> None:
+    """Assignments a Smithery reimport may reuse, behind ``unconfigured`` assigned tools that sort first."""
+
+    def connected(namespace: str) -> JsonObject:
+        return {"smithery_namespace": namespace, "smithery_connection_id": "echo"}
+
+    generic = await tool_dao.create(obj_in={"name": prefix, "type": "mcp", "source": "agent"})
+    await agent_tool_dao.create(obj_in={"agent_id": agent, "tool_id": generic.id, "config": {"marker": "unset"}})
+    await agent_tool_dao.create(obj_in={"agent_id": other, "tool_id": generic.id, "config": connected("other")})
+    lookalike = await tool_dao.create(obj_in={"name": f"{prefix}_e", "type": "mcp", "mcp_tool_name": "elsewhere"})
+    await agent_tool_dao.create(obj_in={"agent_id": agent, "tool_id": lookalike.id, "config": connected("lookalike")})
+    for index in range(unconfigured):
+        name = f"f{index:03d}"
+        filler = await tool_dao.create(obj_in={"name": f"{prefix}_{name}", "type": "mcp", "mcp_tool_name": name})
+        await agent_tool_dao.create(obj_in={"agent_id": agent, "tool_id": filler.id})
+    for name in ("m", "n"):
+        tool = await tool_dao.create(obj_in={"name": f"{prefix}_{name}", "type": "mcp", "mcp_tool_name": name})
+        await agent_tool_dao.create(obj_in={"agent_id": agent, "tool_id": tool.id, "config": connected(name)})
+
+
+async def test_saved_smithery_config_is_one_bulk_read_in_lexical_order(installation_db) -> None:
+    # Given saved Smithery assignments behind 3 and 30 unconfigured tools of the same server.
+    agent, other, _ = installation_db
+    counts: list[int] = []
+    for prefix, unconfigured in (("mcp_saved_small", 3), ("mcp_saved_large", 30)):
+        await seed_saved_configs(agent, other, prefix, unconfigured)
+        # When a reimport looks up the configuration it can reuse.
+        with recorded_statements() as log:
+            config = await smithery_import._saved_config(agent, prefix)
+        # Then the lexically first own, correctly named, connected assignment wins.
+        assert config == {"smithery_namespace": "m", "smithery_connection_id": "echo"}
+        counts.append(len(log.statements))
+    # Then the lookup sends as many statements for 30 tools as for 3.
+    assert counts[0] == counts[1]

@@ -1,20 +1,22 @@
 import { expect, test } from '@playwright/test'
 import { chatPath, navigateChat, submitted } from './chat-identity-fixture'
-import { prepareChatSkills } from './chat-skill-mentions-fixture'
+import { inventoryPath, prepareChatSkills } from './chat-skill-mentions-fixture'
 import { originalAgent, replacementAgent, replacementToken, writeFromOtherTab } from './session-fencing-fixture'
 import { discoveryKey, folderNames, prepareDiscovery } from './workspace-discovery-fixture'
 
 const composerName = `Message ${originalAgent.name}`
 
-test('fresh repeated openings, filtering and returning to an agent reuse installed Files discovery', async ({ page }) => {
+test('fresh repeated openings, filtering and returning to an agent reuse the installed inventory', async ({ page }) => {
   // Given
   const fixture = await prepareChatSkills(page)
+  const answered = page.waitForResponse((response) => new URL(response.url()).pathname === inventoryPath)
   await page.goto(chatPath())
   const composer = page.getByRole('textbox', { name: composerName })
   const picker = page.getByRole('region', { name: 'Installed skills' })
   await composer.fill('@')
   await expect(picker.getByRole('button')).toHaveCount(3)
-  expect(fixture.requests).toHaveLength(4)
+  expect(fixture.requests).toEqual([inventoryPath])
+  expect((await answered).status()).toBe(200)
   // When
   await composer.press('Escape')
   await composer.fill('@rep')
@@ -31,7 +33,7 @@ test('fresh repeated openings, filtering and returning to an agent reuse install
   await composer.fill('@')
   // Then
   await expect(picker.getByRole('button')).toHaveCount(3)
-  expect(fixture.requests.filter((request) => request.startsWith(`/api/agents/${originalAgent.id}/`))).toHaveLength(4)
+  expect(fixture.requests.filter((request) => request.startsWith(`/api/agents/${originalAgent.id}/`))).toEqual([inventoryPath])
   expect(fixture.requests.filter((request) => request.startsWith(`/api/agents/${replacementAgent.id}/`))).toHaveLength(1)
 })
 
@@ -63,7 +65,8 @@ test('stale reopening refreshes once and keeps cached choices selectable during 
   await composer.fill('@')
   // Then
   await expect(picker.getByRole('button')).toHaveCount(4)
-  expect(fixture.requests.filter((request) => request.endsWith(':skills'))).toHaveLength(2)
+  expect(fixture.inventoryRequests()).toHaveLength(2)
+  expect(fixture.folderListings()).toEqual([])
 })
 
 test('a failed background refresh keeps cached mentions available for sending', async ({ page }) => {
@@ -120,26 +123,25 @@ for (const mutation of ['install', 'delete'] as const) {
     // Then
     await expect(picker.getByRole('button')).toHaveCount(mutation === 'install' ? 4 : 2)
     await expect(picker.getByRole('button', { name: mutation === 'install' ? /^@cache-addition / : /^@report / })).toHaveCount(mutation === 'install' ? 1 : 0)
-    expect(fixture.requests.filter((request) => request === `/api/agents/${originalAgent.id}/files/:skills`).length).toBeGreaterThanOrEqual(2)
+    expect(fixture.inventoryRequests().length).toBeGreaterThanOrEqual(2)
+    expect(fixture.folderListings()).toEqual([])
   })
 }
 
 for (const interruption of ['navigation', 'replacement'] as const) {
-  test(`chat installed skill ${interruption} aborts four active folders without admitting the queue`, async ({ page }, info) => {
+  test(`chat installed skill ${interruption} aborts the in-flight inventory request`, async ({ page }, info) => {
     const discovery = await prepareDiscovery(page)
-    const holds = folderNames.slice(0, 4).map((name) => discovery.hold(discoveryKey('files', `skills/${name}`)))
+    const hold = discovery.hold(discoveryKey('skills'))
     try {
       await page.goto(chatPath())
       const composer = page.getByRole('textbox', { name: composerName })
       await composer.fill('@')
-      const requests = await Promise.all(holds.map((hold) => hold.requested))
-      expect(discovery.requests.filter(({ key }) => key.includes(':skills/'))).toHaveLength(4)
-      const aborted = requests.map((request) => page.waitForEvent('requestfailed', { predicate: (failed) => failed === request }))
+      const request = await hold.requested
+      const aborted = page.waitForEvent('requestfailed', { predicate: (failed) => failed === request })
       if (interruption === 'navigation') await navigateChat(page, '/app/agents')
       else await writeFromOtherTab(page, replacementToken)
-      await Promise.all(aborted)
-      await Promise.all(holds.map((hold) => hold.release()))
-      expect(discovery.requests.filter(({ key }) => key.includes(':skills/'))).toHaveLength(4)
+      await aborted
+      await hold.release()
       const agent = interruption === 'navigation' ? originalAgent : replacementAgent
       await navigateChat(page, chatPath(undefined, agent))
       const activeComposer = page.getByRole('textbox', { name: `Message ${agent.name}` })
@@ -148,6 +150,10 @@ for (const interruption of ['navigation', 'replacement'] as const) {
       const name = interruption === 'navigation' ? 'folder-00' : 'current-only'
       await expect(picker.getByRole('button', { name: new RegExp(`^@${name} `) })).toBeVisible()
       await expect(picker.getByRole('button')).toHaveCount(interruption === 'navigation' ? folderNames.length + 1 : 1)
+      // Every opening asks for the inventory alone; no Files listing of skills/ or a skill folder is sent.
+      const skillRequests = discovery.requests.map(({ key }) => key).filter((key) => key.includes('skills'))
+      expect(skillRequests.filter((key) => !key.startsWith('skills:'))).toEqual([])
+      expect(skillRequests.at(-1)).toBe(discoveryKey('skills', '', agent.id))
       await picker.getByRole('button', { name: new RegExp(`^@${name} `) }).click()
       await activeComposer.press('Enter')
       await expect.poll(() => discovery.chat.sockets.flatMap((socket) => socket.sent).length).toBe(1)

@@ -706,6 +706,12 @@ export type IdentityBindRequest = z.infer<typeof IdentityBindRequestSchema>;
 export const IdentityUnbindRequestSchema = z.looseObject({ ["provider_type"]: z.string() });
 export type IdentityUnbindRequest = z.infer<typeof IdentityUnbindRequestSchema>;
 
+export const InstalledSkillSchema = z.looseObject({ ["name"]: z.string(), ["path"]: z.string() });
+export type InstalledSkill = z.infer<typeof InstalledSkillSchema>;
+
+export const InstalledSkillInventorySchema = z.looseObject({ ["items"]: z.array(InstalledSkillSchema) });
+export type InstalledSkillInventory = z.infer<typeof InstalledSkillInventorySchema>;
+
 export const InterAgentMessageSchema = z.looseObject({ ["message"]: z.string(), ["msg_type"]: z.string().optional(), ["to_agent_id"]: z.guid() });
 export type InterAgentMessage = z.infer<typeof InterAgentMessageSchema>;
 
@@ -848,6 +854,9 @@ export type NotificationReadResponse = z.infer<typeof NotificationReadResponseSc
 
 export const NotificationUnreadCountResponseSchema = z.looseObject({ ["unread_count"]: z.number().refine(Number.isInteger) });
 export type NotificationUnreadCountResponse = z.infer<typeof NotificationUnreadCountResponseSchema>;
+
+export const NotificationUnreadCountsResponseSchema = z.looseObject({ ["all"]: z.number().refine(Number.isInteger), ["approval"]: z.number().refine(Number.isInteger), ["broadcast"]: z.number().refine(Number.isInteger), ["social"]: z.number().refine(Number.isInteger), ["tool"]: z.number().refine(Number.isInteger) });
+export type NotificationUnreadCountsResponse = z.infer<typeof NotificationUnreadCountsResponseSchema>;
 
 export const OAuthAuthorizeResponseSchema = z.looseObject({ ["authorization_url"]: z.string(), ["state"]: z.string() });
 export type OAuthAuthorizeResponse = z.infer<typeof OAuthAuthorizeResponseSchema>;
@@ -1091,6 +1100,12 @@ export type PressureResource = z.infer<typeof PressureResourceSchema>;
 
 export const ProgressUpdateSchema = z.looseObject({ ["note"]: z.union([z.string(), z.null()]).optional(), ["status"]: z.union([KeyResultStatusSchema, z.null()]).optional(), ["value"]: z.number() });
 export type ProgressUpdate = z.infer<typeof ProgressUpdateSchema>;
+
+export const PublishedPageResponseSchema = z.looseObject({ ["created_at"]: z.union([z.string(), z.null()]), ["id"]: z.string(), ["short_id"]: z.string(), ["source_path"]: z.string(), ["title"]: z.string(), ["url"]: z.string(), ["view_count"]: z.number().refine(Number.isInteger) });
+export type PublishedPageResponse = z.infer<typeof PublishedPageResponseSchema>;
+
+export const PublishedPageCursorPageSchema = z.looseObject({ ["items"]: z.array(PublishedPageResponseSchema), ["next_cursor"]: z.union([z.string(), z.null()]) });
+export type PublishedPageCursorPage = z.infer<typeof PublishedPageCursorPageSchema>;
 
 export const ReadSelectedRequestSchema = z.looseObject({ ["ids"]: z.array(z.guid()).min(1).max(200) });
 export type ReadSelectedRequest = z.infer<typeof ReadSelectedRequestSchema>;

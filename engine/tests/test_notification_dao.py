@@ -165,3 +165,39 @@ async def test_selected_unread_locks_distinct_rows_in_order_before_updating(
     assert RETAINED_SCOPE in query
     assert query.endswith("ORDER BY id FOR UPDATE")
     assert params == {"ids": [UUID(int=1), UUID(int=2)], "user_id": USER_ID}
+
+
+async def test_unread_snapshot_counts_every_filter_in_one_statement_over_the_count_scope(
+    notification_db: NotificationConnection,
+) -> None:
+    # Given the scalar count's predicate for the same member.
+    await notification_dao.count_unread_for_user(USER_ID)
+    scalar_query, _ = notification_db.executed.pop()
+    filters: dict[str, list[NotificationKind] | None] = {
+        "all": None,
+        "none": [],
+        "broadcast": [NotificationKind.BROADCAST],
+        "approval": [NotificationKind.APPROVAL_PENDING, NotificationKind.COMPANY_ADMISSION_PENDING],
+    }
+    # When
+    result = await notification_dao.count_unread_snapshot_for_user(USER_ID, filters)
+    # Then one statement counts every filter, each over exactly the scalar count's rows.
+    assert len(notification_db.executed) == 1
+    query, params = notification_db.executed[0]
+    assert query == (
+        "SELECT COUNT(*) AS count_0, COUNT(*) FILTER (WHERE type = ANY(%(types_1)s)) AS count_1, "
+        "COUNT(*) FILTER (WHERE type = ANY(%(types_2)s)) AS count_2, "
+        "COUNT(*) FILTER (WHERE type = ANY(%(types_3)s)) AS count_3 "
+        "FROM notifications WHERE " + scalar_query.partition(" WHERE ")[2]
+    )
+    assert params == {
+        "user_id": USER_ID,
+        "types_1": [],
+        "types_2": ["broadcast"],
+        "types_3": ["approval_pending", "company_admission_pending"],
+    }
+    for name in ("types_2", "types_3"):
+        bound_types = params[name]
+        assert isinstance(bound_types, list)
+        assert all(type(value) is str for value in bound_types)
+    assert result == {"all": 0, "none": 0, "broadcast": 0, "approval": 0}

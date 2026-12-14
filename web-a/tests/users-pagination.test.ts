@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { InfiniteQueryObserver, QueryClient, isCancelledError } from '@tanstack/react-query'
+import { InfiniteQueryObserver, QueryClient, isCancelledError, type InfiniteData } from '@tanstack/react-query'
 import { z } from 'zod'
 
 import { createSessionQueryScope, ownQueryClient } from '../src/hooks/session-query-client.ts'
 import { ApiError } from '../src/lib/http.ts'
-import { exportCompanyUsers, listUsers, listUsersPage, type AdminUser } from '../src/lib/users-api.ts'
-import { resetUsersPagination, usersPaginationOptions } from '../src/pages/users-pagination.ts'
+import { exportCompanyUsers, listUsers, listUsersPage, type AdminUser, type UsersPage } from '../src/lib/users-api.ts'
+import { readUsersAnchor, resetUsersPagination, usersAnchorStep, usersPaginationOptions, type UsersAnchor } from '../src/pages/users-pagination.ts'
 import { createRosterExporter, downloadRosterCsv } from '../src/pages/users-roster-export.ts'
 import { createFixture, assertForwardsCancellation } from './helpers.ts'
 import { ownDownloadDocument, ownRosterSession, rosterTicket, rosterScope } from './roster-export-fixtures.ts'
@@ -280,4 +280,143 @@ for (const fail of [false, true]) test(`native download removes anchor on ${fail
   const url = new URL(anchor.href, 'https://example.test')
   assert.equal(url.pathname, '/api/users/export/download')
   assert.deepEqual([...url.searchParams], [['ticket', 'opaque/+?']])
+})
+
+const anchorVisit = 'history-entry-7'
+const rosterServer = (t: import('node:test').TestContext, pages: number, missing?: string, failing: ReadonlySet<string> = new Set()) => {
+  const cursors: (string | null)[] = []
+  t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => {
+    const cursor = new URL(String(url), 'https://example.test').searchParams.get('cursor')
+    cursors.push(cursor)
+    if (cursor !== null && failing.has(cursor)) return Response.json({ detail: 'Users unavailable' }, { status: 500 })
+    const index = cursor === null ? 0 : Number(cursor.slice('opaque/'.length))
+    const items = Array.from({ length: 50 }, (_, position) => member(index, position)).filter((item) => item.id !== missing)
+    return Response.json({ items, next_cursor: index + 1 < pages ? `opaque/${index + 1}` : null })
+  })
+  return cursors
+}
+const member = (page: number, index: number): AdminUser => ({ ...row, id: `member-${page}-${index}` })
+const anchorFor = (patch: Partial<UsersAnchor> = {}): UsersAnchor => ({
+  tenantId: scope.tenantId, search: scope.search, visit: anchorVisit, userId: 'member-8-20', offset: 140, pages: 12, ...patch,
+})
+
+type RosterObserver = {
+  getCurrentResult(): {
+    readonly data?: InfiniteData<UsersPage> | undefined
+    readonly hasNextPage: boolean
+    readonly isFetching: boolean
+    readonly isFetchNextPageError: boolean
+  }
+  fetchNextPage(): Promise<unknown>
+}
+
+/** Does what the Users page effect does: request the next page while the step says so (bounded, to expose a loop). */
+async function walkToAnchor(observer: RosterObserver, anchor: UsersAnchor, current = scope, platformIds: readonly string[] | null = []) {
+  let step = 'next'
+  for (let requests = 0; step === 'next' && requests < 40; requests++) {
+    const result = observer.getCurrentResult()
+    step = usersAnchorStep(anchor, {
+      ...current, visit: anchorVisit, pages: result.data?.pages, hasNextPage: result.hasNextPage,
+      isFetching: result.isFetching, isFetchNextPageError: result.isFetchNextPageError,
+    }, platformIds)
+    if (step === 'next') await observer.fetchNextPage()
+  }
+  return step
+}
+
+test('a stored row anchor is read once for its own history entry and malformed records are ignored', () => {
+  const stored = JSON.stringify(anchorFor())
+  assert.deepEqual(readUsersAnchor(stored, anchorVisit), anchorFor())
+  assert.equal(readUsersAnchor(stored, 'another-entry'), null)
+  for (const raw of [null, '', '1280', '{"userId":"member"}', JSON.stringify({ ...anchorFor(), pages: 0 })]) {
+    assert.equal(readUsersAnchor(raw, anchorVisit), null)
+  }
+})
+
+test('returning walks a fresh visit from the first cursor until the anchor row loads, bounded by the recorded pages', async (t) => {
+  // Given: the previous visit loaded twelve pages; gcTime 0 drops them once the roster unmounts.
+  const client = new QueryClient()
+  t.after(() => client.clear())
+  const cursors = rosterServer(t, 20)
+  const previous = new InfiniteQueryObserver(client, usersPaginationOptions(scope))
+  const leave = previous.subscribe(() => undefined)
+  await previous.refetch()
+  for (let page = 1; page < 12; page++) await previous.fetchNextPage()
+  leave()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(client.getQueryData(usersPaginationOptions(scope).queryKey), undefined)
+  cursors.length = 0
+  // When: the remounted roster restores the anchor on page 9.
+  const observer = new InfiniteQueryObserver(client, usersPaginationOptions(scope))
+  t.after(observer.subscribe(() => undefined))
+  await observer.refetch()
+  const step = await walkToAnchor(observer, anchorFor())
+  // Then
+  assert.equal(step, 'place')
+  assert.deepEqual(cursors, [null, ...Array.from({ length: 8 }, (_, page) => `opaque/${page + 1}`)])
+})
+
+for (const [label, anchor, current, expected] of [
+  ['a removed anchor stops after the recorded pages', anchorFor({ pages: 5 }), scope, 5],
+  ['another tenant never walks', anchorFor(), { ...scope, tenantId: 'beta' }, 1],
+  ['another search never walks', anchorFor(), { ...scope, search: 'member' }, 1],
+] as const) {
+  test(`returning falls back to the top: ${label}`, async (t) => {
+    // Given
+    const client = new QueryClient()
+    t.after(() => client.clear())
+    const cursors = rosterServer(t, 20, 'member-8-20')
+    const observer = new InfiniteQueryObserver(client, usersPaginationOptions(current))
+    t.after(observer.subscribe(() => undefined))
+    await observer.refetch()
+    // When
+    const step = await walkToAnchor(observer, anchor, current)
+    // Then
+    assert.equal(step, 'top')
+    assert.equal(cursors.length, expected)
+  })
+}
+
+test('a platform-admin anchor is placed without walking, and waits while that list loads', () => {
+  const anchor = anchorFor({ userId: 'platform-admin', pages: 1 })
+  const loaded = { ...scope, visit: anchorVisit, pages: [{ items: [row], next_cursor: null }], hasNextPage: false, isFetching: false, isFetchNextPageError: false }
+  assert.equal(usersAnchorStep(anchor, loaded, ['platform-admin']), 'place')
+  assert.equal(usersAnchorStep(anchor, loaded, null), 'wait')
+  assert.equal(usersAnchorStep(anchor, { ...loaded, tenantId: null, pages: undefined }, []), 'wait')
+  assert.equal(usersAnchorStep(anchor, loaded, []), 'top')
+})
+
+test('a page that fails during the walk is not requested again until the operator retries it', async (t) => {
+  // Given: page 4 fails until it is repaired; the anchor row is on page 9.
+  const client = new QueryClient()
+  t.after(() => client.clear())
+  const failing = new Set(['opaque/4'])
+  const cursors = rosterServer(t, 20, undefined, failing)
+  const observer = new InfiniteQueryObserver(client, usersPaginationOptions(scope))
+  t.after(observer.subscribe(() => undefined))
+  await observer.refetch()
+  // When: the walk reaches the failing page.
+  const stopped = await walkToAnchor(observer, anchorFor())
+  // Then: it waits for the operator instead of asking for the same cursor again.
+  assert.equal(stopped, 'wait')
+  assert.deepEqual(cursors, [null, 'opaque/1', 'opaque/2', 'opaque/3', 'opaque/4'])
+  // When: the operator's Retry loads the page, the walk resumes from it.
+  failing.clear()
+  await observer.fetchNextPage()
+  assert.equal(await walkToAnchor(observer, anchorFor()), 'place')
+  assert.equal(cursors.filter((cursor) => cursor === 'opaque/4').length, 2)
+})
+
+test('a restore is retired as soon as the page is on another history entry, even before its company resolves', () => {
+  const anchor = anchorFor()
+  const walking = {
+    ...scope, visit: anchorVisit, pages: [{ items: [member(0, 0)], next_cursor: 'opaque/1' }],
+    hasNextPage: true, isFetching: false, isFetchNextPageError: false,
+  }
+  assert.equal(usersAnchorStep(anchor, walking, []), 'next')
+  // Another company picked: a new entry whose company lookup has not answered yet (no tenant).
+  assert.equal(usersAnchorStep(anchor, { ...walking, visit: 'history-entry-8', tenantId: null, pages: undefined }, []), 'retire')
+  // The first company picked again before that lookup answered: same tenant and search, still another entry.
+  assert.equal(usersAnchorStep(anchor, { ...walking, visit: 'history-entry-9' }, []), 'retire')
+  assert.equal(usersAnchorStep(anchorFor({ userId: 'platform-admin' }), { ...walking, visit: 'history-entry-9' }, ['platform-admin']), 'retire')
 })

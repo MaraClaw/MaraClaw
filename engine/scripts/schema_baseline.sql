@@ -2861,6 +2861,9 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_publishe
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ix_published_pages_short_id ON published_pages (short_id)$ddl$);
 
+-- The member Pages shelf pages newest first by (created_at, id); the id breaks timestamp ties.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_published_pages_agent_created ON published_pages (agent_id, created_at DESC, id DESC)$ddl$);
+
 CREATE TABLE IF NOT EXISTS tasks (
 	id UUID NOT NULL, 
 	agent_id UUID NOT NULL, 

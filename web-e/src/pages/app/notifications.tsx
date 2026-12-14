@@ -8,7 +8,7 @@ import { Button } from '@/components/ui/button'
 import { RefreshButton } from '@/components/ui/refresh-button'
 import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
-import { notificationArchiveOptions, notificationKeys, notificationListOptions, notificationReadOptions, notificationRestoreOptions, notificationsArchiveSelectedOptions, notificationsReadAllOptions, notificationsReadSelectedOptions, notificationsUnreadSelectedOptions, notificationsRestoreSelectedOptions, notificationUnreadOptions } from '@/hooks/notification-options'
+import { canLoadMoreNotifications, notificationArchiveOptions, notificationKeys, notificationListOptions, notificationReadOptions, notificationRestoreOptions, notificationsArchiveSelectedOptions, notificationsReadAllOptions, notificationsReadSelectedOptions, notificationsUnreadSelectedOptions, notificationsRestoreSelectedOptions, notificationUnreadOptions } from '@/hooks/notification-options'
 import { useNotificationSelection } from '@/hooks/use-notification-selection'
 import { useInfiniteQuery, useMutation, useQuery, useWorkspaceSession } from '@/hooks/session-workspace'
 import { userFacingRequestError } from '@/lib/http'
@@ -175,7 +175,7 @@ function NotificationContent({ category, view, setView, heading, resetErrorsRef 
         })}
       </ul>
       {query.isFetchNextPageError ? <RequestErrorToast error={query.error} message="Unable to load more notifications. Try again." /> : null}
-      {query.hasNextPage ? <Button variant="outline" className={actionClass} disabled={query.isFetching || pending} onClick={() => {
+      {canLoadMoreNotifications(query) ? <Button variant="outline" className={actionClass} disabled={query.isFetching || pending} onClick={() => {
         const loadedPages = query.data?.pages.length ?? 0
         void query.fetchNextPage()?.then(scope.effect((result) => { if (result.isSuccess && (result.data?.pages.length ?? 0) > loadedPages) selection.loadedMore() }))
       }}>

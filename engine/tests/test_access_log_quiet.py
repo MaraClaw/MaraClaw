@@ -12,9 +12,11 @@ def test_health_unread_and_guest_heartbeat_are_quiet() -> None:
     assert is_quiet_access_log("GET", "/api/live") is True
     assert is_quiet_access_log("GET", "/api/metrics") is True
     assert is_quiet_access_log("GET", "/api/notifications/unread-count") is True
+    assert is_quiet_access_log("GET", "/api/notifications/unread-counts") is True
     assert is_quiet_access_log("POST", "/api/gateway/heartbeat") is True
 
 
 def test_chat_and_report_stay_loud() -> None:
     assert is_quiet_access_log("POST", "/api/gateway/report") is False
+    assert is_quiet_access_log("POST", "/api/notifications/unread-counts") is False
     assert is_quiet_access_log("GET", "/api/agents/2755f2dd-22e6-4f2b-962e-cc58d1624d40") is False

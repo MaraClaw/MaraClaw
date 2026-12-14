@@ -79,6 +79,16 @@ class NotificationUnreadCountResponse(TypedDict):
     unread_count: int
 
 
+class NotificationUnreadCountsResponse(TypedDict):
+    """Every category's active unread count from one read; categories overlap, so ``all`` is not their sum."""
+
+    all: int
+    tool: int
+    approval: int
+    social: int
+    broadcast: int
+
+
 class NotificationPageResponse(TypedDict):
     items: list[NotificationResponse]
     next_cursor: str | None

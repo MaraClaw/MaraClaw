@@ -170,6 +170,24 @@ async def test_count_uses_same_category_and_current_user(
     assert response.json() == {"unread_count": expected}
 
 
+async def test_unread_snapshot_matches_every_scalar_category_count_in_one_statement(
+    client: httpx.AsyncClient, populated_db: NotificationConnection
+) -> None:
+    # Given each category's scalar count; social and broadcast overlap and system rows have no category.
+    scalar: dict[str, int] = {}
+    for category in ["all", *notification_api.CATEGORY_TYPE_MAP]:
+        count = await client.get("/api/notifications/unread-count", params={"category": category})
+        scalar[category] = count.json()["unread_count"]
+    assert scalar == {"all": 64, "tool": 1, "approval": 4, "social": 58, "broadcast": 55}
+    statements = len(populated_db.executed)
+    # When
+    response = await client.get("/api/notifications/unread-counts", params={"user_id": str(FOREIGN_USER)})
+    # Then one read returns every category's own count for the current member.
+    assert response.status_code == 200
+    assert response.json() == scalar
+    assert len(populated_db.executed) == statements + 1
+
+
 @pytest.mark.parametrize(("category", "types"), FILTERS)
 async def test_bulk_read_scopes_all_matching_rows_beyond_first_page(
     client: httpx.AsyncClient,
@@ -205,8 +223,11 @@ async def test_bulk_read_updates_overlapping_social_and_broadcast_counts(
     assert response.status_code == 200
     social = await client.get("/api/notifications/unread-count", params={"category": "social"})
     broadcast = await client.get("/api/notifications/unread-count", params={"category": "broadcast"})
+    snapshot = await client.get("/api/notifications/unread-counts")
     assert social.json() == {"unread_count": social_count}
     assert broadcast.json() == {"unread_count": 0}
+    assert snapshot.status_code == 200
+    assert {key: snapshot.json()[key] for key in ("social", "broadcast")} == {"social": social_count, "broadcast": 0}
 
 
 async def test_list_pages_have_stable_id_tiebreaker(

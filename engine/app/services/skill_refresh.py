@@ -11,6 +11,7 @@ from app.records.skill import SkillSource
 from app.records.user import UserRecord
 from app.services.skill_access import ensure_skill_write_access, fresh_import_actor
 from app.services.skill_content import sanitized_skill_files, skill_fingerprint
+from app.services.skill_transport import SkillDownloadBudget
 
 
 @final
@@ -43,7 +44,9 @@ async def refresh_skill(
     source = skill.source_metadata
     if source is None:
         raise HTTPException(409, "Skill has no tracked ClawHub import")
-    files, archive_source = await fetch_clawhub_skill_archive(source.slug, api_key=api_key, version=body.version)
+    files, archive_source = await fetch_clawhub_skill_archive(
+        source.slug, api_key=api_key, version=body.version, budget=SkillDownloadBudget()
+    )
     files = sanitized_skill_files(files)
     next_source = source.model_copy(update={"requested_version": body.version})
     next_source = SkillSource.model_validate({**next_source.model_dump(), "archive_source": archive_source})

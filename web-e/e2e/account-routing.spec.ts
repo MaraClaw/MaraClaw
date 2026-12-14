@@ -48,8 +48,8 @@ async function prepareMember(page: Page, mustChangePassword: boolean) {
       case '/api/tenants/me':
         await route.fulfill(requiresPassword ? passwordRequired : { json: company })
         break
-      case '/api/notifications/unread-count':
-        await route.fulfill(requiresPassword ? passwordRequired : { json: { unread_count: 0 } })
+      case '/api/notifications/unread-counts':
+        await route.fulfill(requiresPassword ? passwordRequired : { json: { all: 0, tool: 0, approval: 0, social: 0, broadcast: 0 } })
         break
       case '/api/company-admissions/mine/page':
         await route.fulfill(requiresPassword ? passwordRequired : { json: { items: [], next_cursor: null } })

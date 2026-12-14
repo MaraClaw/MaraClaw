@@ -46,10 +46,10 @@ export async function prepareTriggerTasks(page: Page, agentId: string) {
     expect(params).toEqual(params.status_filter === 'doing' ? { limit: '100', status_filter: 'doing' } : { limit: '50' })
     return route.fulfill({ json: { items: [], next_cursor: null } })
   })
-  await page.route(`**/api/agents/${agentId}/files/?path=skills`, (route) => {
+  await page.route(`**/api/agents/${agentId}/files/installed-skills`, (route) => {
     expect(route.request().method()).toBe('GET')
     expect(route.request().headers().authorization).toBe(`Bearer ${originalToken}`)
-    return route.fulfill({ json: [] })
+    return route.fulfill({ json: { items: [] } })
   })
 }
 

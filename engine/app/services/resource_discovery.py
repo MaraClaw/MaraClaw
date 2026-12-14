@@ -1,5 +1,6 @@
 """Resource discovery - search Smithery & ModelScope registries and import MCP servers."""
 
+import asyncio
 import uuid
 from typing import NotRequired, TypedDict
 
@@ -19,6 +20,7 @@ from app.dao.agent_dao import agent_dao
 from app.dao.tool_dao import ManagedMCPCatalog, agent_tool_dao, tool_dao
 from app.db.session import connection_ctx
 from app.services.mcp_installation import MCPInstallation, persist_mcp_installation
+from app.services.smithery_http import connect_request, registry_get
 from app.services.tool_config import decrypt_sensitive_fields, get_tenant_tool_config
 
 
@@ -30,8 +32,8 @@ class ToolParameterSchema(TypedDict):
 
 # ── Smithery Registry Search ────────────────────────────────────
 
-SMITHERY_API_BASE = "https://registry.smithery.ai"
 MODELSCOPE_API_BASE = "https://modelscope.cn"
+_SMITHERY_CONNECTION_TIMEOUT_SECONDS = 20.0
 
 
 class RegistrySearchResult(TypedDict):
@@ -139,19 +141,11 @@ async def _get_smithery_api_key(agent_id: uuid.UUID | None = None) -> str:
 
 async def _search_smithery_api(query: str, max_results: int, api_key: str) -> list[RegistrySearchResult]:
     """Search Smithery registry, returns normalized results."""
-    headers = {"Accept": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
     try:
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
-            resp = await client.get(
-                f"{SMITHERY_API_BASE}/servers",
-                params={"q": query, "pageSize": max_results},
-                headers=headers,
-            )
-            if resp.status_code != 200:
-                return []
-            data = json_object_from_response(resp)
+        resp = await registry_get("/servers", params={"q": query, "pageSize": max_results}, api_key=api_key)
+        if resp.status_code != 200:
+            return []
+        data = resp.json_object()
         servers_raw = data.get("servers", [])
         servers = [srv for srv in servers_raw if is_json_object(srv)] if isinstance(servers_raw, list) else []
         return [
@@ -304,57 +298,68 @@ async def search_registries(query: str, max_results: int = 5, agent_id: uuid.UUI
 
 
 async def _ensure_smithery_connection(
-    api_key: str, mcp_url: str, display_name: str
+    api_key: str, mcp_url: str, display_name: str, *, deadline: asyncio.Timeout | None = None
 ) -> SmitheryConnectionSuccess | SmitheryConnectionFailure:
     """Create or reuse a Smithery Connect namespace + connection.
 
-    Returns dict with keys: namespace, connection_id, auth_url (if OAuth needed).
+    Returns dict with keys: namespace, connection_id, auth_url (whenever OAuth is needed; empty when Smithery sent
+    no URL). ``deadline`` is the caller's overall deadline; no request waits past it.
     """
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     try:
-        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
-            # Get or create namespace
-            ns_resp = await client.get("https://api.smithery.ai/namespaces", headers=headers)
-            namespaces_payload = json_object_from_response(ns_resp) if ns_resp.status_code == 200 else {}
-            namespaces_raw = namespaces_payload.get("namespaces", [])
-            namespaces = (
-                [item for item in namespaces_raw if is_json_object(item)] if isinstance(namespaces_raw, list) else []
+        # Get or create namespace
+        ns_resp = await connect_request(
+            "GET",
+            "/namespaces",
+            api_key=api_key,
+            timeout_seconds=_SMITHERY_CONNECTION_TIMEOUT_SECONDS,
+            deadline=deadline,
+        )
+        namespaces_payload = ns_resp.json_object() if ns_resp.status_code == 200 else {}
+        namespaces_raw = namespaces_payload.get("namespaces", [])
+        namespaces = (
+            [item for item in namespaces_raw if is_json_object(item)] if isinstance(namespaces_raw, list) else []
+        )
+        if namespaces:
+            namespace = json_as_str_or(namespaces[0].get("name"))
+            if not namespace:
+                return {"error": "Failed to read namespace name"}
+        else:
+            create_ns = await connect_request(
+                "POST",
+                "/namespaces",
+                api_key=api_key,
+                body={"name": "maraclaw"},
+                timeout_seconds=_SMITHERY_CONNECTION_TIMEOUT_SECONDS,
+                deadline=deadline,
             )
-            if namespaces:
-                namespace = json_as_str_or(namespaces[0].get("name"))
-                if not namespace:
-                    return {"error": "Failed to read namespace name"}
-            else:
-                create_ns = await client.post(
-                    "https://api.smithery.ai/namespaces",
-                    json={"name": "maraclaw"},
-                    headers=headers,
-                )
-                if create_ns.status_code not in (200, 201):
-                    return {"error": f"Failed to create namespace: HTTP {create_ns.status_code}"}
-                namespace = json_as_str_or(json_object_from_response(create_ns).get("name"))
-                if not namespace:
-                    return {"error": f"Failed to create namespace: HTTP {create_ns.status_code}"}
+            if create_ns.status_code not in (200, 201):
+                return {"error": f"Failed to create namespace: HTTP {create_ns.status_code}"}
+            namespace = json_as_str_or(create_ns.json_object().get("name"))
+            if not namespace:
+                return {"error": f"Failed to create namespace: HTTP {create_ns.status_code}"}
 
-            # Create connection
-            conn_id = display_name.lower().replace(" ", "-").replace(":", "")
-            conn_resp = await client.post(
-                f"https://api.smithery.ai/connect/{namespace}",
-                json={"connectionId": conn_id, "mcpUrl": mcp_url, "name": display_name},
-                headers=headers,
-            )
-            if conn_resp.status_code not in (200, 201):
-                return {"error": f"Failed to create connection: HTTP {conn_resp.status_code} - {conn_resp.text[:200]}"}
+        # Create connection
+        conn_id = display_name.lower().replace(" ", "-").replace(":", "")
+        conn_resp = await connect_request(
+            "POST",
+            f"/connect/{namespace}",
+            api_key=api_key,
+            body={"connectionId": conn_id, "mcpUrl": mcp_url, "name": display_name},
+            timeout_seconds=_SMITHERY_CONNECTION_TIMEOUT_SECONDS,
+            deadline=deadline,
+        )
+        if conn_resp.status_code not in (200, 201):
+            return {"error": f"Failed to create connection: HTTP {conn_resp.status_code} - {conn_resp.text[:200]}"}
 
-            conn_data = json_object_from_response(conn_resp)
-            result: SmitheryConnectionSuccess = {
-                "namespace": namespace,
-                "connection_id": json_as_str_or(conn_data.get("connectionId"), conn_id),
-            }
-            status = conn_data.get("status", {})
-            if is_json_object(status) and status.get("state") == "auth_required":
-                result["auth_url"] = json_as_str_or(status.get("authorizationUrl"))
-            return result
+        conn_data = conn_resp.json_object()
+        result: SmitheryConnectionSuccess = {
+            "namespace": namespace,
+            "connection_id": json_as_str_or(conn_data.get("connectionId"), conn_id),
+        }
+        status = conn_data.get("status", {})
+        if is_json_object(status) and status.get("state") == "auth_required":
+            result["auth_url"] = json_as_str_or(status.get("authorizationUrl"))
+        return result
     except Exception as e:
         return {"error": str(e)[:200]}
 

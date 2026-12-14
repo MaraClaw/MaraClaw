@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
 from typing import ClassVar, final
 from uuid import UUID
 
 from app.dao.base import BaseDAO
 from app.records.published_page import PublishedPageRecord
+
+# One shelf page of at most 100 rows plus the lookahead row that tells the caller another page follows.
+_MAX_PAGE_ROWS = 101
 
 _COLUMNS = (
     "id",
@@ -20,6 +25,14 @@ _COLUMNS = (
     "view_count",
     "created_at",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedPagePosition:
+    """The last row a shelf page returned; the next page starts strictly after it."""
+
+    created_at: datetime
+    id: UUID
 
 
 @final
@@ -42,6 +55,28 @@ class PublishedPageDAO(BaseDAO[PublishedPageRecord]):
                 f"SELECT {self._select_list()} FROM published_pages "
                 "WHERE agent_id = %(agent_id)s ORDER BY created_at DESC",
                 {"agent_id": agent_id},
+            )
+            return [PublishedPageRecord.from_row(row) for row in rows]
+
+    async def list_page_for_agent(
+        self, agent_id: UUID, *, limit: int, before: PublishedPagePosition | None = None
+    ) -> Sequence[PublishedPageRecord]:
+        """Newest first by ``(created_at, id)``, strictly after ``before``, at most ``limit`` rows (capped at 101).
+
+        The id breaks timestamp ties in both the position and ``ix_published_pages_agent_created``, so paging returns
+        each row once; the position carries values, so it stays valid after its own row is unpublished.
+        """
+        params: dict[str, UUID | datetime | int] = {"agent_id": agent_id, "limit": max(1, min(limit, _MAX_PAGE_ROWS))}
+        position_filter = ""
+        if before is not None:
+            position_filter = " AND (created_at, id) < (%(before_created_at)s, %(before_id)s)"
+            params.update(before_created_at=before.created_at, before_id=before.id)
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT {self._select_list()} FROM published_pages WHERE agent_id = %(agent_id)s"
+                + position_filter
+                + " ORDER BY created_at DESC, id DESC LIMIT %(limit)s",
+                params,
             )
             return [PublishedPageRecord.from_row(row) for row in rows]
 

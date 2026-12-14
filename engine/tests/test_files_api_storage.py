@@ -1,8 +1,10 @@
 import asyncio
 import base64
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections import Counter
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import override
 
@@ -24,10 +26,14 @@ from app.services.storage_runtime.base import (
     MaterializedFile,
     StorageBackend,
     StorageEntry,
+    StoragePage,
     StorageVersion,
 )
 from app.services.storage_runtime.fallback import FallbackStorageBackend
+from app.services.storage_runtime.local import LocalStorageBackend
+from app.services.storage_runtime.s3 import S3StorageBackend
 from materialize_fixtures import GatedObject, Pause, temp_files, temp_root
+from s3_wire_server import S3Server, S3State
 from upload_body_fixtures import assert_multipart_ceiling_refuses
 
 __all__ = ["temp_root"]
@@ -819,3 +825,226 @@ async def test_s3_enterprise_content_read_never_pulls_more_than_one_byte_past_th
     else:
         assert await request == {"path": "handbook.txt", "content": "x" * size}
     assert all(read is not None and read <= CONTENT_LIMIT + 1 for read in source.read_sizes)
+
+
+class StorageCalls(StorageBackend):
+    """The read side of ``inner`` with every facade call recorded; any other call is refused by the base."""
+
+    def __init__(self, inner: StorageBackend) -> None:
+        self.inner: StorageBackend = inner
+        self.calls: list[tuple[str, str]] = []
+
+    @override
+    async def exists(self, key: str) -> bool:
+        self.calls.append(("exists", key))
+        return await self.inner.exists(key)
+
+    @override
+    async def is_file(self, key: str) -> bool:
+        self.calls.append(("is_file", key))
+        return await self.inner.is_file(key)
+
+    @override
+    async def is_dir(self, key: str) -> bool:
+        self.calls.append(("is_dir", key))
+        return await self.inner.is_dir(key)
+
+    @override
+    async def list_dir(self, key: str) -> list[StorageEntry]:
+        self.calls.append(("list_dir", key))
+        return await self.inner.list_dir(key)
+
+    @override
+    async def list_dir_page(self, key: str, *, limit: int, after: str = "") -> StoragePage:
+        self.calls.append(("list_dir_page", key))
+        return await self.inner.list_dir_page(key, limit=limit, after=after)
+
+    @override
+    def walk(self, key: str) -> AsyncGenerator[StorageEntry]:
+        self.calls.append(("walk", key))
+        return self.inner.walk(key)
+
+    @override
+    def list_files_flat(self, prefix: str) -> AsyncGenerator[StorageEntry]:
+        self.calls.append(("list_files_flat", prefix))
+        return self.inner.list_files_flat(prefix)
+
+
+@dataclass(frozen=True, slots=True)
+class SkillsBackend:
+    storage: StorageBackend
+    wire: S3State | None  # the S3 fake's request log; None on the local backend
+
+
+@pytest.fixture(params=["local", "s3"])
+def skills_backend(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[SkillsBackend]:
+    if request.param == "local":
+        yield SkillsBackend(LocalStorageBackend(str(tmp_path)), None)
+        return
+    server = S3Server()
+    server.start()
+    try:
+        backend = S3StorageBackend(
+            bucket="bucket", endpoint_url=server.endpoint, access_key_id="key", secret_access_key="secret"
+        )
+        yield SkillsBackend(backend, server.state)
+    finally:
+        server.stop()
+
+
+# One spelling per folder on every backend (APFS finds skill.md under SKILL.md); the case rules run on S3 only.
+SKILL_TREE = (
+    "audit-review/SKILL.md",
+    "audit-review.md",  # a folder with an entry point wins over the flat file of its name
+    "no-entry/README.md",
+    "no-entry.md",  # a folder without one leaves the flat file in place
+    "nested/deeper/SKILL.md",  # the entry point is looked for in the folder itself only
+    "entry-dir/SKILL.md/notes.md",  # a folder called SKILL.md is not a skill file
+    ".private/SKILL.md",
+    ".secret.md",
+    ".md",
+    "report.md",
+    "README.txt",
+)
+CASE_TREE = ("both/SKILL.md", "both/skill.md", "lowercase/skill.md", "mixed/Skill.md")
+TREE_SKILLS = [
+    {"name": "audit-review", "path": "skills/audit-review/SKILL.md"},
+    {"name": "no-entry", "path": "skills/no-entry.md"},
+    {"name": "report", "path": "skills/report.md"},
+]
+CASE_SKILLS = [
+    {"name": "both", "path": "skills/both/SKILL.md"},
+    {"name": "lowercase", "path": "skills/lowercase/skill.md"},
+]
+
+
+async def seed_skills(storage: StorageBackend, agent_id: uuid.UUID, names: Iterable[str]) -> None:
+    for name in names:
+        await storage.write_bytes(f"{agent_id}/skills/{name}", b"# skill\n")
+
+
+async def get_installed_skills(agent_id: uuid.UUID) -> httpx.Response:
+    app = FastAPI()
+    app.include_router(files.router, prefix="/api")
+    app.dependency_overrides[get_current_user] = make_user
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        return await client.get(f"/api/agents/{agent_id}/files/installed-skills")
+
+
+async def test_installed_skills_list_the_folder_once_and_check_one_entry_point_per_folder(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID, skills_backend: SkillsBackend
+):
+    # Given: forty installed skill folders beside every rule case
+    on_s3 = skills_backend.wire is not None
+    team = [f"team-{index:02}" for index in range(40)]
+    tree = [*SKILL_TREE, *(f"{name}/SKILL.md" for name in team), *(CASE_TREE if on_s3 else ())]
+    await seed_skills(skills_backend.storage, agent_id, tree)
+    storage = StorageCalls(skills_backend.storage)
+    use_storage(monkeypatch, storage)
+    if skills_backend.wire is not None:
+        skills_backend.wire.calls.clear()
+    # When
+    response = await get_installed_skills(agent_id)
+    # Then
+    assert response.status_code == 200, response.text
+    team_skills = [{"name": name, "path": f"skills/{name}/SKILL.md"} for name in team]
+    case_skills: list[dict[str, str]] = CASE_SKILLS if on_s3 else []
+    expected = sorted([*TREE_SKILLS, *team_skills, *case_skills], key=lambda skill: skill["name"])
+    assert response.json() == {"items": expected}
+    root = f"{agent_id}/skills"
+    found = ["audit-review", *team, *(["both"] if on_s3 else [])]
+    missing = ["entry-dir", "nested", "no-entry", *(["lowercase", "mixed"] if on_s3 else [])]
+    checks = [f"{root}/{name}/SKILL.md" for name in [*found, *missing]]
+    checks += [f"{root}/{name}/skill.md" for name in missing]
+    assert storage.calls[0] == ("list_dir", root)
+    assert sorted(storage.calls[1:]) == sorted(("is_file", key) for key in checks)
+    if skills_backend.wire is not None:
+        # One delimiter listing plus one exact-key probe per check reach the provider, and no object is read.
+        assert Counter(verb for verb, _key in skills_backend.wire.calls) == {"LIST": 1 + len(checks)}
+
+
+@pytest.mark.parametrize(
+    "tree", [(), (".gitkeep",), (".private/SKILL.md", ".notes.md")], ids=["missing", "gitkeep", "hidden-only"]
+)
+async def test_installed_skills_without_a_visible_skill_are_an_empty_inventory(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID, skills_backend: SkillsBackend, tree: tuple[str, ...]
+):
+    await seed_skills(skills_backend.storage, agent_id, tree)
+    use_storage(monkeypatch, skills_backend.storage)
+
+    response = await get_installed_skills(agent_id)
+
+    assert (response.status_code, response.json()) == (200, {"items": []})
+
+
+async def test_a_skills_file_is_refused_as_the_listing_refuses_it(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID, skills_backend: SkillsBackend
+):
+    # Given
+    await skills_backend.storage.write_bytes(f"{agent_id}/skills", b"not a folder")
+    use_storage(monkeypatch, skills_backend.storage)
+    with pytest.raises(HTTPException) as listing:
+        _ = await files.list_files(agent_id, path="skills", current_user=make_user())
+    # When
+    response = await get_installed_skills(agent_id)
+    # Then
+    assert (response.status_code, response.json()) == (listing.value.status_code, {"detail": listing.value.detail})
+    assert response.status_code == 400
+
+
+class FailingCheck(PrefixOnlyStorage):
+    def __init__(self, objects: dict[str, bytes], failing: str) -> None:
+        super().__init__(objects)
+        self.failing: str = failing
+
+    @override
+    async def is_file(self, key: str) -> bool:
+        if key == self.failing:
+            raise SlotsBusyError
+        return await super().is_file(key)
+
+
+async def test_one_failed_entry_point_check_fails_the_whole_inventory(
+    monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID
+):
+    # Given: the provider refuses the check of one folder among several installed skills
+    objects = {f"{agent_id}/skills/{name}/SKILL.md": b"x" for name in ("alpha", "beta", "gamma")}
+    use_storage(monkeypatch, FailingCheck(objects, failing=f"{agent_id}/skills/beta/SKILL.md"))
+    # When / Then: that error itself ends the request (main.py answers it 503), never a subset or a group
+    with pytest.raises(SlotsBusyError):
+        _ = await get_installed_skills(agent_id)
+
+
+class HeldChecks(PrefixOnlyStorage):
+    def __init__(self, objects: dict[str, bytes], *, signal_at: int) -> None:
+        super().__init__(objects)
+        self.started: list[str] = []
+        self.release: asyncio.Event = asyncio.Event()
+        self.reached: asyncio.Event = asyncio.Event()
+        self.signal_at: int = signal_at
+
+    @override
+    async def is_file(self, key: str) -> bool:
+        self.started.append(key)
+        if len(self.started) == self.signal_at:
+            self.reached.set()
+        await self.release.wait()
+        return await super().is_file(key)
+
+
+async def test_entry_point_checks_run_at_most_four_at_a_time(monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID):
+    # Given
+    names = [f"folder-{index:02}" for index in range(10)]
+    storage = HeldChecks({f"{agent_id}/skills/{name}/SKILL.md": b"x" for name in names}, signal_at=4)
+    use_storage(monkeypatch, storage)
+    request = asyncio.create_task(get_installed_skills(agent_id))
+    # When: four checks hold their slots and the loop has nothing else to run
+    async with asyncio.timeout(5):
+        _ = await storage.reached.wait()
+    for _ in range(20):
+        await asyncio.sleep(0)
+    # Then
+    assert len(storage.started) == 4
+    storage.release.set()
+    response = await request
+    assert [item["name"] for item in response.json()["items"]] == names

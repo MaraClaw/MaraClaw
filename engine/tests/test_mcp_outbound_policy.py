@@ -136,9 +136,10 @@ async def test_direct_import_never_persists_after_policy_failure(monkeypatch: py
     async def unexpected_persistence(*_args: object, **_kwargs: object) -> None:
         pytest.fail("Policy failure must not query or persist a placeholder tool")
 
-    for method in ("get_by_name", "create", "update_mcp_server_url"):
+    for method in ("list_by_names", "create_many", "refresh_mcp_server_url"):
         monkeypatch.setattr(resource_discovery.tool_dao, method, unexpected_persistence)
-    monkeypatch.setattr(resource_discovery.agent_tool_dao, "ensure_with_config", unexpected_persistence)
+    for method in ("lock_inventory", "merge_assignments"):
+        monkeypatch.setattr(resource_discovery.agent_tool_dao, method, unexpected_persistence)
 
     # When: importing a direct server with credentials.
     result = await resource_discovery.import_mcp_direct(url, uuid4(), api_key="secret")
@@ -225,12 +226,15 @@ async def test_direct_import_preserves_placeholder_on_ordinary_protocol_failure(
     install_wire(monkeypatch, lambda _request: httpx.Response(405))
     writes: list[str] = []
 
-    async def lookup(_name: str) -> None:
+    async def lookup(_names: object) -> list[ToolRecord]:
+        return []
+
+    async def lock(*_args: object, **_kwargs: object) -> None:
         return None
 
-    async def create(*_args: object, **_kwargs: object) -> ToolRecord:
+    async def create(*_args: object, **_kwargs: object) -> list[ToolRecord]:
         writes.append("tool")
-        return ToolRecord(id=uuid4(), name="mcp_example")
+        return [ToolRecord(id=uuid4(), name="mcp_example")]
 
     async def assign(*_args: object, **_kwargs: object) -> None:
         writes.append("assignment")
@@ -240,9 +244,11 @@ async def test_direct_import_preserves_placeholder_on_ordinary_protocol_failure(
         yield SimpleNamespace(raw=SimpleNamespace(transaction=nullcontext))
 
     monkeypatch.setattr(mcp_installation, "connection_ctx", mocked_connection)
-    monkeypatch.setattr(resource_discovery.tool_dao, "get_by_name", lookup)
-    monkeypatch.setattr(resource_discovery.tool_dao, "create", create)
-    monkeypatch.setattr(resource_discovery.agent_tool_dao, "ensure_with_config", assign)
+    monkeypatch.setattr(resource_discovery.agent_tool_dao, "lock_inventory", lock)
+    monkeypatch.setattr(resource_discovery.tool_dao, "list_by_names", lookup)
+    monkeypatch.setattr(resource_discovery.tool_dao, "refresh_mcp_server_url", lock)
+    monkeypatch.setattr(resource_discovery.tool_dao, "create_many", create)
+    monkeypatch.setattr(resource_discovery.agent_tool_dao, "merge_assignments", assign)
 
     # When: importing the server despite an ordinary list failure.
     result = await resource_discovery.import_mcp_direct("https://8.8.8.8/mcp", uuid4(), "example")

@@ -9755,6 +9755,42 @@
         "title": "ImportSkillBody",
         "type": "object"
       },
+      "InstalledSkill": {
+        "description": "A skill chat can mention: ``name`` and the agent-relative path of the file that defines it.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "path"
+        ],
+        "title": "InstalledSkill",
+        "type": "object"
+      },
+      "InstalledSkillInventory": {
+        "description": "Every installed skill of an agent's ``skills/`` folder, by name in code point order.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/InstalledSkill"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "InstalledSkillInventory",
+        "type": "object"
+      },
       "InterAgentMessage": {
         "properties": {
           "message": {
@@ -12482,6 +12518,40 @@
           "unread_count"
         ],
         "title": "NotificationUnreadCountResponse",
+        "type": "object"
+      },
+      "NotificationUnreadCountsResponse": {
+        "description": "Every category's active unread count from one read; categories overlap, so ``all`` is not their sum.",
+        "properties": {
+          "all": {
+            "title": "All",
+            "type": "integer"
+          },
+          "approval": {
+            "title": "Approval",
+            "type": "integer"
+          },
+          "broadcast": {
+            "title": "Broadcast",
+            "type": "integer"
+          },
+          "social": {
+            "title": "Social",
+            "type": "integer"
+          },
+          "tool": {
+            "title": "Tool",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "all",
+          "tool",
+          "approval",
+          "social",
+          "broadcast"
+        ],
+        "title": "NotificationUnreadCountsResponse",
         "type": "object"
       },
       "OAuth2ConfigUpdate": {
@@ -15355,6 +15425,85 @@
           "recipients"
         ],
         "title": "PublishNoticeOut",
+        "type": "object"
+      },
+      "PublishedPageCursorPage": {
+        "description": "One newest-first page of an agent's published shelf; ``next_cursor`` is null on the last page.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PublishedPageResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "PublishedPageCursorPage",
+        "type": "object"
+      },
+      "PublishedPageResponse": {
+        "properties": {
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "short_id": {
+            "title": "Short Id",
+            "type": "string"
+          },
+          "source_path": {
+            "title": "Source Path",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          },
+          "view_count": {
+            "title": "View Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "short_id",
+          "source_path",
+          "title",
+          "view_count",
+          "created_at",
+          "url"
+        ],
+        "title": "PublishedPageResponse",
         "type": "object"
       },
       "ReadOnlySessionDetail": {
@@ -21488,7 +21637,7 @@
   },
   "info": {
     "title": "MaraClaw",
-    "version": "1.1.50"
+    "version": "1.1.55"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -27573,6 +27722,55 @@
           }
         ],
         "summary": "Import Skill To Agent",
+        "tags": [
+          "files"
+        ]
+      }
+    },
+    "/api/agents/{agent_id}/files/installed-skills": {
+      "get": {
+        "description": "The skills chat offers as mentions: one listing of ``skills/`` and an entry-point check per folder.",
+        "operationId": "get_2f6170692f6167656e74732f7b6167656e745f69647d2f66696c65732f696e7374616c6c65642d736b696c6c73",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstalledSkillInventory"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Installed Skills",
         "tags": [
           "files"
         ]
@@ -42618,6 +42816,33 @@
         ]
       }
     },
+    "/api/notifications/unread-counts": {
+      "get": {
+        "description": "Count the current user's active unread notifications for every category at once, as the scalar count does.",
+        "operationId": "get_2f6170692f6e6f74696669636174696f6e732f756e726561642d636f756e7473",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationUnreadCountsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Unread Counts",
+        "tags": [
+          "notifications"
+        ]
+      }
+    },
     "/api/notifications/unread-selected": {
       "post": {
         "description": "Mark every selected visible notification unread without changing archive state.",
@@ -44616,7 +44841,7 @@
     },
     "/api/pages/": {
       "post": {
-        "description": "Publish an HTML workspace file as a public /p/{short_id} page.",
+        "description": "Publish an HTML workspace file as a public /p/{short_id} page; the answer is the row this request created.",
         "operationId": "post_2f6170692f70616765732f",
         "requestBody": {
           "content": {
@@ -44712,6 +44937,84 @@
           }
         ],
         "summary": "List Pages",
+        "tags": [
+          "pages"
+        ]
+      }
+    },
+    "/api/pages/page": {
+      "get": {
+        "description": "One newest-first page of the agent's published pages; ``next_cursor`` continues only this agent's shelf.",
+        "operationId": "get_2f6170692f70616765732f70616765",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublishedPageCursorPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Pages Page",
         "tags": [
           "pages"
         ]
@@ -50257,6 +50560,7 @@
       "HumanRelationshipPageResponse",
       "IdentityBindRequest",
       "IdentityUnbindRequest",
+      "InstalledSkillInventory",
       "InterAgentMessage",
       "InvitationCodesPageResponse",
       "JsonObject-Output",
@@ -50293,6 +50597,7 @@
       "NotificationReadResponse",
       "NotificationResponse",
       "NotificationUnreadCountResponse",
+      "NotificationUnreadCountsResponse",
       "OAuthAuthorizeResponse",
       "OAuthCallbackRequest",
       "OAuthIntent",
@@ -50351,6 +50656,7 @@
       "PressureKind",
       "PressureResource",
       "ProgressUpdate",
+      "PublishedPageCursorPage",
       "ReadSelectedRequest",
       "RegisterInitRequest",
       "RegisterInitResponse",
@@ -50622,6 +50928,8 @@
       "IdentityBindRequest",
       "IdentityOut",
       "IdentityUnbindRequest",
+      "InstalledSkill",
+      "InstalledSkillInventory",
       "InterAgentMessage",
       "InvalidSubmissionRejectedEvent",
       "InvitationCodePayload",
@@ -50674,6 +50982,7 @@
       "NotificationReadResponse",
       "NotificationResponse",
       "NotificationUnreadCountResponse",
+      "NotificationUnreadCountsResponse",
       "OAuthAuthorizeResponse",
       "OAuthCallbackRequest",
       "OAuthIntent",
@@ -50747,6 +51056,8 @@
       "PressureKind",
       "PressureResource",
       "ProgressUpdate",
+      "PublishedPageCursorPage",
+      "PublishedPageResponse",
       "ReadOnlySessionDetail",
       "ReadOnlySessionErrorEvent",
       "ReadSelectedRequest",

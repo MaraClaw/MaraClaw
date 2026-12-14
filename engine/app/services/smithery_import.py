@@ -27,15 +27,22 @@ class MCPImportOutcome:
 
 
 async def _saved_config(agent_id: UUID, prefix: str) -> JsonObject:
+    """The first saved Smithery connection of this agent's assignments of the server, in tool-name order."""
     from app.services import resource_discovery as discovery
 
-    for tool in sorted(await discovery.tool_dao.list_mcp_by_name_prefixes([prefix]), key=lambda item: item.name):
-        expected_name = f"{prefix}_{tool.mcp_tool_name}" if tool.mcp_tool_name is not None else prefix
-        if tool.name != expected_name:
-            continue
-        assignment = await discovery.agent_tool_dao.get_assignment(agent_id, tool.id)
-        if assignment is not None and assignment.config:
-            config = assignment.config
+    tools = sorted(
+        (
+            tool
+            for tool in await discovery.tool_dao.list_mcp_by_name_prefixes([prefix])
+            if tool.name == (f"{prefix}_{tool.mcp_tool_name}" if tool.mcp_tool_name is not None else prefix)
+        ),
+        key=lambda item: item.name,
+    )
+    saved: dict[UUID, list[JsonObject]] = {}
+    for assignment in await discovery.agent_tool_dao.list_assignments(agent_id, [tool.id for tool in tools]):
+        saved.setdefault(assignment.tool_id, []).append(assignment.config)
+    for tool in tools:
+        for config in saved.get(tool.id, []):
             if json_as_str_or(config.get("smithery_namespace")) and json_as_str_or(
                 config.get("smithery_connection_id")
             ):

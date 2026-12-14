@@ -1,16 +1,22 @@
+import json
 import uuid
+from collections.abc import Callable
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from tests.rate_limit_fakes import NOW, FakeRedis, install_limiter_redis
+from tests.skill_http_fakes import GitHubTree, WireReply, WireRequest, WireServer, skill_pools, zip_bytes
 
 from app.api import skills as skills_api
 from app.core import rate_limit
 from app.core.security import get_current_user
 from app.main import app
 from app.records.skill import SkillRecord
+from app.services import skill_provider, skill_transport
 from app.services.clawhub_search_throttle import SEARCHES_PER_WINDOW, WINDOW_SECONDS
 
 
@@ -297,3 +303,114 @@ async def test_clawhub_search_fails_open_and_counts_it_under_its_scope_when_redi
     assert response.status_code == 200
     assert spy.params == [{"q": "research"}]
     assert fail_open_count() - before == 1
+
+
+CLAWHUB_SKILL = "---\nname: research\ndescription: Research\n---\n# Research\n"
+
+
+@pytest.fixture
+def catalog(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """An org admin on the catalog install and import routes, with tenant credentials; returns the save spy."""
+    user = SimpleNamespace(id=uuid.uuid4(), role="org_admin", tenant_id=uuid.uuid4(), is_active=True)
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: user)
+    monkeypatch.setattr(skills_api, "_get_clawhub_key", AsyncMock(return_value="clawhub-key"))
+    monkeypatch.setattr(skills_api, "_get_github_token", AsyncMock(return_value="gh-token"))
+    monkeypatch.setattr(skills_api, "_fresh_import_actor", AsyncMock(return_value=user))
+    monkeypatch.setattr(skills_api, "connection_ctx", nullcontext)
+    save = AsyncMock(return_value={"id": "skill-id", "name": "research", "folder_name": "research"})
+    monkeypatch.setattr(skills_api, "_save_skill_to_db", save)
+    return save
+
+
+def _clawhub(meta: bytes, archive: bytes) -> Callable[[WireRequest], WireReply]:
+    def reply(request: WireRequest) -> WireReply:
+        if request.path.endswith("/v1/download"):
+            return WireReply(200, archive, {"Content-Type": "application/zip"})
+        return WireReply(200, meta, {"Content-Type": "application/json"})
+
+    return reply
+
+
+async def _install(monkeypatch: pytest.MonkeyPatch, client, meta: bytes, archive: bytes):
+    async with WireServer(_clawhub(meta, archive)) as clawhub, skill_pools():
+        monkeypatch.setattr(skill_provider, "CLAWHUB_BASE", f"{clawhub.origin}/api")
+        monkeypatch.setattr(skill_provider, "CLAWHUB_MIRROR_BASE", f"{clawhub.origin}/mirror/api")
+        async with await client() as ac:
+            response = await ac.post("/api/skills/clawhub/install", json={"slug": "research"})
+    return response, clawhub
+
+
+async def test_catalog_install_spends_one_download_budget_on_metadata_and_archive(
+    monkeypatch: pytest.MonkeyPatch, client, catalog: AsyncMock
+) -> None:
+    # Given metadata and an archive that each fit the download budget, but not together.
+    summary = {"skill": {"displayName": "Research", "summary": "s" * 40_000}, "owner": {"handle": "acme"}}
+    meta = json.dumps(summary).encode()
+    archive = zip_bytes({"SKILL.md": CLAWHUB_SKILL, "../padding.bin": "p" * 40_000})
+    monkeypatch.setattr(skill_transport, "MAX_DOWNLOAD_BYTES", 64 * 1024)
+    assert max(len(meta), len(archive)) < 64 * 1024 < len(meta) + len(archive)
+
+    # When the catalog installs the skill.
+    response, clawhub = await _install(monkeypatch, client, meta, archive)
+
+    # Then the archive is refused with the size-limit status and nothing is saved.
+    assert response.status_code == 413
+    assert list(response.json()) == ["detail"]
+    assert [request.path for request in clawhub.requests] == ["/api/v1/skills/research", "/api/v1/download"]
+    catalog.assert_not_awaited()
+
+
+async def test_catalog_install_within_the_download_budget_saves_the_skill(
+    monkeypatch: pytest.MonkeyPatch, client, catalog: AsyncMock
+) -> None:
+    # Given the same package under the default budget.
+    summary = {"skill": {"displayName": "Research", "summary": "s" * 40_000}, "owner": {"handle": "acme"}}
+    archive = zip_bytes({"SKILL.md": CLAWHUB_SKILL, "../padding.bin": "p" * 40_000})
+
+    # When the catalog installs it.
+    response, clawhub = await _install(monkeypatch, client, json.dumps(summary).encode(), archive)
+
+    # Then it is saved with the archive's origin as provenance, over one pooled connection.
+    assert response.status_code == 200
+    assert response.json()["archive_source"] == clawhub.origin
+    assert clawhub.connections == 1
+    catalog.assert_awaited_once()
+
+
+async def test_catalog_install_refused_by_the_download_deadline_answers_the_timeout_status(
+    monkeypatch: pytest.MonkeyPatch, client, catalog: AsyncMock
+) -> None:
+    # Given a download deadline that has already passed.
+    monkeypatch.setattr(skill_transport, "DOWNLOAD_SECONDS", 0.0)
+    meta = json.dumps({"skill": {}, "owner": {"handle": "acme"}}).encode()
+
+    # When the catalog installs a skill.
+    response, _ = await _install(monkeypatch, client, meta, zip_bytes({"SKILL.md": CLAWHUB_SKILL}))
+
+    # Then it answers the timeout status and saves nothing.
+    assert response.status_code == 504
+    assert list(response.json()) == ["detail"]
+    catalog.assert_not_awaited()
+
+
+async def test_import_from_url_refused_by_the_download_budget_answers_the_size_limit_status(
+    monkeypatch: pytest.MonkeyPatch, client, catalog: AsyncMock
+) -> None:
+    # Given a GitHub skill that needs more requests than the budget allows.
+    monkeypatch.setattr(skill_transport, "MAX_DOWNLOAD_REQUESTS", 3)
+    tree = GitHubTree("", {"SKILL.md": CLAWHUB_SKILL, "scripts/a.md": "a", "scripts/b.md": "b"})
+    async with WireServer(tree.respond) as github, skill_pools():
+        tree.origin = github.origin
+        monkeypatch.setattr(skill_provider, "GITHUB_API", github.origin)
+
+        # When the catalog imports it.
+        async with await client() as ac:
+            response = await ac.post(
+                "/api/skills/import-from-url", json={"url": "https://github.com/acme/skills/tree/main/skills/reporting"}
+            )
+
+    # Then the fourth request is refused with the size-limit status and nothing is saved.
+    assert response.status_code == 413
+    assert list(response.json()) == ["detail"]
+    assert len(github.requests) == 3
+    catalog.assert_not_awaited()

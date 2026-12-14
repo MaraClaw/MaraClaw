@@ -1,5 +1,3 @@
-import io
-import zipfile
 from dataclasses import replace
 from types import SimpleNamespace
 from uuid import uuid4
@@ -8,6 +6,7 @@ import anyio
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
+from tests.skill_http_fakes import WireReply, WireRequest, WireServer, skill_pools, zip_bytes
 from tests.transaction_pool_fakes import CountingPool
 
 from app.api import skills
@@ -17,9 +16,12 @@ from app.db import session
 from app.records.identity import IdentityRecord
 from app.records.skill import SkillFileRecord, SkillRecord, SkillSource
 from app.records.user import UserRecord
-from app.services import skill_archive, skill_refresh
+from app.services import skill_archive, skill_provider, skill_refresh, skill_transport
 from app.services.skill_content import sanitized_skill_files, skill_fingerprint
 from app.services.skill_provider import SkillFilePayload
+from app.services.skill_transport import SkillDownloadBudget, SkillDownloadRefused
+
+REAL_ARCHIVE = skill_archive.fetch_clawhub_skill_archive
 
 
 @pytest.fixture
@@ -217,9 +219,8 @@ async def test_commit_cancellation_reads_persisted_identity(refresh, monkeypatch
 
 
 async def test_archive_forwards_version_and_records_redirect_destination(monkeypatch):
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr("SKILL.md", "instructions")
+    monkeypatch.setattr(skill_provider, "CLAWHUB_BASE", "https://provider.test")
+    archive = zip_bytes({"SKILL.md": "instructions"})
     observed = []
 
     async def respond(request):
@@ -228,15 +229,87 @@ async def test_archive_forwards_version_and_records_redirect_destination(monkeyp
             return httpx.Response(
                 302, headers={"location": "https://cdn.test/private-token/package?token=download-secret"}
             )
-        return httpx.Response(200, content=buffer.getvalue(), headers={"content-type": "application/zip"})
+        return httpx.Response(200, content=archive, headers={"content-type": "application/zip"})
 
-    client = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs))
-    files, origin = await skill_archive.fetch_clawhub_skill_archive(
-        "research", api_key="private-key", preferred_base="https://provider.test", version="1.2.3"
-    )
+    async with skill_pools(httpx.MockTransport(respond)):
+        files, origin = await skill_archive.fetch_clawhub_skill_archive(
+            "research",
+            api_key="private-key",
+            preferred_base="https://provider.test",
+            version="1.2.3",
+            budget=SkillDownloadBudget(),
+        )
     assert observed[0].url.params["version"] == "1.2.3"
     assert observed[0].url.params["slug"] == "research"
+    assert observed[0].headers["authorization"] == "Bearer private-key"
     assert "authorization" not in observed[1].headers
     assert origin == "https://cdn.test"
     assert files == [{"path": "SKILL.md", "content": "instructions"}]
+
+
+def _use_provider(monkeypatch, provider: WireServer) -> None:
+    monkeypatch.setattr(skill_provider, "CLAWHUB_BASE", f"{provider.origin}/api")
+    monkeypatch.setattr(skill_provider, "CLAWHUB_MIRROR_BASE", f"{provider.origin}/mirror/api")
+    monkeypatch.setattr(skill_archive, "fetch_clawhub_skill_archive", REAL_ARCHIVE)
+
+
+async def test_refresh_sends_the_provider_key_only_to_the_provider_and_nothing_to_its_cdn(refresh, monkeypatch):
+    # Given a provider that sets a cookie and redirects the archive to a CDN on another origin.
+    archive = zip_bytes({"SKILL.md": "new"})
+    checkouts: list[int] = []
+
+    def cdn_reply(_request: WireRequest) -> WireReply:
+        checkouts.append(refresh.pool.active)
+        return WireReply(200, archive, {"Content-Type": "application/zip"})
+
+    async with WireServer(cdn_reply) as cdn:
+
+        def provider_reply(_request: WireRequest) -> WireReply:
+            checkouts.append(refresh.pool.active)
+            location = f"{cdn.origin}/archive/research.zip?token=download-secret"
+            return WireReply(302, b"", {"Location": location, "Set-Cookie": "clawhub_session=secret; Path=/"})
+
+        async with WireServer(provider_reply) as provider, skill_pools():
+            _use_provider(monkeypatch, provider)
+
+            # When the tracked skill is refreshed with the tenant's ClawHub key.
+            result = await skill_refresh.refresh_skill(
+                refresh.original.id, request(refresh), refresh.actor, api_key="private-token"
+            )
+
+    # Then only the provider saw the key, the CDN got neither key nor cookie, and provenance is the CDN origin.
+    [asked] = provider.requests
+    [fetched] = cdn.requests
+    assert asked.headers.get("authorization") == "Bearer private-token"
+    assert "version=2.0" in asked.target
+    assert "authorization" not in fetched.headers
+    assert "cookie" not in fetched.headers
+    assert result.source_metadata.archive_source == cdn.origin
+    assert refresh.persisted.files[0].content == "new"
+    # And no database checkout was held while either request was on the wire.
+    assert checkouts == [0, 0]
+
+
+async def test_refresh_refused_by_the_download_budget_keeps_the_package(refresh, monkeypatch):
+    # Given an archive that the refresh's download budget cannot hold, though its package would be valid.
+    monkeypatch.setattr(skill_transport, "MAX_DOWNLOAD_BYTES", 4_096)
+    archive = zip_bytes({"SKILL.md": "new", "../padding.bin": "p" * 10_000})
+
+    def reply(_request: WireRequest) -> WireReply:
+        return WireReply(200, archive, {"Content-Type": "application/zip"})
+
+    async with WireServer(reply) as provider, skill_pools():
+        _use_provider(monkeypatch, provider)
+
+        # When the skill is refreshed.
+        with pytest.raises(HTTPException) as failure:
+            await skill_refresh.refresh_skill(refresh.original.id, request(refresh), refresh.actor, api_key="key")
+
+    # Then the size-limit status answers, the mirror is not tried, and no transaction touched the package.
+    assert isinstance(failure.value, SkillDownloadRefused)
+    assert failure.value.status_code == 413
+    assert len(provider.requests) == 1
+    assert refresh.persisted is refresh.original
+    assert refresh.pending is None
+    assert refresh.locks == []
+    assert refresh.pool.active == 0

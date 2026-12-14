@@ -40,9 +40,9 @@ export async function prepareHistoryNavigation(page: Page) {
     expect(Object.fromEntries(new URL(route.request().url()).searchParams)).toEqual({ limit: '50' })
     return route.fulfill({ json: { items: [], next_cursor: null, has_more: false, revision: null } })
   })
-  await page.route(`**/api/agents/${originalAgent.id}/files/?path=skills`, (route) => {
+  await page.route(`**/api/agents/${originalAgent.id}/files/installed-skills`, (route) => {
     expect(route.request().method()).toBe('GET')
     expect(route.request().headers().authorization).toBe(`Bearer ${originalToken}`)
-    return route.fulfill({ json: [] })
+    return route.fulfill({ json: { items: [] } })
   })
 }

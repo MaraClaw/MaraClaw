@@ -38,7 +38,7 @@ async function prepare(page: Page, detail: AdmissionDetail = pending, tenantId: 
       case '/api/tenants/transfer': await route.fulfill({ status: 202, json: { status: 'pending', request: pending } }); break
       case '/api/auth/switch-tenant': await route.fulfill({ json: { access_token: 'target-token' } }); break
       case '/api/onboarding/status': await route.fulfill({ json: completedOnboarding }); break
-      case '/api/notifications/unread-count': await route.fulfill({ json: { count: 1 } }); break
+      case '/api/notifications/unread-counts': await route.fulfill({ json: { all: 1, tool: 0, approval: 1, social: 0, broadcast: 0 } }); break
       default: await route.fulfill({ json: [] })
     }
   })
@@ -178,7 +178,7 @@ test('an admission notification opens its persisted result and marking read clea
   await page.route('**/api/notifications**', async (route) => {
     const path = new URL(route.request().url()).pathname
     if (path.endsWith('/read')) { read = true; await route.fulfill({ json: { ok: true } }); return }
-    if (path.endsWith('/unread-count')) { await route.fulfill({ json: { count: read ? 0 : 1 } }); return }
+    if (path.endsWith('/unread-counts')) { await route.fulfill({ json: { all: read ? 0 : 1, tool: 0, approval: read ? 0 : 1, social: 0, broadcast: 0 } }); return }
     await route.fulfill({ json: { items: [{ id: 'notice', title: 'Admission decided', body: null, link: `/app/admissions/${pending.id}`, type: 'company_admission_resolved', is_read: read, created_at: '2026-10-25T12:00:00Z', archived_at: null } satisfies NotificationRow], next_cursor: null } })
   })
   await page.goto('/app/notifications')

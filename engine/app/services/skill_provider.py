@@ -5,7 +5,6 @@ import re
 from collections.abc import Callable
 from typing import NotRequired, TypedDict
 
-import httpx
 from fastapi import HTTPException
 
 from app.core.json_types import (
@@ -17,6 +16,7 @@ from app.core.json_types import (
     mapping_from_row,
     yaml_load_object,
 )
+from app.services.skill_transport import CLAWHUB, GITHUB, ProviderCredential, SkillDownloadBudget
 
 CLAWHUB_BASE = os.getenv("CLAWHUB_BASE", "https://clawhub.ai/api").rstrip("/")
 CLAWHUB_MIRROR_BASE = os.getenv("CLAWHUB_MIRROR_BASE", "https://cn.clawhub-mirror.com/api").rstrip("/")
@@ -82,8 +82,9 @@ class GitHubDirectoryItem(TypedDict):
     size: NotRequired[int]
 
 
-def clawhub_headers_for_base(api_key: str, base_url: str) -> dict[str, str]:
-    return {} if "clawhub-mirror.com" in base_url else {"Authorization": f"Bearer {api_key}"} if api_key else {}
+def clawhub_credential(api_key: str) -> ProviderCredential | None:
+    """The tenant key, bound to the origin of ``CLAWHUB_BASE``: no other base, the mirror included, ever gets it."""
+    return ProviderCredential(CLAWHUB_BASE, f"Bearer {api_key}") if api_key else None
 
 
 def candidate_clawhub_bases(preferred: str | None = None) -> list[str]:
@@ -168,11 +169,19 @@ async def fetch_clawhub_json(
     api_key: str = "",
     preferred_base: str | None = None,
     params: dict[str, str] | None = None,
+    *,
+    budget: SkillDownloadBudget | None = None,
 ) -> tuple[ClawHubPayload, str]:
-    """Ask the primary, then the mirror, for one answer; the attempts together never outlast the deadline."""
+    """Ask the primary, then the mirror, for one answer; the attempts together never outlast the deadline.
+
+    The deadline nests inside the operation's download ``budget``, so whichever ends first stops the call. Without a
+    budget (a search) the call is an operation of its own.
+    """
     try:
         async with asyncio.timeout(CLAWHUB_DEADLINE_SECONDS):
-            return await _fetch_clawhub_json_from_bases(path_builder, api_key, preferred_base, params)
+            return await _fetch_clawhub_json_from_bases(
+                path_builder, api_key, preferred_base, params, budget or SkillDownloadBudget()
+            )
     except TimeoutError:
         raise HTTPException(504, "ClawHub did not answer in time. Please try again.") from None
 
@@ -182,14 +191,18 @@ async def _fetch_clawhub_json_from_bases(
     api_key: str,
     preferred_base: str | None,
     params: dict[str, str] | None,
+    budget: SkillDownloadBudget,
 ) -> tuple[ClawHubPayload, str]:
     last_error = ""
     for base_url in candidate_clawhub_bases(preferred_base):
         try:
-            async with httpx.AsyncClient(timeout=15) as client:
-                response = await client.get(
-                    path_builder(base_url), params=params, headers=clawhub_headers_for_base(api_key, base_url)
-                )
+            response = await CLAWHUB.get(
+                path_builder(base_url),
+                budget,
+                hop_timeout=15,
+                params=params,
+                credential=clawhub_credential(api_key),
+            )
             if response.status_code == 404:
                 last_error = f"ClawHub not found at {base_url}"
             elif response.status_code == 429:
@@ -215,10 +228,10 @@ async def _fetch_clawhub_json_from_bases(
 
 
 async def fetch_clawhub_skill_meta(
-    slug: str, api_key: str = "", preferred_base: str | None = None
+    slug: str, api_key: str = "", preferred_base: str | None = None, *, budget: SkillDownloadBudget
 ) -> tuple[ClawHubPayload, str]:
     return await fetch_clawhub_json(
-        lambda base_url: f"{base_url}/v1/skills/{slug}", api_key=api_key, preferred_base=preferred_base
+        lambda base_url: f"{base_url}/v1/skills/{slug}", api_key=api_key, preferred_base=preferred_base, budget=budget
     )
 
 
@@ -243,6 +256,10 @@ def parse_skill_md_frontmatter(content: str) -> SkillFrontmatter:
     return frontmatter
 
 
+def _skill_too_large() -> HTTPException:
+    return HTTPException(413, f"Skill exceeds size limit ({MAX_SKILL_SIZE // 1024}KB)")
+
+
 def parse_github_url(url: str) -> GitHubUrlParts | None:
     if match := re.match(r"https?://github\.com/([^/]+)/([^/]+)/tree/([^/]+)/(.*?)/?$", url):
         return {"owner": match.group(1), "repo": match.group(2), "branch": match.group(3), "path": match.group(4)}
@@ -252,19 +269,23 @@ def parse_github_url(url: str) -> GitHubUrlParts | None:
 
 
 async def fetch_github_directory(
-    owner: str, repo: str, path: str, branch: str = "main", token: str = ""
+    owner: str, repo: str, path: str, branch: str = "main", token: str = "", *, budget: SkillDownloadBudget
 ) -> list[SkillFilePayload]:
+    """Walk the directory depth first in listing order, one request at a time on the pooled GitHub connections.
+
+    Every listing and file counts against ``budget``; the package limit counts decoded file bytes, since a listing's
+    ``size`` may be absent. The token goes only to the GitHub API origin, not to a listing ``url`` elsewhere.
+    """
     files: list[SkillFilePayload] = []
     total_size = 0
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    credential = ProviderCredential(GITHUB_API, f"Bearer {token}") if token else None
 
     async def recurse(directory: str, relative_prefix: str, depth: int = 0) -> None:
         nonlocal total_size
         if depth > 3:
             return
         api_url = f"{GITHUB_API}/repos/{owner}/{repo}/contents/{directory}?ref={branch}"
-        async with httpx.AsyncClient(timeout=30, headers=headers) as client:
-            response = await client.get(api_url)
+        response = await GITHUB.get(api_url, budget, hop_timeout=30, credential=credential)
         if response.status_code == 404:
             raise HTTPException(404, f"GitHub path not found: {directory}")
         if response.status_code == 403:
@@ -312,11 +333,9 @@ async def fetch_github_directory(
             if item["type"] == "dir":
                 await recurse(item["path"], f"{relative_path}/", depth + 1)
             elif item["type"] == "file":
-                total_size += item.get("size", 0)
-                if total_size > MAX_SKILL_SIZE:
-                    raise HTTPException(413, f"Skill exceeds size limit ({MAX_SKILL_SIZE // 1024}KB)")
-                async with httpx.AsyncClient(timeout=30, headers=headers) as client:
-                    download = await client.get(item["url"])
+                if total_size + item.get("size", 0) > MAX_SKILL_SIZE:
+                    raise _skill_too_large()
+                download = await GITHUB.get(item["url"], budget, hop_timeout=30, credential=credential)
                 if download.status_code == 200:
                     raw_file_obj = json_value_from_response(download)
                     if not is_str_dict(raw_file_obj):
@@ -325,9 +344,11 @@ async def fetch_github_directory(
                     encoded = raw_file.get("content", "")
                     if not isinstance(encoded, str):
                         raise HTTPException(502, "GitHub API returned invalid payload")
-                    files.append(
-                        {"path": relative_path, "content": base64.b64decode(encoded).decode("utf-8", errors="replace")}
-                    )
+                    content = base64.b64decode(encoded)
+                    total_size += len(content)
+                    if total_size > MAX_SKILL_SIZE:
+                        raise _skill_too_large()
+                    files.append({"path": relative_path, "content": content.decode("utf-8", errors="replace")})
 
     try:
         await recurse(path, "")

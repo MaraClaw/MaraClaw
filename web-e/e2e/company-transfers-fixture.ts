@@ -93,7 +93,7 @@ export async function prepareTransfers(page: Page, options: {
         await route.fulfill({ json: state.transfer }); return
       case '/api/company-admissions/mine/page': await route.fulfill({ json: { items: state.destination ? [state.destination] : [], next_cursor: null } }); return
       case `/api/company-admissions/${admission.id}`: await route.fulfill({ json: state.destination }); return
-      case '/api/notifications/unread-count': await route.fulfill({ json: { unread_count: 0 } }); return
+      case '/api/notifications/unread-counts': await route.fulfill({ json: { all: 0, tool: 0, approval: 0, social: 0, broadcast: 0 } }); return
       case '/api/onboarding/status': await route.fulfill({ json: completedOnboarding }); return
       case '/api/agents/': await route.fulfill({ json: [] }); return
       case '/api/agents/page': await route.fulfill({ json: { items: [], next_cursor: null, has_more: false } }); return

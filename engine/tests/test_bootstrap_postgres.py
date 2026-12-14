@@ -307,6 +307,7 @@ async def test_fresh_init_and_rerun_preserve_current_schema(schema_db: DbConnect
         "ix_web_search_events_hash_occurred",
         "ix_tavily_api_keys_position",
         "ux_tavily_api_keys_label",
+        "ix_published_pages_agent_created",
     } <= {row["indexname"] for row in indexes}
     constraints = await schema_db.fetchall(
         "SELECT conname, pg_get_constraintdef(oid) AS definition FROM pg_constraint "

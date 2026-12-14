@@ -11,9 +11,10 @@ from app.services.skill_provider import (
     MAX_SKILL_SIZE,
     SkillFilePayload,
     candidate_clawhub_bases,
+    clawhub_credential,
     clawhub_download_url,
-    clawhub_headers_for_base,
 )
+from app.services.skill_transport import CLAWHUB, MAX_DOWNLOAD_REDIRECTS, SkillDownloadBudget
 
 
 def extract_clawhub_zip_files(data: bytes) -> list[SkillFilePayload]:
@@ -61,7 +62,13 @@ async def fetch_clawhub_skill_archive(
     preferred_base: str | None = None,
     version: str | None = None,
     tag: str | None = None,
+    *,
+    budget: SkillDownloadBudget,
 ) -> tuple[list[SkillFilePayload], str]:
+    """Download the archive within ``budget`` (its redirect hops and their bytes too), then apply the package rules.
+
+    Provenance is the origin of the URL that finally answered.
+    """
     params = {"slug": slug}
     if version not in (None, ""):
         params["version"] = version
@@ -70,10 +77,14 @@ async def fetch_clawhub_skill_archive(
     last_status = 502
     for base_url in candidate_clawhub_bases(preferred_base):
         try:
-            async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-                response = await client.get(
-                    clawhub_download_url(base_url), params=params, headers=clawhub_headers_for_base(api_key, base_url)
-                )
+            response = await CLAWHUB.get(
+                clawhub_download_url(base_url),
+                budget,
+                hop_timeout=30,
+                params=params,
+                credential=clawhub_credential(api_key),
+                redirects=MAX_DOWNLOAD_REDIRECTS,
+            )
         except httpx.HTTPError:
             continue
         if response.status_code == 429:

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { z } from 'zod'
 
-import { archiveNotification, archiveSelectedNotifications, listNotifications, markAllNotificationsRead, markSelectedNotificationsRead, markSelectedNotificationsUnread, NotificationKind, restoreNotification, restoreSelectedNotifications, unreadNotificationCount } from '../src/lib/notifications-api.ts'
+import { archiveNotification, archiveSelectedNotifications, listNotifications, markAllNotificationsRead, markSelectedNotificationsRead, markSelectedNotificationsUnread, NotificationKind, restoreNotification, restoreSelectedNotifications, unreadNotificationCounts } from '../src/lib/notifications-api.ts'
 import { ApiError } from '../src/lib/http.ts'
 import { assertForwardsCancellation } from './cancellation-fixture.ts'
 const page = (items: readonly unknown[], next_cursor: string | null = null) => ({ items, next_cursor })
@@ -119,23 +119,26 @@ test('notification list and count requests preserve the supplied abort signal', 
   const signals: (AbortSignal | null | undefined)[] = []
   t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
     signals.push(init?.signal)
-    return Response.json(String(input).includes('/unread-count') ? { unread_count: 1 } : page([]))
+    return Response.json(String(input).includes('/unread-counts') ? { all: 1, tool: 0, approval: 0, social: 1, broadcast: 1 } : page([]))
   })
   // When
   await listNotifications({ signal: controller.signal })
-  await unreadNotificationCount('all', controller.signal)
+  await unreadNotificationCounts(controller.signal)
   // Then
   assertForwardsCancellation(signals, controller)
 })
 
-test('notification counts accept legacy count and prefer canonical unread_count', async (t) => {
+test('the unread snapshot is one request carrying every category count and rejects a scalar or partial body', async (t) => {
   // Given
-  let calls = 0
-  t.mock.method(globalThis, 'fetch', async () => Response.json(calls++ === 0 ? { count: 3 } : { count: 7, unread_count: 2 }))
-  // When
-  const counts = [await unreadNotificationCount('tool'), await unreadNotificationCount('all')]
-  // Then
-  assert.deepEqual(counts, [3, 2])
+  const counts = { all: 9, tool: 1, approval: 2, social: 4, broadcast: 3 }
+  const bodies: unknown[] = [{ ...counts, archived: 5 }, { unread_count: 9 }, { ...counts, social: undefined }]
+  const urls: string[] = []
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request) => { urls.push(String(input)); return Response.json(bodies.shift()) })
+  // When / Then
+  assert.deepEqual(await unreadNotificationCounts(), counts)
+  await assert.rejects(unreadNotificationCounts(), z.ZodError)
+  await assert.rejects(unreadNotificationCounts(), z.ZodError)
+  assert.deepEqual(urls.map((url) => String(new URL(url, 'http://fixture.test'))), Array.from({ length: 3 }, () => 'http://fixture.test/api/notifications/unread-counts'))
 })
 
 test('bulk notification read carries the selected category in the POST request', async (t) => {

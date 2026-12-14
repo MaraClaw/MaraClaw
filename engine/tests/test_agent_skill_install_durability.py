@@ -2,17 +2,24 @@ from __future__ import annotations
 
 import shutil
 import uuid
+from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from tests.skill_http_fakes import GitHubTree, WireReply, WireRequest, WireServer, json_reply, skill_pools, zip_bytes
 from tests.test_redis_cache import FakeRedis
 
-from app.api import skills
+from app.api import files as files_api, skills
 from app.core import redis_cache
-from app.services import agent_context, agent_context_cache, agent_manager, agent_tools
+from app.services import agent_context, agent_context_cache, agent_manager, agent_tools, skill_provider, skill_transport
 from app.services.agent_tool_exec import clawhub
-from app.services.skill_provider import SkillFilePayload
+from app.services.skill_archive import fetch_clawhub_skill_archive
+from app.services.skill_provider import SkillFilePayload, fetch_clawhub_skill_meta, fetch_github_directory
+from app.services.skill_transport import SkillDownloadRefused
 from app.services.storage_runtime import facade
 from app.services.storage_runtime.local import LocalStorageBackend
 
@@ -228,3 +235,98 @@ async def test_success_invalidates_cached_skills_index(
     assert current != observed
     await agent_context_cache.set_cached_text(agent_id, "skills", "stale-index", observed_ver=observed)
     assert await agent_context_cache.read_cached_text(agent_id, "skills") == (None, current)
+
+
+def _clawhub(archive: bytes) -> Callable[[WireRequest], WireReply]:
+    def reply(request: WireRequest) -> WireReply:
+        if request.path.endswith("/v1/download"):
+            return WireReply(200, archive, {"Content-Type": "application/zip"})
+        return json_reply({"skill": {"displayName": "Reporting"}, "owner": {"handle": "acme"}})
+
+    return reply
+
+
+def _real_downloads(monkeypatch: pytest.MonkeyPatch, provider: WireServer) -> None:
+    monkeypatch.setattr(skills, "_fetch_clawhub_skill_meta", fetch_clawhub_skill_meta)
+    monkeypatch.setattr(skills, "_fetch_clawhub_skill_archive", fetch_clawhub_skill_archive)
+    monkeypatch.setattr(skills, "_fetch_github_directory", fetch_github_directory)
+    monkeypatch.setattr(skills, "_get_github_token", AsyncMock(return_value="gh-token"))
+    monkeypatch.setattr(skill_provider, "CLAWHUB_BASE", f"{provider.origin}/api")
+    monkeypatch.setattr(skill_provider, "CLAWHUB_MIRROR_BASE", f"{provider.origin}/mirror/api")
+    monkeypatch.setattr(skill_provider, "GITHUB_API", provider.origin)
+
+
+async def test_download_budget_refusal_never_replaces_working_skill(
+    monkeypatch: pytest.MonkeyPatch, storage: LocalStorageBackend, tmp_path: Path
+) -> None:
+    # Given a working skill and a replacement archive larger than the install's download budget.
+    monkeypatch.setattr(skill_transport, "MAX_DOWNLOAD_BYTES", 4_096)
+    agent_id = uuid.uuid4()
+    ws = tmp_path / "live" / str(agent_id)
+    await _seed(storage, agent_id, ws)
+    before = _tree(ws / "skills" / "reporting")
+    archive = zip_bytes({**{file["path"]: file["content"] for file in FILES}, "../padding.bin": "p" * 10_000})
+
+    async with WireServer(_clawhub(archive)) as provider, skill_pools():
+        _real_downloads(monkeypatch, provider)
+
+        # When the agent tool installs it.
+        result = await clawhub._install_skill(agent_id, ws, {"source": "reporting"})
+
+    # Then the tool reports its install error with the size-limit status and neither copy changes.
+    assert result.startswith("❌ Install failed: 413:")
+    assert _tree(ws / "skills" / "reporting") == before
+    assert _tree(Path(storage.root) / str(agent_id) / "skills" / "reporting") == before
+
+
+@pytest.mark.parametrize(
+    ("route", "limit", "value", "status"),
+    [
+        ("import-from-url", "MAX_DOWNLOAD_REQUESTS", 3, 413),
+        ("import-from-clawhub", "DOWNLOAD_SECONDS", 0.0, 504),
+    ],
+)
+async def test_refused_workspace_import_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    storage: LocalStorageBackend,
+    route: str,
+    limit: str,
+    value: float,
+    status: int,
+) -> None:
+    # Given a working skill and a workspace import whose download does not fit its budget.
+    monkeypatch.setattr(skill_transport, limit, value)
+    agent_id = uuid.uuid4()
+    await _seed(storage, agent_id, storage.root.parent / "live" / str(agent_id))
+    durable = Path(storage.root) / str(agent_id) / "skills" / "reporting"
+    before = _tree(durable)
+    agent = SimpleNamespace(id=agent_id, tenant_id=None)
+    user: Any = SimpleNamespace(id=uuid.uuid4(), tenant_id=None, role="member")
+    authority = AsyncMock()
+    monkeypatch.setattr(files_api, "check_agent_access", AsyncMock(return_value=(agent, "manage")))
+    monkeypatch.setattr(files_api, "_fresh_agent_authority", authority)
+    monkeypatch.setattr(files_api, "connection_ctx", nullcontext)
+    tree = GitHubTree("", {file["path"]: file["content"] for file in FILES})
+    clawhub_reply = _clawhub(zip_bytes({file["path"]: file["content"] for file in FILES}))
+
+    def reply(request: WireRequest) -> WireReply:
+        return tree.respond(request) if request.path.startswith("/repos/") else clawhub_reply(request)
+
+    async with WireServer(reply) as provider, skill_pools():
+        tree.origin = provider.origin
+        _real_downloads(monkeypatch, provider)
+
+        # When the workspace route imports it.
+        async def run_import() -> None:
+            if route == "import-from-url":
+                url = "https://github.com/acme/skills/tree/main/skills/reporting"
+                await files_api.agent_import_from_url(agent_id, files_api.UrlImportBody(url=url), user)
+            else:
+                await files_api.agent_import_from_clawhub(agent_id, files_api.ClawhubImportBody(slug="reporting"), user)
+
+        with pytest.raises(SkillDownloadRefused) as raised:
+            await run_import()
+    # Then the route answers its size-limit or timeout status, and nothing was authorized for writing or written.
+    assert raised.value.status_code == status
+    authority.assert_not_awaited()
+    assert _tree(durable) == before

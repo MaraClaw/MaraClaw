@@ -62,7 +62,7 @@ test('Inbox categories survive reload and browser history without becoming wire 
   await page.route('**/api/notifications**', (route) => {
     const url = new URL(route.request().url())
     categories.push(url.searchParams.get('category') ?? 'all')
-    return route.fulfill({ json: url.pathname.endsWith('/unread-count') ? { count: 0 } : { items: [], next_cursor: null } })
+    return route.fulfill({ json: url.pathname.endsWith('/unread-counts') ? { all: 0, tool: 0, approval: 0, social: 0, broadcast: 0 } : { items: [], next_cursor: null } })
   })
   await page.goto('/app/notifications')
   // When

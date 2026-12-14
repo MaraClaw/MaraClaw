@@ -1,4 +1,4 @@
-import { queryOptions } from '@tanstack/react-query'
+import { hashKey, queryOptions } from '@tanstack/react-query'
 
 import { groupDepartmentAssignments, listDepartmentAssignments } from '../lib/departments-api.ts'
 
@@ -14,4 +14,33 @@ export function departmentAssignmentsOptions(tenantId: string, userIds: readonly
     select: groupDepartmentAssignments,
     enabled: sortedIds.length > 0,
   })
+}
+
+/**
+ * Roster pages (user ids per page) holding at least one of the rendered row indexes, plus the pages `kept` (their
+ * assignments failed to load), in roster order.
+ */
+export function observedAssignmentPages(
+  pages: readonly (readonly string[])[],
+  rows: readonly number[],
+  kept: (userIds: readonly string[]) => boolean = () => false,
+) {
+  const observed: (readonly string[])[] = []
+  let start = 0
+  for (const userIds of pages) {
+    const end = start + userIds.length
+    if (rows.some((row) => row >= start && row < end) || kept(userIds)) observed.push(userIds)
+    start = end
+  }
+  return observed
+}
+
+/** The hashed assignment query key of a roster page (its sorted ids), as the query cache hashes it. */
+export const assignmentsPageHash = (tenantId: string, userIds: readonly string[]) =>
+  hashKey(departmentAssignmentsOptions(tenantId, userIds).queryKey)
+
+/** Look up the result requested for a page by that page's own sorted ids; `results` pairs with `pages` by position. */
+export function assignmentsByPage<Result>(tenantId: string, pages: readonly (readonly string[])[], results: readonly Result[]) {
+  const byPage = new Map(pages.map((userIds, index) => [assignmentsPageHash(tenantId, userIds), results[index]]))
+  return (userIds: readonly string[]) => byPage.get(assignmentsPageHash(tenantId, userIds))
 }

@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Search } from 'lucide-react'
-import { useCallback, useEffect, useId, useMemo } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useLocation, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 
 import { CompanyPicker, useCompanyPicker } from '@/components/companies/company-picker'
@@ -25,7 +25,8 @@ import {
 } from '@/lib/users-api'
 import { UsersCapacity } from '@/pages/users-capacity'
 import { TenantUsers } from '@/pages/users-departments'
-import { resetUsersPagination, useUsersPagination } from '@/pages/users-pagination'
+import { readUsersAnchor, resetUsersPagination, useUsersPagination, usersAnchorKey, usersAnchorStep, type UsersAnchor } from '@/pages/users-pagination'
+import { anchorDelta } from '@/pages/users-roster-window'
 import { useUsersRosterExport } from '@/pages/users-roster-export'
 
 export function UsersPage() {
@@ -35,6 +36,10 @@ export function UsersPage() {
   const platformAdmin = isPlatformAdminUser(user)
   const genesis = isGenesisAdmin(user)
   const [params, setParams] = useSearchParams()
+  const location = useLocation()
+  const root = useRef<HTMLDivElement>(null)
+  // The row this history entry was left from (user detail), read once; it never applies to another entry.
+  const [anchor, setAnchor] = useState(() => readUsersAnchor(sessionStorage.getItem(usersAnchorKey), location.key))
   const search = params.get('q') ?? ''
   const companyId = params.get('company') ?? ''
   const filterId = useId()
@@ -72,13 +77,7 @@ export function UsersPage() {
     if (companies.defaultCompanyId) updateListState({ company: companies.defaultCompanyId })
   }, [companies.defaultCompanyId, updateListState])
 
-  useEffect(() => {
-    const stored = sessionStorage.getItem('web-a:users-scroll')
-    if (stored) {
-      window.scrollTo(0, Number(stored))
-      sessionStorage.removeItem('web-a:users-scroll')
-    }
-  }, [])
+  useEffect(() => { sessionStorage.removeItem(usersAnchorKey) }, [])
 
   const users = useUsersPagination({ tenantId, search, generation: owner.generation })
 
@@ -94,6 +93,39 @@ export function UsersPage() {
   )
 
   const visibleCompany = users.data?.pages.flatMap((page) => page.items) ?? []
+
+  // Restore: page forward (at most the recorded page count) until the anchor row loads, then place it; else go to the top.
+  // A failed page waits for Retry users; picking another company or search (a new history entry) retires the restore.
+  const anchorStep = anchor ? usersAnchorStep(anchor, {
+    visit: location.key, tenantId, search, pages: users.data?.pages, hasNextPage: users.hasNextPage,
+    isFetching: users.isFetching, isFetchNextPageError: users.isFetchNextPageError,
+  }, platformAdmin && platformAdmins.isPending ? null : platformRows.map((row) => row.id)) : null
+  const platformAnchor = anchorStep === 'place' && anchor && platformRows.some((row) => row.id === anchor.userId) ? anchor : null
+  const loadedPages = users.data?.pages.length ?? 0
+  const { fetchNextPage } = users
+
+  useEffect(() => {
+    if (anchorStep === 'next') void fetchNextPage({ cancelRefetch: false })
+    if (anchorStep === 'retire') setAnchor(null)
+    if (anchorStep !== 'top') return
+    const scroller = root.current?.closest('main')
+    if (scroller) scroller.scrollTop = 0
+    setAnchor(null)
+  }, [anchorStep, loadedPages, fetchNextPage])
+
+  useLayoutEffect(() => {
+    if (!platformAnchor) return
+    const card = root.current?.querySelector(`[data-user-anchor="${CSS.escape(platformAnchor.userId)}"]`)
+    const scroller = root.current?.closest('main')
+    if (!card || !scroller) return
+    scroller.scrollTop += anchorDelta(card, platformAnchor.offset, scroller)
+    setAnchor(null)
+  })
+
+  function rememberAnchor(userId: string, offset: number) {
+    const record: UsersAnchor = { tenantId, search, visit: location.key, userId, offset, pages: Math.max(1, loadedPages) }
+    sessionStorage.setItem(usersAnchorKey, JSON.stringify(record))
+  }
   const visiblePlatform = useMemo(() => filterUsers(platformRows, search), [platformRows, search])
 
   function canToggle(row: AdminUser): boolean {
@@ -133,7 +165,7 @@ export function UsersPage() {
   })
 
   return (
-    <div className="mx-auto flex w-full max-w-5xl flex-col gap-6">
+    <div ref={root} className="mx-auto flex w-full max-w-5xl flex-col gap-6">
       <div>
         <h1 className="font-display text-2xl font-semibold tracking-tight">{t('Users')}</h1>
         <p className="mt-2 text-muted-foreground">
@@ -214,6 +246,7 @@ export function UsersPage() {
                 canToggle={canToggle(row)}
                 pending={toggle.isPending}
                 onToggle={() => toggle.mutate({ row, isActive: !row.is_active })}
+                onOpen={(offset) => rememberAnchor(row.id, offset)}
               />
             ))}
           </div>
@@ -222,7 +255,8 @@ export function UsersPage() {
 
       {tenantId ? <UsersCapacity key={tenantId} tenantId={tenantId} /> : null}
 
-      <div className="flex flex-col gap-4">
+      {/* The windowed roster compensates its own row size changes, so browser scroll anchoring must not add a second shift. */}
+      <div className="flex flex-col gap-4 [overflow-anchor:none]">
         {platformAdmin ? (
           <div>
             <h2 className="font-display text-lg font-semibold tracking-tight">{t('Company users')}</h2>
@@ -249,6 +283,9 @@ export function UsersPage() {
             canToggle={canToggle}
             pending={toggle.isPending}
             onToggle={(row) => toggle.mutate({ row, isActive: !row.is_active })}
+            onOpen={(row, offset) => rememberAnchor(row.id, offset)}
+            anchor={anchorStep === 'place' && !platformAnchor ? anchor : null}
+            onAnchored={() => setAnchor(null)}
           />
         ) : null}
         {users.hasNextPage ? (

@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 from typing import ClassVar, Final, final, override
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from app.core.json_types import JsonObject, int_from_row, str_from_row, uuid_list_from_rows
 from app.dao.base import BaseDAO
 from app.dao.tool_assignment_metadata import ToolAssignmentMetadata
+from app.db.types import as_jsonb
 from app.records.tool import AgentToolRecord, ToolRecord
 
 _TOOL_COLUMNS = (
@@ -71,12 +72,25 @@ _MANAGED_MCP_ROW: Final = (
 )
 
 
+# ``agent_tools.config`` is JSON, not JSONB; a non-object configuration merges as an empty one, as records read it.
+_MERGE_ASSIGNMENT: Final = (
+    "config = (CASE WHEN json_typeof(agent_tools.config) = 'object' THEN agent_tools.config::jsonb "
+    "ELSE '{}'::jsonb END) || %(config)s"
+)
+_REPLACE_ASSIGNMENT: Final = "enabled = TRUE, config = %(config)s"
+
+
 def _catalog_params(catalog: ManagedMCPCatalog) -> dict[str, object]:
     return {
         "catalog_server": catalog.server_name,
         "catalog_url": catalog.server_url,
         "catalog_prefix": catalog.name_prefix,
     }
+
+
+def _json_scalar(value: object) -> object:
+    """A column value as ``jsonb_populate_recordset`` reads it back into the column's own type."""
+    return str(value) if isinstance(value, UUID) else value
 
 
 @cache
@@ -121,6 +135,56 @@ class ToolDAO(BaseDAO[ToolRecord]):
                 {"names": list(names)},
             )
             return [ToolRecord.from_row(row) for row in rows]
+
+    async def create_many(self, rows: Sequence[Mapping[str, object]]) -> Sequence[ToolRecord]:
+        """Insert ``rows`` in one statement, with the defaults and ids ``create`` fills; returns them in input order.
+
+        A taken name fails the whole statement with the unique violation ``create`` raises for one row.
+        """
+        if not rows:
+            return list[ToolRecord]()
+        defaults = {column: value for column, value in self._record_defaults().items() if value is not None}
+        ids = [uuid4() for _ in rows]
+        prepared = [{**defaults, **row, "id": tool_id} for tool_id, row in zip(ids, rows, strict=True)]
+        columns = list(dict.fromkeys(column for row in prepared for column in row if column in self.columns))
+        column_sql = ", ".join(columns)
+        payload = [{column: _json_scalar(row.get(column)) for column in columns} for row in prepared]
+        async with self.session() as db:
+            created = await db.fetchall(
+                f"INSERT INTO tools ({column_sql}) SELECT {column_sql} "
+                f"FROM jsonb_populate_recordset(NULL::tools, %(rows)s) RETURNING {self._select_list()}",
+                {"rows": as_jsonb(payload)},
+            )
+        by_id = {record.id: record for record in map(ToolRecord.from_row, created)}
+        return [by_id[tool_id] for tool_id in ids]
+
+    async def refresh_mcp_server_url(self, tool_ids: Sequence[UUID], mcp_server_url: str, *, disable: bool) -> None:
+        """Point every tool of ``tool_ids`` at ``mcp_server_url`` in one statement; ``disable`` also turns them off."""
+        if not tool_ids:
+            return
+        async with self.session() as db:
+            await db.execute(
+                "UPDATE tools SET mcp_server_url = %(url)s, "
+                "enabled = CASE WHEN %(disable)s THEN FALSE ELSE enabled END, updated_at = NOW() "
+                "WHERE id = ANY(%(ids)s::uuid[])",
+                {"url": mcp_server_url, "disable": disable, "ids": list(tool_ids)},
+            )
+
+    async def refresh_definitions(self, definitions: Sequence[tuple[UUID, str, Mapping[str, object]]]) -> None:
+        """Set each ``(id, description, parameters_schema)`` on its tool, all in one statement."""
+        if not definitions:
+            return
+        payload = [
+            {"id": str(tool_id), "description": description, "parameters_schema": dict(schema)}
+            for tool_id, description, schema in definitions
+        ]
+        async with self.session() as db:
+            await db.execute(
+                "UPDATE tools SET description = listed.description, parameters_schema = listed.parameters_schema, "
+                "updated_at = NOW() FROM jsonb_populate_recordset(NULL::tools, %(rows)s) AS listed "
+                "WHERE tools.id = listed.id",
+                {"rows": as_jsonb(payload)},
+            )
 
     async def lock_builtin_seed(self, names: Sequence[str]) -> Sequence[ToolRecord]:
         """Take the builtin seed lock for this transaction, then read ``names`` again with their rows locked."""
@@ -356,12 +420,6 @@ class ToolDAO(BaseDAO[ToolRecord]):
             )
             return [ToolRecord.from_row(row) for row in rows]
 
-    async def update_mcp_server_url(self, tool_id: UUID, mcp_server_url: str) -> ToolRecord | None:
-        tool = await self.get(tool_id)
-        if tool is None:
-            return None
-        return await self.update(db_obj=tool, obj_in={"mcp_server_url": mcp_server_url})
-
 
 @final
 class AgentToolDAO(BaseDAO[AgentToolRecord]):
@@ -421,6 +479,112 @@ class AgentToolDAO(BaseDAO[AgentToolRecord]):
                 {"agent_id": agent_id},
             )
             return [AgentToolRecord.from_row(row) for row in rows]
+
+    async def list_assignments(self, agent_id: UUID, tool_ids: Sequence[UUID]) -> Sequence[AgentToolRecord]:
+        """Every row of ``agent_id``'s assignment of each tool, legacy duplicates included, oldest first per tool."""
+        if not tool_ids:
+            return list[AgentToolRecord]()
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT {self._select_list()} FROM agent_tools "
+                "WHERE agent_id = %(agent_id)s AND tool_id = ANY(%(tool_ids)s::uuid[]) "
+                "ORDER BY tool_id, created_at, id",
+                {"agent_id": agent_id, "tool_ids": list(tool_ids)},
+            )
+            return [AgentToolRecord.from_row(row) for row in rows]
+
+    async def lock_inventory(self, agent_id: UUID) -> None:
+        """Queue behind any other writer of this agent's MCP inventory until the caller's transaction ends.
+
+        ``(agent_id, tool_id)`` has no unique key, so writers that read before they insert serialize here instead of on
+        ``ON CONFLICT``. Take it first in the transaction, before reading what to write.
+        """
+        async with self.session() as db:
+            await db.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%(key)s, 0))",
+                {"key": f"maraclaw:mcp-inventory:{agent_id}"},
+            )
+
+    async def merge_assignments(
+        self,
+        agent_id: UUID,
+        tool_ids: Sequence[UUID],
+        *,
+        config: JsonObject,
+        source: str,
+        installed_by_agent_id: UUID | None,
+    ) -> None:
+        """Merge ``config`` shallowly into every row of each pair, which keeps its enabled state, in one statement.
+
+        A pair without a row gets an enabled one; rows are never deduplicated.
+        """
+        _ = await self._write_assignments(
+            _MERGE_ASSIGNMENT, agent_id, tool_ids, config=config, source=source, installed_by=installed_by_agent_id
+        )
+
+    async def replace_assignments(
+        self,
+        agent_id: UUID,
+        tool_ids: Sequence[UUID],
+        *,
+        config: JsonObject,
+        source: str,
+        installed_by_agent_id: UUID | None,
+    ) -> int:
+        """Enable every row of each pair with ``config`` as its whole configuration; a pair without a row gets one.
+
+        One statement; rows are never deduplicated. Returns how many pairs got a new row.
+        """
+        return await self._write_assignments(
+            _REPLACE_ASSIGNMENT, agent_id, tool_ids, config=config, source=source, installed_by=installed_by_agent_id
+        )
+
+    async def _write_assignments(
+        self,
+        set_sql: str,
+        agent_id: UUID,
+        tool_ids: Sequence[UUID],
+        *,
+        config: JsonObject,
+        source: str,
+        installed_by: UUID | None,
+    ) -> int:
+        if not tool_ids:
+            return 0
+        async with self.session() as db:
+            value = await db.fetchval(
+                "WITH written AS ("
+                f"  UPDATE agent_tools SET {set_sql} "
+                "  WHERE agent_id = %(agent_id)s AND tool_id = ANY(%(tool_ids)s::uuid[]) RETURNING tool_id"
+                "), created AS ("
+                "  INSERT INTO agent_tools (id, agent_id, tool_id, enabled, config, source, installed_by_agent_id) "
+                "  SELECT gen_random_uuid(), %(agent_id)s::uuid, wanted.id, TRUE, %(config)s, %(source)s, "
+                "  %(installed_by)s::uuid FROM unnest(%(tool_ids)s::uuid[]) AS wanted(id) "
+                "  WHERE NOT EXISTS (SELECT 1 FROM written WHERE written.tool_id = wanted.id) "
+                "  RETURNING 1"
+                ") SELECT COUNT(*) FROM created",
+                {
+                    "agent_id": agent_id,
+                    "tool_ids": list(tool_ids),
+                    "config": as_jsonb(config),
+                    "source": source,
+                    "installed_by": installed_by,
+                },
+            )
+            return int_from_row(value)
+
+    async def unassign_mcp_placeholder(self, agent_id: UUID, tool_name: str) -> None:
+        """Delete every row of ``agent_id``'s assignment of the generic MCP server placeholder named ``tool_name``.
+
+        Only a placeholder (no remote tool name) matches, so another server's tool of that name keeps its assignment;
+        other agents' rows stay.
+        """
+        async with self.session() as db:
+            await db.execute(
+                "DELETE FROM agent_tools WHERE agent_id = %(agent_id)s AND tool_id IN "
+                "(SELECT id FROM tools WHERE name = %(name)s AND type = 'mcp' AND mcp_tool_name IS NULL)",
+                {"agent_id": agent_id, "name": tool_name},
+            )
 
     async def list_distinct_tool_ids(self) -> Sequence[UUID]:
         async with self.session() as db:

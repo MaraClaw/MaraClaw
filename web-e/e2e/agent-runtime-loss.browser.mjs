@@ -28,7 +28,7 @@ const responseBody = (path) => {
     '/api/auth/my-tenants': [{ tenant_id: company.id, tenant_name: company.name, tenant_slug: company.slug, logo_url: null }],
     '/api/tenants/me': company, '/api/company-admissions/mine/page': { items: [], next_cursor: null },
     '/api/onboarding/status': { exists: true, status: 'completed', current_step: 'completed', entry_mode: null, personal_assistant_agent_id: null, completed_at: '2030-01-01T00:00:00Z' },
-    '/api/notifications/unread-count': { unread_count: 0 },
+    '/api/notifications/unread-counts': { all: 0, tool: 0, approval: 0, social: 0, broadcast: 0 },
     '/api/agents/page': { items: [agent], next_cursor: null, has_more: false }, '/api/agents/': [agent],
     '/api/agent-deletion-requests': { items: [], next_cursor: null },
     [`/api/agents/${agent.id}`]: agent,

@@ -154,10 +154,7 @@ export async function prepareChat(page: Page, initial: readonly ChatMessage[] = 
         gate?.finished.resolve()
       }
     }
-    if (path.endsWith('/files/') && route.request().method() === 'GET') {
-      expect(new URL(route.request().url()).searchParams.get('path')).toBe('skills')
-      return route.fulfill({ status: 404, json: { detail: 'No installed skills directory' } })
-    }
+    if (path.endsWith('/files/installed-skills') && route.request().method() === 'GET') return route.fulfill({ json: { items: [] } })
     return route.fallback()
   })
   await page.routeWebSocket('**/ws/chat/**', (route) => {

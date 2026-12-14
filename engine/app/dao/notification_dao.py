@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import ClassVar, Literal, assert_never, final
 from uuid import UUID
@@ -26,6 +26,12 @@ _NOTIFICATION_COLUMNS = (
     "is_read",
     "archived_at",
     "created_at",
+)
+_ACTIVE_UNREAD_CLAUSES: tuple[str, ...] = (
+    "user_id = %(user_id)s",
+    "is_read IS FALSE",
+    "archived_at IS NULL",
+    VISIBLE_NOTIFICATION_SQL,
 )
 
 
@@ -123,7 +129,7 @@ class NotificationDAO(BaseDAO[NotificationRecord]):
         types: Sequence[NotificationKind] | None = None,
     ) -> int:
         params: dict[str, object] = {"user_id": user_id}
-        clauses = ["user_id = %(user_id)s", "is_read IS FALSE", "archived_at IS NULL", VISIBLE_NOTIFICATION_SQL]
+        clauses = list(_ACTIVE_UNREAD_CLAUSES)
         if types is not None:
             clauses.append("type = ANY(%(types)s)")
             params["types"] = [kind.value for kind in types]
@@ -134,6 +140,28 @@ class NotificationDAO(BaseDAO[NotificationRecord]):
                 params,
             )
             return int_from_row(value)
+
+    async def count_unread_snapshot_for_user(
+        self, user_id: UUID, filters: Mapping[str, Sequence[NotificationKind] | None]
+    ) -> dict[str, int]:
+        """Count the rows ``count_unread_for_user`` counts once per filter, all in one statement.
+
+        A filter of ``None`` counts every type. Filters may overlap, so each count is its own aggregate and none is
+        derived from the others.
+        """
+        params: dict[str, object] = {"user_id": user_id}
+        columns: list[str] = []
+        for index, types in enumerate(filters.values()):
+            if types is None:
+                columns.append(f"COUNT(*) AS count_{index}")
+            else:
+                params[f"types_{index}"] = [kind.value for kind in types]
+                columns.append(f"COUNT(*) FILTER (WHERE type = ANY(%(types_{index})s)) AS count_{index}")
+        where = " AND ".join(_ACTIVE_UNREAD_CLAUSES)
+        async with self.session() as db:
+            row = await db.fetchone(f"SELECT {', '.join(columns)} FROM notifications WHERE {where}", params)
+        counts = row or {}
+        return {name: int_from_row(counts.get(f"count_{index}")) for index, name in enumerate(filters)}
 
     async def mark_read(self, ids: Sequence[UUID]) -> None:
         if not ids:
@@ -195,7 +223,7 @@ class NotificationDAO(BaseDAO[NotificationRecord]):
 
     async def mark_all_read_for_user(self, user_id: UUID, *, types: Sequence[NotificationKind] | None = None) -> None:
         params: dict[str, object] = {"user_id": user_id}
-        clauses = ["user_id = %(user_id)s", "is_read IS FALSE", "archived_at IS NULL", VISIBLE_NOTIFICATION_SQL]
+        clauses = list(_ACTIVE_UNREAD_CLAUSES)
         if types is not None:
             clauses.append("type = ANY(%(types)s)")
             params["types"] = [kind.value for kind in types]

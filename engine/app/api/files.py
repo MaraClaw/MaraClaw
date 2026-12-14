@@ -53,7 +53,7 @@ from app.schemas.content_response_files import (
     NamedAgentSkillImportAcknowledgement,
     SpreadsheetFilePreview,
 )
-from app.schemas.file_pages import FileInfo, FileInfoPage, FileListingCursor
+from app.schemas.file_pages import FileInfo, FileInfoPage, FileListingCursor, InstalledSkillInventory
 from app.services import file_download_tickets, workspace_collaboration as workspace
 from app.services.agent_workspace_quota import refresh_workspace_usage_after_delete
 from app.services.auth_throttle import throttle_ticket_address, throttle_ticket_user
@@ -83,6 +83,7 @@ from app.services.file_storage_paths import (
     visible_storage_key as _visible_storage_key,
 )
 from app.services.focus_service import is_focus_file_path
+from app.services.installed_skills import SkillsFolderNotDirectoryError, read_installed_skills
 from app.services.openclaw_update_exclusion import guest_write_exclusion
 from app.services.storage import (
     get_storage_backend,
@@ -543,6 +544,18 @@ async def list_files_page(
                 version=1, agent_id=agent_id, scope=FileListingCursor.scope_of(storage_key), after=page.next_after
             ).encode()
     return FileInfoPage(items=items, next_cursor=next_cursor)
+
+
+@router.get("/installed-skills", response_model=InstalledSkillInventory)
+async def list_installed_skills(
+    agent_id: uuid.UUID, current_user: UserRecord = Depends(get_current_user)
+) -> InstalledSkillInventory:
+    """The skills chat offers as mentions: one listing of ``skills/`` and an entry-point check per folder."""
+    _ = await check_agent_access(current_user, agent_id)
+    try:
+        return await read_installed_skills(get_storage_backend(), agent_id)
+    except SkillsFolderNotDirectoryError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Path is not a directory") from exc
 
 
 @router.get("/content", response_model=FileContent)
@@ -1577,14 +1590,16 @@ async def agent_import_from_clawhub(
         _fetch_clawhub_skill_meta,
         _get_clawhub_key,
     )
+    from app.services.skill_transport import SkillDownloadBudget
 
     slug = body.slug
     tenant_id = str(current_user.tenant_id) if current_user.tenant_id else None
     api_key = await _get_clawhub_key(tenant_id)
 
-    # 1. Fetch metadata from ClawHub
+    # 1. Fetch metadata from ClawHub; one download budget covers it and the archive.
+    budget = SkillDownloadBudget()
     try:
-        meta, meta_base = await _fetch_clawhub_skill_meta(slug, api_key=api_key)
+        meta, meta_base = await _fetch_clawhub_skill_meta(slug, api_key=api_key, budget=budget)
     except HTTPException:
         raise
     except Exception as e:
@@ -1593,7 +1608,7 @@ async def agent_import_from_clawhub(
     skill_info = meta.get("skill", {})
 
     # 2. Fetch files from the ClawHub archive
-    files, _ = await _fetch_clawhub_skill_archive(slug, api_key=api_key, preferred_base=meta_base)
+    files, _ = await _fetch_clawhub_skill_archive(slug, api_key=api_key, preferred_base=meta_base, budget=budget)
 
     async with connection_ctx():
         _ = await _fresh_agent_authority(current_user, agent)
@@ -1619,6 +1634,7 @@ async def agent_import_from_url(
     agent, _ = await check_agent_access(current_user, agent_id)
 
     from app.api.skills import _fetch_github_directory, _get_github_token, _parse_github_url
+    from app.services.skill_transport import SkillDownloadBudget
 
     parsed = _parse_github_url(body.url)
     if not parsed:
@@ -1627,7 +1643,7 @@ async def agent_import_from_url(
     owner, repo, branch, path = parsed["owner"], parsed["repo"], parsed["branch"], parsed["path"]
     tenant_id = str(current_user.tenant_id) if current_user.tenant_id else None
     token = await _get_github_token(tenant_id)
-    files = await _fetch_github_directory(owner, repo, path, branch, token)
+    files = await _fetch_github_directory(owner, repo, path, branch, token, budget=SkillDownloadBudget())
     if not files:
         raise HTTPException(404, "No files found")
 

@@ -35,7 +35,7 @@ test('load more follows opaque cursors for tied rows and stops on an empty final
   assert.equal(observer.getCurrentResult().hasNextPage, false)
 })
 
-test('read mutation cancels continuation work and starts every cached filter at its first page', async (t) => {
+test('read mutation cancels continuation work, rereads the list on screen and leaves every other cached filter at its first page', async (t) => {
   // Given
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   t.after(() => client.clear())
@@ -55,9 +55,12 @@ test('read mutation cancels continuation work and starts every cached filter at 
   // When
   await new MutationObserver(client, notificationReadOptions(client)).mutate(first.id)
   // Then
-  assert.deepEqual(requests, [null, null])
+  assert.deepEqual(requests, [null])
   assert.equal(observer.getCurrentResult().data?.pages.length, 1)
   assert.deepEqual(observer.getCurrentResult().data?.pageParams, [null])
+  const left = client.getQueryState(notificationKeys.list('broadcast', 'archived'))
+  assert.equal(left?.isInvalidated, true)
+  assert.deepEqual(left?.data, { pages: [{ items: [first], next_cursor: 'older' }], pageParams: [null] })
   assert.notDeepEqual(notificationKeys.list('all'), notificationKeys.list('all', 'active', true))
 })
 
@@ -71,7 +74,7 @@ for (const malformed of [[], {}, { items: [] }, { items: [], next_cursor: '' }, 
 }
 
 for (const options of [notificationsArchiveSelectedOptions, notificationsRestoreSelectedOptions]) {
-  test(`${options.name} restarts cached Active and Archived traversal at the head`, async (t) => {
+  test(`${options.name} restarts cached Active and Archived traversal at the head and rereads only the view on screen`, async (t) => {
     // Given
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     t.after(() => client.clear())
@@ -85,15 +88,17 @@ for (const options of [notificationsArchiveSelectedOptions, notificationsRestore
     for (const view of ['active', 'archived'] as const) {
       const observer = new InfiniteQueryObserver(client, notificationListOptions('broadcast', view))
       await observer.refetch(); await observer.fetchNextPage()
+      if (view === 'active') t.after(observer.subscribe(() => undefined))
     }
     cursors.length = 0
     // When
     await new MutationObserver(client, options(client)).mutate(['11111111-1111-4111-8111-111111111111'])
     // Then
-    assert.deepEqual(cursors, [null, null])
+    assert.deepEqual(cursors, [null])
     for (const view of ['active', 'archived'] as const) {
       assert.deepEqual(client.getQueryData(notificationKeys.list('broadcast', view)), { pages: [{ items: [first], next_cursor: 'older' }], pageParams: [null] })
     }
+    assert.equal(client.getQueryState(notificationKeys.list('broadcast', 'archived'))?.isInvalidated, true)
   })
 }
 
@@ -116,7 +121,7 @@ test('an outage backs the unread count poll off to the ceiling and the first suc
   const client = new QueryClient()
   t.after(() => client.clear())
   let healthy = false
-  t.mock.method(globalThis, 'fetch', async () => healthy ? Response.json({ count: 3 }) : throttled(503))
+  t.mock.method(globalThis, 'fetch', async () => healthy ? Response.json({ all: 3, tool: 0, approval: 0, social: 3, broadcast: 3 }) : throttled(503))
   const options = notificationUnreadOptions('social')
   assert.equal(pollInterval(client, options), 30_000)
   // When / Then

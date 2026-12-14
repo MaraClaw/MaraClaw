@@ -12,6 +12,7 @@ from app.dao.capacity_order_dao import capacity_order_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.openclaw_reply_dao import openclaw_reply_dao
 from app.dao.openclaw_update_dao import openclaw_update_run_dao
+from app.dao.published_page_dao import PublishedPagePosition, published_page_dao
 from app.db.session import transaction
 from app.records.agent import AgentRecord
 from test_chat_submission_postgres import ReceiptDatabase
@@ -168,3 +169,33 @@ async def test_lane_heads_seek_to_the_composite_bound(pooled_database: ReceiptDa
             AT + timedelta(seconds=first),
             AT + timedelta(seconds=first + 1),
         ]
+
+
+async def test_published_shelf_pages_seek_the_agent_creation_index(roster: ReceiptDatabase) -> None:
+    shelf = UUID(int=2400)
+    async with transaction(roster.first):
+        await roster.first.execute(
+            "INSERT INTO published_pages (id, short_id, agent_id, user_id, source_path, title, view_count, created_at) "
+            "SELECT gen_random_uuid(), 'k' || n, CASE WHEN n < 600 THEN %(shelf)s "
+            "ELSE lpad(to_hex(n - 600), 32, '0')::uuid END, %(user)s, 'workspace/p.html', 'P', 0, "
+            "%(at)s + make_interval(secs => n / 5) FROM generate_series(0, 2999) n",
+            {"shelf": shelf, "user": roster.user.id, "at": AT},
+        )
+        await roster.first.execute("ANALYZE published_pages")
+    index = "ix_published_pages_agent_created"
+    first = await _assert_seek(
+        roster, lambda: published_page_dao.list_page_for_agent(shelf, limit=3), index, "agent_id ="
+    )
+    anchor = first[-1]
+    assert anchor.created_at is not None
+    position = PublishedPagePosition(created_at=anchor.created_at, id=anchor.id)
+    page = await _assert_seek(
+        roster,
+        lambda: published_page_dao.list_page_for_agent(shelf, limit=3, before=position),
+        index,
+        "ROW(created_at, id) <",
+    )
+    newest = AT + timedelta(seconds=119)
+    assert [record.created_at for record in first] == [newest] * 3
+    assert [record.created_at for record in page] == [newest, newest, AT + timedelta(seconds=118)]
+    assert page[0].id < anchor.id

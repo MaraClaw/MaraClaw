@@ -37,7 +37,7 @@ async function prepare(page: Page) {
     expect(request.method()).toBe(path.endsWith('/start') || (path.endsWith('/openclaw-update') && request.method() === 'POST') ? 'POST' : 'GET')
     switch (path) {
       case '/api/agent-deletion-requests': return route.fulfill({ json: { items: [], next_cursor: null } })
-      case '/api/notifications/unread-count': return route.fulfill({ json: { unread_count: 1 } })
+      case '/api/notifications/unread-counts': return route.fulfill({ json: { all: 1, tool: 0, approval: 0, social: 0, broadcast: 0 } })
       case '/api/notifications/page':
         expect(Object.fromEntries(url.searchParams)).toEqual({ category: 'all', limit: '50', view: 'active', unread_only: 'false' })
         return route.fulfill({ json: { items: [{ ...notice, type: NotificationKind.OpenClawUpdate, is_read: false, archived_at: null, link: `/app/updates/${notice.id}` }], next_cursor: null } })
