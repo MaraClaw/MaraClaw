@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 from app.core.json_types import JsonObject, int_from_row, str_from_row, uuid_list_from_rows
 from app.dao.base import BaseDAO
 from app.dao.tool_assignment_metadata import ToolAssignmentMetadata
+from app.dao.tool_catalog_page import ToolCatalogPage, ToolCatalogPosition
 from app.db.types import as_jsonb
 from app.records.tool import AgentToolRecord, ToolRecord
 
@@ -91,6 +92,16 @@ def _catalog_params(catalog: ManagedMCPCatalog) -> dict[str, object]:
 def _json_scalar(value: object) -> object:
     """A column value as ``jsonb_populate_recordset`` reads it back into the column's own type."""
     return str(value) if isinstance(value, UUID) else value
+
+
+def _platform_catalog(tenant_id: UUID | None) -> tuple[str, dict[str, object]]:
+    """The WHERE and parameters of the platform catalog one company sees (every company when ``tenant_id`` is None)."""
+    params: dict[str, object] = {"sources": ["builtin", "admin"], "builtin_names": _current_builtin_names()}
+    where = f"source = ANY(%(sources)s) AND {_VISIBLE_TOOL_ROW}"
+    if tenant_id is not None:
+        where += " AND (tenant_id IS NULL OR tenant_id = %(tenant_id)s)"
+        params["tenant_id"] = tenant_id
+    return where, params
 
 
 @cache
@@ -295,19 +306,35 @@ class ToolDAO(BaseDAO[ToolRecord]):
             return len(rows)
 
     async def list_platform_for_tenant(self, tenant_id: UUID | None) -> Sequence[ToolRecord]:
-        params: dict[str, object] = {}
-        tenant_sql = ""
-        if tenant_id is not None:
-            tenant_sql = " AND (tenant_id IS NULL OR tenant_id = %(tenant_id)s)"
-            params["tenant_id"] = tenant_id
+        where, params = _platform_catalog(tenant_id)
         async with self.session() as db:
             rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM tools "
-                f"WHERE source = ANY(%(sources)s) AND {_VISIBLE_TOOL_ROW}{tenant_sql} "
-                "ORDER BY category, name",
-                {**params, "sources": ["builtin", "admin"], "builtin_names": _current_builtin_names()},
+                f"SELECT {self._select_list()} FROM tools WHERE {where} ORDER BY category, name", params
             )
             return [ToolRecord.from_row(row) for row in rows]
+
+    async def list_platform_page(
+        self, tenant_id: UUID | None, *, after: ToolCatalogPosition | None, limit: int
+    ) -> ToolCatalogPage:
+        """Seek the next ``limit`` visible platform tools strictly after ``after`` in (category, name, id) order.
+
+        Visibility is part of the WHERE, so retired and other companies' rows never take a slot; there is no count:
+        ``next_position`` comes from reading one row past the page.
+        """
+        where, params = _platform_catalog(tenant_id)
+        if after is not None:
+            where += " AND (category, name, id) > (%(after_category)s, %(after_name)s, %(after_id)s)"
+            params |= {"after_category": after.category, "after_name": after.name, "after_id": after.id}
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT {self._select_list()} FROM tools WHERE {where} ORDER BY category, name, id LIMIT %(limit)s",
+                {**params, "limit": limit + 1},
+            )
+        kept = [ToolRecord.from_row(row) for row in rows[:limit]]
+        if len(rows) <= limit:
+            return ToolCatalogPage(kept, None)
+        last = kept[-1]
+        return ToolCatalogPage(kept, ToolCatalogPosition(category=last.category, name=last.name, id=last.id))
 
     async def get_by_name_and_tenant(self, name: str, tenant_id: UUID | None) -> ToolRecord | None:
         async with self.session() as db:
