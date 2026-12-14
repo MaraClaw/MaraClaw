@@ -8,7 +8,7 @@ import {
 import { renewalAccessRefused } from '@/lib/organization-renewal-errors'
 import { canPayOrganizationRenewals, canReviewOrganizationRenewals } from '@/lib/types/auth-guards'
 import { notificationKeys } from './notification-options'
-import { renewalKeys } from './organization-renewal-options'
+import { invalidateRenewalCase, renewalKeys, resetRenewalCase } from './organization-renewal-options'
 import { useAuth } from './use-auth'
 import { useSessionMutation } from './use-session-mutation'
 
@@ -47,19 +47,19 @@ export function useRenewalMutation(invoice: RenewalInvoice) {
     onSuccess: async () => {
       // A delayed mutation body can predate a newer detail or an access refusal. Only a fresh read restores the case.
       await Promise.all([
-        client.invalidateQueries({ queryKey: detailKey }),
+        invalidateRenewalCase(client, invoice),
         client.invalidateQueries({ queryKey: listKey }),
         client.invalidateQueries({ queryKey: notificationKeys.all }),
       ])
     },
     onError: (error) => {
       if (renewalAccessRefused(error)) {
-        void client.resetQueries({ queryKey: detailKey })
+        void resetRenewalCase(client, invoice)
         void client.resetQueries({ queryKey: listKey })
         return
       }
       if (error instanceof ApiError && error.status === 409) {
-        void client.invalidateQueries({ queryKey: detailKey })
+        void invalidateRenewalCase(client, invoice)
         void client.invalidateQueries({ queryKey: listKey })
       }
     },
