@@ -34,6 +34,7 @@ npm run test:e2e
 - Screenshot evidence uses `testInfo.outputPath(...)`, not a shared fixed output filename.
 - `chat-receipt-visual.spec.ts`: widths 390/1440/1920, light/dark, controlled clock and reduced motion.
 - `agent-lifecycle-fixture.ts` exports `routeAgentAction(page, action, answer)`, which intercepts POST `/start`, `/stop` or `/start-new-container` of the fixture agent and returns the call count and request bodies. `agent-runtime-loss.browser.mjs` is an owned-browser script, not a Playwright spec (it needs `BROWSER_SKILL_ROOT` and `CHROMIUM_EXECUTABLE`); it answers POST `/start` and `/start-new-container` with 202 and the pre-start agent, as the engine does.
+- `openclaw-update-pages-fixture.ts`: `routeNoticePages` serves the notice page endpoint `size` agents at a time (`held` delays a cursor, `failing` answers it 503), `recordCalls` logs the page requests in browser order and its `beacon` is a request no earlier one can overtake, so absence of a poll is asserted after `page.clock.fastForward`.
 - `chat-stream-fixture.ts`: frame control for live replies. `installFrameClock` before `goto`, `holdFrames` once the chat has settled, `paintFrame` for one frame, and `handled` as an ordered barrier proving earlier socket frames were accepted.
 
 ## Invariants for new tests

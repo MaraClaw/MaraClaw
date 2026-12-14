@@ -16,6 +16,7 @@ Mounted under `API_PREFIX`. `Notice = {id, title, body, mandatory, created_at(IS
 |---|---|---|
 | `POST /admin/openclaw-updates` `{title<=200, body<=1000, mandatory, request_id}` | platform admin only | `{notice, recipients}`: **201**, or **200** when `request_id` replays (no new notifications) |
 | `GET /openclaw-updates/{notice_id}` | any authenticated user | `{notice, agents:[{agent_id, name, status, update: AgentUpdate}]}`, only agents the caller can access; `can_upgrade` = manage access |
+| `GET /openclaw-updates/{notice_id}/page?limit=&cursor=` | any authenticated user | `{notice, agents:[…as above…], next_cursor: string\|null}`: the same agents in the caller's directory order (newest first, then id), at most `limit` (default 50, 1..100) per page. Omit `cursor` for the first page and pass the previous `next_cursor` for the next; a cursor of another notice or caller, or a malformed or empty one, is **400**. An unknown notice is **404**, checked before the cursor. Each page's update state is read in a single statement so a finishing upgrade cannot mix old and new state |
 | `GET /agents/{id}/openclaw-update` | use access or better | `AgentUpdate` |
 | `POST /agents/{id}/openclaw-update` `{notice_id}` | manage access | `Run`: **202** new for running, idle or stopped agents with an existing container; **200** existing active or succeeded run; **409** `{"code":"openclaw_update_not_running"}` for an ineligible agent; 404 unknown notice |
 
