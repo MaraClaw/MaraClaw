@@ -2706,6 +2706,24 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_agent ON document_ocr_jobs (agent_id)$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_tenant ON document_ocr_jobs (tenant_id)$ddl$);
 
+-- The inference output of one OCR job, kept until the job settles so that a failed publish retries the write and never
+-- the model. Keyed by the job alone and never looked up by digest, so it cannot become a shared OCR cache. The identity
+-- columns say what the output is valid for: a claim whose original, owner, page cap or model options differ ignores it.
+-- The job's settlements delete it in their own statement, and the cascade from the job is the backstop.
+CREATE TABLE IF NOT EXISTS document_ocr_checkpoints (
+    job_id UUID PRIMARY KEY REFERENCES document_ocr_jobs(id) ON DELETE CASCADE,
+    content_sha256 TEXT NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
+    scope TEXT NOT NULL CHECK (scope IN ('agent', 'enterprise')),
+    agent_id UUID,
+    tenant_id UUID,
+    max_pages INTEGER NOT NULL CHECK (max_pages >= 1),
+    model_options TEXT NOT NULL CHECK (char_length(model_options) BETWEEN 1 AND 200),
+    markdown TEXT NOT NULL CHECK (octet_length(markdown) BETWEEN 1 AND 1048576),
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+    CHECK ((scope = 'agent') = (agent_id IS NOT NULL)),
+    CHECK ((scope = 'enterprise') = (tenant_id IS NOT NULL))
+);
+
 CREATE TABLE IF NOT EXISTS broadcast_submissions (
     id UUID PRIMARY KEY,
     tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,

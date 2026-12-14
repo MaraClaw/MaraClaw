@@ -1,8 +1,9 @@
 import asyncio
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import override
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -12,12 +13,18 @@ from fastapi import HTTPException
 from app.core.domain.documents import DocumentOcrState, DocumentScope
 from app.db.errors import DbError
 from app.records.agent import AgentRecord
-from app.records.document_ocr_job import DocumentOcrJobRecord
+from app.records.document_ocr_job import (
+    OCR_CHECKPOINT_MAX_BYTES,
+    DocumentOcrCheckpoint,
+    DocumentOcrCheckpointIdentity,
+    DocumentOcrJobRecord,
+)
 from app.records.organization_plan import OrganizationPlanId
 from app.runtime.tasks import OwnedTasks
 from app.services import document_ocr_worker as worker
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.document_parser import (
+    OCR_MODEL_OPTIONS,
     DocumentParseError,
     DocumentParseTimeoutError,
     DocumentParseUnavailableError,
@@ -28,6 +35,7 @@ from app.services.document_parser import (
     UnsupportedDocumentError,
 )
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
+from app.services.storage_runtime.base import ConditionalWriteResult
 from app.services.storage_runtime.quota_errors import StorageFileTooLargeError, StorageQuotaExceededError
 from document_ocr_fixtures import KEY, ORIGINAL, SIDECARS, FakeOCR, FakeSection, FakeStorage, sha256_hex
 from progress_fakes import FakeClock, Pacer
@@ -83,6 +91,8 @@ class FakeJobs:
         self.settlements: list[tuple[str, str | None, datetime | None]] = []
         self.purges: list[tuple[datetime, int]] = []
         self.errors: dict[str, list[BaseException]] = {}
+        self.checkpoints: dict[UUID, DocumentOcrCheckpoint] = {}
+        self.holders: dict[UUID, UUID | None] = {}
 
     def _fail(self, method: str) -> None:
         scripted = self.errors.get(method, [])
@@ -127,6 +137,26 @@ class FakeJobs:
         self.purges.append((older_than, limit))
         self._fail("purge_settled")
         return 0
+
+    def reclaim(self, claim: DocumentOcrJobRecord) -> DocumentOcrJobRecord:
+        """What the next claim of this job returns: a new token and one attempt more, and the old token is fenced out."""
+        reclaimed = replace(claim, claim_token=uuid4(), attempts=claim.attempts + 1)
+        self.holders[claim.id] = reclaimed.claim_token
+        return reclaimed
+
+    def _holds(self, claim: DocumentOcrJobRecord) -> bool:
+        return self.holders.setdefault(claim.id, claim.claim_token) == claim.claim_token
+
+    async def save_checkpoint(self, claim: DocumentOcrJobRecord, checkpoint: DocumentOcrCheckpoint) -> bool:
+        self._fail("save_checkpoint")
+        if not self._holds(claim):
+            return False
+        self.checkpoints[claim.id] = checkpoint
+        return True
+
+    async def load_checkpoint(self, claim: DocumentOcrJobRecord) -> DocumentOcrCheckpoint | None:
+        self._fail("load_checkpoint")
+        return self.checkpoints.get(claim.id) if self._holds(claim) else None
 
 
 @dataclass(slots=True)
@@ -372,6 +402,229 @@ async def test_a_closed_gate_retries_after_the_ocr_without_writing(world: World)
     # Then nothing is written and the job is retried, not failed.
     assert world.storage.writes == []
     assert world.jobs.settlements == [("retry", "openclaw_update_in_progress", NOW + timedelta(seconds=60))]
+
+
+GATE_RETRY = ("retry", "openclaw_update_in_progress", NOW + timedelta(seconds=60))
+DONE = (DocumentOcrState.DONE, None, None)
+SIDECAR_TYPE = "text/plain; charset=utf-8"
+
+
+def identity_of(claim: DocumentOcrJobRecord, *, max_pages: int = 2) -> DocumentOcrCheckpointIdentity:
+    return DocumentOcrCheckpointIdentity.for_claim(claim, max_pages=max_pages, model_options=OCR_MODEL_OPTIONS)
+
+
+async def fail_first_publish(world: World, claim: DocumentOcrJobRecord) -> None:
+    """Run ``claim`` while an upgrade cutover holds its agent: the OCR finishes, the publish is refused and retried."""
+    world.section.error = OpenClawUpdateInProgressError()
+    await worker._run(claim)
+    world.section.error = None
+    assert world.storage.writes == []
+    assert world.jobs.settlements == [GATE_RETRY]
+
+
+async def test_a_failed_publish_is_retried_from_the_checkpoint_without_another_inference(world: World) -> None:
+    # Given a first run whose OCR finished but whose publish the gate refused.
+    first = job()
+    await fail_first_publish(world, first)
+    # When the job is claimed again and the model would read the pages differently a second time.
+    world.ocr.result = "# A second reading"
+    await worker._run(world.jobs.reclaim(first))
+    # Then the first run's text is published and the model ran exactly once.
+    assert world.ocr.calls == [(ORIGINAL, "scan.pdf")]
+    assert world.storage.writes == [(SIDECARS[0], b"# Scanned text", SIDECAR_TYPE)]
+    assert world.jobs.settlements == [GATE_RETRY, DONE]
+    assert world.jobs.checkpoints == {first.id: DocumentOcrCheckpoint(identity_of(first), "# Scanned text")}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param({"content_sha256": "0" * 64}, id="digest"),
+        pytest.param({"scope": DocumentScope.ENTERPRISE, "agent_id": None, "tenant_id": uuid4()}, id="scope"),
+        pytest.param({"agent_id": uuid4()}, id="owner"),
+        pytest.param({"max_pages": 3}, id="page-cap"),
+        pytest.param({"model_options": "another-model;dtype=bfloat16"}, id="model-options"),
+    ],
+)
+async def test_a_checkpoint_of_another_identity_is_ignored_and_the_ocr_runs_again(
+    world: World, change: dict[str, object]
+) -> None:
+    # Given a job holding a checkpoint that was made for something else.
+    claim = job()
+    world.jobs.checkpoints[claim.id] = DocumentOcrCheckpoint(replace(identity_of(claim), **change), "# Stale text")
+    # When the worker runs it.
+    await worker._run(claim)
+    # Then the stale text is not published: the model ran and its reading replaced the checkpoint.
+    assert world.ocr.calls == [(ORIGINAL, "scan.pdf")]
+    assert world.storage.writes == [(SIDECARS[0], b"# Scanned text", SIDECAR_TYPE)]
+    assert world.jobs.checkpoints == {claim.id: DocumentOcrCheckpoint(identity_of(claim), "# Scanned text")}
+
+
+async def test_a_checkpoint_made_under_another_page_cap_is_not_published(world: World) -> None:
+    # Given a checkpoint read with the Pro tier's two pages.
+    claim = job()
+    world.agents.return_value = agent_of(claim, tenant_id=uuid4())
+    await fail_first_publish(world, claim)
+    assert claim.id in world.jobs.checkpoints
+    # When the organization moves to the Max tier before the next claim.
+    world.tier.return_value = OrganizationPlanId.MAX
+    world.ocr.result = "# Read with three pages"
+    await worker._run(world.jobs.reclaim(claim))
+    # Then the pages are read again with the new cap and only that reading is published.
+    assert world.ocr.max_pages == [2, 3]
+    assert world.storage.writes == [(SIDECARS[0], b"# Read with three pages", SIDECAR_TYPE)]
+
+
+@pytest.mark.parametrize("change", ["replaced", "deleted"])
+async def test_a_checkpoint_is_never_published_for_an_original_that_changed(world: World, change: str) -> None:
+    # Given a checkpoint, and an original that was replaced or deleted before the job is claimed again.
+    first = job()
+    await fail_first_publish(world, first)
+    assert first.id in world.jobs.checkpoints
+    if change == "replaced":
+        world.storage.files[KEY] = b"a different upload"
+    else:
+        del world.storage.files[KEY]
+    # When the worker resumes it.
+    await worker._run(world.jobs.reclaim(first))
+    # Then nothing is written and no OCR ran again: the job is superseded.
+    assert world.ocr.calls == [(ORIGINAL, "scan.pdf")]
+    assert world.storage.writes == []
+    assert world.jobs.settlements == [GATE_RETRY, (DocumentOcrState.SUPERSEDED, None, None)]
+
+
+async def test_a_resumed_publish_enters_the_write_gate_and_renews_the_lease(world: World) -> None:
+    # Given a checkpoint left by a refused publish.
+    first = job()
+    await fail_first_publish(world, first)
+    assert first.id in world.jobs.checkpoints
+    assert world.jobs.renewals == []
+    # When the job is claimed again and published.
+    await worker._run(world.jobs.reclaim(first))
+    # Then the agent's write gate was entered and the lease renewed for the write.
+    assert world.section.entered == [first.agent_id]
+    assert world.jobs.renewals == [(first.id, worker.get_settings().DOCUMENT_OCR_LEASE_SECONDS)]
+    assert world.jobs.settlements == [GATE_RETRY, DONE]
+
+
+async def test_a_sidecar_written_before_a_crash_is_found_again_instead_of_written_twice(world: World) -> None:
+    # Given a run that wrote its sidecar but could not settle, so its lease lapses.
+    world.jobs.errors["mark_done"] = [DbError("down")] * worker.SETTLE_ATTEMPTS
+    first = job()
+    await worker._run(first)
+    assert [key for key, _, _ in world.storage.writes] == [SIDECARS[0]]
+    assert world.jobs.settlements == []
+    # When another worker claims the job and publishes it.
+    await worker._run(world.jobs.reclaim(first))
+    # Then it recognized its own file: no second name is filled, the model ran once and the job is done.
+    assert [key for key, _, _ in world.storage.writes] == [SIDECARS[0]]
+    assert SIDECARS[1] not in world.storage.files
+    assert len(world.ocr.calls) == 1
+    assert world.jobs.settlements == [DONE]
+
+
+@pytest.mark.parametrize(
+    "user_text",
+    [b"user text", b"a user file that is longer than the scanned text", b"# Scanned tex!"],
+    ids=["shorter", "longer", "same-length"],
+)
+async def test_a_users_sidecar_is_never_taken_for_the_jobs_own_earlier_write(world: World, user_text: bytes) -> None:
+    # Given a user's file at the first name, and a run that wrote the second name but could not settle.
+    world.storage.files[SIDECARS[0]] = user_text
+    world.jobs.errors["mark_done"] = [DbError("down")] * worker.SETTLE_ATTEMPTS
+    first = job()
+    await worker._run(first)
+    assert [key for key, _, _ in world.storage.writes] == [SIDECARS[1]]
+    # When another worker claims the job and publishes it.
+    await worker._run(world.jobs.reclaim(first))
+    # Then the user's file is untouched, the job's own file is recognized and nothing more is written.
+    assert world.storage.files[SIDECARS[0]] == user_text
+    assert [key for key, _, _ in world.storage.writes] == [SIDECARS[1]]
+    assert len(world.ocr.calls) == 1
+    assert world.jobs.settlements == [DONE]
+
+
+class RefusesOnceThenVanishes(FakeStorage):
+    """The first name answers 'taken' once, and by the time it is read it is gone, as when its owner deleted it."""
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        super().__init__(files)
+        self.refused: bool = False
+
+    @override
+    async def create_bytes_if_absent(
+        self, key: str, data: bytes, content_type: str | None = None
+    ) -> ConditionalWriteResult:
+        if key == SIDECARS[0] and not self.refused:
+            self.refused = True
+            return ConditionalWriteResult(ok=False, conflict=True)
+        return await super().create_bytes_if_absent(key, data, content_type)
+
+
+async def test_a_name_that_frees_up_between_the_refusal_and_the_read_is_tried_again(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a first name that is refused as taken and gone when it is looked at.
+    storage = RefusesOnceThenVanishes({KEY: ORIGINAL})
+    monkeypatch.setattr(worker, "get_storage_backend", lambda: storage)
+    # When the worker publishes.
+    await worker._run(job())
+    # Then it asks for the same name again instead of filling the fallback name.
+    assert [key for key, _, _ in storage.writes] == [SIDECARS[0]]
+    assert world.jobs.settlements == [DONE]
+
+
+async def test_a_job_that_lost_its_claim_during_the_ocr_stores_no_checkpoint_and_writes_nothing(world: World) -> None:
+    # Given another worker that reclaims the job while this one's OCR runs.
+    claim = job()
+
+    async def reclaimed_meanwhile() -> None:
+        _ = world.jobs.reclaim(claim)
+
+    world.ocr.during = reclaimed_meanwhile
+    # When the OCR finishes.
+    await worker._run(claim)
+    # Then the fenced checkpoint write refused it: nothing is stored, written or settled.
+    assert world.jobs.checkpoints == {}
+    assert world.storage.writes == []
+    assert world.jobs.settlements == []
+
+
+async def test_a_checkpoint_that_cannot_be_stored_does_not_stop_the_publish(world: World) -> None:
+    # Given a database error on the checkpoint write.
+    world.jobs.errors["save_checkpoint"] = [DbError("down")]
+    # When the worker runs the job.
+    await worker._run(job())
+    # Then the sidecar is still written and the job done, only without a checkpoint to resume from.
+    assert world.jobs.checkpoints == {}
+    assert world.storage.writes == [(SIDECARS[0], b"# Scanned text", SIDECAR_TYPE)]
+    assert world.jobs.settlements == [DONE]
+
+
+@pytest.mark.parametrize(("extra", "stored"), [(0, True), (1, False)], ids=["at-the-bound", "past-the-bound"])
+async def test_an_output_past_the_checkpoint_bound_is_published_without_one(
+    world: World, extra: int, stored: bool
+) -> None:
+    # Given an OCR output of exactly the bound, or one byte over it.
+    text = "x" * (OCR_CHECKPOINT_MAX_BYTES + extra)
+    world.ocr.result = text
+    claim = job()
+    # When the worker runs the job.
+    await worker._run(claim)
+    # Then it is published either way, and kept as a checkpoint only within the bound.
+    assert world.storage.writes == [(SIDECARS[0], text.encode(), SIDECAR_TYPE)]
+    assert (claim.id in world.jobs.checkpoints) is stored
+    assert world.jobs.settlements == [DONE]
+
+
+@pytest.mark.parametrize("result", [UnsupportedDocumentError("no text"), "  \n"], ids=["no_text", "blank_markdown"])
+async def test_a_scan_with_no_text_keeps_no_checkpoint(world: World, result: str | Exception) -> None:
+    # Given an OCR that finds no text.
+    world.ocr.result = result
+    # When the worker runs the job.
+    await worker._run(job())
+    # Then nothing was worth resuming from.
+    assert world.jobs.checkpoints == {}
 
 
 @pytest.mark.parametrize(

@@ -11,7 +11,11 @@ from app.dao.base import BaseDAO
 from app.db.connection import DbConnection
 from app.db.pool import get_pool
 from app.db.session import transaction
-from app.records.document_ocr_job import DocumentOcrJobRecord, NewDocumentOcrJob
+from app.records.document_ocr_job import (
+    DocumentOcrCheckpoint,
+    DocumentOcrJobRecord,
+    NewDocumentOcrJob,
+)
 
 EXHAUSTED_BATCH: Final = 100
 
@@ -93,7 +97,7 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
             "batch": EXHAUSTED_BATCH,
         }
         async with _job_transaction() as db:
-            await db.execute(
+            failed = await db.fetchall(
                 """WITH exhausted AS (
                        SELECT id FROM document_ocr_jobs
                        WHERE attempts >= %(max_attempts)s
@@ -102,9 +106,16 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
                    ) UPDATE document_ocr_jobs AS job
                      SET state = 'failed', settled_at = %(now)s, updated_at = %(now)s,
                          claim_token = NULL, lease_expires_at = NULL, last_error = 'attempt_limit'
-                     FROM exhausted WHERE job.id = exhausted.id""",
+                     FROM exhausted WHERE job.id = exhausted.id RETURNING job.id""",
                 params,
             )
+            if failed:
+                # A statement sees only what committed before it began: this one starts after the failed jobs are
+                # locked, so it sees every checkpoint saved up to then, and a later save waits on the lock and is fenced.
+                await db.execute(
+                    "DELETE FROM document_ocr_checkpoints WHERE job_id = ANY(%(ids)s::uuid[])",
+                    {"ids": [row["id"] for row in failed]},
+                )
             row = await db.fetchone(
                 f"""WITH due AS (
                         SELECT id FROM document_ocr_jobs
@@ -153,12 +164,17 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
         """Return the job to pending after ``available_at``, or fail it once its attempts are spent."""
         async with _job_transaction() as db:
             row = await db.fetchone(
-                f"""UPDATE document_ocr_jobs
-                    SET state = CASE WHEN attempts >= %(max_attempts)s THEN 'failed' ELSE 'pending' END,
-                        settled_at = CASE WHEN attempts >= %(max_attempts)s THEN %(now)s ELSE NULL END,
-                        available_at = %(available_at)s, last_error = %(error)s, updated_at = %(now)s,
-                        claim_token = NULL, lease_expires_at = NULL
-                    WHERE {self._FENCE} RETURNING id""",
+                f"""WITH retried AS (
+                        UPDATE document_ocr_jobs
+                        SET state = CASE WHEN attempts >= %(max_attempts)s THEN 'failed' ELSE 'pending' END,
+                            settled_at = CASE WHEN attempts >= %(max_attempts)s THEN %(now)s ELSE NULL END,
+                            available_at = %(available_at)s, last_error = %(error)s, updated_at = %(now)s,
+                            claim_token = NULL, lease_expires_at = NULL
+                        WHERE {self._FENCE} RETURNING id, state
+                    ), cleared AS (
+                        DELETE FROM document_ocr_checkpoints USING retried
+                        WHERE job_id = retried.id AND retried.state = 'failed'
+                    ) SELECT id FROM retried""",
                 {
                     "id": claim.id,
                     "claim_token": claim.claim_token,
@@ -175,9 +191,13 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
     ) -> bool:
         async with _job_transaction() as db:
             row = await db.fetchone(
-                f"""UPDATE document_ocr_jobs SET state = %(state)s, settled_at = %(now)s, updated_at = %(now)s,
-                    claim_token = NULL, lease_expires_at = NULL, last_error = %(error)s
-                    WHERE {self._FENCE} RETURNING id""",
+                f"""WITH settled AS (
+                        UPDATE document_ocr_jobs SET state = %(state)s, settled_at = %(now)s, updated_at = %(now)s,
+                            claim_token = NULL, lease_expires_at = NULL, last_error = %(error)s
+                        WHERE {self._FENCE} RETURNING id
+                    ), cleared AS (
+                        DELETE FROM document_ocr_checkpoints USING settled WHERE job_id = settled.id
+                    ) SELECT id FROM settled""",
                 {"id": claim.id, "claim_token": claim.claim_token, "state": state.value, "now": now, "error": error},
             )
         return row is not None
@@ -196,6 +216,48 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
                 {"cutoff": older_than, "limit": limit},
             )
         return len(rows)
+
+    async def save_checkpoint(self, claim: DocumentOcrJobRecord, checkpoint: DocumentOcrCheckpoint) -> bool:
+        """Keep the claimed job's inference output, replacing an older one; False once the claim is stale or the row gone."""
+        identity = checkpoint.identity
+        async with _job_transaction() as db:
+            row = await db.fetchone(
+                f"""WITH fenced AS (SELECT id FROM document_ocr_jobs WHERE {self._FENCE} FOR SHARE)
+                    INSERT INTO document_ocr_checkpoints
+                        (job_id, content_sha256, scope, agent_id, tenant_id, max_pages, model_options, markdown)
+                    SELECT fenced.id, %(content_sha256)s, %(scope)s, %(agent_id)s::uuid, %(tenant_id)s::uuid,
+                           %(max_pages)s, %(model_options)s, %(markdown)s
+                    FROM fenced
+                    ON CONFLICT (job_id) DO UPDATE SET
+                        content_sha256 = EXCLUDED.content_sha256, scope = EXCLUDED.scope,
+                        agent_id = EXCLUDED.agent_id, tenant_id = EXCLUDED.tenant_id,
+                        max_pages = EXCLUDED.max_pages, model_options = EXCLUDED.model_options,
+                        markdown = EXCLUDED.markdown, created_at = now()
+                    RETURNING job_id""",
+                {
+                    "id": claim.id,
+                    "claim_token": claim.claim_token,
+                    "content_sha256": identity.content_sha256,
+                    "scope": identity.scope.value,
+                    "agent_id": identity.agent_id,
+                    "tenant_id": identity.tenant_id,
+                    "max_pages": identity.max_pages,
+                    "model_options": identity.model_options,
+                    "markdown": checkpoint.markdown,
+                },
+            )
+        return row is not None
+
+    async def load_checkpoint(self, claim: DocumentOcrJobRecord) -> DocumentOcrCheckpoint | None:
+        """The claimed job's checkpoint; None when it has none, or the claim is stale and so reads nothing."""
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"""SELECT content_sha256, scope, agent_id, tenant_id, max_pages, model_options, markdown
+                    FROM document_ocr_checkpoints
+                    WHERE job_id IN (SELECT id FROM document_ocr_jobs WHERE {self._FENCE})""",
+                {"id": claim.id, "claim_token": claim.claim_token},
+            )
+        return None if row is None else DocumentOcrCheckpoint.from_row(row)
 
 
 document_ocr_job_dao = DocumentOcrJobDAO()

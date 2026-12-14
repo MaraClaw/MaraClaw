@@ -1,5 +1,6 @@
 """Inbound office-document parsing through local docling."""
 
+from app.services.document_parser.docling_adapter import OCR_MODEL_OPTIONS
 from app.services.document_parser.errors import (
     DocumentParseError,
     DocumentParseTimeoutError,
@@ -50,6 +51,7 @@ __all__ = [
     "IMAGE_UPLOAD_MAX_BYTES",
     "MAX_INPUT_BYTES",
     "MAX_OUTPUT_CHARS",
+    "OCR_MODEL_OPTIONS",
     "OFFICE_EXTENSIONS",
     "PREVIEW_MAX_CHARS",
     "TEXT_EXTENSIONS",
