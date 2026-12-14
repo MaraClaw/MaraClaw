@@ -33,7 +33,7 @@ are accepted unchanged in references and preview metadata. Preview storage-key
 mapping retains the existing upload/download normalization policy.
 
 New submissions verify that every path is a file in the authorized agent's
-configured local/S3/fallback storage. Local references cannot follow symlinks
+configured local/S3/GCS/fallback storage. Local references cannot follow symlinks
 outside that agent's root, including a symlinked agent root. Validation does
 not read file contents or promote fallback objects. A missing file, directory,
 invalid reference, or escaping symlink returns `turn_rejected` with
@@ -65,7 +65,7 @@ symlinks while opening the file. This is stricter than reference existence check
 
 Inbound IM downloads use the configured `STORAGE_BACKEND` through the storage
 facade. Local storage writes under `STORAGE_LOCAL_ROOT` (or `AGENT_DATA_DIR`);
-managed S3 writes retain its quota accounting, including when legacy local
+managed S3 and GCS writes retain quota accounting, including when legacy local
 read-through is enabled. New uploads use conditional creation: repeated filenames
 receive a numeric suffix instead of replacing an earlier chat attachment.
 Provider failures and unconfirmed storage writes do not publish a successful
