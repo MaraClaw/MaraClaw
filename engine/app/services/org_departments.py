@@ -8,17 +8,19 @@ from fastapi import HTTPException
 from app.core.access_cache import bump_agent_acl_version
 from app.core.acl_locks import lock_agent, lock_tenants, lock_user
 from app.core.security import raise_if_password_change_required
-from app.dao.org_department_dao import org_department_dao
+from app.dao.org_department_dao import DepartmentMemberPosition, org_department_dao
 from app.dao.tenant_dao import tenant_dao
 from app.dao.user_dao import user_dao
 from app.db.errors import UniqueViolationError
 from app.db.session import connection_ctx
+from app.records.org_department import OrgDepartmentRecord
 from app.records.user import UserRecord
 from app.schemas.department import (
     AssignmentOut,
     AssignmentsOut,
     DepartmentDeletionPreviewOut,
     DepartmentMembersOut,
+    DepartmentMembersPageOut,
     DepartmentMergePreviewOut,
     DepartmentMergeSelection,
     DepartmentOut,
@@ -26,6 +28,7 @@ from app.schemas.department import (
 )
 from app.services.admin_audit import field_change, write_admin_audit
 from app.services.admin_provisioning import END_USER_ROLES
+from app.services.page_cursor import decode_cursor, encode_cursor
 
 
 def admin_tenant(user: UserRecord, selected: UUID | None) -> UUID:
@@ -40,7 +43,7 @@ def admin_tenant(user: UserRecord, selected: UUID | None) -> UUID:
     return user.tenant_id
 
 
-async def list_department_members(actor: UserRecord, department_id: UUID) -> DepartmentMembersOut:
+async def _roster_department(actor: UserRecord, department_id: UUID) -> OrgDepartmentRecord:
     if (
         not actor.is_active
         or actor.is_platform_admin
@@ -53,7 +56,27 @@ async def list_department_members(actor: UserRecord, department_id: UUID) -> Dep
     department = await org_department_dao.get(department_id)
     if department is None or department.tenant_id != actor.tenant_id:
         raise HTTPException(404, "Department not found")
-    return DepartmentMembersOut(members=await org_department_dao.list_members(actor.tenant_id, department_id))
+    return department
+
+
+async def list_department_members(actor: UserRecord, department_id: UUID) -> DepartmentMembersOut:
+    department = await _roster_department(actor, department_id)
+    return DepartmentMembersOut(members=await org_department_dao.list_members(department.tenant_id, department_id))
+
+
+async def list_department_members_page(
+    actor: UserRecord, department_id: UUID, limit: int, cursor: str | None
+) -> DepartmentMembersPageOut:
+    """The actor's company and the department are resolved before the cursor, which only that view can continue."""
+    department = await _roster_department(actor, department_id)
+    scope = f"department:{department.tenant_id}:{department_id}"
+    after = decode_cursor(cursor, scope, DepartmentMemberPosition)
+    page = await org_department_dao.list_members_page(department.tenant_id, department_id, after, limit)
+    if page is None:
+        raise HTTPException(404, "Department not found")
+    return DepartmentMembersPageOut(
+        items=page.members, next_cursor=None if page.next_position is None else encode_cursor(scope, page.next_position)
+    )
 
 
 async def rename_department(
