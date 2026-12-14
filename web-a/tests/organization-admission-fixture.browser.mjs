@@ -3,15 +3,20 @@ import assert from 'node:assert/strict'
 import { bounded, responseBarrier, uuid } from './admission-fixture.browser.mjs'
 import { organizationAdmission } from './organization-admission-fixtures.ts'
 
-export { bounded, responseBarrier }
+export { bounded, responseBarrier, uuid }
 export const listPath = '/api/admin/organization-admissions'
+const PAGE_SIZE = 50
+// Rows differ by one minute, the lower the number the newer, so the queue reads founder-1, founder-2, founder-3...
+const createdAt = (number) => new Date(Date.UTC(2026, 10, 1, 8) - number * 60_000).toISOString().replace('.000Z', 'Z')
+const newestFirst = (left, right) => right.created_at.localeCompare(left.created_at) || right.id.localeCompare(left.id)
 const reviewer = {
   id: uuid(8002), identity_id: uuid(8002), email: 'synthetic-reviewer@example.test',
   display_name: 'Synthetic Platform Reviewer', avatar_url: null, role: 'platform_admin',
   is_platform_admin: true, is_genesis: true, tenant_id: null, is_active: true,
   email_verified: true, must_change_password: false, created_at: '2026-10-20T00:00:00Z',
 }
-export function makeFixture(receipt, name) {
+/** `queue: 'long'` adds fifty more pending requests (founder-10 to founder-59) so the pending queue spans two pages. */
+export function makeFixture(receipt, name, queue = 'short') {
   const row = (number, organizationName) => ({
     ...organizationAdmission,
     id: uuid(number), organization_name: organizationName, email: `founder-${number}@example.test`,
@@ -21,19 +26,44 @@ export function makeFixture(receipt, name) {
       daily_messages_per_agent: 200, guest_memory_bytes: 3221225472, guest_millicpus: 2000,
       guest_cpu_shares: 1536, guest_pids_limit: 768, workspace_disk_bytes: 5368709120, ocr_max_pages: 3, storage_addon_bytes: 10737418240,
       storage_addon_monthly_usd: 5, workspace_disk_addon_bytes: 5368709120, workspace_disk_addon_monthly_usd: 3 },
-    status: 'pending', created_at: '2026-11-01T08:00:00Z', reviewed_at: null, reviewed_by: null, review_note: null,
+    status: 'pending', created_at: createdAt(number), reviewed_at: null, reviewed_by: null, review_note: null,
     credential_email_status: null, credential_email_error: null,
   })
   const delivered = (number, status) => ({ ...row(number, `Synthetic Delivery ${status}`), status: 'approved',
     reviewed_at: '2026-11-02T08:00:00Z', reviewed_by: reviewer.id, review_note: 'Approved synthetic request',
     credential_email_status: status, credential_email_error: status === 'failed' ? 'smtp_unavailable' : null })
-  const state = { receipt, name, rows: [row(1, 'Synthetic International Operations'), row(2, null), delivered(3, 'pending'), delivered(4, 'sent'), delivered(5, 'failed')],
-    barriers: [], inFlight: new Set(), calls: [], listStatus: 200, decisionStatus: 200, retryStatus: 200 }
+  const fillers = queue === 'long' ? Array.from({ length: 50 }, (_, index) => row(index + 10, `Synthetic Filler ${index + 10}`)) : []
+  const state = { receipt, name, rows: [row(1, 'Synthetic International Operations'), row(2, null), delivered(3, 'pending'), delivered(4, 'sent'), delivered(5, 'failed'), ...fillers],
+    barriers: [], inFlight: new Set(), calls: [], listStatus: 200, decisionStatus: 200, retryStatus: 200,
+    // Positions the server issued, by token: a request that names an unknown one, or another status's, is refused.
+    positions: new Map(), issued: [] }
+  /** Another reviewer's tab approves these requests behind the console's back. */
+  state.decideElsewhere = (...numbers) => {
+    for (const number of numbers) Object.assign(state.rows.find((item) => item.id === uuid(number)), { status: 'approved',
+      reviewed_at: '2026-11-02T08:00:00Z', reviewed_by: reviewer.id, review_note: '', credential_email_status: 'pending' })
+  }
+  /** A new request arrives. */
+  state.arrive = (number, organizationName) => { state.rows.push(row(number, organizationName)) }
   state.middleware = (incoming, outgoing) => {
     const work = respond(state, incoming, outgoing)
     state.inFlight.add(work); void work.finally(() => state.inFlight.delete(work))
   }
   return state
+}
+/** One page of a status, newest first, strictly below the position the console names; each continuation gets a new token. */
+function page(state, params) {
+  const position = params.cursor === undefined ? undefined : state.positions.get(params.cursor)
+  assert.ok(params.cursor === undefined || position?.status === params.status, 'Unknown or foreign synthetic position')
+  const rows = state.rows.filter((item) => item.status === params.status).sort(newestFirst)
+  const below = position === undefined ? rows : rows.filter((item) => newestFirst(position, item) < 0)
+  const items = below.slice(0, PAGE_SIZE), hasMore = below.length > PAGE_SIZE
+  let nextCursor = null
+  if (hasMore) {
+    nextCursor = `gAAAAA+/=-position-${state.positions.size + 1}`
+    state.positions.set(nextCursor, { status: params.status, created_at: items.at(-1).created_at, id: items.at(-1).id })
+    state.issued.push(nextCursor)
+  }
+  return { items, has_more: hasMore, next_cursor: nextCursor }
 }
 async function respond(state, incoming, outgoing) {
   let barrier
@@ -50,11 +80,9 @@ async function respond(state, incoming, outgoing) {
     else if (call.path === listPath) {
       assert.equal(call.method, 'GET'); assert.equal(call.params.limit, '50')
       assert.ok(['pending', 'approved', 'rejected'].includes(call.params.status))
-      assert.ok(['0', '50'].includes(call.params.offset))
+      assert.equal(call.params.offset, undefined, 'The console pages by the server position and never by an offset')
       status = state.listStatus
-      const rows = state.rows.filter((item) => item.status === call.params.status)
-      body = status === 200 ? { items: call.params.offset === '0' ? rows : [], has_more: rows.length > 0 && call.params.offset === '0' }
-        : { detail: 'Synthetic organization queue unavailable' }
+      body = status === 200 ? page(state, call.params) : { detail: 'Synthetic organization queue unavailable' }
     } else if (call.path.endsWith('/evidence')) {
       assert.equal(call.method, 'GET'); assert.ok(state.rows.some((item) => call.path === `${listPath}/${item.id}/evidence`))
       contentType = 'image/png'
@@ -71,14 +99,16 @@ async function respond(state, incoming, outgoing) {
       } else {
         assert.ok(['approve', 'reject'].includes(call.payload.decision))
         assert.ok(Object.keys(call.payload).every((key) => ['decision', 'note'].includes(key)))
-        status = state.decisionStatus
+        const decidedElsewhere = item.status !== 'pending'
+        status = decidedElsewhere ? 409 : state.decisionStatus
         if (status === 200) {
           assert.ok(call.payload.decision !== 'approve' || item.organization_name !== null, 'Legacy approval must never be sent')
           Object.assign(item, { status: call.payload.decision === 'approve' ? 'approved' : 'rejected',
             credential_email_status: call.payload.decision === 'approve' ? 'pending' : null,
             reviewed_at: '2026-11-02T08:00:00Z', reviewed_by: reviewer.id, review_note: call.payload.note ?? '' })
           body = item
-        } else body = { detail: status === 409 ? 'An organization with this name already exists.' : 'Synthetic provisioning unavailable.' }
+        } else if (decidedElsewhere) body = { detail: 'Organization admission request already has a different decision' }
+        else body = { detail: status === 409 ? 'An organization with this name already exists.' : 'Synthetic provisioning unavailable.' }
       }
     }
     Object.assign(call, { status, response: structuredClone(body) }); state.calls.push(call); state.receipt.requests.push(call)

@@ -1,9 +1,77 @@
 // Run from web-a: ORGANIZATION_ADMISSIONS_ARTIFACTS=<persistent directory> BROWSER_SKILL_ROOT=<browser skill> node tests/organization-admissions.browser.mjs
 // QA_MODE=before captures the unchanged UI with the same synthetic payloads.
 import { button, enabledButton, exact, runBrowser, visible } from './organization-admission-harness.browser.mjs'
-import { bounded, responseBarrier } from './organization-admission-fixture.browser.mjs'
+import { bounded, listPath, responseBarrier, uuid } from './organization-admission-fixture.browser.mjs'
 
 await runBrowser(async ({ scenario, capture, verify, receipt }) => {
+  if (receipt.mode !== 'before') await scenario({ width: 1440, theme: 'light' }, async (page, state) => {
+    const review = (id) => page.locator(`button[aria-label="Review request from founder-${id}@example.test"]`)
+    const filter = page.locator('main select')
+    await visible(review(1))
+    await filter.selectOption('approved')
+    await visible(review(5))
+    for (const [status, id, action] of [['pending', 1, 'Reject request'], ['approved', 5, 'Retry credentials email']]) {
+      const reads = () => state.calls.filter((call) => call.path === listPath && call.params.status === status).length
+      const previous = reads()
+      await page.evaluate(() => window.dispatchEvent(new Event('offline')))
+      await filter.selectOption(status)
+      await review(id).click()
+      await visible(button(page, action))
+      verify(`${status}: re-entry is using cached rows while offline`, reads(), previous)
+      verify(`${action} cannot act on a paused refresh`, await button(page, action).isDisabled())
+      if (status === 'pending') verify('confirmation is disabled while offline', await page.locator('main input[type="checkbox"]').isDisabled())
+      const resumed = responseBarrier(state, (call) => call.path === listPath && call.params.status === status)
+      await page.evaluate(() => window.dispatchEvent(new Event('online')))
+      await bounded(resumed.entered)
+      verify(`${action} waits for the resumed read`, await button(page, action).isDisabled())
+      resumed.release()
+      await visible(enabledButton(page, action))
+      await button(page, 'Back to requests').click()
+    }
+    verify('reconnection never queued a mutation', state.calls.filter((call) => call.method === 'POST').length, 0)
+  })
+  if (receipt.mode !== 'before') await scenario({ width: 1440, theme: 'light', poll: true }, async (page, state) => {
+    const review = (number) => page.locator(`button[aria-label="Review request from founder-${number}@example.test"]`)
+    const poll = async (status) => {
+      const held = responseBarrier(state, (call) => call.path === listPath && call.params.status === status)
+      await page.evaluate(() => window.runAdmissionPoll())
+      await bounded(held.entered)
+      return held
+    }
+    await visible(review(1))
+    const stale = await poll('pending')
+    await page.locator('main select').selectOption('approved')
+    await visible(review(5))
+    stale.release()
+    await bounded(stale.completed)
+    await review(5).click()
+    await visible(enabledButton(page, 'Retry credentials email'))
+    // Newly approved requests displace the selected row from this page.
+    for (let id = 100; id < 150; id++) {
+      state.arrive(id, `New applicant ${id}`)
+      state.rows.at(-1).created_at = '2026-11-02T07:00:00Z'
+      state.decideElsewhere(id)
+    }
+    const refresh = await poll('approved')
+    await visible(page.locator('[role="status"]').filter({ hasText: 'Refreshing request status' }))
+    refresh.release()
+    await page.locator('[role="status"]').filter({ hasText: 'Refreshing request status' }).waitFor({ state: 'detached' })
+    verify('a removed request cannot retry its credentials email', await button(page, 'Retry credentials email').isDisabled())
+    await button(page, 'Back to requests').click()
+    await page.locator('main select').selectOption('pending')
+    await visible(review(1))
+    await review(1).click()
+    await page.locator('main input[type="checkbox"]').check()
+    await visible(enabledButton(page, 'Approve request'))
+    state.decideElsewhere(1)
+    const pending = await poll('pending')
+    await visible(page.locator('[role="status"]').filter({ hasText: 'Refreshing request status' }))
+    pending.release()
+    await page.locator('[role="status"]').filter({ hasText: 'Refreshing request status' }).waitFor({ state: 'detached' })
+    verify('a removed selection cannot submit the old confirmation', await page.evaluate(() => [...document.querySelectorAll('main form button, main form textarea, main form input')].every((el) => el.disabled)))
+    verify('neither poll made a decision or retried an email', state.calls.filter((call) => call.method === 'POST').length, 0)
+    await capture(page, state, 'removed-by-poll')
+  })
   for (const width of [390, 1440]) for (const theme of ['light', 'dark']) await scenario({ width, theme }, async (page, state) => {
     const review = (number) => page.locator(`button[aria-label="Review request from founder-${number}@example.test"]`)
     const errorToast = (message) => page.locator('[data-sonner-toast][data-type="error"] [data-title]').filter({ hasText: exact(message) })
@@ -11,12 +79,10 @@ await runBrowser(async ({ scenario, capture, verify, receipt }) => {
     if (receipt.mode !== 'before') {
       verify('queue displays organization name', await page.evaluate(() => document.querySelector('main li h2')?.textContent), 'Synthetic International Operations')
       verify('queue displays explicit legacy name absence', await page.evaluate(() => [...document.querySelectorAll('main li h2')].some((heading) => heading.textContent === 'Organization name not provided')))
-      await enabledButton(page, 'Next').click()
-      await visible(page.locator('[role="status"]').filter({ hasText: exact('Page 2') }))
-      verify('next page uses offset fifty', state.calls.some((call) => call.params.offset === '50'))
+      verify('a short queue has nowhere to go', await page.evaluate(() => [...document.querySelectorAll('nav[aria-label="Organization admission pages"] button')].map((el) => el.disabled)), [true, true, true])
       await page.locator('main select').selectOption('approved')
       await visible(review(3))
-      verify('filter returns to page one', state.calls.some((call) => call.params.status === 'approved' && call.params.offset === '0'))
+      verify('a filter reads its own head, without a position or an offset', state.calls.filter((call) => call.path === listPath).at(-1).params, { status: 'approved', limit: '50' })
       await page.locator('main select').selectOption('pending'); await visible(review(1))
     }
     await review(1).focus(); await review(1).press('Enter')
@@ -47,11 +113,11 @@ await runBrowser(async ({ scenario, capture, verify, receipt }) => {
     state.decisionStatus = 409
     if (receipt.mode !== 'before') await page.locator('main input[type="checkbox"]').check()
     await enabledButton(page, 'Approve request').click(); await visible(errorToast('An organization with this name already exists.'))
-    await capture(page, state, 'conflict')
     if (receipt.mode !== 'before') {
       verify('conflict preserves server cause', await page.evaluate(() => [...document.querySelectorAll('[data-sonner-toast][data-type="error"] [data-title]')].some((toast) => toast.textContent.includes('An organization with this name already exists.'))))
       verify('conflict never mislabels provisioning as race', await page.evaluate(() => !document.querySelector('main')?.textContent.includes('This request has already changed.')))
     }
+    await capture(page, state, 'conflict')
     await button(page, 'Back to requests').click(); await visible(review(1))
     if (receipt.mode !== 'before') {
       verify('back restores queue heading focus', await page.evaluate(() => document.activeElement === document.querySelector('#payments-panel-admissions h2')))
@@ -103,5 +169,59 @@ await runBrowser(async ({ scenario, capture, verify, receipt }) => {
       await button(page, 'Retry').click()
       await visible(page.locator('[role="status"]').filter({ hasText: exact('No pending requests. New requests will appear here after submission.') }))
     }
+  })
+  if (receipt.mode !== 'before') for (const width of [390, 1440]) for (const theme of ['light', 'dark']) await scenario({ width, theme, queue: 'long' }, async (page, state) => {
+    const review = (number) => page.locator(`button[aria-label="Review request from founder-${number}@example.test"]`)
+    const shown = () => page.evaluate(() => [...document.querySelectorAll('main li button[aria-label]')].map((el) => Number(/founder-(\d+)@/u.exec(el.getAttribute('aria-label'))[1])))
+    const pageNumber = (number) => visible(page.locator('[role="status"]').filter({ hasText: exact(`Page ${number}`) }))
+    const listings = () => state.calls.filter((call) => call.path === listPath)
+    const posts = () => state.calls.filter((call) => call.method === 'POST')
+    const errorToast = (message) => page.locator('[data-sonner-toast][data-type="error"] [data-title]').filter({ hasText: exact(message) })
+    const nav = (name) => button(page, name)
+
+    await visible(review(1))
+    verify('the head page holds the fifty newest requests', (await shown()).length, 50)
+    verify('the head names neither a position nor an offset', listings().every((call) => call.params.cursor === undefined && call.params.offset === undefined))
+
+    // Another reviewer decides the request the next position points at and one above it, and a request arrives above the queue.
+    state.decideElsewhere(56, 57); state.arrive(0, 'Synthetic Late Arrival')
+    await nav('Next').click(); await pageNumber(2); await visible(review(58))
+    const resumed = listings().at(-1).params
+    verify('next resumes strictly after a request that has left the queue', [state.positions.get(resumed.cursor)?.id, resumed.offset, await shown()], [uuid(57), undefined, [58, 59]])
+    await capture(page, state, 'cursor-page-two')
+
+    await nav('Previous').click(); await pageNumber(1); await visible(review(0))
+    verify('previous reads the head again and finds the new arrival', (await shown()).slice(0, 3), [0, 1, 2])
+    verify('previous goes back one page and no further', await page.evaluate(() => [...document.querySelectorAll('nav[aria-label="Organization admission pages"] button')].map((el) => el.disabled)), [true, true, false])
+
+    await nav('Next').click(); await pageNumber(2); await visible(review(59))
+    verify('the next page is the first unseen request', await shown(), [59])
+    // The newest requests are read again on the way back: wait for that read, not for the cached page that shows meanwhile.
+    const head = responseBarrier(state, (call) => call.path === listPath && call.params.status === 'pending' && call.params.cursor === undefined)
+    await nav('Newest requests').click(); await bounded(head.entered); head.release()
+    await pageNumber(1); await visible(review(0))
+    verify('the way back to the newest requests drops every position', [listings().at(-1).params.cursor, listings().at(-1).params.offset, (await shown()).length], [undefined, undefined, 50])
+    await nav('Next').click(); await pageNumber(2); await visible(review(59))
+    await page.locator('main select').selectOption('approved'); await visible(review(3))
+    verify('a filter change drops the history', [listings().at(-1).params.status, listings().at(-1).params.cursor], ['approved', undefined])
+    await page.locator('main select').selectOption('pending'); await pageNumber(1); await visible(review(0))
+
+    // The last request of the tail is decided elsewhere while its form is open.
+    await nav('Next').click(); await pageNumber(2); await visible(review(59)); await review(59).click()
+    await visible(button(page, 'Approve request'))
+    state.decideElsewhere(59)
+    await page.locator('main input[type="checkbox"]').check()
+    await enabledButton(page, 'Approve request').click()
+    await visible(errorToast('Organization admission request already has a different decision'))
+    verify('the form acted on the request that was open and nothing else', posts().map((call) => call.path), [`${listPath}/${uuid(59)}/decision`])
+    await page.waitForFunction(() => [...document.querySelectorAll('main form button')].every((el) => el.disabled), undefined, { timeout: 15_000 })
+    verify('a conflict leaves no usable decision', await page.evaluate(() => [...document.querySelectorAll('main form button, main form textarea, main form input')].every((el) => el.disabled)))
+    await button(page, 'Back to requests').click()
+    await visible(page.locator('[role="status"]').filter({ hasText: exact('No pending requests. Return to the previous page.') }))
+    verify('the empty tail offers no request to act on', await page.evaluate(() => document.querySelectorAll('main li').length), 0)
+    verify('the empty tail can step back or return to the newest', await page.evaluate(() => [...document.querySelectorAll('nav[aria-label="Organization admission pages"] button')].map((el) => el.disabled)), [false, false, true])
+    await capture(page, state, 'cursor-empty-tail')
+    await nav('Previous').click(); await pageNumber(1); await visible(review(58))
+    verify('stepping back lands on the head without the decided request', [(await shown()).includes(59), posts().length], [false, 1])
   })
 })
