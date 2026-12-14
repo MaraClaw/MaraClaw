@@ -47,6 +47,23 @@ test('a notice page request preserves the owner and cancellation', async (t) => 
   assertForwardsCancellation([request?.signal], controller)
 })
 
+for (const invalid of [
+  { notice, agents },
+  { notice, agents, next_cursor: '' },
+  { notice, agents, next_cursor: 7 },
+  { notice, agents: [{ ...agents[0], agent_id: 'invalid' }], next_cursor: null },
+  { notice, agents: [{ ...agents[0], update: { ...update, can_upgrade: 'yes' } }], next_cursor: null },
+  { notice: { ...notice, created_at: 'yesterday' }, agents, next_cursor: null },
+  { notice: { ...notice, id: agentId }, agents, next_cursor: null },
+]) {
+  test(`a malformed notice page fails closed at the client boundary: ${JSON.stringify(invalid)}`, async (t) => {
+    // Given
+    t.mock.method(globalThis, 'fetch', async () => Response.json(invalid))
+    // When / Then
+    await assert.rejects(getOpenClawUpdatePage(notice.id, null), ZodError)
+  })
+}
+
 test('status requests preserve owner and cancellation and accept a null notice and run', async (t) => {
   // Given
   const controller = new AbortController()
@@ -126,4 +143,16 @@ test('aborted status response cannot release the gate even if fetch resolves', a
   t.mock.method(globalThis, 'fetch', async () => { controller.abort(); return Response.json(update) })
   // When / Then
   await assert.rejects(getAgentOpenClawUpdate(agentId, { signal: controller.signal }), { name: 'AbortError' })
+})
+
+test('a retired session cannot read a notice page response', async (t) => {
+  // Given
+  const response = Promise.withResolvers<Response>()
+  t.mock.method(globalThis, 'fetch', () => response.promise)
+  const request = getOpenClawUpdatePage(notice.id, 'gAAAA', { owner: authSession.capture() })
+  // When
+  authSession.logout(authSession.capture())
+  response.resolve(Response.json({ notice, agents, next_cursor: null }))
+  // Then
+  await assert.rejects(request, StaleSessionError)
 })
