@@ -7,7 +7,7 @@ Scope: query-option factories, context providers, session ownership and consumer
 ### Query-option factories
 - `admin-audit-options.ts`: validated audit queries (recent list and cursor page).
 - `admission-options.ts`: admission query keys, reads and decision cache updates.
-- `organization-admission-options.ts`: new-organization status/offset reads, guarded decisions and credentials-email retry.
+- `organization-admission-options.ts`: new-organization status/cursor reads (`staleTime: 0`, so a filter or page change always reads the queue again), guarded decisions and credentials-email retry.
 - `notification-options.ts`: notification keys, reads, read/archive/restore cache updates.
 - `agent-deletion-options.ts`: deletion queue/detail reads and the approval mutation.
 - `agent-transfer-options.ts`: transfer source/recipient reads and the ownership-transfer mutation.
