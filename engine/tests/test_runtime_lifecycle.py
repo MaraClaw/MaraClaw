@@ -117,6 +117,7 @@ def fake_http_pools(monkeypatch: pytest.MonkeyPatch, events: list[str]) -> None:
     monkeypatch.setattr(lifecycle, "shutdown_outbound_client", close("outbound"))
     monkeypatch.setattr(lifecycle, "shutdown_tavily_client", close("tavily"))
     monkeypatch.setattr(lifecycle, "shutdown_smithery_http", close("smithery"))
+    monkeypatch.setattr(lifecycle, "shutdown_skill_transport", close("skills"))
     monkeypatch.setattr(lifecycle, "shutdown_mcp_sessions", close("mcp"))
 
 
@@ -127,7 +128,7 @@ async def test_shutdown_closes_tavily_then_mcp_after_outbound_client(monkeypatch
     runtime = lifecycle.Runtime()
     runtime.pool_attempted = True
     await runtime.stop()
-    assert events == ["database", "redis", "llm", "outbound", "tavily", "smithery", "mcp"]
+    assert events == ["database", "redis", "llm", "outbound", "tavily", "smithery", "skills", "mcp"]
 
 
 async def test_shutdown_closes_thread_workers_before_the_database_and_reopens_for_a_new_lifespan(

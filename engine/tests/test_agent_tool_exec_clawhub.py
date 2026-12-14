@@ -6,10 +6,10 @@ import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Self
 
 import httpx
 import pytest
+from tests.skill_http_fakes import skill_pools
 
 from app.core.json_types import JsonObject
 from app.services import skill_provider
@@ -170,20 +170,6 @@ class _UpstreamResponse:
         return self._payload
 
 
-class _UpstreamClient:
-    def __init__(self, answer: Callable[[], Awaitable[_UpstreamResponse]]) -> None:
-        self._answer = answer
-
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(self, *_exc: object) -> bool:
-        return False
-
-    async def get(self, _url: str, **_kwargs: object) -> _UpstreamResponse:
-        return await self._answer()
-
-
 async def _search_through_the_real_fetch(
     monkeypatch: pytest.MonkeyPatch, answer: Callable[[], Awaitable[_UpstreamResponse]]
 ):
@@ -193,9 +179,13 @@ async def _search_through_the_real_fetch(
     async def get_key(_tenant_id: str) -> str:
         return "key"
 
+    async def respond(_request: httpx.Request) -> httpx.Response:
+        upstream = await answer()
+        return httpx.Response(upstream.status_code, json=upstream.json(), headers=upstream.headers)
+
     monkeypatch.setattr(skills, "_get_clawhub_key", get_key)
-    monkeypatch.setattr(httpx, "AsyncClient", lambda *_args, **_kwargs: _UpstreamClient(answer))
-    return await _target()._search_clawhub(uuid.uuid4(), {"query": "topic"})
+    async with skill_pools(httpx.MockTransport(respond)):
+        return await _target()._search_clawhub(uuid.uuid4(), {"query": "topic"})
 
 
 async def test_search_lists_at_most_the_capped_number_of_results_from_the_shared_fetch(

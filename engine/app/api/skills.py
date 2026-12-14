@@ -51,6 +51,7 @@ from app.services.skill_provider import (
     public_clawhub_url as _public_clawhub_url,
 )
 from app.services.skill_refresh import SkillRefreshIn, SkillRefreshResponse, refresh_skill
+from app.services.skill_transport import SkillDownloadBudget
 
 router = APIRouter(prefix="/skills", tags=["skills"])
 
@@ -243,7 +244,7 @@ async def clawhub_detail(slug: str, current_user: UserRecord = Depends(get_curre
     tenant_id = str(current_user.tenant_id) if current_user.tenant_id else None
     api_key = await _get_clawhub_key(tenant_id)
     try:
-        data, _ = await _fetch_clawhub_skill_meta(slug, api_key=api_key)
+        data, _ = await _fetch_clawhub_skill_meta(slug, api_key=api_key, budget=SkillDownloadBudget())
         return data
     except HTTPException:
         raise
@@ -259,13 +260,14 @@ async def install_from_clawhub(
     tenant_id = str(current_user.tenant_id) if current_user.tenant_id else None
     slug = body.slug
 
-    # 1. Fetch metadata from ClawHub (with retry for rate limits)
+    # 1. Fetch metadata from ClawHub (with retry for rate limits); one download budget covers it and the archive.
     api_key = await _get_clawhub_key(tenant_id)
+    budget = SkillDownloadBudget()
     meta: ClawHubPayload | None = None
     meta_base = None
     for attempt in range(3):
         try:
-            meta, meta_base = await _fetch_clawhub_skill_meta(slug, api_key=api_key)
+            meta, meta_base = await _fetch_clawhub_skill_meta(slug, api_key=api_key, budget=budget)
             break
         except HTTPException:
             raise
@@ -292,7 +294,7 @@ async def install_from_clawhub(
 
     # 3. Fetch files from the ClawHub archive
     files, archive_base = await _fetch_clawhub_skill_archive(
-        slug, api_key=api_key, preferred_base=meta_base, version=body.version
+        slug, api_key=api_key, preferred_base=meta_base, version=body.version, budget=budget
     )
     source_metadata = SkillSource(slug=slug, owner=handle, requested_version=body.version, archive_source=archive_base)
 
@@ -356,7 +358,7 @@ async def import_from_url(
     owner, repo, branch, path = parsed["owner"], parsed["repo"], parsed["branch"], parsed["path"]
 
     # Fetch files
-    files = await _fetch_github_directory(owner, repo, path, branch, token=token)
+    files = await _fetch_github_directory(owner, repo, path, branch, token=token, budget=SkillDownloadBudget())
     if not files:
         raise HTTPException(404, "No files found at the specified path")
 
@@ -404,7 +406,7 @@ async def preview_url_import(
 
     owner, repo, branch, path = parsed["owner"], parsed["repo"], parsed["branch"], parsed["path"]
 
-    files = await _fetch_github_directory(owner, repo, path, branch, token=token)
+    files = await _fetch_github_directory(owner, repo, path, branch, token=token, budget=SkillDownloadBudget())
     if not files:
         raise HTTPException(404, "No files found at the specified path")
 

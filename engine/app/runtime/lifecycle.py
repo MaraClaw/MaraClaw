@@ -38,6 +38,7 @@ from app.services.mcp_client import shutdown_mcp_sessions
 from app.services.openclaw_routing import close_wake_admission, drain_wake_tasks, open_wake_admission
 from app.services.realtime import realtime_router
 from app.services.scheduler_tasks import start_schedule_tasks, stop_schedule_tasks
+from app.services.skill_transport import shutdown_skill_transport
 from app.services.smithery_http import shutdown_smithery_http
 from app.services.tavily.http_client import shutdown_tavily_client
 from app.services.trigger_daemon import close_trigger_admission, drain_trigger_tasks, open_trigger_admission
@@ -510,6 +511,7 @@ class Runtime:
             await cleanup("outbound HTTP client", shutdown_outbound_client)
             await cleanup("Tavily HTTP client", shutdown_tavily_client)
             await cleanup("Smithery HTTP clients", shutdown_smithery_http)
+            await cleanup("skill download HTTP clients", shutdown_skill_transport)
             await cleanup("MCP sessions", shutdown_mcp_sessions)
         if self.logging_attempted:
             try:

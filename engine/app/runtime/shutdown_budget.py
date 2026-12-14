@@ -38,8 +38,9 @@ TAIL_SHARES: dict[str, float] = {
     "redis": 2,
     "LLM clients": 2,
     "outbound HTTP client": 1,
-    "Tavily HTTP client": 1,
+    "Tavily HTTP client": 0.5,
     "Smithery HTTP clients": 1,
+    "skill download HTTP clients": 0.5,
     "MCP sessions": 3,
     "logging": 2,
 }

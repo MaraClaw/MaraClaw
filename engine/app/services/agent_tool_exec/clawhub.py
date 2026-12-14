@@ -4,6 +4,7 @@ import uuid
 from pathlib import Path
 
 from app.services import agent_tools
+from app.services.skill_transport import SkillDownloadBudget
 from app.services.storage_runtime.skill_install import install_agent_skill
 
 from .registry import ToolArguments
@@ -72,6 +73,8 @@ async def _install_skill(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
 
     is_url = source.startswith(("http://", "https://"))
     try:
+        # One download budget covers the whole install; a refused download ends it before anything is written.
+        budget = SkillDownloadBudget()
         if is_url:
             from app.api.skills import _fetch_github_directory, _get_github_token, _parse_github_url
 
@@ -85,7 +88,7 @@ async def _install_skill(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
                 return "❌ Invalid skill folder name."
             tenant_id = await agent_tools._get_agent_tenant_id(agent_id)
             token = await _get_github_token(tenant_id)
-            files = await _fetch_github_directory(owner, repo, path, branch, token)
+            files = await _fetch_github_directory(owner, repo, path, branch, token, budget=budget)
             if not files:
                 return "❌ No files found at the specified URL."
         else:
@@ -97,11 +100,13 @@ async def _install_skill(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
             tenant_id = await agent_tools._get_agent_tenant_id(agent_id)
             api_key = await _get_clawhub_key(tenant_id)
             try:
-                _meta, meta_base = await _fetch_clawhub_skill_meta(slug, api_key=api_key)
+                _meta, meta_base = await _fetch_clawhub_skill_meta(slug, api_key=api_key, budget=budget)
             except Exception as error:
                 return f"Failed to connect to ClawHub: {str(error)[:200]}"
 
-            files, _ = await _fetch_clawhub_skill_archive(slug, api_key=api_key, preferred_base=meta_base)
+            files, _ = await _fetch_clawhub_skill_archive(
+                slug, api_key=api_key, preferred_base=meta_base, budget=budget
+            )
             if not files:
                 return f"❌ No files found for skill '{slug}' in the ClawHub archive."
 
