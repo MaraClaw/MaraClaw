@@ -7,6 +7,7 @@ from pydantic import JsonValue, TypeAdapter
 from app.api.admin import list_company_picker_options, toggle_company
 from app.api.enterprise import list_invitation_codes_page
 from app.api.files import list_files_page, list_installed_skills, read_file
+from app.api.pages import list_pages_page
 from app.api.skills import install_from_clawhub, refresh_registry_skill
 from app.api.upload import UploadPolicy
 from app.core.domain.activity import ActivityAction
@@ -191,6 +192,7 @@ AUDITED_HTTP_ENDPOINTS = frozenset(
         list_company_picker_options,
         toggle_company,
         list_invitation_codes_page,
+        list_pages_page,
         list_installed_skills,
     }
 )

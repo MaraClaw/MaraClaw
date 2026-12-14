@@ -15427,6 +15427,85 @@
         "title": "PublishNoticeOut",
         "type": "object"
       },
+      "PublishedPageCursorPage": {
+        "description": "One newest-first page of an agent's published shelf; ``next_cursor`` is null on the last page.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PublishedPageResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "PublishedPageCursorPage",
+        "type": "object"
+      },
+      "PublishedPageResponse": {
+        "properties": {
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "short_id": {
+            "title": "Short Id",
+            "type": "string"
+          },
+          "source_path": {
+            "title": "Source Path",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          },
+          "view_count": {
+            "title": "View Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "short_id",
+          "source_path",
+          "title",
+          "view_count",
+          "created_at",
+          "url"
+        ],
+        "title": "PublishedPageResponse",
+        "type": "object"
+      },
       "ReadOnlySessionDetail": {
         "additionalProperties": false,
         "properties": {
@@ -44762,7 +44841,7 @@
     },
     "/api/pages/": {
       "post": {
-        "description": "Publish an HTML workspace file as a public /p/{short_id} page.",
+        "description": "Publish an HTML workspace file as a public /p/{short_id} page; the answer is the row this request created.",
         "operationId": "post_2f6170692f70616765732f",
         "requestBody": {
           "content": {
@@ -44858,6 +44937,84 @@
           }
         ],
         "summary": "List Pages",
+        "tags": [
+          "pages"
+        ]
+      }
+    },
+    "/api/pages/page": {
+      "get": {
+        "description": "One newest-first page of the agent's published pages; ``next_cursor`` continues only this agent's shelf.",
+        "operationId": "get_2f6170692f70616765732f70616765",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublishedPageCursorPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Pages Page",
         "tags": [
           "pages"
         ]
@@ -50499,6 +50656,7 @@
       "PressureKind",
       "PressureResource",
       "ProgressUpdate",
+      "PublishedPageCursorPage",
       "ReadSelectedRequest",
       "RegisterInitRequest",
       "RegisterInitResponse",
@@ -50898,6 +51056,8 @@
       "PressureKind",
       "PressureResource",
       "ProgressUpdate",
+      "PublishedPageCursorPage",
+      "PublishedPageResponse",
       "ReadOnlySessionDetail",
       "ReadOnlySessionErrorEvent",
       "ReadSelectedRequest",

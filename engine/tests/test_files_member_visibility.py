@@ -163,7 +163,6 @@ async def api(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytes
     write = AsyncMock(return_value=WorkspaceWriteResult(True, "workspace/note.md", "ok"))
     delete = AsyncMock(return_value=WorkspaceWriteResult(True, "workspace/note.md", "ok"))
     revision_lookup = AsyncMock(return_value=None)
-    publish = AsyncMock(return_value="Published successfully")
     page = SimpleNamespace(
         id=uuid.uuid4(),
         short_id="abc12345",
@@ -172,13 +171,13 @@ async def api(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytes
         view_count=0,
         created_at=None,
     )
+    publish = AsyncMock(return_value=page)
     for module in (files_api, file_previews):
         monkeypatch.setattr(module, "get_storage_backend", lambda: storage)
         monkeypatch.setattr(module, "check_agent_access", AsyncMock(return_value=(None, "manage")))
         monkeypatch.setattr(module, "load_user_from_access_token", AsyncMock(return_value=user))
     monkeypatch.setattr(pages_api, "check_agent_access", AsyncMock(return_value=(None, "manage")))
-    monkeypatch.setattr(pages_api.published_page_dao, "list_for_agent", AsyncMock(return_value=[page]))
-    monkeypatch.setattr("app.services.agent_tool_exec.publish._publish_page", publish)
+    monkeypatch.setattr("app.services.agent_tool_exec.publish.publish_workspace_page", publish)
     monkeypatch.setattr(files_api, "_write_workspace_file", write)
     monkeypatch.setattr(files_api, "_delete_workspace_file", delete)
     monkeypatch.setattr(files_api, "refresh_workspace_usage_after_delete", AsyncMock())

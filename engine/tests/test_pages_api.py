@@ -68,7 +68,7 @@ async def test_publish_page_rejects_tool_errors(refusal: str, status: int) -> No
     body = pages_api.PagePublish(agent_id=uuid.uuid4(), path="workspace/notes.txt")
     with (
         patch.object(pages_api, "check_agent_access", AsyncMock(return_value=(None, "manage"))),
-        patch("app.services.agent_tool_exec.publish._publish_page", AsyncMock(return_value=refusal)),
+        patch("app.services.agent_tool_exec.publish.publish_workspace_page", AsyncMock(return_value=refusal)),
         pytest.raises(HTTPException) as error,
     ):
         await pages_api.publish_page(body, _user())

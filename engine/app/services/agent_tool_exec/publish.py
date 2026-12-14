@@ -9,6 +9,7 @@ from typing import Final
 from app.config import get_settings
 from app.dao.agent_dao import agent_dao
 from app.dao.published_page_dao import published_page_dao
+from app.records.published_page import PublishedPageRecord
 from app.services.agent_tool_exec.registry import ToolArguments
 from app.services.platform_service import PublicBaseUrlNotConfiguredError, platform_service
 from app.services.storage_runtime import get_storage_backend, normalize_storage_key
@@ -35,11 +36,8 @@ def _published_page_storage_key(agent_id: uuid.UUID, path: str) -> str | None:
     return storage_key
 
 
-async def _publish_page(agent_id: uuid.UUID, user_id: uuid.UUID, ws: Path, arguments: ToolArguments) -> str:
-    """Publish an HTML file as a public page."""
-    _ = ws
-    path_value = arguments.get("path", "")
-    path = path_value if isinstance(path_value, str) else ""
+async def publish_workspace_page(agent_id: uuid.UUID, user_id: uuid.UUID, path: str) -> PublishedPageRecord | str:
+    """Publish an agent-relative HTML file; the row its own insert returned, or the refusal text."""
     if not path:
         return "Missing required argument 'path'"
 
@@ -74,7 +72,7 @@ async def _publish_page(agent_id: uuid.UUID, user_id: uuid.UUID, ws: Path, argum
         tenant_id = None
 
     try:
-        _ = await published_page_dao.create(
+        return await published_page_dao.create(
             obj_in={
                 "short_id": short_id,
                 "agent_id": agent_id,
@@ -88,12 +86,21 @@ async def _publish_page(agent_id: uuid.UUID, user_id: uuid.UUID, ws: Path, argum
     except Exception as e:
         return f"Failed to publish: {e}"
 
+
+async def _publish_page(agent_id: uuid.UUID, user_id: uuid.UUID, ws: Path, arguments: ToolArguments) -> str:
+    """Publish an HTML file as a public page."""
+    _ = ws
+    path_value = arguments.get("path", "")
+    page = await publish_workspace_page(agent_id, user_id, path_value if isinstance(path_value, str) else "")
+    if isinstance(page, str):
+        return page
+
     try:
         public_base = await platform_service.get_public_base_url()
     except PublicBaseUrlNotConfiguredError:
         public_base = ""
     if not public_base:
-        url = f"/p/{short_id}"
+        url = f"/p/{page.short_id}"
         url_note = (
             "\n\n> Note: PUBLIC_BASE_URL is not configured on this server. "
             "The link above is a relative path - prepend your server's domain "
@@ -101,13 +108,13 @@ async def _publish_page(agent_id: uuid.UUID, user_id: uuid.UUID, ws: Path, argum
             "the agent generate complete links automatically."
         )
     else:
-        url = f"{public_base}/p/{short_id}"
+        url = f"{public_base}/p/{page.short_id}"
         url_note = ""
 
     return (
         "Published successfully!\n\n"
         f"Public URL: {url}\n"
-        f"Title: {title}\n\n"
+        f"Title: {page.title}\n\n"
         f"Anyone can access this page without logging in.{url_note}"
     )
 

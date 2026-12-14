@@ -1,9 +1,9 @@
 """Public pages API - serves published HTML without authentication."""
 
 import uuid
-from pathlib import Path
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
@@ -13,7 +13,13 @@ from app.core.security import get_current_user
 from app.dao.published_page_dao import published_page_dao
 from app.records.published_page import PublishedPageRecord
 from app.records.user import UserRecord
-from app.schemas.content_response_catalog import DeletedAcknowledgement, PublishedPageResponse
+from app.schemas.content_response_catalog import (
+    MAX_PUBLISHED_PAGE_CURSOR_LENGTH,
+    DeletedAcknowledgement,
+    PublishedPageCursor,
+    PublishedPageCursorPage,
+    PublishedPageResponse,
+)
 from app.services.file_storage_paths import require_member_visible_path
 from app.services.storage import get_storage_backend, normalize_storage_key
 from app.services.storage_runtime import StorageReadLimitExceededError
@@ -96,25 +102,42 @@ async def list_pages(
     return [_page_payload(p) for p in pages]
 
 
+def _shelf_cursor(agent_id: uuid.UUID, last: PublishedPageRecord) -> str:
+    if last.created_at is None:
+        raise ValueError("Persisted published page has no creation timestamp")
+    return PublishedPageCursor(agent_id=agent_id, created_at=last.created_at, id=last.id).encode()
+
+
+@router.get("/page", response_model=PublishedPageCursorPage)
+async def list_pages_page(
+    agent_id: uuid.UUID,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    cursor: Annotated[str | None, Query(max_length=MAX_PUBLISHED_PAGE_CURSOR_LENGTH)] = None,
+    current_user: UserRecord = Depends(get_current_user),
+) -> PublishedPageCursorPage:
+    """One newest-first page of the agent's published pages; ``next_cursor`` continues only this agent's shelf."""
+    _ = await check_agent_access(current_user, agent_id)
+    before = PublishedPageCursor.decode(cursor, agent_id) if cursor is not None else None
+    rows = await published_page_dao.list_page_for_agent(agent_id, limit=limit + 1, before=before)
+    page = rows[:limit]
+    next_cursor = _shelf_cursor(agent_id, page[-1]) if len(rows) > limit else None
+    return {"items": [_page_payload(p) for p in page], "next_cursor": next_cursor}
+
+
 @publish_router.post("/", response_model=dict[str, object])
 async def publish_page(
     body: PagePublish, current_user: UserRecord = Depends(get_current_user)
 ) -> PublishedPageResponse:
-    """Publish an HTML workspace file as a public /p/{short_id} page."""
-    from app.services.agent_tool_exec.publish import PAGE_TOO_LARGE_PREFIX, _publish_page
+    """Publish an HTML workspace file as a public /p/{short_id} page; the answer is the row this request created."""
+    from app.services.agent_tool_exec.publish import PAGE_TOO_LARGE_PREFIX, publish_workspace_page
 
     _agent, access_level = await check_agent_access(current_user, body.agent_id)
     _require_manage(current_user, access_level)
     require_member_visible_path(body.agent_id, body.path)
 
-    result = await _publish_page(body.agent_id, current_user.id, Path(), {"path": body.path})
-    if not result.startswith("Published successfully"):
-        raise HTTPException(status_code=413 if result.startswith(PAGE_TOO_LARGE_PREFIX) else 400, detail=result)
-
-    pages = await published_page_dao.list_for_agent(body.agent_id)
-    published = next((p for p in pages if p.source_path == body.path), pages[0] if pages else None)
-    if published is None:
-        raise HTTPException(status_code=500, detail="Page published but could not be loaded")
+    published = await publish_workspace_page(body.agent_id, current_user.id, body.path)
+    if isinstance(published, str):
+        raise HTTPException(status_code=413 if published.startswith(PAGE_TOO_LARGE_PREFIX) else 400, detail=published)
     return _page_payload(published)
 
 
