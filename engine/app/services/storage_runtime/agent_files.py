@@ -8,12 +8,15 @@ channel handlers and background services do not manually assemble
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, override
 from unicodedata import category
 
+from app.services.storage_runtime.base import ConditionalWriteResult, WriteCondition
 from app.services.storage_runtime.facade import get_storage_backend, guess_content_type
+from app.services.storage_runtime.upload_source import UploadSource
 from app.services.storage_runtime.utils import normalize_storage_key
 
 
@@ -89,13 +92,46 @@ async def store_agent_upload(
     No caller reads a local path, so none is materialized; the third slot only keeps existing unpacking intact.
     """
     storage = get_storage_backend()
+    return await _publish_upload(
+        agent_id, filename, content_type, lambda key, kind: storage.create_bytes_if_absent(key, data, kind)
+    )
+
+
+async def store_agent_upload_source(
+    agent_id: uuid.UUID | str,
+    filename: str,
+    source: UploadSource,
+    *,
+    content_type: str | None = None,
+) -> tuple[str, str, None]:
+    """``store_agent_upload`` for a body in an open file, streamed by the source-based conditional create.
+
+    The caller owns ``source`` and closes it. A name already taken sends the same source again, rewound, under the next.
+    """
+    storage = get_storage_backend()
+    return await _publish_upload(
+        agent_id,
+        filename,
+        content_type,
+        lambda key, kind: storage.write_source_if_match(
+            key, source, condition=WriteCondition(require_absent=True), content_type=kind
+        ),
+    )
+
+
+async def _publish_upload(
+    agent_id: uuid.UUID | str,
+    filename: str,
+    content_type: str | None,
+    create: Callable[[str, str], Awaitable[ConditionalWriteResult]],
+) -> tuple[str, str, None]:
     safe_name = sanitize_filename(filename)
     suffix = Path(safe_name.lstrip(".")).suffix
     stem = safe_name.removesuffix(suffix)
     for counter in range(100):
         candidate = safe_name if counter == 0 else f"{stem}_{counter}{suffix}"
         key = agent_workspace_key(agent_id, f"uploads/{candidate}")
-        result = await storage.create_bytes_if_absent(key, data, content_type or guess_content_type(candidate))
+        result = await create(key, content_type or guess_content_type(candidate))
         if result.ok:
             return key, f"workspace/uploads/{candidate}", None
         if not result.conflict:

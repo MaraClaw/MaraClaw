@@ -7,6 +7,7 @@ from app.services.storage_runtime.agent_files import (
     sanitize_filename,
     store_agent_bytes,
     store_agent_upload,
+    store_agent_upload_source,
     tenant_storage_key,
 )
 from app.services.storage_runtime.base import (
@@ -52,6 +53,7 @@ __all__ = [
     "sanitize_filename",
     "store_agent_bytes",
     "store_agent_upload",
+    "store_agent_upload_source",
     "tenant_storage_key",
     "tenant_storage_prefix",
 ]

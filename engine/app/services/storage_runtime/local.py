@@ -9,12 +9,13 @@ no read permission.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import BinaryIO, override
+from typing import BinaryIO, Final, override
 
 import anyio
 
@@ -53,6 +54,8 @@ from app.services.storage_runtime.local_snapshot import read_file_snapshot
 from app.services.storage_runtime.owned_copy import materialize_copy
 from app.services.storage_runtime.upload_source import UploadSource
 from app.services.storage_runtime.utils import normalize_storage_key
+
+_HASH_CHUNK_BYTES: Final = 1024 * 1024
 
 
 class LocalStorageBackend(StorageBackend):
@@ -150,20 +153,7 @@ class LocalStorageBackend(StorageBackend):
         )
         if info is None:
             return ConditionalWriteResult(ok=False, conflict=True)
-        file_hash = content_hash_bytes(data)
-        return ConditionalWriteResult(
-            ok=True,
-            current_version=StorageVersion(
-                key=normalize_storage_key(key),
-                exists=True,
-                is_dir=False,
-                size=len(data),
-                modified_at=str(info.st_mtime),
-                etag=file_hash,
-                version_id=local_version_token(info, file_hash),
-                content_hash=file_hash,
-            ),
-        )
+        return _created(key, info, content_hash_bytes(data))
 
     @override
     async def write_source_if_match(
@@ -175,12 +165,15 @@ class LocalStorageBackend(StorageBackend):
         content_type: str | None = None,
     ) -> ConditionalWriteResult:
         if condition is not None and condition.require_absent:
-            info = await self._in_thread(
-                lambda root, relative: publish_complete_file(root, relative, source), key, abandon=False
-            )
-            if info is None:
+
+            def publish(root: Path, relative: str) -> tuple[os.stat_result, str] | None:
+                info = publish_complete_file(root, relative, source)
+                return None if info is None else (info, _source_hash(source))
+
+            published = await self._in_thread(publish, key, abandon=False)
+            if published is None:
                 return ConditionalWriteResult(ok=False, conflict=True)
-            return ConditionalWriteResult(ok=True, current_version=await self.get_version(key))
+            return _created(key, *published)
         current = await self.get_version(key)
         if condition is not None and condition.version_token is not None and current.token != condition.version_token:
             return ConditionalWriteResult(ok=False, conflict=True, current_version=current)
@@ -215,6 +208,32 @@ class LocalStorageBackend(StorageBackend):
             Path(relative).suffix,
             lambda copy: anyio.to_thread.run_sync(copy, abandon_on_cancel=True),
         )
+
+
+def _created(key: str, info: os.stat_result, file_hash: str) -> ConditionalWriteResult:
+    """The version an atomic create published, from the ``fstat`` of the file it wrote; the file is never read back."""
+    return ConditionalWriteResult(
+        ok=True,
+        current_version=StorageVersion(
+            key=normalize_storage_key(key),
+            exists=True,
+            is_dir=False,
+            size=info.st_size,
+            modified_at=str(info.st_mtime),
+            etag=file_hash,
+            version_id=local_version_token(info, file_hash),
+            content_hash=file_hash,
+        ),
+    )
+
+
+def _source_hash(source: UploadSource) -> str:
+    """The content hash of the bytes ``source`` sends, read in bounded chunks."""
+    digest = hashlib.sha256()
+    body = source.body()
+    while chunk := body.read(_HASH_CHUNK_BYTES):
+        digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _read_file(root: Path, relative: str) -> bytes:
