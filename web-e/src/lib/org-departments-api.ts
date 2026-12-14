@@ -8,7 +8,11 @@ const departmentMemberSchema = z.object({
   membership_id: z.uuid(),
   display_name: z.string().nullable(),
 }).readonly()
-const membersSchema = z.object({ members: z.array(departmentMemberSchema).readonly() })
+const membersPageSchema = z.object({
+  items: z.array(departmentMemberSchema).readonly(),
+  next_cursor: z.string().min(1).nullable(),
+}).readonly()
+const ROSTER_PAGE_SIZE = 50
 const renamedDepartmentSchema = departmentSchema.extend({
   tenant_id: z.string(),
   created_at: z.string(),
@@ -20,7 +24,6 @@ export const orgDepartmentNameSchema = z.string().trim()
   .brand<'OrgDepartmentName'>()
 
 export type OrgDepartment = Readonly<z.infer<typeof departmentSchema>>
-export type OrgDepartmentMember = z.infer<typeof departmentMemberSchema>
 type OrgDepartmentName = z.infer<typeof orgDepartmentNameSchema>
 
 export async function listOrgDepartments(signal: AbortSignal): Promise<readonly OrgDepartment[]> {
@@ -28,9 +31,10 @@ export async function listOrgDepartments(signal: AbortSignal): Promise<readonly 
   return response.departments
 }
 
-export async function listOrgDepartmentMembers(departmentId: string, signal: AbortSignal): Promise<readonly OrgDepartmentMember[]> {
-  const response = await apiRequest(`/api/departments/${encodeURIComponent(departmentId)}/members`, { schema: membersSchema, signal })
-  return response.members
+export async function listOrgDepartmentMembersPage(departmentId: string, cursor: string | null, signal: AbortSignal) {
+  const params = new URLSearchParams({ limit: String(ROSTER_PAGE_SIZE) })
+  if (cursor !== null) params.set('cursor', cursor)
+  return apiRequest(`/api/departments/${encodeURIComponent(departmentId)}/members/page?${params}`, { schema: membersPageSchema, signal })
 }
 
 export async function renameOrgDepartment(departmentId: string, name: OrgDepartmentName) {
