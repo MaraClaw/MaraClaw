@@ -19,7 +19,7 @@ from app.core.logging import logger
 from app.dao.agent_dao import agent_dao
 from app.dao.tool_dao import ManagedMCPCatalog, agent_tool_dao, tool_dao
 from app.db.session import connection_ctx
-from app.services.mcp_installation import MCPInstallation, persist_mcp_installation
+from app.services.mcp_installation import NAME_TAKEN_MESSAGE, MCPInstallation, persist_mcp_installation
 from app.services.smithery_http import connect_request, registry_get
 from app.services.tool_config import decrypt_sensitive_fields, get_tenant_tool_config
 
@@ -427,6 +427,8 @@ async def import_mcp_direct(
         ),
         normalized_tools,
     )
+    if not imported_tools:
+        return NAME_TAKEN_MESSAGE
 
     result = f"🔌 Imported MCP server: **{display_name}**\n\n"
     result += "\n".join(imported_tools)
