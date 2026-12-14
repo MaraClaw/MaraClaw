@@ -12,6 +12,7 @@ import anyio
 from app.core.json_types import JsonObject, JsonValue, object_attr, object_mapping_from
 from app.core.logging import logger
 from app.dao import agent_dao, skill_dao, system_setting_dao
+from app.dao.skill_dao import BuiltinSkillPackage
 from app.db.session import connection_ctx
 from app.records.skill import SkillRecord
 from app.services.storage_runtime.base import StorageBackend, StorageReadLimitExceededError, WriteCondition
@@ -801,7 +802,7 @@ TEMPLATE_SKILL_FOLDERS = ("mcp-installer", "file-share-links")
 
 
 async def seed_skills():
-    """Insert builtin skills if they don't exist."""
+    """Reconcile the builtin skills and their files; an unchanged catalog is one read and no write."""
     from pathlib import Path as _Path
 
     from app.services.skill_creator_content import get_skill_creator_files
@@ -825,26 +826,25 @@ async def seed_skills():
             else:
                 logger.warning(f"[SkillSeeder] {s['folder_name']}/SKILL.md not found in agent_template/skills/")
 
-    async with connection_ctx():
-        for skill_data in BUILTIN_SKILLS:
-            is_default = skill_data.get("is_default", False)
-            existing = await skill_dao.get_by_folder_name(skill_data["folder_name"])
-            files = [(f["path"], f["content"]) for f in skill_data["files"]]
-            _ = await skill_dao.upsert_skill_package(
-                name=skill_data["name"],
-                description=skill_data["description"],
-                category=skill_data["category"],
-                icon=skill_data["icon"],
-                folder_name=skill_data["folder_name"],
-                is_builtin=True,
-                is_default=is_default,
-                files=files,
-                drop_missing_files=False,
+    changes = await skill_dao.reconcile_builtin_packages(
+        [
+            BuiltinSkillPackage(
+                name=skill["name"],
+                description=skill["description"],
+                category=skill["category"],
+                icon=skill["icon"],
+                folder_name=skill["folder_name"],
+                is_default=skill.get("is_default", False),
+                files=[(f["path"], f["content"]) for f in skill["files"]],
             )
-            if existing is None:
-                logger.info(f"[SkillSeeder] Created skill: {skill_data['name']}")
-            else:
-                logger.info(f"[SkillSeeder] Upserted skill: {skill_data['name']}")
+            for skill in BUILTIN_SKILLS
+        ],
+        drop_missing_files=False,
+    )
+    for folder_name in changes.created:
+        logger.info(f"[SkillSeeder] Created skill: {folder_name}")
+    for folder_name in changes.updated:
+        logger.info(f"[SkillSeeder] Updated skill: {folder_name}")
     logger.info("[SkillSeeder] Skills seeded")
 
 

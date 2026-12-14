@@ -24,7 +24,7 @@ Use stable kebab-case folder names and stable `meta.yaml` `name` values. The `na
 - A folder is skipped, with a warning or error log, when `meta.yaml` or `soul.md` is missing, the YAML is malformed or not a mapping, or a required field is absent.
 - Retirement compares existing builtins with the names that loaded successfully. A builtin with no loaded template is retired: `agents.template_id` is cleared, then the catalog row is deleted. Agent workspaces are left in place.
 - A required-field error in an existing role therefore skips it and retires its previous builtin row on that startup, detaching agents. Fix `meta.yaml` before deploying.
-- Loaded roles update their builtin row by `name`; a renamed role creates a new row and retires the old one.
+- Loaded roles update their builtin row by `name`, writing only the columns that differ (an unchanged catalog is one read and no write); the oldest built-in row of a name is its match, and custom templates of the same name are never read or written. A renamed role creates a new row and retires the old one.
 
 ## Editing Rules
 

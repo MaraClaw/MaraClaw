@@ -15,6 +15,7 @@ from app.runtime import bootstrap as bootstrap_module
 from app.runtime.bootstrap import bootstrap, sync_default_skills
 from app.services.platform_admin_seeder import PlatformAdminSeedError
 from app.services.system_org_seeder import SystemOrgSeedError
+from catalog_seed_fixtures import CatalogDb, add_agent, catalog_db, recorded_statements, row_versions
 
 SEEDS = (
     "system_org_seeder.ensure_system_orgs",
@@ -144,3 +145,30 @@ async def test_bootstrap_stops_when_transfer_policy_cannot_be_seeded(
         await bootstrap()
     # Then: no optional seeder runs with a missing policy.
     assert seed_calls == list(SEEDS[:2])
+
+
+__all__ = ["catalog_db"]
+
+CATALOG_SEEDS = ("tool_seeder.seed_builtin_tools", "template_seeder.seed_agent_templates", "skill_seeder.seed_skills")
+
+
+async def test_an_unchanged_boot_reads_each_catalog_once_and_writes_nothing(
+    catalog_db: CatalogDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: startup with the real template, tool and skill seeders (the other seeds recorded), an agent, and a
+    # catalog the first boot seeded.
+    calls: list[str] = []
+    for name in SEEDS:
+        if name not in CATALOG_SEEDS:
+            monkeypatch.setattr(f"app.services.{name}", AsyncMock(side_effect=lambda name=name: calls.append(name)))
+    _ = await add_agent(catalog_db.db)
+    await bootstrap()
+    before = await row_versions(catalog_db.db)
+    # When: the replica restarts with the same code.
+    with recorded_statements() as log:
+        await bootstrap()
+    # Then: each catalog is read once, nothing is written, and every row keeps its version.
+    assert len(log.statements) == len(CATALOG_SEEDS)
+    assert log.writes == []
+    assert await row_versions(catalog_db.db) == before
+    assert calls == 2 * [name for name in SEEDS if name not in CATALOG_SEEDS]

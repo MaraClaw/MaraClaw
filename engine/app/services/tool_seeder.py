@@ -2,13 +2,13 @@
 
 from collections.abc import Sequence
 from typing import TypedDict, TypeIs
-from uuid import UUID
 
-from app.core.json_types import JsonObject, is_json_object
+from app.core.json_types import JsonObject, is_json_object, object_attr
 from app.core.logging import logger
 from app.core.tool_types import ToolConfigSchema, ToolParameterSchema
-from app.dao import agent_dao, agent_tool_dao, tool_dao
+from app.dao import agent_tool_dao, tool_dao
 from app.db.session import connection_ctx
+from app.records.tool import ToolRecord
 from app.services import tool_definitions
 from app.services.tool_definition_types import BuiltinToolDefinition
 
@@ -107,94 +107,52 @@ def _is_builtin_tool_definition(value: object) -> TypeIs[BuiltinToolDefinition]:
     )
 
 
-def _global_builtin_config(tool_data: BuiltinToolDefinition) -> JsonObject:
-    """Return config safe to store on the global builtin Tool row."""
-    # Builtin tools specify defaults (like 'allow_network': True) in their 'config' dict.
-    # The actual sensitive data defaults are empty strings ("") so this is safe to store globally.
-    return tool_data["config"]
+def _builtin_updates(t: BuiltinToolDefinition, existing: ToolRecord) -> dict[str, object]:
+    """Seeded columns that differ from ``existing``; stored config values win over the seed's defaults."""
+    seed: dict[str, object] = {
+        "category": t["category"],
+        "description": t["description"],
+        "display_name": t["display_name"],
+        "icon": t["icon"],
+        "parameters_schema": t["parameters_schema"],
+        "config": {**t["config"], **existing.config},
+    }
+    if t["name"] in SYNC_IS_DEFAULT_TOOL_NAMES:
+        seed["is_default"] = t["is_default"]
+    if t["config_schema"]:
+        seed["config_schema"] = t["config_schema"]
+    return {key: value for key, value in seed.items() if object_attr(existing, key) != value}
+
+
+def _plan(
+    stored: Sequence[ToolRecord],
+) -> tuple[list[BuiltinToolDefinition], list[tuple[ToolRecord, dict[str, object]]]]:
+    rows = {tool.name: tool for tool in stored}
+    missing = [t for t in BUILTIN_TOOLS if t["name"] not in rows]
+    changed = [(rows[t["name"]], _builtin_updates(t, rows[t["name"]])) for t in BUILTIN_TOOLS if t["name"] in rows]
+    return missing, [(tool, updates) for tool, updates in changed if updates]
 
 
 async def seed_builtin_tools():
-    """Insert or update builtin tools in the database."""
+    """Reconcile the builtin tool rows; an unchanged catalog is one read and no write."""
+    if not all(_is_builtin_tool_definition(t) for t in BUILTIN_TOOLS):
+        raise ValueError("Builtin tool definition has an invalid seed schema")
+    names = [t["name"] for t in BUILTIN_TOOLS]
     async with connection_ctx():
-        new_tool_ids: list[UUID] = []
-        for t in BUILTIN_TOOLS:
-            if not _is_builtin_tool_definition(t):
-                raise ValueError("Builtin tool definition has an invalid seed schema")
-            seed_config = _global_builtin_config(t)
-            existing = await tool_dao.get_by_name(t["name"])
-            if not existing:
-                tool = await tool_dao.create(
-                    obj_in={
-                        "name": t["name"],
-                        "display_name": t["display_name"],
-                        "description": t["description"],
-                        "type": "builtin",
-                        "category": t["category"],
-                        "icon": t["icon"],
-                        "is_default": t["is_default"],
-                        "parameters_schema": t.get("parameters_schema", {"type": "object", "properties": {}}),
-                        "config": seed_config,
-                        "config_schema": t.get("config_schema", {}),
-                        "source": "builtin",
-                    }
-                )
-                if t["is_default"]:
-                    new_tool_ids.append(tool.id)
-                logger.info(f"[ToolSeeder] Created builtin tool: {t['name']}")
-            else:
-                updated_fields: list[str] = []
-                updates: dict[str, object] = {}
-                if existing.category != t["category"]:
-                    updates["category"] = t["category"]
-                    updated_fields.append("category")
-                if existing.description != t["description"]:
-                    updates["description"] = t["description"]
-                    updated_fields.append("description")
-                if existing.display_name != t["display_name"]:
-                    updates["display_name"] = t["display_name"]
-                    updated_fields.append("display_name")
-                if existing.icon != t["icon"]:
-                    updates["icon"] = t["icon"]
-                    updated_fields.append("icon")
-                if t["name"] in SYNC_IS_DEFAULT_TOOL_NAMES and existing.is_default != t["is_default"]:
-                    updates["is_default"] = t["is_default"]
-                    updated_fields.append("is_default")
-                    if t["is_default"]:
-                        new_tool_ids.append(existing.id)
-                config: JsonObject = dict(existing.config or {})
-                config_schema = dict(existing.config_schema or {})
-                if t.get("config_schema") and config_schema != t["config_schema"]:
-                    updates["config_schema"] = t["config_schema"]
-                    updated_fields.append("config_schema")
-                    if seed_config:
-                        config = {**seed_config, **config}
-                        updates["config"] = config
-                        updated_fields.append("config")
-                if not config and seed_config:
-                    updates["config"] = seed_config
-                    updated_fields.append("config")
-                    config = dict(seed_config)
-                elif seed_config and config != seed_config:
-                    merged: JsonObject = {**seed_config, **config}
-                    if merged != config:
-                        updates["config"] = merged
-                        updated_fields.append("config")
-                        config = merged
-                if existing.parameters_schema != t["parameters_schema"]:
-                    updates["parameters_schema"] = t["parameters_schema"]
-                    updated_fields.append("parameters_schema")
-                if updates:
-                    _ = await tool_dao.update(db_obj=existing, obj_in=updates)
-                    logger.info(f"[ToolSeeder] Updated {', '.join(updated_fields)}: {t['name']}")
-
-        if new_tool_ids:
-            agent_ids = await agent_dao.list_all_ids()
-            for agent_id in agent_ids:
-                for tool_id in new_tool_ids:
-                    _ = await agent_tool_dao.ensure_enabled(agent_id, tool_id)
-            logger.info(f"[ToolSeeder] Auto-assigned {len(new_tool_ids)} new tools to {len(agent_ids)} agents")
-
+        missing, changed = _plan(await tool_dao.list_by_names(names))
+        if missing or changed:
+            missing, changed = _plan(await tool_dao.lock_builtin_seed(names))
+        new_defaults = [tool.id for tool, updates in changed if updates.get("is_default") is True]
+        for tool, updates in changed:
+            _ = await tool_dao.update(db_obj=tool, obj_in=updates)
+            logger.info(f"[ToolSeeder] Updated {', '.join(updates)}: {tool.name}")
+        for t in missing:
+            tool = await tool_dao.create(obj_in={**t, "type": "builtin", "source": "builtin"})
+            new_defaults += [tool.id] if t["is_default"] else []
+            logger.info(f"[ToolSeeder] Created builtin tool: {t['name']}")
+        if new_defaults:
+            granted = await agent_tool_dao.assign_to_every_agent(new_defaults)
+            logger.info(f"[ToolSeeder] Auto-assigned {len(new_defaults)} new tools ({granted} grants)")
     logger.info("[ToolSeeder] Builtin tools seeded")
 
 

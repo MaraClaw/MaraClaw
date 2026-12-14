@@ -95,6 +95,18 @@ class ToolDAO(BaseDAO[ToolRecord]):
             )
             return [ToolRecord.from_row(row) for row in rows]
 
+    async def lock_builtin_seed(self, names: Sequence[str]) -> Sequence[ToolRecord]:
+        """Take the builtin seed lock for this transaction, then read ``names`` again with their rows locked."""
+        async with self.session() as db:
+            await db.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%(key)s, 0))", {"key": "maraclaw:seed:builtin-tools"}
+            )
+            rows = await db.fetchall(
+                f"SELECT {self._select_list()} FROM tools WHERE name = ANY(%(names)s) FOR NO KEY UPDATE",
+                {"names": list(names)},
+            )
+            return [ToolRecord.from_row(row) for row in rows]
+
     async def get_mcp_by_mcp_tool_name(self, mcp_tool_name: str) -> ToolRecord | None:
         async with self.session() as db:
             row = await db.fetchone(
@@ -385,6 +397,25 @@ class AgentToolDAO(BaseDAO[AgentToolRecord]):
             return False
         _ = await self.create(obj_in={"agent_id": agent_id, "tool_id": tool_id, "enabled": True})
         return True
+
+    async def assign_to_every_agent(self, tool_ids: Sequence[UUID]) -> int:
+        """Grant each tool, enabled, to every agent without an assignment of it; a disabled one is kept as it is.
+
+        One set-wise insert with ``ensure_enabled``'s row shape. The pair has no unique key, so concurrent callers
+        serialize on a lock of their own (the builtin seed lock) instead of ``ON CONFLICT``.
+        """
+        async with self.session() as db:
+            value = await db.fetchval(
+                "WITH granted AS ("
+                "  INSERT INTO agent_tools (id, agent_id, tool_id, enabled, config, source) "
+                "  SELECT gen_random_uuid(), a.id, t.id, TRUE, '{}', 'system' "
+                "  FROM agents a CROSS JOIN unnest(%(tool_ids)s::uuid[]) AS t(id) "
+                "  WHERE NOT EXISTS (SELECT 1 FROM agent_tools x WHERE x.agent_id = a.id AND x.tool_id = t.id) "
+                "  RETURNING 1"
+                ") SELECT COUNT(*) FROM granted",
+                {"tool_ids": list(tool_ids)},
+            )
+            return int_from_row(value)
 
     async def ensure_with_config(
         self,

@@ -1,9 +1,9 @@
 import hashlib
 import os
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from typing import Any, override
+from typing import override
 from uuid import UUID, uuid4
 
 import pytest
@@ -15,7 +15,9 @@ from psycopg.rows import DictRow, dict_row
 
 from app.config import get_settings
 from app.core.json_types import JsonObject, JsonValue
+from app.dao.skill_dao import BuiltinSkillPackage, SkillCatalogChanges
 from app.db.connection import DbConnection
+from app.db.errors import DbError
 from app.db.pool import close_pool, init_pool
 from app.records.skill import SkillFileRecord, SkillRecord
 from app.scripts import bootstrap_db
@@ -30,6 +32,9 @@ from app.services.storage_runtime.base import (
     WriteCondition,
 )
 from app.services.storage_runtime.quota_errors import StorageQuotaExceededError
+from catalog_seed_fixtures import CatalogDb, boot_twice_at_once, catalog_db, recorded_statements, row_versions
+
+__all__ = ["catalog_db"]
 
 SETTING_KEY = "default_skills_sync_hash"
 SKILL_MD = "current-default/SKILL.md"
@@ -638,23 +643,20 @@ async def test_the_sweep_pages_agents_by_key_and_bounds_the_agents_synced_at_onc
 async def test_seed_registers_template_skills_as_defaults_with_their_skill_file(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    upserts: dict[str, dict[str, Any]] = {}
+    seeded: dict[str, BuiltinSkillPackage] = {}
 
-    async def no_existing_skill(folder_name: str) -> None:
-        return None
+    async def record(packages: Sequence[BuiltinSkillPackage], *, drop_missing_files: bool) -> SkillCatalogChanges:
+        assert drop_missing_files is False
+        seeded.update((package.folder_name, package) for package in packages)
+        return SkillCatalogChanges()
 
-    async def record_upsert(**fields: Any) -> None:
-        upserts[fields["folder_name"]] = fields
-
-    monkeypatch.setattr(skill_seeder, "connection_ctx", nullcontext)
-    monkeypatch.setattr(skill_seeder.skill_dao, "get_by_folder_name", no_existing_skill)
-    monkeypatch.setattr(skill_seeder.skill_dao, "upsert_skill_package", record_upsert)
+    monkeypatch.setattr(skill_seeder.skill_dao, "reconcile_builtin_packages", record)
 
     await skill_seeder.seed_skills()
 
     for folder in skill_seeder.TEMPLATE_SKILL_FOLDERS:
-        files = upserts[folder]["files"]
-        assert upserts[folder]["is_default"] is True
+        files = seeded[folder].files
+        assert seeded[folder].is_default is True
         assert [path for path, _ in files] == ["SKILL.md"]
         assert parse_skill_md_frontmatter(files[0][1]).get("name") == folder
 
@@ -757,3 +759,106 @@ async def test_a_sweep_slower_than_the_idle_transaction_limit_still_records_the_
     )
     assert isinstance(recorded_value, dict)
     assert recorded_value["files"] == {path: sha256_hex(content) for path, content in CURRENT.items()}
+
+
+async def builtin_files(db: DbConnection) -> dict[tuple[str, str], str]:
+    rows = await db.fetchall(
+        "SELECT s.folder_name, f.path, f.content FROM skill_files f JOIN skills s ON s.id = f.skill_id WHERE s.is_builtin"
+    )
+    return {(str(row["folder_name"]), str(row["path"])): str(row["content"]) for row in rows}
+
+
+def seeded_files() -> dict[tuple[str, str], str]:
+    return {
+        (skill["folder_name"], f["path"]): f["content"] for skill in skill_seeder.BUILTIN_SKILLS for f in skill["files"]
+    }
+
+
+async def test_an_unchanged_boot_reads_the_skill_catalog_once_and_writes_nothing(catalog_db: CatalogDb) -> None:
+    # Given: a catalog an earlier boot seeded.
+    await skill_seeder.seed_skills()
+    before = await row_versions(catalog_db.db)
+    # When: the next boot reconciles it.
+    with recorded_statements() as log:
+        await skill_seeder.seed_skills()
+    # Then: one read of skills and files, no write, and every row keeps its version.
+    assert len(log.statements) == 1
+    assert log.writes == []
+    assert await row_versions(catalog_db.db) == before
+
+
+async def test_a_changed_skill_file_is_the_only_row_written_and_extra_files_stay(catalog_db: CatalogDb) -> None:
+    # Given: a seeded catalog where one built-in file was edited and a built-in skill gained an extra file.
+    db = catalog_db.db
+    await skill_seeder.seed_skills()
+    skill_id = await db.fetchval("SELECT id FROM skills WHERE folder_name = 'web-research'")
+    await db.execute(
+        "UPDATE skill_files SET content = 'edited' WHERE skill_id = %(id)s AND path = 'SKILL.md'", {"id": skill_id}
+    )
+    await db.execute(
+        "INSERT INTO skill_files (id, skill_id, path, content) VALUES (gen_random_uuid(), %(id)s, 'extra.md', 'kept')",
+        {"id": skill_id},
+    )
+    before = await row_versions(db)
+    # When
+    with recorded_statements() as log:
+        await skill_seeder.seed_skills()
+    # Then: only the edited file is written back; the extra file and every other row stay as they were.
+    after = await row_versions(db)
+    assert log.write_targets == ["UPDATE skill_files"]
+    assert len(log.statements) <= 4
+    assert len(before["skill_files"] - after["skill_files"]) == 1
+    assert {table: rows for table, rows in after.items() if table != "skill_files"} == {
+        table: rows for table, rows in before.items() if table != "skill_files"
+    }
+    assert await builtin_files(db) == {**seeded_files(), ("web-research", "extra.md"): "kept"}
+
+
+async def test_a_reconciliation_that_drops_unlisted_files_deletes_only_those(catalog_db: CatalogDb) -> None:
+    # Given: a stored package that gained a file it does not list.
+    package = BuiltinSkillPackage("Drop QA", "", "general", "x", "drop-qa", False, [("SKILL.md", "listed")])
+    _ = await skill_seeder.skill_dao.reconcile_builtin_packages([package], drop_missing_files=False)
+    await catalog_db.db.execute(
+        "INSERT INTO skill_files (id, skill_id, path, content) SELECT gen_random_uuid(), id, 'extra.md', 'unlisted' "
+        "FROM skills WHERE folder_name = 'drop-qa'"
+    )
+    # When: a caller that owns every file reconciles it.
+    changes = await skill_seeder.skill_dao.reconcile_builtin_packages([package], drop_missing_files=True)
+    # Then: only the unlisted file is gone.
+    assert changes == SkillCatalogChanges(updated=("drop-qa",))
+    assert await builtin_files(catalog_db.db) == {("drop-qa", "SKILL.md"): "listed"}
+
+
+async def test_two_first_boots_at_once_create_each_skill_and_file_once(catalog_db: CatalogDb) -> None:
+    # When: two replicas seed an empty catalog together.
+    await boot_twice_at_once(catalog_db, ("skills", "skill_files"), skill_seeder.seed_skills)
+    # Then: both succeed and every skill and file exists once.
+    db = catalog_db.db
+    folders = [str(row["folder_name"]) for row in await db.fetchall("SELECT folder_name FROM skills")]
+    assert sorted(folders) == sorted(skill["folder_name"] for skill in skill_seeder.BUILTIN_SKILLS)
+    assert await db.fetchval("SELECT count(*) FROM skill_files") == len(seeded_files())
+    assert await builtin_files(db) == seeded_files()
+
+
+async def test_a_failed_reconciliation_leaves_the_previous_skill_catalog(
+    catalog_db: CatalogDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: a seeded catalog with one edited file, and a skill set whose new skill PostgreSQL rejects.
+    db = catalog_db.db
+    await skill_seeder.seed_skills()
+    await db.execute(
+        "UPDATE skill_files SET content = 'edited' WHERE path = 'SKILL.md' AND skill_id = "
+        "(SELECT id FROM skills WHERE folder_name = 'web-research')"
+    )
+    before = await row_versions(db)
+    rejected: skill_seeder.BuiltinSkill = {
+        **skill_seeder.BUILTIN_SKILLS[0],
+        "name": "Rejected",
+        "folder_name": "x" * 101,
+    }
+    monkeypatch.setattr(skill_seeder, "BUILTIN_SKILLS", [*skill_seeder.BUILTIN_SKILLS, rejected])
+    # When
+    with pytest.raises(DbError):
+        await skill_seeder.seed_skills()
+    # Then: the edited file was not half-restored: the catalog is exactly as before.
+    assert await row_versions(db) == before

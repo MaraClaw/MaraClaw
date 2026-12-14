@@ -13,7 +13,6 @@ import yaml
 from app.core.json_types import is_str_dict, yaml_load_object
 from app.core.logging import logger
 from app.dao import agent_template_dao
-from app.db.session import connection_ctx
 from app.services.service_contracts import TemplateMetadata, TemplateSeed
 
 # Each folder under ``agent_templates/`` ships:
@@ -88,51 +87,11 @@ def _load_folder_templates() -> list[TemplateSeed]:
 
 
 async def seed_agent_templates():
-    """Insert default agent templates if they don't exist. Update stale ones."""
+    """Reconcile the built-in templates with the folders; an unchanged catalog is read once and not written."""
     templates = _load_folder_templates()
-
-    async with connection_ctx():
-        current_names = {t["name"] for t in templates}
-        existing_builtins = await agent_template_dao.list_builtins()
-        for old in existing_builtins:
-            if old.name in current_names:
-                continue
-            detached = await agent_template_dao.clear_agent_references(old.id)
-            _ = await agent_template_dao.delete(record_id=old.id)
-            logger.info(f"[TemplateSeeder] Retired leftover builtin {old.name} (detached {detached} agents)")
-
-        for tmpl in templates:
-            existing = await agent_template_dao.get_builtin_by_name(tmpl["name"])
-            if existing:
-                _ = await agent_template_dao.update(
-                    db_obj=existing,
-                    obj_in={
-                        "description": tmpl["description"],
-                        "icon": tmpl["icon"],
-                        "category": tmpl["category"],
-                        "soul_template": tmpl["soul_template"],
-                        "default_skills": tmpl["default_skills"],
-                        "default_mcp_servers": tmpl.get("default_mcp_servers", []),
-                        "default_autonomy_policy": tmpl["default_autonomy_policy"],
-                        "capability_bullets": tmpl["capability_bullets"],
-                        "bootstrap_content": tmpl["bootstrap_content"],
-                    },
-                )
-            else:
-                _ = await agent_template_dao.create(
-                    obj_in={
-                        "name": tmpl["name"],
-                        "description": tmpl["description"],
-                        "icon": tmpl["icon"],
-                        "category": tmpl["category"],
-                        "is_builtin": True,
-                        "soul_template": tmpl["soul_template"],
-                        "default_skills": tmpl["default_skills"],
-                        "default_mcp_servers": tmpl.get("default_mcp_servers", []),
-                        "default_autonomy_policy": tmpl["default_autonomy_policy"],
-                        "capability_bullets": tmpl["capability_bullets"],
-                        "bootstrap_content": tmpl["bootstrap_content"],
-                    }
-                )
-                logger.info(f"[TemplateSeeder] Created template: {tmpl['name']}")
-        logger.info(f"[TemplateSeeder] Seeded {len(templates)} folder templates")
+    changes = await agent_template_dao.reconcile_builtins(templates)
+    for name, detached in changes.retired:
+        logger.info(f"[TemplateSeeder] Retired leftover builtin {name} (detached {detached} agents)")
+    for name in changes.created:
+        logger.info(f"[TemplateSeeder] Created template: {name}")
+    logger.info(f"[TemplateSeeder] Seeded {len(templates)} folder templates, {len(changes.updated)} updated")

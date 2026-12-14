@@ -1,8 +1,9 @@
-"""Executable startup contracts against an in-memory catalog/assignment store."""
+"""Executable startup contracts against an in-memory catalog/assignment store, then against real PostgreSQL."""
 
 import importlib
+import json
 import sys
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import asdict
@@ -11,8 +12,20 @@ from uuid import UUID, uuid4
 import pytest
 
 from app.core.json_types import JsonObject
+from app.db.connection import DbConnection
+from app.db.errors import DbError
 from app.records.tool import ToolRecord
 from app.services import tool_seeder
+from catalog_seed_fixtures import (
+    CatalogDb,
+    add_agent,
+    boot_twice_at_once,
+    catalog_db,
+    recorded_statements,
+    row_versions,
+)
+
+__all__ = ["catalog_db"]
 
 
 class SeedStore:
@@ -22,9 +35,12 @@ class SeedStore:
         self.assignments: set[tuple[UUID, UUID]] = set()
         self.updated: list[str] = []
 
-    async def get_by_name(self, name: str) -> ToolRecord | None:
-        assert name != "send_web_message", "fresh startup must not inspect old names"
-        return self.tools.get(name)
+    async def list_by_names(self, names: Sequence[str]) -> list[ToolRecord]:
+        assert "send_web_message" not in names, "fresh startup must not inspect old names"
+        return [self.tools[name] for name in names if name in self.tools]
+
+    async def lock_builtin_seed(self, names: Sequence[str]) -> list[ToolRecord]:
+        return await self.list_by_names(names)
 
     async def create(self, *, obj_in: Mapping[str, object]) -> ToolRecord:
         row = ToolRecord.from_row(
@@ -47,14 +63,10 @@ class SeedStore:
             setattr(db_obj, key, deepcopy(value))
         return db_obj
 
-    async def list_all_ids(self) -> list[UUID]:
-        return self.agents
-
-    async def ensure_enabled(self, agent_id: UUID, tool_id: UUID) -> bool:
-        assignment = (agent_id, tool_id)
-        created = assignment not in self.assignments
-        self.assignments.add(assignment)
-        return created
+    async def assign_to_every_agent(self, tool_ids: Sequence[UUID]) -> int:
+        missing = {(agent, tool) for agent in self.agents for tool in tool_ids} - self.assignments
+        self.assignments |= missing
+        return len(missing)
 
 
 @pytest.fixture
@@ -67,7 +79,6 @@ def store(monkeypatch: pytest.MonkeyPatch) -> SeedStore:
 
     monkeypatch.setattr(tool_seeder, "connection_ctx", connection)
     monkeypatch.setattr(tool_seeder, "tool_dao", state)
-    monkeypatch.setattr(tool_seeder, "agent_dao", state)
     monkeypatch.setattr(tool_seeder, "agent_tool_dao", state)
     return state
 
@@ -167,3 +178,104 @@ def test_seeder_import_does_not_require_legacy_tenant_config_migration(monkeypat
     # Then: fresh startup has no migration dependency on tenant config APIs.
     assert callable(tool_seeder.seed_builtin_tools)
     assert not hasattr(tool_seeder, "tenant_dao")
+
+
+async def tool_row(db: DbConnection, name: str) -> dict[str, object]:
+    row = await db.fetchone(
+        "SELECT id, is_default, config, description FROM tools WHERE name = %(name)s", {"name": name}
+    )
+    assert row is not None
+    return row
+
+
+async def test_an_unchanged_boot_reads_the_tool_catalog_once_and_writes_nothing(catalog_db: CatalogDb) -> None:
+    # Given: an agent and a catalog an earlier boot seeded.
+    _ = await add_agent(catalog_db.db)
+    await tool_seeder.seed_builtin_tools()
+    before = await row_versions(catalog_db.db)
+    # When: the next boot reconciles it.
+    with recorded_statements() as log:
+        await tool_seeder.seed_builtin_tools()
+    # Then: one read, no write, and every tool and grant keeps its version.
+    assert len(log.statements) == 1
+    assert log.writes == []
+    assert await row_versions(catalog_db.db) == before
+
+
+async def test_a_new_default_is_written_and_granted_set_wise_keeping_operator_choices(catalog_db: CatalogDb) -> None:
+    # Given: a seeded catalog where a synced default tool lost its flag, one agent lost its grant and another agent
+    # disabled it, an operator cleared a non-synced default flag and chose a model for an image tool.
+    db = catalog_db.db
+    granted, disabled = await add_agent(db), await add_agent(db)
+    await tool_seeder.seed_builtin_tools()
+    search_x = (await tool_row(db, "search_x"))["id"]
+    await db.execute("UPDATE tools SET is_default = FALSE WHERE id = %(id)s", {"id": search_x})
+    await db.execute(
+        "DELETE FROM agent_tools WHERE tool_id = %(t)s AND agent_id = %(a)s", {"t": search_x, "a": granted}
+    )
+    await db.execute(
+        "UPDATE agent_tools SET enabled = FALSE WHERE tool_id = %(t)s AND agent_id = %(a)s",
+        {"t": search_x, "a": disabled},
+    )
+    await db.execute("UPDATE tools SET is_default = FALSE WHERE name = 'list_files'")
+    operator_config = {**canonical_tools()["generate_image_openai"]["config"], "model": "operator-model"}
+    await db.execute(
+        "UPDATE tools SET config = %(config)s::json WHERE name = 'generate_image_openai'",
+        {"config": json.dumps(operator_config)},
+    )
+    before = await row_versions(db)
+    # When
+    with recorded_statements() as log:
+        await tool_seeder.seed_builtin_tools()
+    # Then: one tool row and one set-wise grant are written; the disabled grant and the operator choices stay.
+    after = await row_versions(db)
+    assert log.write_targets == ["INSERT INTO agent_tools", "UPDATE tools"]
+    assert len(log.statements) <= 5
+    assert len(before["tools"] - after["tools"]) == 1
+    assert before["agent_tools"] < after["agent_tools"]
+    assert len(after["agent_tools"] - before["agent_tools"]) == 1
+    assert (await tool_row(db, "search_x"))["is_default"] is True
+    assert (await tool_row(db, "list_files"))["is_default"] is False
+    assert (await tool_row(db, "generate_image_openai"))["config"] == operator_config
+    grants = await db.fetchall(
+        "SELECT agent_id, enabled FROM agent_tools WHERE tool_id = %(t)s ORDER BY enabled", {"t": search_x}
+    )
+    assert grants == [{"agent_id": disabled, "enabled": False}, {"agent_id": granted, "enabled": True}]
+
+
+async def test_two_first_boots_at_once_converge_without_duplicate_tools_or_grants(catalog_db: CatalogDb) -> None:
+    # Given: an agent and an empty catalog.
+    db = catalog_db.db
+    agent = await add_agent(db)
+    # When: two replicas seed it together.
+    await boot_twice_at_once(catalog_db, ("tools", "agent_tools"), tool_seeder.seed_builtin_tools)
+    # Then: both succeed, every tool exists once and the agent holds each default once.
+    names = [str(row["name"]) for row in await db.fetchall("SELECT name FROM tools")]
+    assert sorted(names) == sorted(canonical_tools())
+    grants = await db.fetchall(
+        "SELECT t.name, count(*) AS grants FROM agent_tools a JOIN tools t ON t.id = a.tool_id "
+        "WHERE a.agent_id = %(agent)s GROUP BY t.name",
+        {"agent": agent},
+    )
+    assert {str(row["name"]): row["grants"] for row in grants} == {
+        name: 1 for name, definition in canonical_tools().items() if definition["is_default"]
+    }
+
+
+async def test_a_failed_reconciliation_leaves_the_previous_tool_catalog(
+    catalog_db: CatalogDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: a seeded catalog with one stale tool, and a definition set whose new tool PostgreSQL rejects.
+    db = catalog_db.db
+    _ = await add_agent(db)
+    await tool_seeder.seed_builtin_tools()
+    await db.execute("UPDATE tools SET description = 'stale' WHERE name = 'search_x'")
+    before = await row_versions(db)
+    rejected: tool_seeder.BuiltinToolDefinition = {**canonical_tools()["search_x"], "name": "x" * 101}
+    monkeypatch.setattr(tool_seeder, "BUILTIN_TOOLS", [*tool_seeder.BUILTIN_TOOLS, rejected])
+    # When
+    with pytest.raises(DbError):
+        await tool_seeder.seed_builtin_tools()
+    # Then: the stale row was not half-updated: the catalog and grants are exactly as before.
+    assert await row_versions(db) == before
+    assert (await tool_row(db, "search_x"))["description"] == "stale"
