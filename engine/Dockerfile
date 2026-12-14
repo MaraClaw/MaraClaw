@@ -1,7 +1,7 @@
 # ─── Backend Dockerfile (Optimized) ─────────────────────
 # Multi-stage: deps → docling-fetch → docling-models → production
 # Linux docker CLI for pywhales (host binaries are the wrong OS).
-FROM docker:29.10.1-cli AS dockercli
+FROM docker:29.10.2-cli AS dockercli
 
 FROM node:26.15.0-trixie-slim AS whatsapp
 WORKDIR /bridge
