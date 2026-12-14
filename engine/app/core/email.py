@@ -1,5 +1,6 @@
 """Core email utilities for SMTP operations and network compatibility."""
 
+import io
 import os
 import re
 import smtplib
@@ -8,10 +9,22 @@ import ssl
 import threading
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager, nullcontext, suppress
+from dataclasses import dataclass
 from typing import IO, Literal
 from unittest.mock import patch
 
 from app.core.smtp_policy import PublicSMTP, PublicSMTPSSL
+
+
+@dataclass(slots=True)
+class SMTPHandoff:
+    """How far one send got, written by its SMTP thread: the payload began to leave, then the relay accepted it.
+
+    A failure after ``payload_started`` without ``accepted`` may have left the message with the relay.
+    """
+
+    payload_started: bool = False
+    accepted: bool = False
 
 
 def _ipv4_getaddrinfo(
@@ -130,6 +143,7 @@ def send_smtp_email(
     use_ssl: bool = True,
     timeout: int = 15,
     public_only: bool = False,
+    handoff: SMTPHandoff | None = None,
 ) -> None:
     """Synchronously send an email via SMTP with IPv4 enforcement.
 
@@ -156,9 +170,14 @@ def send_smtp_email(
         msg_string: The full MIME message as a string
         use_ssl: True for direct TLS (port 465), False for plain/STARTTLS
         timeout: Socket timeout in seconds
+        handoff: When given, the message goes through `_transmit` (`sendmail`'s commands and refusals) so that
+            `handoff` records whether the payload began to leave and whether the relay accepted it
     """
     with _smtp_session(host, port, user, password, use_ssl, timeout, public_only) as server:
-        _ = server.sendmail(from_addr, to_addrs, msg_string)
+        if handoff is None:
+            _ = server.sendmail(from_addr, to_addrs, msg_string)
+        else:
+            _ = _transmit(server, from_addr, to_addrs, io.BytesIO(msg_string.encode("ascii")), handoff)
 
 
 _SEND_BLOCK_BYTES = 64 * 1024
@@ -205,7 +224,11 @@ def _abort_transaction(server: smtplib.SMTP, code: int) -> None:
 
 
 def _transmit(
-    server: smtplib.SMTP, from_addr: str, to_addrs: list[str], message: IO[bytes]
+    server: smtplib.SMTP,
+    from_addr: str,
+    to_addrs: list[str],
+    message: IO[bytes],
+    handoff: SMTPHandoff | None = None,
 ) -> dict[str, tuple[int, bytes]]:
     """`smtplib.SMTP.sendmail` for a message read from a file: same commands, refusals and exceptions, no copy of it."""
     start = message.tell()
@@ -232,12 +255,16 @@ def _transmit(
     code, reply = server.getreply()
     if code != 354:
         raise smtplib.SMTPDataError(code, reply)
+    if handoff is not None:
+        handoff.payload_started = True
     for block in _data_blocks(message):
         server.send(block)
     code, reply = server.getreply()
     if code != 250:
         _abort_transaction(server, code)
         raise smtplib.SMTPDataError(code, reply)
+    if handoff is not None:
+        handoff.accepted = True
     return refused
 
 
