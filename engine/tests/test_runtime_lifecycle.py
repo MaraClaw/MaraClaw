@@ -27,7 +27,7 @@ from app.runtime import (
     tasks as owned_tasks,
 )
 from app.runtime.tasks import OwnedTasks, RestartPolicy
-from app.services import mcp_client
+from app.services import mcp_client, smithery_http
 from app.services.document_parser import runtime as document_parser
 from app.services.mcp_client import MCPSessionPool
 from app.services.storage_runtime import facade
@@ -116,6 +116,7 @@ def fake_http_pools(monkeypatch: pytest.MonkeyPatch, events: list[str]) -> None:
 
     monkeypatch.setattr(lifecycle, "shutdown_outbound_client", close("outbound"))
     monkeypatch.setattr(lifecycle, "shutdown_tavily_client", close("tavily"))
+    monkeypatch.setattr(lifecycle, "shutdown_smithery_http", close("smithery"))
     monkeypatch.setattr(lifecycle, "shutdown_mcp_sessions", close("mcp"))
 
 
@@ -126,7 +127,7 @@ async def test_shutdown_closes_tavily_then_mcp_after_outbound_client(monkeypatch
     runtime = lifecycle.Runtime()
     runtime.pool_attempted = True
     await runtime.stop()
-    assert events == ["database", "redis", "llm", "outbound", "tavily", "mcp"]
+    assert events == ["database", "redis", "llm", "outbound", "tavily", "smithery", "mcp"]
 
 
 async def test_shutdown_closes_thread_workers_before_the_database_and_reopens_for_a_new_lifespan(
@@ -169,6 +170,35 @@ async def test_shutdown_closes_thread_workers_before_the_database_and_reopens_fo
     assert isinstance(storage, ManagedS3StorageBackend)
     assert await storage.lane.run(lambda: 7) == 7
     storage.lane.close()
+
+
+async def test_each_lifespan_closes_its_smithery_pools_and_the_next_starts_clean(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given lifespans whose startup only marks the pools as attempted.
+    events: list[str] = []
+    fake_resources(monkeypatch, events)
+
+    async def start(runtime: lifecycle.Runtime, _roles: frozenset[str]) -> None:
+        runtime.pool_attempted = True
+
+    monkeypatch.setattr(lifecycle.Runtime, "start", start)
+    smithery_http.reset_smithery_http()
+
+    # When two lifespans on one loop each use both Smithery pools.
+    used: list[tuple[httpx.AsyncClient, httpx.AsyncClient]] = []
+    for _ in range(2):
+        async with lifecycle.lifespan(FastAPI()):
+            pools = (smithery_http.registry_client(), smithery_http.connect_client())
+            assert not any(client.is_closed for client in pools)
+            used.append(pools)
+
+    # Then each stop closed its own pools and the next lifespan got fresh, separate ones.
+    (registry, connect), (next_registry, next_connect) = used
+    assert registry is not connect
+    assert next_registry is not registry
+    assert next_connect is not connect
+    assert all(client.is_closed for client in (registry, connect, next_registry, next_connect))
 
 
 def pooled_mcp(monkeypatch: pytest.MonkeyPatch, *, shutdown_timeout_seconds: float = 2.0) -> FakeMCPServer:

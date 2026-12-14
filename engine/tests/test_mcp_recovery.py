@@ -5,6 +5,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from types import SimpleNamespace
 from typing import Literal, override
 from unittest.mock import AsyncMock
@@ -14,9 +15,16 @@ import pytest
 from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
 
-from app.core.json_types import JsonObject, JsonValue, is_json_object, json_loads_value
+from app.core.json_types import JsonObject, JsonValue, is_json_object, json_loads_value, json_object_from
 from app.db.session import get_connection
-from app.services import agent_tools as agent_tools_module, mcp_client, resource_discovery, tool_seeder
+from app.services import (
+    agent_tools as agent_tools_module,
+    mcp_client,
+    resource_discovery,
+    smithery_http,
+    smithery_tools,
+    tool_seeder,
+)
 from app.services.mcp_client import (
     MCP_MAX_TOOL_TEXT_CHARS,
     MCP_SESSION_IDLE_TTL_SECONDS,
@@ -186,38 +194,26 @@ async def call(sessions: MCPSessionPool, agent: uuid.UUID = AGENT, url: str = UR
     )
 
 
-class FakeSmitheryResponse:
-    def __init__(self, status_code: int, text: str):
-        self.status_code = status_code
-        self.text = text
+@pytest.fixture
+async def smithery_pools() -> AsyncIterator[None]:
+    """Fresh Smithery pools for the test, closed after it."""
+    smithery_http.reset_smithery_http()
+    try:
+        yield
+    finally:
+        await smithery_http.shutdown_smithery_http()
 
 
-class FakeSmitheryClient:
-    def __init__(self, response: FakeSmitheryResponse):
-        self.response = response
-        self.calls: list[tuple[str, JsonObject, dict[str, str]]] = []
+def _install_fake_smithery_http(monkeypatch: pytest.MonkeyPatch, status_code: int, text: str) -> list[httpx.Request]:
+    """Answer every request on httpx's default transport, which the Smithery pools use, with one fixed response."""
+    requests: list[httpx.Request] = []
 
-    async def __aenter__(self):
-        return self
+    async def send(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status_code, text=text)
 
-    async def __aexit__(self, _exc_type, _exc, _traceback) -> bool:
-        return False
-
-    async def post(self, url: str, *, json: JsonObject, headers: dict[str, str]) -> FakeSmitheryResponse:
-        self.calls.append((url, json, headers))
-        return self.response
-
-
-def _install_fake_smithery_http(monkeypatch, response: FakeSmitheryResponse):
-    client = FakeSmitheryClient(response)
-    client_settings = []
-
-    def create_client(**settings):
-        client_settings.append(settings)
-        return client
-
-    monkeypatch.setattr(httpx, "AsyncClient", create_client)
-    return client, client_settings
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    return requests
 
 
 def _install_mcp_execution_db(monkeypatch, values):
@@ -523,7 +519,7 @@ async def test_extracted_mcp_tool_uses_atlassian_key_for_valid_agent(monkeypatch
 
 @pytest.mark.asyncio
 async def test_smithery_recovery_does_not_store_auth_required_connection(monkeypatch):
-    async def fake_ensure_connection(_api_key, _mcp_url, _display_name):
+    async def fake_ensure_connection(_api_key, _mcp_url, _display_name, *, deadline=None):
         return {
             "namespace": "shadowsseven",
             "connection_id": "new-auth-required",
@@ -548,7 +544,7 @@ async def test_smithery_recovery_does_not_store_auth_required_connection(monkeyp
     assert "https://smithery.run/shadowsseven/new-auth-required/setup" in result
 
 
-@pytest.mark.asyncio
+@pytest.mark.usefixtures("smithery_pools")
 async def test_smithery_connect_recovers_on_auth_status_with_pinned_request(monkeypatch):
     from app.services import resource_discovery
     from app.services.agent_tool_exec import mcp_smithery
@@ -556,10 +552,10 @@ async def test_smithery_connect_recovers_on_auth_status_with_pinned_request(monk
     async def get_api_key(_agent_id):
         return "smithery-key"
 
-    async def recover(*args):
+    async def recover(*args, **_kwargs):
         return f"recovered:{args[3]}"
 
-    client, client_settings = _install_fake_smithery_http(monkeypatch, FakeSmitheryResponse(401, "{}"))
+    requests = _install_fake_smithery_http(monkeypatch, 401, "{}")
     monkeypatch.setattr(resource_discovery, "_get_smithery_api_key", get_api_key)
     monkeypatch.setattr(mcp_smithery, "_smithery_auto_recover", recover)
 
@@ -573,26 +569,24 @@ async def test_smithery_connect_recovers_on_auth_status_with_pinned_request(monk
     )
 
     assert result == "recovered:connection"
-    assert client_settings == [{"timeout": 30, "follow_redirects": True}]
-    assert client.calls == [
-        (
-            "https://api.smithery.ai/connect/team/connection/mcp",
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": "fetch_issue", "arguments": {"issue": "MC-16"}},
-            },
-            {
-                "Authorization": "Bearer smithery-key",
-                "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-            },
-        )
-    ]
+    [request] = requests
+    assert (request.method, str(request.url)) == ("POST", "https://api.smithery.ai/connect/team/connection/mcp")
+    assert json.loads(request.content) == {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "fetch_issue", "arguments": {"issue": "MC-16"}},
+    }
+    assert {name: request.headers.get(name) for name in ("authorization", "content-type", "accept", "cookie")} == {
+        "authorization": "Bearer smithery-key",
+        "content-type": "application/json",
+        "accept": "application/json, text/event-stream",
+        "cookie": None,
+    }
+    assert request.extensions["timeout"] == httpx.Timeout(30.0).as_dict()
 
 
-@pytest.mark.asyncio
+@pytest.mark.usefixtures("smithery_pools")
 async def test_smithery_connect_recovers_on_auth_json_rpc_error(monkeypatch):
     from app.services import resource_discovery
     from app.services.agent_tool_exec import mcp_smithery
@@ -602,14 +596,11 @@ async def test_smithery_connect_recovers_on_auth_json_rpc_error(monkeypatch):
 
     recover_calls = []
 
-    async def recover(*args):
+    async def recover(*args, **_kwargs):
         recover_calls.append(args)
         return "reauthorize"
 
-    _install_fake_smithery_http(
-        monkeypatch,
-        FakeSmitheryResponse(200, '{"error": {"message": "connection expired"}}'),
-    )
+    _install_fake_smithery_http(monkeypatch, 200, '{"error": {"message": "connection expired"}}')
     monkeypatch.setattr(resource_discovery, "_get_smithery_api_key", get_api_key)
     monkeypatch.setattr(mcp_smithery, "_smithery_auto_recover", recover)
 
@@ -624,7 +615,7 @@ async def test_smithery_connect_recovers_on_auth_json_rpc_error(monkeypatch):
     assert recover_calls == [("smithery-key", "https://example.run.tools/mcp", "team", "connection", None)]
 
 
-@pytest.mark.asyncio
+@pytest.mark.usefixtures("smithery_pools")
 async def test_smithery_connect_parses_sse_content_blocks(monkeypatch):
     from app.services import resource_discovery
     from app.services.agent_tool_exec import mcp_smithery
@@ -634,11 +625,9 @@ async def test_smithery_connect_parses_sse_content_blocks(monkeypatch):
 
     _install_fake_smithery_http(
         monkeypatch,
-        FakeSmitheryResponse(
-            200,
-            'event: message\ndata: {"result": {"content": [{"type": "text", "text": "first"}, '
-            '{"type": "image", "mimeType": "image/png"}, "third", {"kind": "other"}]}}',
-        ),
+        200,
+        'event: message\ndata: {"result": {"content": [{"type": "text", "text": "first"}, '
+        '{"type": "image", "mimeType": "image/png"}, "third", {"kind": "other"}]}}',
     )
     monkeypatch.setattr(resource_discovery, "_get_smithery_api_key", get_api_key)
 
@@ -652,7 +641,7 @@ async def test_smithery_connect_parses_sse_content_blocks(monkeypatch):
     assert result == "first\n[Image: image/png]\nthird\n{'kind': 'other'}"
 
 
-@pytest.mark.asyncio
+@pytest.mark.usefixtures("smithery_pools")
 async def test_smithery_connect_parses_plain_json_and_preserves_errors(monkeypatch):
     from app.services import resource_discovery
     from app.services.agent_tool_exec import mcp_smithery
@@ -661,12 +650,12 @@ async def test_smithery_connect_parses_plain_json_and_preserves_errors(monkeypat
         return "smithery-key"
 
     monkeypatch.setattr(resource_discovery, "_get_smithery_api_key", get_api_key)
-    for response, expected in (
-        (FakeSmitheryResponse(200, '{"result": "plain result"}'), "plain result"),
-        (FakeSmitheryResponse(200, '{"error": {"message": "bad request"}}'), "❌ MCP tool error: bad request"),
-        (FakeSmitheryResponse(200, "not json"), "❌ Unexpected response from Smithery: not json"),
+    for body, expected in (
+        ('{"result": "plain result"}', "plain result"),
+        ('{"error": {"message": "bad request"}}', "❌ MCP tool error: bad request"),
+        ("not json", "❌ Unexpected response from Smithery: not json"),
     ):
-        _install_fake_smithery_http(monkeypatch, response)
+        _install_fake_smithery_http(monkeypatch, 200, body)
         result = await mcp_smithery._execute_via_smithery_connect(
             "https://example.run.tools/mcp",
             "fetch_issue",
@@ -1144,21 +1133,22 @@ async def test_shutdown_stays_bounded_while_a_tool_call_is_still_in_flight(serve
             await calling
 
 
-class HangingSmitheryClient(FakeSmitheryClient):
+class HangingSmithery:
+    """A Smithery Connect request that is never answered, on httpx's default transport."""
+
     def __init__(self) -> None:
-        super().__init__(FakeSmitheryResponse(200, ""))
+        self.requests: list[httpx.Request] = []
         self.entered = asyncio.Event()
         self.cancelled = asyncio.Event()
 
-    @override
-    async def post(self, url: str, *, json: JsonObject, headers: dict[str, str]) -> FakeSmitheryResponse:
-        self.calls.append((url, json, headers))
+    async def send(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
         self.entered.set()
         try:
             await asyncio.Event().wait()
         finally:
             self.cancelled.set()
-        return self.response
+        return httpx.Response(200)
 
 
 async def smithery_call() -> str:
@@ -1179,7 +1169,7 @@ def smithery_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(resource_discovery, "_get_smithery_api_key", get_api_key)
 
 
-@pytest.mark.usefixtures("smithery_key")
+@pytest.mark.usefixtures("smithery_key", "smithery_pools")
 async def test_smithery_connect_stops_at_the_tool_call_deadline_and_never_replays(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1187,9 +1177,11 @@ async def test_smithery_connect_stops_at_the_tool_call_deadline_and_never_replay
 
     # Given a Smithery Connect request that never answers, a recovery that must not run, and a frozen loop clock.
     clock = freeze_loop_clock(monkeypatch)
-    hanging = HangingSmitheryClient()
+    hanging = HangingSmithery()
     recover = AsyncMock(return_value="recovered")
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **_settings: hanging)
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", lambda _transport, request: hanging.send(request)
+    )
     monkeypatch.setattr(mcp_smithery, "_smithery_auto_recover", recover)
     calling = asyncio.create_task(smithery_call())
     await hanging.entered.wait()
@@ -1201,11 +1193,11 @@ async def test_smithery_connect_stops_at_the_tool_call_deadline_and_never_replay
     assert calling.done()
     assert calling.result() == MCP_TOOL_DEADLINE_EXCEEDED_TEXT
     assert hanging.cancelled.is_set()
-    assert len(hanging.calls) == 1
+    assert len(hanging.requests) == 1
     recover.assert_not_awaited()
 
 
-@pytest.mark.usefixtures("smithery_key")
+@pytest.mark.usefixtures("smithery_key", "smithery_pools")
 @pytest.mark.parametrize("extra", [0, 1, 5_000])
 @pytest.mark.parametrize("shape", ["plain-result", "content-blocks"])
 async def test_smithery_connect_caps_returned_text_like_other_mcp_results(
@@ -1214,13 +1206,523 @@ async def test_smithery_connect_caps_returned_text_like_other_mcp_results(
     # Given Smithery text that is the cap plus 'extra' characters, as a plain result or as content blocks.
     text = "a" * (MCP_MAX_TOOL_TEXT_CHARS + extra)
     result: JsonValue = text if shape == "plain-result" else {"content": [{"type": "text", "text": text}]}
-    _ = _install_fake_smithery_http(monkeypatch, FakeSmitheryResponse(200, json.dumps({"result": result})))
+    _ = _install_fake_smithery_http(monkeypatch, 200, json.dumps({"result": result}))
 
     # When the tool is called.
     returned = await smithery_call()
 
     # Then text within the cap is untouched; longer text keeps its first cap characters plus the marker line.
     assert returned == (text if extra == 0 else f"{text[:MCP_MAX_TOOL_TEXT_CHARS]}\n{MCP_TOOL_TEXT_TRUNCATION_MARKER}")
+
+
+# ── Smithery transport over a real local socket ──────────
+
+SMITHERY_AGENT_KEYS = {uuid.UUID(int=21): "key-a", uuid.UUID(int=22): "key-b"}
+WIRE_CHUNK = b"a" * 65_536
+OVERSIZED_BODY_BYTES = 16 * smithery_http.MAX_RESPONSE_BYTES
+WIRE_WAIT_SECONDS = 5
+
+
+@dataclass(frozen=True)
+class WireRequest:
+    """One request as the local Smithery server read it off its socket."""
+
+    connection: int
+    method: str
+    path: str
+    headers: Mapping[str, str]
+    body: bytes
+
+    @property
+    def rpc(self) -> JsonObject:
+        return json_object_from(json_loads_value(self.body)) if self.body else {}
+
+    @property
+    def arguments(self) -> JsonObject:
+        return json_object_from(json_object_from(self.rpc.get("params")).get("arguments"))
+
+
+@dataclass(frozen=True)
+class WireReply:
+    status: int = 200
+    body: bytes | AsyncIterator[bytes] = b""
+    headers: Mapping[str, str] = field(default_factory=dict)
+    hang: bool = False
+    """Send the head and the body so far, then hold the response open until the client lets the connection go."""
+    drop: bool = False
+    """Close the connection after reading the request, without answering."""
+
+
+def json_reply(payload: JsonValue) -> WireReply:
+    # Every reply sets a cookie that a shared pool must never send back.
+    return WireReply(body=json.dumps(payload).encode(), headers={"set-cookie": "sid=leaked; Path=/"})
+
+
+def answer(request: WireRequest) -> WireReply:
+    """Smithery's happy path for the registry, the Connect API and Connect MCP endpoints."""
+    path = request.path.split("?")[0]
+    method = request.rpc.get("method")
+    if method == "tools/call":
+        return json_reply({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "pong"}]}})
+    if method == "tools/list":
+        return json_reply({"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "ping", "inputSchema": {}}]}})
+    if path == "/servers":
+        return json_reply({"servers": [{"qualifiedName": "vendor/echo", "displayName": "Echo", "remote": True}]})
+    if path.startswith("/servers/"):
+        return json_reply({"deploymentUrl": "https://vendor.run.tools", "tools": []})
+    if path == "/namespaces":
+        return json_reply({"namespaces": [{"name": "team"}]})
+    return json_reply({"connectionId": "fresh", "status": {"state": "connected"}})
+
+
+async def wire_chunks(body: bytes | AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    if isinstance(body, bytes):
+        if body:
+            yield body
+        return
+    async for chunk in body:
+        yield chunk
+
+
+class SmitheryWire:
+    """Smithery on 127.0.0.1 speaking HTTP/1.1 with keep-alive, counting accepted connections and recording requests."""
+
+    def __init__(self) -> None:
+        self.requests: list[WireRequest] = []
+        self.connections = 0
+        self.sent = 0
+        self.respond: Callable[[WireRequest], WireReply] = answer
+        self.hanging = asyncio.Event()
+        self.released = asyncio.Event()
+        self.hung_up_mid_reply = asyncio.Event()
+
+    async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.connections += 1
+        connection = self.connections
+        try:
+            while True:
+                head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
+                request_line, *lines = head.removesuffix("\r\n\r\n").split("\r\n")
+                method, path, _version = request_line.split(" ")
+                headers = {name.strip().lower(): value.strip() for name, _, value in (h.partition(":") for h in lines)}
+                body = await reader.readexactly(int(headers.get("content-length", "0")))
+                request = WireRequest(connection, method, path, headers, body)
+                self.requests.append(request)
+                reply = self.respond(request)
+                if reply.drop or not await self._write(reader, writer, reply):
+                    return
+        except asyncio.IncompleteReadError:
+            return
+        except ConnectionError:
+            self.hung_up_mid_reply.set()
+        finally:
+            writer.close()
+
+    async def _write(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, reply: WireReply) -> bool:
+        headers = {"content-type": "application/json", **reply.headers}
+        fixed = isinstance(reply.body, bytes) and not reply.hang
+        if isinstance(reply.body, bytes) and fixed:
+            headers["content-length"] = str(len(reply.body))
+        else:
+            headers["transfer-encoding"] = "chunked"
+        status = f"HTTP/1.1 {reply.status} {HTTPStatus(reply.status).phrase}"
+        writer.write("\r\n".join([status, *(f"{name}: {value}" for name, value in headers.items()), "", ""]).encode())
+        async for chunk in wire_chunks(reply.body):
+            writer.write(chunk if fixed else b"%x\r\n%s\r\n" % (len(chunk), chunk))
+            await writer.drain()
+            self.sent += len(chunk)
+        if reply.hang:
+            self.hanging.set()
+            try:
+                _ = await reader.read(1)
+            finally:
+                self.released.set()
+            return False
+        if not fixed:
+            writer.write(b"0\r\n\r\n")
+        await writer.drain()
+        return True
+
+
+@pytest.fixture
+async def smithery_wire(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[SmitheryWire]:
+    """Point the registry and Smithery Connect at a local keep-alive server, with fresh pools closed afterwards."""
+    wire = SmitheryWire()
+    server = await asyncio.start_server(wire.serve, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    monkeypatch.setattr(smithery_http, "REGISTRY_API_BASE", base)
+    monkeypatch.setattr(smithery_http, "CONNECT_API_BASE", base)
+    smithery_http.reset_smithery_http()
+    try:
+        yield wire
+    finally:
+        await smithery_http.shutdown_smithery_http()
+        server.close()
+        server.close_clients()
+        await asyncio.wait_for(server.wait_closed(), WIRE_WAIT_SECONDS)
+
+
+async def smithery_call_as(agent_id: uuid.UUID) -> str:
+    from app.services.agent_tool_exec import mcp_smithery
+
+    return await mcp_smithery._execute_via_smithery_connect(
+        "https://example.run.tools/mcp", "fetch_issue", {"agent": str(agent_id)}, dict(SMITHERY_CONFIG), agent_id
+    )
+
+
+@pytest.mark.usefixtures("smithery_key")
+async def test_consecutive_smithery_calls_from_one_loop_reuse_one_connection(smithery_wire: SmitheryWire) -> None:
+    # Given Smithery Connect on a local keep-alive socket.
+    # When an agent calls a Smithery tool three times in a row.
+    results = [await smithery_call() for _ in range(3)]
+
+    # Then each call was sent once and all three went over the connection the first one opened.
+    assert results == ["pong"] * 3
+    assert [request.rpc.get("method") for request in smithery_wire.requests] == ["tools/call"] * 3
+    assert smithery_wire.connections == 1
+
+
+async def test_interleaved_agents_send_only_their_own_key_and_never_a_cookie(
+    smithery_wire: SmitheryWire, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given two agents with different Smithery keys, and a server that sets a cookie on every reply.
+    async def key_for(agent_id: uuid.UUID | None) -> str:
+        assert agent_id is not None
+        return SMITHERY_AGENT_KEYS[agent_id]
+
+    monkeypatch.setattr(resource_discovery, "_get_smithery_api_key", key_for)
+    first, second = SMITHERY_AGENT_KEYS
+
+    # When they take turns on one loop, then call at the same moment.
+    turns = [await smithery_call_as(agent) for agent in (first, second, first, second)]
+    together = await asyncio.gather(smithery_call_as(first), smithery_call_as(second))
+
+    # Then every request carried exactly its own agent's key and no cookie, and the turns shared one connection.
+    assert [*turns, *together] == ["pong"] * 6
+    assert len(smithery_wire.requests) == 6
+    for request in smithery_wire.requests:
+        agent = uuid.UUID(str(request.arguments["agent"]))
+        assert request.headers.get("authorization") == f"Bearer {SMITHERY_AGENT_KEYS[agent]}"
+        assert "cookie" not in request.headers
+    assert {request.connection for request in smithery_wire.requests[:4]} == {1}
+    client = smithery_http.connect_client()
+    assert "authorization" not in client.headers
+    assert list(client.cookies.jar) == []
+
+
+@pytest.mark.usefixtures("smithery_key")
+async def test_registry_and_connect_requests_use_separate_pools_and_their_own_credentials(
+    smithery_wire: SmitheryWire,
+) -> None:
+    # Given a registry and Smithery Connect behind one local server.
+    connection: JsonObject = {"smithery_namespace": "team", "smithery_connection_id": "connection"}
+
+    # When search (with a key), server discovery, live inventory and a tool call each run twice.
+    for _ in range(2):
+        found = await resource_discovery._search_smithery_api("echo", 5, "search-key")
+        assert [result["name"] for result in found] == ["vendor/echo"]
+        server = await smithery_tools.discover_server("vendor/echo")
+        assert server is not None
+        assert server.url == "https://vendor.run.tools"
+        tools, warning = await smithery_tools.live_tools("smithery-key", connection)
+        assert ([tool["name"] for tool in tools], warning) == (["ping"], None)
+        assert await smithery_call() == "pong"
+
+    # Then registry reads shared one connection and Connect requests another.
+    registry = [request for request in smithery_wire.requests if request.path.startswith("/servers")]
+    connect = [request for request in smithery_wire.requests if request.path.startswith("/connect/")]
+    assert (len(registry), len(connect)) == (6, 4)
+    assert len({request.connection for request in registry}) == 1
+    assert len({request.connection for request in connect}) == 1
+    assert {request.connection for request in registry}.isdisjoint({request.connection for request in connect})
+    assert smithery_http.registry_client() is not smithery_http.connect_client()
+
+    # And only the search sent a registry key, every Connect request sent the agent's key, and none sent a cookie.
+    assert [request.headers.get("authorization") for request in registry] == ["Bearer search-key", None, None] * 2
+    assert {request.headers.get("authorization") for request in connect} == {"Bearer smithery-key"}
+    assert [request for request in smithery_wire.requests if "cookie" in request.headers] == []
+
+
+@pytest.mark.usefixtures("smithery_key")
+@pytest.mark.parametrize(
+    ("content_type", "head"),
+    [("application/json", b'{"result": "'), ("text/event-stream", b'event: message\ndata: {"result": "')],
+)
+async def test_a_smithery_reply_past_the_byte_ceiling_fails_before_it_is_buffered(
+    smithery_wire: SmitheryWire, content_type: str, head: bytes
+) -> None:
+    # Given a reply, plain JSON or one event-stream data line, sixteen times the ceiling, streamed in 64 KiB chunks.
+    async def body() -> AsyncIterator[bytes]:
+        yield head
+        for _ in range(OVERSIZED_BODY_BYTES // len(WIRE_CHUNK)):
+            yield WIRE_CHUNK
+        yield b'"}\n\n'
+
+    smithery_wire.respond = lambda _request: WireReply(body=body(), headers={"content-type": content_type})
+
+    # When the tool is called.
+    result = await smithery_call()
+
+    # Then the call failed with the Smithery error shape, sent once, and let the connection go mid-body.
+    assert result == f"❌ Smithery Connect error: {smithery_http.SmitheryResponseTooLargeError()}"
+    assert len(smithery_wire.requests) == 1
+    await asyncio.wait_for(smithery_wire.hung_up_mid_reply.wait(), WIRE_WAIT_SECONDS)
+    assert smithery_wire.sent < OVERSIZED_BODY_BYTES
+
+
+@pytest.mark.usefixtures("smithery_key")
+@pytest.mark.parametrize("line_end", [b"\n", b"\r", b"\r\n"], ids=["lf", "cr", "crlf"])
+async def test_event_stream_lines_may_end_in_cr_lf_or_crlf_even_split_across_chunks(
+    smithery_wire: SmitheryWire, line_end: bytes
+) -> None:
+    # Given Smithery Connect answering tools/call and tools/list as event streams whose lines end in 'line_end',
+    # every line in its own chunk and a CRLF split between two chunks.
+    def respond(request: WireRequest) -> WireReply:
+        payload = answer(request).body
+        assert isinstance(payload, bytes)
+
+        async def stream() -> AsyncIterator[bytes]:
+            for line in (b"event: message", b"data: " + payload, b""):
+                yield line + line_end[:1]
+                if line_end[1:]:
+                    yield line_end[1:]
+
+        return WireReply(body=stream(), headers={"content-type": "text/event-stream"})
+
+    smithery_wire.respond = respond
+    connection: JsonObject = {"smithery_namespace": "team", "smithery_connection_id": "connection"}
+
+    # When a tool is called and the connection's live inventory is read.
+    result = await smithery_call()
+    tools, warning = await smithery_tools.live_tools("smithery-key", connection)
+
+    # Then both replies were read from their data lines, and each request was sent once.
+    assert (result, [tool["name"] for tool in tools], warning) == ("pong", ["ping"], None)
+    assert [request.rpc.get("method") for request in smithery_wire.requests] == ["tools/call", "tools/list"]
+
+
+@pytest.mark.usefixtures("smithery_key")
+async def test_registry_reads_follow_a_redirect_without_sending_its_cookie(smithery_wire: SmitheryWire) -> None:
+    # Given a registry search that answers with a redirect that also sets a cookie.
+    def respond(request: WireRequest) -> WireReply:
+        if request.path.startswith("/servers?q="):
+            return WireReply(302, b"", {"location": "/servers", "set-cookie": "sid=leaked; Path=/"})
+        return answer(request)
+
+    smithery_wire.respond = respond
+
+    # When a server is discovered.
+    server = await smithery_tools.discover_server("vendor/echo")
+
+    # Then the redirect was followed on the same connection, without a cookie, to the answer.
+    assert server is not None
+    assert server.qualified_name == "vendor/echo"
+    assert [request.path.split("?")[0] for request in smithery_wire.requests] == [
+        "/servers",
+        "/servers",
+        "/servers/vendor/echo",
+    ]
+    assert {request.connection for request in smithery_wire.requests} == {1}
+    assert [request for request in smithery_wire.requests if "cookie" in request.headers] == []
+
+
+@pytest.mark.parametrize(
+    ("hop_body", "error", "requests"),
+    [
+        (b"", httpx.TooManyRedirects, 1 + smithery_http.MAX_GET_REDIRECTS),
+        (b"r" * (smithery_http.MAX_RESPONSE_BYTES // 2 + 1), smithery_http.SmitheryResponseTooLargeError, 2),
+    ],
+)
+async def test_registry_redirects_stop_at_the_hop_limit_and_every_hop_body_counts(
+    smithery_wire: SmitheryWire, hop_body: bytes, error: type[httpx.HTTPError], requests: int
+) -> None:
+    # Given a registry that answers every request with another redirect carrying 'hop_body'.
+    smithery_wire.respond = lambda _request: WireReply(
+        302, hop_body, {"location": f"/servers?hop={len(smithery_wire.requests)}"}
+    )
+
+    # When a server is discovered, then it failed once the hops ran out or their bodies passed the ceiling together.
+    with pytest.raises(error):
+        _ = await smithery_tools.discover_server("vendor/echo")
+    assert len(smithery_wire.requests) == requests
+
+
+@pytest.mark.usefixtures("smithery_key")
+@pytest.mark.parametrize("status", [307, 308])
+async def test_a_redirected_tools_call_is_neither_followed_nor_sent_again(
+    smithery_wire: SmitheryWire, status: int
+) -> None:
+    # Given Smithery Connect answering the tool call with a redirect that keeps the method and body.
+    def respond(request: WireRequest) -> WireReply:
+        if request.path.endswith("/mcp"):
+            return WireReply(status, b"moved", {"location": "/connect/team/connection/moved"})
+        return answer(request)
+
+    smithery_wire.respond = respond
+
+    # When the tool is called.
+    result = await smithery_call()
+
+    # Then the redirect was reported as the reply, and the call body went out exactly once.
+    assert result == "❌ Unexpected response from Smithery: moved"
+    assert [request.path for request in smithery_wire.requests] == ["/connect/team/connection/mcp"]
+
+
+@pytest.mark.usefixtures("smithery_key")
+async def test_a_call_whose_pooled_connection_drops_is_reported_and_never_sent_again(
+    smithery_wire: SmitheryWire,
+) -> None:
+    # Given a pooled connection that a first call left open.
+    assert await smithery_call() == "pong"
+
+    # When the server reads the next call on it and hangs up without answering, then answers a third call.
+    smithery_wire.respond = lambda _request: WireReply(drop=True)
+    failed = await smithery_call()
+    smithery_wire.respond = answer
+    assert await smithery_call() == "pong"
+
+    # Then the dropped call failed with the Smithery error shape, was not resent, and the next call reconnected.
+    assert failed.startswith("❌ Smithery Connect error:")
+    assert [request.rpc.get("method") for request in smithery_wire.requests] == ["tools/call"] * 3
+    assert [request.connection for request in smithery_wire.requests] == [1, 1, 2]
+
+
+@pytest.mark.usefixtures("smithery_key")
+async def test_cancelling_an_in_flight_smithery_call_propagates_and_releases_its_connection(
+    smithery_wire: SmitheryWire,
+) -> None:
+    # Given a Smithery tool call whose event stream has started and then stalls.
+    smithery_wire.respond = lambda _request: WireReply(
+        body=b"event: message\n", headers={"content-type": "text/event-stream"}, hang=True
+    )
+    calling = asyncio.create_task(smithery_call())
+    await asyncio.wait_for(smithery_wire.hanging.wait(), WIRE_WAIT_SECONDS)
+
+    # When the caller is cancelled.
+    _ = calling.cancel()
+
+    # Then the cancellation reached the caller, the connection was closed, and the next call opened a new one.
+    with pytest.raises(asyncio.CancelledError):
+        await calling
+    await asyncio.wait_for(smithery_wire.released.wait(), WIRE_WAIT_SECONDS)
+    smithery_wire.respond = answer
+    assert await smithery_call() == "pong"
+    assert [request.connection for request in smithery_wire.requests] == [1, 2]
+
+
+@pytest.mark.usefixtures("smithery_key", "smithery_pools")
+async def test_recovery_requests_get_only_what_is_left_of_the_call_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a tool call that answers 401 after all but ten seconds of the deadline, and a recovery that needs OAuth.
+    clock = freeze_loop_clock(monkeypatch)
+    requests: list[httpx.Request] = []
+
+    async def send(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path.endswith("/mcp"):
+            clock.jump(MCP_TOOL_CALL_DEADLINE_SECONDS - 10)
+            return httpx.Response(401, json={})
+        if request.url.path == "/namespaces":
+            return httpx.Response(200, json={"namespaces": [{"name": "team"}]})
+        status = {"state": "auth_required", "authorizationUrl": "https://auth.example.test/fresh"}
+        return httpx.Response(200, json={"connectionId": "fresh", "status": status})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+
+    # When the tool is called.
+    result = await smithery_call()
+
+    # Then the call kept its 30 second request timeout and each recovery request got only the ten seconds left.
+    assert "https://auth.example.test/fresh" in result
+    timeouts = [(request.method, request.url.path, request.extensions["timeout"]["read"]) for request in requests]
+    assert timeouts == [
+        ("POST", "/connect/team/connection/mcp", 30.0),
+        ("GET", "/namespaces", pytest.approx(10.0)),
+        ("POST", "/connect/team", pytest.approx(10.0)),
+    ]
+
+
+RECOVERY_AUTH_URL = "https://auth.example.test/fresh"
+
+
+@pytest.mark.usefixtures("smithery_key")
+@pytest.mark.parametrize(
+    ("status", "stored", "next_step"),
+    [
+        ({"state": "auth_required", "authorizationUrl": RECOVERY_AUTH_URL}, "old", RECOVERY_AUTH_URL),
+        ({"state": "auth_required"}, "old", "reauthorize=true"),
+        ({"state": "auth_required", "authorizationUrl": ""}, "old", "reauthorize=true"),
+        ({"state": "connected", "authorizationUrl": RECOVERY_AUTH_URL}, "fresh", None),
+    ],
+    ids=["auth-required", "auth-required-without-url", "auth-required-with-empty-url", "connected"],
+)
+async def test_recovery_replaces_the_stored_connection_only_when_it_needs_no_oauth(
+    installation_db: tuple[uuid.UUID, uuid.UUID, str],
+    smithery_wire: SmitheryWire,
+    status: JsonObject,
+    stored: str,
+    next_step: str | None,
+) -> None:
+    from app.dao.tool_dao import agent_tool_dao, tool_dao
+    from app.services.agent_tool_exec import mcp_tools
+
+    # Given an agent whose Smithery tool is stored with a connection Smithery no longer accepts.
+    agent, _, _ = installation_db
+    tool = await tool_dao.create(
+        obj_in={
+            "name": "mcp_vendor_echo_ping",
+            "type": "mcp",
+            "source": "agent",
+            "mcp_server_url": "https://vendor.run.tools",
+            "mcp_tool_name": "ping",
+        }
+    )
+    old: JsonObject = {"smithery_namespace": "team", "smithery_connection_id": "old"}
+    _ = await agent_tool_dao.ensure_with_config(agent, tool.id, config=old)
+
+    def respond(request: WireRequest) -> WireReply:
+        if request.path.endswith("/mcp"):
+            return WireReply(401, b"{}")
+        if request.path == "/connect/team":
+            return json_reply({"connectionId": "fresh", "status": status})
+        return answer(request)
+
+    smithery_wire.respond = respond
+
+    # When the agent runs the tool and recovery re-creates the connection.
+    result = await mcp_tools._execute_mcp_tool("mcp_vendor_echo_ping", {}, agent)
+
+    # Then the call was sent once, and the stored connection changed only when the new one needs no OAuth.
+    calls = [request.path for request in smithery_wire.requests if request.rpc.get("method") == "tools/call"]
+    assert calls == ["/connect/team/old/mcp"]
+    assignment = await agent_tool_dao.get_assignment(agent, tool.id)
+    assert assignment is not None
+    assert assignment.config["smithery_connection_id"] == stored
+    # And one that needs OAuth said how to authorize: at Smithery's URL, else by importing the server again.
+    if next_step is None:
+        assert RECOVERY_AUTH_URL not in result
+    else:
+        assert next_step in result
+
+
+async def test_direct_mcp_urls_never_use_the_smithery_transport(
+    server: FakeMCPServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.agent_tool_exec import mcp_tools
+
+    # Given a direct MCP tool whose configuration happens to carry Smithery fields.
+    def refuse() -> httpx.AsyncClient:
+        pytest.fail("a direct MCP URL reached the Smithery transport")
+
+    monkeypatch.setattr(smithery_http, "registry_client", refuse)
+    monkeypatch.setattr(smithery_http, "connect_client", refuse)
+    tool = SimpleNamespace(
+        id=uuid.uuid4(), mcp_server_url=URL, mcp_server_name="Example", mcp_tool_name="lookup", config=SMITHERY_CONFIG
+    )
+    _install_mcp_execution_db(monkeypatch, [tool])
+
+    # When it runs, then it went through the direct MCP client.
+    assert await mcp_tools._execute_mcp_tool("lookup", {}) == TOOL_RESULT
+    assert server.rpcs() == [*HANDSHAKE, "tools/call"]
 
 
 # ── Platform Atlassian Rovo inventory: the MCP fakes over real PostgreSQL ─────

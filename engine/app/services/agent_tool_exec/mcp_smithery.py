@@ -2,12 +2,14 @@
 
 import asyncio
 import uuid
-from typing import cast
 
-from app.core.json_types import JsonObject, is_str_dict, json_as_str, json_loads_value
+from app.core.json_types import is_str_dict, json_as_str
 from app.services.mcp_client import MCP_TOOL_CALL_DEADLINE_SECONDS, MCP_TOOL_DEADLINE_EXCEEDED_TEXT, cap_tool_text
+from app.services.smithery_http import connect_rpc
 
 from .registry import ToolArguments, ToolArgumentValue
+
+_REAUTHORIZE_HINT = '💡 Please re-authorize by telling me: `import_mcp_server(server_id="...", reauthorize=true)`'
 
 
 def _string_config_value(config: dict[str, ToolArgumentValue], name: str) -> str | None:
@@ -30,10 +32,6 @@ async def _execute_via_smithery_connect(
     The request and any recovery run under the same ``MCP_TOOL_CALL_DEADLINE_SECONDS`` deadline as other MCP calls, and
     the returned text is capped like theirs. A call that runs out of time is reported as failed and never replayed.
     """
-    import json as json_mod
-
-    import httpx
-
     # Get Smithery API key centrally (from discover_resources/import_mcp_server AgentTool config)
     from app.services.resource_discovery import _get_smithery_api_key
 
@@ -73,23 +71,14 @@ async def _execute_via_smithery_connect(
             "Please set smithery_namespace and smithery_connection_id in the tool configuration."
         )
 
-    # Smithery Connect (and many MCP servers) emit SSE responses for tools/call.
-    # The server returns 406 Not Acceptable if the client doesn't declare both
-    # application/json and text/event-stream in the Accept header. We parse
-    # both formats below, so advertise both.
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-    }
-
     deadline = asyncio.timeout(MCP_TOOL_CALL_DEADLINE_SECONDS)
     try:
-        async with deadline, httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+        async with deadline:
             # Call the tool via the existing connection
-            tool_resp = await client.post(
-                f"https://api.smithery.ai/connect/{namespace}/{connection_id}/mcp",
-                json={
+            reply = await connect_rpc(
+                f"/connect/{namespace}/{connection_id}/mcp",
+                api_key=api_key,
+                rpc={
                     "jsonrpc": "2.0",
                     "id": 1,
                     "method": "tools/call",
@@ -98,40 +87,23 @@ async def _execute_via_smithery_connect(
                         "arguments": arguments,
                     },
                 },
-                headers=headers,
+                timeout_seconds=30,
+                deadline=deadline,
             )
 
             # Detect auth/connection failures and attempt auto-recovery
-            if tool_resp.status_code in (401, 403, 404):
-                recovery_result = await _smithery_auto_recover(api_key, mcp_url, namespace, connection_id, agent_id)
+            if reply.status_code in (401, 403, 404):
+                recovery_result = await _smithery_auto_recover(
+                    api_key, mcp_url, namespace, connection_id, agent_id, deadline=deadline
+                )
                 if recovery_result not in (None, ""):
                     return recovery_result
                 # If recovery returned None, fall through to normal parsing
 
-            # Smithery Connect returns SSE format: "event: message\ndata: {...}\n"
-            raw = tool_resp.text
-            data: JsonObject | None = None
-
-            # Parse SSE response
-            for line in raw.split("\n"):
-                line = line.strip()
-                if line.startswith("data: "):
-                    try:
-                        parsed = json_loads_value(line[6:])
-                        data = cast("JsonObject", parsed) if isinstance(parsed, dict) else None
-                        break
-                    except json_mod.JSONDecodeError:
-                        pass
-
-            # Fallback: try parsing as plain JSON
+            # Smithery Connect returns SSE format: "event: message\ndata: {...}\n", or plain JSON
+            data = reply.message
             if data is None:
-                try:
-                    parsed = json_loads_value(raw)
-                    if not isinstance(parsed, dict):
-                        return f"❌ Unexpected response from Smithery: {raw[:300]}"
-                    data = cast("JsonObject", parsed)
-                except json_mod.JSONDecodeError:
-                    return f"❌ Unexpected response from Smithery: {raw[:300]}"
+                return f"❌ Unexpected response from Smithery: {reply.head}"
 
             if "error" in data:
                 err = data["error"]
@@ -141,7 +113,9 @@ async def _execute_via_smithery_connect(
                 # Check if error indicates auth/connection issue
                 auth_keywords = ["auth", "unauthorized", "forbidden", "expired", "not found", "connection"]
                 if any(kw in msg.lower() for kw in auth_keywords):
-                    recovery_result = await _smithery_auto_recover(api_key, mcp_url, namespace, connection_id, agent_id)
+                    recovery_result = await _smithery_auto_recover(
+                        api_key, mcp_url, namespace, connection_id, agent_id, deadline=deadline
+                    )
                     if recovery_result not in (None, ""):
                         return recovery_result
                 return f"❌ MCP tool error: {msg[:300]}"
@@ -176,7 +150,13 @@ async def _execute_via_smithery_connect(
 
 
 async def _smithery_auto_recover(
-    api_key: str, mcp_url: str, namespace: str, connection_id: str, agent_id: uuid.UUID | None = None
+    api_key: str,
+    mcp_url: str,
+    namespace: str,
+    connection_id: str,
+    agent_id: uuid.UUID | None = None,
+    *,
+    deadline: asyncio.Timeout | None = None,
 ) -> str | None:
     """Attempt to auto-recover a failed Smithery connection.
 
@@ -189,19 +169,21 @@ async def _smithery_auto_recover(
 
         display_name = connection_id.replace("-", " ").title() if connection_id else "MCP Server"
 
-        conn_result = await _ensure_smithery_connection(api_key, mcp_url, display_name)
+        conn_result = await _ensure_smithery_connection(api_key, mcp_url, display_name, deadline=deadline)
         if "error" in conn_result:
             return (
                 f"❌ MCP tool connection expired and auto-recovery failed: {conn_result['error']}\n\n"
-                '💡 Please re-authorize by telling me: `import_mcp_server(server_id="...", reauthorize=true)`'
+                f"{_REAUTHORIZE_HINT}"
             )
 
         auth_url = conn_result.get("auth_url")
-        if auth_url not in (None, ""):
+        if auth_url is not None:
             # A newly-created Smithery connection is not usable until the user
             # completes OAuth. Keep the existing stored connection in place so
             # a still-valid old connection is not overwritten by an unauthenticated
-            # replacement. The user-facing auth URL is enough for recovery.
+            # replacement, even when Smithery sent no auth URL to show the user.
+            if not auth_url:
+                return f"🔐 MCP tool connection expired. Re-authorization needed.\n\n{_REAUTHORIZE_HINT}"
             return (
                 "🔐 MCP tool connection expired. Re-authorization needed.\n\n"
                 "Please visit the following URL to re-authorize:\n"
