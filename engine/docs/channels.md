@@ -158,7 +158,9 @@ failure (access token, `sync_msg`, storage, database, a 403 from authorization, 
 
 WeCom KF sends the callback token and saved cursor on every 20-message pull. The PostgreSQL
 `wecom_kf_cursors` checkpoint is scoped to channel config, corp and customer-service account (empty for an
-unscoped pull), expires after three days, and is removed on config deletion. The idempotent table is installed
+unscoped pull), expires after three days, and is removed on config deletion. A message that names no account belongs
+to the account a scoped pull reads, so one message ID under two accounts keeps two receipts; a page carrying a message
+of another account fails the pull before any of its messages is accepted and keeps the checkpoint. The idempotent table is installed
 by rerunning the baseline; no backfill is needed. The callback saves the latest fully settled page with a
 compare-and-set. If a peer wins the checkpoint or the callback runs out of time, it answers `200 success`.
 `WECOM_KF_CALLBACK_BUDGET_SECONDS` (above 0 up to 4, default 3.5) starts at callback entry, limits each provider
@@ -166,6 +168,25 @@ pull, and leaves time to save the checkpoint. A clean budget stop logs `budget_s
 `maraclaw_wecom_kf_budget_stopped_total`. A fetch for one message uses the smaller of the two budgets.
 If another drain holds a KF media claim, this drain skips that message, continues with the others, and writes
 no checkpoint. Durable acceptance and any storage write already started continue outside cancellation scopes.
+
+A KF callback that leaves pages unread (its budget ran out, before the first page included, or a media claim was
+held) or that fails records the account in `wecom_kf_backlog` before it answers. The row is keyed like the
+checkpoint, needs no cursor and is removed with the config; this one write runs after the budget, like acceptance.
+The worker role's `wecom_kf` recovery pass (`app/services/channels/wecom_kf_worker.py`) leases up to four due
+accounts for 120 seconds and pulls each once without a sync token: at most 10 pages in 10 seconds, with the same
+page validation, receipts, sender routing and media limits as the callback, and media fetches limited only by that
+pass. A drained account is removed unless a notification arrived during the pass; an unfinished one is due again at
+once, or after the claim's lifetime when another delivery held a message. WeCom's rate-limit answers (errcode 45009,
+45011 or 45033, or HTTP 429) hold the account, and the rest of that corporation's accounts in the same pass, for 60
+seconds or the longer `Retry-After` of a 429 (seconds or an HTTP date, at most three days). The wait is stored, so
+neither a restarted worker nor a fresh notification shortens it. The pages settled before the refusal are saved first,
+under the same held-claim and compare-and-set rules, so a provider that answers one tokenless page per interval still
+moves the account forward. A page whose continuation leads back to a cursor
+the same pull already read (A to B to A, or a last page that rewinds) fails the pull at once and keeps the
+checkpoint. Other failures back off from 5 seconds, doubling up to 15 minutes. A backlog whose configuration no
+longer serves it (deleted, not WeCom, unconfigured, another corporation, no secret, WebSocket mode) or
+whose latest notification is older than the three days WeCom keeps history is dropped without a read. Database
+errors end the pass and leave its leases to lapse.
 
 WhatsApp validates the raw-body signature before processing, visits every message
 in a batch, and returns a retryable failure when acceptance fails. Earlier committed
@@ -220,7 +241,7 @@ timeouts and accepted-but-unrecorded history failures must not be automatically 
 The receipt columns and terminal reasons require a fresh schema baseline; no
 existing-database upgrade is supplied.
 
-WeCom text/KF webhook acknowledgments wait for acceptance. DingTalk stream callbacks
+WeCom text webhook acknowledgments wait for acceptance. KF callbacks can leave a durable backlog as described above. DingTalk stream callbacks
 await acceptance on the application loop before returning an SDK success acknowledgment;
 an unavailable loop or failed acceptance returns an SDK error acknowledgment. DingTalk does not re-push bot
 messages after an error acknowledgment (only event-subscription topics are re-pushed), so a DingTalk message whose
