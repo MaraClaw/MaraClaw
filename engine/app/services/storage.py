@@ -5,6 +5,7 @@ This module remains as the stable import path for existing callers.
 """
 
 from app.services.storage_runtime import (
+    GCSStorageBackend,
     LocalStorageBackend,
     S3StorageBackend,
     StorageBackend,
@@ -26,6 +27,7 @@ from app.services.storage_runtime import (
 )
 
 __all__ = [
+    "GCSStorageBackend",
     "LocalStorageBackend",
     "S3StorageBackend",
     "StorageBackend",
