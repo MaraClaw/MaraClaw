@@ -799,6 +799,9 @@ export type MemberAuthUser = z.infer<typeof MemberAuthUserSchema>;
 export const MemberDailyReportOutSchema = z.looseObject({ ["avatar_url"]: z.union([z.string(), z.null()]).optional(), ["content"]: z.string(), ["display_name"]: z.string(), ["group_label"]: z.string(), ["id"]: z.string(), ["member_id"]: z.string(), ["member_type"]: z.string(), ["report_date"]: z.string(), ["status"]: z.string(), ["submitted_at"]: z.union([z.string(), z.null()]).optional(), ["updated_at"]: z.union([z.string(), z.null()]).optional() });
 export type MemberDailyReportOut = z.infer<typeof MemberDailyReportOutSchema>;
 
+export const MemberDailyReportPageOutSchema = z.looseObject({ ["items"]: z.array(MemberDailyReportOutSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1), z.null()]) });
+export type MemberDailyReportPageOut = z.infer<typeof MemberDailyReportPageOutSchema>;
+
 export const MemberDailyReportUpsertSchema = z.looseObject({ ["content"]: z.string(), ["member_id"]: z.union([z.string(), z.null()]).optional(), ["member_type"]: z.union([z.string(), z.null()]).optional(), ["report_date"]: z.string(), ["source"]: z.string().optional() });
 export type MemberDailyReportUpsert = z.infer<typeof MemberDailyReportUpsertSchema>;
 

@@ -11679,6 +11679,35 @@
         "title": "MemberDailyReportOut",
         "type": "object"
       },
+      "MemberDailyReportPageOut": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MemberDailyReportOut"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "MemberDailyReportPageOut",
+        "type": "object"
+      },
       "MemberDailyReportUpsert": {
         "properties": {
           "content": {
@@ -43526,6 +43555,84 @@
         ]
       }
     },
+    "/api/okr/member-daily-reports/page": {
+      "get": {
+        "description": "Page the tracked roster for one day, with missing members, without loading every report.",
+        "operationId": "get_2f6170692f6f6b722f6d656d6265722d6461696c792d7265706f7274732f70616765",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "report_date",
+            "required": true,
+            "schema": {
+              "format": "date",
+              "title": "Report Date",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemberDailyReportPageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Member Daily Reports Page",
+        "tags": [
+          "okr"
+        ]
+      }
+    },
     "/api/okr/members-without-okr": {
       "get": {
         "description": "Return tracked members (those in OKR Agent's relationship list) who lack\nOKRs in the current period.  Also returns:\n- okr_agent_id        : UUID of the OKR Agent for the chat-link button\n- company_okr_exists  : bool - whether a company-level objective exists\n- tracked_user_ids    : UUIDs of all tracked platform users (for UI filtering)\n- tracked_agent_ids   : UUIDs of all tracked agents (for UI filtering)",
@@ -50689,6 +50796,7 @@
       "MCPTestSuccess",
       "MemberAuthUser",
       "MemberDailyReportOut",
+      "MemberDailyReportPageOut",
       "MemberDailyReportUpsert",
       "MemberRegisterInitResponse",
       "MemberTokenResponse",
@@ -51073,6 +51181,7 @@
       "ManualRunStatus",
       "MemberAuthUser",
       "MemberDailyReportOut",
+      "MemberDailyReportPageOut",
       "MemberDailyReportUpsert",
       "MemberIdentityOut",
       "MemberRegisterInitResponse",
