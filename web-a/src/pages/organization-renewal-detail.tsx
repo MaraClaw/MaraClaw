@@ -14,7 +14,7 @@ import { renewalDetailOptions } from '@/hooks/organization-renewal-options'
 import { useAuth } from '@/hooks/use-auth'
 import { useRenewalMutation } from '@/hooks/use-organization-renewal-mutation'
 import { useTranslation } from '@/hooks/use-translation'
-import { canUploadRenewalReceipt, latestRenewalAttempt, renewalIdSchema, type RenewalInvoice } from '@/lib/organization-renewal-api'
+import { canUploadRenewalReceipt, renewalIdSchema, type RenewalInvoice } from '@/lib/organization-renewal-api'
 import { renewalAccessRefused, renewalErrorKey } from '@/lib/organization-renewal-errors'
 import { canPayOrganizationRenewals, canReviewOrganizationRenewals } from '@/lib/types/auth-guards'
 
@@ -46,7 +46,7 @@ function RenewalDetailContent({ invoice }: { readonly invoice: RenewalInvoice })
   </div>
 
   const data = detail.data
-  const latest = latestRenewalAttempt(data)
+  const latest = data.latest_attempt
   const writable = detail.fetchStatus === 'idle'
   const review = invoice.kind === 'review'
   return <>

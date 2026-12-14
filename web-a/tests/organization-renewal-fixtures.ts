@@ -1,4 +1,4 @@
-import type { OrganizationBillingAttempt, OrganizationBillingInvoice } from '../src/lib/engine-contracts.generated.ts'
+import type { OrganizationBillingAttempt, OrganizationBillingInvoice, OrganizationBillingInvoiceDetail } from '../src/lib/engine-contracts.generated.ts'
 
 export const tenantId = '11111111-1111-4111-8111-111111111111'
 export const foreignTenantId = '11111111-1111-4111-8111-222222222222'
@@ -21,3 +21,27 @@ export const renewalAttempt = {
   submitted_at: '2026-12-04T12:00:00Z', filename: 'synthetic.pdf', content_type: 'application/pdf',
   size_bytes: 22, action: null, reviewed_at: null, reviewed_by: null, note: null,
 } satisfies OrganizationBillingAttempt
+
+export const renewalHistoryLimit = 10
+
+export function renewalAttemptAt(number: number, action: OrganizationBillingAttempt['action'] = 'reject'): OrganizationBillingAttempt {
+  return {
+    ...renewalAttempt, id: `11111111-1111-4111-8111-66666666${String(number).padStart(4, '0')}`, number,
+    filename: `receipt-${number}.pdf`, action,
+    ...(action === null ? {} : { reviewed_at: deadline, reviewed_by: '33333333-3333-4333-8333-333333333333', note: `Checked ${number}` }),
+  }
+}
+
+/** What the engine answers for a detail read over `attempts` (ascending): the newest slice before the exclusive boundary. */
+export function renewalDetailPage(attempts: readonly OrganizationBillingAttempt[], { before = null, limit = renewalHistoryLimit, invoice }: {
+  readonly before?: string | null; readonly limit?: number; readonly invoice?: OrganizationBillingInvoice
+} = {}): OrganizationBillingInvoiceDetail {
+  const latest = attempts.at(-1) ?? null
+  const end = before === null ? attempts.length : attempts.findIndex(({ id }) => id === before)
+  if (end < 0) throw new Error('The boundary is not an attempt of this invoice')
+  const page = attempts.slice(Math.max(0, end - limit), end)
+  return {
+    invoice: invoice ?? { ...renewalInvoice, latest_attempt_id: latest?.id ?? null },
+    attempts: page, latest_attempt: latest, next_before_attempt_id: end > limit ? (page[0]?.id ?? null) : null,
+  }
+}

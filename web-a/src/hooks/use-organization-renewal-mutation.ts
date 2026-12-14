@@ -2,7 +2,7 @@ import { useQueryClient } from '@tanstack/react-query'
 
 import { ApiError } from '@/lib/http'
 import {
-  canUploadRenewalReceipt, decideRenewalReceipt, latestRenewalAttempt, uploadRenewalReceipt,
+  canUploadRenewalReceipt, decideRenewalReceipt, uploadRenewalReceipt,
   type OrganizationBillingDecision, type OrganizationBillingInvoiceDetail, type RenewalInvoice,
 } from '@/lib/organization-renewal-api'
 import { renewalAccessRefused } from '@/lib/organization-renewal-errors'
@@ -40,7 +40,7 @@ export function useRenewalMutation(invoice: RenewalInvoice) {
           return uploadRenewalReceipt(receipt, change.file)
         case 'decision':
           if (detail.invoice.paid_at !== null || detail.invoice.latest_attempt_id !== change.attemptId ||
-              latestRenewalAttempt(detail)?.action !== null) throw new ApiError(409, null)
+              detail.latest_attempt?.action !== null) throw new ApiError(409, null)
           return decideRenewalReceipt(receipt, change.decision)
       }
     },
