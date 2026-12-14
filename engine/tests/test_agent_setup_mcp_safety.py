@@ -7,7 +7,7 @@ import pytest
 import test_agent_setup_lifecycle as setup
 from app.dao.agent_setup_mcp_dao import agent_setup_mcp_dao
 from app.services import agent_setup_mcp_worker as worker
-from app.services.mcp_installation import MCPInstallation
+from app.services.mcp_installation import MCPInstallation, persist_mcp_installation
 from app.services.smithery_import import MCPImportOutcome
 
 setup_db = setup.setup_db
@@ -128,6 +128,22 @@ async def test_publication_and_completion_rollback_together_when_claim_lost(life
     db, *_rest = lifecycle
     assert await db.fetchval("SELECT count(*) FROM tools WHERE name='mcp_qa_ping'") == 0
     assert await db.fetchval("SELECT count(*) FROM agent_tools WHERE agent_id=%(id)s", {"id": agent.id}) == 0
+
+
+async def test_placeholder_name_collision_persists_import_failed_for_the_worker(lifecycle, monkeypatch):
+    agent, claim = await ready_claim(lifecycle)
+    assert await persist_mcp_installation(
+        agent.id,
+        MCPInstallation("mcp_vendor", "Vendor", "https://qa.invalid", "Vendor", {}),
+        [{"name": "qa", "description": "", "parameters_schema": {"type": "object", "properties": {}}}],
+    )
+    placeholder = MCPInstallation("mcp_vendor_qa", "Vendor QA", "https://qa.invalid", "Vendor QA", {})
+    outcome = MCPImportOutcome("tools_unverified", "", placeholder)
+    monkeypatch.setattr(worker, "prepare_smithery_import", AsyncMock(return_value=outcome))
+    await worker.run_agent_setup_mcp(claim)
+    row = await agent_setup_mcp_dao.get(agent.id, claim.server_id)
+    assert row is not None
+    assert (row.state, row.warning_code) == ("warning", "import_failed")
 
 
 async def test_cancellation_drains_import_and_releases_workspace_lock(lifecycle, monkeypatch):
