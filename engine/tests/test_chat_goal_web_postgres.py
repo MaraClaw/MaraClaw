@@ -21,11 +21,20 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from app.api import websocket as ws_api
 from app.core.domain.users import UserRole
 from app.records.agent import AgentRecord
-from app.services import chat_goal, chat_goal_web, chat_submissions, chat_tickets, openclaw_routing
+from app.services import (
+    chat_goal,
+    chat_goal_pause,
+    chat_goal_status,
+    chat_goal_web,
+    chat_goal_worker,
+    chat_submissions,
+    chat_tickets,
+    openclaw_routing,
+)
 from app.services.openclaw_routing import NoCompanyModelError
 from app.services.realtime_runtime.router import PresenceLookup
 from app.services.task_executor import OBJECTIVE_MAX_CHARS
-from test_chat_goal_service_postgres import Seat, World, assistant_rows, count, task_logs, task_row
+from test_chat_goal_service_postgres import Seat, World, assistant_rows, count, lapse, task_logs, task_row
 
 pytest_plugins = ("test_chat_goal_service_postgres",)
 
@@ -209,8 +218,8 @@ async def test_a_resent_command_whose_ack_was_posted_never_runs_the_handler_agai
     world: World, chat: Chat, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seat = world.pro
-    handler = AsyncMock(wraps=chat_goal.run_goal_command)
-    monkeypatch.setattr(chat_goal_web, "run_goal_command", handler)
+    handler = AsyncMock(wraps=chat_goal.run_goal_operation)
+    monkeypatch.setattr(chat_goal_web, "run_goal_operation", handler)
     first = await chat.say(seat, "/goal Do the thing")
 
     replay = await chat.say(seat, "/goal Do the thing", submission_id=first.submission_id)
@@ -253,7 +262,7 @@ async def test_status_and_pause_answer_from_the_database_and_return_the_goal_to_
     status = (await chat.say(seat, "/goal status")).ack()["content"]
     assert isinstance(status, str)
     lines = status.split("\n")
-    assert lines[0] == chat_goal.STATUS_HEADER.format(count=1)
+    assert lines[0] == chat_goal_status.STATUS_HEADER.format(count=1)
     assert re.fullmatch(r"1\. Alpha - running for [0-9hms ]+\. Latest: no update yet", lines[1])
     assert len(lines) == 2
 
@@ -262,11 +271,13 @@ async def test_status_and_pause_answer_from_the_database_and_return_the_goal_to_
     await world.runs.run("pause chat goals")
     task = await task_row(world, f"web:{started.message_id()}")
     assert (task["status"], task["claim_token"]) == ("pending", None)
-    assert await task_logs(world, UUID(str(task["id"]))) == [chat_goal.PAUSED_LOG]
-    assert chat_goal.PAUSED.format(title="Alpha") in [row["content"] for row in await chat.rows(seat, "assistant")]
+    assert await task_logs(world, UUID(str(task["id"]))) == [chat_goal_pause.PAUSED_LOG]
+    assert chat_goal_pause.PAUSED.format(title="Alpha") in [
+        row["content"] for row in await chat.rows(seat, "assistant")
+    ]
 
     again = await chat.say(seat, "/goal pause")
-    assert again.ack()["content"] == chat_goal.NOTHING_RUNNING
+    assert again.ack()["content"] == chat_goal_status.NOTHING_RUNNING
     assert world.runs.descriptions() == ["execute chat goal"]
     assert await chat.gateway_rows(seat) == 0
     assert await chat.charged(seat) == 0
@@ -359,7 +370,7 @@ async def test_a_start_is_refused_like_a_turn_without_a_company_model_but_status
     assert [(frame["type"], frame.get("reason")) for frame in refused.frames] == [("turn_rejected", "no_company_model")]
     assert [row["content"] for row in await chat.rows(seat, "user")] == ["/goal status"]
     assert await chat.tasks(seat) == 0
-    assert status.ack()["content"] == chat_goal.NOTHING_RUNNING
+    assert status.ack()["content"] == chat_goal_status.NOTHING_RUNNING
     assert chat.prepared == ["/goal Do it"]
 
 
@@ -368,15 +379,15 @@ async def test_a_command_that_fails_after_the_commit_tells_the_client_and_stays_
 ) -> None:
     seat = world.pro
     with monkeypatch.context() as failing:
-        failing.setattr(chat_goal_web, "run_goal_command", AsyncMock(side_effect=RuntimeError("private failure")))
+        failing.setattr(chat_goal, "post_reply", AsyncMock(side_effect=RuntimeError("private failure")))
         failed = await chat.say(seat, "/goal Do it")
 
     assert failed.shapes() == [("turn_accepted", None), ("done", "user"), ("error", None)]
     assert "private failure" not in json.dumps(failed.frames)
     assert await chat.rows(seat, "assistant") == []
 
-    rerun = AsyncMock(wraps=chat_goal.run_goal_command)
-    monkeypatch.setattr(chat_goal_web, "run_goal_command", rerun)
+    rerun = AsyncMock(wraps=chat_goal.run_goal_operation)
+    monkeypatch.setattr(chat_goal_web, "run_goal_operation", rerun)
 
     resent = await chat.say(seat, "/goal Do it", submission_id=failed.submission_id)
 
@@ -385,3 +396,56 @@ async def test_a_command_that_fails_after_the_commit_tells_the_client_and_stays_
     assert resent.ack()["content"] == chat_goal.STARTED.format(title="Do it")
     assert len(await chat.rows(seat, "user")) == 1
     assert await chat.tasks(seat) == 1
+
+
+async def test_a_command_whose_process_stopped_after_the_accept_is_answered_by_recovery_and_never_becomes_a_turn(
+    world: World, chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seat = world.pro
+    with monkeypatch.context() as stopped:
+        stopped.setattr(chat_goal_web, "run_goal_operation", AsyncMock())
+        lost = await chat.say(seat, "/goal Summarise Q3 invoices")
+    assert lost.shapes() == [("turn_accepted", None), ("done", "user")]
+    assert await chat.tasks(seat) == 0
+    await lapse(world, f"web:{lost.message_id()}")
+
+    await chat_goal_worker.run_pass()
+
+    acks = await chat.rows(seat, "assistant")
+    assert [row["content"] for row in acks] == [chat_goal.STARTED.format(title="Summarise Q3 invoices")]
+    task = await task_row(world, f"web:{lost.message_id()}")
+    assert (task["status"], task["claim_token"] is not None) == ("doing", True)
+    assert len(world.runs.executed) == 1
+    assert (await chat.gateway_rows(seat), await chat.charged(seat)) == (0, 0)
+    assert len(await chat.rows(seat, "user")) == 1
+
+    resent = await chat.say(seat, "/goal Summarise Q3 invoices", submission_id=lost.submission_id)
+
+    assert resent.shapes() == [("turn_accepted", None), ("done", "assistant")]
+    assert resent.ack()["message_id"] == str(acks[0]["id"])
+    assert await chat.tasks(seat) == 1
+    assert len(world.runs.executed) == 1
+
+
+async def test_a_resend_racing_a_live_command_never_runs_it_a_second_time(
+    world: World, chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seat = world.pro
+    with monkeypatch.context() as live:
+        live.setattr(chat_goal_web, "run_goal_operation", AsyncMock())
+        first = await chat.say(seat, "/goal Do the thing")
+
+    racing = await chat.say(seat, "/goal Do the thing", submission_id=first.submission_id)
+    await chat_goal_worker.run_pass()
+
+    assert racing.shapes() == [("turn_accepted", None)]
+    assert await chat.tasks(seat) == 0
+    await lapse(world, f"web:{first.message_id()}")
+    resent = await chat.say(seat, "/goal Do the thing", submission_id=first.submission_id)
+    await chat_goal_worker.run_pass()
+
+    assert resent.shapes() == [("turn_accepted", None), ("done", "assistant")]
+    assert resent.ack()["content"] == chat_goal.STARTED.format(title="Do the thing")
+    assert await chat.tasks(seat) == 1
+    assert len(world.runs.executed) == 1
+    assert len(await chat.rows(seat, "assistant")) == 1

@@ -18,6 +18,7 @@ from app.db.pool import close_pool, init_pool
 from app.db.session import transaction
 from app.records.agent import AgentRecord
 from app.records.chat import ChatMessageRecord, ChatSessionRecord
+from app.records.chat_goal_operation import GoalHold
 from app.records.user import UserRecord
 from app.schemas.chat_wire import ChatRejectionReason
 from app.services import chat_submissions, chat_tickets, shared_chat
@@ -469,10 +470,25 @@ async def test_an_already_titled_session_skips_the_existence_probe(lock_transact
 
 @pytest.fixture
 def goal_spies(lock_transaction, monkeypatch):
-    """The collaborators a turn needs and a command must not touch, replaced by spies."""
+    """The collaborators a turn needs and a command must not touch, replaced by spies; `record` saves a command."""
+    hold = GoalHold("web:held", uuid4(), attempts=1)
+
+    async def record(command, origin):
+        assert lock_transaction.in_transaction
+        lock_transaction.events.append("record")
+        spies.recorded.append((command, origin.key))
+        return hold
+
     spies = SimpleNamespace(
-        prepare=AsyncMock(), quota=AsyncMock(), workspace=AsyncMock(), daily=AsyncMock(), enqueue=AsyncMock()
+        prepare=AsyncMock(),
+        quota=AsyncMock(),
+        workspace=AsyncMock(),
+        daily=AsyncMock(),
+        enqueue=AsyncMock(),
+        hold=hold,
+        recorded=[],
     )
+    monkeypatch.setattr(chat_submissions, "record_goal_command", record)
     monkeypatch.setattr(chat_submissions, "prepare_openclaw_message", spies.prepare)
     monkeypatch.setattr(chat_submissions, "charge_conversation_quota", spies.quota)
     monkeypatch.setattr(chat_submissions, "ensure_workspace_within_quota", spies.workspace)
@@ -500,10 +516,12 @@ async def test_a_goal_command_is_stored_as_typed_and_consumed_without_a_turn_or_
     assert accepted.command is not None
     assert accepted.command.kind is kind
     assert accepted.message.content == text
+    assert accepted.goal == goal_spies.hold
+    assert goal_spies.recorded == [(accepted.command, f"web:{accepted.message.id}")]
     assert goal_spies.prepare.await_count == int(checks_the_model)
     for spy in (goal_spies.quota, goal_spies.workspace, goal_spies.daily, goal_spies.enqueue):
         spy.assert_not_awaited()
-    assert lock_transaction.events == ["probe", "reserve"]
+    assert lock_transaction.events == ["probe", "reserve", "record"]
     assert set(lock_transaction.updates[0]) == {"last_message_at", "title"}
 
 
@@ -512,7 +530,7 @@ async def test_a_plain_message_still_prepares_charges_and_enqueues_one_turn(lock
 
     accepted = await accept_into(lock_transaction, submission, title="Session 7")
 
-    assert accepted.command is None
+    assert (accepted.command, accepted.goal, goal_spies.recorded) == (None, None, [])
     for spy in (goal_spies.prepare, goal_spies.quota, goal_spies.workspace, goal_spies.daily, goal_spies.enqueue):
         spy.assert_awaited_once()
 
@@ -558,6 +576,7 @@ async def test_a_replayed_command_carries_its_command_and_checks_nothing(lock_tr
 
     assert accepted.replayed
     assert accepted.command == GoalCommand(GoalCommandKind.PAUSE)
+    assert (accepted.goal, goal_spies.recorded) == (None, [])
     goal_spies.prepare.assert_not_awaited()
 
 
