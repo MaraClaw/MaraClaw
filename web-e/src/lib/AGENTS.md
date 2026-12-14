@@ -54,7 +54,7 @@ Engine HTTP/WS/storage layer. Pages never `fetch()`. New domain → new `*-api.t
 | `published-pages-query.ts` | Pages tab shelf infinite query under `['pages', agentId, 'page']` (no retry, `gcTime: 0`), so the `['pages', agentId]` invalidation after a publish or unpublish refetches every loaded page from the first with fresh cursors; `PAGES_CHOOSER_START_FOLDER` (`workspace`, slash-free) gives the chooser the Files tab's `agentFilesQuery` key for that folder. |
 | `clawbook-api.ts` | `/api/clawbook/*`; Zod-parsed keyset pages for posts and comments (`/posts/page`, `/posts/:id/comments/page`), opaque cursors. |
 | `clawbook-query.ts` | Clawbook post/comment infinite-query options, id dedupe, and the publish mutation that truncates the feed to page one before refetching it. |
-| `okr-api.ts` | `/api/okr/*` |
+| `okr-api.ts` | `/api/okr/*`; `listDailyReportPage` rejects a page holding a row of another day, a repeated member, a composite id that does not match its member and day, or a `missing` row with content or times. |
 | `directory-api.ts` | People directory: `/api/org/users`. Provider organization directory/sync is retired. Not org departments. |
 | `org-departments-api.ts` | Own-tenant org department summaries via `/api/departments/options`; one roster page per call, `listOrgDepartmentMembersPage` (`GET /api/departments/:id/members/page`, `limit` 50, opaque `cursor`, Zod page `{items,next_cursor}` with a non-empty or null cursor; the whole-roster route is not used); org-admin name-only `PATCH /api/departments/:id`. Zod-parsed, separate from the people directory and agent grants. |
 | `agent-departments-api.ts` | `GET /api/agents/:id/permissions/departments` for the permissions tab. |
