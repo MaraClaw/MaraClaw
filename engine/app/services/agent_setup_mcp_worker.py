@@ -37,7 +37,7 @@ async def _execute(claim: AgentSetupMCPWork) -> None:
         async with active_mcp_claim(claim) as active:
             if not active:
                 return
-            await publish_smithery_import(claim.agent_id, outcome)
+            outcome = await publish_smithery_import(claim.agent_id, outcome)
             if not await agent_setup_mcp_dao.finish(claim, outcome.warning_code):
                 raise MCPClaimLostError
 

@@ -15,6 +15,7 @@ from app.services import resource_discovery, smithery_import
         ("registry_failure", "import_failed"),
         ("connection_failure", "connection_failed"),
         ("oauth", "authorization_required"),
+        ("oauth_without_url", "authorization_required"),
         ("unauthorized", "authorization_required"),
         ("unverified", "tools_unverified"),
         ("malformed", "tools_unverified"),
@@ -33,6 +34,8 @@ async def test_structured_outcome_classifies_wire_results_without_parsing_text(m
         connection = {"error": "private error https://oauth.invalid/?secret=credential"}
     if condition == "oauth":
         connection["auth_url"] = "https://oauth.invalid/?secret=credential"
+    if condition == "oauth_without_url":
+        connection["auth_url"] = ""
     monkeypatch.setattr(resource_discovery, "_ensure_smithery_connection", AsyncMock(return_value=connection))
 
     async def wire(_transport, request):

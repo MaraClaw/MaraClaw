@@ -6,24 +6,13 @@ lifespan) gets a fresh client instead of reusing sockets from a closed loop.
 """
 
 import asyncio
-from typing import override
 
 import httpx
 
+from app.core.loop_local_http import NoStoreJar
+
 _TIMEOUT_SECONDS = 20
 _LIMITS = httpx.Limits(max_connections=50, max_keepalive_connections=20, keepalive_expiry=30.0)
-
-
-class _NoStoreCookies(httpx.Cookies):
-    """Do not persist Set-Cookie across tenants that share the pooled client."""
-
-    @override
-    def extract_cookies(self, response: object) -> None:
-        return None
-
-    @override
-    def set_cookie_header(self, request: object) -> None:
-        return None
 
 
 _client: httpx.AsyncClient | None = None
@@ -36,7 +25,7 @@ def outbound_client() -> httpx.AsyncClient:
     loop = asyncio.get_running_loop()
     if _client is None or _client.is_closed or _loop is not loop:
         _client = httpx.AsyncClient(
-            timeout=_TIMEOUT_SECONDS, follow_redirects=False, limits=_LIMITS, cookies=_NoStoreCookies()
+            timeout=_TIMEOUT_SECONDS, follow_redirects=False, limits=_LIMITS, cookies=NoStoreJar()
         )
         _loop = loop
     return _client

@@ -350,7 +350,8 @@ class Settings(BaseSettings):
     # Master switch for Feishu/WeCom/DingTalk token sharing. 0 disables.
     IM_TOKEN_CACHE_TTL_SECONDS: int = 1
 
-    # File Storage
+    # File Storage. STORAGE_BACKEND is local, s3 or gcs (case and surrounding spaces ignored); the S3_* and GCS_* groups
+    # below are independent, and only the selected group is read.
     STORAGE_BACKEND: str = "local"
     AGENT_DATA_DIR: str = Field(default_factory=_default_agent_data_dir)
     AGENT_TEMPLATE_DIR: str = _default_agent_template_dir()
@@ -366,6 +367,16 @@ class Settings(BaseSettings):
     S3_MAX_POOL_CONNECTIONS: int = 50
     # Threads the storage lane runs blocking S3 calls on; capped at S3_MAX_POOL_CONNECTIONS.
     S3_THREAD_LANE_SIZE: int = Field(default=32, ge=1)
+    # Google Cloud Storage (STORAGE_BACKEND=gcs). A blank bucket is refused when the backend is created. The signed-URL
+    # lifetime is capped at the 7 days Google allows.
+    GCS_BUCKET: str = ""
+    GCS_PREFIX: str = "agents"
+    GCS_CREDENTIALS_FILE: str = ""
+    GCS_SIGNING_SERVICE_ACCOUNT: str = ""
+    GCS_PRESIGN_TTL_SECONDS: int = Field(default=3600, ge=1, le=604_800)
+    GCS_MAX_POOL_CONNECTIONS: int = Field(default=50, ge=1)
+    # Threads the storage lane runs blocking GCS calls on; capped at GCS_MAX_POOL_CONNECTIONS.
+    GCS_THREAD_LANE_SIZE: int = Field(default=32, ge=1)
     # Largest file the editor, the text and CSV previews and the enterprise knowledge base content read take into memory,
     # and the most text one save may carry. A larger file answers 413 `file_too_large` and is downloaded instead.
     WORKSPACE_FILE_CONTENT_MAX_BYTES: int = Field(default=1048576, gt=0, le=67108864)

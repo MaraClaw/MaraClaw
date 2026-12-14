@@ -8,6 +8,7 @@ the descriptors held. A link anywhere on the path, planted before the call or sw
 import errno
 import os
 import stat
+import sys
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager, suppress
 from io import FileIO
@@ -92,12 +93,17 @@ def open_contained(root: Path, relative: str) -> Generator[tuple[int, os.stat_re
 
 def lstat_entry(root: Path, relative: str) -> os.stat_result | None:
     """What sits at `relative`, without following it; None when nothing does."""
-    info: os.stat_result | None = None
     with suppress(FileNotFoundError, NotADirectoryError), contained_parent(root, relative) as (directory, name):
         info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-    if info is not None and stat.S_ISLNK(info.st_mode):
-        raise StorageLinkRefusedError
-    return info
+        if stat.S_ISLNK(info.st_mode):
+            raise StorageLinkRefusedError
+        # On case-insensitive macOS volumes, stat can match a different spelling.
+        if sys.platform == "darwin" and stat.S_ISREG(info.st_mode):
+            with os.scandir(directory) as entries:
+                if not any(entry.name == name for entry in entries):
+                    return None
+        return info
+    return None
 
 
 @contextmanager

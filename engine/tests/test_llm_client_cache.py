@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from uuid import UUID
 
+import httpx
 import pytest
 from tests.llm_retry_fakes import install_provider_health, trip
 
@@ -15,7 +16,7 @@ from app.dao.credential_contexts import model_key_context
 from app.records.llm import LLMModelRecord
 from app.services.llm import create_llm_client, create_llm_client_from_model
 from app.services.llm.client_cache import reset_llm_client_cache
-from app.services.llm.http_pool import acquire_httpx
+from app.services.llm.http_pool import aclose_http_pool, acquire_httpx
 from app.services.llm.provider_health import is_unavailable
 from app.services.llm.providers.openai_compatible import OpenAICompatibleClient
 from app.services.llm.providers.openai_responses import OpenAIResponsesClient
@@ -104,6 +105,31 @@ async def test_close_does_not_destroy_pooled_http_or_cached_wrapper():
     reused = await client._get_client()
     assert reused is http
     assert reused.is_closed is False
+
+
+async def test_pooled_client_sends_no_set_cookie_back_on_a_redirect_or_a_later_request(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    seen: list[httpx.Request] = []
+
+    async def answer(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        headers = {"Set-Cookie": "session=tenant-a"}
+        if request.url.path == "/v1/start":
+            return httpx.Response(302, headers={**headers, "Location": "/v1/final"})
+        return httpx.Response(200, headers=headers)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", answer)
+    client = acquire_httpx(7.5)
+    try:
+        redirected = await client.get("https://llm.example/v1/start")
+        await client.get("https://llm.example/v1/later")
+    finally:
+        await aclose_http_pool()
+
+    assert redirected.status_code == 200
+    assert [request.url.path for request in seen] == ["/v1/start", "/v1/final", "/v1/later"]
+    assert [request.headers.get("Cookie") for request in seen] == [None, None, None]
 
 
 def test_cache_expires_and_wipes_api_key(monkeypatch):

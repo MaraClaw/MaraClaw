@@ -26,7 +26,7 @@ The repository contains three independently configured applications:
 
 Both frontends are React applications that run in the browser. Their production images use Caddy to serve the built assets and proxy engine requests. The engine manages separate, dynamically created OpenClaw guest containers for agent execution; the guest image recipe is maintained outside this repository.
 
-PostgreSQL stores durable platform records, chat transcripts, gateway work, and reply-delivery intents. Redis supplies short-lived tickets, caches, presence, and cross-instance events, rather than the durable work queue. Agent workspaces use host-mounted directories; file storage defaults to local storage and can be configured for an S3-compatible backend.
+PostgreSQL stores durable platform records, chat transcripts, gateway work, and reply-delivery intents. Redis supplies short-lived tickets, caches, presence, and cross-instance events, rather than the durable work queue. Agent workspaces use host-mounted directories; file storage defaults to local storage and can be configured for an S3-compatible backend or Google Cloud Storage ([setup](engine/docs/gcs-storage.md)).
 
 ![MaraClaw applications, OpenClaw guests, and data stores](docs/architectures/c4-containers.svg)
 

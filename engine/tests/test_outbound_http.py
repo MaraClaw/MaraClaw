@@ -83,6 +83,24 @@ async def test_shutdown_closes_client_and_next_use_builds_a_new_one():
     assert outbound_client() is not client
 
 
+async def test_a_set_cookie_is_not_sent_back_on_a_later_request_to_the_same_host(monkeypatch):
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, headers={"Set-Cookie": "session=tenant-a"})
+
+    transport(monkeypatch, handler)
+    client = outbound_client()
+    try:
+        await client.get("https://provider.example/first")
+        await client.get("https://provider.example/second")
+    finally:
+        await shutdown_outbound_client()
+
+    assert [request.headers.get("Cookie") for request in seen] == [None, None]
+
+
 @final
 class FeishuWire:
     def __init__(self, sends: list[httpx.Response]) -> None:

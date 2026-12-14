@@ -18,6 +18,8 @@ from app.services.tool_management_auth import ToolActor, catalog_tenant, fresh_t
 if TYPE_CHECKING:
     from app.services.resource_discovery import DiscoveredMCPTool
 
+NAME_TAKEN_MESSAGE = "❌ MCP import failed: another tool already uses this server name."
+
 
 @dataclass(frozen=True, slots=True)
 class MCPInstallation:
@@ -66,7 +68,9 @@ async def persist_mcp_installation(
 
     Runs in its own transaction, or a savepoint of the caller's. Existing tools only get the server URL (the placeholder
     is also disabled); existing assignment rows merge the configuration and keep their enabled state; a non-empty
-    discovery removes this agent's placeholder assignment. A repeated remote name keeps its first definition.
+    discovery removes this agent's placeholder assignment. A repeated remote name keeps its first definition. An empty
+    discovery whose placeholder name is held by anything but a placeholder writes nothing and returns [], the only
+    result that imports nothing.
     """
     config = encrypt_sensitive_fields(
         installation.config, {"fields": [{"key": "atlassian_api_key", "type": "password"}]}
@@ -77,7 +81,10 @@ async def persist_mcp_installation(
         _ = rows.setdefault(name, _agent_tool_row(installation, name, display, discovered))
     async with connection_ctx() as db, db.raw.transaction():
         await agent_tool_dao.lock_inventory(agent_id)
-        existing = {tool.name: tool.id for tool in await tool_dao.list_by_names(list(rows))}
+        found = await tool_dao.list_by_names(list(rows))
+        if not tools and any(tool.type != "mcp" or tool.mcp_tool_name is not None for tool in found):
+            return []
+        existing = {tool.name: tool.id for tool in found}
         await tool_dao.refresh_mcp_server_url(list(existing.values()), installation.server_url, disable=not tools)
         created = await tool_dao.create_many([row for name, row in rows.items() if name not in existing])
         await agent_tool_dao.merge_assignments(

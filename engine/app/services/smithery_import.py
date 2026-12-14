@@ -10,7 +10,7 @@ from app.core.json_types import JsonObject, json_as_str_or
 from app.core.logging import logger
 from app.db.errors import DbError
 from app.records.agent_setup_mcp import MCPWarningCode
-from app.services.mcp_installation import MCPInstallation, persist_mcp_installation
+from app.services.mcp_installation import NAME_TAKEN_MESSAGE, MCPInstallation, persist_mcp_installation
 from app.services.smithery_tools import discover_server, live_tools
 from app.services.tool_config import encrypt_sensitive_fields
 
@@ -110,9 +110,14 @@ async def prepare_smithery_import(
                     "smithery_connection_id": result["connection_id"],
                 }
                 auth_url = result.get("auth_url")
-                if auth_url is not None and auth_url:
+                if auth_url is not None:
                     warning = "authorization_required"
-                    auth_message = f"\n\n🔐 **OAuth authorization required**: {auth_url}"
+                    auth_message = (
+                        f"\n\n🔐 **OAuth authorization required**: {auth_url}"
+                        if auth_url.strip()
+                        else "\n\n🔐 **OAuth authorization required**: Smithery sent no authorization link. "
+                        "Re-authorize by importing the server again with `reauthorize=true`."
+                    )
         tools = server.tools
         if connection:
             discovered, live_warning = await live_tools(api_key, connection)
@@ -143,14 +148,16 @@ async def prepare_smithery_import(
         return MCPImportOutcome("import_failed", "❌ Failed to import MCP server.")
 
 
-async def publish_smithery_import(agent_id: UUID, outcome: MCPImportOutcome) -> None:
-    if outcome.installation is not None:
-        _ = await persist_mcp_installation(agent_id, outcome.installation, list(outcome.tools))
+async def publish_smithery_import(agent_id: UUID, outcome: MCPImportOutcome) -> MCPImportOutcome:
+    """The outcome to report: ``outcome``, or a failed import when its installation saved nothing."""
+    if outcome.installation is None:
+        return outcome
+    saved = await persist_mcp_installation(agent_id, outcome.installation, list(outcome.tools))
+    return outcome if saved else MCPImportOutcome("import_failed", NAME_TAKEN_MESSAGE)
 
 
 async def import_mcp_from_smithery_result(
     server_id: str, agent_id: UUID, config: JsonObject | None = None, *, reauthorize: bool = False
 ) -> MCPImportOutcome:
     outcome = await prepare_smithery_import(server_id, agent_id, config, reauthorize=reauthorize)
-    await publish_smithery_import(agent_id, outcome)
-    return outcome
+    return await publish_smithery_import(agent_id, outcome)

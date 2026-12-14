@@ -8,10 +8,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Lock
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.core.thread_lanes import ThreadLane
 from app.services.storage_runtime.base import StorageBackend
 from app.services.storage_runtime.fallback import FallbackStorageBackend
+from app.services.storage_runtime.gcs import ManagedGCSStorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.storage_runtime.quota_s3 import ManagedS3StorageBackend
 
@@ -30,28 +31,45 @@ def get_storage_backend() -> StorageBackend:
 
 def _new_storage_backend() -> StorageBackend:
     settings = get_settings()
-    backend = (settings.STORAGE_BACKEND or "local").strip().lower()
-    if backend == "s3":
-        primary = ManagedS3StorageBackend(
-            bucket=settings.S3_BUCKET,
-            prefix=settings.S3_PREFIX,
-            region=settings.S3_REGION,
-            endpoint_url=settings.S3_ENDPOINT_URL,
-            access_key_id=settings.S3_ACCESS_KEY_ID,
-            secret_access_key=settings.S3_SECRET_ACCESS_KEY,
-            presign_ttl_seconds=settings.S3_PRESIGN_TTL_SECONDS,
-            max_pool_connections=settings.S3_MAX_POOL_CONNECTIONS,
-            thread_lane_size=settings.S3_THREAD_LANE_SIZE,
+    local_root = settings.STORAGE_LOCAL_ROOT or settings.AGENT_DATA_DIR
+    primary = _new_remote_backend(settings)
+    if primary is None:
+        return LocalStorageBackend(local_root)
+    if not _storage_lane_open:
+        primary.lane.close()
+    if settings.STORAGE_LOCAL_FALLBACK_ENABLED:
+        return FallbackStorageBackend(
+            primary=primary, fallback=LocalStorageBackend(local_root), promote=not settings.WORKSPACE_MIRROR_ENABLED
         )
-        if not _storage_lane_open:
-            primary.lane.close()
-        if settings.STORAGE_LOCAL_FALLBACK_ENABLED:
-            fallback = LocalStorageBackend(settings.STORAGE_LOCAL_ROOT or settings.AGENT_DATA_DIR)
-            return FallbackStorageBackend(
-                primary=primary, fallback=fallback, promote=not settings.WORKSPACE_MIRROR_ENABLED
+    return primary
+
+
+def _new_remote_backend(settings: Settings) -> ManagedS3StorageBackend | None:
+    match (settings.STORAGE_BACKEND or "local").strip().lower():
+        case "s3":
+            return ManagedS3StorageBackend(
+                bucket=settings.S3_BUCKET,
+                prefix=settings.S3_PREFIX,
+                region=settings.S3_REGION,
+                endpoint_url=settings.S3_ENDPOINT_URL,
+                access_key_id=settings.S3_ACCESS_KEY_ID,
+                secret_access_key=settings.S3_SECRET_ACCESS_KEY,
+                presign_ttl_seconds=settings.S3_PRESIGN_TTL_SECONDS,
+                max_pool_connections=settings.S3_MAX_POOL_CONNECTIONS,
+                thread_lane_size=settings.S3_THREAD_LANE_SIZE,
             )
-        return primary
-    return LocalStorageBackend(settings.STORAGE_LOCAL_ROOT or settings.AGENT_DATA_DIR)
+        case "gcs":
+            return ManagedGCSStorageBackend(
+                bucket=settings.GCS_BUCKET,
+                prefix=settings.GCS_PREFIX,
+                credentials_file=settings.GCS_CREDENTIALS_FILE,
+                signing_service_account=settings.GCS_SIGNING_SERVICE_ACCOUNT,
+                presign_ttl_seconds=settings.GCS_PRESIGN_TTL_SECONDS,
+                max_pool_connections=settings.GCS_MAX_POOL_CONNECTIONS,
+                thread_lane_size=settings.GCS_THREAD_LANE_SIZE,
+            )
+        case _:
+            return None
 
 
 def _existing_storage_lane() -> ThreadLane | None:
