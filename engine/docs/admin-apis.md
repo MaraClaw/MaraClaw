@@ -583,6 +583,7 @@ Catalog mutations retain `get_current_user` (including the force-password-change
 | Method | Path | Roles | Request | Response / notes |
 |--------|------|-------|---------|------------------|
 | `GET` | `/api/tools` | auth | Query: `tenant_id?` | Tenant-scoped catalog; secrets masked; required `tenant_id: string \| null` and `capabilities` per record |
+| `GET` | `/api/tools/page` | auth | Query: `tenant_id?`, `limit` (1..100, default 50; outside that **422**), `cursor?` (opaque, bound to the company and role it was issued for; a malformed or foreign cursor is **400**) | `{ items: ToolCatalogResponse[], next_cursor: string \| null }` in `category, name, id` order; same masking, `tenant_id` and `capabilities` as `GET /api/tools`; `next_cursor` is non-empty only when more rows follow |
 | `POST` | `/api/tools` | admin | `ToolCreate`: name, display_name, description, type, category, icon, schemas, MCP fields, `is_default`, `tenant_id?` | `{ id, name }` |
 | `PUT` | `/api/tools/bulk` | admin + record rights | `[{ tool_id, enabled }]` | `{ ok: true }`; preload and authorize every existing record before any write; missing IDs silently skipped |
 | `PUT` | `/api/tools/{tool_id}` | admin + policy below | `ToolUpdate` (partial metadata; full config replacement) | `{ ok: true }`; mixed config + metadata requests require record rights before any write |
