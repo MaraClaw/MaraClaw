@@ -10,6 +10,8 @@ from app.core.notification_kinds import NotificationKind
 from app.dao import organization_billing_queries as query, organization_billing_writes as writes
 from app.db.session import connection_ctx
 from app.records.organization_billing_settlement import (
+    FIRST_PAGE,
+    AttemptWindow,
     BillingCode,
     BillingError,
     BillingInvoice,
@@ -48,12 +50,17 @@ async def list_review_queue(
 
 
 async def get_invoice(
-    user_id: UUID, key: InvoiceKey, *, review: bool = False, now: datetime | None = None
+    user_id: UUID,
+    key: InvoiceKey,
+    *,
+    review: bool = False,
+    window: AttemptWindow = FIRST_PAGE,
+    now: datetime | None = None,
 ) -> InvoiceDetail:
     async with connection_ctx() as db:
         await lock_tenants(db, (key.tenant_id,), shared=True)
         await query.authorize(db, user_id, key.tenant_id, review=review)
-        return await query.detail(db, key, now or datetime.now(UTC))
+        return await query.detail(db, await query.current(db, key, now or datetime.now(UTC)), window)
 
 
 async def decide(
@@ -69,13 +76,13 @@ async def decide(
         await lock_tenants(db, (key.tenant_id,))
         await query.authorize(db, user_id, None, review=True)
         at = now or datetime.now(UTC)
-        current = await query.detail(db, key, at)
-        if current.invoice.latest_attempt_id != attempt_id:
+        current = await query.current(db, key, at)
+        latest = current.latest_attempt
+        if latest is None or latest.id != attempt_id:
             raise BillingError(BillingCode.CONFLICT)
-        latest = current.attempts[-1]
         if latest.action is not None:
             if latest.action == action and latest.note == note:
-                return current
+                return await query.detail(db, current, FIRST_PAGE)
             raise BillingError(BillingCode.CONFLICT)
         if (note is not None and len(note) > 1000) or at < latest.submitted_at:
             raise BillingError(BillingCode.INVALID_INPUT)
@@ -101,7 +108,7 @@ async def decide(
         await writes.audit(
             db, key, actor=user_id, attempt=attempt_id, event=f"organization_renewal_{action.value}", now=at
         )
-        return await query.detail(db, key, at)
+        return await query.detail(db, await query.current(db, key, at), FIRST_PAGE)
 
 
 async def apply_billing_block(tenant_id: UUID, *, enforcement_enabled: bool, now: datetime | None = None) -> bool:
