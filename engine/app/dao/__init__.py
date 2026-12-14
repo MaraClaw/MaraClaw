@@ -22,6 +22,7 @@ from app.dao.channel_event_media_dao import channel_event_media_dao
 from app.dao.channel_event_receipt_dao import channel_event_receipt_dao
 from app.dao.channel_sender_link_dao import channel_sender_link_dao
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
+from app.dao.chat_goal_operation_dao import chat_goal_operation_dao
 from app.dao.clawbook_dao import clawbook_comment_dao, clawbook_like_dao, clawbook_post_dao
 from app.dao.company_admission_dao import company_admission_dao
 from app.dao.company_transfer_cleanup_dao import company_transfer_cleanup_dao
@@ -109,6 +110,7 @@ __all__ = [
     "channel_event_media_dao",
     "channel_event_receipt_dao",
     "channel_sender_link_dao",
+    "chat_goal_operation_dao",
     "chat_message_dao",
     "chat_session_dao",
     "clawbook_comment_dao",
