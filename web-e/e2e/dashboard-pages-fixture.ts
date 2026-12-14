@@ -51,7 +51,7 @@ export async function prepareDashboardPages(page: Page) {
       case '/api/okr/settings': return route.fulfill({ json: { enabled: false, period_frequency: 'quarterly',
         daily_report_enabled: false, daily_report_time: '18:00', weekly_report_enabled: false, weekly_report_day: 5 } })
       case '/api/okr/periods': return route.fulfill({ json: [previousPeriod, currentPeriod] })
-      case '/api/okr/member-daily-reports':
+      case '/api/okr/member-daily-reports/page': return route.fulfill({ json: { items: [], next_cursor: null } })
       case '/api/okr/company-reports': return route.fulfill({ json: [] })
       case '/api/okr/objectives/page': {
         const cursor = url.searchParams.get('cursor')

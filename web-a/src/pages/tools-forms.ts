@@ -1,10 +1,11 @@
+import type { QueryClient } from '@tanstack/react-query'
 import { z } from 'zod'
 
-import type { JsonObject, ToolCreateInput, ToolUpdateInput, listTools } from '../lib/tools-api.ts'
+import type { JsonObject, ToolCatalog, ToolCreateInput, ToolUpdateInput } from '../lib/tools-api.ts'
 import type { UserOut } from '../lib/types/auth.ts'
 import { isPlatformAdminUser } from '../lib/types/auth-guards.ts'
 
-export type CatalogTool = Awaited<ReturnType<typeof listTools>>[number]
+export type CatalogTool = ToolCatalog
 
 const objectSchema = z.record(z.string(), z.json())
 export const jsonObjectText = z.string().transform((text, ctx): JsonObject => {
@@ -55,8 +56,14 @@ export type ToolEditorValues = z.input<typeof toolEditorSchema>
 export function toolsTenantId(user: UserOut | null, company: string | null): string | undefined {
   return (isPlatformAdminUser(user) ? company?.trim() : user?.tenant_id) || undefined
 }
-export function toolsQueryKey(tenantId: string | undefined) {
-  return ['admin-tools', tenantId ?? null] as const
+/** One page of one catalog scope; `cursor` null is the first page. Every write refreshes the shared `admin-tools` prefix. */
+export function toolsPageKey(tenantId: string | undefined, cursor: string | null) {
+  return ['admin-tools', tenantId ?? null, 'page', cursor] as const
+}
+/** Reads the catalog again after a write. A page's first load has no data to fall back on, so invalidating alone would answer the write with the read that began before it: cancel the reads in flight first. */
+export async function refreshToolsCatalog(client: QueryClient) {
+  await client.cancelQueries({ queryKey: ['admin-tools'] })
+  await client.invalidateQueries({ queryKey: ['admin-tools'] })
 }
 export function metadataInput(values: z.output<typeof toolMetadataSchema> & Partial<z.output<typeof toolMcpMetadataSchema>>, tenantId?: string): ToolUpdateInput {
   return {

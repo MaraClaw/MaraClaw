@@ -29,8 +29,8 @@ export async function runBrowser(exercise) {
       verify(`${label}: stored quote storage remains visible`, fields['Managed S3 storage per agent'], '5 GiB')
       verify(`${label}: stored quote file size remains visible`, fields['Maximum managed S3 file size'], '50 MiB')
       const text = await page.evaluate(() => document.querySelector('main').innerText)
-      verify(`${label}: managed S3 scope remains visible`, text.includes('managed S3 uploads/files only'))
-      verify(`${label}: guest local-write exclusion remains visible`, text.includes('Direct guest workspace/local writes are excluded'))
+      verify(`${label}: managed S3 scope remains visible`, text.includes('the agent’s files in managed S3') || text.includes("the agent's files in managed S3"))
+      verify(`${label}: mirrored workspace writes remain visible`, text.includes('files the agent writes, which are mirrored there'))
       verify(`${label}: stricter tool limit caveat remains visible`, text.includes('Some upload tools have stricter limits'))
     }
     for (const edge of quote && receipt.mode !== 'before' ? ['top', 'storage', 'bottom'] : ['top', 'bottom']) {
@@ -52,7 +52,7 @@ export async function runBrowser(exercise) {
     await persist()
   }
   async function scenario(view, run) {
-    const state = Object.assign(makeFixture(receipt, `${view.width}-${view.theme}`), view)
+    const state = Object.assign(makeFixture(receipt, `${view.width}-${view.theme}`, view.queue), view)
     active = state; states.add(state)
     const viewport = { width: view.width, height: view.width === 390 ? 844 : 1000 }
     const manager = omowright.createAgentTabs(browser), tab = await manager.create('about:blank', { viewport })
@@ -62,6 +62,19 @@ export async function runBrowser(exercise) {
     try {
       await omowright.emulate(page, view.width === 390 ? 'iphone-14' : { ...viewport, deviceScaleFactor: 1, mobile: false, hasTouch: false })
       const session = await page.resolveSessionId()
+      if (view.poll) {
+        await page.cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, session)
+        await page.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `{
+          const polls = new Map(), schedule = window.setInterval.bind(window), cancel = window.clearInterval.bind(window);
+          window.setInterval = (callback, delay, ...args) => {
+            const id = schedule(callback, delay, ...args);
+            if (delay === 30000 && typeof callback === 'function') polls.set(id, () => callback(...args));
+            return id;
+          };
+          window.clearInterval = (id) => { polls.delete(id); cancel(id); };
+          window.runAdmissionPoll = () => { for (const callback of [...polls.values()]) callback(); };
+        }` }, session)
+      }
       await page.cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: view.theme }, { name: 'prefers-reduced-motion', value: 'reduce' }] }, session)
       await page.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `localStorage.setItem('maraclaw-admin-token','synthetic-organization-review');localStorage.setItem('maraclaw-admin-theme',${JSON.stringify(view.theme)})` }, session)
       await page.goto(`${server.resolvedUrls.local[0]}organization-admissions`)

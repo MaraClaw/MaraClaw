@@ -1,6 +1,8 @@
 from collections.abc import Mapping
 from typing import Annotated, Literal, TypedDict
 
+from pydantic import Field
+
 from app.core.json_types import JsonObject, JsonValue
 from app.schemas.operator_response_contract import response_contract
 from app.services.atlassian_mcp_tools import AtlassianToolPreview
@@ -53,6 +55,13 @@ class ToolCatalogResponse(AgentToolResponse):
     config: JsonObject
     config_schema: JsonObject
     created_at: str | None
+
+
+class ToolCatalogPageOut(TypedDict):
+    """One window of the catalog; ``next_cursor`` is null on the last page and never an empty string."""
+
+    items: list[ToolCatalogResponse]
+    next_cursor: Annotated[str, Field(min_length=1)] | None
 
 
 class AgentToolWithConfigResponse(AgentToolResponse):

@@ -1,13 +1,13 @@
 [project]
 name = "maraclaw"
-version = "1.1.55"
+version = "1.1.60"
 description = "Backend workspace for the MaraClaw enterprise digital employee platform."
 requires-python = ">=3.15.2"
 dependencies = [
     "fastapi[standard]>=0.168.0",
-    "uvicorn[standard]>=0.56.0",
+    "uvicorn[standard]>=0.57.0",
     "asyncpg>=0.32.0",
-    "redis[hiredis]>=8.2.0",
+    "redis[hiredis]>=8.2.1",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
     "python-jose[cryptography]>=3.5.0",
@@ -58,11 +58,11 @@ dependencies = [
     "orjson>=3.13.0",
     "tenacity>=9.2.1",
     "phonenumbers>=9.0.45",
-    "docling>=2.158.0",
+    "docling>=2.159.0",
     "doclang>=0.11.0",
     "docling-core>=2.110.0",
     "docling-parse>=7.29.1",
-    "docling-slim[format-opendocument]>=2.158.0",
+    "docling-slim[format-opendocument]>=2.159.0",
     "torch>=2.15.0",
     "torchvision>=0.29.2",
     "pypdfium2>=5.15.2",

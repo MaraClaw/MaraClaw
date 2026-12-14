@@ -4,6 +4,7 @@ import { NotificationKind } from '../src/lib/notifications-api'
 import type { AgentLifecycle } from '../src/lib/agent-lifecycle-api'
 import type { AgentUpdate } from '../src/lib/openclaw-updates-api'
 import { lifecycleReady } from './agent-lifecycle-data'
+import { noticeRow, recordCalls, routeNoticePages } from './openclaw-update-pages-fixture'
 import { originalAgent, originalToken, prepareWorkspace, replacementUser } from './session-fencing-fixture'
 
 const agentId = originalAgent.id
@@ -52,7 +53,9 @@ async function prepare(page: Page) {
       case `/api/agents/${agentId}/files/page`:
         state.fileReads += 1
         return route.fulfill({ json: { items: [], next_cursor: null } })
-      case `/api/openclaw-updates/${notice.id}`: return route.fulfill({ json: { notice: state.update.notice, agents: [{ agent_id: agentId, ...state.agent, update: state.update }] } })
+      case `/api/openclaw-updates/${notice.id}/page`:
+        expect(Object.fromEntries(url.searchParams)).toEqual({ limit: '50' })
+        return route.fulfill({ json: { notice: state.update.notice, agents: [{ agent_id: agentId, ...state.agent, update: state.update }], next_cursor: null } })
       case `/api/agents/${agentId}/openclaw-update`:
         if (route.request().method() === 'POST') {
           expect(route.request().postDataJSON()).toEqual({ notice_id: notice.id })
@@ -203,4 +206,112 @@ test('optional use-only agents allow work before an upgrade but cannot start one
   await expect(page.getByRole('button', { name: 'Upgrade', exact: true })).toBeDisabled()
   await page.screenshot({ path: testInfo.outputPath('use-only-settings.png') })
   expect(state.upgrades).toBe(0)
+})
+
+test.describe('notice pages', () => {
+  test.use({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' })
+  const upgrading = (update: AgentUpdate): AgentUpdate => ({ ...update, run: { id: runId, state: 'pending', failure_code: null } })
+
+  test('a long fleet is walked a page at a time and only the page on screen is polled', async ({ page }, testInfo) => {
+    // Given five agents over three pages: Agents 0 and 2 are upgrading and Agent 1 is use-only.
+    const { update } = await prepare(page)
+    let rows = [0, 1, 2, 3, 4].map((index) => noticeRow(index, index === 0 || index === 2 ? upgrading(update) : { ...update, can_upgrade: index !== 1 }))
+    const control = await routeNoticePages(page, notice, () => rows, 2)
+    const log = recordCalls(page)
+    await page.clock.install()
+    // When the first page opens, then the second loads slowly.
+    await page.goto(`/app/updates/${notice.id}`)
+    await expect(page.getByRole('heading', { name: 'Agent 1', exact: true })).toBeVisible()
+    await expect(page.getByText('If you only have use access, contact an agent manager to upgrade.')).toHaveCount(1)
+    const release = Promise.withResolvers<void>()
+    control.held.set('p2', release.promise)
+    await page.getByRole('button', { name: 'Next page', exact: true }).click()
+    // Then the announcement stays up and the agents are marked as loading.
+    await expect(page.getByRole('status').filter({ hasText: 'Loading agents…' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: notice.title, exact: true })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Agent 0', exact: true })).toHaveCount(0)
+    release.resolve()
+    await expect(page.getByRole('heading', { name: 'Agent 2', exact: true })).toBeVisible()
+    await page.screenshot({ path: testInfo.outputPath('second-page.png') })
+    // And the page left behind is never requested again while the one on screen keeps polling.
+    await page.clock.fastForward(1500)
+    await expect.poll(() => log.calls.filter((call) => call === 'page:p2').length).toBeGreaterThan(1)
+    expect(log.calls.filter((call) => call === 'page:first')).toHaveLength(1)
+    // When its run completes, polling stops, even past the old idle interval.
+    rows = rows.map((row) => row.name === 'Agent 2' ? { ...row, update: { ...row.update, run: { id: runId, state: 'succeeded', failure_code: null } } } : row)
+    await page.clock.fastForward(1500)
+    await expect(page.getByText('Upgrade completed.')).toBeVisible()
+    const completed = log.calls.length
+    await page.clock.fastForward(60_000)
+    await log.beacon()
+    expect(log.calls.slice(completed)).toEqual(['beacon'])
+    // And stepping back refetches the first page at once, without replaying the walk or touching the third.
+    // The clock is frozen so that no poll can be what shows the finished upgrade.
+    rows = rows.map((row) => row.name === 'Agent 0' ? { ...row, update: { ...row.update, run: { id: runId, state: 'succeeded', failure_code: null } } } : row)
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 1000)))
+    await page.getByRole('button', { name: 'Previous page', exact: true }).click()
+    await expect.poll(() => log.calls.filter((call) => call === 'page:first').length).toBe(2)
+    await expect(async () => {
+      await page.clock.runFor(1)
+      await expect(page.getByText('Upgrade completed.')).toBeVisible({ timeout: 100 })
+    }).toPass()
+    expect(log.calls).not.toContain('page:p4')
+    await page.clock.resume()
+    // When the screen is left, nothing is requested for the notice any more.
+    await page.getByRole('link', { name: 'Back to Inbox', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible()
+    const left = log.calls.length
+    await page.clock.fastForward(60_000)
+    await log.beacon()
+    expect(log.calls.slice(left)).toEqual(['beacon'])
+  })
+
+  test('a card opens its agent Settings showing the same upgrade', async ({ page }) => {
+    // Given
+    const state = await prepare(page)
+    state.agent.status = 'running'
+    state.update = upgrading(state.update)
+    await routeNoticePages(page, notice, () => [noticeRow(0, state.update, agentId)], 2)
+    await page.goto(`/app/updates/${notice.id}`)
+    // When
+    await page.getByRole('link', { name: 'View upgrade in Settings', exact: true }).click()
+    // Then
+    await expect(page).toHaveURL(`${agentPath}/settings`)
+    await expect(page.getByRole('button', { name: 'Upgrading…', exact: true })).toBeDisabled()
+  })
+
+  test('no accessible agents reads as empty, not failed', async ({ page }) => {
+    // Given
+    await prepare(page)
+    await routeNoticePages(page, notice, () => [], 2)
+    // When
+    await page.goto(`/app/updates/${notice.id}`)
+    // Then
+    await expect(page.getByText('No agents you can access are associated with this update.')).toBeVisible()
+    await expect(page.getByRole('heading', { name: notice.title, exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Next page', exact: true })).toHaveCount(0)
+  })
+
+  test('a failed page keeps the announcement, offers a retry and lets the reader step back', async ({ page }) => {
+    // Given three agents over two pages whose second page is unavailable.
+    const { update } = await prepare(page)
+    const control = await routeNoticePages(page, notice, () => [0, 1, 2].map((index) => noticeRow(index, update)), 2)
+    control.failing.add('p2')
+    await page.goto(`/app/updates/${notice.id}`)
+    await expect(page.getByRole('heading', { name: 'Agent 1', exact: true })).toBeVisible()
+    // When
+    await page.getByRole('button', { name: 'Next page', exact: true }).click()
+    // Then
+    await expect(page.locator('[data-sonner-toast][data-type="error"]').filter({ hasText: 'Unable to load this update notice' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: notice.title, exact: true })).toBeVisible()
+    await expect(page.getByText('No agents you can access are associated with this update.')).toHaveCount(0)
+    await page.getByRole('button', { name: 'Previous page', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Agent 0', exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'Next page', exact: true }).click()
+    await expect(page.getByRole('button', { name: 'Retry', exact: true })).toBeVisible()
+    control.failing.delete('p2')
+    await page.getByRole('button', { name: 'Retry', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Agent 2', exact: true })).toBeVisible()
+  })
 })

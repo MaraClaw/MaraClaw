@@ -7,6 +7,7 @@ import { useSessionMutation } from '@/hooks/use-session-mutation'
 import { useTranslation } from '@/hooks/use-translation'
 import type { PlainMessageKey } from '@/lib/translations'
 import { ToolsEditorPending } from './tools-editor-pending'
+import { refreshToolsCatalog } from './tools-forms'
 
 export function useToolsAction<T>(action: (input: T) => Promise<unknown>, {
   success, failure, onDone, onAccepted,
@@ -33,7 +34,7 @@ export function useToolsAction<T>(action: (input: T) => Promise<unknown>, {
     onSuccess: async () => {
       if (!isSessionCurrent()) return
       if (active.current) onAccepted?.()
-      await queryClient.invalidateQueries({ queryKey: ['admin-tools'] })
+      await refreshToolsCatalog(queryClient)
       if (!isCurrent()) return
       toast.success(t(success))
       onDone()

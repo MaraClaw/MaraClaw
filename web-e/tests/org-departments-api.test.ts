@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { ZodError } from 'zod'
 
-import { listOrgDepartmentMembers, listOrgDepartments, orgDepartmentNameSchema, renameOrgDepartment } from '../src/lib/org-departments-api.ts'
+import { listOrgDepartmentMembersPage, listOrgDepartments, orgDepartmentNameSchema, renameOrgDepartment } from '../src/lib/org-departments-api.ts'
 import { assertForwardsCancellation } from './cancellation-fixture.ts'
 
 test('options parses only safe summaries from the own-tenant endpoint', async (context) => {
@@ -31,66 +31,96 @@ test('options rejects an invalid server response instead of rendering it', async
   await assert.rejects(response, ZodError)
 })
 
-test('members encodes the id, forwards the signal, and strips private fields without merging duplicate names', async (context) => {
+test('members page encodes the id and position, forwards the signal, and strips private fields without merging duplicate names', async (context) => {
   // Given
   const caller = new AbortController()
   const { signal } = caller
   const forwarded: (AbortSignal | null | undefined)[] = []
+  const requested: string[] = []
   const members = [
     { membership_id: '0c929328-fb2a-4b51-83fc-284bf606a040', display_name: 'Alex' },
     { membership_id: '91efb1f0-503b-4bb4-8a40-4792f8a8c029', display_name: 'Alex' },
     { membership_id: '169eb789-1689-49c0-aa96-5da877a58036', display_name: null },
   ]
   context.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
-    assert.equal(path, '/api/departments/local%2Fone%3F%23/members')
+    requested.push(path)
     forwarded.push(init.signal)
-    return Response.json({ members: members.map((member) => ({
+    return Response.json({ items: members.map((member) => ({
       ...member, email: 'private@example.test', username: 'private', user_id: 'private', role: 'member', tenant_id: 'private',
-    })) })
+    })), next_cursor: 'gAAAA_next-page=' })
   })
   // When
-  const roster = await listOrgDepartmentMembers('local/one?#', signal)
+  const first = await listOrgDepartmentMembersPage('local/one?#', null, signal)
+  const second = await listOrgDepartmentMembersPage('local/one?#', 'gAAAA_this+page/=', signal)
   // Then
-  assert.deepEqual(roster, members)
+  assert.deepEqual(requested, [
+    '/api/departments/local%2Fone%3F%23/members/page?limit=50',
+    '/api/departments/local%2Fone%3F%23/members/page?limit=50&cursor=gAAAA_this%2Bpage%2F%3D',
+  ])
+  assert.deepEqual(first, { items: members, next_cursor: 'gAAAA_next-page=' })
+  assert.deepEqual(second, first)
   assertForwardsCancellation(forwarded, caller)
 })
 
+const memberRow = { membership_id: '0c929328-fb2a-4b51-83fc-284bf606a040', display_name: 'Alex' }
 for (const response of [
-  {}, { members: null }, { members: [{ membership_id: 'not-a-uuid', display_name: 'Alex' }] },
-  { members: [{ display_name: 'Alex' }] },
-  { members: [{ membership_id: '0c929328-fb2a-4b51-83fc-284bf606a040', email: 'private@example.test' }] },
-  { members: [{ membership_id: '0c929328-fb2a-4b51-83fc-284bf606a040', display_name: 42 }] },
+  {}, { items: [memberRow] }, { next_cursor: null }, { items: null, next_cursor: null },
+  { items: [memberRow], next_cursor: '' }, { items: [memberRow], next_cursor: 7 },
+  { items: [{ ...memberRow, membership_id: 'not-a-uuid' }], next_cursor: null },
+  { items: [{ display_name: 'Alex' }], next_cursor: null },
+  { items: [{ membership_id: memberRow.membership_id }], next_cursor: null },
+  { items: [{ ...memberRow, display_name: 42 }], next_cursor: null },
+  { members: [memberRow] },
 ]) {
-  test(`members rejects malformed roster ${JSON.stringify(response)}`, async (context) => {
+  test(`members page rejects malformed page ${JSON.stringify(response)}`, async (context) => {
     // Given
     context.mock.method(globalThis, 'fetch', async () => Response.json(response))
     // When
-    const roster = listOrgDepartmentMembers('local', new AbortController().signal)
+    const page = listOrgDepartmentMembersPage('local', null, new AbortController().signal)
     // Then
-    await assert.rejects(roster, ZodError)
+    await assert.rejects(page, ZodError)
   })
 }
 
-test('members accepts an empty roster', async (context) => {
+test('members page accepts an empty last page', async (context) => {
   // Given
-  context.mock.method(globalThis, 'fetch', async () => Response.json({ members: [] }))
+  context.mock.method(globalThis, 'fetch', async () => Response.json({ items: [], next_cursor: null }))
   // When
-  const roster = await listOrgDepartmentMembers('local', new AbortController().signal)
+  const page = await listOrgDepartmentMembersPage('local', null, new AbortController().signal)
   // Then
-  assert.deepEqual(roster, [])
+  assert.deepEqual(page, { items: [], next_cursor: null })
 })
 
-test('members discards a response when its forwarded signal is aborted', async (context) => {
+test('a failed members page is requested again from the same position', async (context) => {
+  // Given
+  const requested: string[] = []
+  context.mock.method(globalThis, 'fetch', async (path: string) => {
+    requested.push(path)
+    return requested.length === 1
+      ? Response.json({ detail: 'Unavailable' }, { status: 503 })
+      : Response.json({ items: [memberRow], next_cursor: null })
+  })
+  const signal = new AbortController().signal
+  // When
+  await assert.rejects(listOrgDepartmentMembersPage('local', 'position', signal), { status: 503 })
+  const retried = await listOrgDepartmentMembersPage('local', 'position', signal)
+  // Then
+  assert.equal(requested.length, 2)
+  assert.equal(requested[0], requested[1])
+  assert.deepEqual(retried, { items: [memberRow], next_cursor: null })
+})
+
+test('members page discards a response when its forwarded signal is aborted', async (context) => {
   // Given
   const controller = new AbortController()
   context.mock.method(globalThis, 'fetch', async () => {
     controller.abort()
-    return Response.json({ members: [] })
+    return Response.json({ items: [], next_cursor: null })
   })
   // When
-  const roster = listOrgDepartmentMembers('local', controller.signal)
+  const page = listOrgDepartmentMembersPage('local', null, controller.signal)
   // Then
-  await assert.rejects(roster, { name: 'AbortError' })
+  await assert.rejects(page, { name: 'AbortError' })
 })
 
 test('rename encodes the id and sends only the parsed name', async (context) => {

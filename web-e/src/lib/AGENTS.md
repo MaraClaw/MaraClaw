@@ -45,7 +45,7 @@ Engine HTTP/WS/storage layer. Pages never `fetch()`. New domain → new `*-api.t
 | `schedules-api.ts` | Zod-parsed schedule CRUD, manual runs, run receipts/cancellation and history, including cursor-paginated outcome filters. |
 | `schedule-editor.ts` | `ScheduleDraft`, default draft values and changed-field patches via `scheduleChanges`. |
 | `schedule-time.ts` | IANA timezone validation and next-run formatting in the schedule's timezone. |
-| `openclaw-updates-api.ts` | Zod-parsed update notice details, per-agent update status and upgrade requests. |
+| `openclaw-updates-api.ts` | Zod-parsed notice pages (`getOpenClawUpdatePage`: 50 agents a page, opaque `next_cursor`), per-agent update status and upgrade requests. |
 | `openclaw-update-policy.ts` | `openclawUpdateRoute` (`updates/:noticeId`), notice/settings paths and OpenClaw update work/outlet gates. |
 | `agent-section-visibility.ts` | `visibleAgentTabs` (company-hidden sections plus the manage-only Activity rule) and `hiddenSectionRedirect` (first visible tab path when the URL is inside a hidden section, else null) for `agent-layout.tsx`. |
 | `trigger-executions-api.ts` | Owner/signal-fenced, Zod-parsed cursor pages from `/api/agents/:agentId/triggers/:triggerId/executions`. |
@@ -54,9 +54,9 @@ Engine HTTP/WS/storage layer. Pages never `fetch()`. New domain → new `*-api.t
 | `published-pages-query.ts` | Pages tab shelf infinite query under `['pages', agentId, 'page']` (no retry, `gcTime: 0`), so the `['pages', agentId]` invalidation after a publish or unpublish refetches every loaded page from the first with fresh cursors; `PAGES_CHOOSER_START_FOLDER` (`workspace`, slash-free) gives the chooser the Files tab's `agentFilesQuery` key for that folder. |
 | `clawbook-api.ts` | `/api/clawbook/*`; Zod-parsed keyset pages for posts and comments (`/posts/page`, `/posts/:id/comments/page`), opaque cursors. |
 | `clawbook-query.ts` | Clawbook post/comment infinite-query options, id dedupe, and the publish mutation that truncates the feed to page one before refetching it. |
-| `okr-api.ts` | `/api/okr/*` |
+| `okr-api.ts` | `/api/okr/*`; `listDailyReportPage` rejects a page holding a row of another day, a repeated member, a composite id that does not match its member and day, or a `missing` row with content or times. |
 | `directory-api.ts` | People directory: `/api/org/users`. Provider organization directory/sync is retired. Not org departments. |
-| `org-departments-api.ts` | Own-tenant org department summaries via `/api/departments/options`; org-admin name-only `PATCH /api/departments/:id`. Zod-parsed, separate from the people directory and agent grants. |
+| `org-departments-api.ts` | Own-tenant org department summaries via `/api/departments/options`; one roster page per call, `listOrgDepartmentMembersPage` (`GET /api/departments/:id/members/page`, `limit` 50, opaque `cursor`, Zod page `{items,next_cursor}` with a non-empty or null cursor; the whole-roster route is not used); org-admin name-only `PATCH /api/departments/:id`. Zod-parsed, separate from the people directory and agent grants. |
 | `agent-departments-api.ts` | `GET /api/agents/:id/permissions/departments` for the permissions tab. |
 | `chat/ws-client.ts` | `connectAgentChat` calls `issueChatTicket` in `auth-api.ts` for a fresh bearer-authenticated ticket per attempt, then `WS /ws/chat/{agentId}?ticket=&lang=&session_id=&heartbeat=1`. Reconnect backoff, 25 s liveness deadline, 15 s per-attempt connect deadline, `offline` and `suspended` states reported through `onConnectionState`, `retry()`. Stops on 4001/4003. No JWT in the socket URL. |
 | `chat/live-stream.ts` | Live text reducer keyed by gateway `turn_id`, with monotonic `seq`, replacement snapshots and bounded completed-turn tracking. Ignore chunks from another active or completed turn. A foreign `done` still adds history but preserves the active stream; matching final content is authoritative. Assistant `done.message_id` is a different identifier. Chunks are accepted synchronously (`latest()`) and published once per animation frame (`getSnapshot()`); `clear`/`reset` publish at once. |

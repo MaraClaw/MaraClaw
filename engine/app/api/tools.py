@@ -1,10 +1,10 @@
 """Tool management API - CRUD for tools and per-agent assignments."""
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
 
 from app.api.tool_catalog_import import router as catalog_import_router
@@ -35,6 +35,7 @@ from app.core.stored_credentials import PreservedCredential
 from app.dao.agent_dao import agent_dao
 from app.dao.channel_config_dao import channel_config_dao
 from app.dao.system_setting_dao import system_setting_dao
+from app.dao.tool_catalog_page import ToolCatalogPosition
 from app.dao.tool_config_dao import lock_agent_config
 from app.dao.tool_dao import agent_tool_dao, tool_dao
 from app.db.session import connection_ctx
@@ -52,11 +53,13 @@ from app.schemas.operator_response_tools import (
     EmailProviderHelp,
     MCPServerUpdatedResponse,
     ToolAcknowledgement,
+    ToolCatalogPageOut,
     ToolCatalogResponse,
     ToolCreatedResponse,
 )
 from app.services.channels.config import get_channel_config_metadata
 from app.services.channels.redact import redact_extra_config
+from app.services.page_cursor import decode_cursor, encode_cursor
 from app.services.tool_config import (
     decrypt_sensitive_fields,
     encrypt_sensitive_fields,
@@ -176,13 +179,10 @@ class CategoryConfigUpdate(BaseModel):
 
 
 # ─── Global Tool CRUD ──────────────────────────────────────
-@router.get("")
-async def list_tools(
-    tenant_id: str | None = None, current_user: UserRecord = Depends(get_current_user)
+async def _catalog_responses(
+    current_user: UserRecord, target_tenant_id: uuid.UUID | None, tools: Sequence[ToolRecord]
 ) -> list[ToolCatalogResponse]:
-    """List platform tools scoped by tenant (builtin + tenant-specific)."""
-    target_tenant_id = _resolve_target_tenant_id(current_user, tenant_id)
-    tools = await tool_dao.list_platform_for_tenant(target_tenant_id)
+    """Render ``tools`` for one company; built-in configuration is read for exactly these rows."""
     builtin_configs = await get_tenant_tool_configs(
         target_tenant_id,
         [t for t in tools if t.source == "builtin"],
@@ -218,6 +218,35 @@ async def list_tools(
             }
         )
     return response
+
+
+@router.get("")
+async def list_tools(
+    tenant_id: str | None = None, current_user: UserRecord = Depends(get_current_user)
+) -> list[ToolCatalogResponse]:
+    """List platform tools scoped by tenant (builtin + tenant-specific)."""
+    target_tenant_id = _resolve_target_tenant_id(current_user, tenant_id)
+    tools = await tool_dao.list_platform_for_tenant(target_tenant_id)
+    return await _catalog_responses(current_user, target_tenant_id, tools)
+
+
+@router.get("/page")
+async def list_tools_page(
+    tenant_id: str | None = None,
+    limit: int = Query(default=50, ge=1, le=100),
+    cursor: str | None = None,
+    current_user: UserRecord = Depends(get_current_user),
+) -> ToolCatalogPageOut:
+    """One window of the platform catalog in category, name, id order; ``cursor`` is the previous ``next_cursor``."""
+    target_tenant_id = _resolve_target_tenant_id(current_user, tenant_id)
+    scope = f"tools:{target_tenant_id}:{current_user.role}"
+    page = await tool_dao.list_platform_page(
+        target_tenant_id, after=decode_cursor(cursor, scope, ToolCatalogPosition), limit=limit
+    )
+    return {
+        "items": await _catalog_responses(current_user, target_tenant_id, page.items),
+        "next_cursor": encode_cursor(scope, page.next_position) if page.next_position is not None else None,
+    }
 
 
 @router.post("")

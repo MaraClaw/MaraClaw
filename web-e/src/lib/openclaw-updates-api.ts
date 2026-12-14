@@ -24,16 +24,19 @@ export const agentUpdateSchema = z.object({
   can_upgrade: z.boolean(),
 }).readonly()
 
-const detailSchema = z.object({
+const noticePageSchema = z.object({
   notice: noticeSchema,
   agents: z.array(z.object({
     agent_id: z.uuid(), name: z.string(), status: z.string(), update: agentUpdateSchema,
   }).readonly()).readonly(),
+  next_cursor: z.string().min(1).nullable(),
 }).readonly()
+const NOTICE_PAGE_SIZE = 50
 
 export type OpenClawNotice = z.infer<typeof noticeSchema>
 export type OpenClawRun = z.infer<typeof runSchema>
 export type AgentUpdate = z.infer<typeof agentUpdateSchema>
+export type NoticeAgentsPage = z.infer<typeof noticePageSchema>
 
 type RequestContext = {
   readonly owner?: SessionOwner
@@ -47,9 +50,15 @@ function requestContext(owner?: SessionOwner, signal?: AbortSignal): RequestCont
   }
 }
 
-export async function getOpenClawUpdate(noticeId: string, context: RequestContext = {}) {
+/** One page of the caller's agents for a notice; `cursor` is the opaque `next_cursor` of the page before it. */
+export async function getOpenClawUpdatePage(noticeId: string, cursor: string | null, context: RequestContext = {}) {
   const { owner, signal } = context
-  return apiRequest(`/api/openclaw-updates/${encodeURIComponent(noticeId)}`, { schema: detailSchema, ...requestContext(owner, signal) })
+  const params = new URLSearchParams({ limit: String(NOTICE_PAGE_SIZE) })
+  if (cursor !== null) params.set('cursor', cursor)
+  return apiRequest(`/api/openclaw-updates/${encodeURIComponent(noticeId)}/page?${params}`, {
+    schema: noticePageSchema.refine((page) => page.notice.id === noticeId.toLowerCase(), 'Unexpected update notice'),
+    ...requestContext(owner, signal),
+  })
 }
 
 export async function getAgentOpenClawUpdate(agentId: string, context: RequestContext = {}) {

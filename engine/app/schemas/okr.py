@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import ClassVar, Literal
+from typing import Annotated, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -148,6 +148,21 @@ class MemberDailyReportOut(BaseModel):
     status: str
     submitted_at: str | None = None
     updated_at: str | None = None
+
+
+class MemberDailyReportPageOut(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
+
+    items: list[MemberDailyReportOut]
+    next_cursor: Annotated[str, Field(min_length=1)] | None
+
+
+class MemberDailyReportPageQuery(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
+
+    report_date: date
+    limit: int = Field(default=50, ge=1, le=100)
+    cursor: str | None = Field(default=None, max_length=4096)
 
 
 class MemberDailyReportUpsert(BaseModel):

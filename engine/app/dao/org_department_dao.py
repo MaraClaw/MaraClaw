@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from typing import ClassVar, final
 from uuid import UUID
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from app.core.json_types import uuid_from_row
 from app.dao.base import BaseDAO
 from app.records.org_department import OrgDepartmentRecord
@@ -53,6 +55,21 @@ class DepartmentMergeState:
         )
 
 
+class DepartmentMemberPosition(BaseModel):
+    """Where a roster page stopped: the last display name, then the membership that broke the tie."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
+
+    display_name: str = Field(max_length=100)
+    membership_id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class DepartmentMembersPage:
+    members: list[DepartmentMemberOut]
+    next_position: DepartmentMemberPosition | None
+
+
 @final
 class OrgDepartmentDAO(BaseDAO[OrgDepartmentRecord]):
     table: ClassVar[str] = "local_departments"
@@ -93,6 +110,46 @@ class OrgDepartmentDAO(BaseDAO[OrgDepartmentRecord]):
                 {"tenant": tenant_id, "department": department_id},
             )
             return [DepartmentMemberOut.model_validate(row) for row in rows]
+
+    async def list_members_page(
+        self, tenant_id: UUID, department_id: UUID, after: DepartmentMemberPosition | None, limit: int
+    ) -> DepartmentMembersPage | None:
+        """Up to ``limit`` eligible members strictly after ``after``, in the order ``list_members`` uses.
+
+        The department row and its page come from one statement, so a department removed after the caller resolved
+        it is None rather than an empty roster. The seek compares the display name and then the membership id, so
+        equal names neither repeat nor vanish across a boundary. One row past the page decides ``next_position``.
+        """
+        params: dict[str, object] = {"tenant": tenant_id, "department": department_id, "lookahead": limit + 1}
+        seek_sql = ""
+        if after is not None:
+            params.update(after_name=after.display_name, after_id=after.membership_id)
+            seek_sql = "AND (u.display_name, u.id) > (%(after_name)s, %(after_id)s) "
+        async with self.session() as db:
+            rows = await db.fetchall(
+                "SELECT page.membership_id, page.display_name FROM local_departments d LEFT JOIN LATERAL ("
+                "SELECT u.id AS membership_id, u.display_name FROM users u "
+                "JOIN local_department_memberships m ON m.user_id = u.id AND m.tenant_id = u.tenant_id "
+                "LEFT JOIN identities i ON i.id = u.identity_id "
+                "WHERE m.department_id = d.id AND m.tenant_id = d.tenant_id "
+                "AND u.is_active IS TRUE AND u.role IN ('member', 'agent_admin') "
+                f"AND (i.id IS NULL OR (i.is_active IS TRUE AND i.is_platform_admin IS FALSE)) {seek_sql}"
+                "ORDER BY u.display_name, u.id LIMIT %(lookahead)s) page ON TRUE "
+                "WHERE d.id = %(department)s AND d.tenant_id = %(tenant)s "
+                "ORDER BY page.display_name, page.membership_id",
+                params,
+            )
+        if not rows:
+            return None
+        members = [DepartmentMemberOut.model_validate(row) for row in rows if row["membership_id"] is not None]
+        kept = members[:limit]
+        last = kept[-1] if len(members) > limit else None
+        return DepartmentMembersPage(
+            kept,
+            None
+            if last is None
+            else DepartmentMemberPosition(display_name=last.display_name, membership_id=last.membership_id),
+        )
 
     async def replace_assignments(self, assignment: AssignmentsOut) -> None:
         async with self.session() as db:

@@ -57,6 +57,22 @@ const custom = {
 }
 const globalTool = { ...custom, id: globalId, name: 'synthetic_global', display_name: 'Synthetic global connector', tenant_id: null }
 const foreignTool = { ...custom, id: foreignId, name: 'synthetic_beta', display_name: 'Synthetic Beta connector', tenant_id: tenantB }
+// Deterministic company-owned rows that all share one category, so a catalog of 101 spans three pages of 50, 50 and 1.
+const pagedTools = (tenant, count, label = 'Paged') => Array.from({ length: count }, (_, index) => ({
+  ...custom, id: `${tenant.slice(0, 8)}-0000-4000-8000-${String(index).padStart(12, '0')}`, tenant_id: tenant, category: 'paged', config: {},
+  name: `synthetic_${label.toLowerCase().replaceAll(' ', '_')}_${String(index).padStart(3, '0')}`, display_name: `${label} ${String(index).padStart(3, '0')}`,
+}))
+const pagedCatalogs = () => ({ current: [], [tenantA]: pagedTools(tenantA, 101), [tenantB]: pagedTools(tenantB, 3, 'Beta paged') })
+const compare = (left, right) => left < right ? -1 : left > right ? 1 : 0
+// The engine's total order: category, name, then id.
+const catalogOrder = (left, right) => compare(left.category, right.category) || compare(left.name, right.name) || compare(left.id, right.id)
+// Opaque to the client, bound to one company and role like the engine's cursor: a stale or foreign one is a violation.
+const issueCursor = (view, { category, name, id }) => Buffer.from(JSON.stringify({ view, category, name, id })).toString('base64url')
+function readCursor(cursor, view) {
+  const { view: issuedFor, ...position } = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'))
+  assert.equal(issuedFor, view, 'a cursor was presented outside the company and role it was issued for')
+  return position
+}
 function catalogFixture(tool, { role, scope }) {
   const platform = role === 'platform_admin'
   const resolvedTenant = scope === 'current' ? admin.tenant_id : scope
@@ -104,11 +120,15 @@ const field = (page, name) => name.endsWith(' operation') ? page.locator(`select
 const visible = (locator) => locator.waitFor({ state: 'visible', timeout: 12_000 })
 const detached = (locator) => locator.waitFor({ state: 'detached', timeout: 12_000 })
 const mutations = (state) => state.calls.filter((call) => call.method !== 'GET')
+// Request failures are announced through the app's shared error toast, not an inline alert.
+const errorToast = (page) => page.locator('[data-sonner-toast][data-type="error"]')
 
-function responseBarrier(state, match) {
-  const entered = Promise.withResolvers(), released = Promise.withResolvers(), completed = Promise.withResolvers()
-  const barrier = { match, entered: entered.promise, completed: completed.promise, wait: released.promise, requests: [], released: false,
+// `snapshot` answers when the request arrives and then holds that answer, as a read that began before a write would; `once` holds only the first match.
+function responseBarrier(state, match, { snapshot = false, once = false } = {}) {
+  const entered = Promise.withResolvers(), released = Promise.withResolvers(), completed = Promise.withResolvers(), aborted = Promise.withResolvers()
+  const barrier = { match, snapshot, once, entered: entered.promise, completed: completed.promise, aborted: aborted.promise, wait: released.promise, requests: [], released: false,
     enter(request) { this.requests.push(request); entered.resolve(request) },
+    abort() { aborted.resolve() },
     complete() { completed.resolve() },
     release() { if (!this.released) { this.released = true; receipt.cleanup.barriersReleased++; released.resolve() } },
   }
@@ -139,16 +159,24 @@ function toolsResponse(state, request) {
   ] } }
   if (path === '/api/tools/mcp/import') {
     if (state.importConflict) return { status: 409, body: { detail: 'MCP definitions changed or a local name conflicts' } }
-    const created = payload.tools.map((tool, index) => ({ ...custom, id: `e8122022-c233-4f10-91df-91e2d065d2c${index}`, name: `${payload.name_prefix}_${tool.name}`, display_name: tool.name, tenant_id: scope, parameters_schema: tool.inputSchema, config: {} }))
+    const created = payload.tools.map((tool, index) => ({ ...custom, id: `e8122022-c233-4f10-91df-91e2d065d2c${index}`, name: `${payload.name_prefix}_${tool.name}`, display_name: tool.name, tenant_id: scope, parameters_schema: tool.inputSchema, config: {}, ...(state.importCategory ? { category: state.importCategory } : {}) }))
     state.catalog[scope] = [...rows, ...created]
     return { body: { ok: true, tools: state.importUnknown ? [] : created.map(({ id, name }) => ({ id, name })) } }
   }
   if (path === '/api/tools/test-mcp' || path === '/api/tools/test-email') return { body: { ok: true, tools: [] } }
   if (method === 'GET') {
-    assert.equal(path, '/api/tools', 'Only the documented list route is supported')
+    assert.equal(path, '/api/tools/page', 'Only the paged list route is supported')
     if (state.importRefreshFailure && state.calls.some((call) => call.path === '/api/tools/mcp/import')) return { status: 503, body: { detail: 'Synthetic catalog refresh unavailable' } }
-    const masked = rows.map((tool) => ({ ...catalogFixture(tool, state), config: Object.fromEntries(Object.entries(tool.config).map(([key, value]) => [key, /key|token|secret|password/iu.test(key) ? '********' : value])) }))
-    return { status: state.status, body: state.status === 200 ? masked : { detail: 'Synthetic tools service unavailable' } }
+    const limit = Number(params.limit)
+    verify('every catalog read asks for one bounded page', Number.isInteger(limit) && limit >= 1 && limit <= 100)
+    const view = `${scope}:${state.role}`
+    const after = params.cursor === undefined ? null : readCursor(params.cursor, view)
+    const rest = [...rows].sort(catalogOrder).filter((tool) => after === null || catalogOrder(tool, after) > 0)
+    const window = rest.slice(0, limit)
+    const next = rest.length > limit ? issueCursor(view, window.at(-1)) : null
+    if (next !== null) state.issuedCursors.push(next)
+    const masked = window.map((tool) => ({ ...catalogFixture(tool, state), config: Object.fromEntries(Object.entries(tool.config).map(([key, value]) => [key, /key|token|secret|password/iu.test(key) ? '********' : value])) }))
+    return { status: state.status, body: state.status === 200 ? { items: masked, next_cursor: next } : { detail: 'Synthetic tools service unavailable' } }
   }
   verify('masked config is never submitted', !/[*•]{3,}/u.test(JSON.stringify(payload)))
   const id = path.split('/').at(-1)
@@ -203,8 +231,14 @@ async function syntheticApi(state, incoming, outgoing) {
     assert.ok(tools || tenantLookup || ancillary.includes(path), `Blocked unrecognized API ${path}`)
     if (!tools) assert.equal(request.method, 'GET', 'Only Tools mutations are allowed')
     else state.calls.push(request)
-    const barrier = state.barriers.find((item) => !item.released && item.match(request))
-    if (barrier) { barrier.enter(request); await barrier.wait }
+    const barrier = state.barriers.find((item) => !item.released && !(item.once && item.requests.length > 0) && item.match(request))
+    const early = barrier?.snapshot ? toolsResponse(requestState, request) : undefined
+    if (barrier) {
+      barrier.enter(request)
+      // The client dropping a held read (an abort) closes the response before it finished.
+      outgoing.once('close', () => { if (!outgoing.writableFinished) barrier.abort() })
+      await barrier.wait
+    }
     let response
     switch (path) {
       case '/api/auth/me': response = { body: { ...admin, role: state.role, is_platform_admin: state.role === 'platform_admin' } }; break
@@ -215,7 +249,7 @@ async function syntheticApi(state, incoming, outgoing) {
       default: {
         const company = tenantLookup && companies.find((item) => path === `/api/tenants/${item.id}`)
         if (tenantLookup) { response = company ? { body: company } : { status: 404, body: { detail: 'Tenant not found' } }; break }
-        response = toolsResponse(requestState, request)
+        response = early ?? toolsResponse(requestState, request)
         state.rejectedWrites = requestState.rejectedWrites
       }
     }
@@ -247,9 +281,9 @@ async function scenario(options, exercise) {
   if (process.env.TOOLS_SCENARIO && !options.name.includes(process.env.TOOLS_SCENARIO)) return
   activeScenario = options.name
   console.log(`START ${options.name}`)
-  const state = { role: 'org_admin', scope: tenantA, width: 1440, theme: 'light', status: 200, mutationStatus: 200, rejectedWrites: 0, calls: [], barriers: [], catalog: catalogFixtures(options.role ?? 'org_admin'), ...options, origin: new URL(server.resolvedUrls.local[0]).origin }
+  const state = { role: 'org_admin', scope: tenantA, width: 1440, theme: 'light', status: 200, mutationStatus: 200, rejectedWrites: 0, calls: [], issuedCursors: [], barriers: [], catalog: catalogFixtures(options.role ?? 'org_admin'), ...options, origin: new URL(server.resolvedUrls.local[0]).origin }
   activeScenarioState = state
-  if (state.loading) state.loadingBarrier = responseBarrier(state, (request) => request.method === 'GET' && request.path === '/api/tools')
+  if (state.loading) state.loadingBarrier = responseBarrier(state, (request) => request.method === 'GET' && request.path === '/api/tools/page')
   if (state.holdTenant) state.tenantBarrier = responseBarrier(state, (request) => request.path === `/api/tenants/${state.holdTenant}`)
   // Use the supported owned-tab manager with per-tab dimensions. Drain its
   // navigation repin before applying iPhone metrics (repin itself is desktop-only).
@@ -280,6 +314,7 @@ async function scenario(options, exercise) {
     await page.snapshot()
     await visible(page.locator('main h1, main h2, main h3').filter({ hasText: /^Tools$/u }))
     await exercise(page, state)
+    verify('the catalog never reads the unpaged list', state.calls.some((call) => call.method === 'GET' && call.path === '/api/tools'), false)
     const policyEvents = await page.evaluate(() => window.__toolsCsp)
     for (const event of policyEvents) {
       // The only expected external asset is the known Google Fonts CSS import.
@@ -383,7 +418,7 @@ async function exerciseCrud(page, state) {
   // When: permissions change after the catalog was loaded and the server rejects a write.
   state.mutationStatus = 403
   await edit.click(); await field(page, ui.display).fill('Synthetic rejected edit')
-  await button(page, ui.save).click(); await visible(page.locator('main [role="alert"]'))
+  await button(page, ui.save).click(); await visible(errorToast(page))
   verify('403 rejection reaches the inline error state', state.rejectedWrites, 1)
   verify('403 keeps the entered metadata available', await field(page, ui.display).inputValue(), 'Synthetic rejected edit')
   verify('403 does not mutate the catalog', state.catalog[tenantA].find((tool) => tool.id === customId).display_name, longLabel)
@@ -475,7 +510,7 @@ async function exerciseFieldOperations(page, state) {
   verify('saved probe sends only references and explicit draft edits', state.calls.at(-1).payload, { saved: { tool_id: customId, tenant_id: tenantA }, operations: { set: { region: 'ap-south-1' }, unset: [] } })
   state.mutationStatus = 403
   await button(page, 'Save fields').click()
-  await visible(page.locator('main [role="alert"]'))
+  await visible(errorToast(page))
   verify('failed field write retains the local draft', await field(page, 'New Region').inputValue(), 'ap-south-1')
   state.mutationStatus = 200
   await button(page, 'Save fields').click()
@@ -519,11 +554,11 @@ async function exerciseImport(page, state) {
   await capture(page, state)
   await button(page, 'Import 1 selected tools').click()
   if (state.importConflict || state.importUnknown) {
-    const failure = page.locator('main [role="alert"]').filter({ hasText: state.importUnknown ? /^Import outcome is unknown/u : /^Import rejected/u })
+    const failure = errorToast(page).filter({ hasText: state.importUnknown ? /^Import outcome is unknown/u : /^Import rejected/u })
     await visible(failure)
     if (state.importConflict) verify('conflict keeps catalog unchanged', state.catalog[state.scope].length, 4)
     else {
-      if (state.importRefreshFailure) await visible(page.locator('main [role="alert"]').filter({ hasText: /^Could not load the tool catalog/u }))
+      if (state.importRefreshFailure) await visible(errorToast(page).filter({ hasText: /^Could not load the tool catalog/u }))
       else await visible(button(page, ui.edit('lookup')))
       verify('ambiguous acknowledgement reports uncertainty rather than a rollback', await failure.textContent(), 'Import outcome is unknown. Refresh and check the catalog before retrying. Cancel and rediscover when ready.')
     }
@@ -616,6 +651,182 @@ async function exerciseTenantSwitchPending(page, state) {
   await visible(button(page, ui.edit(newLabel)))
 }
 
+const pageGets = (state) => state.calls.filter((call) => call.method === 'GET' && call.path === '/api/tools/page')
+// React StrictMode mounts, drops and remounts the catalog in dev, so a mount may read the same page twice.
+const distinctParams = (calls) => [...new Map(calls.map((call) => [JSON.stringify(call.params), call.params])).values()]
+const refreshButton = (page) => page.locator('button[aria-label="Refresh catalog"]')
+const catalogStatus = (page, text) => page.locator('main [role="status"]').filter({ hasText: exactText(text) })
+const activeControl = (page) => page.evaluate(() => ({ tool: document.activeElement?.dataset.toolId ?? null, control: document.activeElement?.dataset.toolControl ?? null, heading: document.activeElement?.tagName === 'H2' ? document.activeElement.textContent : null }))
+const focusOn = (page, tool, control) => page.waitForFunction(([id, wanted]) => document.activeElement?.dataset.toolId === id && document.activeElement.dataset.toolControl === wanted, [tool.id, control], { timeout: 12_000 })
+// Holds the next catalog read with this cursor, then lets it finish, so request counts taken afterwards are exact.
+async function drainRead(page, state, cursor, trigger) {
+  const read = responseBarrier(state, (request) => request.method === 'GET' && request.path === '/api/tools/page' && request.params.cursor === cursor)
+  await trigger()
+  await bounded(read.entered, 'The catalog read never reached the barrier')
+  read.release(); await bounded(read.completed, 'The catalog read did not complete')
+  await visible(page.locator('button[aria-label="Refresh catalog"]:not(:disabled)'))
+}
+
+async function exercisePagedEditAndDelete(page, state) {
+  const rows = pagedTools(tenantA, 101)
+  await visible(button(page, ui.edit(rows[0].display_name)))
+  verify('opening the catalog reads one bounded page for the signed-in company', distinctParams(pageGets(state)), [{ limit: '50', tenant_id: tenantA }])
+  await visible(catalogStatus(page, 'Page 1 shows 50 tools. More tools follow on the next page.'))
+  verify('only the first page of rows is rendered', await page.locator('button[data-tool-control="edit"]').count(), 50)
+  // When: the reader turns to page 2, the continuation is sent unchanged for the same company.
+  await button(page, 'Next').click()
+  await visible(button(page, ui.edit(rows[50].display_name)))
+  const second = state.issuedCursors[0]
+  verify('Next sends the issued continuation unchanged', pageGets(state).at(-1).params, { limit: '50', tenant_id: tenantA, cursor: second })
+  verify('a page turn moves focus to the catalog heading', (await activeControl(page)).heading, 'Tool catalog')
+  // And: a draft is started on a later page and the list refreshes while it is held.
+  const later = rows[75]
+  await button(page, ui.edit(later.display_name)).click()
+  const draft = 'Synthetic later-page draft'
+  await field(page, ui.display).fill(draft)
+  const refresh = responseBarrier(state, (request) => request.method === 'GET' && request.path === '/api/tools/page' && request.params.cursor === second)
+  await refreshButton(page).click()
+  await bounded(refresh.entered, 'The refresh never reached the barrier')
+  verify('a refresh in flight keeps the draft', await field(page, ui.display).inputValue(), draft)
+  refresh.release(); await bounded(refresh.completed, 'The refresh did not complete')
+  await visible(page.locator('button[aria-label="Refresh catalog"]:not(:disabled)'))
+  verify('a finished refresh keeps the draft', await field(page, ui.display).inputValue(), draft)
+  verify('the refresh re-read only the page on screen', pageGets(state).at(-1).params.cursor, second)
+  // And: paging away and back keeps the draft.
+  await button(page, 'Previous').click()
+  await visible(button(page, ui.edit(rows[0].display_name)))
+  verify('paging away keeps the editor and its draft', await field(page, ui.display).inputValue(), draft)
+  await button(page, 'Next').click()
+  await visible(button(page, ui.edit(later.display_name)))
+  // Then: the save is scoped to the selected company, refreshes only the page on screen and returns focus to the row.
+  const beforeSave = pageGets(state).length
+  await button(page, ui.save).click()
+  await detached(field(page, ui.display))
+  await focusOn(page, later, 'edit')
+  const saved = mutations(state).at(-1)
+  verify('the later-page edit is written for the selected company', [saved.method, saved.path, saved.payload.display_name, saved.payload.tenant_id], ['PUT', `/api/tools/${later.id}`, draft, tenantA])
+  verify('the save refreshed only the page on screen', pageGets(state).slice(beforeSave).map((call) => call.params.cursor), [second])
+  // When: the last page holds one row and that row is deleted, the empty page steps back to page 2.
+  await button(page, 'Next').click()
+  await visible(button(page, ui.edit(rows[100].display_name)))
+  const third = state.issuedCursors.at(-1)
+  verify('the last page holds one row', await page.locator('button[data-tool-control="edit"]').count(), 1)
+  await visible(catalogStatus(page, 'Page 3 shows 1 tool. This is the last page.'))
+  await button(page, ui.remove(rows[100].display_name)).click()
+  const beforeDelete = pageGets(state).length
+  await drainRead(page, state, second, () => button(page, ui.confirmDelete).click())
+  await visible(catalogStatus(page, 'Page 2 shows 50 tools. This is the last page. Returned to the previous page because the last one is now empty.'))
+  verify('the deleted last row refreshed its own page, then the previous one, in one company', pageGets(state).slice(beforeDelete).map((call) => [call.params.tenant_id, call.params.cursor]), [[tenantA, third], [tenantA, second]])
+  verify('with no row left beside it, focus lands on the catalog heading', (await activeControl(page)).heading, 'Tool catalog')
+  // And: deleting a row in the middle of a page hands focus to the row that takes its place.
+  await button(page, ui.remove(rows[51].display_name)).click()
+  await button(page, ui.confirmDelete).click()
+  await detached(button(page, ui.edit(rows[51].display_name)))
+  await focusOn(page, rows[52], 'edit')
+  verify('two confirmed deletions in total', mutations(state).filter((call) => call.method === 'DELETE').map((call) => call.path), [`/api/tools/${rows[100].id}`, `/api/tools/${rows[51].id}`])
+  verify('no read left the selected company', pageGets(state).every((call) => call.params.tenant_id === tenantA))
+}
+
+async function exerciseDelayedCompanySwitch(page, state) {
+  const rows = pagedTools(tenantA, 101)
+  await visible(field(page, ui.company))
+  await selectCompany(page, state, tenantA)
+  await visible(button(page, ui.edit(rows[0].display_name)))
+  await button(page, 'Next').click()
+  await visible(button(page, ui.edit(rows[50].display_name)))
+  await button(page, ui.edit(rows[75].display_name)).click()
+  await field(page, ui.display).fill('Synthetic draft that must not cross')
+  // Given: the third page of Alpha is still being read when the company changes.
+  const held = state.issuedCursors.at(-1)
+  const barrier = responseBarrier(state, (request) => request.method === 'GET' && request.path === '/api/tools/page' && request.params.cursor === held)
+  await button(page, 'Next').click()
+  await bounded(barrier.entered, 'The third page never reached the barrier')
+  const switched = pageGets(state).length
+  // When: Beta is selected.
+  await selectCompany(page, state, tenantB)
+  await visible(button(page, ui.edit('Beta paged 000')))
+  // Then: the obsolete read was dropped by the client, and nothing of Alpha's traversal is carried over.
+  await bounded(barrier.aborted, 'The obsolete page read was not aborted')
+  verify('the draft did not cross companies', await field(page, ui.display).count(), 0)
+  barrier.release(); await bounded(barrier.completed, 'The abandoned read did not drain')
+  verify('Beta starts on its own first page', distinctParams(pageGets(state).slice(switched)), [{ limit: '50', tenant_id: tenantB }])
+  await visible(catalogStatus(page, 'Page 1 shows 3 tools. This is the last page.'))
+  verify('the late Alpha page is never shown', await page.locator('button[aria-label^="Edit details for Paged"]').count(), 0)
+  verify('Beta has no paging controls to carry a cursor', await page.locator('nav[aria-label="Tool catalog pages"]').count(), 0)
+  verify('the switch wrote nothing', mutations(state).length, 0)
+}
+
+async function exercisePagedImport(page, state) {
+  const rows = pagedTools(tenantA, 101)
+  await visible(button(page, ui.edit(rows[0].display_name)))
+  await button(page, 'Next').click()
+  await visible(button(page, ui.edit(rows[50].display_name)))
+  const second = state.issuedCursors[0]
+  await button(page, ui.add).click()
+  await field(page, 'MCP server URL').fill('https://catalog.example.test/mcp')
+  await button(page, 'Discover tools').click()
+  await visible(page.getByText('Choose tools (0 of 2)', { exact: true }))
+  await page.locator('li label').filter({ hasText: /Find a synthetic record/u }).locator('input').check()
+  await field(page, 'MCP server name').fill('Synthetic catalog')
+  await field(page, 'Local name prefix').fill('catalog')
+  await page.getByLabel('I reviewed the selected definitions and local names. Import these tools into the selected company catalog.', { exact: true }).check()
+  const beforeImport = pageGets(state).length
+  await drainRead(page, state, second, () => button(page, 'Import 1 selected tools').click())
+  await detached(field(page, 'MCP server URL'))
+  verify('the import wrote one atomic batch for the selected company', mutations(state).filter((call) => call.path.endsWith('/import')).map((call) => call.payload.tenant_id), [tenantA])
+  verify('the import refreshed only the page on screen', pageGets(state).slice(beforeImport).map((call) => [call.params.tenant_id, call.params.cursor]), [[tenantA, second]])
+  verify('the imported tool exists on the server', state.catalog[tenantA].some((tool) => tool.name === 'catalog_lookup'))
+  await page.waitForFunction(() => document.activeElement?.dataset.toolControl === 'create', undefined, { timeout: 12_000 })
+  verify('focus returns to the create button', (await activeControl(page)).control, 'create')
+}
+
+// The first read of a page is in flight when a write lands: the write must be followed by a new read of that page, never
+// answered by the read that began before it.
+async function exerciseFirstReadAcrossWrite(page, state) {
+  const rows = pagedTools(tenantA, 101)
+  const creating = state.write === 'create'
+  const written = creating ? 'Written while page 2 loads' : 'lookup'
+  await visible(button(page, ui.edit(rows[0].display_name)))
+  const second = state.issuedCursors[0]
+  // Given: a write is ready on page 1 and sorts into the rows page 2 holds.
+  await button(page, ui.add).click()
+  if (creating) {
+    await button(page, 'Create manually').click()
+    await field(page, ui.name).fill('synthetic_paged_060_a')
+    await field(page, 'Category').fill('paged')
+    await field(page, ui.display).fill(written)
+    await field(page, 'MCP server URL').fill('https://created.example.test/mcp')
+    await field(page, 'MCP server name').fill('synthetic-created')
+    await field(page, 'MCP tool name').fill('lookup')
+  } else {
+    await field(page, 'MCP server URL').fill('https://catalog.example.test/mcp')
+    await button(page, 'Discover tools').click()
+    await visible(page.getByText('Choose tools (0 of 2)', { exact: true }))
+    await page.locator('li label').filter({ hasText: /Find a synthetic record/u }).locator('input').check()
+    await field(page, 'MCP server name').fill('Synthetic catalog')
+    await field(page, 'Local name prefix').fill('synthetic_paged_060')
+    await page.getByLabel('I reviewed the selected definitions and local names. Import these tools into the selected company catalog.', { exact: true }).check()
+  }
+  // And: page 2 is read for the first time, answered before the write, and that answer is still on its way.
+  const pageTwo = (request) => request.method === 'GET' && request.path === '/api/tools/page' && request.params.cursor === second
+  const early = responseBarrier(state, pageTwo, { snapshot: true, once: true })
+  await button(page, 'Next').click()
+  await bounded(early.entered, 'The first read of page 2 never reached the barrier')
+  const beforeWrite = pageGets(state).length
+  const reread = responseBarrier(state, pageTwo, { once: true })
+  // When: the write is accepted.
+  await button(page, creating ? ui.create : 'Import 1 selected tools').click()
+  // Then: page 2 is read again after the write, and the read that began before it is dropped.
+  await bounded(reread.entered, 'The write did not read page 2 again: the read that began before it was reused')
+  await bounded(early.aborted, 'The read that began before the write was not dropped')
+  early.release(); await bounded(early.completed, 'The dropped read did not drain')
+  reread.release(); await bounded(reread.completed, 'The read after the write did not complete')
+  await visible(button(page, ui.edit(written)))
+  await detached(field(page, 'MCP server URL'))
+  verify('the write reached the server once', mutations(state).filter((call) => call.path === (creating ? '/api/tools' : '/api/tools/mcp/import')).length, 1)
+  verify('only page 2 was read after the write, once, and the head was not read again', pageGets(state).slice(beforeWrite).map((call) => call.params.cursor), [second])
+  verify('page 2 shows the written row among its own', await page.locator('button[data-tool-control="edit"]').count(), 50)
+}
 try {
   executable = process.env.CHROMIUM_EXECUTABLE
   if (!executable) { const { chromium } = await import('@playwright/test'); executable = chromium.executablePath() }
@@ -650,17 +861,17 @@ try {
       verify('session was restored from synthetic auth', receipt.requests.some((request) => request.path === '/api/auth/me'))
       const wire = await page.evaluate(async (id) => {
         const request = async (path, method, payload) => { const response = await fetch(`/api/tools${path}`, { method, headers: { 'Content-Type': 'application/json' }, ...(payload ? { body: JSON.stringify(payload) } : {}) }); return { status: response.status, body: await response.json() } }
-        const list = await request('', 'GET')
+        const list = await request('/page', 'GET')
         const create = await request('', 'POST', { name: 'synthetic_wire_probe', display_name: 'Wire probe', type: 'mcp' })
         const update = await request(`/${id}`, 'PUT', { config: { api_key: 'synthetic-wire-secret' } })
-        const masked = await request('', 'GET')
+        const masked = await request('/page', 'GET')
         const remove = await request(`/${id}`, 'DELETE')
         return { list, create, update, masked, remove }
       }, createdId)
-      verify('wire list exposes stable fixtures', wire.list.body.map((tool) => tool.id), [builtinId, customId, globalId, foreignId])
+      verify('wire list exposes stable fixtures in catalog order', wire.list.body.items.map((tool) => tool.id), [customId, globalId, foreignId, builtinId])
       verify('wire POST contract', wire.create, { status: 200, body: { id: createdId, name: 'synthetic_wire_probe' } })
       verify('wire PUT contract', wire.update, { status: 200, body: { ok: true } })
-      verify('wire config response stays masked', wire.masked.body.find((tool) => tool.id === createdId).config, { api_key: '********' })
+      verify('wire config response stays masked', wire.masked.body.items.find((tool) => tool.id === createdId).config, { api_key: '********' })
       verify('wire DELETE contract', wire.remove, { status: 200, body: { ok: true } })
     })
   } else {
@@ -673,7 +884,7 @@ try {
       await button(page, ui.add).click()
       await field(page, 'MCP server URL').fill('https://catalog.example.test/mcp')
       await button(page, 'Discover tools').click()
-      await visible(page.locator('main [role="alert"]'))
+      await visible(errorToast(page))
       verify('malformed discovery cannot reach import', state.calls.some((call) => call.path.endsWith('/mcp/import')), false)
       await button(page, ui.cancel).click()
     })
@@ -697,6 +908,11 @@ try {
     await scenario({ name: 'oa-crud-masks-and-builtin-guard' }, exerciseCrud)
     await scenario({ name: 'oa-pending-write-barriers' }, exercisePendingWrites)
     await scenario({ name: 'pa-pending-write-company-switch-cache', role: 'platform_admin', scope: 'current' }, exerciseTenantSwitchPending)
+    await scenario({ name: 'oa-paged-later-page-edit-and-last-row-delete', catalog: pagedCatalogs() }, exercisePagedEditAndDelete)
+    await scenario({ name: 'pa-company-switch-with-a-page-read-in-flight', role: 'platform_admin', scope: 'current', catalog: pagedCatalogs() }, exerciseDelayedCompanySwitch)
+    await scenario({ name: 'oa-import-refreshes-only-the-page-on-screen', catalog: pagedCatalogs() }, exercisePagedImport)
+    await scenario({ name: 'oa-create-while-the-first-page-2-read-is-in-flight', catalog: pagedCatalogs(), write: 'create' }, exerciseFirstReadAcrossWrite)
+    await scenario({ name: 'oa-import-while-the-first-page-2-read-is-in-flight', catalog: pagedCatalogs(), write: 'import', importCategory: 'paged' }, exerciseFirstReadAcrossWrite)
     await scenario({ name: 'pa-tenant-scope-switching', role: 'platform_admin', scope: 'current' }, async (page, state) => {
       await visible(field(page, ui.company))
       verify('PA must choose a concrete company before creating', await button(page, ui.add).isDisabled())

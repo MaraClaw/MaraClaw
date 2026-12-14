@@ -7750,6 +7750,36 @@
         "title": "DepartmentMembersOut",
         "type": "object"
       },
+      "DepartmentMembersPageOut": {
+        "description": "One roster page; ``next_cursor`` is present only when more members follow.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DepartmentMemberOut"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "DepartmentMembersPageOut",
+        "type": "object"
+      },
       "DepartmentMergeConfirmation": {
         "pattern": "^v1:[0-9a-f]{64}$",
         "type": "string"
@@ -11649,6 +11679,35 @@
         "title": "MemberDailyReportOut",
         "type": "object"
       },
+      "MemberDailyReportPageOut": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MemberDailyReportOut"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "MemberDailyReportPageOut",
+        "type": "object"
+      },
       "MemberDailyReportUpsert": {
         "properties": {
           "content": {
@@ -11981,6 +12040,40 @@
           "agents"
         ],
         "title": "NoticeDetailOut",
+        "type": "object"
+      },
+      "NoticeDetailPageOut": {
+        "description": "One bounded step through the caller's agents; ``next_cursor`` is null on the last page.",
+        "properties": {
+          "agents": {
+            "items": {
+              "$ref": "#/components/schemas/NoticeAgentOut"
+            },
+            "title": "Agents",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "notice": {
+            "$ref": "#/components/schemas/OpenClawNoticeOut"
+          }
+        },
+        "required": [
+          "notice",
+          "agents",
+          "next_cursor"
+        ],
+        "title": "NoticeDetailPageOut",
         "type": "object"
       },
       "NotificationBroadcastEmailCancellationResponse": {
@@ -13707,6 +13800,7 @@
         "type": "object"
       },
       "OrganizationAdmissionPage": {
+        "description": "``next_cursor`` resumes strictly after the last item of the page; it is null on the last page.",
         "properties": {
           "has_more": {
             "title": "Has More",
@@ -13718,11 +13812,24 @@
             },
             "title": "Items",
             "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
           }
         },
         "required": [
           "items",
-          "has_more"
+          "has_more",
+          "next_cursor"
         ],
         "title": "OrganizationAdmissionPage",
         "type": "object"
@@ -19309,6 +19416,36 @@
         "title": "ToolCapabilities",
         "type": "object"
       },
+      "ToolCatalogPageOut": {
+        "description": "One window of the catalog; ``next_cursor`` is null on the last page and never an empty string.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ToolCatalogResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "ToolCatalogPageOut",
+        "type": "object"
+      },
       "ToolCatalogResponse": {
         "properties": {
           "capabilities": {
@@ -23049,10 +23186,32 @@
             "name": "offset",
             "required": false,
             "schema": {
-              "default": 0,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Offset"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
             }
           }
         ],
@@ -38804,6 +38963,82 @@
         ]
       }
     },
+    "/api/departments/{department_id}/members/page": {
+      "get": {
+        "operationId": "get_2f6170692f6465706172746d656e74732f7b6465706172746d656e745f69647d2f6d656d626572732f70616765",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "department_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Department Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DepartmentMembersPageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Department Members Page",
+        "tags": [
+          "departments"
+        ]
+      }
+    },
     "/api/departments/{department_id}/merge": {
       "post": {
         "operationId": "post_2f6170692f6465706172746d656e74732f7b6465706172746d656e745f69647d2f6d65726765",
@@ -43420,6 +43655,84 @@
         ]
       }
     },
+    "/api/okr/member-daily-reports/page": {
+      "get": {
+        "description": "Page the tracked roster for one day, with missing members, without loading every report.",
+        "operationId": "get_2f6170692f6f6b722f6d656d6265722d6461696c792d7265706f7274732f70616765",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "report_date",
+            "required": true,
+            "schema": {
+              "format": "date",
+              "title": "Report Date",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemberDailyReportPageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Member Daily Reports Page",
+        "tags": [
+          "okr"
+        ]
+      }
+    },
     "/api/okr/members-without-okr": {
       "get": {
         "description": "Return tracked members (those in OKR Agent's relationship list) who lack\nOKRs in the current period.  Also returns:\n- okr_agent_id        : UUID of the OKR Agent for the chat-link button\n- company_okr_exists  : bool - whether a company-level objective exists\n- tracked_user_ids    : UUIDs of all tracked platform users (for UI filtering)\n- tracked_agent_ids   : UUIDs of all tracked agents (for UI filtering)",
@@ -44284,6 +44597,84 @@
           }
         ],
         "summary": "Get Openclaw Update",
+        "tags": [
+          "openclaw-updates"
+        ]
+      }
+    },
+    "/api/openclaw-updates/{notice_id}/page": {
+      "get": {
+        "description": "The notice plus one bounded page of the agents the caller can access; omit ``cursor`` for the first page.",
+        "operationId": "get_2f6170692f6f70656e636c61772d757064617465732f7b6e6f746963655f69647d2f70616765",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "notice_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Notice Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoticeDetailPageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Openclaw Update Page",
         "tags": [
           "openclaw-updates"
         ]
@@ -48778,6 +49169,89 @@
         ]
       }
     },
+    "/api/tools/page": {
+      "get": {
+        "description": "One window of the platform catalog in category, name, id order; ``cursor`` is the previous ``next_cursor``.",
+        "operationId": "get_2f6170692f746f6f6c732f70616765",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "tenant_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tenant Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolCatalogPageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Tools Page",
+        "tags": [
+          "tools"
+        ]
+      }
+    },
     "/api/tools/test-email": {
       "post": {
         "operationId": "post_2f6170692f746f6f6c732f746573742d656d61696c",
@@ -50535,6 +51009,7 @@
       "DepartmentCreate",
       "DepartmentDeletionPreviewOut",
       "DepartmentMembersOut",
+      "DepartmentMembersPageOut",
       "DepartmentMergePreviewOut",
       "DepartmentMergeRequest",
       "DepartmentOptionsOut",
@@ -50582,6 +51057,7 @@
       "MCPTestSuccess",
       "MemberAuthUser",
       "MemberDailyReportOut",
+      "MemberDailyReportPageOut",
       "MemberDailyReportUpsert",
       "MemberRegisterInitResponse",
       "MemberTokenResponse",
@@ -50711,6 +51187,7 @@
       "TenantSwitchResponse",
       "TokenResponse",
       "ToolAcknowledgement",
+      "ToolCatalogPageOut",
       "ToolCatalogResponse",
       "ToolCreate",
       "ToolCreatedResponse",
@@ -50894,6 +51371,7 @@
       "DepartmentDeletionPreviewOut",
       "DepartmentMemberOut",
       "DepartmentMembersOut",
+      "DepartmentMembersPageOut",
       "DepartmentMergeConfirmation",
       "DepartmentMergePreviewOut",
       "DepartmentMergeRequest",
@@ -50965,6 +51443,7 @@
       "ManualRunStatus",
       "MemberAuthUser",
       "MemberDailyReportOut",
+      "MemberDailyReportPageOut",
       "MemberDailyReportUpsert",
       "MemberIdentityOut",
       "MemberRegisterInitResponse",
@@ -51129,6 +51608,7 @@
       "ToolAcknowledgement",
       "ToolCallEvent",
       "ToolCapabilities",
+      "ToolCatalogPageOut",
       "ToolCatalogResponse",
       "ToolCreate",
       "ToolCreatedResponse",

@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import ClassVar, final
 from uuid import NIL, UUID, uuid4
 
-from app.core.json_types import int_from_row, uuid_from_row_opt
+from app.core.json_types import int_from_row, uuid_from_row, uuid_from_row_opt
 from app.core.notification_kinds import NotificationKind
 from app.core.row_memo import memo_drop
 from app.dao.base import BaseDAO
@@ -18,15 +18,23 @@ _NOTICE_COLUMNS = ("id", "request_id", "title", "body", "mandatory", "recipients
 _RUN_COLUMNS = ("id", "notice_id", "agent_id", "requested_by", "state", "failure_code", "journal", "created_at")
 SUCCEEDED_SWEEP_LIMIT = 100
 
-# A notice is outstanding for an agent when it is newer than the agent and no
-# successful upgrade for the same or a newer notice exists.
-_OUTSTANDING = (
-    "FROM openclaw_update_notices n JOIN agents a ON a.id = %(agent_id)s "
-    "WHERE n.created_at > a.created_at AND NOT EXISTS ("
-    "SELECT 1 FROM openclaw_update_runs r JOIN openclaw_update_notices done ON done.id = r.notice_id "
-    "WHERE r.agent_id = a.id AND r.state = 'succeeded' "
-    "AND (done.created_at, done.id) >= (n.created_at, n.id))"
-)
+
+def _outstanding(agent_match: str) -> str:
+    """Notices outstanding for the agents ``agent_match`` selects.
+
+    A notice is outstanding for an agent when it is newer than the agent and no
+    successful upgrade for the same or a newer notice exists.
+    """
+    return (
+        f"FROM openclaw_update_notices n JOIN agents a ON {agent_match} "
+        "WHERE n.created_at > a.created_at AND NOT EXISTS ("
+        "SELECT 1 FROM openclaw_update_runs r JOIN openclaw_update_notices done ON done.id = r.notice_id "
+        "WHERE r.agent_id = a.id AND r.state = 'succeeded' "
+        "AND (done.created_at, done.id) >= (n.created_at, n.id))"
+    )
+
+
+_OUTSTANDING = _outstanding("a.id = %(agent_id)s")
 # The gate predicates, bound to ``%(agent_id)s``, shared by ``gate_state`` and the agent work projection.
 ACTIVE_RUN_SQL = (
     "EXISTS (SELECT 1 FROM openclaw_update_runs WHERE agent_id = %(agent_id)s AND state IN ('pending', 'cutover'))"
@@ -136,6 +144,39 @@ class OpenClawUpdateNoticeDAO(BaseDAO[OpenClawUpdateNoticeRecord]):
             )
             return OpenClawUpdateNoticeRecord.from_row(row) if row is not None else None
 
+    async def updates_for_agents(
+        self, agent_ids: Sequence[UUID]
+    ) -> dict[UUID, tuple[OpenClawUpdateNoticeRecord | None, OpenClawUpdateRunRecord | None]]:
+        """Resolve the whole page in one snapshot, even when a cutover finishes mid-read.
+
+        An active run wins regardless of notice. Otherwise consider only history for
+        the selected outstanding notice. Keep agents without either in the result.
+        """
+        run_columns = ", ".join(f"r.{column} AS run_{column}" for column in _RUN_COLUMNS)
+        active = "r.state IN ('pending', 'cutover')"
+        async with self.session() as db:
+            rows = await db.fetchall(
+                "WITH selected AS ("
+                f"SELECT DISTINCT ON (a.id) a.id AS target_id, {self._select_list('n')} "
+                f"{_outstanding('a.id = ANY(%(agent_ids)s)')} "
+                "ORDER BY a.id, n.mandatory DESC, n.created_at DESC, n.id DESC) "
+                f"SELECT DISTINCT ON (p.id) p.id AS target_id, {self._select_list('n')}, {run_columns} "
+                "FROM unnest(%(agent_ids)s::uuid[]) AS p(id) "
+                "LEFT JOIN selected n ON n.target_id = p.id "
+                f"LEFT JOIN openclaw_update_runs r ON r.agent_id = p.id AND ({active} OR r.notice_id = n.id) "
+                f"ORDER BY p.id, ({active}) DESC, r.created_at DESC, r.id DESC",
+                {"agent_ids": list(agent_ids)},
+            )
+        return {
+            uuid_from_row(row["target_id"]): (
+                OpenClawUpdateNoticeRecord.from_row(row) if row["id"] is not None else None,
+                OpenClawUpdateRunRecord.from_row({key: row[f"run_{key}"] for key in _RUN_COLUMNS})
+                if row["run_id"] is not None
+                else None,
+            )
+            for row in rows
+        }
+
     async def gate_state(self, agent_id: UUID) -> tuple[bool, UUID | None]:
         """``(active run exists, newest outstanding mandatory notice id)`` for one agent."""
         async with self.session() as db:
@@ -180,7 +221,7 @@ class OpenClawUpdateRunDAO(BaseDAO[OpenClawUpdateRunRecord]):
 
     async def latest_for_notice(self, agent_id: UUID, notice_id: UUID) -> OpenClawUpdateRunRecord | None:
         return await self._one(
-            "WHERE agent_id = %(agent_id)s AND notice_id = %(notice_id)s ORDER BY created_at DESC LIMIT 1",
+            "WHERE agent_id = %(agent_id)s AND notice_id = %(notice_id)s ORDER BY created_at DESC, id DESC LIMIT 1",
             {"agent_id": agent_id, "notice_id": notice_id},
         )
 

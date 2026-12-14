@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import ClassVar, final
 from uuid import UUID
 
@@ -10,6 +11,9 @@ from app.records.organization_plan import OrganizationPlan
 
 # The constraint behind ``payment_reference UNIQUE`` in the baseline (PostgreSQL's default name for it).
 REFERENCE_UNIQUE_CONSTRAINT = "organization_admission_requests_payment_reference_key"
+
+# The ``(created_at, id)`` of the request a page resumes strictly below.
+AdmissionSeek = tuple[datetime, UUID]
 
 
 @final
@@ -110,13 +114,19 @@ class OrganizationAdmissionDAO(BaseDAO[OrganizationAdmissionRecord]):
             return self.record_factory(row) if row is not None else None
 
     async def list_by_status(
-        self, status: ApprovalStatus, *, limit: int, offset: int
+        self, status: ApprovalStatus, *, limit: int, offset: int = 0, after: AdmissionSeek | None = None
     ) -> list[OrganizationAdmissionRecord]:
+        """Newest first by ``(created_at, id)``; ``after`` seeks strictly below that position instead of skipping."""
+        params: dict[str, object] = {"status": status.value, "limit": limit, "offset": offset}
+        seek = ""
+        if after is not None:
+            seek = " AND (created_at,id) < (%(after_created_at)s,%(after_id)s)"
+            params |= {"after_created_at": after[0], "after_id": after[1]}
         async with self.session() as db:
             rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM {self.table} WHERE status=%(status)s "
+                f"SELECT {self._select_list()} FROM {self.table} WHERE status=%(status)s{seek} "
                 "ORDER BY created_at DESC,id DESC LIMIT %(limit)s OFFSET %(offset)s",
-                {"status": status.value, "limit": limit, "offset": offset},
+                params,
             )
             return [self.record_factory(row) for row in rows]
 

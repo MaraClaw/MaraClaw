@@ -69,6 +69,8 @@ from app.schemas.okr import (
     KeyResultOut,
     KeyResultUpdate,
     MemberDailyReportOut,
+    MemberDailyReportPageOut,
+    MemberDailyReportPageQuery,
     MemberDailyReportUpsert,
     ObjectiveCreate,
     ObjectiveOut,
@@ -82,6 +84,7 @@ from app.schemas.okr import (
     WorkReportOut,
 )
 from app.services.okr_cursor import encode_objective_cursor, parse_objective_cursor
+from app.services.okr_daily_page import read_daily_page
 from app.services.okr_owners import owner_names, resolve_owner
 from app.services.okr_periods import advance_period, compute_current_period, compute_period_for_date
 from app.services.okr_relationships import sync_okr_agent_relationships as _sync_okr_agent_relationships
@@ -813,6 +816,14 @@ async def list_member_daily_reports(
         )
         for item in items
     ]
+
+
+@router.get("/member-daily-reports/page", response_model=MemberDailyReportPageOut)
+async def list_member_daily_reports_page(
+    query: Annotated[MemberDailyReportPageQuery, Query()], user: UserRecord = Depends(get_current_user)
+) -> MemberDailyReportPageOut:
+    """Page the tracked roster for one day, with missing members, without loading every report."""
+    return await read_daily_page(_require_tenant_id(user), query)
 
 
 @router.post("/member-daily-reports", response_model=MemberDailyReportOut)

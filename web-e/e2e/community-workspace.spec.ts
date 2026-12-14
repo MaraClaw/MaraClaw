@@ -46,7 +46,7 @@ async function prepareOrganization(page: Page, tenant: {
           period_start: '2026-10-01', period_end: '2026-12-31', created_at: '2026-10-01T00:00:00Z',
         },
       ], next_cursor: null } })
-      case '/api/okr/member-daily-reports':
+      case '/api/okr/member-daily-reports/page': return route.fulfill({ json: { items: [], next_cursor: null } })
       case '/api/okr/company-reports': return route.fulfill({ json: [] })
       case '/api/departments/options': return route.fulfill({ json: { departments: [] } })
       case '/api/org/users/page': return route.fulfill({ json: { items: [], next_cursor: null } })
@@ -169,3 +169,175 @@ for (const destination of destinations.slice(0, 2)) {
     expect(workspaceRequests(calls)).toEqual([])
   })
 }
+
+const today = new Date().toISOString().slice(0, 10)
+const dailyCursor = 'daily/+?='
+
+function dailyRow(name: string, status = 'missing', content = '', kind: 'user' | 'agent' = 'user') {
+  const filed = status !== 'missing'
+  return {
+    id: `${kind}:${name}:${today}`, member_type: kind, member_id: name, display_name: name, avatar_url: null,
+    group_label: kind === 'agent' ? 'Digital Employees' : 'Members', report_date: today, content, status,
+    submitted_at: filed ? `${today}T08:00:00+00:00` : null, updated_at: filed ? `${today}T08:00:00+00:00` : null,
+  }
+}
+
+/** `hold` parks the first second-page read, answered with what the day held when it arrived, until `release` settles. */
+async function routeDailyReports(page: Page, failuresOnSecondPage = 0, hold?: { readonly requested: () => void; readonly release: Promise<void> }) {
+  const requests: (string | null)[] = []
+  const dates = new Set<string | null>()
+  let failures = failuresOnSecondPage
+  let held = hold
+  let posted = false
+  await page.route('**/api/okr/member-daily-reports**', async (route) => {
+    const request = route.request()
+    const url = new URL(request.url())
+    if (request.method() === 'POST') {
+      expect(url.pathname).toBe('/api/okr/member-daily-reports')
+      expect(request.postDataJSON()).toEqual({ report_date: today, content: 'Shipped the report page' })
+      posted = true
+      return route.fulfill({ json: dailyRow('Cy Young', 'submitted', 'Shipped the report page') })
+    }
+    expect(request.method()).toBe('GET')
+    expect(url.pathname).toBe('/api/okr/member-daily-reports/page')
+    expect(url.searchParams.get('limit')).toBe('50')
+    const cursor = url.searchParams.get('cursor')
+    requests.push(cursor)
+    dates.add(url.searchParams.get('report_date'))
+    if (cursor === null) {
+      return route.fulfill({ json: { items: [dailyRow('Ada Bot', 'missing', '', 'agent'), dailyRow('Bo Chen', 'submitted', 'Reviewed the plan')], next_cursor: dailyCursor } })
+    }
+    expect(cursor).toBe(dailyCursor)
+    if (failures-- > 0) return route.fulfill({ status: 503, json: { detail: 'unavailable' } })
+    const cy = posted ? dailyRow('Cy Young', 'submitted', 'Shipped the report page') : dailyRow('Cy Young')
+    const answer = { json: { items: [cy, dailyRow('Dee Park')], next_cursor: null } }
+    const gate = held
+    held = undefined
+    gate?.requested()
+    await gate?.release
+    return route.fulfill(answer)
+  })
+  return { requests, dates }
+}
+
+const firstDailyPage = [/^Ada Bot missing$/, /^Bo Chen submitted\s*Reviewed the plan$/]
+const secondDailyPage = [/^Cy Young missing$/, /^Dee Park missing$/]
+
+test('daily reports move past the first page and a submission refreshes only the page it was made from', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await prepareOrganization(page, company)
+  const daily = await routeDailyReports(page)
+  await page.goto('/app/okr')
+  const rows = page.getByRole('list', { name: 'Today’s reports' }).getByRole('listitem')
+  const pages = page.getByRole('navigation', { name: 'Report pages' })
+
+  await expect(rows).toHaveText(firstDailyPage)
+  await pages.getByRole('button', { name: 'Next' }).click()
+  await expect(rows).toHaveText(secondDailyPage)
+  await expect(pages.getByRole('status')).toHaveText('Page 2')
+  await expect(pages.getByText('End of reports')).toBeVisible()
+  await page.getByPlaceholder('What did you finish today?').fill('Shipped the report page')
+  await page.getByRole('button', { name: 'Submit my report' }).click()
+
+  await expect(rows).toHaveText([/^Cy Young submitted\s*Shipped the report page$/, /^Dee Park missing$/])
+  await expect(page.getByPlaceholder('What did you finish today?')).toHaveValue('')
+  expect(daily.requests).toEqual([null, dailyCursor, dailyCursor])
+  await page.screenshot({ path: testInfo.outputPath('okr-daily-reports-page-2.png'), fullPage: true })
+  await pages.getByRole('button', { name: 'Previous' }).click()
+  await expect(rows).toHaveText(firstDailyPage)
+  expect(daily.requests).toEqual([null, dailyCursor, dailyCursor, null])
+  expect([...daily.dates]).toEqual([today])
+})
+
+test('a failed daily page read is retried without replaying the earlier page', async ({ page }) => {
+  await prepareOrganization(page, company)
+  const daily = await routeDailyReports(page, 1)
+  await page.goto('/app/okr')
+  const rows = page.getByRole('list', { name: 'Today’s reports' }).getByRole('listitem')
+
+  await expect(rows).toHaveText(firstDailyPage)
+  await page.getByRole('navigation', { name: 'Report pages' }).getByRole('button', { name: 'Next' }).click()
+  await expect(page.getByRole('button', { name: 'Retry reports' })).toBeVisible()
+  await expect(rows).toHaveCount(0)
+  await page.getByRole('button', { name: 'Retry reports' }).click()
+
+  await expect(rows).toHaveText(secondDailyPage)
+  expect(daily.requests).toEqual([null, dailyCursor, dailyCursor])
+})
+
+test('a submission replaces a second page read still pending from before it', async ({ page }) => {
+  await prepareOrganization(page, company)
+  const requested = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const daily = await routeDailyReports(page, 0, { requested: requested.resolve, release: release.promise })
+  await page.goto('/app/okr')
+  const rows = page.getByRole('list', { name: 'Today’s reports' }).getByRole('listitem')
+  const pages = page.getByRole('navigation', { name: 'Report pages' })
+  const draft = page.getByPlaceholder('What did you finish today?')
+
+  await expect(rows).toHaveText(firstDailyPage)
+  await pages.getByRole('button', { name: 'Next' }).click()
+  await requested.promise
+  try {
+    await draft.fill('Shipped the report page')
+    await page.getByRole('button', { name: 'Submit my report' }).click()
+    await expect(draft).toHaveValue('')
+  } finally {
+    release.resolve()
+  }
+
+  await expect(rows).toHaveText([/^Cy Young submitted\s*Shipped the report page$/, /^Dee Park missing$/])
+  await expect(pages.getByRole('status')).toHaveText('Page 2')
+  expect(daily.requests).toEqual([null, dailyCursor, dailyCursor])
+})
+
+test('a submission finished after leaving the page still refreshes the day', async ({ page }) => {
+  await prepareOrganization(page, company)
+  const daily = await routeDailyReports(page)
+  const posting = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  await page.route('**/api/okr/member-daily-reports', async (route) => {
+    posting.resolve()
+    await release.promise
+    await route.fallback()
+  })
+  await page.goto('/app/okr')
+  const rows = page.getByRole('list', { name: 'Today’s reports' }).getByRole('listitem')
+  const workspace = page.getByRole('navigation', { name: 'Workspace', exact: true })
+
+  await expect(rows).toHaveText(firstDailyPage)
+  await page.getByPlaceholder('What did you finish today?').fill('Shipped the report page')
+  await page.getByRole('button', { name: 'Submit my report' }).click()
+  await posting.promise
+  try {
+    await workspace.getByRole('link', { name: 'Agents', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toBeVisible()
+  } finally {
+    release.resolve()
+  }
+
+  await workspace.getByRole('link', { name: 'OKR', exact: true }).click()
+  await expect(rows).toHaveText(firstDailyPage)
+  await expect.poll(() => daily.requests).toEqual([null, null])
+})
+
+test('changing the objectives period keeps the reports day and an unsent draft', async ({ page }) => {
+  await prepareOrganization(page, company)
+  await page.route('**/api/okr/periods', (route) => route.fulfill({ json: [
+    { start: '2026-07-01', end: '2026-09-30', label: 'Previous quarter', is_current: false },
+    { start: '2026-10-01', end: '2026-12-31', label: 'Current quarter', is_current: true },
+  ] }))
+  const daily = await routeDailyReports(page)
+  await page.goto('/app/okr')
+  const rows = page.getByRole('list', { name: 'Today’s reports' }).getByRole('listitem')
+  const draft = page.getByPlaceholder('What did you finish today?')
+
+  await expect(rows).toHaveText(firstDailyPage)
+  await draft.fill('Half-written report')
+  await page.getByLabel('Period').selectOption('2026-07-01')
+
+  await expect(page.getByLabel('Period')).toHaveValue('2026-07-01')
+  await expect(draft).toHaveValue('Half-written report')
+  await expect(rows).toHaveText(firstDailyPage)
+  expect(daily.requests).toEqual([null])
+})

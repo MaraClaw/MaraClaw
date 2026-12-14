@@ -75,11 +75,14 @@ async def quote_admission(data: OrganizationAdmissionQuoteRequest) -> Organizati
 async def review_admissions(
     status: ApprovalStatus = ApprovalStatus.PENDING,
     limit: int = Query(50, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int | None = Query(None, ge=0),
+    cursor: str | None = None,
     user: UserRecord = Depends(get_current_user),
 ) -> OrganizationAdmissionPage:
-    records, has_more = await list_requests(user.id, status, limit=limit, offset=offset)
-    return OrganizationAdmissionPage(items=[_item(record) for record in records], has_more=has_more)
+    page = await list_requests(user.id, status, limit=limit, offset=offset, cursor=cursor)
+    return OrganizationAdmissionPage(
+        items=[_item(view) for view in page.items], has_more=page.has_more, next_cursor=page.next_cursor
+    )
 
 
 @router.post("/admin/organization-admissions/{request_id}/decision", response_model=OrganizationAdmissionItem)

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { QueryClient, QueryObserver } from '@tanstack/react-query'
+
 import { configPathLabel, configurationDraft, configurationInput, configurationSchema } from '../src/pages/tools-config.ts'
-import { createInput, jsonObjectText, metadataInput, toolCreateSchema, toolMcpMetadataSchema, toolMetadataSchema, toolsQueryKey, toolsTenantId } from '../src/pages/tools-forms.ts'
+import { createInput, jsonObjectText, metadataInput, refreshToolsCatalog, toolCreateSchema, toolMcpMetadataSchema, toolMetadataSchema, toolsPageKey, toolsTenantId } from '../src/pages/tools-forms.ts'
 import type { UserOut } from '../src/lib/types/auth.ts'
 
 const orgAdmin: UserOut = {
@@ -52,15 +54,40 @@ test('platform current scope does not silently select its own company', () => {
   assert.equal(tenant, undefined)
 })
 
-test('catalog query keys separate every company and current scope', () => {
+test('catalog page keys separate every company, the current scope and every page position', () => {
   // Given
   const scopes = ['one', 'two', undefined]
+  const cursors = [null, 'c2']
   // When
-  const keys = scopes.map(toolsQueryKey)
+  const keys = scopes.flatMap((scope) => cursors.map((cursor) => toolsPageKey(scope, cursor)))
   // Then
-  assert.equal(new Set(keys.map((key) => JSON.stringify(key))).size, 3)
+  assert.equal(new Set(keys.map((key) => JSON.stringify(key))).size, 6)
+  assert.ok(keys.every((key) => key[0] === 'admin-tools'), 'every mutation invalidates the whole family from one prefix')
 })
 
+test('a write is answered by a new read of a page whose first load began before it', async (t) => {
+  // Given: the first read of a page answered before the write and is still held
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: 30_000 } } })
+  t.after(() => client.clear())
+  let catalog = 'before the write'
+  let reads = 0
+  const held = Promise.withResolvers<void>()
+  const key = toolsPageKey('company-a', 'c2')
+  const observer = new QueryObserver(client, { queryKey: key, queryFn: async () => {
+    const answer = catalog
+    if (reads++ === 0) await held.promise
+    return answer
+  } })
+  t.after(observer.subscribe(() => undefined))
+  // When: the write lands, the catalog is refreshed and the held read finally answers
+  catalog = 'after the write'
+  const refreshed = refreshToolsCatalog(client)
+  held.resolve()
+  await refreshed
+  // Then: the page shows what the write left, from a second read
+  assert.equal(client.getQueryData(key), 'after the write')
+  assert.equal(reads, 2)
+})
 test('metadata payload omits config and immutable fields even when supplied to the form', () => {
   // Given
   const values = toolMcpMetadataSchema.parse({ ...editorValues, name: '', category: '', mcp_tool_name: null, config: { api_key: 'do-not-send' }, type: 'mcp' })

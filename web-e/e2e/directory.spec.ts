@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 
 import { dana, peoplePageRoute, prepareDirectory } from './directory-fixture'
 import { registerPeoplePaginationTests } from './directory-pagination-cases'
-import { directoryPath, orgDepartment } from './org-departments-fixture'
+import { directoryPath, orgDepartment, rosterRequest } from './org-departments-fixture'
 
 registerPeoplePaginationTests()
 
@@ -184,7 +184,7 @@ for (const width of [390, 1440]) {
         await expect(page.getByRole('button', { name: 'Edit name for Product engineering', exact: true })).toBeFocused()
         await expect(page.getByRole('region', { name: 'Product engineering members', exact: true }).getByRole('listitem')).toHaveCount(4)
         expect(state.patches).toEqual([{ name: 'Product engineering' }])
-        expect(state.rosterRequests).toEqual([`/api/departments/${orgDepartment.id}/members`])
+        expect(state.rosterRequests).toEqual([rosterRequest(orgDepartment)])
         await page.screenshot({ path: testInfo.outputPath('local-renamed.png'), fullPage: true })
         await page.getByRole('button', { name: 'People', exact: true }).click()
         await expect(page.getByRole('searchbox', { name: 'Search directory' })).toHaveValue('engineer')

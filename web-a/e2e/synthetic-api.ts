@@ -218,7 +218,7 @@ export async function installSyntheticApi(context: BrowserContext, baseURL: stri
     } else if (method === 'GET' && path === '/api/admin/organization-billing/invoices' && state.actor === 'genesis_platform_admin') {
       body = { items: [] }
     } else if (method === 'GET' && path === '/api/admin/organization-admissions' && state.actor === 'genesis_platform_admin') {
-      body = { items: state.admission.status === url.searchParams.get('status') ? [state.admission] : [], has_more: false }
+      body = { items: state.admission.status === url.searchParams.get('status') ? [state.admission] : [], has_more: false, next_cursor: null }
     } else if (method === 'POST' && path === `/api/admin/organization-admissions/${state.admission.id}/decision` && state.actor === 'genesis_platform_admin') {
       const decision = organizationAdmissionDecisionSchema.parse(request.postDataJSON())
       state.admission = { ...state.admission, status: decision.decision === 'approve' ? 'approved' : 'rejected',

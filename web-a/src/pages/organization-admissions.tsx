@@ -20,7 +20,7 @@ import { formatFileSize, formatVnd } from '@/lib/capacity-format'
 import { ApiError } from '@/lib/http'
 import { formatPhone } from '@/lib/phone'
 import {
-  ORGANIZATION_ADMISSIONS_PAGE_SIZE, ORGANIZATION_ADMISSION_NOTE_LIMIT,
+  ORGANIZATION_ADMISSION_NOTE_LIMIT,
   fetchOrganizationAdmissionEvidence, organizationAdmissionNoteSchema, organizationAdmissionStatusSchema,
   type OrganizationAdmission, type OrganizationAdmissionDecision, type OrganizationAdmissionStatus,
 } from '@/lib/organization-admissions-api'
@@ -28,6 +28,7 @@ import {
 const statusLabels = { pending: 'Pending', approved: 'Approved', rejected: 'Rejected' } as const
 const billingLabels = { monthly: 'Monthly', annual: 'Annual' } as const
 const actionClass = 'h-auto min-h-11 whitespace-normal'
+const pagerClass = `${actionClass} disabled:opacity-70`
 const noteDraftSchema = z.object({ note: organizationAdmissionNoteSchema })
 const credentialEmailLabels = {
   pending: 'Initial credentials email is queued for delivery.',
@@ -122,8 +123,8 @@ function OrganizationAdmissionReview({ request, ready, onBack }: {
           {detail.credential_email_status === 'failed' ? <>
             {detail.credential_email_error !== null ? <p className="text-sm">{t('Delivery error:')} {detail.credential_email_error}</p> : null}
             <p id={`${noteId}-retry-hint`} className="text-sm text-muted-foreground">{t('Retry queues the same credentials. It does not create another organization or change the password. If the administrator has already changed the password, the original credentials will not be resent.')}</p>
-            <Button type="button" variant="outline" className={actionClass} disabled={busy} aria-describedby={`${noteId}-retry-hint`} onClick={() => {
-              if (busy || retryingEmail.current) return
+            <Button type="button" variant="outline" className={actionClass} disabled={!ready || busy} aria-describedby={`${noteId}-retry-hint`} onClick={() => {
+              if (!ready || busy || retryingEmail.current) return
               retryingEmail.current = true
               emailRetry.mutate(undefined, { onSettled: () => { retryingEmail.current = false } })
             }}>{t('Retry credentials email')}</Button>
@@ -164,29 +165,30 @@ export function OrganizationAdmissionsPanel() {
   const queueHeading = useRef<HTMLHeadingElement>(null)
   const client = useQueryClient()
   const [status, setStatus] = useState<OrganizationAdmissionStatus>('pending')
-  const [offset, setOffset] = useState(0)
+  const [cursors, setCursors] = useState<readonly string[]>([])
   const [selected, setSelected] = useState<OrganizationAdmission | null>(null)
-  const reviews = useOrganizationAdmissions(status, offset)
+  const reviews = useOrganizationAdmissions(status, cursors.at(-1) ?? null)
   const items = reviews.data?.items ?? []
+  const nextCursor = reviews.data?.next_cursor ?? null
 
   return <div className="admission-content mx-auto flex w-full max-w-3xl flex-col gap-6 [overflow-wrap:anywhere]">
     <h2 ref={queueHeading} tabIndex={-1} className="font-display text-lg font-semibold outline-none">{t('Organization admissions')}</h2>
     {selected && reviews.isFetching ? <p role="status" className="text-sm">{t('Refreshing request status...')}</p> : null}
     {reviews.isError ? <div className="flex flex-col items-start gap-3"><ErrorToast error={reviews.error} message={reviews.error instanceof ApiError ? reviews.error.message : t('Unable to load organization requests.')} /><Button variant="outline" disabled={reviews.isFetching} onClick={() => { void reviews.refetch() }}>{t('Retry')}</Button></div> : null}
-    {selected ? <OrganizationAdmissionReview key={selected.id} request={items.find((item) => item.id === selected.id) ?? selected} ready={reviews.isSuccess && !reviews.isFetching && items.some((item) => item.id === selected.id)} onBack={() => {
+    {selected ? <OrganizationAdmissionReview key={selected.id} request={items.find((item) => item.id === selected.id) ?? selected} ready={reviews.isSuccess && reviews.fetchStatus === 'idle' && items.some((item) => item.id === selected.id)} onBack={() => {
       setSelected(null)
       queueMicrotask(() => queueHeading.current?.focus())
     }} /> : <>
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div className="flex flex-col gap-2"><Label htmlFor={filterId}>{t('Request status')}</Label>
-          <Select id={filterId} fit value={status} onChange={(event) => { setStatus(organizationAdmissionStatusSchema.parse(event.currentTarget.value)); setOffset(0) }}>
+          <Select id={filterId} fit value={status} onChange={(event) => { setStatus(organizationAdmissionStatusSchema.parse(event.currentTarget.value)); setCursors([]) }}>
             {organizationAdmissionStatusSchema.options.map((value) => <option key={value} value={value}>{t(statusLabels[value])}</option>)}
           </Select>
         </div>
-        <RefreshButton label={t('Refresh requests')} disabled={reviews.isFetching} onClick={() => { setOffset(0); void client.invalidateQueries({ queryKey: organizationAdmissionKeys.all }) }} />
+        <RefreshButton label={t('Refresh requests')} disabled={reviews.isFetching} onClick={() => { setCursors([]); void client.invalidateQueries({ queryKey: organizationAdmissionKeys.all }) }} />
       </div>
       {reviews.isPending ? <p role="status" className="text-sm">{t('Loading organization requests...')}</p> : null}
-      {reviews.isSuccess && items.length === 0 ? <p role="status" className="text-sm">{t('No {status} requests', { status: t(statusLabels[status]).toLowerCase() })}. {t(offset > 0 ? 'Return to the previous page.' : 'New requests will appear here after submission.')}</p> : null}
+      {reviews.isSuccess && items.length === 0 ? <p role="status" className="text-sm">{t('No {status} requests', { status: t(statusLabels[status]).toLowerCase() })}. {t(cursors.length > 0 ? 'Return to the previous page.' : 'New requests will appear here after submission.')}</p> : null}
       {reviews.isSuccess && items.length > 0 ? <ul aria-label={t('Organization admission requests')} className="flex flex-col gap-4">
         {items.map((request) => <li key={request.id}><Card><CardContent className="flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-3"><h2 className="font-display text-lg font-semibold">{request.organization_name ?? t('Organization name not provided')}</h2><Badge variant="secondary">{t(statusLabels[request.status])}</Badge></div>
@@ -198,9 +200,10 @@ export function OrganizationAdmissionsPanel() {
         </CardContent></Card></li>)}
       </ul> : null}
       <nav aria-label={t('Organization admission pages')} className="flex flex-wrap items-center justify-between gap-3">
-        <Button variant="outline" className={actionClass} disabled={offset === 0 || reviews.isFetching} onClick={() => setOffset((value) => Math.max(0, value - ORGANIZATION_ADMISSIONS_PAGE_SIZE))}>{t('Previous')}</Button>
-        <p role="status" className="text-xs tabular-nums">{t('Page {page}', { page: number(offset / ORGANIZATION_ADMISSIONS_PAGE_SIZE + 1) })}</p>
-        <Button variant="outline" className={actionClass} disabled={!reviews.data?.has_more || !reviews.isSuccess || reviews.isFetching} onClick={() => setOffset((value) => value + ORGANIZATION_ADMISSIONS_PAGE_SIZE)}>{t('Next')}</Button>
+        <Button variant="outline" className={pagerClass} disabled={cursors.length === 0 || reviews.isFetching} onClick={() => setCursors(cursors.slice(0, -1))}>{t('Previous')}</Button>
+        <Button variant="outline" className={pagerClass} disabled={cursors.length === 0 || reviews.isFetching} onClick={() => setCursors([])}>{t('Newest requests')}</Button>
+        <p role="status" className="text-xs tabular-nums">{t('Page {page}', { page: number(cursors.length + 1) })}</p>
+        <Button variant="outline" className={pagerClass} disabled={nextCursor === null || !reviews.isSuccess || reviews.isFetching} onClick={() => { if (nextCursor !== null) setCursors([...cursors, nextCursor]) }}>{t('Next')}</Button>
       </nav>
     </>}
   </div>

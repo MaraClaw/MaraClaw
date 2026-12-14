@@ -1,7 +1,7 @@
 import { apiRequest } from './http.ts'
 import { z } from 'zod'
 import {
-  ToolAcknowledgementSchema, ToolCatalogResponseSchema, ToolCreatedResponseSchema,
+  ToolAcknowledgementSchema, ToolCatalogPageOutSchema, ToolCatalogResponseSchema, ToolCreatedResponseSchema,
   ToolCreateSchema, ToolUpdateSchema,
 } from './engine-contracts.generated.ts'
 
@@ -9,10 +9,16 @@ export type JsonValue = null | boolean | number | string | readonly JsonValue[] 
 
 export type JsonObject = { readonly [key: string]: JsonValue }
 
+export const TOOLS_PAGE_SIZE = 50
+
 const catalogSchema = ToolCatalogResponseSchema.strip().readonly()
+const pageSchema = ToolCatalogPageOutSchema.strip().extend({ items: z.array(catalogSchema).readonly() }).superRefine((page, ctx) => {
+  if (page.next_cursor !== null && page.items.length === 0) ctx.addIssue({ code: 'custom', path: ['next_cursor'], message: 'A continuation needs at least one tool before it.' })
+}).readonly()
 const createSchema = ToolCreateSchema.strip()
 const updateSchema = ToolUpdateSchema.strip()
 export type ToolCatalog = z.infer<typeof catalogSchema>
+export type ToolCatalogPage = z.infer<typeof pageSchema>
 export type ToolCreateInput = Readonly<Omit<z.infer<typeof createSchema>, 'parameters_schema'> & {
   readonly parameters_schema?: JsonObject
 }>
@@ -21,9 +27,12 @@ export type ToolUpdateInput = Readonly<Omit<z.infer<typeof updateSchema>, 'param
   readonly config?: JsonObject | null
 }>
 
-export async function listTools(tenantId?: string, signal?: AbortSignal): Promise<readonly ToolCatalog[]> {
-  const query = tenantId ? `?tenant_id=${encodeURIComponent(tenantId)}` : ''
-  return apiRequest(`/api/tools${query}`, { schema: z.array(catalogSchema).readonly(), signal })
+/** One window of the catalog: `cursor` is the previous page's `next_cursor`, sent unchanged; null reads the first page. */
+export async function listToolsPage(tenantId: string | undefined, cursor: string | null, signal?: AbortSignal): Promise<ToolCatalogPage> {
+  const query = new URLSearchParams({ limit: String(TOOLS_PAGE_SIZE) })
+  if (tenantId) query.set('tenant_id', tenantId)
+  if (cursor !== null) query.set('cursor', cursor)
+  return apiRequest(`/api/tools/page?${query}`, { schema: pageSchema, signal })
 }
 
 export async function createTool(input: ToolCreateInput): Promise<{ readonly id: string; readonly name: string }> {

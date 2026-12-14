@@ -231,6 +231,24 @@ async def test_concurrent_duplicate_requests_create_one_notice_and_one_fanout(db
     assert await one(db, "SELECT count(*) FROM openclaw_update_notices") == 1
 
 
+async def test_settings_and_notice_choose_the_same_run_when_history_timestamps_tie(db: DbConnection):
+    company = await tenant(db)
+    agent_id = await agent(db, company, await member(db, company))
+    notice, _ = await publish(True)
+    await db.execute(
+        "INSERT INTO openclaw_update_runs (id, agent_id, notice_id, state, failure_code, created_at, updated_at) "
+        "SELECT id, %(agent)s, %(notice)s, 'failed', 'retry', now(), now() "
+        "FROM unnest(%(ids)s::uuid[]) ids(id)",
+        {"agent": agent_id, "notice": notice.id, "ids": [UUID(int=1), UUID(int=2)]},
+    )
+    single = await runs.latest_for_notice(agent_id, notice.id)
+    batch = await notices.updates_for_agents([agent_id])
+    _, latest = batch[agent_id]
+    assert single is not None
+    assert latest is not None
+    assert single.id == latest.id == UUID(int=2)
+
+
 async def test_optional_notice_never_blocks_but_is_offered(db: DbConnection):
     t = await tenant(db)
     agent_id = await agent(db, t, await member(db, t))

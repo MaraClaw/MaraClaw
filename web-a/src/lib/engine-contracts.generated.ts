@@ -603,6 +603,9 @@ export type DepartmentMemberOut = z.infer<typeof DepartmentMemberOutSchema>;
 export const DepartmentMembersOutSchema = z.looseObject({ ["members"]: z.array(DepartmentMemberOutSchema) });
 export type DepartmentMembersOut = z.infer<typeof DepartmentMembersOutSchema>;
 
+export const DepartmentMembersPageOutSchema = z.looseObject({ ["items"]: z.array(DepartmentMemberOutSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1), z.null()]) });
+export type DepartmentMembersPageOut = z.infer<typeof DepartmentMembersPageOutSchema>;
+
 export const DepartmentMergeConfirmationSchema = z.string().regex(new RegExp("^v1:[0-9a-f]{64}$", "u"));
 export type DepartmentMergeConfirmation = z.infer<typeof DepartmentMergeConfirmationSchema>;
 
@@ -795,6 +798,9 @@ export type MemberAuthUser = z.infer<typeof MemberAuthUserSchema>;
 
 export const MemberDailyReportOutSchema = z.looseObject({ ["avatar_url"]: z.union([z.string(), z.null()]).optional(), ["content"]: z.string(), ["display_name"]: z.string(), ["group_label"]: z.string(), ["id"]: z.string(), ["member_id"]: z.string(), ["member_type"]: z.string(), ["report_date"]: z.string(), ["status"]: z.string(), ["submitted_at"]: z.union([z.string(), z.null()]).optional(), ["updated_at"]: z.union([z.string(), z.null()]).optional() });
 export type MemberDailyReportOut = z.infer<typeof MemberDailyReportOutSchema>;
+
+export const MemberDailyReportPageOutSchema = z.looseObject({ ["items"]: z.array(MemberDailyReportOutSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1), z.null()]) });
+export type MemberDailyReportPageOut = z.infer<typeof MemberDailyReportPageOutSchema>;
 
 export const MemberDailyReportUpsertSchema = z.looseObject({ ["content"]: z.string(), ["member_id"]: z.union([z.string(), z.null()]).optional(), ["member_type"]: z.union([z.string(), z.null()]).optional(), ["report_date"]: z.string(), ["source"]: z.string().optional() });
 export type MemberDailyReportUpsert = z.infer<typeof MemberDailyReportUpsertSchema>;
@@ -1009,7 +1015,7 @@ export type OrganizationPlan = z.infer<typeof OrganizationPlanSchema>;
 export const OrganizationAdmissionItemSchema = z.looseObject({ ["amount_usd"]: z.number().refine(Number.isInteger), ["amount_vnd"]: z.number().refine(Number.isInteger), ["billing"]: OrganizationBillingCycleSchema, ["created_at"]: z.iso.datetime({ offset: true, local: true }), ["credential_email_error"]: z.union([z.string(), z.null()]), ["credential_email_status"]: z.union([CredentialEmailStatusSchema, z.null()]), ["email"]: z.string(), ["evidence"]: OrganizationAdmissionEvidenceOutSchema, ["id"]: z.guid(), ["organization_name"]: z.union([z.string(), z.null()]), ["payment_reference"]: z.string(), ["phone"]: z.string(), ["plan"]: OrganizationPlanSchema, ["recipient"]: CapacityRecipientOutSchema, ["review_note"]: z.union([z.string(), z.null()]), ["reviewed_at"]: z.union([z.iso.datetime({ offset: true, local: true }), z.null()]), ["reviewed_by"]: z.union([z.guid(), z.null()]), ["status"]: ApprovalStatusSchema, ["tier"]: OrganizationPlanIdSchema, ["usd_vnd_rate"]: z.number().refine(Number.isInteger) });
 export type OrganizationAdmissionItem = z.infer<typeof OrganizationAdmissionItemSchema>;
 
-export const OrganizationAdmissionPageSchema = z.looseObject({ ["has_more"]: z.boolean(), ["items"]: z.array(OrganizationAdmissionItemSchema) });
+export const OrganizationAdmissionPageSchema = z.looseObject({ ["has_more"]: z.boolean(), ["items"]: z.array(OrganizationAdmissionItemSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1), z.null()]) });
 export type OrganizationAdmissionPage = z.infer<typeof OrganizationAdmissionPageSchema>;
 
 export const RenewalTermsVersionSchema = z.intersection(z.literal("base-renewal-v1"), z.string());
@@ -1306,6 +1312,9 @@ export type ToolCapabilities = z.infer<typeof ToolCapabilitiesSchema>;
 
 export const ToolCatalogResponseSchema = z.looseObject({ ["capabilities"]: ToolCapabilitiesSchema, ["category"]: z.string(), ["config"]: JsonOutputObjectSchema, ["config_schema"]: JsonOutputObjectSchema, ["created_at"]: z.union([z.string(), z.null()]), ["description"]: z.string(), ["display_name"]: z.string(), ["enabled"]: z.boolean(), ["icon"]: z.string(), ["id"]: z.string(), ["is_default"]: z.boolean(), ["mcp_server_name"]: z.union([z.string(), z.null()]), ["mcp_server_url"]: z.union([z.string(), z.null()]), ["mcp_tool_name"]: z.union([z.string(), z.null()]), ["name"]: z.string(), ["parameters_schema"]: JsonOutputObjectSchema, ["source"]: z.string(), ["tenant_id"]: z.union([z.string(), z.null()]), ["type"]: z.string() });
 export type ToolCatalogResponse = z.infer<typeof ToolCatalogResponseSchema>;
+
+export const ToolCatalogPageOutSchema = z.looseObject({ ["items"]: z.array(ToolCatalogResponseSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1), z.null()]) });
+export type ToolCatalogPageOut = z.infer<typeof ToolCatalogPageOutSchema>;
 
 export const ToolCreateSchema = z.looseObject({ ["category"]: z.string().optional(), ["description"]: z.string().optional(), ["display_name"]: z.string(), ["icon"]: z.string().optional(), ["is_default"]: z.boolean().optional(), ["mcp_server_name"]: z.union([z.string(), z.null()]).optional(), ["mcp_server_url"]: z.union([z.string(), z.null()]).optional(), ["mcp_tool_name"]: z.union([z.string(), z.null()]).optional(), ["name"]: z.string(), ["parameters_schema"]: JsonInputObjectSchema.optional(), ["tenant_id"]: z.union([z.string(), z.null()]).optional(), ["type"]: z.string().optional() });
 export type ToolCreate = z.infer<typeof ToolCreateSchema>;

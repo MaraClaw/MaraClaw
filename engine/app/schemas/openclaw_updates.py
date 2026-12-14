@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -52,6 +52,14 @@ class NoticeAgentOut(BaseModel):
 class NoticeDetailOut(BaseModel):
     notice: OpenClawNoticeOut
     agents: list[NoticeAgentOut]
+
+
+class NoticeDetailPageOut(BaseModel):
+    """One bounded step through the caller's agents; ``next_cursor`` is null on the last page."""
+
+    notice: OpenClawNoticeOut
+    agents: list[NoticeAgentOut]
+    next_cursor: Annotated[str, Field(min_length=1)] | None
 
 
 class RequestUpgradeIn(BaseModel):

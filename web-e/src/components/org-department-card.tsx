@@ -8,7 +8,9 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { useMutation, useQuery, useWorkspaceSession } from '@/hooks/session-workspace'
 import { ApiError, userFacingRequestError } from '@/lib/http'
-import { listOrgDepartmentMembers, orgDepartmentNameSchema, renameOrgDepartment, type OrgDepartment } from '@/lib/org-departments-api'
+import { listOrgDepartmentMembersPage, orgDepartmentNameSchema, renameOrgDepartment, type OrgDepartment } from '@/lib/org-departments-api'
+
+const pagerButton = 'aria-disabled:pointer-events-none aria-disabled:opacity-70'
 
 export function OrgDepartmentCard({ department, canEdit }: {
   readonly department: OrgDepartment
@@ -26,11 +28,16 @@ export function OrgDepartmentCard({ department, canEdit }: {
   const [fieldError, setFieldError] = useState('')
   const [saveError, setSaveError] = useState('')
   const [expanded, setExpanded] = useState(false)
+  // Positions of the pages after the first; the last one is the page on screen, so each card keeps its own place.
+  const [positions, setPositions] = useState<readonly string[]>([])
+  const position = positions.at(-1) ?? null
+  const rosterKey = ['local-department-members', department.id, position] as const
   const roster = useQuery({
-    queryKey: ['local-department-members', department.id],
-    queryFn: ({ signal }) => listOrgDepartmentMembers(department.id, signal),
+    queryKey: rosterKey,
+    queryFn: ({ signal }) => listOrgDepartmentMembersPage(department.id, position, signal),
     enabled: expanded,
   })
+  const nextPosition = roster.status === 'success' ? roster.data.next_cursor : null
 
   const rosterContent = (() => {
     switch (roster.status) {
@@ -42,10 +49,10 @@ export function OrgDepartmentCard({ department, canEdit }: {
           <Button type="button" variant="outline" disabled={roster.isFetching} onClick={scope.effect(() => { void roster.refetch() })}>{translate("Retry")}</Button>
         </div>
       case 'success':
-        return roster.data.length === 0
+        return roster.data.items.length === 0
           ? <p role="status" className="text-base leading-normal text-muted-foreground sm:text-sm">{translate("No members in this department yet.")}</p>
           : <ul className="space-y-2 text-lg leading-normal sm:text-sm" aria-label={translate('{department} member names', { department: department.name })}>
-            {roster.data.map((member) => <li key={member.membership_id} className="wrap-anywhere">{member.display_name?.trim() || translate("Name unavailable")}</li>)}
+            {roster.data.items.map((member) => <li key={member.membership_id} className="wrap-anywhere">{member.display_name?.trim() || translate("Name unavailable")}</li>)}
           </ul>
       default:
         return roster satisfies never
@@ -175,10 +182,37 @@ export function OrgDepartmentCard({ department, canEdit }: {
           aria-label={expanded ? translate('Hide members for {department}', { department: department.name }) : translate('Show members for {department}', { department: department.name })}
           aria-expanded={expanded}
           aria-controls={rosterId}
-          onClick={scope.effect(() => { setExpanded((current) => !current) })}
+          onClick={scope.effect(() => {
+            // Disabling the query leaves a read in flight, and its retry, running: only cancelling ends it. The positions stay.
+            if (expanded) void scope.client.cancelQueries({ queryKey: rosterKey, exact: true })
+            setExpanded((current) => !current)
+          })}
         >{expanded ? translate("Hide members") : translate("Show members")}</Button>
         <section id={rosterId} aria-label={translate('{department} members', { department: department.name })} hidden={!expanded}>
-          {expanded ? rosterContent : null}
+          {expanded ? (
+            <div className="space-y-3">
+              {rosterContent}
+              {positions.length > 0 || nextPosition !== null ? (
+                <div className="flex flex-wrap items-center gap-3">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className={pagerButton}
+                    aria-disabled={positions.length === 0}
+                    onClick={scope.effect(() => { if (positions.length > 0) setPositions(positions.slice(0, -1)) })}
+                  >{translate("Previous page")}</Button>
+                  <span className="text-base text-muted-foreground sm:text-sm">{translate("Page")} {positions.length + 1}</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className={pagerButton}
+                    aria-disabled={nextPosition === null}
+                    onClick={scope.effect(() => { if (nextPosition !== null) setPositions([...positions, nextPosition]) })}
+                  >{translate("Next page")}</Button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </section>
       </CardContent>
     </Card>

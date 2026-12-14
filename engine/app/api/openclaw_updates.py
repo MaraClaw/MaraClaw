@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
 from app.core.permissions import check_agent_access
 from app.core.security import get_current_user, require_role
@@ -12,6 +12,7 @@ from app.records.user import UserRecord
 from app.schemas.openclaw_updates import (
     AgentUpdateOut,
     NoticeDetailOut,
+    NoticeDetailPageOut,
     OpenClawRunOut,
     PublishNoticeIn,
     PublishNoticeOut,
@@ -41,6 +42,17 @@ async def get_openclaw_update(
 ) -> NoticeDetailOut:
     """The notice plus every agent the caller can access, with its own update state."""
     return await updates.notice_detail(current_user, notice_id)
+
+
+@router.get("/openclaw-updates/{notice_id}/page")
+async def get_openclaw_update_page(
+    notice_id: uuid.UUID,
+    cursor: str | None = Query(default=None, max_length=1024),
+    limit: int = Query(default=50, ge=1, le=100),
+    current_user: UserRecord = Depends(get_current_user),
+) -> NoticeDetailPageOut:
+    """The notice plus one bounded page of the agents the caller can access; omit ``cursor`` for the first page."""
+    return await updates.notice_detail_page(current_user, notice_id, limit=limit, cursor=cursor)
 
 
 @router.get("/agents/{agent_id}/openclaw-update")

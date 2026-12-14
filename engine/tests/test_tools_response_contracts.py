@@ -30,6 +30,7 @@ def _variant_refs(schema: JsonObject, schemas: JsonObject) -> set[str]:
     ("path", "method", "container", "contract"),
     [
         ("", "get", "items", "ToolCatalogResponse"),
+        ("/page", "get", None, "ToolCatalogPageOut"),
         ("", "post", None, "ToolCreatedResponse"),
         ("/bulk", "put", None, "ToolAcknowledgement"),
         ("/mcp-server", "put", None, "MCPServerUpdatedResponse"),
@@ -125,3 +126,31 @@ def test_category_delete_schema_has_no_response_body(tool_app: FastAPI) -> None:
     success = json_object_from(json_object_from(operation["responses"])["204"])
     # Then no JSON body (including JSON null) is advertised.
     assert "content" not in success
+
+
+def test_tool_page_schema_requires_items_and_a_nonempty_continuation(tool_app: FastAPI) -> None:
+    # Given the catalog page route and its response contract.
+    document = json_object_from(tool_app.openapi())
+    schemas = json_object_from(json_object_from(document["components"])["schemas"])
+    page = json_object_from(schemas["ToolCatalogPageOut"])
+    properties = json_object_from(page["properties"])
+    operation = json_object_from(json_object_from(json_object_from(document["paths"])["/api/tools/page"])["get"])
+    declared = operation["parameters"]
+    assert isinstance(declared, list)
+    parameters = {
+        json_as_str_or(json_object_from(parameter)["name"]): json_object_from(json_object_from(parameter)["schema"])
+        for parameter in declared
+    }
+    # Then both keys are required, the items are the legacy catalog rows, and a present cursor is never empty.
+    assert page["required"] == ["items", "next_cursor"]
+    assert json_object_from(json_object_from(properties["items"])["items"])["$ref"] == (
+        "#/components/schemas/ToolCatalogResponse"
+    )
+    assert json_object_from(properties["next_cursor"])["anyOf"] == [
+        {"type": "string", "minLength": 1},
+        {"type": "null"},
+    ]
+    # And the page size is bounded on the wire.
+    limit = parameters["limit"]
+    assert (limit["default"], limit["minimum"], limit["maximum"]) == (50, 1, 100)
+    assert "cursor" in parameters

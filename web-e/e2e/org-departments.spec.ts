@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test'
 
 import { directoryPath, orgDepartment, prepareOrgDepartments, siblingDepartment } from './org-departments-fixture'
 import { registerOrgDepartmentRosterTests } from './org-department-rosters-cases'
+import { registerOrgDepartmentRosterPagingTests } from './org-department-roster-paging-cases'
 import { originalCompany } from './session-fencing-fixture'
 
 for (const role of ['member', 'agent_admin']) {
@@ -39,6 +40,7 @@ test('org admin saves a trimmed name with Enter and sees the refreshed card', as
 })
 
 registerOrgDepartmentRosterTests()
+registerOrgDepartmentRosterPagingTests()
 
 test('successful rename restores focus while the list refresh is still pending', async ({ page }) => {
   // Given

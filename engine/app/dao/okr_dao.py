@@ -8,7 +8,14 @@ from datetime import date, datetime, timedelta
 from typing import ClassVar, final
 from uuid import UUID
 
-from app.core.json_types import date_from_row, date_from_row_opt, datetime_from_row, uuid_from_row
+from app.core.json_types import (
+    date_from_row,
+    date_from_row_opt,
+    datetime_from_row,
+    str_from_row,
+    str_from_row_opt,
+    uuid_from_row,
+)
 from app.dao.base import BaseDAO
 from app.records.okr import (
     CompanyReportRecord,
@@ -114,6 +121,35 @@ class ObjectivePagePosition:
     owner_type: str
     created_at: datetime
     id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class DailyRosterScope:
+    """The tracked roster of one company's OKR agent, read for one report day."""
+
+    tenant_id: UUID
+    okr_agent_id: UUID
+    report_date: date
+
+
+@dataclass(frozen=True, slots=True)
+class DailyRosterPosition:
+    """Unique ascending position within the roster: group, lowered name, then typed identity."""
+
+    group_label: str
+    name_key: str
+    member_type: str
+    member_id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class DailyRosterRow:
+    """One tracked member; `report` is absent when nothing was filed for the day."""
+
+    position: DailyRosterPosition
+    display_name: str
+    avatar_url: str | None
+    report: MemberDailyReportRecord | None
 
 
 @final
@@ -334,6 +370,27 @@ class WorkReportDAO(BaseDAO[WorkReportRecord]):
             return [WorkReportRecord.from_row(row) for row in rows]
 
 
+def _roster_key(prefix: str = "") -> str:
+    """Byte order matches Python's code-point order; the identity makes every position unique."""
+    columns = ("group_label", "name_key", "member_type")
+    return ", ".join(f'{prefix}{column} COLLATE "C"' for column in columns) + f", {prefix}member_id"
+
+
+_TRACKED_ROSTER = (
+    "SELECT DISTINCT ON (member_type, member_id) member_type, member_id, display_name, avatar_url, group_label, name_key "
+    "FROM ("
+    "SELECT 'user'::text AS member_type, COALESCE(m.user_id, m.id) AS member_id, m.name AS display_name, "
+    "m.avatar_url AS avatar_url, COALESCE(NULLIF(m.title, ''), 'Members') AS group_label, lower(m.name) AS name_key "
+    "FROM agent_relationships r JOIN org_members m ON m.id = r.member_id "
+    "WHERE r.agent_id = %(okr_agent_id)s AND m.status = 'active' "
+    "UNION ALL "
+    "SELECT 'agent', a.id, a.name, a.avatar_url, 'Digital Employees', lower(a.name) "
+    "FROM agent_agent_relationships r JOIN agents a ON a.id = r.target_agent_id "
+    "WHERE r.agent_id = %(okr_agent_id)s AND a.is_system IS FALSE AND NOT (a.status = ANY(%(excluded_statuses)s))"
+    f') tracked ORDER BY member_type, member_id, {_roster_key()}, display_name COLLATE "C"'
+)
+
+
 @final
 class MemberDailyReportDAO(BaseDAO[MemberDailyReportRecord]):
     """DAO for member_daily_reports."""
@@ -341,6 +398,59 @@ class MemberDailyReportDAO(BaseDAO[MemberDailyReportRecord]):
     table: ClassVar[str] = "member_daily_reports"
     columns: ClassVar[tuple[str, ...]] = _MEMBER_DAILY_COLUMNS
     record_factory = staticmethod(MemberDailyReportRecord.from_row)
+
+    async def list_roster_page(
+        self, scope: DailyRosterScope, *, limit: int, after: DailyRosterPosition | None = None
+    ) -> Sequence[DailyRosterRow]:
+        """Fetch one window of the tracked roster, each member joined to the day's report, plus a lookahead row.
+
+        The roster rules mirror `okr_reporting.list_tracked_okr_members`; a member tracked through several
+        relationship rows is one roster entry.
+        """
+        params: dict[str, object] = {
+            "tenant_id": scope.tenant_id,
+            "okr_agent_id": scope.okr_agent_id,
+            "report_date": scope.report_date,
+            "excluded_statuses": ["stopped", "error"],
+            "limit": limit + 1,
+        }
+        keyset = ""
+        if after is not None:
+            keyset = f"WHERE ({_roster_key()}) > (%(after_group)s, %(after_name)s, %(after_type)s, %(after_id)s) "
+            params.update(
+                after_group=after.group_label,
+                after_name=after.name_key,
+                after_type=after.member_type,
+                after_id=after.member_id,
+            )
+        report_columns = ", ".join(f"d.{column} AS d_{column}" for column in _MEMBER_DAILY_COLUMNS)
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"WITH roster AS ({_TRACKED_ROSTER}) "
+                f"SELECT page.member_type, page.member_id, page.display_name, page.avatar_url, page.group_label, "
+                f"page.name_key, {report_columns} "
+                f"FROM (SELECT * FROM roster {keyset}ORDER BY {_roster_key()} LIMIT %(limit)s) page "
+                "LEFT JOIN member_daily_reports d ON d.tenant_id = %(tenant_id)s AND d.report_date = %(report_date)s "
+                "AND d.member_type = page.member_type AND d.member_id = page.member_id "
+                f"ORDER BY {_roster_key('page.')}",
+                params,
+            )
+            return [
+                DailyRosterRow(
+                    position=DailyRosterPosition(
+                        group_label=str_from_row(row["group_label"]),
+                        name_key=str_from_row(row["name_key"]),
+                        member_type=str_from_row(row["member_type"]),
+                        member_id=uuid_from_row(row["member_id"]),
+                    ),
+                    display_name=str_from_row(row["display_name"]),
+                    avatar_url=str_from_row_opt(row["avatar_url"]),
+                    report=MemberDailyReportRecord.from_row({c: row[f"d_{c}"] for c in _MEMBER_DAILY_COLUMNS})
+                    if row["d_id"] is not None
+                    else None,
+                )
+                for row in rows
+            ]
 
     async def get_for_member_date(
         self,

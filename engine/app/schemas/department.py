@@ -92,6 +92,14 @@ class DepartmentMembersOut(BaseModel):
     members: list[DepartmentMemberOut]
 
 
+class DepartmentMembersPageOut(BaseModel):
+    """One roster page; ``next_cursor`` is present only when more members follow."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
+    items: list[DepartmentMemberOut]
+    next_cursor: str | None = Field(min_length=1)
+
+
 class DepartmentAssignment(BaseModel):
     department_id: UUID | None
 

@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from app.api import departments
 from app.core.domain.users import UserRole
 from app.core.security import get_current_user
+from app.dao.org_department_dao import DepartmentMemberPosition, DepartmentMembersPage
 from app.db.errors import UniqueViolationError
 from app.records.identity import IdentityRecord
 from app.records.org_department import OrgDepartmentRecord
@@ -20,6 +21,7 @@ from app.records.tenant import TenantRecord
 from app.records.user import UserRecord
 from app.schemas.department import AssignmentOut, DepartmentMemberOut
 from app.services import org_departments
+from app.services.page_cursor import encode_cursor
 
 
 @asynccontextmanager
@@ -286,3 +288,132 @@ def test_existing_empty_department_roster_is_an_empty_list(directory):
 
     assert response.status_code == 200
     assert response.json() == {"members": []}
+
+
+def roster_page(directory, monkeypatch, *, more: bool = True) -> AsyncMock:
+    subject = directory[2]
+    position = DepartmentMemberPosition(display_name=subject.display_name, membership_id=subject.id)
+    page = DepartmentMembersPage(
+        [DepartmentMemberOut(membership_id=subject.id, display_name=subject.display_name)], position if more else None
+    )
+    reader = AsyncMock(return_value=page)
+    monkeypatch.setattr(org_departments.org_department_dao, "list_members_page", reader)
+    return reader
+
+
+@pytest.mark.parametrize("role", ["member", "agent_admin", "org_admin"])
+@pytest.mark.parametrize("display_name", ["Roster Name", ""])
+def test_roster_page_is_minimal_bounded_and_continues_only_its_own_department(
+    directory, monkeypatch, role, display_name
+):
+    client, actor, subject, first, *_ = directory
+    actor.role = role
+    subject.display_name = display_name
+    subject.identity = IdentityRecord(id=uuid4(), email="private@example.test")
+    reader = roster_page(directory, monkeypatch)
+    mutations = AsyncMock(side_effect=AssertionError("Roster reads must not mutate or resolve grants"))
+    for name in ("create", "update", "replace_assignments", "grant_agents_for_user", "list_assignments_for_users"):
+        monkeypatch.setattr(org_departments.org_department_dao, name, mutations)
+
+    page = client.get(f"/api/departments/{first.id}/members/page?limit=1&tenant_id={uuid4()}")
+
+    assert page.status_code == 200
+    assert page.json()["items"] == [{"membership_id": str(subject.id), "display_name": display_name}]
+    assert set(page.json()) == {"items", "next_cursor"}
+    reader.assert_awaited_once_with(actor.tenant_id, first.id, None, 1)
+    reader.reset_mock()
+    follow = client.get(f"/api/departments/{first.id}/members/page", params={"cursor": page.json()["next_cursor"]})
+    assert follow.status_code == 200
+    reader.assert_awaited_once_with(
+        actor.tenant_id, first.id, DepartmentMemberPosition(display_name=display_name, membership_id=subject.id), 50
+    )
+    mutations.assert_not_awaited()
+
+
+def test_roster_page_without_more_members_has_no_continuation(directory, monkeypatch):
+    client, _, subject, first, *_ = directory
+    roster_page(directory, monkeypatch, more=False)
+
+    response = client.get(f"/api/departments/{first.id}/members/page")
+
+    assert response.json() == {
+        "items": [{"membership_id": str(subject.id), "display_name": subject.display_name}],
+        "next_cursor": None,
+    }
+
+
+@pytest.mark.parametrize("limit", [0, 101])
+def test_roster_page_limit_is_bounded_before_any_read(directory, monkeypatch, limit):
+    client, _, _, first, *_ = directory
+    reader = roster_page(directory, monkeypatch)
+
+    response = client.get(f"/api/departments/{first.id}/members/page", params={"limit": limit})
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["query", "limit"]
+    reader.assert_not_awaited()
+
+
+def test_roster_page_rejects_a_cursor_minted_for_another_view_without_reading(directory, monkeypatch):
+    client, actor, subject, first, second, *_ = directory
+    reader = roster_page(directory, monkeypatch)
+    position = DepartmentMemberPosition(display_name="A", membership_id=subject.id)
+    own = encode_cursor(f"department:{actor.tenant_id}:{first.id}", position)
+    for cursor in (
+        "",
+        "not-a-cursor",
+        own + "A",
+        encode_cursor(f"department:{actor.tenant_id}:{second.id}", position),
+        encode_cursor(f"department:{uuid4()}:{first.id}", position),
+    ):
+        response = client.get(f"/api/departments/{first.id}/members/page", params={"cursor": cursor})
+        assert response.status_code == 400
+        assert response.json() == {"detail": "Invalid page cursor"}
+    reader.assert_not_awaited()
+    assert client.get(f"/api/departments/{first.id}/members/page", params={"cursor": own}).status_code == 200
+
+
+@pytest.mark.parametrize("case", ["inactive", "platform_admin", "no_company", "password_change"])
+def test_roster_page_authorizes_the_actor_before_decoding_the_cursor(directory, monkeypatch, case):
+    client, actor, _, first, *_ = directory
+    reader = roster_page(directory, monkeypatch)
+    if case == "inactive":
+        actor.is_active = False
+    elif case == "platform_admin":
+        actor.role = "platform_admin"
+    elif case == "no_company":
+        actor.tenant_id = None
+    else:
+        actor.identity = IdentityRecord(id=uuid4(), must_change_password=True)
+
+    response = client.get(f"/api/departments/{first.id}/members/page", params={"cursor": "not-a-cursor"})
+
+    assert response.status_code == 403
+    reader.assert_not_awaited()
+
+
+@pytest.mark.parametrize("selection", ["missing", "foreign"])
+def test_roster_page_resolves_the_department_before_decoding_the_cursor(directory, monkeypatch, selection):
+    client, _, _, _, second, *_, department_rows = directory
+    reader = roster_page(directory, monkeypatch)
+    selected = uuid4()
+    if selection == "foreign":
+        department_rows[second.id] = replace(second, tenant_id=uuid4())
+        selected = second.id
+
+    response = client.get(f"/api/departments/{selected}/members/page", params={"cursor": "not-a-cursor"})
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Department not found"}
+    reader.assert_not_awaited()
+
+
+def test_roster_page_for_a_department_removed_after_resolution_is_not_found(directory, monkeypatch):
+    client, _, _, first, *_ = directory
+    reader = roster_page(directory, monkeypatch)
+    reader.return_value = None
+
+    response = client.get(f"/api/departments/{first.id}/members/page")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Department not found"}
