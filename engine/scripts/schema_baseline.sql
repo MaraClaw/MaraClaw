@@ -3299,6 +3299,42 @@ CREATE TABLE IF NOT EXISTS channel_event_media (
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_channel_event_media_message ON channel_event_media(gateway_message_id)$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_channel_event_media_storage_key ON channel_event_media((stored_file->>'storage_key'))$ddl$);
 
+-- Discord slash-command attachments, recorded before the deferral so a restart can finish intake without a webhook.
+-- 'recorded' waits for Discord's acknowledgement and alone keeps the sealed interaction token; 'deferred' was
+-- acknowledged and holds each confirmed file in `media`. A settled row keeps only identity, phase and reason, and
+-- deleting the channel deletes its rows. Old receipts are never copied here.
+CREATE TABLE IF NOT EXISTS discord_interaction_intakes (
+    id UUID PRIMARY KEY,
+    config_id UUID NOT NULL REFERENCES channel_configs(id) ON DELETE CASCADE,
+    agent_id UUID NOT NULL,
+    event_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    application_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    interaction_id TEXT NOT NULL CHECK (interaction_id ~ '^[0-9]{1,20}$'),
+    phase TEXT NOT NULL DEFAULT 'recorded'
+        CHECK (phase IN ('recorded', 'deferred', 'accepted', 'refused', 'expired', 'failed')),
+    interaction_token TEXT,
+    event JSONB CHECK (jsonb_typeof(event) = 'object'),
+    media JSONB NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(media) = 'array'),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    available_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    claim_token UUID,
+    lease_expires_at TIMESTAMPTZ,
+    expires_at TIMESTAMPTZ NOT NULL,
+    reason TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    settled_at TIMESTAMPTZ,
+    UNIQUE (config_id, event_key),
+    CHECK ((claim_token IS NULL) = (lease_expires_at IS NULL)),
+    CHECK ((phase = 'recorded') = (interaction_token IS NOT NULL)),
+    CHECK ((phase IN ('recorded', 'deferred') AND event IS NOT NULL AND settled_at IS NULL)
+        OR (phase NOT IN ('recorded', 'deferred') AND event IS NULL AND media = '[]' AND claim_token IS NULL
+            AND settled_at IS NOT NULL AND reason IS NOT NULL))
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_discord_interaction_intakes_due
+    ON discord_interaction_intakes (available_at, id) WHERE phase IN ('recorded', 'deferred')$ddl$);
+
 -- Private outbound media commands retain uncertainty across connector restarts.
 CREATE TABLE IF NOT EXISTS zalo_personal_media_sends (
     command_id UUID PRIMARY KEY,
