@@ -25,6 +25,7 @@ from app.runtime.incident_alerts import IncidentAlerts
 from app.runtime.loop_lag import PROGRESS_BUDGET_SECONDS as EVENT_LOOP_LAG_BUDGET_SECONDS, sample_event_loop_lag
 from app.runtime.proxy import ShadowsocksProxy
 from app.runtime.readiness import Readiness
+from app.runtime.recovery import PROGRESS_BUDGET_SECONDS as RECOVERY_BUDGET_SECONDS, recovery_loop
 from app.runtime.shutdown_budget import SETTLE_FRACTION, ShutdownBudget, abandoned, joins_until
 from app.runtime.tasks import OwnedTasks, RestartPolicy, loop_progress
 from app.runtime.thread_workers import close_thread_lanes, reopen_thread_workers
@@ -168,6 +169,9 @@ class Runtime:
                 progress_budget_seconds as capacity_renewal_budget_seconds,
                 start_capacity_renewal_worker,
             )
+            from app.services.channels.discord_intake import run_pass as recover_discord
+            from app.services.channels.wecom_kf_worker import run_pass as recover_wecom_kf
+            from app.services.chat_goal_worker import run_pass as recover_goals
             from app.services.chat_history_retention_worker import (
                 PROGRESS_BUDGET_SECONDS as CHAT_HISTORY_RETENTION_BUDGET_SECONDS,
                 start_chat_history_retention_worker,
@@ -181,6 +185,7 @@ class Runtime:
                 start_gateway_report_relay,
             )
             from app.services.heartbeat import PROGRESS_BUDGET_SECONDS as HEARTBEAT_BUDGET_SECONDS, start_heartbeat
+            from app.services.invitation_email_worker import run_pass as deliver_invitations
             from app.services.openclaw_delayed_replies import (
                 PROGRESS_BUDGET_SECONDS as OPENCLAW_DELAYED_REPLIES_BUDGET_SECONDS,
                 openclaw_delayed_reply_loop,
@@ -228,7 +233,22 @@ class Runtime:
                 start_workspace_mirror_worker,
             )
 
+            def draining() -> bool:
+                return self.readiness.draining
+
             mail_restarts = replace(restarts, before_restart=wait_for_abandoned_sends)
+            for name, run_pass, policy in (
+                ("invitation_email", deliver_invitations, mail_restarts),
+                ("discord_intake", partial(recover_discord, draining), restarts),
+                ("wecom_kf", recover_wecom_kf, restarts),
+                ("chat_goal", partial(recover_goals, draining), restarts),
+            ):
+                self.tasks.start_supervised(
+                    name,
+                    partial(recovery_loop, self.readiness, run_pass),
+                    progress_budget_seconds=RECOVERY_BUDGET_SECONDS,
+                    policy=policy,
+                )
             self.tasks.start_supervised(
                 "trigger_daemon",
                 start_trigger_daemon,

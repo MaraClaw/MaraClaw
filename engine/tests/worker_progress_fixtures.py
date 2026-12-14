@@ -9,6 +9,13 @@ import pytest
 from app.runtime import lifecycle, readiness
 from app.runtime.tasks import OwnedTasks
 
+RECOVERY_PASSES: Final = {
+    "invitation_email": "app.services.invitation_email_worker.run_pass",
+    "discord_intake": "app.services.channels.discord_intake.run_pass",
+    "wecom_kf": "app.services.channels.wecom_kf_worker.run_pass",
+    "chat_goal": "app.services.chat_goal_worker.run_pass",
+}
+
 # Required loops that opt into a progress budget, per role (`wechat-reconcile` joins the connector set
 # only when the connector manager is the WeChat one).
 WORKER_BUDGETED_LOOPS: Final = frozenset(
@@ -22,6 +29,7 @@ WORKER_BUDGETED_LOOPS: Final = frozenset(
         "broadcast_fanout",
         "broadcast_email",
         "organization_admission_email",
+        *RECOVERY_PASSES,
         "web_search_export",
         "agent_scheduler",
         "gateway_report_relay",
