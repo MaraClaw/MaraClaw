@@ -4,11 +4,12 @@ import { MutationObserver, QueryClient, QueryObserver } from '@tanstack/react-qu
 import { z } from 'zod'
 
 import { ownMutationOptions } from '../src/hooks/session-mutation.ts'
+import { createSessionQueryScope } from '../src/hooks/session-query-client.ts'
 import { renameDepartment, setUserDepartments, type DepartmentAssignments, type DepartmentsResponse } from '../src/lib/departments-api.ts'
 import { ApiError } from '../src/lib/http.ts'
 import { StaleSessionError } from '../src/lib/session-policy.ts'
-import { departmentAssignmentsOptions } from '../src/pages/users-department-assignment-options.ts'
-import { createDepartmentOptions, replaceUserDepartmentsOptions, renameDepartmentOptions } from '../src/pages/users-department-mutations.ts'
+import { assignmentsByPage, departmentAssignmentsOptions, observedAssignmentPages } from '../src/pages/users-department-assignment-options.ts'
+import { createDepartmentOptions, deleteDepartmentOptions, replaceUserDepartmentsOptions, renameDepartmentOptions } from '../src/pages/users-department-mutations.ts'
 import { createFixture } from './helpers.ts'
 
 const original = { id: 'department/a +?', tenant_id: 'tenant &a', name: 'Operations', description: '  Escalations\nBilling  ', created_at: '2026-10-18T00:00:00Z' }
@@ -316,3 +317,94 @@ for (const status of [200, 403]) {
     assert.equal(client.getQueryState(assignmentPage)?.isInvalidated, false)
   })
 }
+
+const rosterPages = Array.from({ length: 5 }, (_, page) => Array.from({ length: 50 }, (_, row) => `member-${page}-${String(row).padStart(2, '0')}`).reverse())
+const pageRows = (userIds: readonly string[]): DepartmentAssignments => userIds.map((user_id) => ({ tenant_id: original.tenant_id, user_id, department_id: user_id.slice(0, 8) }))
+const requestedIds = (url: RequestInfo | URL) => new URL(String(url), 'https://example.test').searchParams.getAll('user_id')
+const pageKey = (userIds: readonly string[]) => [...userIds].sort().join()
+
+function idle(client: QueryClient) {
+  return new Promise<void>((resolve) => {
+    const unsubscribe = client.getQueryCache().subscribe(() => {
+      if (client.isFetching() === 0) { unsubscribe(); resolve() }
+    })
+    if (client.isFetching() === 0) { unsubscribe(); resolve() }
+  })
+}
+
+test('only pages holding a visible, overscan or pinned row keep an assignment subscription', () => {
+  // Rows 48-52 straddle pages 0 and 1; row 210 is a pinned row far below on page 4.
+  const observed = observedAssignmentPages(rosterPages, [48, 49, 50, 51, 52, 210])
+
+  assert.equal(observed.length, 3)
+  assert.strictEqual(observed[0], rosterPages[0])
+  assert.strictEqual(observed[1], rosterPages[1])
+  assert.strictEqual(observed[2], rosterPages[4])
+  assert.deepEqual(observedAssignmentPages(rosterPages, []), [])
+})
+
+test('a page whose assignments failed stays observed outside the window until it loads; no other page is added', () => {
+  const failed = rosterPages[3]
+  // Rows 48-49 are on page 0; page 3 failed earlier and the window has moved away from it.
+  const observed = observedAssignmentPages(rosterPages, [48, 49], (userIds) => userIds === failed)
+
+  assert.equal(observed.length, 2)
+  assert.strictEqual(observed[0], rosterPages[0])
+  assert.strictEqual(observed[1], failed)
+  assert.deepEqual(observedAssignmentPages(rosterPages, [48, 49], () => false), [rosterPages[0]])
+})
+
+test('each roster page finds the assignment response requested for its own sorted ids, never a neighbour by position', async (t) => {
+  const client = new QueryClient()
+  t.after(() => client.clear())
+  t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => Response.json(pageRows(requestedIds(url))))
+  const [first, second, third] = rosterPages
+  // Only pages 2 and 0 are observed, in that order; page 1 has no subscription.
+  const observed = [third, first].filter((ids) => ids !== undefined)
+  const observers = observed.map((userIds) => new QueryObserver(client, departmentAssignmentsOptions(original.tenant_id, userIds)))
+  const unsubscribes = observers.map((observer) => observer.subscribe(() => {}))
+  t.after(() => { for (const unsubscribe of unsubscribes) unsubscribe() })
+  await idle(client)
+
+  const lookup = assignmentsByPage(original.tenant_id, observed, observers.map((observer) => observer.getCurrentResult()))
+
+  assert.equal(lookup(second ?? []), undefined)
+  assert.deepEqual(lookup(first ?? [])?.data?.get('member-0-07'), ['member-0'])
+  assert.equal(lookup(first ?? [])?.data?.has('member-2-07'), false)
+  assert.deepEqual(lookup(third ?? [])?.data?.get('member-2-07'), ['member-2'])
+  assert.strictEqual(lookup([...(first ?? [])].reverse()), lookup(first ?? []))
+  assert.deepEqual(departmentAssignmentsOptions(original.tenant_id, first ?? []).queryKey, [...queryKey, 'assignments', [...(first ?? [])].sort()])
+})
+
+test('delete refetches only observed assignment pages; inactive pages stay invalidated until observed again', async (t) => {
+  const { policy } = createFixture()
+  const { client, owner } = createSessionQueryScope(policy.capture())
+  t.after(() => client.clear())
+  for (const userIds of rosterPages) client.setQueryData(departmentAssignmentsOptions(original.tenant_id, userIds).queryKey, pageRows(userIds))
+  const assignmentRequests: string[][] = []
+  t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === 'DELETE') return new Response(null, { status: 204 })
+    assignmentRequests.push(requestedIds(url))
+    return Response.json(pageRows(requestedIds(url)))
+  })
+  const [, second, third, fourth] = rosterPages
+  const observers = [second, third].map((userIds) => new QueryObserver(client, departmentAssignmentsOptions(original.tenant_id, userIds ?? [])))
+  const unsubscribes = observers.map((observer) => observer.subscribe(() => {}))
+  t.after(() => { for (const unsubscribe of unsubscribes) unsubscribe() })
+  await idle(client)
+  assert.equal(assignmentRequests.length, 0)
+  const deletion = new MutationObserver(client, ownMutationOptions(policy, owner, deleteDepartmentOptions(client)))
+
+  await deletion.mutate({ tenantId: original.tenant_id, departmentId: original.id })
+  await idle(client)
+
+  assert.deepEqual(assignmentRequests.map(pageKey).sort(), [second ?? [], third ?? []].map(pageKey).sort())
+  for (const userIds of rosterPages.filter((ids) => ids !== second && ids !== third)) {
+    assert.equal(client.getQueryState(departmentAssignmentsOptions(original.tenant_id, userIds).queryKey)?.isInvalidated, true)
+  }
+  const reopened = new QueryObserver(client, departmentAssignmentsOptions(original.tenant_id, fourth ?? []))
+  t.after(reopened.subscribe(() => {}))
+  await idle(client)
+  assert.equal(assignmentRequests.length, 3)
+  assert.equal(pageKey(assignmentRequests.at(-1) ?? []), pageKey(fourth ?? []))
+})

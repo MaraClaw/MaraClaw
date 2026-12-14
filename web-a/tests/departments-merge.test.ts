@@ -4,9 +4,11 @@ import { MutationObserver, QueryClient, QueryObserver } from '@tanstack/react-qu
 import { z } from 'zod'
 
 import { ownMutationOptions } from '../src/hooks/session-mutation.ts'
+import { createSessionQueryScope } from '../src/hooks/session-query-client.ts'
 import { mergeDepartment, previewDepartmentMerge, type DepartmentsResponse } from '../src/lib/departments-api.ts'
 import { ApiError } from '../src/lib/http.ts'
 import { StaleSessionError } from '../src/lib/session-policy.ts'
+import { departmentAssignmentsOptions } from '../src/pages/users-department-assignment-options.ts'
 import { mergeDepartmentOptions } from '../src/pages/users-department-mutations.ts'
 import { createFixture } from './helpers.ts'
 
@@ -148,3 +150,38 @@ for (const status of [200, 403, 409]) {
     }
   })
 }
+
+test('merge refetches only the observed assignment pages and leaves every inactive page invalidated', async (t) => {
+  // Given
+  const { policy } = createFixture()
+  const { client, owner } = createSessionQueryScope(policy.capture())
+  t.after(() => client.clear())
+  const pages = Array.from({ length: 4 }, (_, page) => [`member-${page}-b`, `member-${page}-a`])
+  const options = pages.map((userIds) => departmentAssignmentsOptions(input.tenantId, userIds))
+  for (const [index, option] of options.entries()) client.setQueryData(option.queryKey, [assignment(`member-${index}-a`, source.id)])
+  const requested: string[][] = []
+  t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => {
+    const ids = new URL(String(url), 'https://example.test').searchParams.getAll('user_id')
+    if (!String(url).includes('/assignments?')) return Response.json(result)
+    requested.push(ids)
+    return Response.json(ids.map((id) => assignment(id, destination.id)))
+  })
+  const [, visible] = options
+  const observer = visible ? new QueryObserver(client, visible) : null
+  t.after(observer?.subscribe(() => {}) ?? (() => {}))
+  const merge = new MutationObserver(client, ownMutationOptions(policy, owner, mergeDepartmentOptions(client)))
+  // When
+  await merge.mutate(input)
+  await new Promise<void>((resolve) => {
+    const unsubscribe = client.getQueryCache().subscribe(() => { if (client.isFetching() === 0) { unsubscribe(); resolve() } })
+    if (client.isFetching() === 0) { unsubscribe(); resolve() }
+  })
+  // Then
+  assert.deepEqual(requested, [['member-1-a', 'member-1-b']])
+  assert.deepEqual(observer?.getCurrentResult().data?.get('member-1-a'), [destination.id])
+  for (const [index, option] of options.entries()) {
+    if (option === visible) continue
+    assert.equal(client.getQueryState(option.queryKey)?.isInvalidated, true)
+    assert.deepEqual(client.getQueryData(option.queryKey), [assignment(`member-${index}-a`, source.id)])
+  }
+})

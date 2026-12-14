@@ -96,12 +96,12 @@ function TransferForm({ scope, sourceName }: { readonly scope: TransferScope; re
   </div>
 }
 
-export function TransferAgents({ source }: { readonly source: AdminUser }) {
+export function TransferAgents({ source, onOpen }: { readonly source: AdminUser; readonly onOpen: () => void }) {
   const { t } = useTranslation()
   const { user, mustChangePassword } = useAuth()
   const [open, setOpen] = useState(false)
   if (!canTransferMemberAgents(user, source) || mustChangePassword || !source.tenant_id) return null
-  return <Dialog.Root open={open} onOpenChange={setOpen}>
+  return <Dialog.Root open={open} onOpenChange={(next) => { setOpen(next); if (next) onOpen() }}>
     <Dialog.Trigger asChild><Button type="button" variant="outline" className="relative z-20 self-start" aria-label={t('Transfer agents from {name}', { name: source.display_name ?? source.email ?? source.id })}>{t('Transfer agents')}</Button></Dialog.Trigger>
     <Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-50 bg-background/80 backdrop-blur-sm" />
       <Dialog.Content className="fixed start-1/2 top-1/2 z-50 flex max-h-[90svh] w-[calc(100%-2rem)] max-w-xl -translate-x-1/2 -translate-y-1/2 flex-col gap-5 overflow-y-auto rounded-2xl border border-border bg-card p-6 shadow-card [overflow-wrap:anywhere]">

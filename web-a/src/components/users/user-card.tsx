@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useRef, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 
 import { Badge } from '@/components/ui/badge'
@@ -12,22 +12,26 @@ export function UserCard({
   canToggle,
   pending,
   onToggle,
+  onOpen,
   children,
 }: {
   readonly row: AdminUser
   readonly canToggle: boolean
   readonly pending: boolean
   readonly onToggle: () => void
+  /** Called with the card's offset from the viewport top as the user detail opens, to restore it on return. */
+  readonly onOpen: (offset: number) => void
   readonly children?: ReactNode
 }) {
   const { t, owned, number } = useTranslation()
+  const card = useRef<HTMLDivElement>(null)
   return (
-    <Card className="relative transition-colors hover:bg-muted/40">
+    <Card ref={card} data-user-anchor={row.id} className="relative transition-colors hover:bg-muted/40">
       <Link
         to={`/users/${row.id}`}
         aria-label={t('Open {name}', { name: row.display_name || row.email || t('user') })}
         className="absolute inset-0 z-10 rounded-[inherit] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
-        onClick={() => sessionStorage.setItem('web-a:users-scroll', String(window.scrollY))}
+        onClick={() => onOpen(card.current?.getBoundingClientRect().top ?? 0)}
       />
       <CardHeader className="flex flex-row items-start justify-between gap-4">
         <div>
