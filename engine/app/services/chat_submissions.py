@@ -15,10 +15,12 @@ from app.db.session import connection_ctx
 from app.records.agent import AgentRecord
 from app.records.chat import ChatMessageRecord, ChatSessionRecord
 from app.records.chat_attachment import ChatAttachment
+from app.records.chat_goal_operation import GoalHold
 from app.records.user import UserRecord
 from app.schemas.chat_wire import ChatRejectionReason
 from app.services.agent_message_quota import charge_agent_daily_message
 from app.services.agent_workspace_quota import ensure_workspace_within_quota
+from app.services.chat_goal import GoalOrigin, record_goal_command
 from app.services.chat_goal_command import GoalCommand, GoalCommandKind, parse_goal_command
 from app.services.chat_session_access import can_access_chat_session
 from app.services.openclaw_routing import enqueue_prepared_openclaw_message, prepare_openclaw_message
@@ -95,6 +97,18 @@ class AcceptedSubmission:
     # The `/goal` command the message holds. A command is consumed: no turn is queued and no quota is charged, and the
     # caller answers it after the commit, on a replay too.
     command: GoalCommand | None = None
+    # The hold on the command this acceptance recorded with the message, for the caller to answer it; ``None`` on a
+    # replay, which takes the recorded command over only when no live attempt holds it.
+    goal: GoalHold | None = None
+
+    @property
+    def goal_key(self) -> str:
+        """The key the command, the task a start creates and every reply of the message are recorded under."""
+        return _goal_key(self.message)
+
+
+def _goal_key(message: ChatMessageRecord) -> str:
+    return f"web:{message.id}"
 
 
 def _goal_command(message: ChatMessageRecord, session: ChatSessionRecord) -> GoalCommand | None:
@@ -180,10 +194,15 @@ async def accept_submission(
                 if existing is None:
                     raise SubmissionConflictError
                 return _replay(existing, candidate, session, canonical=canonical)
+            goal = None
             if command is None:
                 await charge_conversation_quota(user)
                 await ensure_workspace_within_quota(agent)
                 await charge_agent_daily_message(agent)
+            else:
+                # Recorded with the message, so the command is finished even when this process stops before answering.
+                origin = GoalOrigin(agent=agent, user=user, session=session, key=_goal_key(reserved))
+                goal = await record_goal_command(command, origin)
             title = (submission.display_content or submission.content).replace("[图片] ", "📷 ")
             title = title.replace("[image_data:", "").strip()
             if submission.file_name and not title:
@@ -198,4 +217,4 @@ async def accept_submission(
                 )
     except SessionNotWritableError as refused:
         raise await read_only_refusal(refused) from None
-    return AcceptedSubmission(reserved, replayed=False, canonical=canonical, command=command)
+    return AcceptedSubmission(reserved, replayed=False, canonical=canonical, command=command, goal=goal)

@@ -27,7 +27,6 @@ from app.records.user import UserRecord
 from app.runtime.tasks import cancel_tasks
 from app.schemas.chat_wire import ChatEventType, ChatRejectionReason, serialize_chat_server_event
 from app.services import chat_tickets
-from app.services.chat_goal_command import GoalCommand
 from app.services.chat_goal_web import answer_goal_command
 from app.services.chat_persist import persist_chat_message
 from app.services.chat_submission_window import SubmissionWindow
@@ -981,17 +980,15 @@ class WebSocketChatHandler:
                 if accepted.command is None:
                     await _send_chat_event(self.websocket, {"type": ChatEventType.STATUS, "content": "thinking"})
             if accepted.command is not None:
-                await self._answer_goal_command(accepted.command, accepted)
+                await self._answer_goal_command(accepted)
             return True
         await _send_chat_event(self.websocket, rejection)
         return True
 
-    async def _answer_goal_command(self, command: GoalCommand, accepted: AcceptedSubmission) -> None:
+    async def _answer_goal_command(self, accepted: AcceptedSubmission) -> None:
         """Answer a consumed ``/goal`` command after its accept commit; the ack reaches this socket exactly once."""
         try:
-            ack = await answer_goal_command(
-                command, accepted=accepted, agent=self.agent, user=self.user, session_id=self.binding.session_id
-            )
+            ack = await answer_goal_command(accepted, agent=self.agent, session_id=self.binding.session_id)
         except Exception as error:
             report_exception(error, source="websocket", operation="goal-command")
             logger.exception("[WS] Goal command failed")
