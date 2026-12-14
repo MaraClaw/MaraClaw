@@ -347,6 +347,45 @@ async def test_fresh_init_and_rerun_preserve_current_schema(schema_db: DbConnect
         _ = get_pool()
 
 
+async def test_rerun_keeps_old_events_out_of_recovery_and_preserves_kf_position(schema_db: DbConnection) -> None:
+    await bootstrap_db.main()
+    tenant = await insert_tenant(schema_db)
+    user = await member(schema_db, tenant)
+    agent = await insert_agent(schema_db, tenant, user)
+    await schema_db.execute(
+        "INSERT INTO invitation_codes (id, tenant_id, code, max_uses, used_count, invited_email) "
+        "VALUES (gen_random_uuid(), %(tenant)s, 'legacy', 1, 0, 'old@example.org')",
+        {"tenant": tenant},
+    )
+    await schema_db.execute(
+        "INSERT INTO chat_messages (id, agent_id, user_id, role, content, conversation_id, client_submission_id, "
+        "submission_fingerprint) VALUES (gen_random_uuid(), %(agent)s, %(user)s, 'user', '/goal pause', "
+        "gen_random_uuid()::text, gen_random_uuid(), 'v1:' || repeat('1', 64))",
+        {"agent": agent, "user": user},
+    )
+    await schema_db.execute(
+        "INSERT INTO channel_configs (id, agent_id, channel_type, is_configured, is_connected) "
+        "VALUES (gen_random_uuid(), %(agent)s, 'wecom', true, false), "
+        "(gen_random_uuid(), %(agent)s, 'discord', true, false)",
+        {"agent": agent},
+    )
+    await schema_db.execute(
+        "INSERT INTO channel_event_receipts (config_id, provider, event_key, agent_id, fingerprint) "
+        "SELECT id, 'discord', 'old', agent_id, 'v1:' || repeat('2', 64) FROM channel_configs "
+        "WHERE channel_type = 'discord'"
+    )
+    await schema_db.execute(
+        "INSERT INTO wecom_kf_cursors (channel_config_id, corp_id, open_kfid, cursor) "
+        "SELECT id, 'corp', 'kf', 'checkpoint' FROM channel_configs WHERE channel_type = 'wecom'"
+    )
+    await bootstrap_db.main()
+    assert await schema_db.fetchval("SELECT cursor FROM wecom_kf_cursors") == "checkpoint"
+    assert await schema_db.fetchval("SELECT count(*) FROM invitation_email_deliveries") == 0
+    assert await schema_db.fetchval("SELECT count(*) FROM discord_interaction_intakes") == 0
+    assert await schema_db.fetchval("SELECT count(*) FROM wecom_kf_backlog") == 0
+    assert await schema_db.fetchval("SELECT count(*) FROM chat_goal_operations") == 0
+
+
 async def test_dirty_duplicate_memberships_are_rejected(schema_db: DbConnection) -> None:
     # Given task-owned legacy duplicate memberships with the required index absent.
     await bootstrap_db.main()
