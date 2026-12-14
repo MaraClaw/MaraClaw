@@ -84,9 +84,15 @@ test("the real artifact exposes distinct domain contracts and recursive JSON val
   assert.equal(exports.AdminUserSummarySchema.safeParse(user).success, false);
   assert.equal(exports.TokenResponseSchema.safeParse({ access_token: "token", user }).success, true);
   assert.equal(exports.TokenResponseSchema.safeParse({ access_token: "token", user: summary }).success, false);
-  assert.equal(exports.ControlActionResultSchema.safeParse({ status: "ok", screenshot: null }).success, true);
-  assert.equal(exports.ControlActionResultSchema.safeParse({ status: "invalid" }).success, false);
-  assert.equal(exports.ControlActionResultSchema.safeParse({ cookie_count: 1.5 }).success, false);
+  assert.equal(exports.AdminUserSummarySchema.safeParse({ ...summary, agents_count: 1.5 }).success, false);
+  assert.equal(exports.AuthUserSchema.safeParse({ ...user, role: "invalid" }).success, false);
+  const roster = { items: [{ membership_id: user.id, display_name: user.display_name }], next_cursor: null };
+  assert.equal(exports.DepartmentMembersPageOutSchema.safeParse(roster).success, true);
+  assert.equal(exports.DepartmentMembersPageOutSchema.safeParse({ ...roster, next_cursor: "" }).success, false);
+  assert.equal(exports.MemberDailyReportPageOutSchema.safeParse(roster).success, false);
+  assert.equal(exports.ToolCatalogPageOutSchema.safeParse(roster).success, false);
+  assert.equal(exports.OrganizationAdmissionPageSchema.safeParse({ items: [], has_more: false, next_cursor: null }).success, true);
+  assert.equal(exports.OrganizationAdmissionPageSchema.safeParse({ items: [], has_more: false }).success, false);
   assert.equal(exports.ApprovalDecisionRequestSchema.safeParse({ action: "approve" }).success, true);
   assert.equal(exports.ApprovalDecisionRequestSchema.safeParse({ action: "invalid" }).success, false);
   assert.equal(exports.ApprovalDecisionRequestSchema.safeParse({}).success, false);
