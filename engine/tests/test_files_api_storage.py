@@ -892,7 +892,7 @@ def skills_backend(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[S
         server.stop()
 
 
-# One spelling per folder on every backend (APFS finds skill.md under SKILL.md); the case rules run on S3 only.
+# A case-insensitive filesystem keeps one spelling per folder, so the folder holding both spellings is seeded on S3 only.
 SKILL_TREE = (
     "audit-review/SKILL.md",
     "audit-review.md",  # a folder with an entry point wins over the flat file of its name
@@ -906,16 +906,15 @@ SKILL_TREE = (
     "report.md",
     "README.txt",
 )
-CASE_TREE = ("both/SKILL.md", "both/skill.md", "lowercase/skill.md", "mixed/Skill.md")
+BOTH_TREE = ("both/SKILL.md", "both/skill.md")  # the uppercase entry point wins
+CASE_TREE = ("lowercase/skill.md", "mixed/Skill.md")  # skill.md is found as written, Skill.md is not an entry point
 TREE_SKILLS = [
     {"name": "audit-review", "path": "skills/audit-review/SKILL.md"},
     {"name": "no-entry", "path": "skills/no-entry.md"},
     {"name": "report", "path": "skills/report.md"},
 ]
-CASE_SKILLS = [
-    {"name": "both", "path": "skills/both/SKILL.md"},
-    {"name": "lowercase", "path": "skills/lowercase/skill.md"},
-]
+BOTH_SKILLS = [{"name": "both", "path": "skills/both/SKILL.md"}]
+CASE_SKILLS = [{"name": "lowercase", "path": "skills/lowercase/skill.md"}]
 
 
 async def seed_skills(storage: StorageBackend, agent_id: uuid.UUID, names: Iterable[str]) -> None:
@@ -937,7 +936,7 @@ async def test_installed_skills_list_the_folder_once_and_check_one_entry_point_p
     # Given: forty installed skill folders beside every rule case
     on_s3 = skills_backend.wire is not None
     team = [f"team-{index:02}" for index in range(40)]
-    tree = [*SKILL_TREE, *(f"{name}/SKILL.md" for name in team), *(CASE_TREE if on_s3 else ())]
+    tree = [*SKILL_TREE, *(f"{name}/SKILL.md" for name in team), *CASE_TREE, *(BOTH_TREE if on_s3 else ())]
     await seed_skills(skills_backend.storage, agent_id, tree)
     storage = StorageCalls(skills_backend.storage)
     use_storage(monkeypatch, storage)
@@ -948,12 +947,12 @@ async def test_installed_skills_list_the_folder_once_and_check_one_entry_point_p
     # Then
     assert response.status_code == 200, response.text
     team_skills = [{"name": name, "path": f"skills/{name}/SKILL.md"} for name in team]
-    case_skills: list[dict[str, str]] = CASE_SKILLS if on_s3 else []
-    expected = sorted([*TREE_SKILLS, *team_skills, *case_skills], key=lambda skill: skill["name"])
+    both_skills: list[dict[str, str]] = BOTH_SKILLS if on_s3 else []
+    expected = sorted([*TREE_SKILLS, *team_skills, *CASE_SKILLS, *both_skills], key=lambda skill: skill["name"])
     assert response.json() == {"items": expected}
     root = f"{agent_id}/skills"
     found = ["audit-review", *team, *(["both"] if on_s3 else [])]
-    missing = ["entry-dir", "nested", "no-entry", *(["lowercase", "mixed"] if on_s3 else [])]
+    missing = ["entry-dir", "nested", "no-entry", "lowercase", "mixed"]
     checks = [f"{root}/{name}/SKILL.md" for name in [*found, *missing]]
     checks += [f"{root}/{name}/skill.md" for name in missing]
     assert storage.calls[0] == ("list_dir", root)
