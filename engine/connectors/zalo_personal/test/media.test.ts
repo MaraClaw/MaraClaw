@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { ThreadType, UserMessage } from 'zca-js';
 import { MAX_FRAME_BYTES, parentFrame, childFrame } from '../src/protocol.js';
 import type { ChildFrame } from '../src/protocol.js';
+import { recordAllocations, serve } from './media_support.js';
 import { Harness, credentials, messageData, token } from './support.js';
 
 const bytes = Buffer.alloc(1024 * 1024 + 333, 37);
@@ -133,4 +134,118 @@ test('canonical chunk and single attachment contracts reject malformed or overla
     thread_id: '2', from_me: false, timestamp: 1, text: '', media: { source_id: sha256, kind: 'file', filename: 'file.bin' } });
   assert.equal(empty.type, 'message');
   assert.equal(parentFrame.safeParse({ ...common, type: 'send', command_id: 'c', thread_id: '2', text: '' }).success, false);
+});
+
+const slowBody = Array.from({ length: 256 }, (_value, index) => Buffer.alloc(16_384, index % 251));
+type Offer = { message_id: string; source_id: string };
+
+async function offered(h: Harness): Promise<Offer> {
+  h.runtime.receive({ ...common, type: 'init', lease_ms: 120000, credentials: JSON.stringify(credentials),
+    media_allowed_hosts: ['media.example'] });
+  h.ack((await h.waitFor('creds_set')).id);
+  await h.waitFor('ready');
+  h.sdk.api.listener.emit('message', new UserMessage('10001', messageData({ msgType: 'share.file', content: descriptor })));
+  const offer = await h.waitFor('message');
+  assert.ok(offer.media);
+  return { message_id: offer.message_id, source_id: offer.media.source_id };
+}
+function download(h: Harness, transfer_id: string, offer: Offer, limit = 50 * 1024 * 1024): void {
+  h.runtime.receive({ ...common, type: 'media_get', transfer_id, ...offer, limit });
+}
+function acknowledge(h: Harness, transfer_id: string, seq: number): void {
+  h.runtime.receive({ ...common, type: 'media_ack', transfer_id, seq });
+}
+
+test('tiny provider chunks leave as 64 KiB frames with the incremental size and digest and no permitted-size buffer', async context => {
+  const body = Buffer.from(Array.from({ length: 300_000 }, (_value, index) => index % 251));
+  const pieces = Array.from({ length: 300 }, (_value, index) => body.subarray(index * 1000, (index + 1) * 1000));
+  const h = new Harness();
+  context.after(() => h.runtime.stop('shutdown'));
+  serve(context, pieces);
+  const allocated = recordAllocations(context);
+  const offer = await offered(h);
+  const chunks: Buffer[] = [];
+  h.events.on('frame', frame => {
+    if (frame.type !== 'media_chunk') return;
+    chunks.push(Buffer.from(frame.data, 'base64'));
+    acknowledge(h, frame.transfer_id, frame.seq);
+  });
+  download(h, 'tiny', offer);
+  const end = await h.waitFor('media_end');
+  assert.ok(Math.max(...allocated) < 1024 * 1024, `allocated ${Math.max(...allocated)} bytes for a 300000 byte body`);
+  assert.deepEqual(chunks.map(chunk => chunk.length), [65_536, 65_536, 65_536, 65_536, 37_856]);
+  assert.deepEqual(Buffer.concat(chunks), body);
+  assert.equal(end.size, body.length);
+  assert.equal(end.sha256, createHash('sha256').update(body).digest('hex'));
+});
+
+test('one frame is held until its acknowledgment: the provider is not drained ahead of the receiver', async context => {
+  const h = new Harness();
+  context.after(() => h.runtime.stop('shutdown'));
+  const served = serve(context, slowBody, 'paced');
+  const offer = await offered(h);
+  let after = h.frames.length;
+  download(h, 'paced', offer);
+  const received: Buffer[] = [];
+  for (let seq = 0; seq < 64; seq++) {
+    const chunk = await h.waitFor('media_chunk', after);
+    assert.equal(chunk.seq, seq);
+    received.push(Buffer.from(chunk.data, 'base64'));
+    await setImmediate();
+    await setImmediate();
+    assert.equal(h.frames.slice(after).filter(frame => frame.type === 'media_chunk').length, 1);
+    assert.ok(served.pulled <= (seq + 1) * 4 + 8, `${served.pulled} provider reads while frame ${seq} was unacknowledged`);
+    after = h.frames.length;
+    acknowledge(h, 'paced', seq);
+  }
+  const end = await h.waitFor('media_end', after);
+  const body = Buffer.concat(slowBody);
+  assert.deepEqual(Buffer.concat(received), body);
+  assert.equal(end.size, body.length);
+  assert.equal(end.sha256, createHash('sha256').update(body).digest('hex'));
+});
+
+test('an unacknowledged frame expires the transfer and closes the unfinished provider body', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const h = new Harness();
+  context.after(() => h.runtime.stop('shutdown'));
+  const served = serve(context, slowBody, 'paced');
+  const offer = await offered(h);
+  download(h, 'stalled', offer);
+  await h.waitFor('media_chunk');
+  context.mock.timers.tick(60_000);
+  h.runtime.receive({ ...common, type: 'lease', lease_ms: 120000 });
+  context.mock.timers.tick(60_000);
+  assert.equal((await h.waitFor('media_error')).code, 'expired');
+  await setImmediate();
+  assert.equal(served.response?.destroyed, true);
+  assert.equal(served.response?.readableEnded, false);
+  assert.equal(h.frames.some(frame => frame.type === 'media_end'), false);
+});
+
+test('a parent abort closes the unfinished provider body and nothing more is sent', async context => {
+  const h = new Harness();
+  context.after(() => h.runtime.stop('shutdown'));
+  const served = serve(context, slowBody, 'paced');
+  const offer = await offered(h);
+  download(h, 'abandoned', offer);
+  await h.waitFor('media_chunk');
+  const sent = h.frames.length;
+  h.runtime.receive({ ...common, type: 'media_error', transfer_id: 'abandoned', code: 'expired' });
+  await setImmediate();
+  assert.equal(served.response?.destroyed, true);
+  assert.equal(served.response?.readableEnded, false);
+  assert.equal(h.frames.length, sent);
+});
+
+test('a body past the limit fails as too_large after at most the frames the limit allows and never ends', async context => {
+  const h = new Harness();
+  context.after(() => h.runtime.stop('shutdown'));
+  serve(context, slowBody, 'paced');
+  const offer = await offered(h);
+  h.events.on('frame', frame => { if (frame.type === 'media_chunk') acknowledge(h, frame.transfer_id, frame.seq); });
+  download(h, 'large', offer, 100_000);
+  assert.equal((await h.waitFor('media_error')).code, 'too_large');
+  assert.ok(h.frames.filter(frame => frame.type === 'media_chunk').length <= 1);
+  assert.equal(h.frames.some(frame => frame.type === 'media_end'), false);
 });

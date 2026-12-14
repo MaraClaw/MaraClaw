@@ -2,7 +2,7 @@ import dns from 'node:dns/promises';
 import https from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import type { IncomingMessage } from 'node:http';
-import { MediaFault } from './media_protocol.js';
+import { CHUNK_BYTES, MediaFault } from './media_protocol.js';
 
 export interface MediaCookies {
   getCookieString(url: string): Promise<string>;
@@ -40,7 +40,13 @@ export function mediaUrl(value: string, hosts: readonly string[]): URL {
 }
 type Download = { readonly hosts: readonly string[]; readonly cookies: MediaCookies; readonly signal: AbortSignal };
 
-export async function downloadMedia(href: string, limit: number, context: Download): Promise<Buffer> {
+/**
+ * Yields the provider body as frames of exactly CHUNK_BYTES (the last one shorter), whatever size its chunks arrive in: frame
+ * sequence numbers are capped at 800, so frames cannot simply follow provider chunks. At most the frame being filled and the
+ * provider chunk being copied are held, never the permitted size. The provider body is closed when the signal aborts and when
+ * the consumer stops iterating, so a frame held for its acknowledgment never keeps the download open.
+ */
+export async function* downloadMedia(href: string, limit: number, context: Download): AsyncGenerator<Buffer, void, undefined> {
   let current = href;
   try {
     for (let hop = 0; hop <= 3; hop++) {
@@ -67,7 +73,10 @@ export async function downloadMedia(href: string, limit: number, context: Downlo
         request.setTimeout(15_000, () => request.destroy(new MediaFault('download_failed')));
         request.on('error', reject);
       });
+      const close = (): void => { response.destroy(); };
+      context.signal.addEventListener('abort', close, { once: true });
       try {
+        context.signal.throwIfAborted();
         for (const value of response.headers['set-cookie'] ?? []) await context.cookies.setCookie(value, url.href);
         const status = response.statusCode ?? 0;
         if ([301, 302, 303, 307, 308].includes(status)) {
@@ -81,17 +90,33 @@ export async function downloadMedia(href: string, limit: number, context: Downlo
         }
         const length = response.headers['content-length'];
         if (length !== undefined && (!/^\d+$/.test(length) || Number(length) > limit)) throw new MediaFault('too_large');
-        const data = Buffer.alloc(limit);
+        let frame: Buffer | undefined;
+        let held = 0;
         let size = 0;
         for await (const chunk of response) {
           if (!Buffer.isBuffer(chunk)) throw new MediaFault('download_failed');
           if (size + chunk.length > limit) throw new MediaFault('too_large');
-          chunk.copy(data, size);
           size += chunk.length;
+          for (let offset = 0; offset < chunk.length;) {
+            frame ??= Buffer.allocUnsafe(CHUNK_BYTES);
+            const take = Math.min(CHUNK_BYTES - held, chunk.length - offset);
+            chunk.copy(frame, held, offset, offset + take);
+            held += take;
+            offset += take;
+            if (held < CHUNK_BYTES) continue;
+            yield frame;
+            context.signal.throwIfAborted();
+            frame = undefined;
+            held = 0;
+          }
         }
         if (size === 0) throw new MediaFault('download_failed');
-        return data.subarray(0, size);
-      } finally { response.destroy(); }
+        if (frame) yield frame.subarray(0, held);
+        return;
+      } finally {
+        context.signal.removeEventListener('abort', close);
+        response.destroy();
+      }
     }
     throw new MediaFault('forbidden');
   } catch (error) {

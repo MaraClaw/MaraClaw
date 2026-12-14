@@ -24,6 +24,7 @@ Private Node 26 ESM package `@maraclaw/zalo_personal-bridge`, with its own lockf
 - `src/protocol.ts` uses strict Zod schemas in both directions. Frames are UTF-8 NDJSON, capped at 1 MiB excluding LF before decoding/parsing, including unterminated input. Unknown keys, invalid UTF-8 and malformed frames close the bridge.
 - Require exactly one initial `init` within 15 seconds. Every frame carries `id` and a per-run `token`; later tokens use constant-time comparison. IDs are 1..256 code units, tokens 1..512, provider IDs 1..64 decimal digits, and `lease_ms` is 1..120000.
 - Outgoing text is nonblank and capped at 2000 Unicode code points; incoming text is capped at 131072 UTF-16 code units. Attachment sends use the separate staged-transfer contract in `README.md`. Change Python and TypeScript schemas together.
+- Inbound files stream. `downloadMedia` is an async generator of exactly 64 KiB frames (provider chunks are coalesced, the last frame is shorter, nothing is sized to the limit) and closes the provider body when the signal aborts or iteration stops. `MediaTransport.get` hashes and sends one frame, then pulls the next only after its `media_ack`, so one unacknowledged frame is held. Outbound `media_put` staging keeps its private whole Buffer for the SDK send.
 
 ## Credentials and intake
 
