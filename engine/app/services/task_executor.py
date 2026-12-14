@@ -3,7 +3,8 @@
 ``execute_task`` queues one goal-start gateway message and returns. The goal runs in the guest, the task stays
 ``doing`` and the task goal supervisor settles it from the goal's own status; the engine never runs a model for a task.
 The message is recognised as a goal start by its conversation id (``task:<task>:<claim token>``) and by carrying
-neither a sender user nor a sender agent (``openclaw_turns.is_task_goal_message``).
+neither a sender user nor a sender agent (``openclaw_turns.is_task_goal_message``). It commits only while the claim
+may still start (``task_dao.lock_goal_start``), so a stop never misses it and a lapsed claim never queues it.
 """
 
 import asyncio
@@ -33,6 +34,10 @@ class _StartFailureError(Exception):
         self.reason: str = reason
 
 
+class _StartFencedError(Exception):
+    """The claim lapsed, was replaced or is being stopped by the time its goal was queued; the queue is rolled back."""
+
+
 async def execute_task(task_id: uuid.UUID, agent_id: uuid.UUID, claim: TaskClaim | None = None) -> None:
     """Start the goal of a task in the agent's guest and leave it ``doing`` for the supervisor to settle.
 
@@ -41,7 +46,9 @@ async def execute_task(task_id: uuid.UUID, agent_id: uuid.UUID, claim: TaskClaim
     supervision target, and the model is the one the agent's normal turns use.
 
     Any start failure (task or agent gone, no company model, update gate, enqueue error) or cancellation gives the
-    claim back, token-fenced, with the reason in the task log: the task returns to pending and nothing is rerun.
+    claim back, token-fenced, with the reason in the task log: the task returns to pending and nothing is rerun. A
+    claim that is no longer startable when the goal is queued queues nothing and is left to whatever ended it (lease
+    recovery, the new claim or the pause).
     """
     if claim is None:
         claim = await claim_task(task_id, agent_id)
@@ -75,21 +82,31 @@ async def _start_goal(claim: TaskClaim, agent_id: uuid.UUID) -> None:
 
     objective, truncated = _objective(task)
     prepared = await prepare_openclaw_message(agent=agent, content=objective)
-    # The message and its log rows commit together, so a start that is cancelled or fails never leaves a goal queued.
-    async with connection_ctx():
-        queued = await enqueue_prepared_openclaw_message(
-            prepared, conversation_id=task_goal_conversation_id(claim.task_id, claim.token), deduplicate=False
-        )
-        if truncated:
+    # The message and its log rows commit together, so a start that is cancelled or fails never leaves a goal queued,
+    # and only while the claim may still start, checked after the model preparation and under the task row lock.
+    try:
+        async with connection_ctx():
+            queued = await enqueue_prepared_openclaw_message(
+                prepared, conversation_id=task_goal_conversation_id(claim.task_id, claim.token), deduplicate=False
+            )
+            if not await task_dao.lock_goal_start(claim):
+                raise _StartFencedError
+            if truncated:
+                _ = await task_log_dao.create(
+                    obj_in={
+                        "task_id": claim.task_id,
+                        "content": f"⚠️ The task text was cut to {OBJECTIVE_MAX_CHARS} characters for the goal",
+                    }
+                )
             _ = await task_log_dao.create(
                 obj_in={
                     "task_id": claim.task_id,
-                    "content": f"⚠️ The task text was cut to {OBJECTIVE_MAX_CHARS} characters for the goal",
+                    "content": f"🎯 Goal queued in the agent's guest (message {queued.id})",
                 }
             )
-        _ = await task_log_dao.create(
-            obj_in={"task_id": claim.task_id, "content": f"🎯 Goal queued in the agent's guest (message {queued.id})"}
-        )
+    except _StartFencedError:
+        logger.warning(f"[TaskExec] Task {claim.task_id} was stopped or lost its claim while starting; no goal queued")
+        return
     logger.info(f"[TaskExec] Goal of task {claim.task_id} queued as message {queued.id}")
 
 

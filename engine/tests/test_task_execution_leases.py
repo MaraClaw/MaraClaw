@@ -41,6 +41,7 @@ def execution(monkeypatch: pytest.MonkeyPatch):
         "enqueue_prepared_openclaw_message",
         AsyncMock(return_value=GatewayMessageRecord(uuid4(), agent.id, "Ship")),
     )
+    monkeypatch.setattr(task_executor.task_dao, "lock_goal_start", AsyncMock(return_value=True))
     monkeypatch.setattr(task_executor.task_log_dao, "create", AsyncMock())
     monkeypatch.setattr(task_executor, "connection_ctx", _no_transaction)
     model = AsyncMock(side_effect=AssertionError("starting a task goal must not call a model in the engine"))
