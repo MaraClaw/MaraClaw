@@ -77,11 +77,12 @@ async def _sync_atlassian_tools_for_agent(agent_id: uuid.UUID, api_key: str) -> 
     """Connect to Atlassian Rovo MCP and ensure all tools are seeded + assigned to this agent.
 
     Discovers tools from the MCP server, then in one transaction creates the missing Tool records, refreshes the
-    description and schema of existing ones, and enables this agent's assignments with only the given key.
+    description and schema of existing ones, and enables this agent's assignments with only the given key, encrypted.
     """
     from app.dao.tool_dao import agent_tool_dao, tool_dao
     from app.db.session import connection_ctx
     from app.services.mcp_client import MCPClient
+    from app.services.tool_config import encrypt_sensitive_fields
 
     logger.info(f"[AtlassianChannel] Syncing tools for agent {agent_id} ...")
     try:
@@ -104,7 +105,7 @@ async def _sync_atlassian_tools_for_agent(agent_id: uuid.UUID, api_key: str) -> 
         if tool_definition is not None:
             definitions[f"atlassian_rovo_{tool_definition['name']}"] = tool_definition
 
-    agent_tool_config: JsonObject = {"api_key": api_key}
+    agent_tool_config = encrypt_sensitive_fields({"api_key": api_key})
     async with connection_ctx() as db, db.raw.transaction():
         await agent_tool_dao.lock_inventory(agent_id)
         existing = {tool.name: tool.id for tool in await tool_dao.list_by_names(list(definitions))}

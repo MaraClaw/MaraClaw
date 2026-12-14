@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -6,12 +7,13 @@ import pytest
 from app.api import atlassian as atlassian_api
 from app.config import get_settings
 from app.core.json_types import JsonObject, JsonValue
-from app.core.security import encrypt_data
+from app.core.security import decrypt_data, encrypt_data
 from app.dao.tool_dao import agent_tool_dao, tool_dao
 from app.db.errors import DbError
 from app.records.channel_config import ChannelConfigRecord
 from app.records.user import UserRecord
-from app.services import atlassian_mcp_tools as atlassian
+from app.services import atlassian_mcp_tools as atlassian, mcp_client
+from app.services.agent_tool_exec.mcp_tools import _execute_mcp_tool
 from catalog_seed_fixtures import recorded_statements
 from test_mcp_installation_postgres import installation_db, inventory, refused_assignments
 
@@ -253,9 +255,44 @@ async def test_agent_sync_reenables_replaces_and_refreshes_its_assignments(
     # Then every assignment of this agent is enabled with only the new key, and the other agent's is untouched.
     rows = await agent_tool_dao.list_for_agent(agent)
     assert sorted(str(row.tool_id) for row in rows) == sorted(str(tool.id) for tool in tools.values())
-    assert all(row.enabled and row.config == {"api_key": "rovo-key"} for row in rows)
+    assert all(row.enabled and list(row.config) == ["api_key"] for row in rows)
+    assert {decrypt_data(str(row.config["api_key"]), get_settings().SECRET_KEY) for row in rows} == {"rovo-key"}
     (untouched,) = await agent_tool_dao.list_for_agent(other)
     assert (untouched.enabled, untouched.config) == (False, kept)
+
+
+async def test_synced_key_is_stored_encrypted_and_decrypted_at_execution(
+    installation_db: tuple[UUID, UUID, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an agent whose Atlassian channel synced one tool with its key.
+    agent, _, _ = installation_db
+    serve_atlassian(monkeypatch, [{"name": "jira_search", "description": "Jira"}])
+    await atlassian._sync_atlassian_tools_for_agent(agent, "rovo-key")
+    supplied_keys: list[str | None] = []
+
+    class Pool:
+        async def call_tool(
+            self,
+            *,
+            agent_id: UUID,
+            server_url: str,
+            api_key: str | None,
+            tool_name: str,
+            arguments: Mapping[str, JsonValue],
+        ) -> str:
+            supplied_keys.append(api_key)
+            return "pong"
+
+    monkeypatch.setattr(mcp_client, "mcp_session_pool", Pool())
+    # When the agent calls the synced tool.
+    result = await _execute_mcp_tool("atlassian_rovo_jira_search", {}, agent)
+    # Then the MCP call gets the original key, which the assignment holds only encrypted.
+    assert (result, supplied_keys) == ("pong", ["rovo-key"])
+    (row,) = await agent_tool_dao.list_for_agent(agent)
+    stored = row.config["api_key"]
+    assert isinstance(stored, str)
+    assert stored != "rovo-key"
+    assert decrypt_data(stored, get_settings().SECRET_KEY) == "rovo-key"
 
 
 async def test_agent_sync_statements_stay_flat_from_10_to_500_tools(
