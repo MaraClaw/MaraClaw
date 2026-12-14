@@ -6,7 +6,14 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query
 
 from app.core.security import get_current_user
-from app.records.organization_billing_settlement import BillingCode, BillingError, InvoiceKey
+from app.records.organization_billing_settlement import (
+    ATTEMPT_PAGE_LIMIT,
+    MAX_ATTEMPT_PAGE_LIMIT,
+    AttemptWindow,
+    BillingCode,
+    BillingError,
+    InvoiceKey,
+)
 from app.records.user import UserRecord
 from app.schemas.organization_billing import (
     OrganizationBillingDecision,
@@ -28,6 +35,14 @@ def payer_tenant(user: UserRecord) -> UUID:
     return user.tenant_id
 
 
+def attempt_window(
+    before_attempt_id: UUID | None = None,
+    limit: int = Query(ATTEMPT_PAGE_LIMIT, ge=1, le=MAX_ATTEMPT_PAGE_LIMIT),
+) -> AttemptWindow:
+    # Both detail lanes page older receipts by the oldest attempt of the window already shown.
+    return AttemptWindow(before_attempt_id, limit)
+
+
 @router.get(PAYER)
 async def list_organization_invoices(
     after: UUID | None = None, limit: int = Query(50, ge=1, le=100), user: UserRecord = Depends(get_current_user)
@@ -40,9 +55,9 @@ async def list_organization_invoices(
 
 @router.get(PAYER + "/{invoice_id}")
 async def get_organization_invoice(
-    invoice_id: UUID, user: UserRecord = Depends(get_current_user)
+    invoice_id: UUID, window: AttemptWindow = Depends(attempt_window), user: UserRecord = Depends(get_current_user)
 ) -> OrganizationBillingInvoiceDetail:
-    detail = await settlement.get_invoice(user.id, InvoiceKey(payer_tenant(user), invoice_id))
+    detail = await settlement.get_invoice(user.id, InvoiceKey(payer_tenant(user), invoice_id), window=window)
     return OrganizationBillingInvoiceDetail.model_validate(detail, from_attributes=True)
 
 
@@ -58,9 +73,12 @@ async def list_organization_invoice_reviews(
 
 @router.get(REVIEW + "/{tenant_id}/{invoice_id}")
 async def review_organization_invoice(
-    tenant_id: UUID, invoice_id: UUID, user: UserRecord = Depends(get_current_user)
+    tenant_id: UUID,
+    invoice_id: UUID,
+    window: AttemptWindow = Depends(attempt_window),
+    user: UserRecord = Depends(get_current_user),
 ) -> OrganizationBillingInvoiceDetail:
-    detail = await settlement.get_invoice(user.id, InvoiceKey(tenant_id, invoice_id), review=True)
+    detail = await settlement.get_invoice(user.id, InvoiceKey(tenant_id, invoice_id), review=True, window=window)
     return OrganizationBillingInvoiceDetail.model_validate(detail, from_attributes=True)
 
 

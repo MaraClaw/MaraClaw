@@ -2,10 +2,13 @@ import base64
 import csv
 import io
 import json
+import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import partial
+from pathlib import Path
 from typing import Literal, TypedDict
 from unittest.mock import AsyncMock
 from urllib.parse import urlsplit
@@ -14,28 +17,45 @@ import anyio
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from starlette.requests import ClientDisconnect
+from psycopg.conninfo import make_conninfo
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import StreamingResponse
 from starlette.types import Message, Scope
 
 from app.api import enterprise
+from app.core.json_types import str_from_row
 from app.dao.invitation_code_dao import invitation_code_dao
+from app.dao.invitation_delivery_dao import invitation_delivery_dao
+from app.dao.tenant_dao import tenant_dao
 from app.dao.tenant_email_dao import tenant_email_dao
 from app.db.errors import DbError
-from app.db.pool import get_pool
-from app.db.session import get_connection
+from app.db.pool import close_pool, get_pool, init_pool
+from app.db.session import connection_ctx, get_connection
+from app.schemas.schemas import UserInviteRequest
 from app.schemas.tenant_email import TenantEmailUpdate
-from app.services import email_config
+from app.services import email_config, invitation_email_worker, system_email_service
 from company_admission_fixtures import AdmissionScenario, admission_scenario
-from invitation_fixtures import new_member, put_code
+from invitation_fixtures import (
+    PUBLIC_BASE,
+    deliveries,
+    make_due,
+    new_member,
+    put_code,
+    queue_invitation,
+    sent_link,
+    use_relay,
+)
+from smtp_capture_server import SMTPScript, serve_smtp
 from smtp_sink_fixtures import SMTPSink, smtp_sink
 
 __all__ = ["admission_scenario", "smtp_sink"]
 
 CODES = "/api/enterprise/invitation-codes"
+INVITE = "/api/enterprise/invite-users"
 PAGE = f"{CODES}/page"
 EXPORT = f"{CODES}/export"
 EARLIER = datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=UTC)
+QUEUED = {"message": "Invitations queued for delivery"}
 
 
 @pytest.fixture
@@ -233,13 +253,16 @@ async def test_emailed_invitation_reaches_the_recipient_over_smtp_and_redeems_on
         headers=scenario.headers(scenario.genesis),
     )
 
-    # Then the existing response is unchanged and one bound, expiring, single-use code is stored.
+    # Then the response counts the queued invitation without claiming delivery, and one bound, expiring, single-use
+    # code is stored.
     assert response.status_code == 200, response.text
-    assert response.json() == {"invited": 1, "message": "Invitations sent successfully"}
+    assert response.json() == {"invited": 1, **QUEUED}
     [stored] = await rows(scenario)
     assert (stored["invited_email"], stored["max_uses"]) == ("mixed@example.com", 1)
     assert 47.9 < hours_from_now(stored["expires_at"]) <= 48
-    # And the relay delivered the code and link to that address with its expiry.
+    # And once the worker runs, the relay delivered the code and link to that address with its expiry.
+    assert smtp_sink.messages.empty()
+    await invitation_email_worker.run_pass()
     message = await anyio.to_thread.run_sync(smtp_sink.messages.get, True, 10)
     assert message["To"] == "mixed@example.com"
     payloads = [part.get_payload(decode=True) for part in message.walk() if part.get_content_type() == "text/plain"]
@@ -265,6 +288,207 @@ async def test_emailed_invitation_reaches_the_recipient_over_smtp_and_redeems_on
     assert (await scenario.db.fetchval("SELECT tenant_id FROM users WHERE id=%(i)s", {"i": recipient.id})) == (
         scenario.target_id
     )
+
+
+async def issued_codes(scenario: AdmissionScenario) -> dict[str, str]:
+    return {row["invited_email"]: row["code"] for row in await rows(scenario)}
+
+
+async def test_invitations_committed_before_a_restart_go_out_once_with_their_original_links(
+    admission_scenario: AdmissionScenario, admin_client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Given the company's relay, and an invite request whose process went away right after it committed.
+    scenario = admission_scenario
+    monkeypatch.setattr(enterprise.platform_service, "get_public_base_url", AsyncMock(return_value=PUBLIC_BASE))
+    with serve_smtp(tmp_path) as relay:
+        await use_relay(scenario, relay.port)
+        response = await admin_client.post(
+            INVITE, json={"emails": ["one@example.com", "Two@Example.com"]}, headers=scenario.headers(scenario.genesis)
+        )
+        dialed_by_the_request = len(relay.opened)
+        schema = str_from_row(await scenario.db.fetchval("SELECT current_schema()"))
+        await close_pool()
+        conninfo = make_conninfo(os.environ["BOOTSTRAP_TEST_DATABASE_URL"], options=f"-csearch_path={schema}")
+        _ = await init_pool(conninfo=conninfo, min_size=1, max_size=4)
+        monkeypatch.setattr(
+            enterprise.platform_service, "get_public_base_url", AsyncMock(return_value="https://moved.example.com")
+        )
+
+        # When the new process's worker runs two passes.
+        await invitation_email_worker.run_pass()
+        await invitation_email_worker.run_pass()
+        sessions = [await anyio.to_thread.run_sync(relay.sessions.get, True, 10) for _ in range(2)]
+        dialed = len(relay.opened)
+
+    # Then the request sent nothing, and each recipient got exactly one message with the link issued before the restart.
+    assert response.status_code == 200, response.text
+    assert response.json() == {"invited": 2, **QUEUED}
+    assert (dialed_by_the_request, dialed) == (0, 2)
+    codes = await issued_codes(scenario)
+    assert dict(sent_link(session) for session in sessions) == {
+        email: f"{PUBLIC_BASE}/transfer#code={code}" for email, code in codes.items()
+    }
+    assert {email: (row.status, row.attempts) for email, row in (await deliveries(scenario)).items()} == {
+        "one@example.com": ("sent", 1),
+        "two@example.com": ("sent", 1),
+    }
+
+
+async def test_a_failed_commit_leaves_neither_the_code_nor_its_email(
+    admission_scenario: AdmissionScenario, admin_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    # Given working company SMTP, a database that refuses to commit a queued email, and a sender that records calls.
+    scenario = admission_scenario
+    await use_relay(scenario, 9)
+    monkeypatch.setattr(enterprise.platform_service, "get_public_base_url", AsyncMock(return_value=PUBLIC_BASE))
+    sends: list[object] = []
+    monkeypatch.setattr(system_email_service, "send_smtp_email", lambda **kwargs: sends.append(kwargs))
+    await scenario.db.execute(
+        "CREATE FUNCTION refuse_commit() RETURNS trigger LANGUAGE plpgsql AS "
+        "$fn$BEGIN RAISE EXCEPTION 'commit refused'; END$fn$"
+    )
+    await scenario.db.execute(
+        "CREATE CONSTRAINT TRIGGER refuse_commit AFTER INSERT ON invitation_email_deliveries "
+        "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_commit()"
+    )
+
+    # When the invite request's commit fails.
+    with pytest.raises(Exception, match="commit refused"):
+        _ = await admin_client.post(
+            INVITE, json={"emails": ["one@example.com"]}, headers=scenario.headers(scenario.genesis)
+        )
+    await scenario.db.execute("DROP TRIGGER refuse_commit ON invitation_email_deliveries")
+
+    # And a caller's outer transaction fails after the invitations were issued inside it.
+    async def issue_inside_a_failing_caller() -> None:
+        async with connection_ctx():
+            _ = await enterprise._invite_users(
+                Request({"type": "http"}), UserInviteRequest(emails=["two@example.com"]), scenario.genesis
+            )
+            raise RuntimeError("caller failed")
+
+    with pytest.raises(RuntimeError, match="caller failed"):
+        await issue_inside_a_failing_caller()
+    await invitation_email_worker.run_pass()
+
+    # Then no code and no queued email survived either failure, and nothing was handed to SMTP.
+    assert await rows(scenario) == []
+    assert await deliveries(scenario) == {}
+    assert sends == []
+
+
+async def test_competing_workers_skip_a_live_attempt_and_a_lapsed_owner_cannot_settle_its_successor(
+    admission_scenario: AdmissionScenario,
+):
+    # Given three queued invitations, one of them row-locked by another worker's claim still in progress.
+    scenario = admission_scenario
+    for email in ("a@example.com", "b@example.com", "c@example.com"):
+        _ = await queue_invitation(scenario, email)
+    locked = await scenario.db.fetchval(
+        "SELECT d.invitation_id FROM invitation_email_deliveries d JOIN invitation_codes c ON c.id = d.invitation_id "
+        "WHERE c.invited_email = 'a@example.com'"
+    )
+    claim = partial(invitation_delivery_dao.claim_due, limit=10, lease_seconds=180, max_attempts=5)
+
+    # When two more workers claim while that lock is held, and again after it is released.
+    async with get_pool().connection() as other:
+        _ = await other.execute(
+            "SELECT 1 FROM invitation_email_deliveries WHERE invitation_id = %s FOR UPDATE", [locked]
+        )
+        first = await claim(now=datetime.now(UTC))
+        second = await claim(now=datetime.now(UTC))
+        await other.rollback()
+    third = await claim(now=datetime.now(UTC))
+
+    # Then every live attempt has exactly one owner.
+    assert sorted(attempt.to_email for attempt in first) == ["b@example.com", "c@example.com"]
+    assert second == []
+    assert [attempt.to_email for attempt in third] == ["a@example.com"]
+
+    # And once b's lease lapses and a worker takes it over, its old owner can no longer settle it, the new one can.
+    stale = next(attempt for attempt in first if attempt.to_email == "b@example.com")
+    later = stale.owner.lease_expires_at + timedelta(seconds=1)
+    fresh = next(attempt for attempt in await claim(now=later) if attempt.to_email == "b@example.com")
+    assert (fresh.owner.attempt, fresh.owner.claim_token == stale.owner.claim_token) == (2, False)
+    assert not await invitation_delivery_dao.settle(stale.owner, "sent", error=None, now=later)
+    assert await invitation_delivery_dao.settle(fresh.owner, "sent", error=None, now=later)
+    assert (await deliveries(scenario))["b@example.com"].status == "sent"
+
+
+async def test_an_invitation_redeemed_before_its_retry_is_retired_without_another_send(
+    admission_scenario: AdmissionScenario, tmp_path: Path
+):
+    # Given a relay that defers the recipient, and a queued invitation for them.
+    scenario = admission_scenario
+    recipient = await new_member(scenario, "late", email="late@example.com")
+    script = SMTPScript(refused_recipients=frozenset({"late@example.com"}), recipient_reply="451 try again later")
+    with serve_smtp(tmp_path, script) as relay:
+        await use_relay(scenario, relay.port)
+        code = await queue_invitation(scenario, "late@example.com")
+
+        # When the first attempt is deferred, the recipient redeems the code anyway, and the retry comes due.
+        await invitation_email_worker.run_pass()
+        deferred = (await deliveries(scenario))["late@example.com"]
+        redeemed = await scenario.client.post(
+            "/api/tenants/transfer",
+            json={"invitation_code": code, "password": "qa-password"},
+            headers=scenario.headers(recipient),
+        )
+        await make_due(scenario)
+        await invitation_email_worker.run_pass()
+        dialed = len(relay.opened)
+
+    # Then the retry retired the invitation instead of dialing the relay again.
+    assert (deferred.status, deferred.attempts, deferred.last_error) == ("pending", 1, "recipient_refused")
+    assert redeemed.status_code == 200, redeemed.text
+    retired = (await deliveries(scenario))["late@example.com"]
+    assert (retired.status, retired.attempts, retired.last_error, dialed) == ("retired", 1, "redeemed", 1)
+
+
+async def test_deleting_the_company_drops_its_queued_mail_even_from_a_live_claim(
+    admission_scenario: AdmissionScenario, monkeypatch: pytest.MonkeyPatch
+):
+    # Given two queued invitations of the target company, one already claimed by a worker.
+    scenario = admission_scenario
+    await use_relay(scenario, 9)
+    sends: list[object] = []
+    monkeypatch.setattr(system_email_service, "send_smtp_email", lambda **kwargs: sends.append(kwargs))
+    for email in ("one@example.com", "two@example.com"):
+        _ = await queue_invitation(scenario, email)
+    [claimed] = await invitation_delivery_dao.claim_due(
+        limit=1, lease_seconds=180, max_attempts=5, now=datetime.now(UTC)
+    )
+
+    # When the company is deleted before that worker hands its message over, and the worker runs again.
+    await tenant_dao.delete_cascade(scenario.target_id)
+    handoff = await invitation_delivery_dao.begin_handoff(claimed.owner, now=datetime.now(UTC))
+    await invitation_email_worker.run_pass()
+
+    # Then the queued mail went with the company and nothing reached SMTP.
+    assert handoff == "lost"
+    assert await scenario.db.fetchval("SELECT count(*) FROM invitation_email_deliveries") == 0
+    assert sends == []
+
+
+async def test_baseline_rerun_restores_the_due_index_and_schedules_no_existing_invitation(
+    admission_scenario: AdmissionScenario,
+):
+    # Given codes issued before the queue existed and a database that lost the due-work index.
+    db = admission_scenario.db
+    _ = await put_code(admission_scenario, "BEFORE-THE-QUEUE")
+    index = "SELECT pg_get_indexdef(to_regclass('ix_invitation_email_deliveries_due'))"
+    created = await db.fetchval(index)
+    await db.execute("DROP INDEX ix_invitation_email_deliveries_due")
+    baseline = await anyio.Path("scripts/schema_baseline.sql").read_text()
+
+    # When bootstrap runs twice more.
+    await db.execute(baseline)
+    await db.execute(baseline)
+
+    # Then the bounded partial index is back exactly and no existing invitation was given an email.
+    assert "(available_at, invitation_id) WHERE (status = 'pending'::text)" in str(created)
+    assert await db.fetchval(index) == created
+    assert await deliveries(admission_scenario) == {}
 
 
 @dataclass(frozen=True)

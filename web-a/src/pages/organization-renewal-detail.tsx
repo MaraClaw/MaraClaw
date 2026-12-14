@@ -14,7 +14,7 @@ import { renewalDetailOptions } from '@/hooks/organization-renewal-options'
 import { useAuth } from '@/hooks/use-auth'
 import { useRenewalMutation } from '@/hooks/use-organization-renewal-mutation'
 import { useTranslation } from '@/hooks/use-translation'
-import { canUploadRenewalReceipt, latestRenewalAttempt, renewalIdSchema, type RenewalInvoice } from '@/lib/organization-renewal-api'
+import { canUploadRenewalReceipt, renewalIdSchema, type RenewalInvoice } from '@/lib/organization-renewal-api'
 import { renewalAccessRefused, renewalErrorKey } from '@/lib/organization-renewal-errors'
 import { canPayOrganizationRenewals, canReviewOrganizationRenewals } from '@/lib/types/auth-guards'
 
@@ -46,7 +46,7 @@ function RenewalDetailContent({ invoice }: { readonly invoice: RenewalInvoice })
   </div>
 
   const data = detail.data
-  const latest = latestRenewalAttempt(data)
+  const latest = data.latest_attempt
   const writable = detail.fetchStatus === 'idle'
   const review = invoice.kind === 'review'
   return <>
@@ -66,9 +66,9 @@ function RenewalDetailContent({ invoice }: { readonly invoice: RenewalInvoice })
       ? <RenewalUploadForm draft={draft} pending={change.isPending} ready={writable} onSelect={setDraft}
           onUpload={(selected) => submit({ kind: 'upload', ...selected })} />
       : null}
-    <RenewalReceiptHistory detail={data} invoice={invoice} />
+    <RenewalReceiptHistory key={`receipts/${latest?.id ?? 'none'}`} detail={data} invoice={invoice} />
     {review && data.invoice.paid_at === null && latest?.action === null
-      ? <RenewalDecisionForm key={latest.id} invoice={data.invoice} pending={change.isPending} ready={writable}
+      ? <RenewalDecisionForm key={latest.id} invoice={data.invoice} attempt={latest} pending={change.isPending} ready={writable}
           onDecision={(decision) => submit({ kind: 'decision', attemptId: latest.id, decision })} />
       : null}
   </>

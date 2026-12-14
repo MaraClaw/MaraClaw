@@ -369,6 +369,26 @@ async def test_no_goal_while_the_start_is_delivered_asks_again_until_the_goal_sh
     log.assert_not_awaited()
 
 
+async def test_no_goal_retries_if_dispatch_reclaims_the_start_before_cancellation(
+    monkeypatch: pytest.MonkeyPatch, pause: tuple[AsyncMock, AsyncMock], messages: tuple[AsyncMock, AsyncMock]
+) -> None:
+    paused, log = pause
+    latest, cancel = messages
+    task = running()
+    queued = start_message(task, GatewayMessageStatus.PENDING)
+    latest.side_effect = [RuntimeError("lookup unavailable"), queued]
+    cancel.return_value = False
+    stopped = GoalPauseOutcome(GoalPauseResult.PAUSED, "paused", None)
+    paused.side_effect = [GoalPauseOutcome(GoalPauseResult.NO_GOAL, None, None), stopped]
+    nap = AsyncMock()
+    monkeypatch.setattr(supervisor.anyio, "sleep", nap)
+
+    assert await supervisor.stop_task_goal(task, "note") == stopped
+    cancel.assert_awaited_once_with(queued.id, task.agent_id, result=supervisor.START_CANCELLED_RESULT)
+    nap.assert_awaited_once_with(supervisor.START_RETRY_SECONDS)
+    log.assert_not_awaited()
+
+
 @pytest.mark.parametrize("finished", [GatewayMessageStatus.COMPLETED, None])
 async def test_no_goal_with_no_start_in_flight_returns_quietly(
     monkeypatch: pytest.MonkeyPatch, pause, messages: tuple[AsyncMock, AsyncMock], finished: GatewayMessageStatus | None

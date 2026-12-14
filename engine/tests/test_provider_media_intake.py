@@ -10,7 +10,7 @@ from tests.channel_media_fixtures import claim_store, set_attachment_limit
 from tests.im_webhook_fixtures import AGENT_ID
 from tests.provider_media_fixtures import PROVIDERS, REAL_CLIENT, media_case
 
-from app.services.channels import discord_media, google_chat_media, teams_media
+from app.services.channels import discord_intake, discord_media, google_chat_media, teams_media
 from app.services.channels.media_limits import MediaBudget, skipped_attachments_note
 from app.services.storage_runtime.quota_errors import StorageQuotaError
 
@@ -30,7 +30,8 @@ async def test_provider_media_reaches_durable_acceptance_with_canonical_storage_
     assert result is None or (
         isinstance(result, httpx.Response) and result.status_code == (202 if name == "discord_interaction" else 200)
     )
-    native = case.replay.call_args.args[0]
+    # The event the provider surface built; a slash command's worker rebuilds it from the intake and must match it.
+    native = case.replay.call_args_list[0].args[0]
     enriched = case.accept.call_args.args[0]
     assert native.text == caption
     assert enriched.fingerprint() == native.fingerprint()
@@ -48,7 +49,7 @@ async def test_provider_media_reaches_durable_acceptance_with_canonical_storage_
     request = case.requests[-1]
     assert case.clients[-1]["origin"] == f"{request.url.scheme}://{request.url.host}"
     if name == "discord_interaction":
-        assert case.requests[0].url.path == "/api/v10/interactions/3/interaction-canary/callback"
+        assert case.requests[0].url.path == f"/api/v10/interactions/{case.interaction_id}/interaction-canary/callback"
         assert case.requests[0].content == b'{"type":5}'
         assert "authorization" not in case.requests[0].headers
         assert case.clients[0]["origin"] == "https://discord.com"
@@ -85,7 +86,7 @@ async def test_provider_surfaces_limit_media_before_io_and_keep_the_original_fin
     assert result is None or (
         isinstance(result, httpx.Response) and result.status_code == (202 if name == "discord_interaction" else 200)
     )
-    native = case.replay.call_args.args[0]
+    native = case.replay.call_args_list[0].args[0]
     enriched = case.accept.call_args.args[0]
     downloads = [request for request in case.requests if request.url.host != "discord.com"]
     paths = [f"workspace/uploads/report{index}.docx" for index in range(2)]
@@ -103,7 +104,7 @@ async def test_provider_surfaces_limit_media_before_io_and_keep_the_original_fin
 
 @pytest.mark.parametrize("module", [discord_media, teams_media, google_chat_media])
 async def test_provider_media_keeps_quota_failure_typed(monkeypatch, tmp_path, module):
-    name = "discord_interaction" if module is discord_media else "teams" if module is teams_media else "google_chat"
+    name = "discord_gateway" if module is discord_media else "teams" if module is teams_media else "google_chat"
     case = media_case(name, monkeypatch, tmp_path)
     failure = StorageQuotaError("quota-canary")
     monkeypatch.setattr(module, "store_agent_upload", AsyncMock(side_effect=failure))
@@ -126,11 +127,13 @@ async def test_revoked_sender_is_reauthorized_before_media_io(monkeypatch, tmp_p
     case.accept.assert_not_awaited()
 
 
-async def test_discord_defers_before_a_blocked_download_and_waits_for_durable_acceptance(monkeypatch, tmp_path):
+async def test_discord_answers_before_a_stalled_download_and_the_worker_waits_for_durable_acceptance(
+    monkeypatch, tmp_path
+):
+    # Given: a CDN host that holds the download until the test releases it
     case = media_case("discord_interaction", monkeypatch, tmp_path)
     downloading, release = anyio.Event(), anyio.Event()
     calls = []
-    results = []
 
     async def response(request):
         calls.append(request.url.host)
@@ -144,19 +147,19 @@ async def test_discord_defers_before_a_blocked_download_and_waits_for_durable_ac
     monkeypatch.setattr(
         discord_media, "public_http_client", lambda **kwargs: REAL_CLIENT(transport=httpx.MockTransport(response))
     )
-
-    async def invoke():
-        results.append(await case.invoke(monkeypatch, "caption"))
-
-    async with anyio.create_task_group() as tasks:
-        tasks.start_soon(invoke)
-        await downloading.wait()
-        assert calls == ["discord.com", "cdn.discordapp.com"]
-        case.accept.assert_not_awaited()
-        assert not results
-        release.set()
-    assert results[0].status_code == 202
-    assert results[0].content == b""
+    # When: the slash command is delivered
+    result = await case.deliver_interaction(monkeypatch, "caption", [case.raw])
+    # Then: the empty 202 follows the deferral, before any download
+    assert (result.status_code, result.content) == (202, b"")
+    assert calls == ["discord.com"]
+    # And: the worker accepts the turn only once the stalled download has finished
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(discord_intake.run_pass)
+            await downloading.wait()
+            assert calls == ["discord.com", "cdn.discordapp.com"]
+            case.accept.assert_not_awaited()
+            release.set()
     case.accept.assert_awaited_once()
 
 
@@ -183,11 +186,13 @@ async def test_discord_callback_retry_contract_and_errors_are_bounded(
     assert isinstance(result, httpx.Response)
     if already_acknowledged:
         assert result.status_code == 202
+        assert calls == ["discord.com", "cdn.discordapp.com"]
         case.accept.assert_awaited_once()
     else:
         assert result.status_code == 502
         assert "interaction-canary" not in result.text
         assert calls == ["discord.com"]
+        assert case.intakes.phases() == ["refused"]
         case.accept.assert_not_awaited()
 
 

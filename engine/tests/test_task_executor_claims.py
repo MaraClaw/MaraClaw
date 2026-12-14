@@ -70,6 +70,10 @@ def run(monkeypatch: pytest.MonkeyPatch) -> Start:
         events.append("log")
         logs.append(str(obj_in["content"]))
 
+    async def lock_goal_start(owner: TaskClaim) -> bool:
+        events.append("fence")
+        return task.status is TaskStatus.DOING and owner.token == task.claim_token
+
     @asynccontextmanager
     async def transaction() -> AsyncGenerator[None]:
         events.append("begin")
@@ -80,6 +84,7 @@ def run(monkeypatch: pytest.MonkeyPatch) -> Start:
     monkeypatch.setattr(task_executor.task_dao, "release", release)
     monkeypatch.setattr(task_executor.task_dao, "get_for_agent", AsyncMock(return_value=task))
     monkeypatch.setattr(task_executor.task_dao, "get", AsyncMock(return_value=task))
+    monkeypatch.setattr(task_executor.task_dao, "lock_goal_start", lock_goal_start)
     monkeypatch.setattr(task_executor.task_log_dao, "create", add_log)
     monkeypatch.setattr(task_executor.agent_dao, "get", AsyncMock(return_value=agent))
     monkeypatch.setattr(task_executor, "connection_ctx", transaction)
@@ -127,7 +132,7 @@ async def test_the_message_and_its_log_rows_commit_in_one_transaction(run: Start
 
     await task_executor.execute_task(run.task.id, run.agent.id)
 
-    assert run.events == ["begin", "enqueue", "log", "log", "commit"]
+    assert run.events == ["begin", "enqueue", "fence", "log", "log", "commit"]
 
 
 @pytest.mark.parametrize(

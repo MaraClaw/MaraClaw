@@ -9,19 +9,20 @@ import { Card, CardContent, CardHeader } from '@/components/ui/card'
 import { Label } from '@/components/ui/label'
 import { useTranslation } from '@/hooks/use-translation'
 import { formatVnd } from '@/lib/capacity-format'
-import { renewalNoteLimit, type OrganizationBillingDecision, type OrganizationBillingInvoice } from '@/lib/organization-renewal-api'
+import { renewalNoteLimit, type OrganizationBillingAttempt, type OrganizationBillingDecision, type OrganizationBillingInvoice } from '@/lib/organization-renewal-api'
 
 const noteForm = z.object({
   note: z.string().trim().refine((value) => [...value].length <= renewalNoteLimit, 'Use 1,000 characters or fewer.'),
 })
 
-export function RenewalDecisionForm({ invoice, pending, ready, onDecision }: {
+export function RenewalDecisionForm({ invoice, attempt, pending, ready, onDecision }: {
   readonly invoice: OrganizationBillingInvoice
+  readonly attempt: OrganizationBillingAttempt
   readonly pending: boolean
   readonly ready: boolean
   readonly onDecision: (decision: OrganizationBillingDecision) => void
 }) {
-  const { t, locale, owned } = useTranslation()
+  const { t, locale, owned, number } = useTranslation()
   const field = useId()
   const [checked, setChecked] = useState(false)
   const form = useForm({ resolver: zodResolver(noteForm), defaultValues: { note: '' } })
@@ -36,6 +37,7 @@ export function RenewalDecisionForm({ invoice, pending, ready, onDecision }: {
   return <Card>
     <CardHeader>
       <h2 className="font-display text-lg font-semibold">{t('Review latest receipt')}</h2>
+      <p className="text-sm font-medium">{t('Applies to receipt attempt {number}: {filename}', { number: number(attempt.number), filename: attempt.filename })}</p>
       <p className="text-sm text-muted-foreground">{t('Approval marks the invoice paid. The organization can read your review note.')}</p>
     </CardHeader>
     <CardContent>

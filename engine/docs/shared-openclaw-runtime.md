@@ -528,7 +528,11 @@ log row. Its `conversation_id` is `task:<task_uuid>:<claim_token_uuid>` and it h
 agent. The task stays `doing`. `openclaw_turns.is_task_goal_message` recognises the message by that conversation shape
 and the missing senders, which a human chat message or an agent-to-agent message never lacks, and `runtime_session_key`
 gives it the guest session `agent:main:hook:maraclaw:task:<task_uuid>:<claim_token_uuid>`, so each attempt has its own
-session. A start that fails (the task or the agent is gone, the company has no model, the update gate refuses, the
+session. After the insert, the same transaction locks the task row `FOR SHARE` (`task_dao.lock_goal_start`) and
+commits only while the claim is still `doing` under its token with a live lease and no chat pause has saved it as
+`stopping`; otherwise it rolls back and leaves the task to whatever ended the claim. A chat pause locks that row before
+it saves `stopping` (`chat_goal_operation_dao.begin_stop`), so its stop finds a start queued first, and a start that
+comes later queues nothing. A start that fails (the task or the agent is gone, the company has no model, the update gate refuses, the
 enqueue fails) or is cancelled gives the claim back with `task_dao.release`, fenced on the token: the task returns to
 `pending` with the reason in its log, and nothing reruns it.
 
@@ -646,11 +650,11 @@ route answers 409 and names the limit (or says the task already runs).
 A member can start, check and pause a task goal from a chat by typing `/goal` (grammar and surfaces:
 [channels](channels.md#the-goal-command)). Chat is a front door to the pipeline above, not a second runtime: a start
 creates a normal `todo` task owned by the sender, claims it and runs it as a task goal, and the supervisor settles it
-like any other. The code is `chat_goal_command.py` (the parser), `chat_goal.py` (start, status, pause, replies and the
-end notice), `chat_goal_web.py` (the web answer), the `command` branch of `chat_submissions.accept_submission`,
-`_answer_goal_command` in `websocket.py`, and the `/goal` hook in `accept_channel_event` (`channels/submissions.py`). The
-tasks table gets two columns for it, `origin_session_id` and `origin_key`. They exist in the fresh baseline only; no
-existing-database upgrade is supplied.
+like any other. `chat_goal_command.py` parses the command. Both `chat_submissions.accept_submission` and
+`channels/submissions.accept_channel_event` record the operation in the same transaction as the message or receipt.
+`chat_goal.py` runs it after commit. If that process stops, `chat_goal_worker.py` can take over an unfinished
+`chat_goal_operations` row once its hold lapses. The recorded result, dispatch attempt, reply and completion are
+separate checkpoints. Reinstalling the baseline does not turn old messages into commands.
 
 ### Start
 
@@ -667,7 +671,9 @@ and returns the existing task, so a replayed message never starts a second goal.
 A claim the tier refuses (see Concurrency) rolls the whole transaction back: nothing is created, and the reply says the
 agent already runs as many goals as its plan allows. REST and the tool leave a `pending` task instead; chat differs on
 purpose, because a pending row nobody sees helps no one. `execute_task` is scheduled after the transaction commits, so it
-never races its own row. `run_goal_command` has to be called outside any open transaction, because the claim takes an
+never races its own row. The result and task claim commit together. Dispatch is marked before guest work, so recovery
+does not blindly repeat an uncertain start. Recovery dispatches only a claim that may still start on the database clock
+(`task_dao.goal_startable`), so a lapsed lease or a pause in progress starts nothing. `run_goal_operation` runs outside any open transaction, because the claim takes an
 exclusive lock on the `agents` row, which the accept transactions avoid. A start is not charged a daily message, as
 creating a task through REST or the tool is not; the tier's slots and the run budget bound its cost. The goal sees only
 the objective.
@@ -679,13 +685,16 @@ chat (those with an `origin_key`), oldest first: the title cut to 80 characters,
 latest task log line, redacted like any agent reply, with its whitespace collapsed and cut to 200 characters. It never
 asks the guest.
 
-`/goal pause` stops every such goal the caller has on that agent, whichever chat it was started from; in a group it still
-touches only the caller's own. It replies at once. A background task then runs, for each goal, `stop_task_goal` (the stop
+`/goal pause` captures the caller's running goals at acceptance, whichever chat they came from. Each
+`chat_goal_pause_targets` row identifies one task and the execution it held then. A replacement execution is left
+alone. The command replies at once. `chat_goal_pause.py` then runs, for each captured goal, `stop_task_goal` (the stop
 under Cancelling) and returns the task to `pending`, fenced on its claim token, with the log row `Paused from chat.`. One
 outcome message follows in the chat the command came from, with one line per goal: paused; already ended (the claim had
 moved first, so the task keeps what the supervisor settled, even when that settle wrote a log row while the stop ran); or could not stop (the task is `pending` anyway and the goal
 may keep running in the guest until it ends). A paused task is run again from the Tasks page as a fresh run; there is no
-`/goal resume`.
+`/goal resume`. If the worker stopped after recording that a stop was underway but before saving its outcome,
+recovery reports that stop as unconfirmed rather than sending it again. A reply that could not be posted stays
+eligible for recovery with increasing delays of up to 15 minutes. Retrying the reply does not repeat the guest work.
 
 ### Web path
 
@@ -700,13 +709,11 @@ an id derived from the key, and one `done` frame to the sender's sockets of the 
 no turn runs.
 
 A resent `client_submission_id` is a replay: `AcceptedSubmission.command` carries the command parsed from the stored
-message. When its ack was already posted (`chat_goal.posted_reply`), the handler does not run again, because a pause
-would act on goals started since; the socket gets the stored ack back as a `done`, so the client leaves its busy state.
-When no ack was posted (the engine died between the accept commit and the post, or the handler failed), the handler
-runs again: a start finds its task through `origin_key` and creates nothing, and the ack row is posted once. A handler
+message. When its ack was already posted (`chat_goal_reply.posted_reply`), the socket gets that ack back as a `done`,
+so the client leaves its busy state. Replay can take over an unfinished operation without a live owner, even if the
+ack was posted but the separate pause outcome was not. A handler
 that fails after the commit sends a non-fatal `error` frame (the message is stored, and the start may already have
-committed, so the text tells the user to send `/goal status` before trying again). Resending the same message (the same
-`client_submission_id`) runs the handler only when no ack was posted; typing the command again is a new message with a
+committed, so the text tells the user to send `/goal status` before trying again). Typing the command again is a new message with a
 new `client_submission_id`, so it starts a second goal or gets the busy reply.
 
 ### Provider path
@@ -717,9 +724,8 @@ than `text` give no command and stay plain turns. The command is handled after s
 reservation, the chat binding and the Personal early return, and before `charge_conversation_quota`; it writes nothing to
 the web transcript and enqueues no turn. The handler (`_run_goal`) runs after the acceptance transaction committed, also
 on a replay, under the key `im:` plus a SHA-256 of the config id, provider and event key, so a provider redelivery repairs
-a crash after the commit without a second task or acknowledgement. A redelivery whose acknowledgement was already
-posted (`chat_goal.posted_reply`: the gateway row under the key's reply id) runs nothing, because the command would act on
-the goals the chat has now. The reply is a completed conversation-less gateway row
+a crash after the commit without a second task or acknowledgement. Recovery uses the original reply session even
+when a provider filters redeliveries. The reply is a completed conversation-less gateway row
 (`routing_reason` `chat_reply`, `create_chat_reply_source`) with one `im` report intent pinned to the chat's reply
 session, delivered by `gateway_report_relay`. For a direct message the reply session is the provider chat, not the
 sender's canonical web session; for a group it is the group session. The row names the sender, because a private Zalo Bot
@@ -729,7 +735,7 @@ and never re-runs the handler.
 
 ### End notice
 
-`chat_goal.post_end_notice(task_id, claim_token, end, note)` posts one message to the chat a goal was started from, for
+`chat_goal_reply.post_end_notice(task_id, claim_token, end, note)` posts one message to the chat a goal was started from, for
 every end of a claim that no person stopped. `GoalEnd` (`task_lease.py`) names them:
 
 - `complete`: the goal finished.

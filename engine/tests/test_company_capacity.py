@@ -577,8 +577,6 @@ async def test_registration_into_a_full_company_creates_no_user(monkeypatch: pyt
 
 
 async def test_invitations_are_refused_up_front_when_the_company_has_no_free_account(monkeypatch: pytest.MonkeyPatch):
-    from fastapi import BackgroundTasks
-
     from app.api import enterprise as enterprise_api
     from app.schemas.schemas import UserInviteRequest
 
@@ -587,9 +585,11 @@ async def test_invitations_are_refused_up_front_when_the_company_has_no_free_acc
     db = SimpleNamespace()
     gate = AsyncMock(side_effect=CompanyAccountLimitReachedError(5, 5))
     create_code = AsyncMock()
+    queue_email = AsyncMock()
     monkeypatch.setattr(enterprise_api, "optional_connection_ctx", _admin_ctx(db))
     monkeypatch.setattr(enterprise_api, "require_account_slot", gate)
     monkeypatch.setattr(enterprise_api.invitation_code_dao, "create", create_code)
+    monkeypatch.setattr(enterprise_api.invitation_delivery_dao, "issue", queue_email)
     monkeypatch.setattr(enterprise_api.tenant_dao, "get", AsyncMock(return_value=tenant))
     monkeypatch.setattr(enterprise_api, "_ensure_invitation_email_enabled", AsyncMock())
     monkeypatch.setattr(
@@ -606,10 +606,10 @@ async def test_invitations_are_refused_up_front_when_the_company_has_no_free_acc
         _ = await enterprise_api._invite_users(
             Request({"type": "http", "headers": []}),
             UserInviteRequest(emails=["a@example.com"]),
-            BackgroundTasks(),
             admin,
         )
     create_code.assert_not_awaited()
+    queue_email.assert_not_awaited()
 
 
 # ── email verification activates memberships only where the company has room ──

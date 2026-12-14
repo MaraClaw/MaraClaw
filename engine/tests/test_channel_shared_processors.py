@@ -19,7 +19,7 @@ from app.records.channel_config import ChannelConfigRecord
 from app.records.chat import ChatSessionRecord
 from app.services import dingtalk_stream, discord_gateway, openclaw_routing, wechat_message_processor, wecom_stream
 from app.services.channel_user_service import ChannelUserResolutionError
-from app.services.channels import binding, submissions
+from app.services.channels import binding, submissions, wecom_kf
 from app.services.channels.media_limits import READ_CHUNK_BYTES, MediaBudget, too_large_note
 from app.services.channels.stream_source import stream_source
 from app.services.dingtalk_stream import DingTalkStreamManager
@@ -122,17 +122,13 @@ async def invoke_processor(name, pipeline, *, group=False, native_id="native-id"
                 image_base64_list=["data:image/jpeg;base64,aGVsbG8="],
                 saved_file_paths=["workspace/uploads/photo.jpg"],
             )
-        case "wecom" | "wecom_kf":
+        case "wecom":
             await wecom._process_wecom_text(
-                agent.id,
-                config,
-                "external-id",
-                "hello",
-                is_kf=name == "wecom_kf",
-                chat_id="chat-id" if group else "",
-                message_id=native_id,
-                kf_msg_id=native_id if name == "wecom_kf" else None,
+                agent.id, config, "external-id", "hello", chat_id="chat-id" if group else "", message_id=native_id
             )
+        case "wecom_kf":
+            message = wecom_kf.KFMessage("text", native_id, "external-id", "hello", "", ())
+            await wecom_kf.accept_kf_message(config, message, None)
         case "wecom_stream":
             await wecom_stream._process_wecom_stream_message(
                 agent.id,

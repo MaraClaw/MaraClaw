@@ -6,9 +6,10 @@ files in `directory` as it arrives and never held whole, so a test can measure t
 read the files afterwards. The server shares no code with the sender: it splits the payload into lines itself, undoes
 the dot-stuffing itself, and counts the lines that do not end in CRLF.
 
-The server speaks plain SMTP (no STARTTLS, no AUTH) and advertises SIZE. `SMTPScript` makes it refuse recipients, a
-sender over a size limit, or the message, or hold its answer to the message until the test sets `hold_reply`
-(`SMTPServer.payload_received` says when the whole payload has arrived). Commands are recorded with their verb in upper
+The server speaks plain SMTP (no STARTTLS, no AUTH) and advertises SIZE. `SMTPScript` makes it refuse recipients (with
+`recipient_reply`), a sender over a size limit, or the message, hold its answer to the message until the test sets
+`hold_reply` (`SMTPServer.payload_received` says when the whole payload has arrived), or hang up after the payload
+without answering (`close_after_payload`). Commands are recorded with their verb in upper
 case, and `SMTPServer.opened` lists every connection from its greeting on, so "no connection was made" is an exact claim.
 """
 
@@ -28,9 +29,11 @@ class SMTPScript:
     """What the server answers instead of its usual 250."""
 
     refused_recipients: frozenset[str] = frozenset()
+    recipient_reply: str = "550 no such user"
     size_limit: int = 0
     data_reply: str = "250 queued"
     hold_reply: threading.Event | None = None
+    close_after_payload: bool = False
 
 
 @dataclass
@@ -110,13 +113,15 @@ def serve_smtp(directory: Path, script: SMTPScript | None = None) -> Generator[S
                     recipient = rest.partition(":")[2].split()[0].strip("<>")
                     if recipient in script.refused_recipients:
                         session.refused.append(recipient)
-                        self._say("550 no such user")
+                        self._say(script.recipient_reply)
                     else:
                         session.accepted.append(recipient)
                         self._say("250 recipient ok")
                 elif command == "DATA":
                     self._say("354 end data with <CR><LF>.<CR><LF>")
                     self._receive(session)
+                    if script.close_after_payload:
+                        return
                     if script.hold_reply is not None:
                         assert script.hold_reply.wait(timeout=30)
                     self._say(script.data_reply)

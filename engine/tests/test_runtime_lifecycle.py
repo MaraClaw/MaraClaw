@@ -39,14 +39,17 @@ from test_runtime_bootstrap_retirement import seed_calls
 from worker_progress_fixtures import (
     CONNECTOR_BUDGETED_LOOPS,
     PROCESS_BUDGETED_LOOPS,
+    RECOVERY_PASSES,
     SUPERVISED_WORKER_LOOPS,
     UNSUPERVISED_WORKER_LOOPS,
     WORKER_BUDGETED_LOOPS,
     Incarnations,
     Pacing,
+    WorkerHTTP,
+    worker_http,
 )
 
-__all__ = ["producer_admission", "seed_calls"]
+__all__ = ["producer_admission", "seed_calls", "worker_http"]
 
 
 @pytest.fixture(autouse=True)
@@ -452,12 +455,13 @@ async def test_runtime_role_matrix(monkeypatch: pytest.MonkeyPatch, role: str, b
     start_reconciler_stopped = asyncio.Event()
     burst_started = asyncio.Event()
     burst_stopped = asyncio.Event()
-    new_workers = ("cache-invalidation-recovery", "auth_email", "broadcast_fanout")
+    new_workers = ("cache-invalidation-recovery", "auth_email", "broadcast_fanout", *RECOVERY_PASSES)
     worker_started = {name: asyncio.Event() for name in new_workers}
     worker_stopped = {name: asyncio.Event() for name in new_workers}
 
     def required_worker(name: str) -> Callable[[], Awaitable[None]]:
-        async def run() -> None:
+        async def run(*_args: object) -> None:
+            assert "pool" in events
             worker_started[name].set()
             try:
                 await asyncio.Event().wait()
@@ -544,6 +548,8 @@ async def test_runtime_role_matrix(monkeypatch: pytest.MonkeyPatch, role: str, b
         cache_invalidation_worker, "start_cache_invalidation_worker", required_worker("cache-invalidation-recovery")
     )
     monkeypatch.setattr(organization_admission_email_worker, "start_organization_admission_email_worker", loop)
+    for name, path in RECOVERY_PASSES.items():
+        monkeypatch.setattr(path, required_worker(name))
     monkeypatch.setattr(readiness, "ping_pool", probe)
     monkeypatch.setattr(readiness, "ping_redis", probe)
     manager = ChildManager(events)
@@ -1040,7 +1046,7 @@ async def test_worker_start_registers_progress_budgets_through_the_injected_cloc
         return True
 
     def budgeted(name: str) -> Callable[[], Awaitable[None]]:
-        async def run() -> None:
+        async def run(*_args: object) -> None:
             await beat.wait()
             loop_progress().beat()
             beaten.append(name)
@@ -1070,6 +1076,8 @@ async def test_worker_start_registers_progress_budgets_through_the_injected_cloc
     ):
         monkeypatch.setattr(module, attribute, budgeted(name))
     monkeypatch.setattr(lifecycle, "sample_event_loop_lag", lambda _interval: budgeted("event_loop_lag")())
+    for name, path in RECOVERY_PASSES.items():
+        monkeypatch.setattr(path, budgeted(name))
     monkeypatch.setattr(trigger_daemon, "start_trigger_daemon", budgeted("trigger_daemon"))
     monkeypatch.setattr(agent_start_reconciler, "agent_start_reconciler_loop", budgeted("agent_start_reconciler"))
     monkeypatch.setattr(scheduler, "start_scheduler", budgeted("agent_scheduler"))
@@ -1513,11 +1521,13 @@ def worker_runtime(
     async def noop(*_args: object) -> None:
         return None
 
-    async def parked() -> None:
+    async def parked(*_args: object) -> None:
         await asyncio.Event().wait()
 
     for module_path, attribute in WORKER_LOOP_STARTS:
         monkeypatch.setattr(importlib.import_module(module_path), attribute, replaced.get(attribute, parked))
+    for name, path in RECOVERY_PASSES.items():
+        monkeypatch.setattr(path, replaced.get(name, parked))
     monkeypatch.setattr(audit_logger, "write_audit_log", noop)
     monkeypatch.setattr(lifecycle, "configure_logging", lambda **_kwargs: None)
     monkeypatch.setattr(lifecycle, "intercept_standard_logging", lambda: None)
@@ -1564,7 +1574,97 @@ async def test_worker_start_supervises_the_audited_loops_with_the_configured_bud
         await runtime.stop()
 
 
-async def test_admission_email_restarts_only_after_the_abandoned_sends_settle(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_recovery_beats_only_after_a_finished_pass_and_stops_claiming_at_drain(worker_http: WorkerHTTP) -> None:
+    from app.db.errors import DbError
+    from app.runtime.recovery import PROGRESS_BUDGET_SECONDS, recovery_loop
+
+    pacing = worker_http.pacing
+    runtime = worker_http.runtime
+    stalled = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def run_pass() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("connection lost")
+        if calls == 2:
+            raise ExceptionGroup("invitation settlements", [DbError("connection lost"), OSError("disconnected")])
+        if calls == 4:
+            stalled.set()
+            await release.wait()
+
+    _ = worker_http.start_loop(
+        "recovery",
+        recovery_loop(runtime.readiness, run_pass, sleep=pacing.wait),
+        budget_seconds=PROGRESS_BUDGET_SECONDS,
+    )
+    pacing.now = PROGRESS_BUDGET_SECONDS + 1
+    assert await pacing.next_wait() == 1
+    await worker_http.ready(expected=False)
+    pacing.release()
+    assert await pacing.next_wait() == 2
+    await worker_http.ready(expected=False)
+    await pacing.step()
+    await worker_http.ready(expected=True)
+    pacing.release()
+    await asyncio.wait_for(stalled.wait(), 2)
+    pacing.now += PROGRESS_BUDGET_SECONDS + 1
+    await worker_http.ready(expected=False)
+    await worker_http.live(expected=True)
+    release.set()
+    await pacing.paused()
+    await worker_http.ready(expected=True)
+    runtime.begin_drain()
+    await pacing.step()
+    await worker_http.ready(expected=False)
+    assert calls == 4
+
+
+@pytest.mark.parametrize(
+    ("worker", "claim_path", "finish_path"),
+    [
+        ("chat_goal", "chat_goal_operation_dao.take_due", "recover_goal_operation"),
+        ("discord_intake", "discord_intake_dao.claim", "_finish"),
+    ],
+)
+async def test_drain_during_recovery_stops_the_next_claim(
+    monkeypatch: pytest.MonkeyPatch, worker: str, claim_path: str, finish_path: str
+) -> None:
+    path = RECOVERY_PASSES[worker]
+    module = importlib.import_module(path.removesuffix(".run_pass"))
+    real_pass = module.run_pass
+    runtime = worker_runtime(monkeypatch, Pacing(), {})
+    monkeypatch.setattr(path, real_pass)
+    claimed = AsyncMock(side_effect=[SimpleNamespace(attempts=1), None])
+    finished = asyncio.Event()
+
+    async def finish(_item: object) -> None:
+        runtime.begin_drain()
+        finished.set()
+
+    monkeypatch.setattr(f"{module.__name__}.{claim_path}", claimed)
+    monkeypatch.setattr(module, finish_path, finish)
+    await runtime.start(parse_process_roles("worker"))
+    try:
+        await asyncio.wait_for(finished.wait(), 2)
+        claimed.assert_awaited_once()
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.parametrize(
+    ("worker", "failure"),
+    [
+        ("start_organization_admission_email_worker", RuntimeError("smtp attempt timed out")),
+        ("invitation_email", RuntimeError("smtp crashed")),
+        ("invitation_email", TimeoutError()),
+    ],
+)
+async def test_mail_restarts_only_after_the_abandoned_sends_settle(
+    monkeypatch: pytest.MonkeyPatch, worker: str, failure: Exception
+) -> None:
     # Given a worker whose admission mail loop and heartbeat each crash once, and a hook standing in for the SMTP
     # sends a crashed mail batch leaves behind.
     from app.process_roles import parse_process_roles
@@ -1580,12 +1680,12 @@ async def test_admission_email_restarts_only_after_the_abandoned_sends_settle(mo
         await sends_settled.wait()
 
     monkeypatch.setattr(system_email_service, "wait_for_abandoned_sends", wait_for_abandoned_sends)
-    admission = Incarnations(RuntimeError("smtp attempt timed out"), None)
+    admission = Incarnations(failure, None)
     heartbeat_loop = Incarnations(RuntimeError("tick crashed"), None)
     runtime = worker_runtime(
         monkeypatch,
         pacing,
-        {"start_organization_admission_email_worker": admission, "start_heartbeat": heartbeat_loop},
+        {worker: admission, "start_heartbeat": heartbeat_loop},
     )
     await runtime.start(parse_process_roles("worker"))
     try:

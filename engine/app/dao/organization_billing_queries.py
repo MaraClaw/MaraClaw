@@ -5,15 +5,17 @@ from uuid import UUID
 
 from pydantic import TypeAdapter
 
-from app.core.json_types import uuid_from_row
+from app.core.json_types import int_from_row, uuid_from_row
 from app.db.connection import DbConnection
 from app.records.organization_billing_settlement import (
+    AttemptWindow,
     BillingAttempt,
     BillingCode,
     BillingError,
     BillingInvoice,
     InvoiceDetail,
     InvoiceKey,
+    InvoiceState,
 )
 
 _INVOICE = TypeAdapter(BillingInvoice)
@@ -78,13 +80,42 @@ async def listing(
     return [_INVOICE.validate_python(r) for r in rows]
 
 
-async def detail(db: DbConnection, key: InvoiceKey, now: datetime) -> InvoiceDetail:
+async def current(db: DbConnection, key: InvoiceKey, now: datetime) -> InvoiceState:
+    """The invoice and the attempt its `latest_attempt_id` names, whatever history window a reader holds."""
     params = {"tenant": key.tenant_id, "invoice": key.invoice_id, "now": now}
     row = await db.fetchone(_SELECT + " WHERE i.tenant_id=%(tenant)s AND i.id=%(invoice)s", params)
     if row is None:
         raise BillingError(BillingCode.NOT_FOUND)
-    attempts = await db.fetchall(
-        "SELECT * FROM organization_billing_attempts WHERE tenant_id=%(tenant)s AND invoice_id=%(invoice)s ORDER BY number",
-        params,
+    invoice = _INVOICE.validate_python(row)
+    if invoice.latest_attempt_id is None:
+        return InvoiceState(invoice, None)
+    latest = await db.fetchone(
+        "SELECT * FROM organization_billing_attempts WHERE invoice_id=%(invoice)s AND id=%(attempt)s",
+        {"invoice": invoice.id, "attempt": invoice.latest_attempt_id},
     )
-    return InvoiceDetail(_INVOICE.validate_python(row), tuple(_ATTEMPT.validate_python(a) for a in attempts))
+    return InvoiceState(invoice, _ATTEMPT.validate_python(latest))
+
+
+async def detail(db: DbConnection, state: InvoiceState, window: AttemptWindow) -> InvoiceDetail:
+    """Numbers are unique and write-once per invoice, so a window below a cursor never shifts as receipts arrive.
+
+    Without a cursor the window ends at the state's latest attempt, never at a newer one.
+    """
+    params = {"invoice": state.invoice.id, "before": window.before, "limit": window.limit + 1}
+    if window.before is None:
+        below = (state.latest_attempt.number if state.latest_attempt else 0) + 1
+    else:
+        cursor = await db.fetchval(
+            "SELECT number FROM organization_billing_attempts WHERE invoice_id=%(invoice)s AND id=%(before)s", params
+        )
+        if cursor is None:
+            raise BillingError(BillingCode.INVALID_INPUT)
+        below = int_from_row(cursor)
+    rows = await db.fetchall(
+        """SELECT * FROM organization_billing_attempts WHERE invoice_id=%(invoice)s AND number<%(below)s
+        ORDER BY number DESC LIMIT %(limit)s""",
+        {**params, "below": below},
+    )
+    attempts = tuple(_ATTEMPT.validate_python(r) for r in reversed(rows[: window.limit]))
+    more = len(rows) > window.limit
+    return InvoiceDetail(state.invoice, attempts, state.latest_attempt, attempts[0].id if more else None)

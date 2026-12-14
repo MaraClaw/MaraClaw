@@ -93,18 +93,15 @@ async def test_invitation_missing_base_reports_clear_error_before_creating_codes
     monkeypatch.setattr(platform_module, "get_settings", lambda: Settings(PUBLIC_BASE_URL=""))
     monkeypatch.setattr(enterprise.tenant_dao, "get", AsyncMock(return_value=tenant))
     monkeypatch.setattr(system_email_service, "resolve_email_config_async", AsyncMock(return_value=object()))
-    create = AsyncMock()
-    send = AsyncMock()
-    monkeypatch.setattr(enterprise.invitation_code_dao, "create", create)
-    monkeypatch.setattr(system_email_service, "send_company_invitation_email", send)
+    issue = AsyncMock()
+    monkeypatch.setattr(enterprise.invitation_delivery_dao, "issue", issue)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://untrusted.example") as client:
         response = await client.post("/api/enterprise/invite-users", json={"emails": ["new@example.com"]})
 
     assert response.status_code == 503
     assert "PUBLIC_BASE_URL" in response.json()["detail"]
-    create.assert_not_awaited()
-    send.assert_not_awaited()
+    issue.assert_not_awaited()
 
 
 @pytest.mark.asyncio

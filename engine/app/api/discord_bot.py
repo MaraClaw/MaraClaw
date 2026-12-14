@@ -9,6 +9,7 @@ from typing import TypedDict
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
+from pydantic import SecretStr
 
 from app.config import get_settings
 from app.core.domain.channels import ChannelType
@@ -246,6 +247,9 @@ async def _send_discord_followup(application_id: str, bot_token: str, interactio
 @router.post("/channel/discord/{agent_id}/webhook", response_model=None)
 async def discord_interaction_webhook(agent_id: uuid.UUID, request: Request) -> Response | DiscordInteractionResponse:
     """Handle Discord Interaction webhooks (PING + slash commands)."""
+    from app.services.channels import discord_intake
+
+    respond_by = discord_intake.initial_response_deadline()
     body_bytes = await read_bounded_body(request, CHANNEL_WEBHOOK_MAX_BODY_SIZE)
     if body_bytes is None:
         return Response(status_code=413)
@@ -294,11 +298,11 @@ async def discord_interaction_webhook(agent_id: uuid.UUID, request: Request) -> 
         native_id = json_as_str_or(body.get("id"))
         if not native_id:
             raise HTTPException(status_code=400, detail="Discord interaction ID is required")
-        from app.services.channels.discord_media import DiscordAttachment, accept_discord_media, defer_discord_media
+        from app.records.discord_intake import DiscordInteraction
+        from app.services.channels.discord_media import resolved_attachments
         from app.services.channels.submissions import ChannelEvent, accept_channel_event
 
-        resolved = json_object_from(json_object_from(data_obj.get("resolved")).get("attachments"))
-        attachments = tuple(DiscordAttachment.model_validate(resolved.get(item)) for item in attachment_ids)
+        attachments = resolved_attachments(attachment_ids, data_obj)
         event = ChannelEvent(
             config_id=config.id,
             agent_id=agent_id,
@@ -312,8 +316,18 @@ async def discord_interaction_webhook(agent_id: uuid.UUID, request: Request) -> 
             is_group=_is_group_discord,
         )
         if attachments:
-            await defer_discord_media(event, native_id, json_as_str_or(body.get("token")))
-            await accept_discord_media(event, attachments)
+            # Recorded before the deferral; the worker's `discord_intake.run_pass` fetches the files and accepts the turn.
+            supplied = json_as_str(body.get("application_id"))
+            if supplied is not None and supplied != config.app_id:
+                raise HTTPException(status_code=400, detail="Discord interaction belongs to another application")
+            interaction = DiscordInteraction(
+                application_id=config.app_id or "",
+                channel_id=channel_id,
+                interaction_id=native_id,
+                token=SecretStr(json_as_str_or(body.get("token"))),
+                respond_by=respond_by,
+            )
+            await discord_intake.admit_discord_interaction(event, interaction, attachments)
             return Response(status_code=202)
         await accept_channel_event(event)
         return {"type": 5}

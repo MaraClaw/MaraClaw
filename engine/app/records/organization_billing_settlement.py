@@ -3,11 +3,15 @@
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from typing import Final
 from uuid import UUID
 
 from app.core.domain.approvals import ApprovalAction
 from app.records.capacity_order import CapacityRecipient
 from app.records.organization_plan import OrganizationBillingCycle, OrganizationPlanId
+
+ATTEMPT_PAGE_LIMIT: Final = 10
+MAX_ATTEMPT_PAGE_LIMIT: Final = 50
 
 
 class BillingCode(StrEnum):
@@ -71,6 +75,33 @@ class BillingAttempt:
 
 
 @dataclass(frozen=True, slots=True)
+class AttemptWindow:
+    """The newest `limit` attempts older than `before`, an attempt of the same invoice; without it, the latest ones."""
+
+    before: UUID | None = None
+    limit: int = ATTEMPT_PAGE_LIMIT
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.limit <= MAX_ATTEMPT_PAGE_LIMIT:
+            raise BillingError(BillingCode.INVALID_INPUT)
+
+
+FIRST_PAGE: Final = AttemptWindow()
+
+
+@dataclass(frozen=True, slots=True)
+class InvoiceState:
+    """What uploads and decisions act on. Never derived from a history window."""
+
+    invoice: BillingInvoice
+    latest_attempt: BillingAttempt | None
+
+
+@dataclass(frozen=True, slots=True)
 class InvoiceDetail:
+    """One window of the history, oldest first; `latest_attempt` is the same whichever window is shown."""
+
     invoice: BillingInvoice
     attempts: tuple[BillingAttempt, ...]
+    latest_attempt: BillingAttempt | None
+    next_before_attempt_id: UUID | None

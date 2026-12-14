@@ -1,7 +1,8 @@
 import json
+import time
 from collections.abc import Mapping, Sequence
-from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from contextlib import AbstractAsyncContextManager, nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
@@ -9,16 +10,19 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from nacl.signing import SigningKey
+from tests.discord_intake_fakes import MemoryIntakes, snowflake
 from tests.im_webhook_fixtures import AGENT_ID, channel_config, webhook_client
 
 from app.api import discord_bot, google_chat, teams
 from app.core.json_types import json_object_from
 from app.services import discord_gateway
-from app.services.channels import discord_media, google_chat_media, submissions, teams_media
+from app.services.channels import discord_intake, discord_media, google_chat_media, submissions, teams_media
 from app.services.channels.stream_source import stream_source
 from app.services.storage_runtime import agent_files
 from app.services.storage_runtime.local import LocalStorageBackend
 
+# Discord signs CDN links with ``ex``, their expiry as hex Unix seconds; the worker skips a file whose link has lapsed.
+_LINK_EXPIRY = f"{int(time.time()) + 86400:x}"
 PROVIDERS = ("discord_gateway", "discord_interaction", "teams", "google_chat")
 REAL_CLIENT = httpx.AsyncClient
 
@@ -63,6 +67,9 @@ class MediaCase:
     replay: AsyncMock
     accept: AsyncMock
     token: AsyncMock
+    # A slash command's intake rows, and the interaction ID it carries (created now, so its token is still live).
+    intakes: MemoryIntakes = field(default_factory=MemoryIntakes)
+    interaction_id: str = field(default_factory=snowflake)
 
     async def enrich(self, attachments: Sequence[Mapping[str, object]]) -> None:
         config = channel_config("microsoft_teams" if self.name == "teams" else "google_chat")
@@ -110,7 +117,7 @@ class MediaCase:
                         {
                             "id": str(index + 2),
                             "filename": name,
-                            "url": f"https://cdn.discordapp.com/attachments/1/{index + 2}/{name}?ex=123&hm=canary",
+                            "url": f"https://cdn.discordapp.com/attachments/1/{index + 2}/{name}?ex={_LINK_EXPIRY}&hm=canary",
                         }
                     )
             items.append(item)
@@ -140,32 +147,9 @@ class MediaCase:
                     AGENT_ID, message, caption, source=stream_source(config)
                 )
             case "discord_interaction":
-                signing = SigningKey.generate()
-                config.encrypt_key = signing.verify_key.encode().hex()
-                monkeypatch.setattr(discord_bot.channel_config_dao, "get_for_agent", AsyncMock(return_value=config))
-                body = json.dumps(
-                    {
-                        "type": 2,
-                        "id": "3",
-                        "token": "interaction-canary",
-                        "channel_id": "1",
-                        "user": {"id": "4"},
-                        "data": {
-                            "name": "ask",
-                            "options": [
-                                {"name": "message", "value": caption},
-                                *({"name": "attachment", "type": 11, "value": str(item["id"])} for item in items),
-                            ],
-                            "resolved": {"attachments": {str(item["id"]): item for item in items}},
-                        },
-                    }
-                ).encode()
-                headers = {
-                    "x-signature-timestamp": "123",
-                    "x-signature-ed25519": signing.sign(b"123" + body).signature.hex(),
-                }
-                async with webhook_client(discord_bot.router) as client:
-                    return await client.post(f"/api/channel/discord/{AGENT_ID}/webhook", content=body, headers=headers)
+                response = await self.deliver_interaction(monkeypatch, caption, items)
+                await discord_intake.run_pass()
+                return response
             case "teams":
                 config.extra_config = {"service_url": "https://smba.trafficmanager.net/amer/"}
                 activity = {
@@ -203,6 +187,33 @@ class MediaCase:
                     return await client.post(f"/api/channel/google-chat/{AGENT_ID}/webhook", json=body)
         raise AssertionError(f"Unknown provider test case: {self.name}")
 
+    async def deliver_interaction(
+        self, monkeypatch: pytest.MonkeyPatch, caption: str, items: Sequence[dict[str, object]]
+    ) -> httpx.Response:
+        """POST a signed slash command to the webhook; its worker is not run."""
+        config, signing = channel_config("discord"), SigningKey.generate()
+        config.encrypt_key = signing.verify_key.encode().hex()
+        monkeypatch.setattr(discord_bot.channel_config_dao, "get_for_agent", AsyncMock(return_value=config))
+        options = [{"name": "attachment", "type": 11, "value": str(item["id"])} for item in items]
+        body = json.dumps(
+            {
+                "type": 2,
+                "id": self.interaction_id,
+                "application_id": config.app_id,
+                "token": "interaction-canary",
+                "channel_id": "1",
+                "user": {"id": "4"},
+                "data": {
+                    "name": "ask",
+                    "options": [{"name": "message", "value": caption}, *options],
+                    "resolved": {"attachments": {str(item["id"]): item for item in items}},
+                },
+            }
+        ).encode()
+        headers = {"x-signature-timestamp": "123", "x-signature-ed25519": signing.sign(b"123" + body).signature.hex()}
+        async with webhook_client(discord_bot.router) as client:
+            return await client.post(f"/api/channel/discord/{AGENT_ID}/webhook", content=body, headers=headers)
+
 
 def media_case(name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> MediaCase:
     module = discord_media if name.startswith("discord") else teams_media if name == "teams" else google_chat_media
@@ -212,7 +223,7 @@ def media_case(name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Me
             raw = {
                 "id": "2",
                 "filename": "report.docx",
-                "url": "https://cdn.discordapp.com/attachments/1/2/report.docx?ex=123&hm=canary",
+                "url": f"https://cdn.discordapp.com/attachments/1/2/report.docx?ex={_LINK_EXPIRY}&hm=canary",
                 "size": 6,
             }
         case "teams":
@@ -249,4 +260,9 @@ def media_case(name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Me
     monkeypatch.setattr(submissions, "accept_channel_event", accept)
     if name == "google_chat":
         monkeypatch.setattr(google_chat.gchat, "_service_account_access_token", token)
-    return MediaCase(name, module, raw, requests, clients, storage, replay, accept, token)
+    case = MediaCase(name, module, raw, requests, clients, storage, replay, accept, token)
+    if name == "discord_interaction":
+        # The worker's acceptance transaction has no database here; the PostgreSQL suites prove its atomicity.
+        monkeypatch.setattr(discord_intake, "discord_intake_dao", case.intakes)
+        monkeypatch.setattr(discord_intake, "connection_ctx", nullcontext)
+    return case

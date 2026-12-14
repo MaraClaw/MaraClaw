@@ -2,7 +2,8 @@ import { join } from 'node:path'
 import type { Page } from '@playwright/test'
 
 import {
-  deadline, firstAttemptId, foreignTenantId, invoiceId, renewalAttempt, renewalInvoice, secondAttemptId, tenantId,
+  deadline, firstAttemptId, foreignTenantId, invoiceId, renewalAttempt, renewalAttemptAt, renewalDetailPage, renewalInvoice,
+  secondAttemptId, tenantId,
 } from '../tests/organization-renewal-fixtures.ts'
 import { expect, test } from './fixtures.ts'
 
@@ -14,6 +15,15 @@ const reviewInvoice = `${apiReview}/${tenantId}/${invoiceId}`
 const token = 'synthetic-selected-admin-token'
 const payerEndpoint = `/api${detailPath}`
 const receipt = Buffer.from('%PDF-1.7\nsynthetic receipt')
+
+// StrictMode starts a development read twice; what matters is which windows were asked for, in order.
+function distinct<T>(reads: readonly T[]) {
+  return reads.filter((read, index) => index === 0 || read !== reads[index - 1])
+}
+
+function detailBody(invoice: unknown, attempts: readonly unknown[]) {
+  return { invoice, attempts, latest_attempt: attempts.at(-1) ?? null, next_before_attempt_id: null }
+}
 
 async function snapshot(page: Page, project: string, name: string) {
   const directory = process.env.RENEWAL_QA_EVIDENCE
@@ -54,14 +64,12 @@ test.describe('own organization renewal billing', () => {
         expect([...url.searchParams]).toEqual([['limit', '50']])
         return route.fulfill({ json: { items: [invoice] } })
       }
-      expect(url.search).toBe('')
-      if (url.pathname === payerEndpoint && failDetail) {
-        return route.fulfill({ status: 503, json: { detail: { code: 'unavailable', message: 'private fixture detail' } } })
+      if (url.pathname === payerEndpoint) {
+        expect([...url.searchParams]).toEqual([['limit', '10']])
+        if (failDetail) return route.fulfill({ status: 503, json: { detail: { code: 'unavailable', message: 'private fixture detail' } } })
+        return route.fulfill({ json: detailBody(invoice, submitted === null ? [] : [{ ...renewalAttempt, id: submitted, ...(paid ? { action: 'approve', reviewed_at: deadline } : {}) }]) })
       }
-      if (url.pathname === payerEndpoint) return route.fulfill({ json: {
-        invoice,
-        attempts: submitted === null ? [] : [{ ...renewalAttempt, id: submitted, ...(paid ? { action: 'approve', reviewed_at: deadline } : {}) }],
-      } })
+      expect(url.search).toBe('')
       expect(url.pathname).toMatch(new RegExp(`^${payerEndpoint}/attempts/[a-f0-9-]{36}/evidence$`))
       if (request.method() === 'GET') {
         expect(url.pathname).toBe(`${payerEndpoint}/attempts/${submitted}/evidence`)
@@ -77,7 +85,7 @@ test.describe('own organization renewal billing', () => {
       uploads.push({ path: url.pathname, body: Buffer.from(await file.arrayBuffer()) })
       if (uploads.length === 1) return route.abort('connectionreset')
       submitted = url.pathname.split('/').at(-2) ?? null
-      await route.fulfill({ json: { invoice: { ...invoice, latest_attempt_id: submitted }, attempts: [{ ...renewalAttempt, id: submitted }] } })
+      await route.fulfill({ json: detailBody({ ...invoice, latest_attempt_id: submitted }, [{ ...renewalAttempt, id: submitted }]) })
     })
 
     await page.goto('/notifications')
@@ -163,7 +171,7 @@ test.describe('own organization renewal billing', () => {
 
   test('Vietnamese detail presents the same stored cutoff and quote', async ({ page }, info) => {
     await page.addInitScript(() => localStorage.setItem('maraclaw-admin-language', 'vi'))
-    await page.route(`**${payerEndpoint}`, (route) => route.fulfill({ json: { invoice: renewalInvoice, attempts: [] } }))
+    await page.route(`**${payerEndpoint}?*`, (route) => route.fulfill({ json: detailBody(renewalInvoice, []) }))
     await page.goto(detailPath)
     await expect(page.getByRole('heading', { name: 'Hóa đơn gia hạn tổ chức' })).toBeVisible()
     await expect(page.getByText('975.000 VND', { exact: true })).toBeVisible()
@@ -179,15 +187,15 @@ test.describe('own organization renewal billing', () => {
     const confirmedRefusal = Promise.withResolvers<void>()
     let refused = false
     let reads = 0
-    await page.route(`**${payerEndpoint}`, async (route) => {
-      if (!refused) return route.fulfill({ json: { invoice: renewalInvoice, attempts: [] } })
+    await page.route(`**${payerEndpoint}?*`, async (route) => {
+      if (!refused) return route.fulfill({ json: detailBody(renewalInvoice, []) })
       await route.fulfill({ status: 404, json: { detail: { code: 'not_found', message: 'private refusal' } } })
       if (++reads === 2) confirmedRefusal.resolve()
     })
     await page.route(`**${payerEndpoint}/attempts/**`, async (route) => {
       started.resolve()
       await release.promise
-      return route.fulfill({ json: { invoice: renewalInvoice, attempts: [] } })
+      return route.fulfill({ json: detailBody(renewalInvoice, []) })
     })
     await page.goto(detailPath)
     await page.getByLabel('Transfer receipt', { exact: true }).setInputFiles({
@@ -212,9 +220,9 @@ test.describe('own organization renewal billing', () => {
   test('foreign details and a refused refetch expose no receipt controls or saved quote', async ({ page, api }, info) => {
     Object.assign(api.user, { tenant_id: foreignTenantId })
     let refused = false
-    await page.route(`**${payerEndpoint}`, (route) => refused ? route.fulfill({
+    await page.route(`**${payerEndpoint}?*`, (route) => refused ? route.fulfill({
       status: 404, json: { detail: { code: 'not_found', message: 'private fixture detail' } },
-    }) : route.fulfill({ json: { invoice: { ...renewalInvoice, tenant_id: foreignTenantId }, attempts: [] } }))
+    }) : route.fulfill({ json: detailBody({ ...renewalInvoice, tenant_id: foreignTenantId }, []) }))
     await page.goto(detailPath)
     await expect(page.getByText('975,000 VND', { exact: true })).toBeVisible()
     refused = true
@@ -228,7 +236,99 @@ test.describe('own organization renewal billing', () => {
     await expect(page.getByText('Synthetic Bank')).toHaveCount(0)
     await snapshot(page, info.project.name, 'payer-foreign-refused')
   })
-})
+
+  test('history reads one older window at a time, retries a failed one and drops a window read for a replaced latest receipt', async ({ page }, info) => {
+    const history = Array.from({ length: 25 }, (_, index) => renewalAttemptAt(index + 1))
+    const reads: (string | null)[] = []
+    const downloads: string[] = []
+    const held = Promise.withResolvers<void>()
+    const heldRead = Promise.withResolvers<void>()
+    const delivered = Promise.withResolvers<void>()
+    let failWindow = false
+    let holdWindow = false
+    await page.route(`**${payerEndpoint}?*`, async (route) => {
+      const params = new URL(route.request().url()).searchParams
+      const before = params.get('before_attempt_id')
+      expect(params.get('limit')).toBe('10')
+      reads.push(before)
+      if (before !== null && failWindow) {
+        return route.fulfill({ status: 503, json: { detail: { code: 'unavailable', message: 'private fixture detail' } } })
+      }
+      const body = renewalDetailPage(history, { before })
+      if (before === null || !holdWindow) return route.fulfill({ json: body })
+      heldRead.resolve()
+      await held.promise
+      try { await route.fulfill({ json: body }) } finally { delivered.resolve() }
+    })
+    await page.route(`**${payerEndpoint}/attempts/**`, (route) => {
+      downloads.push(new URL(route.request().url()).pathname)
+      return route.fulfill({ contentType: 'application/pdf', body: receipt })
+    })
+
+    const attempt = (number: number) => page.getByRole('heading', { name: `Receipt attempt ${number}`, exact: true })
+    const older = page.getByRole('button', { name: 'Older receipts' })
+    const newer = page.getByRole('button', { name: 'Newer receipts' })
+    await page.goto(detailPath)
+    await expect(attempt(25)).toBeVisible()
+    await expect(page.getByText('Latest attempt', { exact: true })).toHaveCount(1)
+    await expect(attempt(16)).toBeVisible()
+    await expect(attempt(15)).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Send receipt for review' })).toBeVisible()
+    await snapshot(page, info.project.name, 'payer-latest-window')
+
+    await older.click()
+    await expect(attempt(15)).toBeVisible()
+    await expect(attempt(6)).toBeVisible()
+    await expect(attempt(16)).toHaveCount(0)
+    await expect(attempt(25)).toBeVisible()
+    await expect(page.getByText('Page 2', { exact: true })).toBeFocused()
+    await page.getByRole('navigation', { name: 'Receipt pages' }).scrollIntoViewIfNeeded()
+    await snapshot(page, info.project.name, 'payer-older-window')
+
+    failWindow = true
+    await older.click()
+    await expect(page.getByRole('alert')).toContainText('temporarily unavailable')
+    await expect(page.getByText('private fixture detail')).toHaveCount(0)
+    await expect(attempt(25)).toBeVisible()
+    await snapshot(page, info.project.name, 'payer-older-window-failed')
+    failWindow = false
+    await page.getByRole('button', { name: 'Retry', exact: true }).click()
+    await expect(attempt(5)).toBeVisible()
+    await expect(attempt(1)).toBeVisible()
+    await expect(older).toHaveCount(0)
+    await expect(page.getByText('Page 3', { exact: true })).toBeFocused()
+
+    const download = page.waitForEvent('download')
+    await page.getByRole('button', { name: 'Download receipt receipt-3.pdf' }).click()
+    expect((await download).suggestedFilename()).toBe('receipt-3.pdf')
+    expect(downloads).toEqual([`${payerEndpoint}/attempts/${history[2]?.id}/evidence`])
+    await expect(page.getByRole('button', { name: 'Send receipt for review' })).toBeVisible()
+
+    await newer.click()
+    await expect(attempt(15)).toBeVisible()
+    await expect(page.getByText('Page 2', { exact: true })).toBeFocused()
+    await newer.click()
+    await expect(attempt(16)).toBeVisible()
+    await expect(page.getByText('Page 1', { exact: true })).toBeFocused()
+    await expect(newer).toHaveCount(0)
+
+    holdWindow = true
+    await older.click()
+    await heldRead.promise
+    history.push(renewalAttemptAt(26))
+    await page.getByRole('button', { name: 'Refresh invoice', exact: true }).click()
+    await expect(attempt(26)).toBeVisible()
+    held.resolve()
+    await delivered.promise
+    await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))))
+    await expect(attempt(26)).toBeVisible()
+    await expect(page.getByText('Latest attempt', { exact: true })).toHaveCount(1)
+    await expect(attempt(15)).toHaveCount(0)
+    await expect(newer).toHaveCount(0)
+    const boundary = (number: number) => history[number - 1]?.id
+    expect(distinct(reads)).toEqual([null, boundary(16), boundary(6), boundary(16), null])
+    await snapshot(page, info.project.name, 'payer-late-window-dropped')
+  })})
 
 test.describe('genesis renewal reviewers', () => {
   test.use({ actor: 'genesis_platform_admin' })
@@ -238,13 +338,10 @@ test.describe('genesis renewal reviewers', () => {
     let action: 'approve' | 'reject' | null = null
     const decisions: { path: string; body: unknown }[] = []
     const invoice = () => ({ ...renewalInvoice, latest_attempt_id: attemptId, held: action === null, overdue: false, blocked: false, paid_at: action === 'approve' ? deadline : null })
-    const details = () => ({
-      invoice: invoice(),
-      attempts: attemptId === firstAttemptId ? [renewalAttempt] : [
-        { ...renewalAttempt, action: 'reject' },
-        { ...renewalAttempt, id: attemptId, number: 2, action, filename: 'latest.pdf', ...(action === null ? {} : { reviewed_at: deadline, note: 'Checked deposit' }) },
-      ],
-    })
+    const details = () => detailBody(invoice(), attemptId === firstAttemptId ? [renewalAttempt] : [
+      { ...renewalAttempt, action: 'reject' },
+      { ...renewalAttempt, id: attemptId, number: 2, action, filename: 'latest.pdf', ...(action === null ? {} : { reviewed_at: deadline, note: 'Checked deposit' }) },
+    ])
     await page.route('**/api/admin/organization-billing/**', async (route) => {
       const request = route.request()
       const url = new URL(request.url())
@@ -253,8 +350,11 @@ test.describe('genesis renewal reviewers', () => {
         expect([...url.searchParams]).toEqual([['limit', '50']])
         return route.fulfill({ json: { items: action === null ? [invoice()] : [] } })
       }
+      if (url.pathname === reviewInvoice) {
+        expect([...url.searchParams]).toEqual([['limit', '10']])
+        return route.fulfill({ json: details() })
+      }
       expect(url.search).toBe('')
-      if (url.pathname === reviewInvoice) return route.fulfill({ json: details() })
       if (request.method() === 'GET') {
         expect(url.pathname).toBe(`${reviewInvoice}/attempts/${firstAttemptId}/evidence`)
         return route.fulfill({ contentType: 'application/pdf', body: receipt })
@@ -316,7 +416,7 @@ test.describe('genesis renewal reviewers', () => {
       }
       return refused
         ? route.fulfill({ status: 403, json: { detail: { code: 'forbidden', message: 'private refusal' } } })
-        : route.fulfill({ json: { invoice: { ...renewalInvoice, latest_attempt_id: firstAttemptId }, attempts: [renewalAttempt] } })
+        : route.fulfill({ json: detailBody({ ...renewalInvoice, latest_attempt_id: firstAttemptId }, [renewalAttempt]) })
     })
     await page.goto(reviewPath)
     await page.getByRole('button', { name: 'Download receipt synthetic.pdf' }).click()
@@ -334,10 +434,9 @@ test.describe('genesis renewal reviewers', () => {
         expect(route.request().postDataJSON()).toEqual({ action: 'reject', note: 'Reference does not match' })
         rejected = true
       }
-      await route.fulfill({ json: {
-        invoice: { ...renewalInvoice, latest_attempt_id: firstAttemptId },
-        attempts: [{ ...renewalAttempt, ...(rejected ? { action: 'reject', note: 'Reference does not match', reviewed_at: deadline } : {}) }],
-      } })
+      await route.fulfill({ json: detailBody({ ...renewalInvoice, latest_attempt_id: firstAttemptId }, [
+        { ...renewalAttempt, ...(rejected ? { action: 'reject', note: 'Reference does not match', reviewed_at: deadline } : {}) },
+      ]) })
     })
     await page.goto(reviewPath)
     await page.getByLabel('Review note (optional)').fill('Reference does not match')
@@ -347,7 +446,73 @@ test.describe('genesis renewal reviewers', () => {
     await expect(page.getByRole('button', { name: 'Reject receipt' })).toHaveCount(0)
     await snapshot(page, info.project.name, 'review-rejected')
   })
-})
+
+  test('reading an older receipt never retargets approval; a stale decision returns to the new latest receipt', async ({ page }, info) => {
+    const history = Array.from({ length: 12 }, (_, index) => renewalAttemptAt(index + 1, index === 11 ? null : 'reject'))
+    const reads: (string | null)[] = []
+    const downloads: string[] = []
+    const decisions: string[] = []
+    let paid = false
+    const detail = (before: string | null) => renewalDetailPage(history, {
+      before, invoice: paid ? { ...renewalInvoice, latest_attempt_id: history.at(-1)?.id ?? null, paid_at: deadline } : undefined,
+    })
+    await page.route(`**${reviewInvoice}**`, async (route) => {
+      const request = route.request()
+      const url = new URL(request.url())
+      if (url.pathname === reviewInvoice) {
+        reads.push(url.searchParams.get('before_attempt_id'))
+        return route.fulfill({ json: detail(url.searchParams.get('before_attempt_id')) })
+      }
+      if (request.method() === 'GET') {
+        downloads.push(url.pathname)
+        return route.fulfill({ contentType: 'application/pdf', body: receipt })
+      }
+      decisions.push(url.pathname)
+      const latest = history.at(-1)
+      if (latest === undefined || url.pathname !== `${reviewInvoice}/attempts/${latest.id}/decision`) {
+        return route.fulfill({ status: 409, json: { detail: { code: 'conflict', message: 'private fixture detail' } } })
+      }
+      history.splice(-1, 1, { ...latest, action: 'approve', reviewed_at: deadline })
+      paid = true
+      await route.fulfill({ json: detail(null) })
+    })
+
+    const attempt = (number: number) => page.getByRole('heading', { name: `Receipt attempt ${number}`, exact: true })
+    const approve = page.getByRole('button', { name: 'Approve renewal payment' })
+    const confirm = page.getByRole('checkbox', { name: /^I checked that/ })
+    await page.goto(reviewPath)
+    await expect(attempt(12)).toBeVisible()
+    await expect(page.getByText('Applies to receipt attempt 12: receipt-12.pdf')).toBeVisible()
+    await page.getByRole('button', { name: 'Older receipts' }).click()
+    await expect(attempt(2)).toBeVisible()
+    await expect(attempt(12)).toBeVisible()
+    const download = page.waitForEvent('download')
+    await page.getByRole('button', { name: 'Download receipt receipt-2.pdf' }).click()
+    expect((await download).suggestedFilename()).toBe('receipt-2.pdf')
+    await expect(page.getByText('Applies to receipt attempt 12: receipt-12.pdf')).toBeVisible()
+    await confirm.check()
+    await expect(approve).toBeEnabled()
+    await snapshot(page, info.project.name, 'review-older-window')
+
+    history.splice(-1, 1, renewalAttemptAt(12), renewalAttemptAt(13, null))
+    await approve.click()
+    await expect(page.getByRole('alert')).toContainText('latest receipt changed')
+    await expect(attempt(13)).toBeVisible()
+    await expect(attempt(2)).toHaveCount(0)
+    await expect(page.getByText('Applies to receipt attempt 13: receipt-13.pdf')).toBeVisible()
+    await expect(confirm).not.toBeChecked()
+    await expect(approve).toBeDisabled()
+    await snapshot(page, info.project.name, 'review-stale-decision')
+
+    await confirm.check()
+    await approve.click()
+    await expect(page.getByText('Invoice paid', { exact: true })).toBeVisible()
+    await expect(approve).toHaveCount(0)
+    const attemptPath = (number: number) => `${reviewInvoice}/attempts/${renewalAttemptAt(number).id}`
+    expect(decisions).toEqual([`${attemptPath(12)}/decision`, `${attemptPath(13)}/decision`])
+    expect(downloads).toEqual([`${attemptPath(2)}/evidence`])
+    expect(distinct(reads)).toEqual([null, renewalAttemptAt(3).id, null])
+  })})
 
 for (const actor of ['platform_admin', 'forced'] as const) test.describe(actor, () => {
   test.use({ actor })

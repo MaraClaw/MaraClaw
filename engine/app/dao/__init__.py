@@ -22,10 +22,12 @@ from app.dao.channel_event_media_dao import channel_event_media_dao
 from app.dao.channel_event_receipt_dao import channel_event_receipt_dao
 from app.dao.channel_sender_link_dao import channel_sender_link_dao
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
+from app.dao.chat_goal_operation_dao import chat_goal_operation_dao
 from app.dao.clawbook_dao import clawbook_comment_dao, clawbook_like_dao, clawbook_post_dao
 from app.dao.company_admission_dao import company_admission_dao
 from app.dao.company_transfer_cleanup_dao import company_transfer_cleanup_dao
 from app.dao.company_transfer_dao import company_transfer_dao
+from app.dao.discord_intake_dao import discord_intake_dao
 from app.dao.document_ocr_job_dao import document_ocr_job_dao
 from app.dao.enterprise_info_dao import enterprise_info_dao
 from app.dao.focus_dao import agent_focus_item_dao
@@ -35,6 +37,7 @@ from app.dao.gogcli_credential_dao import gogcli_credential_state_dao
 from app.dao.identity_dao import identity_dao
 from app.dao.identity_provider_dao import identity_provider_dao
 from app.dao.invitation_code_dao import invitation_code_dao
+from app.dao.invitation_delivery_dao import invitation_delivery_dao
 from app.dao.llm_dao import llm_model_dao
 from app.dao.notification_dao import notification_dao
 from app.dao.okr_dao import (
@@ -107,6 +110,7 @@ __all__ = [
     "channel_event_media_dao",
     "channel_event_receipt_dao",
     "channel_sender_link_dao",
+    "chat_goal_operation_dao",
     "chat_message_dao",
     "chat_session_dao",
     "clawbook_comment_dao",
@@ -116,6 +120,7 @@ __all__ = [
     "company_report_dao",
     "company_transfer_cleanup_dao",
     "company_transfer_dao",
+    "discord_intake_dao",
     "document_ocr_job_dao",
     "enterprise_info_dao",
     "gateway_message_dao",
@@ -124,6 +129,7 @@ __all__ = [
     "identity_dao",
     "identity_provider_dao",
     "invitation_code_dao",
+    "invitation_delivery_dao",
     "llm_model_dao",
     "member_daily_report_dao",
     "notification_dao",

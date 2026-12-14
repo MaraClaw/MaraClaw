@@ -12,6 +12,7 @@ from producer_admission_fixtures import producer_admission
 from worker_progress_fixtures import (
     CONNECTOR_BUDGETED_LOOPS,
     PROCESS_BUDGETED_LOOPS,
+    RECOVERY_PASSES,
     SUPERVISED_WORKER_LOOPS,
     WORKER_BUDGETED_LOOPS,
 )
@@ -45,6 +46,7 @@ async def _background_admission() -> AsyncGenerator[None]:
         "chat_history_retention",
         "operational_log_retention",
         "organization_admission_email",
+        *RECOVERY_PASSES,
         "openclaw_update",
         "whatsapp_personal",
     ],
@@ -98,7 +100,7 @@ async def test_actual_start_registers_required_role_evidence(
     async def dependency() -> bool:
         return True
 
-    async def loop() -> None:
+    async def loop(*_args: object) -> None:
         await asyncio.Event().wait()
 
     class Connector:
@@ -140,6 +142,8 @@ async def test_actual_start_registers_required_role_evidence(
     monkeypatch.setattr(gateway_report_relay, "start_gateway_report_relay", loop)
     monkeypatch.setattr(openclaw_update_worker, "start_openclaw_update_worker", loop)
     monkeypatch.setattr(organization_admission_email_worker, "start_organization_admission_email_worker", loop)
+    for path in RECOVERY_PASSES.values():
+        monkeypatch.setattr(path, loop)
     monkeypatch.setattr(openclaw_dispatch_reconciler, "openclaw_dispatch_reconciler_loop", loop)
     monkeypatch.setattr(openclaw_delayed_replies, "openclaw_delayed_reply_loop", loop)
     monkeypatch.setattr(task_lease, "task_lease_recovery_loop", loop)

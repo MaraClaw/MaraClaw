@@ -552,6 +552,30 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_invitati
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_invitation_codes_tenant_created ON invitation_codes (tenant_id, created_at, id)$ddl$);
 
+-- The email of an invitation issued by POST /api/enterprise/invite-users, committed in the statement that creates its
+-- code. The worker role claims due rows under a lease. handed_off_at marks an attempt whose message may already be
+-- with the relay: once its lease lapses unsettled it becomes 'uncertain' and is never sent again. Codes issued before
+-- this table existed get no row, and deleting a code (or its company) deletes its email.
+CREATE TABLE IF NOT EXISTS invitation_email_deliveries (
+    invitation_id UUID PRIMARY KEY REFERENCES invitation_codes(id) ON DELETE CASCADE,
+    public_base_url TEXT NOT NULL CHECK (public_base_url <> ''),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'failed', 'uncertain', 'retired')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    available_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    claim_token UUID,
+    lease_expires_at TIMESTAMPTZ,
+    handed_off_at TIMESTAMPTZ,
+    last_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    settled_at TIMESTAMPTZ,
+    CHECK ((claim_token IS NULL) = (lease_expires_at IS NULL)),
+    CHECK ((status = 'pending') = (settled_at IS NULL)),
+    CHECK (status = 'pending' OR claim_token IS NULL),
+    CHECK (handed_off_at IS NULL OR status <> 'pending' OR claim_token IS NOT NULL)
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_invitation_email_deliveries_due
+    ON invitation_email_deliveries (available_at, invitation_id) WHERE status = 'pending'$ddl$);
+
 CREATE TABLE IF NOT EXISTS company_admission_requests (
     id UUID PRIMARY KEY,
     applicant_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1753,6 +1777,24 @@ CREATE TABLE IF NOT EXISTS wecom_kf_cursors (
     PRIMARY KEY (channel_config_id, corp_id, open_kfid)
 );
 
+-- KF accounts a callback left with unread pages, resumed by the worker's wecom_kf pass. The position stays in
+-- wecom_kf_cursors (none is needed here); `wake` counts notifications so a pass never clears a newer one.
+CREATE TABLE IF NOT EXISTS wecom_kf_backlog (
+    channel_config_id UUID NOT NULL REFERENCES channel_configs(id) ON DELETE CASCADE,
+    corp_id TEXT NOT NULL,
+    open_kfid TEXT NOT NULL,
+    wake BIGINT NOT NULL DEFAULT 1,
+    woken_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    due_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    throttled_until TIMESTAMPTZ,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    claim_token UUID,
+    lease_until TIMESTAMPTZ,
+    PRIMARY KEY (channel_config_id, corp_id, open_kfid),
+    CHECK ((claim_token IS NULL) = (lease_until IS NULL))
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_wecom_kf_backlog_due ON wecom_kf_backlog (due_at)$ddl$);
+
 CREATE TABLE IF NOT EXISTS whatsapp_personal_connections (
     config_id UUID PRIMARY KEY,
     agent_id UUID NOT NULL UNIQUE,
@@ -2921,6 +2963,68 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_do
 -- Idempotency key of a task started from a chat (the same message never starts two); NULL for every other task.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ix_tasks_origin_key ON tasks (origin_key) WHERE origin_key IS NOT NULL$ddl$);
 
+-- One row per accepted chat `/goal` command, keyed like the task a start creates. It is inserted in the transaction that
+-- accepts the message, held by that process (claim_token + lease_expires_at), and records each step before the next:
+-- the reply text (result), the task and claim token a start created, whether that start was dispatched (never twice),
+-- and whether the reply was posted. A replay of the message or the recovery worker takes over an unfinished command
+-- whose hold lapsed or was given back; every write is fenced on the token, which changes on each takeover.
+CREATE TABLE IF NOT EXISTS chat_goal_operations (
+	origin_key VARCHAR(200) NOT NULL,
+	agent_id UUID NOT NULL,
+	user_id UUID NOT NULL,
+	session_id UUID NOT NULL,
+	kind VARCHAR(10) NOT NULL,
+	objective TEXT NOT NULL DEFAULT '',
+	result TEXT,
+	task_id UUID,
+	start_token UUID,
+	dispatched_at TIMESTAMP WITH TIME ZONE,
+	replied_at TIMESTAMP WITH TIME ZONE,
+	finished_at TIMESTAMP WITH TIME ZONE,
+	claim_token UUID,
+	lease_expires_at TIMESTAMP WITH TIME ZONE,
+	attempts INTEGER NOT NULL DEFAULT 0,
+	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+	PRIMARY KEY (origin_key),
+	FOREIGN KEY(agent_id) REFERENCES agents (id) ON DELETE CASCADE,
+	FOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE,
+	FOREIGN KEY(session_id) REFERENCES chat_sessions (id) ON DELETE CASCADE,
+	FOREIGN KEY(task_id) REFERENCES tasks (id) ON DELETE SET NULL,
+	CONSTRAINT ck_chat_goal_operations_kind CHECK (kind IN ('start', 'status', 'pause')),
+	CONSTRAINT ck_chat_goal_operations_hold CHECK ((claim_token IS NULL) = (lease_expires_at IS NULL)),
+	CONSTRAINT ck_chat_goal_operations_start CHECK (start_token IS NULL OR kind = 'start')
+);
+
+-- The recovery worker scans unfinished commands oldest first.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_goal_operations_unfinished ON chat_goal_operations (created_at, origin_key) WHERE finished_at IS NULL$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_goal_operations_agent_id ON chat_goal_operations (agent_id)$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_goal_operations_user_id ON chat_goal_operations (user_id)$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_goal_operations_session_id ON chat_goal_operations (session_id)$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_goal_operations_task_id ON chat_goal_operations (task_id) WHERE task_id IS NOT NULL$ddl$);
+
+-- The runs a `/goal pause` captured when it was accepted: each task with the claim token it ran under then (NULL for a
+-- task set to doing by hand), in list order. A target is stopped and released only while its task still runs under
+-- that token, so a run started later is never touched. state: pending (not stopped yet), stopping (the stop was sent
+-- and its result is unknown), paused, unstopped (released, but the stop failed) or ended (the captured run had ended).
+-- A deleted task leaves its target with no task_id and its title, which the outcome still names.
+CREATE TABLE IF NOT EXISTS chat_goal_pause_targets (
+	origin_key VARCHAR(200) NOT NULL,
+	position INTEGER NOT NULL,
+	task_id UUID,
+	claim_token UUID,
+	title VARCHAR(500) NOT NULL,
+	state VARCHAR(10) NOT NULL DEFAULT 'pending',
+	PRIMARY KEY (origin_key, position),
+	FOREIGN KEY(origin_key) REFERENCES chat_goal_operations (origin_key) ON DELETE CASCADE,
+	FOREIGN KEY(task_id) REFERENCES tasks (id) ON DELETE SET NULL,
+	CONSTRAINT ck_chat_goal_pause_targets_state CHECK (state IN ('pending', 'stopping', 'paused', 'unstopped', 'ended'))
+);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_goal_pause_targets_task_id ON chat_goal_pause_targets (task_id) WHERE task_id IS NOT NULL$ddl$);
 CREATE TABLE IF NOT EXISTS user_tenant_onboardings (
 	id UUID NOT NULL, 
 	user_id UUID NOT NULL, 
@@ -3274,6 +3378,42 @@ CREATE TABLE IF NOT EXISTS channel_event_media (
 );
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_channel_event_media_message ON channel_event_media(gateway_message_id)$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_channel_event_media_storage_key ON channel_event_media((stored_file->>'storage_key'))$ddl$);
+
+-- Discord slash-command attachments, recorded before the deferral so a restart can finish intake without a webhook.
+-- 'recorded' waits for Discord's acknowledgement and alone keeps the sealed interaction token; 'deferred' was
+-- acknowledged and holds each confirmed file in `media`. A settled row keeps only identity, phase and reason, and
+-- deleting the channel deletes its rows. Old receipts are never copied here.
+CREATE TABLE IF NOT EXISTS discord_interaction_intakes (
+    id UUID PRIMARY KEY,
+    config_id UUID NOT NULL REFERENCES channel_configs(id) ON DELETE CASCADE,
+    agent_id UUID NOT NULL,
+    event_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    application_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    interaction_id TEXT NOT NULL CHECK (interaction_id ~ '^[0-9]{1,20}$'),
+    phase TEXT NOT NULL DEFAULT 'recorded'
+        CHECK (phase IN ('recorded', 'deferred', 'accepted', 'refused', 'expired', 'failed')),
+    interaction_token TEXT,
+    event JSONB CHECK (jsonb_typeof(event) = 'object'),
+    media JSONB NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(media) = 'array'),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    available_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    claim_token UUID,
+    lease_expires_at TIMESTAMPTZ,
+    expires_at TIMESTAMPTZ NOT NULL,
+    reason TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    settled_at TIMESTAMPTZ,
+    UNIQUE (config_id, event_key),
+    CHECK ((claim_token IS NULL) = (lease_expires_at IS NULL)),
+    CHECK ((phase = 'recorded') = (interaction_token IS NOT NULL)),
+    CHECK ((phase IN ('recorded', 'deferred') AND event IS NOT NULL AND settled_at IS NULL)
+        OR (phase NOT IN ('recorded', 'deferred') AND event IS NULL AND media = '[]' AND claim_token IS NULL
+            AND settled_at IS NOT NULL AND reason IS NOT NULL))
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_discord_interaction_intakes_due
+    ON discord_interaction_intakes (available_at, id) WHERE phase IN ('recorded', 'deferred')$ddl$);
 
 -- Private outbound media commands retain uncertainty across connector restarts.
 CREATE TABLE IF NOT EXISTS zalo_personal_media_sends (

@@ -68,6 +68,19 @@ _SETTLE_PENDING = """
     ) INSERT INTO task_logs (id, task_id, content)
       SELECT gen_random_uuid(), id, %(content)s FROM settled RETURNING task_id"""
 
+# A run may start its goal only while it holds the task under its token with a live lease and no chat pause is stopping
+# it: a pause saves its target ``stopping`` before it asks the guest and releases the task only after the answer.
+_STARTABLE = """
+    SELECT EXISTS (
+        SELECT 1 FROM tasks AS t
+        WHERE t.id = %(id)s AND t.status = 'doing' AND t.claim_token = %(token)s
+          AND t.lease_expires_at > clock_timestamp()
+          AND NOT EXISTS (
+              SELECT 1 FROM chat_goal_pause_targets AS p
+              WHERE p.task_id = t.id AND p.claim_token = t.claim_token AND p.state = 'stopping'
+          )
+    )"""
+
 
 @asynccontextmanager
 async def _committed() -> AsyncGenerator[DbConnection]:
@@ -288,6 +301,23 @@ class TaskDAO(BaseDAO[TaskRecord]):
                 },
             )
         return TaskClaim(task_id=task_id, token=token) if row is not None else None
+
+    async def goal_startable(self, claim: TaskClaim) -> bool:
+        """Whether the run of ``claim`` may still start its goal (``_STARTABLE``), on the database clock."""
+        async with self.session() as db:
+            return await db.fetchval(_STARTABLE, {"id": claim.task_id, "token": claim.token}) is True
+
+    async def lock_goal_start(self, claim: TaskClaim) -> bool:
+        """Hold the task against a stop until the caller's transaction ends, then check ``_STARTABLE``.
+
+        Call it in the transaction that queues the goal, after the queue insert (whose tenant lock comes first). The
+        ``FOR SHARE`` lock waits for a stop being saved (``begin_stop`` locks the row ``FOR NO KEY UPDATE``) or a
+        status write, and the check is the next statement, so its snapshot sees what that writer committed. A stop
+        that comes later waits for this transaction instead, so it finds the queued goal.
+        """
+        async with self.session() as db:
+            await db.execute("SELECT 1 FROM tasks WHERE id = %(id)s FOR SHARE", {"id": claim.task_id})
+            return await db.fetchval(_STARTABLE, {"id": claim.task_id, "token": claim.token}) is True
 
     async def complete(self, claim: TaskClaim, *, status: TaskStatus, log: str) -> bool:
         """Finish a run as ``done`` (stamping ``completed_at``) or back to ``pending``, and log it.

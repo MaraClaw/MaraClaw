@@ -1,13 +1,18 @@
 import json
+import time
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from httpx import Response
 from nacl.signing import SigningKey
+from tests.channel_media_fixtures import REAL_CLIENT
 from tests.im_webhook_fixtures import AGENT_ID, channel_config, webhook_client
 
 from app.api import discord_bot
-from app.services.channels import submissions
+from app.dao.discord_intake_dao import discord_intake_dao
+from app.db.errors import DbError
+from app.services.channels import discord_media, submissions
 
 
 @pytest.mark.parametrize("interaction_type", [1, 2])
@@ -106,3 +111,65 @@ async def test_discord_interactions_are_absent_for_gateway_and_missing_rows(monk
     async with webhook_client(discord_bot.router) as client:
         response = await client.post(f"/api/channel/discord/{AGENT_ID}/webhook", json={"type": 1})
     assert response.status_code == 404
+
+
+def _signed(signing_key: SigningKey, payload: dict[str, object]) -> tuple[bytes, dict[str, str]]:
+    body = json.dumps(payload).encode()
+    return body, {"x-signature-timestamp": "1", "x-signature-ed25519": signing_key.sign(b"1" + body).signature.hex()}
+
+
+def _forbid_discord_requests(monkeypatch) -> list[httpx.Request]:
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(204)
+
+    monkeypatch.setattr(
+        discord_media, "public_http_client", lambda **_kwargs: REAL_CLIENT(transport=httpx.MockTransport(handle))
+    )
+    return requests
+
+
+async def test_text_commands_bypass_the_attachment_intake(monkeypatch):
+    signing_key = SigningKey.generate()
+    config = channel_config("discord")
+    config.encrypt_key = signing_key.verify_key.encode().hex()
+    payload: dict[str, object] = {"type": 2, "id": "1", "token": "t", "channel_id": "c", "user": {"id": "u"}}
+    payload["data"] = {"name": "ask", "options": [{"name": "message", "type": 3, "value": "hello"}]}
+    body, headers = _signed(signing_key, payload)
+    accept, record = AsyncMock(return_value=submissions.AcceptedChannelEvent(replayed=False)), AsyncMock()
+    requests = _forbid_discord_requests(monkeypatch)
+    monkeypatch.setattr(discord_bot.channel_config_dao, "get_for_agent", AsyncMock(return_value=config))
+    monkeypatch.setattr(submissions, "accept_channel_event", accept)
+    monkeypatch.setattr(discord_intake_dao, "record", record)
+    async with webhook_client(discord_bot.router) as client:
+        response = await client.post(f"/api/channel/discord/{AGENT_ID}/webhook", content=body, headers=headers)
+    assert response.json() == {"type": 5}
+    accept.assert_awaited_once()
+    record.assert_not_awaited()
+    assert requests == []
+
+
+async def test_a_failed_durable_write_never_defers_an_attachment_command(monkeypatch):
+    signing_key = SigningKey.generate()
+    config = channel_config("discord")
+    config.encrypt_key = signing_key.verify_key.encode().hex()
+    url = "https://cdn.discordapp.com/attachments/7/8/report.docx?ex=ffffffff&hm=sig"
+    payload: dict[str, object] = {"type": 2, "id": str(int(time.time() * 1000 - 1420070400000) << 22)}
+    payload.update({"token": "t", "channel_id": "7"})
+    payload["user"] = {"id": "u"}
+    payload["data"] = {
+        "name": "ask",
+        "options": [{"name": "attachment", "type": 11, "value": "8"}],
+        "resolved": {"attachments": {"8": {"id": "8", "filename": "report.docx", "url": url, "size": 6}}},
+    }
+    body, headers = _signed(signing_key, payload)
+    requests = _forbid_discord_requests(monkeypatch)
+    monkeypatch.setattr(discord_bot.channel_config_dao, "get_for_agent", AsyncMock(return_value=config))
+    monkeypatch.setattr(submissions, "is_channel_event_replay", AsyncMock(return_value=False))
+    monkeypatch.setattr(discord_intake_dao, "record", AsyncMock(side_effect=DbError("database unavailable")))
+    with pytest.raises(DbError):
+        async with webhook_client(discord_bot.router) as client:
+            _ = await client.post(f"/api/channel/discord/{AGENT_ID}/webhook", content=body, headers=headers)
+    assert requests == []

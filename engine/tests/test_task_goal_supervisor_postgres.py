@@ -32,7 +32,7 @@ from app.scripts import bootstrap_db
 from app.services import task_goal_supervisor as supervisor, task_lease
 from app.services.openclaw_gateway_rpc import GoalPauseOutcome, GoalPauseResult
 from app.services.openclaw_transcript import GoalRead, GoalStatus, SessionGoal
-from app.services.openclaw_turns import task_goal_session_key
+from app.services.openclaw_turns import task_goal_conversation_id, task_goal_session_key
 from progress_fakes import FakeClock
 
 TENANT = UUID(int=400)
@@ -504,6 +504,32 @@ async def test_the_latest_message_of_a_conversation_is_found_whatever_its_status
     assert found is not None
     assert (found.id, found.status) == (newest, GatewayMessageStatus.DELIVERED)
     assert await gateway_message_dao.latest_for_conversation(AGENT, "task:missing") is None
+
+
+async def test_pause_cancels_a_start_returned_to_the_queue_while_the_guest_found_no_goal(
+    database: DbConnection, fakes: Fakes
+) -> None:
+    run = await claim()
+    task = await task_dao.get(TASK)
+    assert task is not None
+    conversation = task_goal_conversation_id(TASK, run.token)
+    start_id = await message(database, conversation, GatewayMessageStatus.PENDING)
+    delivery = await gateway_message_dao.claim_ordinary_head(start_id, AGENT)
+    assert delivery is not None
+
+    async def no_goal(*_args: object) -> GoalPauseOutcome:
+        assert await gateway_message_dao.release_delivery(delivery) is not None
+        return GoalPauseOutcome(GoalPauseResult.NO_GOAL, None, None)
+
+    fakes.pause.side_effect = no_goal
+    outcome = await supervisor.stop_task_goal(task, "pause from chat")
+
+    fakes.pause.assert_awaited_once()
+    assert await gateway_message_dao.claim_ordinary_head(start_id, AGENT) is None
+    assert outcome is None
+    settled = await gateway_message_dao.latest_for_conversation(AGENT, conversation)
+    assert settled is not None
+    assert (settled.status, settled.result) == (GatewayMessageStatus.COMPLETED, supervisor.START_CANCELLED_RESULT)
 
 
 async def test_cancel_pending_ends_only_a_pending_message_and_keeps_its_conversation(database: DbConnection) -> None:

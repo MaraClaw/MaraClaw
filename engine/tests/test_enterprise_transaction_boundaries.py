@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from httpx import ASGITransport, AsyncClient
 from tests.test_enterprise_llm import _model
 from tests.transaction_pool_fakes import CountingPool
@@ -271,7 +271,6 @@ async def test_probe_rejects_authority_revoked_during_completion(monkeypatch, ow
 async def test_invitation_batch_failure_discards_email_effects(monkeypatch, owned_pool):
     model = _model()
     user = _actor(model)
-    background = BackgroundTasks()
     monkeypatch.setattr(enterprise.tenant_dao, "get", AsyncMock(return_value=SimpleNamespace(name="Company")))
     monkeypatch.setattr(enterprise, "_ensure_invitation_email_enabled", AsyncMock())
     monkeypatch.setattr(
@@ -279,23 +278,20 @@ async def test_invitation_batch_failure_discards_email_effects(monkeypatch, owne
     )
     connections = []
 
-    async def create(**kwargs):
+    async def issue(item):
         connections.append(session.get_connection())
         if len(connections) == 2:
             raise RuntimeError("second invitation failed")
-        return SimpleNamespace()
 
-    monkeypatch.setattr(enterprise.invitation_code_dao, "create", create)
+    monkeypatch.setattr(enterprise.invitation_delivery_dao, "issue", issue)
     with pytest.raises(RuntimeError, match="second invitation"):
         await enterprise.invite_users(
             Request({"type": "http"}),
             enterprise.UserInviteRequest(emails=["one@example.com", "two@example.com"]),
-            background,
             user,
         )
     assert connections[0] is not None
     assert connections[0] is connections[1]
-    assert background.tasks == []
     assert owned_pool.raw.rollbacks == 1
 
 

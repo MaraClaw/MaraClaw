@@ -12,7 +12,14 @@ from app.core.notification_kinds import NotificationKind
 from app.dao import organization_billing_queries as query, organization_billing_writes as writes
 from app.db.connection import DbConnection
 from app.db.session import connection_ctx, durable_transaction, run_after_commit
-from app.records.organization_billing_settlement import BillingCode, BillingError, InvoiceDetail, InvoiceKey
+from app.records.organization_billing_settlement import (
+    FIRST_PAGE,
+    BillingCode,
+    BillingError,
+    InvoiceDetail,
+    InvoiceKey,
+    InvoiceState,
+)
 from app.services.capacity_evidence import (
     MAX_EVIDENCE_BYTES,
     EvidenceFile,
@@ -28,9 +35,9 @@ from app.services.storage_runtime.facade import get_storage_backend
 
 async def _upload_slot(
     db: DbConnection, key: InvoiceKey, attempt: UUID, *, actor: UUID, digest: str, at: datetime
-) -> tuple[InvoiceDetail, bool]:
+) -> tuple[InvoiceState, bool]:
     await query.authorize(db, actor, key.tenant_id)
-    current = await query.detail(db, key, at)
+    current = await query.current(db, key, at)
     row = await db.fetchone(
         """SELECT submitted_by,sha256 FROM organization_billing_attempts
         WHERE tenant_id=%(tenant)s AND invoice_id=%(invoice)s AND id=%(attempt)s""",
@@ -40,10 +47,11 @@ async def _upload_slot(
         if row["submitted_by"] == actor and row["sha256"] == digest:
             return current, True
         raise BillingError(BillingCode.CONFLICT)
-    if current.invoice.paid_at is not None or (current.attempts and current.attempts[-1].action is None):
+    latest = current.latest_attempt
+    if current.invoice.paid_at is not None or (latest is not None and latest.action is None):
         raise BillingError(BillingCode.CONFLICT)
     if at < current.invoice.available_at or (
-        current.attempts and current.attempts[-1].reviewed_at and at < current.attempts[-1].reviewed_at
+        latest is not None and latest.reviewed_at is not None and at < latest.reviewed_at
     ):
         raise BillingError(BillingCode.INVALID_INPUT)
     return current, False
@@ -59,7 +67,7 @@ async def submit_evidence(
             db, key, attempt_id, actor=user_id, digest=digest, at=now or datetime.now(UTC)
         )
         if replay:
-            return current
+            return await query.detail(db, current, FIRST_PAGE)
     if len(data) > MAX_EVIDENCE_BYTES:
         raise BillingError(BillingCode.TOO_LARGE)
     kind = sniff_evidence(data)
@@ -85,7 +93,7 @@ async def submit_evidence(
             at = now or datetime.now(UTC)
             current, replay = await _upload_slot(db, key, attempt_id, actor=user_id, digest=digest, at=at)
             if replay:
-                return current
+                return await query.detail(db, current, FIRST_PAGE)
             recipient = await query.notice_recipient(db, None)
             await db.execute(
                 """INSERT INTO organization_billing_attempts
@@ -95,7 +103,7 @@ async def submit_evidence(
                     "attempt": attempt_id,
                     "tenant": key.tenant_id,
                     "invoice": key.invoice_id,
-                    "number": len(current.attempts) + 1,
+                    "number": (current.latest_attempt.number if current.latest_attempt else 0) + 1,
                     "actor": user_id,
                     "at": at,
                     "name": name,
@@ -114,7 +122,7 @@ async def submit_evidence(
                 now=at,
             )
             await writes.audit(db, key, actor=user_id, attempt=attempt_id, event="organization_renewal_submit", now=at)
-            result = await query.detail(db, key, at)
+            result = await query.detail(db, await query.current(db, key, at), FIRST_PAGE)
             run_after_commit(keep)
             return result
     finally:

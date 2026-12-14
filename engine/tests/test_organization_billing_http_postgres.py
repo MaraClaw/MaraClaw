@@ -306,3 +306,89 @@ async def test_deputy_can_correct_rejected_payment_after_block_and_approval_rean
     assert await s.db.fetchone(
         "SELECT anchor_at,anchor_sequence,paid_through FROM organization_billing_enrollments"
     ) == {"anchor_at": recovered, "anchor_sequence": 2, "paid_through": recovered.replace(month=4)}
+
+
+async def test_receipt_history_pages_stay_on_the_invoice_while_new_evidence_supersedes_a_stale_review(
+    organization_scenario: OrganizationScenario, api: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = organization_scenario
+    p = await enroll(s, api, monkeypatch, 2031)
+    genesis = s.headers(s.genesis)
+    due = datetime(2031, 2, 28, 0, 15, tzinfo=VIETNAM)
+    await run_billing_pass(now=due)
+    at(monkeypatch, due)
+    (invoice,) = page(await api.get(PAYER, headers=p.headers)).items
+    path, review = f"{PAYER}/{invoice.id}", f"{REVIEW}/{p.tenant}/{invoice.id}"
+    lanes = ((path, p.headers), (review, genesis))
+    ids = [uuid4() for _ in range(13)]
+
+    def file(number: int) -> bytes:
+        return PNG_BYTES + str(number).encode()
+
+    async def upload(number: int) -> OrganizationBillingInvoiceDetail:
+        evidence = f"{path}/attempts/{ids[number - 1]}/evidence"
+        return detail(await api.post(evidence, headers=p.headers, files=receipt(file(number))))
+
+    async def decide(attempt: UUID, action: str) -> Response:
+        return await api.post(f"{review}/attempts/{attempt}/decision", headers=genesis, json={"action": action})
+
+    for number in range(1, 13):
+        at(monkeypatch, due + timedelta(hours=number))
+        assert (await upload(number)).invoice.latest_attempt_id == ids[number - 1]
+        if number < 12:
+            at(monkeypatch, due + timedelta(hours=number, minutes=1))
+            detail(await decide(ids[number - 1], "reject"))
+
+    async def walk(url: str, headers: dict[str, str]) -> list[OrganizationBillingInvoiceDetail]:
+        pages: list[OrganizationBillingInvoiceDetail] = []
+        params = {"limit": "5"}
+        while True:
+            pages.append(detail(await api.get(url, params=params, headers=headers)))
+            if (before := pages[-1].next_before_attempt_id) is None:
+                return pages
+            params = {"limit": "5", "before_attempt_id": str(before)}
+
+    pages = await walk(path, p.headers)
+    assert await walk(review, genesis) == pages
+    assert [[a.number for a in shown.attempts] for shown in pages] == [[8, 9, 10, 11, 12], [3, 4, 5, 6, 7], [1, 2]]
+    assert [shown.next_before_attempt_id for shown in pages] == [ids[7], ids[2], None]
+    latest = pages[0].attempts[-1]
+    assert (latest.id, latest.action) == (ids[11], None)
+    assert all((shown.invoice, shown.latest_attempt) == (pages[0].invoice, latest) for shown in pages)
+    for url, headers in lanes:
+        first = detail(await api.get(url, headers=headers))
+        assert ([a.number for a in first.attempts], first.next_before_attempt_id) == (list(range(3, 13)), ids[2])
+        assert len(detail(await api.get(url, params={"limit": "50"}, headers=headers)).attempts) == 12
+        for params in ({"limit": "0"}, {"limit": "51"}, {"before_attempt_id": "bad"}):
+            assert (await api.get(url, params=params, headers=headers)).status_code == 422
+        refused(await api.get(url, params={"before_attempt_id": str(uuid4())}, headers=headers), 422, "invalid_input")
+    # Another review tab rejects the receipt and the payer replaces it while this reviewer reads an older page.
+    at(monkeypatch, due + timedelta(hours=12, minutes=1))
+    deadline = detail(await decide(ids[11], "reject")).invoice.deadline
+    assert deadline is not None
+    assert await organization_billing_settlement.apply_billing_block(p.tenant, enforcement_enabled=True, now=deadline)
+    at(monkeypatch, deadline + DAY)
+    newest = await upload(13)
+    assert newest.latest_attempt is not None
+    assert (newest.latest_attempt.number, newest.next_before_attempt_id) == (13, ids[3])
+    assert [a.number for a in newest.attempts] == list(range(4, 14))
+    for stale in (ids[11], ids[6]):
+        refused(await decide(stale, "approve"), 409, "conflict")
+    older = detail(await api.get(review, params={"limit": "5", "before_attempt_id": str(ids[7])}, headers=genesis))
+    assert (older.attempts, older.latest_attempt, older.invoice) == (
+        pages[1].attempts,
+        newest.latest_attempt,
+        newest.invoice,
+    )
+    assert older.invoice.blocked
+    assert older.invoice.paid_at is None
+    assert await s.db.fetchval("SELECT paid_sequence FROM organization_billing_enrollments") == 1
+    assert await s.db.fetchval("SELECT count(*) FROM admin_audit_logs WHERE action='organization_renewal_approve'") == 0
+    assert await s.db.fetchval("SELECT count(*) FROM notifications WHERE type='organization_renewal_approved'") == 0
+    for url, headers in lanes:
+        assert (await api.get(f"{url}/attempts/{ids[0]}/evidence", headers=headers)).content == file(1)
+    approved = detail(await decide(ids[12], "approve"))
+    assert approved.latest_attempt is not None
+    assert (approved.latest_attempt.action, approved.invoice.paid_at) == ("approve", deadline + DAY)
+    assert not approved.invoice.blocked
+    assert detail(await api.get(path, headers=p.headers)) == approved
