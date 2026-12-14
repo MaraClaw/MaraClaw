@@ -53,7 +53,7 @@ from app.schemas.content_response_files import (
     NamedAgentSkillImportAcknowledgement,
     SpreadsheetFilePreview,
 )
-from app.schemas.file_pages import FileInfo, FileInfoPage, FileListingCursor
+from app.schemas.file_pages import FileInfo, FileInfoPage, FileListingCursor, InstalledSkillInventory
 from app.services import file_download_tickets, workspace_collaboration as workspace
 from app.services.agent_workspace_quota import refresh_workspace_usage_after_delete
 from app.services.auth_throttle import throttle_ticket_address, throttle_ticket_user
@@ -83,6 +83,7 @@ from app.services.file_storage_paths import (
     visible_storage_key as _visible_storage_key,
 )
 from app.services.focus_service import is_focus_file_path
+from app.services.installed_skills import SkillsFolderNotDirectoryError, read_installed_skills
 from app.services.openclaw_update_exclusion import guest_write_exclusion
 from app.services.storage import (
     get_storage_backend,
@@ -543,6 +544,18 @@ async def list_files_page(
                 version=1, agent_id=agent_id, scope=FileListingCursor.scope_of(storage_key), after=page.next_after
             ).encode()
     return FileInfoPage(items=items, next_cursor=next_cursor)
+
+
+@router.get("/installed-skills", response_model=InstalledSkillInventory)
+async def list_installed_skills(
+    agent_id: uuid.UUID, current_user: UserRecord = Depends(get_current_user)
+) -> InstalledSkillInventory:
+    """The skills chat offers as mentions: one listing of ``skills/`` and an entry-point check per folder."""
+    _ = await check_agent_access(current_user, agent_id)
+    try:
+        return await read_installed_skills(get_storage_backend(), agent_id)
+    except SkillsFolderNotDirectoryError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Path is not a directory") from exc
 
 
 @router.get("/content", response_model=FileContent)

@@ -2,7 +2,8 @@
 
 It speaks just the path-style calls the storage backend makes (PutObject with ``If-None-Match``, HeadObject,
 GetObject, DeleteObject, DeleteObjects, ListObjectsV2) and records every call, so tests can assert both what was
-stored and whether the provider was reached at all. It also keeps the bucket's ``?versioning`` status and
+stored and whether the provider was reached at all. A ListObjectsV2 ``Delimiter`` groups the keys below each folder
+into one ``CommonPrefixes`` row, as S3 does. It also keeps the bucket's ``?versioning`` status and
 ``?lifecycle`` document (``state.versioning`` and ``state.lifecycle``), recorded as ``?versioning`` / ``?lifecycle`` calls.
 
 GetObject answers a single ``Range`` as S3 does (``_select_range``) and records the header of each ranged GET as a
@@ -27,6 +28,7 @@ is still recorded in ``state.calls``, so a test counts the attempts the client m
 import hashlib
 import re
 import threading
+from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -126,6 +128,18 @@ def _decode_aws_chunked(raw: bytes) -> bytes:
         body += raw[header_end + 2 : header_end + 2 + size]
         position = header_end + 2 + size + 2
     return bytes(body)
+
+
+def _listed_rows(keys: Iterable[str], prefix: str, delimiter: str) -> dict[str, bool]:
+    """Listed names in key order, each marked True when it is a folder (``CommonPrefixes``) a delimiter grouped."""
+    rows: dict[str, bool] = {}
+    for key in keys:
+        rest = key[len(prefix) :]
+        if delimiter and delimiter in rest:
+            rows[prefix + rest.split(delimiter, 1)[0] + delimiter] = True
+        else:
+            rows[key] = False
+    return dict(sorted(rows.items()))
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -324,15 +338,19 @@ class _Handler(BaseHTTPRequestHandler):
             return
         prefix = query.get("prefix", [""])[0]
         after = query.get("continuation-token", [""])[0]
+        delimiter = query.get("delimiter", [""])[0]
         with state.lock:
             state.calls.append(("LIST", prefix))
-            keys = sorted(k for k in state.objects if k.startswith(prefix) and k > after)
-            listed = {k: state.objects[k] for k in keys[:PAGE_SIZE]}
+            rows = _listed_rows((k for k in state.objects if k.startswith(prefix)), prefix, delimiter)
+            keys = [k for k in rows if k > after]
+            listed = {k: state.objects[k] for k in keys[:PAGE_SIZE] if not rows[k]}
         if self._throttled("LIST", prefix):
             return
         page, truncated = keys[:PAGE_SIZE], len(keys) > PAGE_SIZE
         contents = "".join(
-            f"<Contents><Key>{escape(k)}</Key><Size>{len(listed[k])}</Size>"
+            f"<CommonPrefixes><Prefix>{escape(k)}</Prefix></CommonPrefixes>"
+            if rows[k]
+            else f"<Contents><Key>{escape(k)}</Key><Size>{len(listed[k])}</Size>"
             f"<ETag>&quot;{_etag(listed[k])}&quot;</ETag></Contents>"
             for k in page
         )

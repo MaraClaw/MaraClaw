@@ -1,4 +1,4 @@
-"""Workspace file listing models: the shared row and the cursor-paged listing."""
+"""Workspace file listing models: the shared row, the cursor-paged listing and the installed-skill inventory."""
 
 import hashlib
 from base64 import b64decode, urlsafe_b64encode
@@ -27,6 +27,19 @@ class FileInfoPage(BaseModel):
 
     items: list[FileInfo]
     next_cursor: str | None = None
+
+
+class InstalledSkill(BaseModel):
+    """A skill chat can mention: ``name`` and the agent-relative path of the file that defines it."""
+
+    name: str
+    path: str
+
+
+class InstalledSkillInventory(BaseModel):
+    """Every installed skill of an agent's ``skills/`` folder, by name in code point order."""
+
+    items: list[InstalledSkill]
 
 
 class FileListingCursor(BaseModel):

@@ -9755,6 +9755,42 @@
         "title": "ImportSkillBody",
         "type": "object"
       },
+      "InstalledSkill": {
+        "description": "A skill chat can mention: ``name`` and the agent-relative path of the file that defines it.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "path"
+        ],
+        "title": "InstalledSkill",
+        "type": "object"
+      },
+      "InstalledSkillInventory": {
+        "description": "Every installed skill of an agent's ``skills/`` folder, by name in code point order.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/InstalledSkill"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "InstalledSkillInventory",
+        "type": "object"
+      },
       "InterAgentMessage": {
         "properties": {
           "message": {
@@ -27573,6 +27609,55 @@
           }
         ],
         "summary": "Import Skill To Agent",
+        "tags": [
+          "files"
+        ]
+      }
+    },
+    "/api/agents/{agent_id}/files/installed-skills": {
+      "get": {
+        "description": "The skills chat offers as mentions: one listing of ``skills/`` and an entry-point check per folder.",
+        "operationId": "get_2f6170692f6167656e74732f7b6167656e745f69647d2f66696c65732f696e7374616c6c65642d736b696c6c73",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstalledSkillInventory"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Installed Skills",
         "tags": [
           "files"
         ]
@@ -50257,6 +50342,7 @@
       "HumanRelationshipPageResponse",
       "IdentityBindRequest",
       "IdentityUnbindRequest",
+      "InstalledSkillInventory",
       "InterAgentMessage",
       "InvitationCodesPageResponse",
       "JsonObject-Output",
@@ -50622,6 +50708,8 @@
       "IdentityBindRequest",
       "IdentityOut",
       "IdentityUnbindRequest",
+      "InstalledSkill",
+      "InstalledSkillInventory",
       "InterAgentMessage",
       "InvalidSubmissionRejectedEvent",
       "InvitationCodePayload",

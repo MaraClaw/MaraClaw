@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import anyio
 import httpx
@@ -406,6 +406,64 @@ async def test_a_guest_symlink_never_leads_a_member_route_elsewhere(api: Api, su
     api.delete.assert_not_awaited()
     api.publish.assert_not_awaited()
     await api.assert_runtime_untouched()
+
+
+async def _installed_skills(api: Api) -> httpx.Response:
+    return await api.client.get(f"{api.url}/installed-skills", headers=AUTH)
+
+
+@pytest.mark.parametrize(("status_code", "detail"), [(403, "No access to this agent"), (404, "Agent not found")])
+async def test_installed_skills_refuse_access_as_the_listing_does_before_any_storage_read(
+    api: Api, monkeypatch: pytest.MonkeyPatch, status_code: int, detail: str
+) -> None:
+    # Given
+    refusal = AsyncMock(side_effect=HTTPException(status_code, detail))
+    monkeypatch.setattr(files_api, "check_agent_access", refusal)
+    monkeypatch.setattr(files_api, "get_storage_backend", Mock(side_effect=AssertionError("storage before access")))
+    # When
+    listing = await _list(api, "skills")
+    inventory = await _installed_skills(api)
+    # Then
+    assert (inventory.status_code, inventory.json()) == (listing.status_code, listing.json())
+    assert inventory.json() == {"detail": detail}
+    assert [call.args[1] for call in refusal.await_args_list] == [api.agent_id, api.agent_id]
+
+
+async def test_installed_skills_never_follow_a_link_the_guest_planted_under_skills(api: Api) -> None:
+    # Given: one real skill beside links up to the agent root, into another agent and onto runtime files
+    agent_dir = api.guest_root / str(api.agent_id)
+    other = api.guest_root / str(uuid.uuid4())
+    (other / "skills" / "stolen").mkdir(parents=True)
+    _ = (other / "skills" / "stolen" / "SKILL.md").write_text("other agent")
+    _ = (agent_dir / "SKILL.md").write_text("runtime root")
+    skills = agent_dir / "skills"
+    (skills / "real").mkdir(parents=True)
+    _ = (skills / "real" / "SKILL.md").write_text("# real")
+    (skills / "up").symlink_to("..", target_is_directory=True)
+    (skills / "stolen").symlink_to(f"../../{other.name}/skills/stolen", target_is_directory=True)
+    (skills / "leak").mkdir()
+    (skills / "leak" / "SKILL.md").symlink_to("../../openclaw.json")
+    (skills / "leak.md").symlink_to("../openclaw.json")
+    # When
+    response = await _installed_skills(api)
+    # Then
+    real = {"name": "real", "path": "skills/real/SKILL.md"}
+    assert (response.status_code, response.json()) == (200, {"items": [real]})
+    assert (await _read(api, "skills/real/SKILL.md")).json()["content"] == "# real"
+    await api.assert_runtime_untouched()
+
+
+async def test_installed_skills_read_a_linked_skills_folder_as_missing(api: Api) -> None:
+    # Given
+    agent_dir = api.guest_root / str(api.agent_id)
+    (agent_dir / "workspace" / "behind").mkdir(parents=True)
+    _ = (agent_dir / "workspace" / "behind" / "SKILL.md").write_text("# behind a link")
+    (agent_dir / "skills").symlink_to("workspace", target_is_directory=True)
+    # When
+    response = await _installed_skills(api)
+    # Then: the listing answers 404 for the same folder, which chat always read as no skills
+    assert (response.status_code, response.json()) == (200, {"items": []})
+    assert_not_found(await _list(api, "skills"))
 
 
 async def test_upload_refuses_a_file_name_the_guest_linked_elsewhere(api: Api) -> None:

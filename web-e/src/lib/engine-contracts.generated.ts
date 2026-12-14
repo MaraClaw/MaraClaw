@@ -706,6 +706,12 @@ export type IdentityBindRequest = z.infer<typeof IdentityBindRequestSchema>;
 export const IdentityUnbindRequestSchema = z.looseObject({ ["provider_type"]: z.string() });
 export type IdentityUnbindRequest = z.infer<typeof IdentityUnbindRequestSchema>;
 
+export const InstalledSkillSchema = z.looseObject({ ["name"]: z.string(), ["path"]: z.string() });
+export type InstalledSkill = z.infer<typeof InstalledSkillSchema>;
+
+export const InstalledSkillInventorySchema = z.looseObject({ ["items"]: z.array(InstalledSkillSchema) });
+export type InstalledSkillInventory = z.infer<typeof InstalledSkillInventorySchema>;
+
 export const InterAgentMessageSchema = z.looseObject({ ["message"]: z.string(), ["msg_type"]: z.string().optional(), ["to_agent_id"]: z.guid() });
 export type InterAgentMessage = z.infer<typeof InterAgentMessageSchema>;
 
