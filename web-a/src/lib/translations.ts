@@ -56,6 +56,7 @@ export const vietnamese = {
   'No receipt has been submitted.': 'Chưa gửi biên lai.',
   'Receipt attempt {number}': 'Lần gửi biên lai {number}',
   'Latest attempt': 'Lần gửi mới nhất',
+  'Applies to receipt attempt {number}: {filename}': 'Áp dụng cho lần gửi biên lai {number}: {filename}',
   'Could not reach billing. Check your connection and try again.': 'Không thể kết nối với hệ thống thanh toán. Kiểm tra kết nối rồi thử lại.',
   'Your session ended. Sign in again.': 'Phiên đã kết thúc. Hãy đăng nhập lại.',
   'This billing item is unavailable or you do not have access.': 'Mục thanh toán này không có sẵn hoặc bạn không có quyền truy cập.',

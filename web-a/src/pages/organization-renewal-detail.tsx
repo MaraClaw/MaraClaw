@@ -68,7 +68,7 @@ function RenewalDetailContent({ invoice }: { readonly invoice: RenewalInvoice })
       : null}
     <RenewalReceiptHistory detail={data} invoice={invoice} />
     {review && data.invoice.paid_at === null && latest?.action === null
-      ? <RenewalDecisionForm key={latest.id} invoice={data.invoice} pending={change.isPending} ready={writable}
+      ? <RenewalDecisionForm key={latest.id} invoice={data.invoice} attempt={latest} pending={change.isPending} ready={writable}
           onDecision={(decision) => submit({ kind: 'decision', attemptId: latest.id, decision })} />
       : null}
   </>
