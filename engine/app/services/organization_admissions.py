@@ -59,6 +59,7 @@ from app.services.coded_errors import coded_error, conflict
 from app.services.notification_service import send_notification
 from app.services.org_membership import DomainClaimedError, email_domain
 from app.services.organization_admission_credentials import fingerprint, new_password, seal
+from app.services.organization_admission_cursor import cursor_after, resume_after
 from app.services.organization_admission_quote_token import (
     QuoteTokenExpiredError,
     QuoteTokenInvalidError,
@@ -267,12 +268,30 @@ async def read_evidence(reviewer_id: UUID, request_id: UUID) -> EvidenceFile:
     return EvidenceFile(data=data, content_type=request.evidence.content_type, filename=request.evidence.filename)
 
 
+@dataclass(frozen=True, slots=True)
+class OrganizationAdmissionListing:
+    """One page of the review queue; ``next_cursor`` is set exactly when ``has_more``."""
+
+    items: list[OrganizationAdmissionView]
+    has_more: bool
+    next_cursor: str | None
+
+
 async def list_requests(
-    reviewer_id: UUID, status: ApprovalStatus, *, limit: int, offset: int
-) -> tuple[list[OrganizationAdmissionView], bool]:
+    reviewer_id: UUID, status: ApprovalStatus, *, limit: int, offset: int | None = None, cursor: str | None = None
+) -> OrganizationAdmissionListing:
+    """The newest ``limit`` requests of ``status``, from the head, ``offset`` rows down or strictly past ``cursor``.
+
+    Reads ``limit + 1`` rows: the extra one only proves there is more and neither leaves nor gets an email state.
+    """
     _ = await require_genesis_platform_admin(reviewer_id)
-    rows = await admissions.list_by_status(status, limit=limit + 1, offset=offset)
-    return await _views(rows[:limit]), len(rows) > limit
+    after = resume_after(cursor, offset, status)
+    rows = await admissions.list_by_status(status, limit=limit + 1, offset=offset or 0, after=after)
+    page = rows[:limit]
+    has_more = len(rows) > limit
+    return OrganizationAdmissionListing(
+        await _views(page), has_more, cursor_after(status, page[-1]) if has_more else None
+    )
 
 
 async def _approve(

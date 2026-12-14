@@ -1015,7 +1015,7 @@ export type OrganizationPlan = z.infer<typeof OrganizationPlanSchema>;
 export const OrganizationAdmissionItemSchema = z.looseObject({ ["amount_usd"]: z.number().refine(Number.isInteger), ["amount_vnd"]: z.number().refine(Number.isInteger), ["billing"]: OrganizationBillingCycleSchema, ["created_at"]: z.iso.datetime({ offset: true, local: true }), ["credential_email_error"]: z.union([z.string(), z.null()]), ["credential_email_status"]: z.union([CredentialEmailStatusSchema, z.null()]), ["email"]: z.string(), ["evidence"]: OrganizationAdmissionEvidenceOutSchema, ["id"]: z.guid(), ["organization_name"]: z.union([z.string(), z.null()]), ["payment_reference"]: z.string(), ["phone"]: z.string(), ["plan"]: OrganizationPlanSchema, ["recipient"]: CapacityRecipientOutSchema, ["review_note"]: z.union([z.string(), z.null()]), ["reviewed_at"]: z.union([z.iso.datetime({ offset: true, local: true }), z.null()]), ["reviewed_by"]: z.union([z.guid(), z.null()]), ["status"]: ApprovalStatusSchema, ["tier"]: OrganizationPlanIdSchema, ["usd_vnd_rate"]: z.number().refine(Number.isInteger) });
 export type OrganizationAdmissionItem = z.infer<typeof OrganizationAdmissionItemSchema>;
 
-export const OrganizationAdmissionPageSchema = z.looseObject({ ["has_more"]: z.boolean(), ["items"]: z.array(OrganizationAdmissionItemSchema) });
+export const OrganizationAdmissionPageSchema = z.looseObject({ ["has_more"]: z.boolean(), ["items"]: z.array(OrganizationAdmissionItemSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1), z.null()]) });
 export type OrganizationAdmissionPage = z.infer<typeof OrganizationAdmissionPageSchema>;
 
 export const RenewalTermsVersionSchema = z.intersection(z.literal("base-renewal-v1"), z.string());

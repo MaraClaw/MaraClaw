@@ -13766,6 +13766,7 @@
         "type": "object"
       },
       "OrganizationAdmissionPage": {
+        "description": "``next_cursor`` resumes strictly after the last item of the page; it is null on the last page.",
         "properties": {
           "has_more": {
             "title": "Has More",
@@ -13777,11 +13778,24 @@
             },
             "title": "Items",
             "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
           }
         },
         "required": [
           "items",
-          "has_more"
+          "has_more",
+          "next_cursor"
         ],
         "title": "OrganizationAdmissionPage",
         "type": "object"
@@ -23108,10 +23122,32 @@
             "name": "offset",
             "required": false,
             "schema": {
-              "default": 0,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Offset"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
             }
           }
         ],

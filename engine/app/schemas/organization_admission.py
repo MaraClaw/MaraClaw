@@ -120,7 +120,10 @@ class OrganizationAdmissionItem(BaseModel):
 
 
 class OrganizationAdmissionPage(BaseModel):
+    """``next_cursor`` resumes strictly after the last item of the page; it is null on the last page."""
+
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
 
     items: list[OrganizationAdmissionItem]
     has_more: bool
+    next_cursor: str | None = Field(min_length=1)
