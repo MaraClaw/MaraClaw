@@ -43,6 +43,17 @@ interleaved with images in a rich post, is kept. The receipt fingerprint still c
 every original attachment ID, so a retry that changes only a skipped attachment conflicts
 with the durable receipt. Personal Zalo, Telegram and WhatsApp media keep their own limits.
 
+Discord slash commands with files commit to `discord_interaction_intakes` before the type 5 callback.
+The callback is sent within Discord's three seconds counted from the webhook's entry, database work included; one
+not sent in time is left to the worker. A repeated delivery of a refused command answers `502` again, and the
+application ID or a resolved attachment that does not match the command answers `400` before anything is written.
+An empty `202` does not mean a chat turn exists. The `discord_intake` worker checks Discord's acknowledgement
+separately from the channel receipt, resumes at the first file without a recorded outcome, and submits through
+`accept_channel_event`. A lost callback response can be reconciled by an already-acknowledged response (`40060`).
+An expired file gets a skip note; unfinished intake beyond the interaction's 15-minute lifetime expires. Terminal
+rows keep the identity and outcome, not the callback token or file descriptors. Text commands and Gateway messages
+do not use this queue.
+
 `CHANNEL_MEDIA_ACK_BUDGET_SECONDS` (above 0 up to 30, default 2) bounds the wall-clock time a Slack,
 Telegram, WhatsApp Cloud or WeCom webhook spends starting fetches and stores for its attachments before it answers; Slack
 gives up after 3 seconds. Once it passes, no further file is requested and no further store starts: a fetch in
