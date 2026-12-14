@@ -19416,6 +19416,36 @@
         "title": "ToolCapabilities",
         "type": "object"
       },
+      "ToolCatalogPageOut": {
+        "description": "One window of the catalog; ``next_cursor`` is null on the last page and never an empty string.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ToolCatalogResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "ToolCatalogPageOut",
+        "type": "object"
+      },
       "ToolCatalogResponse": {
         "properties": {
           "capabilities": {
@@ -49139,6 +49169,89 @@
         ]
       }
     },
+    "/api/tools/page": {
+      "get": {
+        "description": "One window of the platform catalog in category, name, id order; ``cursor`` is the previous ``next_cursor``.",
+        "operationId": "get_2f6170692f746f6f6c732f70616765",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "tenant_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tenant Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolCatalogPageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Tools Page",
+        "tags": [
+          "tools"
+        ]
+      }
+    },
     "/api/tools/test-email": {
       "post": {
         "operationId": "post_2f6170692f746f6f6c732f746573742d656d61696c",
@@ -51074,6 +51187,7 @@
       "TenantSwitchResponse",
       "TokenResponse",
       "ToolAcknowledgement",
+      "ToolCatalogPageOut",
       "ToolCatalogResponse",
       "ToolCreate",
       "ToolCreatedResponse",
@@ -51494,6 +51608,7 @@
       "ToolAcknowledgement",
       "ToolCallEvent",
       "ToolCapabilities",
+      "ToolCatalogPageOut",
       "ToolCatalogResponse",
       "ToolCreate",
       "ToolCreatedResponse",

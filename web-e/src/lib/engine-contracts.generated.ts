@@ -1313,6 +1313,9 @@ export type ToolCapabilities = z.infer<typeof ToolCapabilitiesSchema>;
 export const ToolCatalogResponseSchema = z.looseObject({ ["capabilities"]: ToolCapabilitiesSchema, ["category"]: z.string(), ["config"]: JsonOutputObjectSchema, ["config_schema"]: JsonOutputObjectSchema, ["created_at"]: z.union([z.string(), z.null()]), ["description"]: z.string(), ["display_name"]: z.string(), ["enabled"]: z.boolean(), ["icon"]: z.string(), ["id"]: z.string(), ["is_default"]: z.boolean(), ["mcp_server_name"]: z.union([z.string(), z.null()]), ["mcp_server_url"]: z.union([z.string(), z.null()]), ["mcp_tool_name"]: z.union([z.string(), z.null()]), ["name"]: z.string(), ["parameters_schema"]: JsonOutputObjectSchema, ["source"]: z.string(), ["tenant_id"]: z.union([z.string(), z.null()]), ["type"]: z.string() });
 export type ToolCatalogResponse = z.infer<typeof ToolCatalogResponseSchema>;
 
+export const ToolCatalogPageOutSchema = z.looseObject({ ["items"]: z.array(ToolCatalogResponseSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1), z.null()]) });
+export type ToolCatalogPageOut = z.infer<typeof ToolCatalogPageOutSchema>;
+
 export const ToolCreateSchema = z.looseObject({ ["category"]: z.string().optional(), ["description"]: z.string().optional(), ["display_name"]: z.string(), ["icon"]: z.string().optional(), ["is_default"]: z.boolean().optional(), ["mcp_server_name"]: z.union([z.string(), z.null()]).optional(), ["mcp_server_url"]: z.union([z.string(), z.null()]).optional(), ["mcp_tool_name"]: z.union([z.string(), z.null()]).optional(), ["name"]: z.string(), ["parameters_schema"]: JsonInputObjectSchema.optional(), ["tenant_id"]: z.union([z.string(), z.null()]).optional(), ["type"]: z.string().optional() });
 export type ToolCreate = z.infer<typeof ToolCreateSchema>;
 
