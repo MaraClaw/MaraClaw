@@ -14295,11 +14295,35 @@
           },
           "invoice": {
             "$ref": "#/components/schemas/OrganizationBillingInvoice"
+          },
+          "latest_attempt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OrganizationBillingAttempt"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "next_before_attempt_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Before Attempt Id"
           }
         },
         "required": [
           "invoice",
-          "attempts"
+          "attempts",
+          "latest_attempt",
+          "next_before_attempt_id"
         ],
         "title": "OrganizationBillingInvoiceDetail",
         "type": "object"
@@ -21774,7 +21798,7 @@
   },
   "info": {
     "title": "MaraClaw",
-    "version": "1.1.55"
+    "version": "1.1.65"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -23490,6 +23514,35 @@
               "format": "uuid",
               "title": "Invoice Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before_attempt_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before Attempt Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 10,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
             }
           }
         ],
@@ -45056,6 +45109,35 @@
               "format": "uuid",
               "title": "Invoice Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before_attempt_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before Attempt Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 10,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
             }
           }
         ],
