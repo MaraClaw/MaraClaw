@@ -552,6 +552,30 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_invitati
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_invitation_codes_tenant_created ON invitation_codes (tenant_id, created_at, id)$ddl$);
 
+-- The email of an invitation issued by POST /api/enterprise/invite-users, committed in the statement that creates its
+-- code. The worker role claims due rows under a lease. handed_off_at marks an attempt whose message may already be
+-- with the relay: once its lease lapses unsettled it becomes 'uncertain' and is never sent again. Codes issued before
+-- this table existed get no row, and deleting a code (or its company) deletes its email.
+CREATE TABLE IF NOT EXISTS invitation_email_deliveries (
+    invitation_id UUID PRIMARY KEY REFERENCES invitation_codes(id) ON DELETE CASCADE,
+    public_base_url TEXT NOT NULL CHECK (public_base_url <> ''),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'failed', 'uncertain', 'retired')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    available_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    claim_token UUID,
+    lease_expires_at TIMESTAMPTZ,
+    handed_off_at TIMESTAMPTZ,
+    last_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    settled_at TIMESTAMPTZ,
+    CHECK ((claim_token IS NULL) = (lease_expires_at IS NULL)),
+    CHECK ((status = 'pending') = (settled_at IS NULL)),
+    CHECK (status = 'pending' OR claim_token IS NULL),
+    CHECK (handed_off_at IS NULL OR status <> 'pending' OR claim_token IS NOT NULL)
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_invitation_email_deliveries_due
+    ON invitation_email_deliveries (available_at, invitation_id) WHERE status = 'pending'$ddl$);
+
 CREATE TABLE IF NOT EXISTS company_admission_requests (
     id UUID PRIMARY KEY,
     applicant_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
