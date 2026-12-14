@@ -4,7 +4,7 @@ import { z } from 'zod'
 
 import { adminSession } from '../src/lib/admin-session.ts'
 import { ApiError } from '../src/lib/http.ts'
-import { createTool, deleteTool, listTools, updateTool } from '../src/lib/tools-api.ts'
+import { createTool, deleteTool, listToolsPage, updateTool } from '../src/lib/tools-api.ts'
 import type { ToolCatalog, ToolCreateInput, ToolUpdateInput } from '../src/lib/tools-api.ts'
 import { MemoryStorage } from './helpers.ts'
 
@@ -29,42 +29,44 @@ const catalogTool: ToolCatalog = {
   config_schema: { type: 'object', properties: { api_key: { type: 'string', secret: true } } },
 }
 
-test('listTools uses the authenticated catalog endpoint and preserves nullable fields and JSON', async (context) => {
+test('listToolsPage reads one authenticated page and preserves nullable fields, JSON and the continuation', async (context) => {
   // Given
   ownToolsSession(context)
-  const fetch = context.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, _options?: RequestInit) => Response.json([catalogTool]))
+  const fetch = context.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, _options?: RequestInit) => Response.json({ items: [catalogTool], next_cursor: 'opaque+cursor/1==' }))
   // When
-  const result = await listTools()
+  const result = await listToolsPage(undefined, null)
   // Then
   const [url, options] = fetch.mock.calls[0]?.arguments ?? []
-  assert.equal(url, '/api/tools')
+  assert.equal(url, '/api/tools/page?limit=50')
   assert.equal(options?.method, 'GET')
   assert.equal(options?.body, undefined)
   assert.deepEqual(options?.headers, { Accept: 'application/json', Authorization: 'Bearer synthetic-tools-token' })
-  assert.deepEqual(result, [catalogTool])
+  assert.deepEqual(result, { items: [catalogTool], next_cursor: 'opaque+cursor/1==' })
 })
 
-test('listTools encodes the optional tenant as one query value', async (context) => {
+test('listToolsPage keeps the tenant and the cursor as separate query values, each sent unchanged', async (context) => {
   // Given
   ownToolsSession(context)
-  const fetch = context.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, _options?: RequestInit) => Response.json([]))
+  const fetch = context.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, _options?: RequestInit) => Response.json({ items: [], next_cursor: null }))
   // When
-  const result = await listTools('tenant/a &?#=')
+  const result = await listToolsPage('tenant/a &?#=', 'opaque+cursor/1==')
   // Then
-  assert.equal(fetch.mock.calls[0]?.arguments[0], '/api/tools?tenant_id=tenant%2Fa%20%26%3F%23%3D')
-  assert.deepEqual(result, [])
+  const url = new URL(String(fetch.mock.calls[0]?.arguments[0]), 'http://synthetic.invalid')
+  assert.equal(url.pathname, '/api/tools/page')
+  assert.deepEqual([...url.searchParams], [['limit', '50'], ['tenant_id', 'tenant/a &?#='], ['cursor', 'opaque+cursor/1==']])
+  assert.deepEqual(result, { items: [], next_cursor: null })
 })
 
-test('listTools preserves company ownership and independent capability decisions', async (context) => {
+test('listToolsPage preserves company ownership and independent capability decisions', async (context) => {
   // Given
   ownToolsSession(context)
   const tool: ToolCatalog = {
     ...catalogTool, type: 'mcp', source: 'custom', tenant_id: 'other-company',
     capabilities: { can_edit_details: true, can_delete: true, can_configure: false },
   }
-  context.mock.method(globalThis, 'fetch', async () => Response.json([tool]))
+  context.mock.method(globalThis, 'fetch', async () => Response.json({ items: [tool], next_cursor: null }))
   // When
-  const [result] = await listTools('selected-company')
+  const { items: [result] } = await listToolsPage('selected-company', null)
   // Then
   assert.equal(result?.tenant_id, 'other-company')
   assert.deepEqual(result?.capabilities, { can_edit_details: true, can_delete: true, can_configure: false })
@@ -156,17 +158,17 @@ test('deleteTool encodes the id and sends DELETE without a body or tenant query'
   assert.deepEqual(result, { ok: true })
 })
 
-test('listTools propagates caller abort through the session-owned transport signal', async (context) => {
+test('listToolsPage propagates caller abort through the session-owned transport signal', async (context) => {
   // Given
   ownToolsSession(context)
   const controller = new AbortController()
   const response = Promise.withResolvers<Response>()
   const fetch = context.mock.method(globalThis, 'fetch', (_url: RequestInfo | URL, _options?: RequestInit) => response.promise)
-  const pending = listTools('tenant-1', controller.signal)
+  const pending = listToolsPage('tenant-1', 'cursor-1', controller.signal)
   const rejected = assert.rejects(pending, (error) => error instanceof DOMException && error.name === 'AbortError')
   // When
   controller.abort()
-  response.resolve(Response.json([]))
+  response.resolve(Response.json({ items: [], next_cursor: null }))
   await rejected
   // Then
   assert.equal(fetch.mock.calls[0]?.arguments[1]?.signal?.aborted, true)
@@ -181,15 +183,32 @@ test('updateTool preserves API errors from the shared HTTP client', async (conte
 })
 
 for (const malformed of [
-  { ...catalogTool, capabilities: { can_edit_details: true, can_delete: true } },
-  { ...catalogTool, config: { nested: { invalid: undefined } }, tenant_id: undefined },
-  { ...catalogTool, mcp_server_url: undefined },
+  [{ ...catalogTool, capabilities: { can_edit_details: true, can_delete: true } }],
+  [{ ...catalogTool, config: { nested: { invalid: undefined } }, tenant_id: undefined }],
+  [{ ...catalogTool, mcp_server_url: undefined }],
 ]) {
-  test('listTools rejects an incomplete engine catalog response', async (context) => {
+  test('listToolsPage rejects an incomplete engine catalog row', async (context) => {
     // Given
     ownToolsSession(context)
-    context.mock.method(globalThis, 'fetch', async () => Response.json([malformed]))
+    context.mock.method(globalThis, 'fetch', async () => Response.json({ items: malformed, next_cursor: null }))
     // When / Then
-    await assert.rejects(listTools(), z.ZodError)
+    await assert.rejects(listToolsPage(undefined, null), z.ZodError)
+  })
+}
+
+for (const [shape, body] of [
+  ['the unpaged array', [catalogTool]],
+  ['a page without its continuation key', { items: [catalogTool] }],
+  ['an empty continuation', { items: [catalogTool], next_cursor: '' }],
+  ['a numeric continuation', { items: [catalogTool], next_cursor: 7 }],
+  ['a continuation after an empty window', { items: [], next_cursor: 'opaque' }],
+  ['a page without items', { next_cursor: null }],
+] as const) {
+  test(`listToolsPage rejects ${shape}`, async (context) => {
+    // Given
+    ownToolsSession(context)
+    context.mock.method(globalThis, 'fetch', async () => Response.json(body))
+    // When / Then
+    await assert.rejects(listToolsPage(undefined, null), z.ZodError)
   })
 }
