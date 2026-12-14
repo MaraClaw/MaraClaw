@@ -128,16 +128,18 @@ options = ParseOptions(
 )
 markdown = convert_to_markdown(data, DocumentType.PDF, options)
 loaded = sorted({"docling", "torch", "transformers"} & set(sys.modules))
-print(json.dumps({"markdown": markdown, "loaded": loaded}))
+Path(sys.argv[3]).write_text(json.dumps({"markdown": markdown, "loaded": loaded}), encoding="utf-8")
 """
 
 
 def _convert_in_fresh_interpreter(pdf: bytes, tmp_path: Path, *, min_pages: int) -> tuple[str, list[str]]:
     """The Markdown of `pdf` and which of docling, torch and transformers a clean `python -I` ended up importing."""
     source = tmp_path / "document.pdf"
+    # Native libraries can flush diagnostics to stdout even after the child writes its result.
+    report_path = tmp_path / "report.json"
     _ = source.write_bytes(pdf)
     done = subprocess.run(  # noqa: S603
-        [sys.executable, "-I", "-c", _CONVERT_SCRIPT, str(source), str(min_pages)],
+        [sys.executable, "-I", "-c", _CONVERT_SCRIPT, str(source), str(min_pages), str(report_path)],
         cwd=ENGINE,
         capture_output=True,
         text=True,
@@ -145,7 +147,7 @@ def _convert_in_fresh_interpreter(pdf: bytes, tmp_path: Path, *, min_pages: int)
         check=False,
     )
     assert done.returncode == 0, done.stderr[-800:]
-    report = json.loads(done.stdout.strip().splitlines()[-1])
+    report = json.loads(report_path.read_text(encoding="utf-8"))
     assert isinstance(report, dict)
     markdown, loaded = report["markdown"], report["loaded"]
     assert isinstance(markdown, str)
