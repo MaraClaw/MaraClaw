@@ -1,8 +1,14 @@
-"""The ``/goal`` service against fakes: what is created, claimed, scheduled and said, and in which order."""
+"""The ``/goal`` service against fakes: what is created, claimed, saved, dispatched and said, and in which order.
 
+The fenced operation DAO is a fake that logs each write, so the tests show the order the steps are saved in: a start's
+answer in the transaction that creates and claims its task, a dispatch saved before it is made, a stop saved before the
+guest is asked, and the hold given back when an attempt fails.
+"""
+
+import asyncio
 from collections.abc import AsyncGenerator, Coroutine, Iterator, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -13,17 +19,121 @@ import pytest
 from app.core.domain.tasks import TaskStatus, TaskType
 from app.records.agent import AgentRecord
 from app.records.chat import ChatSessionRecord
+from app.records.chat_goal_operation import (
+    ChatGoalOperationRecord,
+    ChatGoalPauseTargetRecord,
+    GoalAnswer,
+    GoalHold,
+    PauseSettlement,
+    PauseTargetState,
+)
 from app.records.task import TaskClaim, TaskLogRecord, TaskRecord
 from app.records.user import UserRecord
-from app.services import chat_goal
-from app.services.chat_goal import GoalOrigin, post_reply, run_goal_command
-from app.services.chat_goal_command import GoalCommand, GoalCommandKind
+from app.services import chat_goal, chat_goal_pause, chat_goal_status
+from app.services.chat_goal import GoalOrigin, recover_goal_operation, run_goal_operation
+from app.services.chat_goal_command import GoalCommandKind
+from app.services.openclaw_gateway_rpc import GoalPauseOutcome, GoalPauseResult
 from app.services.task_executor import OBJECTIVE_MAX_CHARS
 from app.services.task_lease import lease_seconds
 
+START, STATUS, PAUSE = GoalCommandKind.START, GoalCommandKind.STATUS, GoalCommandKind.PAUSE
 USER = UserRecord(id=uuid4())
 AGENT = AgentRecord(id=uuid4(), name="Alex", creator_id=USER.id)
-ORIGIN = GoalOrigin(agent=AGENT, user=USER, session_id=uuid4(), key="web:message-1")
+SESSION = ChatSessionRecord(id=uuid4(), agent_id=AGENT.id, user_id=USER.id)
+ORIGIN = GoalOrigin(agent=AGENT, user=USER, session=SESSION, key="web:message-1")
+HOLD = GoalHold(ORIGIN.key, uuid4(), 1)
+NOW = datetime.now(UTC)
+
+
+def _operation(kind: GoalCommandKind, objective: str = "", **changes: object) -> ChatGoalOperationRecord:
+    operation = ChatGoalOperationRecord(
+        origin_key=ORIGIN.key,
+        agent_id=AGENT.id,
+        user_id=USER.id,
+        session_id=SESSION.id,
+        kind=kind,
+        objective=objective,
+        result=None,
+        task_id=None,
+        start_token=None,
+        dispatched_at=None,
+        replied_at=None,
+        finished_at=None,
+        claim_token=HOLD.token,
+        lease_expires_at=NOW,
+        attempts=1,
+        created_at=NOW,
+    )
+    return replace(operation, **changes)
+
+
+def _task(title: str, *, status: TaskStatus = TaskStatus.PENDING, claim_token: UUID | None = None) -> TaskRecord:
+    return TaskRecord(
+        id=uuid4(),
+        agent_id=AGENT.id,
+        title=title,
+        created_by=USER.id,
+        status=status,
+        claim_token=claim_token,
+        origin_key="web:old",
+    )
+
+
+def _claimed_goal(title: str, lease_expires_at: datetime | None = None) -> TaskRecord:
+    task = _task(title, status=TaskStatus.DOING, claim_token=uuid4())
+    return replace(task, lease_expires_at=lease_expires_at)
+
+
+def _target(
+    position: int, task: TaskRecord, state: PauseTargetState = PauseTargetState.PENDING
+) -> ChatGoalPauseTargetRecord:
+    return ChatGoalPauseTargetRecord(ORIGIN.key, position, task.id, task.claim_token, task.title, state)
+
+
+@dataclass(slots=True)
+class Operations:
+    """The fenced operation DAO: the recorded command and its targets, every write logged in ``events``."""
+
+    events: list[str]
+    operation: ChatGoalOperationRecord = field(default_factory=lambda: _operation(START))
+    pause_targets: list[ChatGoalPauseTargetRecord] = field(default_factory=list)
+    answers: list[GoalAnswer] = field(default_factory=list)
+    settle_states: dict[int, PauseTargetState] = field(default_factory=dict)
+
+    async def get_held(self, hold: GoalHold) -> ChatGoalOperationRecord:
+        return self.operation
+
+    async def record_result(self, hold: GoalHold, answer: GoalAnswer) -> None:
+        self.events.append("record")
+        self.answers.append(answer)
+
+    async def mark_dispatched(self, hold: GoalHold) -> None:
+        self.events.append("dispatched")
+
+    async def mark_replied(self, hold: GoalHold) -> None:
+        self.events.append("replied")
+
+    async def finish(self, hold: GoalHold) -> None:
+        self.events.append("finish")
+
+    async def release(self, hold: GoalHold) -> None:
+        self.events.append("release")
+
+    async def targets(self, origin_key: str) -> list[ChatGoalPauseTargetRecord]:
+        return list(self.pause_targets)
+
+    async def begin_stop(self, hold: GoalHold, position: int) -> bool:
+        self.events.append(f"stopping:{position}")
+        return True
+
+    async def end_target(self, hold: GoalHold, position: int) -> PauseTargetState:
+        self.events.append(f"ended:{position}")
+        return PauseTargetState.ENDED
+
+    async def settle_target(self, hold: GoalHold, settlement: PauseSettlement) -> PauseTargetState:
+        self.events.append(f"settle:{settlement.position}:{settlement.stop_failed}")
+        released = PauseTargetState.UNSTOPPED if settlement.stop_failed else PauseTargetState.PAUSED
+        return self.settle_states.get(settlement.position, released)
 
 
 @dataclass(slots=True)
@@ -32,56 +142,22 @@ class Fakes:
     scheduled: list[Coroutine[object, object, None]] = field(default_factory=list)
     created: list[Mapping[str, object]] = field(default_factory=list)
     executed: list[tuple[UUID, UUID, TaskClaim]] = field(default_factory=list)
-    stopped: list[tuple[UUID, str]] = field(default_factory=list)
-    released: list[tuple[TaskClaim, str]] = field(default_factory=list)
     posted: list[tuple[str, str]] = field(default_factory=list)
-    assistant_rows: list[Mapping[str, object]] = field(default_factory=list)
-    reply_sources: list[tuple[UUID, UUID, UUID, str, UUID]] = field(default_factory=list)
     task: TaskRecord = field(default_factory=lambda: _task("Report"))
+    tasks: dict[UUID, TaskRecord] = field(default_factory=dict)
     is_new: bool = True
     claim: TaskClaim | None = None
     goals: list[TaskRecord] = field(default_factory=list)
     latest: dict[UUID, TaskLogRecord] = field(default_factory=dict)
-    release_result: bool = True
-    inserted: bool = True
-    session: ChatSessionRecord | None = None
+    ops: Operations = field(init=False)
 
-    async def run_scheduled(self) -> None:
-        for work in self.scheduled:
-            await work
-        self.scheduled.clear()
-
-
-def _task(
-    title: str,
-    *,
-    status: TaskStatus = TaskStatus.PENDING,
-    claim_token: UUID | None = None,
-    lease_expires_at: datetime | None = None,
-) -> TaskRecord:
-    return TaskRecord(
-        id=uuid4(),
-        agent_id=AGENT.id,
-        title=title,
-        created_by=USER.id,
-        status=status,
-        claim_token=claim_token,
-        lease_expires_at=lease_expires_at,
-        origin_key="web:old",
-    )
-
-
-def _command(kind: GoalCommandKind, objective: str = "") -> GoalCommand:
-    return GoalCommand(kind=kind, objective=objective)
-
-
-async def _nothing() -> None:
-    return None
+    def __post_init__(self) -> None:
+        self.ops = Operations(self.events)
 
 
 @pytest.fixture
 def fakes(monkeypatch: pytest.MonkeyPatch) -> Iterator[Fakes]:
-    state = Fakes(session=ChatSessionRecord(id=ORIGIN.session_id, agent_id=AGENT.id, user_id=USER.id))
+    state = Fakes()
 
     @asynccontextmanager
     async def transaction() -> AsyncGenerator[None]:
@@ -102,6 +178,13 @@ def fakes(monkeypatch: pytest.MonkeyPatch) -> Iterator[Fakes]:
         state.events.append("claim")
         return state.claim
 
+    async def get_task(task_id: UUID) -> TaskRecord | None:
+        return state.tasks.get(task_id, state.task if task_id == state.task.id else None)
+
+    async def goal_startable(claim: TaskClaim) -> bool:
+        task = await get_task(claim.task_id)
+        return task is not None and task.status is TaskStatus.DOING and task.claim_token == claim.token
+
     def execute_task(task_id: UUID, agent_id: UUID, claim: TaskClaim) -> Coroutine[object, object, None]:
         state.events.append("execute")
         state.executed.append((task_id, agent_id, claim))
@@ -114,92 +197,75 @@ def fakes(monkeypatch: pytest.MonkeyPatch) -> Iterator[Fakes]:
     async def list_chat_goals(agent_id: UUID, created_by: UUID) -> list[TaskRecord]:
         return list(state.goals)
 
-    async def release(claim: TaskClaim, *, log: str) -> bool:
-        state.released.append((claim, log))
-        return state.release_result
-
     async def latest_for_task(task_id: UUID) -> TaskLogRecord | None:
         return state.latest.get(task_id)
 
     async def stop_task_goal(task: TaskRecord, note: str, *, log_failure: bool = True) -> None:
-        state.stopped.append((task.id, note))
+        state.events.append(f"stop:{task.title}")
 
     async def response_guard(agent: AgentRecord, turn_ref: str | None) -> SimpleNamespace:
         return SimpleNamespace(redact=lambda text: text.replace("sk-secret", "[hidden]"))
 
-    async def create_assistant_once(**kwargs: object) -> bool:
-        state.assistant_rows.append(kwargs)
-        return state.inserted
+    async def post(session: ChatSessionRecord, agent: AgentRecord, user: UserRecord, text: str, key: str) -> UUID:
+        state.events.append(f"post:{key}")
+        state.posted.append((key, text))
+        return uuid4()
 
-    async def create_chat_reply_source(
-        agent: AgentRecord, sender: UserRecord, reply_session_id: UUID, result: str, reply_id: UUID
-    ) -> None:
-        state.reply_sources.append((agent.id, sender.id, reply_session_id, result, reply_id))
-
-    async def get_session(session_id: UUID) -> ChatSessionRecord | None:
-        return state.session
-
-    monkeypatch.setattr(chat_goal, "connection_ctx", transaction)
-    monkeypatch.setattr(
-        chat_goal,
-        "task_dao",
-        SimpleNamespace(create_from_origin=create_from_origin, list_chat_goals=list_chat_goals, release=release),
+    tasks = SimpleNamespace(
+        create_from_origin=create_from_origin,
+        list_chat_goals=list_chat_goals,
+        get=get_task,
+        goal_startable=goal_startable,
     )
-    monkeypatch.setattr(chat_goal, "task_log_dao", SimpleNamespace(latest_for_task=latest_for_task))
+    logs = SimpleNamespace(latest_for_task=latest_for_task)
+    for module in (chat_goal, chat_goal_pause):
+        monkeypatch.setattr(module, "chat_goal_operation_dao", state.ops)
+        monkeypatch.setattr(module, "post_reply", post)
+    for module in (chat_goal, chat_goal_pause, chat_goal_status):
+        monkeypatch.setattr(module, "task_dao", tasks)
+    monkeypatch.setattr(chat_goal_status, "task_log_dao", logs)
+    monkeypatch.setattr(chat_goal, "connection_ctx", transaction)
     monkeypatch.setattr(chat_goal, "claim_task", claim_task)
     monkeypatch.setattr(chat_goal, "execute_task", execute_task)
     monkeypatch.setattr(chat_goal, "schedule_background_task", schedule)
-    monkeypatch.setattr(chat_goal, "stop_task_goal", stop_task_goal)
     monkeypatch.setattr(chat_goal, "task_goal_limit", AsyncMock(return_value=1))
-    monkeypatch.setattr(chat_goal, "response_guard", response_guard)
-    monkeypatch.setattr(chat_goal, "participant_dao", SimpleNamespace(get_by_type_ref=AsyncMock(return_value=None)))
-    monkeypatch.setattr(chat_goal, "chat_message_dao", SimpleNamespace(create_assistant_once=create_assistant_once))
-    monkeypatch.setattr(chat_goal, "chat_session_dao", SimpleNamespace(get=get_session))
-    monkeypatch.setattr(chat_goal, "create_chat_reply_source", create_chat_reply_source)
+    monkeypatch.setattr(chat_goal_status, "response_guard", response_guard)
+    monkeypatch.setattr(chat_goal, "_origin", AsyncMock(return_value=ORIGIN))
+    monkeypatch.setattr(chat_goal_pause, "stop_task_goal", stop_task_goal)
     yield state
     for work in state.scheduled:
         work.close()
 
 
-def _capture_posts(monkeypatch: pytest.MonkeyPatch, state: Fakes) -> None:
-    async def post(session: ChatSessionRecord, agent: AgentRecord, user: UserRecord, text: str, key: str) -> UUID:
-        state.posted.append((key, text))
-        return uuid4()
-
-    monkeypatch.setattr(chat_goal, "post_reply", post)
+async def _nothing() -> None:
+    return None
 
 
-def _claimed_goal(title: str, lease_expires_at: datetime | None = None) -> TaskRecord:
-    return _task(title, status=TaskStatus.DOING, claim_token=uuid4(), lease_expires_at=lease_expires_at)
-
-
-async def test_start_without_an_objective_answers_with_usage_and_creates_nothing(fakes: Fakes) -> None:
-    reply = await run_goal_command(_command(GoalCommandKind.START), ORIGIN)
-
-    assert reply == chat_goal.USAGE
-    assert fakes.events == []
-
-
-async def test_start_over_the_objective_limit_is_refused_naming_the_limit(fakes: Fakes) -> None:
-    objective = "x" * (OBJECTIVE_MAX_CHARS + 1)
-
-    reply = await run_goal_command(_command(GoalCommandKind.START, objective), ORIGIN)
-
-    assert reply == chat_goal.TOO_LONG.format(length=len(objective), limit=OBJECTIVE_MAX_CHARS)
-    assert f"{OBJECTIVE_MAX_CHARS:,}" in reply
-    assert fakes.events == []
-
-
-async def test_start_creates_and_claims_in_one_transaction_and_schedules_the_run_after_it_commits(
+async def test_a_start_without_an_objective_or_over_the_limit_saves_the_refusal_and_creates_nothing(
     fakes: Fakes,
 ) -> None:
+    objective = "x" * (OBJECTIVE_MAX_CHARS + 1)
+
+    usage = await chat_goal._decide(_operation(START), ORIGIN, HOLD)
+    too_long = await chat_goal._decide(_operation(START, objective), ORIGIN, HOLD)
+
+    assert usage == GoalAnswer(chat_goal.USAGE)
+    assert too_long == GoalAnswer(chat_goal.TOO_LONG.format(length=len(objective), limit=OBJECTIVE_MAX_CHARS))
+    assert f"{OBJECTIVE_MAX_CHARS:,}" in too_long.text
+    assert fakes.events == ["begin", "record", "commit"] * 2
+
+
+async def test_a_start_creates_claims_and_saves_its_answer_in_one_transaction(fakes: Fakes) -> None:
     fakes.claim = TaskClaim(fakes.task.id, uuid4())
     objective = "Summarise the tickets\nand rank them"
 
-    reply = await run_goal_command(_command(GoalCommandKind.START, objective), ORIGIN)
+    answer = await chat_goal._decide(_operation(START, objective), ORIGIN, HOLD)
 
-    assert fakes.events == ["begin", "create", "claim", "commit", "execute", "schedule:execute chat goal"]
-    assert fakes.executed == [(fakes.task.id, AGENT.id, fakes.claim)]
+    assert fakes.events == ["begin", "create", "claim", "record", "commit"]
+    assert answer == GoalAnswer(
+        chat_goal.STARTED.format(title="Report"), task_id=fakes.task.id, start_token=fakes.claim.token
+    )
+    assert fakes.ops.answers == [answer]
     assert fakes.created == [
         {
             "agent_id": AGENT.id,
@@ -207,274 +273,273 @@ async def test_start_creates_and_claims_in_one_transaction_and_schedules_the_run
             "description": objective,
             "type": TaskType.TODO,
             "created_by": USER.id,
-            "origin_session_id": ORIGIN.session_id,
+            "origin_session_id": SESSION.id,
             "origin_key": "web:message-1",
         }
     ]
-    assert reply == chat_goal.STARTED.format(title="Report")
+    assert fakes.executed == []
 
 
 async def test_the_title_is_the_first_non_empty_line_cut_to_eighty_characters(fakes: Fakes) -> None:
     fakes.claim = TaskClaim(fakes.task.id, uuid4())
 
-    _ = await run_goal_command(_command(GoalCommandKind.START, "\n  " + "t" * 120 + "\nsecond"), ORIGIN)
+    _ = await chat_goal._decide(_operation(START, "\n  " + "t" * 120 + "\nsecond"), ORIGIN, HOLD)
 
     assert fakes.created[0]["title"] == "t" * chat_goal.TITLE_MAX_CHARS
 
 
-async def test_a_refused_claim_rolls_the_creation_back_replies_busy_and_runs_nothing(fakes: Fakes) -> None:
+async def test_a_refused_claim_rolls_the_creation_back_and_saves_busy(fakes: Fakes) -> None:
     fakes.claim = None
 
-    reply = await run_goal_command(_command(GoalCommandKind.START, "Do the thing"), ORIGIN)
+    answer = await chat_goal._decide(_operation(START, "Do the thing"), ORIGIN, HOLD)
 
-    assert fakes.events == ["begin", "create", "claim", "rollback"]
-    assert reply == chat_goal.BUSY.format(limit=1)
-    assert fakes.executed == []
-    assert fakes.scheduled == []
+    assert fakes.events == ["begin", "create", "claim", "rollback", "record"]
+    assert answer == GoalAnswer(chat_goal.BUSY.format(limit=1))
 
 
-async def test_a_replayed_key_claims_and_schedules_nothing_and_answers_the_same(fakes: Fakes) -> None:
-    fakes.claim = TaskClaim(fakes.task.id, uuid4())
-    first = await run_goal_command(_command(GoalCommandKind.START, "Do the thing"), ORIGIN)
-    fakes.events.clear()
+async def test_a_task_the_key_already_started_is_answered_as_started_with_nothing_to_dispatch(fakes: Fakes) -> None:
     fakes.is_new = False
 
-    replay = await run_goal_command(_command(GoalCommandKind.START, "Do the thing"), ORIGIN)
+    answer = await chat_goal._decide(_operation(START, "Do the thing"), ORIGIN, HOLD)
 
-    assert replay == first
-    assert fakes.events == ["begin", "create", "commit"]
-    assert len(fakes.executed) == 1
-    assert len(fakes.scheduled) == 1
+    assert fakes.events == ["begin", "create", "record", "commit"]
+    assert answer == GoalAnswer(chat_goal.STARTED.format(title="Report"), task_id=fakes.task.id)
+
+
+async def test_an_answer_saves_the_dispatch_before_starting_the_run_then_replies_and_finishes(fakes: Fakes) -> None:
+    claim = TaskClaim(fakes.task.id, uuid4())
+    fakes.task = replace(fakes.task, status=TaskStatus.DOING, claim_token=claim.token)
+    fakes.ops.operation = _operation(START, "x", result="Started", task_id=claim.task_id, start_token=claim.token)
+
+    await run_goal_operation(HOLD)
+
+    assert fakes.events == [
+        "dispatched",
+        "execute",
+        "schedule:execute chat goal",
+        "post:web:message-1",
+        "replied",
+        "finish",
+    ]
+    assert fakes.executed == [(claim.task_id, AGENT.id, claim)]
+
+
+async def test_a_dispatched_start_is_never_dispatched_again_and_an_ended_claim_starts_nothing(fakes: Fakes) -> None:
+    claim = TaskClaim(fakes.task.id, uuid4())
+    fakes.task = replace(fakes.task, status=TaskStatus.DOING, claim_token=claim.token)
+    started = _operation(START, "x", result="Started", task_id=claim.task_id, start_token=claim.token)
+    fakes.ops.operation = replace(started, dispatched_at=NOW)
+
+    await recover_goal_operation(HOLD)
+    assert fakes.events == ["post:web:message-1", "replied", "finish"]
+
+    fakes.events.clear()
+    fakes.task = replace(fakes.task, claim_token=uuid4())
+    fakes.ops.operation = started
+    await recover_goal_operation(HOLD)
+
+    assert fakes.events == ["dispatched", "post:web:message-1", "replied", "finish"]
+    assert fakes.executed == []
+
+
+async def test_a_saved_answer_is_posted_as_it_was_and_a_posted_one_is_not_posted_again(fakes: Fakes) -> None:
+    fakes.goals = [_claimed_goal("Started since")]
+    fakes.ops.operation = _operation(STATUS, result="Earlier status")
+
+    await recover_goal_operation(HOLD)
+    assert fakes.posted == [("web:message-1", "Earlier status")]
+
+    fakes.ops.operation = _operation(STATUS, result="Earlier status", replied_at=NOW)
+    await recover_goal_operation(HOLD)
+
+    assert fakes.posted == [("web:message-1", "Earlier status")]
+    assert fakes.events == ["post:web:message-1", "replied", "finish", "finish"]
+
+
+async def test_a_command_whose_agent_sender_or_chat_is_gone_is_dropped_without_a_reply(
+    fakes: Fakes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chat_goal, "_origin", AsyncMock(return_value=None))
+
+    await recover_goal_operation(HOLD)
+
+    assert (fakes.events, fakes.posted) == (["finish"], [])
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("private"), asyncio.CancelledError()])
+async def test_a_failed_or_cancelled_answer_gives_the_hold_back_and_raises(
+    fakes: Fakes, monkeypatch: pytest.MonkeyPatch, failure: BaseException
+) -> None:
+    fakes.ops.operation = _operation(STATUS, result="Saved")
+    monkeypatch.setattr(chat_goal, "post_reply", AsyncMock(side_effect=failure))
+
+    with pytest.raises(type(failure)):
+        await run_goal_operation(HOLD)
+
+    assert fakes.events == ["release"]
 
 
 async def test_status_without_goals_says_nothing_is_running(fakes: Fakes) -> None:
-    assert await run_goal_command(_command(GoalCommandKind.STATUS), ORIGIN) == chat_goal.NOTHING_RUNNING
+    assert await chat_goal_status.goal_status(AGENT, USER) == chat_goal_status.NOTHING_RUNNING
 
 
 async def test_status_lists_each_goal_with_its_title_elapsed_time_and_latest_redacted_line(fakes: Fakes) -> None:
     now = datetime.now(UTC)
     started_long_ago = now + timedelta(seconds=lease_seconds()) - timedelta(hours=3, minutes=20, seconds=1)
-    long_title = "T" * 120
-    first = _claimed_goal(long_title, lease_expires_at=started_long_ago)
-    second = _claimed_goal("Fresh goal")
+    first = _claimed_goal("T" * 120, lease_expires_at=started_long_ago)
+    second = _claimed_goal("Fresh goal", lease_expires_at=now + timedelta(seconds=lease_seconds()))
     fakes.goals = [first, second]
     noisy = "sk-secret " + "step   done\n" * 40
     fakes.latest = {first.id: TaskLogRecord(id=uuid4(), task_id=first.id, content=noisy)}
 
-    reply = await run_goal_command(_command(GoalCommandKind.STATUS), ORIGIN)
+    header, line_one, line_two = (await chat_goal_status.goal_status(AGENT, USER)).split("\n")
 
-    header, line_one, line_two = reply.split("\n")
-    assert header == chat_goal.STATUS_HEADER.format(count=2)
-    expected_latest = ("[hidden] " + "step done " * 40)[: chat_goal.LATEST_LOG_MAX_CHARS]
-    assert line_one == chat_goal.STATUS_LINE.format(
+    assert header == chat_goal_status.STATUS_HEADER.format(count=2)
+    expected_latest = ("[hidden] " + "step done " * 40)[: chat_goal_status.LATEST_LOG_MAX_CHARS]
+    assert line_one == chat_goal_status.STATUS_LINE.format(
         number=1, title="T" * chat_goal.TITLE_MAX_CHARS, elapsed="3h 20m", latest=expected_latest
     )
-    assert line_two == chat_goal.STATUS_LINE.format(
-        number=2, title="Fresh goal", elapsed="0s", latest=chat_goal.STATUS_NO_UPDATE
+    assert line_two == chat_goal_status.STATUS_LINE.format(
+        number=2, title="Fresh goal", elapsed="0s", latest=chat_goal_status.STATUS_NO_UPDATE
     )
     assert fakes.events == []
-    assert fakes.stopped == []
 
 
-async def test_pause_without_goals_says_nothing_is_running_and_schedules_nothing(fakes: Fakes) -> None:
-    assert await run_goal_command(_command(GoalCommandKind.PAUSE), ORIGIN) == chat_goal.NOTHING_RUNNING
+async def test_a_pause_answers_with_the_runs_it_captured_and_follows_up_in_the_background(fakes: Fakes) -> None:
+    first, second = _claimed_goal("First"), _claimed_goal("Second")
+    fakes.ops.pause_targets = [_target(1, first), _target(2, second)]
+    fakes.ops.operation = _operation(PAUSE)
+
+    await run_goal_operation(HOLD)
+
+    assert fakes.posted == [("web:message-1", chat_goal.PAUSING.format(count=2))]
+    assert fakes.events == ["begin", "record", "commit", "post:web:message-1", "replied", "schedule:pause chat goals"]
+
+
+async def test_a_pause_that_captured_nothing_says_so_and_finishes(fakes: Fakes) -> None:
+    fakes.goals = [_claimed_goal("Started since")]
+    fakes.ops.operation = _operation(PAUSE)
+
+    await run_goal_operation(HOLD)
+
+    assert fakes.posted == [("web:message-1", chat_goal_status.NOTHING_RUNNING)]
+    assert fakes.events[-1] == "finish"
     assert fakes.scheduled == []
 
 
-async def test_pause_answers_at_once_then_stops_each_goal_returns_it_to_pending_and_posts_one_outcome(
-    monkeypatch: pytest.MonkeyPatch, fakes: Fakes
+async def test_a_claim_lost_while_saving_the_stop_never_reaches_the_guest(
+    fakes: Fakes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _capture_posts(monkeypatch, fakes)
-    first, second = _claimed_goal("First"), _claimed_goal("Second")
-    fakes.goals = [first, second]
+    goal = _claimed_goal("Expired")
+    fakes.tasks = {goal.id: goal}
+    fakes.ops.pause_targets = [_target(1, goal)]
+    monkeypatch.setattr(Operations, "begin_stop", AsyncMock(return_value=False))
 
-    reply = await run_goal_command(_command(GoalCommandKind.PAUSE), ORIGIN)
+    await chat_goal_pause.finish_pause(HOLD, ORIGIN)
 
-    assert reply == chat_goal.PAUSING.format(count=2)
-    assert (fakes.stopped, fakes.released, fakes.posted) == ([], [], [])
+    assert fakes.events == ["post:web:message-1:pause", "finish"]
+    assert fakes.posted == [("web:message-1:pause", chat_goal_pause.ENDED_FIRST.format(title="Expired"))]
 
-    await fakes.run_scheduled()
 
-    assert fakes.stopped == [(first.id, chat_goal.PAUSE_NOTE), (second.id, chat_goal.PAUSE_NOTE)]
-    assert fakes.released == [
-        (TaskClaim(first.id, first.claim_token or uuid4()), chat_goal.PAUSED_LOG),
-        (TaskClaim(second.id, second.claim_token or uuid4()), chat_goal.PAUSED_LOG),
+async def test_the_follow_up_saves_each_stop_before_asking_the_guest_and_posts_one_outcome(fakes: Fakes) -> None:
+    first, manual = _claimed_goal("First"), _task("Manual", status=TaskStatus.DOING)
+    fakes.tasks = {first.id: first, manual.id: manual}
+    fakes.ops.pause_targets = [_target(1, first), _target(2, manual)]
+
+    await chat_goal_pause.finish_pause(HOLD, ORIGIN)
+
+    assert fakes.events == [
+        "stopping:1",
+        "stop:First",
+        "settle:1:False",
+        "stopping:2",
+        "stop:Manual",
+        "settle:2:False",
+        "post:web:message-1:pause",
+        "finish",
     ]
     assert fakes.posted == [
-        ("web:message-1:pause", "\n".join(chat_goal.PAUSED.format(title=title) for title in ("First", "Second")))
+        ("web:message-1:pause", "\n".join(chat_goal_pause.PAUSED.format(title=title) for title in ("First", "Manual")))
     ]
 
 
-async def test_pause_reports_a_goal_whose_stop_left_a_failure_row_and_one_that_ended_first(
-    monkeypatch: pytest.MonkeyPatch, fakes: Fakes
+async def test_the_follow_up_names_a_failed_stop_and_never_stops_a_run_that_ended_or_was_replaced(
+    fakes: Fakes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _capture_posts(monkeypatch, fakes)
-    unstoppable, ended = _claimed_goal("Stuck"), _claimed_goal("Done meanwhile")
-    fakes.goals = [unstoppable, ended]
+    stuck, ended, replaced, settled = (_claimed_goal(title) for title in ("Stuck", "Ended", "Replaced", "Settled"))
+    fakes.tasks = {
+        stuck.id: stuck,
+        ended.id: replace(ended, status=TaskStatus.PENDING, claim_token=None),
+        replaced.id: replace(replaced, claim_token=uuid4()),
+        settled.id: settled,
+    }
+    fakes.ops.pause_targets = [
+        _target(position, task) for position, task in enumerate((stuck, ended, replaced, settled), 1)
+    ]
+    fakes.ops.settle_states = {4: PauseTargetState.ENDED}
 
-    async def stop(task: TaskRecord, note: str, *, log_failure: bool = True) -> None:
-        if task.id == unstoppable.id:
-            fakes.latest[task.id] = TaskLogRecord(id=uuid4(), task_id=task.id, content="⚠️ could not pause")
+    async def stop(task: TaskRecord, note: str, *, log_failure: bool = True) -> GoalPauseOutcome:
+        fakes.events.append(f"stop:{task.title}")
+        if task.id == stuck.id:
+            return GoalPauseOutcome(GoalPauseResult.FAILED, None, "guest_unavailable")
+        fakes.latest[task.id] = TaskLogRecord(id=uuid4(), task_id=task.id, content="Unrelated progress")
+        return GoalPauseOutcome(GoalPauseResult.PAUSED, "paused", None)
 
-    async def release(claim: TaskClaim, *, log: str) -> bool:
-        return claim.task_id == unstoppable.id
+    monkeypatch.setattr(chat_goal_pause, "stop_task_goal", stop)
 
-    monkeypatch.setattr(chat_goal, "stop_task_goal", stop)
-    monkeypatch.setattr(chat_goal.task_dao, "release", release)
+    await chat_goal_pause.finish_pause(HOLD, ORIGIN)
 
-    _ = await run_goal_command(_command(GoalCommandKind.PAUSE), ORIGIN)
-    await fakes.run_scheduled()
-
+    assert [event for event in fakes.events if event.startswith(("stop:", "ended:", "settle:"))] == [
+        "stop:Stuck",
+        "settle:1:True",
+        "ended:2",
+        "ended:3",
+        "stop:Settled",
+        "settle:4:False",
+    ]
     assert fakes.posted == [
         (
             "web:message-1:pause",
-            chat_goal.COULD_NOT_STOP.format(title="Stuck")
-            + "\n"
-            + chat_goal.ENDED_FIRST.format(title="Done meanwhile"),
+            "\n".join(
+                [
+                    chat_goal_pause.COULD_NOT_STOP.format(title="Stuck"),
+                    chat_goal_pause.ENDED_FIRST.format(title="Ended"),
+                    chat_goal_pause.ENDED_FIRST.format(title="Replaced"),
+                    chat_goal_pause.ENDED_FIRST.format(title="Settled"),
+                ]
+            ),
         )
     ]
 
 
-async def test_pause_reports_a_goal_the_supervisor_settled_during_the_stop_as_ended_first(
-    monkeypatch: pytest.MonkeyPatch, fakes: Fakes
+async def test_a_stop_without_a_saved_outcome_remains_uncertain_and_a_settled_target_is_only_reported(
+    fakes: Fakes,
 ) -> None:
-    _capture_posts(monkeypatch, fakes)
-    settled = _claimed_goal("Done meanwhile")
-    fakes.goals = [settled]
+    sent, done = _claimed_goal("Sent"), _claimed_goal("Done")
+    fakes.tasks = {sent.id: sent, done.id: done}
+    fakes.ops.pause_targets = [_target(1, sent, PauseTargetState.STOPPING), _target(2, done, PauseTargetState.PAUSED)]
 
-    async def stop(task: TaskRecord, note: str, *, log_failure: bool = True) -> None:
-        # The supervisor settles the goal while the stop runs, and its settle writes a log row of its own.
-        fakes.latest[task.id] = TaskLogRecord(id=uuid4(), task_id=task.id, content="Goal complete")
+    await chat_goal_pause.finish_pause(HOLD, ORIGIN)
 
-    async def release(claim: TaskClaim, *, log: str) -> bool:
-        return False
-
-    monkeypatch.setattr(chat_goal, "stop_task_goal", stop)
-    monkeypatch.setattr(chat_goal.task_dao, "release", release)
-
-    _ = await run_goal_command(_command(GoalCommandKind.PAUSE), ORIGIN)
-    await fakes.run_scheduled()
-
-    assert fakes.posted == [("web:message-1:pause", chat_goal.ENDED_FIRST.format(title="Done meanwhile"))]
-
-
-async def test_the_pause_body_never_raises_and_never_posts_exception_text(
-    monkeypatch: pytest.MonkeyPatch, fakes: Fakes
-) -> None:
-    _capture_posts(monkeypatch, fakes)
-    fakes.goals = [_claimed_goal("Broken")]
-
-    async def explode(task: TaskRecord, note: str, *, log_failure: bool = True) -> None:
-        raise RuntimeError("sk-secret leaked")
-
-    monkeypatch.setattr(chat_goal, "stop_task_goal", explode)
-    _ = await run_goal_command(_command(GoalCommandKind.PAUSE), ORIGIN)
-
-    await fakes.run_scheduled()
-
-    assert fakes.posted == [("web:message-1:pause", chat_goal.COULD_NOT_STOP.format(title="Broken"))]
-
-    async def refuse(session: ChatSessionRecord, agent: AgentRecord, user: UserRecord, text: str, key: str) -> UUID:
-        raise RuntimeError("no way to post")
-
-    monkeypatch.setattr(chat_goal, "post_reply", refuse)
-    _ = await run_goal_command(_command(GoalCommandKind.PAUSE), ORIGIN)
-
-    await fakes.run_scheduled()
-
-
-async def test_the_pause_outcome_is_not_posted_when_the_chat_was_deleted(
-    monkeypatch: pytest.MonkeyPatch, fakes: Fakes
-) -> None:
-    _capture_posts(monkeypatch, fakes)
-    fakes.goals = [_claimed_goal("Orphan")]
-    fakes.session = None
-    _ = await run_goal_command(_command(GoalCommandKind.PAUSE), ORIGIN)
-
-    await fakes.run_scheduled()
-
-    assert fakes.stopped != []
-    assert fakes.posted == []
-
-
-def _sent_events(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, dict[str, object], str | None]]:
-    sent: list[tuple[str, str, dict[str, object], str | None]] = []
-
-    async def send(agent_id: str, session_id: str, event: dict[str, object], *, user_id: str | None = None) -> int:
-        sent.append((agent_id, session_id, event, user_id))
-        return 1
-
-    monkeypatch.setattr("app.api.websocket.manager", SimpleNamespace(send_to_session=send))
-    return sent
-
-
-async def test_a_web_reply_is_an_assistant_row_under_the_key_id_then_one_done_with_one_id_for_every_field(
-    monkeypatch: pytest.MonkeyPatch, fakes: Fakes
-) -> None:
-    sent = _sent_events(monkeypatch)
-    session = ChatSessionRecord(id=ORIGIN.session_id, agent_id=AGENT.id, user_id=USER.id)
-
-    reply_id = await post_reply(session, AGENT, USER, "Hello", "web:message-1")
-
-    assert fakes.assistant_rows == [
-        {
-            "message_id": reply_id,
-            "agent_id": AGENT.id,
-            "user_id": USER.id,
-            "conversation_id": str(session.id),
-            "content": "Hello",
-            "participant_id": None,
-        }
+    assert fakes.events == ["settle:1:True", "post:web:message-1:pause", "finish"]
+    assert fakes.posted == [
+        (
+            "web:message-1:pause",
+            chat_goal_pause.COULD_NOT_STOP.format(title="Sent") + "\n" + chat_goal_pause.PAUSED.format(title="Done"),
+        )
     ]
-    assert len(sent) == 1
-    agent_id, session_id, event, user_id = sent[0]
-    assert (agent_id, session_id, user_id) == (str(AGENT.id), str(session.id), str(USER.id))
-    assert event["role"] == "assistant"
-    assert event["content"] == "Hello"
-    assert event["message_id"] == event["entry_id"] == event["turn_id"] == str(reply_id)
-    assert fakes.reply_sources == []
 
 
-async def test_a_reply_id_follows_the_key_and_a_replay_neither_rewrites_nor_announces_again(
-    monkeypatch: pytest.MonkeyPatch, fakes: Fakes
+async def test_a_failing_follow_up_gives_the_hold_back_and_posts_no_exception_text(
+    fakes: Fakes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    sent = _sent_events(monkeypatch)
-    session = ChatSessionRecord(id=ORIGIN.session_id, agent_id=AGENT.id, user_id=USER.id)
-    first = await post_reply(session, AGENT, USER, "Hello", "web:message-1")
-    fakes.inserted = False
+    broken = _claimed_goal("Broken")
+    fakes.tasks = {broken.id: broken}
+    fakes.ops.pause_targets = [_target(1, broken)]
+    monkeypatch.setattr(chat_goal_pause, "stop_task_goal", AsyncMock(side_effect=RuntimeError("sk-secret leaked")))
 
-    again = await post_reply(session, AGENT, USER, "Hello", "web:message-1")
-    fakes.inserted = True
-    other = await post_reply(session, AGENT, USER, "Hello", "web:message-2")
+    with pytest.raises(RuntimeError):
+        await chat_goal._finish_pause_detached(HOLD, ORIGIN)
 
-    assert again == first
-    assert other != first
-    assert [event["message_id"] for _, _, event, _ in sent] == [str(first), str(other)]
-    assert [row["message_id"] for row in fakes.assistant_rows] == [first, first, other]
-
-
-async def test_a_failing_done_never_fails_the_reply(monkeypatch: pytest.MonkeyPatch, fakes: Fakes) -> None:
-    async def broken(*args: object, **kwargs: object) -> int:
-        raise ConnectionError("socket gone")
-
-    monkeypatch.setattr("app.api.websocket.manager", SimpleNamespace(send_to_session=broken))
-    session = ChatSessionRecord(id=ORIGIN.session_id, agent_id=AGENT.id, user_id=USER.id)
-
-    reply_id = await post_reply(session, AGENT, USER, "Hello", "web:message-1")
-
-    assert fakes.assistant_rows[0]["message_id"] == reply_id
-
-
-async def test_a_provider_session_gets_a_gateway_reply_source_and_no_assistant_row(
-    monkeypatch: pytest.MonkeyPatch, fakes: Fakes
-) -> None:
-    sent = _sent_events(monkeypatch)
-    session = ChatSessionRecord(
-        id=ORIGIN.session_id, agent_id=AGENT.id, user_id=USER.id, source_channel="telegram", external_conv_id="tg-1"
-    )
-
-    reply_id = await post_reply(session, AGENT, USER, "Hello", "im:digest")
-
-    assert fakes.reply_sources == [(AGENT.id, USER.id, session.id, "Hello", reply_id)]
-    assert fakes.assistant_rows == []
-    assert sent == []
+    assert fakes.events == ["stopping:1", "release"]
+    assert fakes.posted == []
