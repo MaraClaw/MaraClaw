@@ -21,6 +21,13 @@ await enqueue_document_ocr(  # app/services/document_ocr_jobs.py, keyword-only; 
     size_bytes=int,
 )
 await document_ocr_state(storage_key)  # newest job's state for that key, or None
+await document_ocr_input_state(  # newest job's state for exactly these bytes in this scope, or None
+    scope=DocumentScope,
+    agent_id=UUID | None,
+    tenant_id=UUID | None,
+    storage_key=str,
+    content_sha256=str,  # lowercase hex SHA-256 of the bytes the caller holds now
+)
 ```
 
 A handler only inserts a row. It never starts OCR, a loop or a background task, and a rolled-back request leaves no job.

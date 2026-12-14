@@ -21,12 +21,14 @@ from app.records.document_ocr_job import (
     OCR_CHECKPOINT_MAX_BYTES,
     DocumentOcrCheckpoint,
     DocumentOcrCheckpointIdentity,
+    DocumentOcrInput,
     DocumentOcrJobRecord,
+    NewDocumentOcrJob,
 )
 from app.runtime.tasks import OwnedTasks
 from app.scripts import bootstrap_db
 from app.services import document_ocr_worker as worker
-from app.services.document_ocr_jobs import document_ocr_state, enqueue_document_ocr
+from app.services.document_ocr_jobs import document_ocr_input_state, document_ocr_state, enqueue_document_ocr
 from app.services.document_parser import (
     OCR_MODEL_OPTIONS,
     DocumentParseTimeoutError,
@@ -374,6 +376,164 @@ async def test_the_latest_state_follows_the_newest_job_for_a_key(broadcast_db: P
     assert await jobs.enqueue(new_job(agent_id=agent_id, data=b"replacement"))
     assert await document_ocr_state(KEY) == DocumentOcrState.PENDING
     assert await document_ocr_state("agent/other.pdf") is None
+
+
+def input_of(job: NewDocumentOcrJob) -> DocumentOcrInput:
+    return DocumentOcrInput(job.scope, job.agent_id, job.tenant_id, job.storage_key, job.content_sha256)
+
+
+async def input_state(job: NewDocumentOcrJob) -> DocumentOcrState | None:
+    return await document_ocr_input_state(
+        scope=job.scope,
+        agent_id=job.agent_id,
+        tenant_id=job.tenant_id,
+        storage_key=job.storage_key,
+        content_sha256=job.content_sha256,
+    )
+
+
+async def test_the_input_lookup_finds_the_job_for_these_exact_bytes_in_every_state(broadcast_db: PersistenceDB) -> None:
+    # Given no job for a scan yet.
+    _, agent_id = await owner(broadcast_db)
+    scan = new_job(agent_id=agent_id)
+    assert await jobs.latest_for_input(input_of(scan)) is None
+    assert await input_state(scan) is None
+    # When it is queued, claimed and settled, then the lookup finds that job in each state.
+    assert await jobs.enqueue(scan)
+    queued = await jobs.latest_for_input(input_of(scan))
+    assert queued is not None
+    assert (queued.state, queued.storage_key, queued.content_sha256) == (
+        DocumentOcrState.PENDING,
+        KEY,
+        scan.content_sha256,
+    )
+    await make_due(broadcast_db)
+    claim = await claim_one(broadcast_db)
+    assert await input_state(scan) == DocumentOcrState.RUNNING
+    assert await jobs.mark_done(claim, now=await database_now(broadcast_db))
+    assert await input_state(scan) == DocumentOcrState.DONE
+    # And so does every other way a job ends.
+    for state in (DocumentOcrState.EMPTY, DocumentOcrState.SUPERSEDED, DocumentOcrState.FAILED):
+        other = new_job(agent_id=agent_id, storage_key=f"agent/inbox/{state.value}.pdf")
+        assert await jobs.enqueue(other)
+        await make_due(broadcast_db)
+        claim = await claim_one(broadcast_db)
+        now = await database_now(broadcast_db)
+        match state:
+            case DocumentOcrState.EMPTY:
+                assert await jobs.mark_empty(claim, now=now)
+            case DocumentOcrState.SUPERSEDED:
+                assert await jobs.mark_superseded(claim, now=now)
+            case _:
+                assert await jobs.mark_failed(claim, error="x", now=now)
+        assert await input_state(other) == state
+
+
+async def test_the_input_lookup_follows_the_newest_job_for_the_same_bytes(broadcast_db: PersistenceDB) -> None:
+    # Given a scan whose job is done.
+    _, agent_id = await owner(broadcast_db)
+    scan = new_job(agent_id=agent_id)
+    assert await jobs.enqueue(scan)
+    await make_due(broadcast_db)
+    done = await claim_one(broadcast_db)
+    assert await jobs.mark_done(done, now=await database_now(broadcast_db))
+    assert await input_state(scan) == DocumentOcrState.DONE
+    # When the same bytes are queued again, then the newer job is what the lookup reports.
+    assert await jobs.enqueue(scan)
+    newest = await jobs.latest_for_input(input_of(scan))
+    assert newest is not None
+    assert (newest.state, newest.id != done.id) == (DocumentOcrState.PENDING, True)
+
+
+async def test_the_input_lookup_keeps_other_bytes_under_the_same_key_apart(broadcast_db: PersistenceDB) -> None:
+    # Given a scan whose job found no text, and a replacement upload under the same key.
+    _, agent_id = await owner(broadcast_db)
+    original = new_job(agent_id=agent_id)
+    replacement = new_job(agent_id=agent_id, data=b"replacement")
+    assert await jobs.enqueue(original)
+    await make_due(broadcast_db)
+    claim = await claim_one(broadcast_db)
+    assert await jobs.mark_empty(claim, now=await database_now(broadcast_db))
+    assert await jobs.enqueue(replacement)
+    # Then the key reports the newest job whatever its bytes, and each input only its own.
+    assert await document_ocr_state(KEY) == DocumentOcrState.PENDING
+    assert await input_state(replacement) == DocumentOcrState.PENDING
+    assert await input_state(original) == DocumentOcrState.EMPTY
+    # And bytes that were never queued under the key have no job.
+    assert await input_state(new_job(agent_id=agent_id, data=b"never queued")) is None
+
+
+async def test_the_input_lookup_never_crosses_scopes_or_owners(broadcast_db: PersistenceDB) -> None:
+    # Given an agent's scan that is done and a company scan of the same key and bytes that is pending.
+    tenant_id, agent_id = await owner(broadcast_db)
+    other_tenant, other_agent = await owner(broadcast_db)
+    agent_scan = new_job(agent_id=agent_id)
+    assert await jobs.enqueue(agent_scan)
+    await make_due(broadcast_db)
+    claim = await claim_one(broadcast_db)
+    assert await jobs.mark_done(claim, now=await database_now(broadcast_db))
+    company_scan = new_job(tenant_id=tenant_id)
+    assert await jobs.enqueue(company_scan)
+    # Then each scope finds its own job.
+    assert await input_state(agent_scan) == DocumentOcrState.DONE
+    assert await input_state(company_scan) == DocumentOcrState.PENDING
+    # And another agent or another company finds neither.
+    assert await input_state(new_job(agent_id=other_agent)) is None
+    assert await input_state(new_job(tenant_id=other_tenant)) is None
+
+    # And a caller that passes both ids is looked up by the id its scope uses.
+    async def with_both_ids(scope: DocumentScope) -> DocumentOcrState | None:
+        return await document_ocr_input_state(
+            scope=scope,
+            agent_id=agent_id,
+            tenant_id=tenant_id,
+            storage_key=KEY,
+            content_sha256=agent_scan.content_sha256,
+        )
+
+    assert await with_both_ids(DocumentScope.AGENT) == DocumentOcrState.DONE
+    assert await with_both_ids(DocumentScope.ENTERPRISE) == DocumentOcrState.PENDING
+
+
+async def test_the_input_lookup_forgets_a_job_once_it_is_purged(broadcast_db: PersistenceDB) -> None:
+    # Given a scan settled before the retention window and another settled now.
+    _, agent_id = await owner(broadcast_db)
+    old = new_job(agent_id=agent_id)
+    fresh = new_job(agent_id=agent_id, storage_key="agent/inbox/fresh.pdf")
+    now = await database_now(broadcast_db)
+    assert await jobs.enqueue(old)
+    await make_due(broadcast_db)
+    assert await jobs.mark_done(await claim_one(broadcast_db, at=now), now=now - timedelta(days=40))
+    assert await jobs.enqueue(fresh)
+    await make_due(broadcast_db)
+    assert await jobs.mark_done(await claim_one(broadcast_db, at=now), now=now)
+    # When the purge runs at the retention cutoff.
+    assert await jobs.purge_settled(older_than=now - timedelta(days=30), limit=10) == 1
+    # Then the purged scan has no job any more, and the other keeps its own.
+    assert await input_state(old) is None
+    assert await input_state(fresh) == DocumentOcrState.DONE
+
+
+INPUT_INDEX = (
+    "SELECT x.indisvalid AS valid, pg_relation_filenode(i.oid)::bigint AS node, pg_get_indexdef(i.oid) AS definition "
+    "FROM pg_class i JOIN pg_index x ON x.indexrelid = i.oid "
+    "WHERE i.oid = to_regclass(format('%I.%I', current_schema(), 'ix_document_ocr_jobs_input'))"
+)
+
+
+async def test_rerunning_the_baseline_leaves_the_input_index_over_every_state_as_it_was(
+    broadcast_db: PersistenceDB,
+) -> None:
+    # Given the baseline applied once, which made an index over every job state beside the active-only unique one.
+    before = await broadcast_db.admin.fetchone(INPUT_INDEX)
+    assert before is not None
+    assert before["valid"] is True
+    assert "(storage_key, content_sha256, created_at DESC, id DESC)" in str(before["definition"])
+    assert " WHERE " not in str(before["definition"])
+    # When the baseline runs again on the current schema.
+    await broadcast_db.admin.execute(BASELINE.read_text())
+    # Then the index was neither dropped, rebuilt nor changed.
+    assert await broadcast_db.admin.fetchone(INPUT_INDEX) == before
 
 
 async def test_purge_removes_only_old_settled_jobs_within_its_limit(broadcast_db: PersistenceDB) -> None:

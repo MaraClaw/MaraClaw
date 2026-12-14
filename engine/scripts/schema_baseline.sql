@@ -2695,6 +2695,9 @@ CREATE TABLE IF NOT EXISTS document_ocr_jobs (
 -- One active job per original: an enqueue of the same bytes under the same key is a no-op while it is pending or running.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_document_ocr_jobs_active
     ON document_ocr_jobs (storage_key, content_sha256) WHERE state IN ('pending', 'running')$ddl$);
+-- The newest job for exactly these bytes under a key, in any state: what a read checks before it parses a PDF.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_input
+    ON document_ocr_jobs (storage_key, content_sha256, created_at DESC, id DESC)$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_due
     ON document_ocr_jobs (available_at, id) WHERE state = 'pending'$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_lease

@@ -13,6 +13,7 @@ from app.db.pool import get_pool
 from app.db.session import transaction
 from app.records.document_ocr_job import (
     DocumentOcrCheckpoint,
+    DocumentOcrInput,
     DocumentOcrJobRecord,
     NewDocumentOcrJob,
 )
@@ -85,6 +86,24 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
                 {"storage_key": storage_key},
             )
         return None if state is None else DocumentOcrState(state)
+
+    async def latest_for_input(self, job_input: DocumentOcrInput) -> DocumentOcrJobRecord | None:
+        """The newest job for exactly this original in this scope, in any state; None when there is none."""
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"""SELECT {self._select_list()} FROM document_ocr_jobs
+                    WHERE storage_key = %(storage_key)s AND content_sha256 = %(content_sha256)s AND scope = %(scope)s
+                      AND agent_id IS NOT DISTINCT FROM %(agent_id)s AND tenant_id IS NOT DISTINCT FROM %(tenant_id)s
+                    ORDER BY created_at DESC, id DESC LIMIT 1""",
+                {
+                    "storage_key": job_input.storage_key,
+                    "content_sha256": job_input.content_sha256,
+                    "scope": job_input.scope.value,
+                    "agent_id": job_input.agent_id,
+                    "tenant_id": job_input.tenant_id,
+                },
+            )
+        return None if row is None else self.record_factory(row)
 
     async def claim(self, *, lease_seconds: int, max_attempts: int, now: datetime) -> DocumentOcrJobRecord | None:
         """Claim the oldest due job: a pending one, or a running one whose lease lapsed. Both count an attempt."""

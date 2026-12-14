@@ -24,6 +24,15 @@ class NewDocumentOcrJob:
 
 
 @dataclass(frozen=True, slots=True)
+class DocumentOcrInput:
+    scope: DocumentScope
+    agent_id: UUID | None
+    tenant_id: UUID | None
+    storage_key: str
+    content_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
 class DocumentOcrJobRecord:
     id: UUID
     scope: DocumentScope
