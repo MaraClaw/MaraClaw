@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 import { chatPath, navigateChat, submitted } from './chat-identity-fixture'
-import { prepareChatSkills } from './chat-skill-mentions-fixture'
+import { inventoryPath, prepareChatSkills } from './chat-skill-mentions-fixture'
 import { originalAgent, replacementAgent } from './session-fencing-fixture'
 
 const composerName = `Message ${originalAgent.name}`
@@ -189,18 +189,19 @@ test('loading appears only at the active trigger and agent navigation resets dis
   await expect(picker.getByRole('button', { name: /^@replacement-only / })).toBeVisible()
 })
 
-for (const status of [404, 503]) {
-  test(`a ${status} installed list never blocks ordinary sending`, async ({ page }) => {
+for (const outcome of ['empty', 404, 503] as const) {
+  test(`${outcome === 'empty' ? 'an empty' : `a ${outcome}`} installed list never blocks ordinary sending`, async ({ page }) => {
     // Given
     const fixture = await prepareChatSkills(page)
-    fixture.setStatus(status)
+    if (outcome === 'empty') fixture.clear()
+    else fixture.setStatus(outcome)
     await page.goto(chatPath())
     const socket = await fixture.chat.socket()
     const composer = page.getByRole('textbox', { name: composerName })
     await expect(page.getByRole('region', { name: 'Installed skills' })).toHaveCount(0)
     await composer.fill('@')
     const picker = page.getByRole('region', { name: 'Installed skills' })
-    if (status === 404) await expect(picker.getByText('No skills installed for this agent.')).toBeVisible()
+    if (outcome === 'empty') await expect(picker.getByText('No skills installed for this agent.')).toBeVisible()
     else await expect(page.locator('[data-sonner-toast][data-type="error"]')).toHaveText('Could not load installed skills. Keep typing, or reopen @ to try again.')
     await composer.fill('Keep ordinary chat working')
     // When
@@ -221,11 +222,17 @@ for (const width of [390, 1440, 1920]) {
         // Given
         const fixture = await prepareChatSkills(page)
         for (let index = 0; index < 18; index++) fixture.install(`team-skill-${String(index).padStart(2, '0')}-with-a-long-workspace-folder-name`)
+        const answered = page.waitForResponse((response) => new URL(response.url()).pathname === inventoryPath)
         await page.goto(chatPath())
         const composer = page.getByRole('textbox', { name: composerName })
         await composer.fill('@')
         const picker = page.getByRole('region', { name: 'Installed skills' })
         await expect(picker.getByRole('button')).toHaveCount(21)
+        // Twenty-one skills over twenty-two folders and a flat file: one successful inventory request, no folder listing.
+        await testInfo.attach('installed-skill-requests', { body: JSON.stringify(fixture.requests), contentType: 'application/json' })
+        expect(fixture.folderListings()).toEqual([])
+        expect(fixture.inventoryRequests()).toHaveLength(1)
+        expect((await answered).status()).toBe(200)
         // When
         await composer.press('ArrowUp')
         // Then

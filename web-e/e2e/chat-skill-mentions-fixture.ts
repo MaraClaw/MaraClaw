@@ -4,6 +4,7 @@ import { prepareChat } from './chat-identity-fixture'
 import { originalAgent, originalToken, replacementAgent } from './session-fencing-fixture'
 
 const file = (path: string, is_dir = false): FileInfo => ({ name: path.split('/').at(-1) ?? '', path, is_dir, size: 0 })
+export const inventoryPath = `/api/agents/${originalAgent.id}/files/installed-skills`
 
 export async function prepareChatSkills(page: Page) {
   const chat = await prepareChat(page)
@@ -15,10 +16,15 @@ export async function prepareChatSkills(page: Page) {
     ['skills/quick-start', [file('skills/quick-start/skill.md')]],
     ['skills/no-entry', [file('skills/no-entry/README.md')]],
   ])
+  // What the engine's inventory reports for the folders above (its rules are engine tests); Files changes keep it in step.
+  const installed = new Map([
+    ['audit-review', 'skills/audit-review/SKILL.md'], ['quick-start', 'skills/quick-start/skill.md'], ['report', 'skills/report.md'],
+  ])
   const requests: string[] = []
   const install = (name: string) => {
     files.set('skills', [...files.get('skills') ?? [], file(`skills/${name}`, true)])
     files.set(`skills/${name}`, [file(`skills/${name}/SKILL.md`)])
+    installed.set(name, `skills/${name}/SKILL.md`)
   }
   let status = 200
   let delayed: { readonly requested: ReturnType<typeof Promise.withResolvers<void>>; readonly released: ReturnType<typeof Promise.withResolvers<void>> } | undefined
@@ -31,6 +37,24 @@ export async function prepareChatSkills(page: Page) {
       expect(request.postDataJSON()).toEqual({ skill_id: 'cache-addition' })
       install('cache-addition')
       return route.fulfill({ json: { status: 'ok' } })
+    }
+    if (url.pathname.endsWith('/files/installed-skills')) {
+      expect(request.method()).toBe('GET')
+      expect(url.search).toBe('')
+      requests.push(url.pathname)
+      if (url.pathname === `/api/agents/${replacementAgent.id}/files/installed-skills`) {
+        return route.fulfill({ json: { items: [{ name: 'replacement-only', path: 'skills/replacement-only.md' }] } })
+      }
+      expect(url.pathname).toBe(inventoryPath)
+      const gate = delayed
+      if (gate) {
+        delayed = undefined
+        gate.requested.resolve()
+        await gate.released.promise
+      }
+      if (status !== 200) return route.fulfill({ status, json: { detail: 'Installed files unavailable' } })
+      const items = [...installed].map(([name, path]) => ({ name, path })).sort((left, right) => left.name < right.name ? -1 : 1)
+      return route.fulfill({ json: { items } })
     }
     const path = url.searchParams.get('path') ?? ''
     if (url.pathname === `/api/agents/${originalAgent.id}/files/page`) {
@@ -47,30 +71,16 @@ export async function prepareChatSkills(page: Page) {
       expect(path).toBe('skills/report.md')
       if (request.method() === 'DELETE') {
         files.set('skills', (files.get('skills') ?? []).filter((entry) => entry.path !== path))
+        for (const [name, entry] of installed) if (entry === path) installed.delete(name)
         return route.fulfill({ status: 204 })
       }
       expect(request.method()).toBe('GET')
       return route.fulfill({ json: { path, content: '# Report skill', version_token: 'report-v1', size: 14, binary: false } })
     }
     expect(request.method()).toBe('GET')
-    if (url.pathname === `/api/agents/${originalAgent.id}/files/revisions`) {
-      expect(path).toBe('skills/report.md')
-      return route.fulfill({ json: [] })
-    }
-    if (url.pathname === `/api/agents/${replacementAgent.id}/files/`) {
-      expect(path).toBe('skills')
-      return route.fulfill({ json: [file('skills/replacement-only.md')] })
-    }
-    expect(url.pathname).toBe(`/api/agents/${originalAgent.id}/files/`)
-    const gate = path === 'skills' ? delayed : undefined
-    if (gate) {
-      delayed = undefined
-      gate.requested.resolve()
-      await gate.released.promise
-    }
-    if (path === 'skills' && status !== 200) return route.fulfill({ status, json: { detail: 'Installed files unavailable' } })
-    expect(files.has(path), `Unexpected installed Files path: ${path}`).toBe(true)
-    return route.fulfill({ json: files.get(path) })
+    expect(url.pathname, `Unexpected Files request: ${url.pathname}`).toBe(`/api/agents/${originalAgent.id}/files/revisions`)
+    expect(path).toBe('skills/report.md')
+    return route.fulfill({ json: [] })
   })
   await page.route('**/api/skills/**', async (route) => {
     const request = route.request()
@@ -86,7 +96,10 @@ export async function prepareChatSkills(page: Page) {
   })
   return {
     chat, requests,
-    clear: () => { files.set('skills', []) },
+    /** The inventory requests for the original agent, and every Files listing (paged or not) of a folder under skills/. */
+    inventoryRequests: () => requests.filter((request) => request === inventoryPath),
+    folderListings: () => requests.filter((request) => /\/files\/(?:page)?:skills\//.test(request)),
+    clear: () => { files.set('skills', []); installed.clear() },
     setStatus: (next: number) => { status = next },
     install,
     holdNextList: () => {
