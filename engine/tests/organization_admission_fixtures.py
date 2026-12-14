@@ -39,10 +39,10 @@ PAYMENT_SETTINGS = PaymentSettings("Vietcombank", "0011 0022 3344", "Sai Gon", 2
 _INSERT_ADMISSION = (
     "INSERT INTO organization_admission_requests (id,email,phone,tier,plan,status,reviewed_at,"
     "billing,amount_usd,usd_vnd_rate,amount_vnd,recipient,payment_reference,"
-    "evidence_storage_key,evidence_content_type,evidence_filename,evidence_size_bytes,evidence_sha256) "
+    "evidence_storage_key,evidence_content_type,evidence_filename,evidence_size_bytes,evidence_sha256,created_at) "
     "VALUES (gen_random_uuid(),%(email)s,%(phone)s,'pro',%(plan)s,%(status)s,%(reviewed_at)s,"
     "'monthly',100,25000,2500000,%(recipient)s,%(reference)s,"
-    "'_organization_admissions/direct/proof.png','image/png','proof.png',72,%(sha256)s)"
+    "'_organization_admissions/direct/proof.png','image/png','proof.png',72,%(sha256)s,COALESCE(%(created_at)s,now()))"
 )
 
 
@@ -53,8 +53,12 @@ async def insert_admission_row(
     phone: str | None = PHONE,
     status: str = "pending",
     reviewed_at: datetime | None = None,
+    created_at: datetime | None = None,
 ) -> None:
-    """A request row written straight to the table, with a complete payment snapshot and no evidence file behind it."""
+    """A request row written straight to the table, with a complete payment snapshot and no evidence file behind it.
+
+    ``created_at`` defaults to the database clock; pass one to tie rows or to place a row anywhere in the queue.
+    """
     await db.execute(
         _INSERT_ADMISSION,
         {
@@ -66,6 +70,7 @@ async def insert_admission_row(
             "recipient": as_jsonb({"bank_name": "B", "account_number": "1", "branch_name": "H"}),
             "reference": new_reference(ADMISSION_REFERENCE_PREFIX),
             "sha256": "0" * 64,
+            "created_at": created_at,
         },
     )
 
