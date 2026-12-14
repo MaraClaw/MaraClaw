@@ -627,6 +627,7 @@ Agent-level tool assignment/config routes exist under `/api/tools/agents/...` bu
 |--------|------|-------|---------|------------------|
 | `GET` | `/api/notifications` | authenticated user | Query: `view=active\|archived` (default `active`), `category?`, `unread_only=false`, `limit=50`, `offset=0` | Own notifications only, newest first; each item includes nullable `archived_at`. Invalid view returns **422**. |
 | `GET` | `/api/notifications/unread-count` | authenticated user | Query: `category?` | `{ unread_count }` counts only active unread notifications. |
+| `GET` | `/api/notifications/unread-counts` | authenticated user | - | `{ all, tool, approval, social, broadcast }`: every category's count from one statement, each equal to `unread-count` for that category (active unread, same visibility). Categories overlap, so `all` is not their sum. web-e's bell and Inbox poll this; web-a keeps the scalar. |
 | `POST` | `/api/notifications/{id}/read` | authenticated user | - | `{ ok: true }`; reading an archived notice does not restore it. |
 | `POST` | `/api/notifications/read-all` | authenticated user | Query: `category?` | `{ ok: true }`; marks matching active notices read, including unloaded pages, without changing archived notices. |
 | `POST` | `/api/notifications/{id}/archive` | authenticated user | - | `{ ok: true }`; owner-scoped and idempotent, preserving `is_read` and the first archive timestamp. Missing or foreign IDs return the same **404**. |

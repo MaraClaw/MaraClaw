@@ -26,7 +26,7 @@ def is_quiet_access_log(method: str, path: str) -> bool:
     verb = method.upper()
     if path in _QUIET_EXACT_PATHS:
         return True
-    if verb == "GET" and path.endswith("/unread-count"):
+    if verb == "GET" and path.endswith(("/unread-count", "/unread-counts")):
         return True
     if verb == "GET" and "/sessions/" in path and path.endswith("/messages"):
         return True

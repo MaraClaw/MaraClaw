@@ -36,6 +36,7 @@ from app.schemas.notification_responses import (
     NotificationReadResponse,
     NotificationResponse,
     NotificationUnreadCountResponse,
+    NotificationUnreadCountsResponse,
     broadcast_history_item,
     notification_response,
 )
@@ -134,6 +135,19 @@ async def get_unread_count(
         types=_types_for_category(category),
     )
     return {"unread_count": count}
+
+
+@router.get("/notifications/unread-counts")
+async def get_unread_counts(current_user: UserRecord = Depends(get_current_user)) -> NotificationUnreadCountsResponse:
+    """Count the current user's active unread notifications for every category at once, as the scalar count does."""
+    counts = await notification_dao.count_unread_snapshot_for_user(current_user.id, {"all": None, **CATEGORY_TYPE_MAP})
+    return {
+        "all": counts["all"],
+        "tool": counts["tool"],
+        "approval": counts["approval"],
+        "social": counts["social"],
+        "broadcast": counts["broadcast"],
+    }
 
 
 class SelectedNotificationsRequest(BaseModel):

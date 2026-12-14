@@ -12520,6 +12520,40 @@
         "title": "NotificationUnreadCountResponse",
         "type": "object"
       },
+      "NotificationUnreadCountsResponse": {
+        "description": "Every category's active unread count from one read; categories overlap, so ``all`` is not their sum.",
+        "properties": {
+          "all": {
+            "title": "All",
+            "type": "integer"
+          },
+          "approval": {
+            "title": "Approval",
+            "type": "integer"
+          },
+          "broadcast": {
+            "title": "Broadcast",
+            "type": "integer"
+          },
+          "social": {
+            "title": "Social",
+            "type": "integer"
+          },
+          "tool": {
+            "title": "Tool",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "all",
+          "tool",
+          "approval",
+          "social",
+          "broadcast"
+        ],
+        "title": "NotificationUnreadCountsResponse",
+        "type": "object"
+      },
       "OAuth2ConfigUpdate": {
         "description": "OAuth2 provider configuration update with dedicated fields.",
         "properties": {
@@ -42703,6 +42737,33 @@
         ]
       }
     },
+    "/api/notifications/unread-counts": {
+      "get": {
+        "description": "Count the current user's active unread notifications for every category at once, as the scalar count does.",
+        "operationId": "get_2f6170692f6e6f74696669636174696f6e732f756e726561642d636f756e7473",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationUnreadCountsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Unread Counts",
+        "tags": [
+          "notifications"
+        ]
+      }
+    },
     "/api/notifications/unread-selected": {
       "post": {
         "description": "Mark every selected visible notification unread without changing archive state.",
@@ -50379,6 +50440,7 @@
       "NotificationReadResponse",
       "NotificationResponse",
       "NotificationUnreadCountResponse",
+      "NotificationUnreadCountsResponse",
       "OAuthAuthorizeResponse",
       "OAuthCallbackRequest",
       "OAuthIntent",
@@ -50762,6 +50824,7 @@
       "NotificationReadResponse",
       "NotificationResponse",
       "NotificationUnreadCountResponse",
+      "NotificationUnreadCountsResponse",
       "OAuthAuthorizeResponse",
       "OAuthCallbackRequest",
       "OAuthIntent",

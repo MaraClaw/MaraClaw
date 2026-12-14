@@ -855,6 +855,9 @@ export type NotificationReadResponse = z.infer<typeof NotificationReadResponseSc
 export const NotificationUnreadCountResponseSchema = z.looseObject({ ["unread_count"]: z.number().refine(Number.isInteger) });
 export type NotificationUnreadCountResponse = z.infer<typeof NotificationUnreadCountResponseSchema>;
 
+export const NotificationUnreadCountsResponseSchema = z.looseObject({ ["all"]: z.number().refine(Number.isInteger), ["approval"]: z.number().refine(Number.isInteger), ["broadcast"]: z.number().refine(Number.isInteger), ["social"]: z.number().refine(Number.isInteger), ["tool"]: z.number().refine(Number.isInteger) });
+export type NotificationUnreadCountsResponse = z.infer<typeof NotificationUnreadCountsResponseSchema>;
+
 export const OAuthAuthorizeResponseSchema = z.looseObject({ ["authorization_url"]: z.string(), ["state"]: z.string() });
 export type OAuthAuthorizeResponse = z.infer<typeof OAuthAuthorizeResponseSchema>;
 
