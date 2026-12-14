@@ -46,8 +46,8 @@ export async function prepareAuth(page: Page, options: {
       case '/api/member/auth/me':
         await route.fulfill({ json: member })
         break
-      case '/api/notifications/unread-count':
-        await route.fulfill({ json: { unread_count: 0 } })
+      case '/api/notifications/unread-counts':
+        await route.fulfill({ json: { all: 0, tool: 0, approval: 0, social: 0, broadcast: 0 } })
         break
       case '/api/company-admissions/mine/page':
         await route.fulfill({ json: { items: [], next_cursor: null } })

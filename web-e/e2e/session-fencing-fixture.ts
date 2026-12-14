@@ -113,8 +113,8 @@ export async function prepareWorkspace(page: Page, nextUser = replacementUser, s
           personal_assistant_agent_id: null, completed_at: '2030-01-01T00:00:00Z',
         } satisfies OnboardingStatus })
         return
-      case '/api/notifications/unread-count':
-        await route.fulfill({ json: { unread_count: 0 } })
+      case '/api/notifications/unread-counts':
+        await route.fulfill({ json: { all: 0, tool: 0, approval: 0, social: 0, broadcast: 0 } })
         return
       case '/api/agents/templates':
       case '/api/auth/providers':

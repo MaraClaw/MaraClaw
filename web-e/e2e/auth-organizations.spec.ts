@@ -74,8 +74,8 @@ async function prepareMember(page: Page, user: UserOut = originalUser, replaceme
       case '/api/auth/providers':
         await route.fulfill({ json: [] })
         break
-      case '/api/notifications/unread-count':
-        await route.fulfill({ json: { unread_count: 0 } })
+      case '/api/notifications/unread-counts':
+        await route.fulfill({ json: { all: 0, tool: 0, approval: 0, social: 0, broadcast: 0 } })
         break
       default:
         await route.fulfill({ status: 501, json: { detail: 'Unexpected synthetic endpoint' } })

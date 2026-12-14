@@ -1,7 +1,7 @@
 import { z } from 'zod'
 
 import { apiRequest } from './http.ts'
-import { NotificationKindSchema, ReadSelectedRequestSchema } from './engine-contracts.generated.ts'
+import { NotificationKindSchema, NotificationUnreadCountsResponseSchema, ReadSelectedRequestSchema } from './engine-contracts.generated.ts'
 import type { NotificationKind as EngineNotificationKind } from './engine-contracts.generated.ts'
 
 export const NotificationKind = {
@@ -45,10 +45,8 @@ const notificationSchema = z.object({
 }).readonly()
 export type NotificationRow = z.infer<typeof notificationSchema>
 
-const countSchema = z.union([
-  z.object({ unread_count: z.number().int().nonnegative() }).transform((value) => value.unread_count),
-  z.object({ count: z.number().int().nonnegative() }).transform((value) => value.count),
-])
+const unreadCountsSchema = NotificationUnreadCountsResponseSchema.strip().readonly()
+export type NotificationUnreadCounts = z.infer<typeof unreadCountsSchema>
 const pageSchema = z.object({ limit: z.number().int().min(1).max(200), cursor: z.string().min(1).nullable() })
 export const notificationPageSchema = z.object({
   items: z.array(notificationSchema).readonly(),
@@ -72,9 +70,10 @@ export async function listNotifications({ category = 'all', view = 'active', lim
   })
 }
 
-export async function unreadNotificationCount(category: NotificationCategory = 'all', signal?: AbortSignal): Promise<number> {
-  return apiRequest(`/api/notifications/unread-count?category=${category}`, {
-    schema: countSchema, ...(signal === undefined ? {} : { signal }),
+// One read for every category: they overlap on the engine, so a category's count is never derived from the others.
+export async function unreadNotificationCounts(signal?: AbortSignal): Promise<NotificationUnreadCounts> {
+  return apiRequest('/api/notifications/unread-counts', {
+    schema: unreadCountsSchema, ...(signal === undefined ? {} : { signal }),
   })
 }
 

@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { writeFile } from 'node:fs/promises'
 
 import { NotificationKind } from '../src/lib/notifications-api'
 import { inboxPath, notice, prepareNotifications, replacementNotice } from './notifications-fixture'
@@ -10,6 +11,34 @@ import { registerSelectedNotificationMoveTests } from './selected-notification-m
 registerSelectedNotificationTests()
 registerSelectedUnreadNotificationTests()
 registerSelectedNotificationMoveTests()
+
+test('the bell and a filtered Inbox share one recurring unread count request', async ({ page }, testInfo) => {
+  // Given the bell and the Social Inbox, both showing counts
+  const fixture = await prepareNotifications(page, [notice('Tool', NotificationKind.AutonomyL2), notice('Announcement 0', NotificationKind.Broadcast)])
+  await page.clock.install({ time: new Date('2030-01-02T12:00:00Z') })
+  await page.goto(inboxPath)
+  await page.getByLabel('Category', { exact: true }).selectOption('social')
+  const bell = (count: number) => page.getByRole('link', { name: new RegExp(`^Inbox\\s*,\\s*${count} unread$`) }).first()
+  await expect(page.getByText('1 unread in Social', { exact: true })).toBeVisible()
+  await expect(bell(2)).toBeVisible()
+  const countReads = () => fixture.requests.filter((request) => request.path.startsWith('/api/notifications/unread-count'))
+  const polls: { readonly requests: number; readonly paths: readonly string[] }[] = []
+  // When three poll periods pass, each bringing a new broadcast that both counts include
+  for (let poll = 1; poll <= 3; poll++) {
+    const before = countReads().length
+    fixture.insert(notice(`Announcement ${poll}`, NotificationKind.Broadcast))
+    await page.clock.runFor(30_000)
+    await expect(page.getByText(`${poll + 1} unread in Social`, { exact: true })).toBeVisible()
+    await expect(bell(poll + 2)).toBeVisible()
+    const read = countReads().slice(before)
+    polls.push({ requests: read.length, paths: read.map((request) => request.path) })
+  }
+  // Then each period made one count request for the whole tab
+  const log = testInfo.outputPath('recurring-count-requests.json')
+  await writeFile(log, JSON.stringify({ polls }, null, 2))
+  await testInfo.attach('recurring-count-requests', { path: log, contentType: 'application/json' })
+  expect(polls.map((poll) => poll.requests)).toEqual([1, 1, 1])
+})
 
 test('bulk mutation retains its submitted category while the selected category changes', async ({ page }) => {
   // Given

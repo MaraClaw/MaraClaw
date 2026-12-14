@@ -74,15 +74,15 @@ export async function prepareNotifications(page: Page, initial: readonly Notific
     }
     expect(request.method()).toBe('GET')
     const current = request.headers().authorization === `Bearer ${replacementToken}` ? [replacementNotice] : rows
-    const filtered = current.filter((row) => matches(row, category))
-    if (url.pathname.endsWith('/unread-count')) {
+    if (url.pathname === '/api/notifications/unread-counts') {
       if (failCounts) return route.fulfill({ status: 503, json: { detail: 'Unavailable' } })
-      return route.fulfill({ json: { count: filtered.filter((row) => row.archived_at === null && !row.is_read).length } })
+      const unread = current.filter((row) => row.archived_at === null && !row.is_read)
+      return route.fulfill({ json: Object.fromEntries(notificationCategories.map((value) => [value, unread.filter((row) => matches(row, value)).length])) })
     }
     expect(url.pathname).toBe('/api/notifications/page')
     expect(limit).toBeLessThanOrEqual(200)
     if (failLists) return route.fulfill({ status: 503, json: { detail: 'Unavailable' } })
-    const visible = filtered.filter((row) => (row.archived_at === null) === (view === 'active'))
+    const visible = current.filter((row) => matches(row, category)).filter((row) => (row.archived_at === null) === (view === 'active'))
     const start = cursor === null ? 0 : visible.findIndex((row) => row.id === cursor) + 1
     const items = visible.slice(start, start + limit)
     return route.fulfill({ json: { items, next_cursor: visible.length > start + limit ? items.at(-1)?.id : null } })

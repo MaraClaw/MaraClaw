@@ -106,3 +106,70 @@ test('a mutation discards an outstanding cursor response before restarting the f
     await expect(page.getByRole('button', { name: 'Load more', exact: true })).toHaveCount(0)
   } finally { release.resolve() }
 })
+
+test('a mutation leaves a cached view it is not showing stale, and going back reloads only its first page', async ({ page }) => {
+  // Given All with two loaded pages, then the Social category on screen
+  const fixture = await prepareNotifications(page, [notice('Announcement', 'broadcast'), ...Array.from({ length: 51 }, (_, index) => notice(`Row ${index}`, 'autonomy_l2'))])
+  await page.goto(inboxPath)
+  const list = page.getByRole('list', { name: 'Notifications' })
+  await expect(list.getByRole('listitem')).toHaveCount(50)
+  await page.getByRole('button', { name: 'Load more', exact: true }).click()
+  await expect(list.getByRole('listitem')).toHaveCount(52)
+  await page.getByLabel('Category', { exact: true }).selectOption('social')
+  await expect(list.getByRole('listitem')).toHaveCount(1)
+  const listReads = (from: number) => fixture.requests.slice(from).filter((request) => request.method === 'GET' && request.path === '/api/notifications/page')
+    .map(({ category, view, cursor }) => ({ category, view, cursor }))
+  const beforeArchive = fixture.requests.length
+  // When the Social row is archived
+  await page.getByRole('button', { name: 'Archive notification: Announcement', exact: true }).click()
+  await expect(list.getByRole('listitem')).toHaveCount(0)
+  await expect(page.getByRole('link', { name: /^Inbox\s*,\s*51 unread$/ }).first()).toBeVisible()
+  // Then only the list on screen was read again
+  expect(listReads(beforeArchive)).toEqual([{ category: 'social', view: 'active', cursor: null }])
+  // When going back to All
+  const beforeRevisit = fixture.requests.length
+  await page.goBack()
+  // Then All reloads its first page alone, with fresh rows and no replayed tail
+  await expect(page.getByLabel('Category', { exact: true })).toHaveValue('all')
+  await expect(list.getByText('Row 49', { exact: true })).toBeVisible()
+  await expect(list.getByRole('listitem')).toHaveCount(50)
+  await expect(list.getByText('Announcement', { exact: true })).toHaveCount(0)
+  await expect(list.getByText('Row 50', { exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Load more', exact: true })).toBeVisible()
+  expect(listReads(beforeRevisit)).toEqual([{ category: 'all', view: 'active', cursor: null }])
+})
+
+test('going back to a view whose first page fails to reload offers no load more until a retry shows fresh rows', async ({ page }) => {
+  // Given All with two loaded pages, then the Social category on screen and its broadcast archived
+  const fixture = await prepareNotifications(page, [notice('Announcement', 'broadcast'), ...Array.from({ length: 51 }, (_, index) => notice(`Row ${index}`, 'autonomy_l2'))])
+  await page.goto(inboxPath)
+  const list = page.getByRole('list', { name: 'Notifications' })
+  await expect(list.getByRole('listitem')).toHaveCount(50)
+  await page.getByRole('button', { name: 'Load more', exact: true }).click()
+  await expect(list.getByRole('listitem')).toHaveCount(52)
+  await page.getByLabel('Category', { exact: true }).selectOption('social')
+  await expect(list.getByRole('listitem')).toHaveCount(1)
+  await page.getByRole('button', { name: 'Archive notification: Announcement', exact: true }).click()
+  await expect(list.getByRole('listitem')).toHaveCount(0)
+  const listReads = (from: number) => fixture.requests.slice(from).filter((request) => request.method === 'GET' && request.path === '/api/notifications/page')
+    .map(({ category, view, cursor }) => ({ category, view, cursor }))
+  // When going back to All while its first page fails to load
+  fixture.failLists(true)
+  await page.goBack()
+  // Then it offers a retry and no continuation from the old first page
+  await expect(page.getByLabel('Category', { exact: true })).toHaveValue('all')
+  const retry = page.getByRole('button', { name: 'Retry', exact: true })
+  await expect(retry).toBeEnabled()
+  await expect(page.getByRole('button', { name: 'Load more', exact: true })).toHaveCount(0)
+  // When the retry succeeds
+  fixture.failLists(false)
+  const beforeRetry = fixture.requests.length
+  await retry.click()
+  // Then the archived row is gone and loading more continues from the fresh first page
+  await expect(list.getByText('Row 49', { exact: true })).toBeVisible()
+  await expect(list.getByText('Announcement', { exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Load more', exact: true }).click()
+  await expect(list.getByRole('listitem')).toHaveCount(51)
+  await expect(list.getByText('Announcement', { exact: true })).toHaveCount(0)
+  expect(listReads(beforeRetry)).toEqual([{ category: 'all', view: 'active', cursor: null }, { category: 'all', view: 'active', cursor: 'Row 49' }])
+})

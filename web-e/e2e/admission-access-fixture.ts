@@ -62,7 +62,7 @@ export async function prepareAccess(page: Page, initial: AdmissionDetail = pendi
       case '/api/agents/': return route.fulfill({ json: [] })
       case '/api/agents/page': return route.fulfill({ json: { items: [], next_cursor: null, has_more: false } })
       case '/api/notifications/page': return route.fulfill({ json: { items: [], next_cursor: null } })
-      case '/api/notifications/unread-count': return route.fulfill({ json: { unread_count: 0 } })
+      case '/api/notifications/unread-counts': return route.fulfill({ json: { all: 0, tool: 0, approval: 0, social: 0, broadcast: 0 } })
       case '/api/onboarding/status': return route.fulfill({ json: completedOnboarding })
       case '/api/auth/switch-tenant':
         expect(request.method()).toBe('POST')
