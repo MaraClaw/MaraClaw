@@ -5,6 +5,7 @@ import os
 import re
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import anyio
@@ -333,6 +334,66 @@ async def test_discovery_keeps_another_servers_tool_named_like_its_placeholder(i
     assert promoted is not None
     assigned = [row.tool_id for row in await agent_tool_dao.list_for_agent(agent)]
     assert sorted(map(str, assigned)) == sorted([str(concrete.id), str(promoted.id)])
+
+
+async def test_empty_discovery_leaves_another_servers_tool_named_like_its_placeholder_untouched(
+    installation_db, mcp_wire
+) -> None:
+    # Given an agent holding tool_0000 of server sales, whose name is also server sales_tool_0000's placeholder name.
+    agent, other, _ = installation_db
+    await resource_discovery.import_mcp_direct("https://8.8.8.8/many/1", agent, server_name="sales", api_key="old")
+    async with connection_ctx() as db:
+        before = await inventory(db)
+    assert [row["agent_id"] for row in before] == [agent]
+    # When its owner and another agent install server sales_tool_0000 from other endpoints with new keys, and
+    # discovery finds no tool.
+    installs = ((agent, "https://9.9.9.9/broken", "new"), (other, "https://8.8.8.8/broken", "other"))
+    results = [
+        await resource_discovery.import_mcp_direct(url, installer, server_name="sales_tool_0000", api_key=key)
+        for installer, url, key in installs
+    ]
+    # Then neither install reports a saved server, and the tool keeps its URL, enabled state, assignment and key.
+    assert all("Imported MCP server" not in result for result in results)
+    async with connection_ctx() as db:
+        assert await inventory(db) == before
+
+
+async def test_smithery_empty_discovery_is_import_failed_when_another_tool_holds_the_placeholder_name(
+    installation_db, monkeypatch
+) -> None:
+    # Given an agent holding a concrete tool named like the placeholder of Smithery server sales/tool_0000.
+    agent, _, _ = installation_db
+    concrete = await tool_dao.create(
+        obj_in={
+            "name": "mcp_sales_tool_0000",
+            "type": "mcp",
+            "source": "agent",
+            "mcp_tool_name": "tool_0000",
+            "mcp_server_url": "https://8.8.8.8/many/1",
+        }
+    )
+    await agent_tool_dao.ensure_with_config(agent, concrete.id, config={"marker": "a"})
+    async with connection_ctx() as db:
+        before = await inventory(db)
+
+    async def send(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"result": {"tools": []}})
+        if request.url.path.endswith("/servers"):
+            return httpx.Response(200, json={"servers": [{"qualifiedName": "sales/tool_0000", "remote": True}]})
+        return httpx.Response(200, json={"deploymentUrl": "https://sales.run.tools"})
+
+    monkeypatch.setattr(resource_discovery, "_get_smithery_api_key", AsyncMock(return_value="smithery-key"))
+    connection = {"namespace": "qa", "connection_id": "sales"}
+    monkeypatch.setattr(resource_discovery, "_ensure_smithery_connection", AsyncMock(return_value=connection))
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    # When the agent imports that server and its discovery finds no tool.
+    outcome = await smithery_import.import_mcp_from_smithery_result("sales/tool_0000", agent)
+    # Then the import is reported failed with nothing to publish, and the inventory is untouched.
+    assert outcome.warning_code == "import_failed"
+    assert outcome.installation is None
+    async with connection_ctx() as db:
+        assert await inventory(db) == before
 
 
 async def test_repeated_remote_names_keep_the_first_definition(installation_db) -> None:
