@@ -12042,6 +12042,40 @@
         "title": "NoticeDetailOut",
         "type": "object"
       },
+      "NoticeDetailPageOut": {
+        "description": "One bounded step through the caller's agents; ``next_cursor`` is null on the last page.",
+        "properties": {
+          "agents": {
+            "items": {
+              "$ref": "#/components/schemas/NoticeAgentOut"
+            },
+            "title": "Agents",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "notice": {
+            "$ref": "#/components/schemas/OpenClawNoticeOut"
+          }
+        },
+        "required": [
+          "notice",
+          "agents",
+          "next_cursor"
+        ],
+        "title": "NoticeDetailPageOut",
+        "type": "object"
+      },
       "NotificationBroadcastEmailCancellationResponse": {
         "properties": {
           "available": {
@@ -44533,6 +44567,84 @@
           }
         ],
         "summary": "Get Openclaw Update",
+        "tags": [
+          "openclaw-updates"
+        ]
+      }
+    },
+    "/api/openclaw-updates/{notice_id}/page": {
+      "get": {
+        "description": "The notice plus one bounded page of the agents the caller can access; omit ``cursor`` for the first page.",
+        "operationId": "get_2f6170692f6f70656e636c61772d757064617465732f7b6e6f746963655f69647d2f70616765",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "notice_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Notice Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoticeDetailPageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Openclaw Update Page",
         "tags": [
           "openclaw-updates"
         ]
