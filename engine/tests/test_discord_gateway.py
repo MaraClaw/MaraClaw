@@ -10,10 +10,12 @@ from typing import ClassVar
 
 import pytest
 
-from app.core.domain.channels import ChannelType
-from app.dao.channel_config_dao import channel_config_dao
-from app.records.channel_config import ChannelConfigRecord
-from stream_source_fixtures import connection_config
+from stream_source_fixtures import (
+    check_corrupt_row_fails_the_pass_before_any_client_is_touched,
+    check_failed_start_backs_off_and_loads_only_when_due,
+    configured_rows,
+    connection_config,
+)
 
 type EventHandler = Callable[..., Awaitable[None]]
 
@@ -156,14 +158,10 @@ async def test_reconcile_keeps_an_unchanged_gateway_and_stops_it_after_a_switch_
 ) -> None:
     agent_id = uuid.uuid4()
     config = connection_config(monkeypatch, agent_id, "discord", credential="token")
-    rows: list[ChannelConfigRecord] = [config]
-
-    async def list_configured(_channel_type: ChannelType) -> list[ChannelConfigRecord]:
-        return rows
-
-    monkeypatch.setattr(channel_config_dao, "list_configured", list_configured)
+    configured = configured_rows(monkeypatch, [config])
     manager = gateway.DiscordGatewayManager()
 
+    # A cold manager opens the row once to start its client, and never again while it is unchanged.
     await manager.reconcile_clients()
     client = FakeClient.instances[-1]
     await client.started.wait()
@@ -173,10 +171,27 @@ async def test_reconcile_keeps_an_unchanged_gateway_and_stops_it_after_a_switch_
 
     assert FakeClient.instances == [client]
     assert manager._tasks[agent_id] is task
+    assert configured.loads == [[config.id]]
 
-    rows[:] = [replace(config, extra_config={"connection_mode": "webhook"})]
+    configured.rows[:] = [replace(config, extra_config={"connection_mode": "webhook"})]
     await manager.reconcile_clients()
 
     assert client.closed
     assert task.done()
     assert manager.tracked_agents() == set()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_gateway_start_backs_off_and_loads_the_row_only_when_a_retry_is_due(
+    monkeypatch: pytest.MonkeyPatch, gateway: ModuleType
+) -> None:
+    await check_failed_start_backs_off_and_loads_only_when_due(monkeypatch, gateway.DiscordGatewayManager(), "discord")
+
+
+@pytest.mark.asyncio
+async def test_a_corrupt_gateway_row_fails_the_pass_before_any_client_is_touched(
+    monkeypatch: pytest.MonkeyPatch, gateway: ModuleType
+) -> None:
+    await check_corrupt_row_fails_the_pass_before_any_client_is_touched(
+        monkeypatch, gateway.DiscordGatewayManager(), "discord"
+    )

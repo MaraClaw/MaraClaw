@@ -807,15 +807,13 @@ async def test_producer_gates_close_before_the_first_awaited_cleanup(monkeypatch
 @pytest.mark.asyncio
 async def test_a_reconcile_pass_in_flight_at_drain_starts_no_client(monkeypatch: pytest.MonkeyPatch) -> None:
     # Given a connector pass parked while acquiring the source of a configured WeCom stream.
-    from unittest.mock import AsyncMock
-
     from app.services import wecom_stream
     from app.services.channels import stream_source
-    from stream_source_fixtures import connection_config
+    from stream_source_fixtures import configured_rows, connection_config
 
     manager, agent_id = wecom_stream.WeComStreamManager(), uuid.uuid4()
     config = connection_config(monkeypatch, agent_id, "wecom")
-    monkeypatch.setattr(wecom_stream.channel_config_dao, "list_configured", AsyncMock(return_value=[config]))
+    _ = configured_rows(monkeypatch, [config])
     acquiring, release = asyncio.Event(), asyncio.Event()
 
     async def acquire(*args: object) -> stream_source.StreamSource:

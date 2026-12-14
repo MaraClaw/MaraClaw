@@ -2,19 +2,17 @@ import asyncio
 import threading
 import uuid
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import lark_oapi.ws.client as lark_ws_client
 import pytest
 
-from app.dao.channel_config_dao import channel_config_dao
 from app.runtime import tasks
 from app.runtime.tasks import EventTasks, OwnedTasks
 from app.services import feishu_ws
 from app.services.channels.stream_source import stream_source
 from app.services.dingtalk_stream import DingTalkStreamManager
 from app.services.feishu_ws import FeishuWSManager
-from stream_source_fixtures import connection_config
+from stream_source_fixtures import configured_rows, connection_config
 
 
 @pytest.mark.asyncio
@@ -270,13 +268,12 @@ async def test_feishu_reconcile_starts_a_row_saved_after_boot_keeps_it_and_stops
     monkeypatch.setattr(feishu_ws, "_lark_ws_mod", SimpleNamespace(Client=construct))
     manager, agent_id = FeishuWSManager(), uuid.uuid4()
     config = connection_config(monkeypatch, agent_id, "feishu")
-    list_configured = AsyncMock(return_value=[])
-    monkeypatch.setattr(channel_config_dao, "list_configured", list_configured)
+    configured = configured_rows(monkeypatch)
     await manager.reconcile_clients()
     assert manager.tracked_agents() == set()
     try:
         # When the row is saved after boot, the next pass starts its client.
-        list_configured.return_value = [config]
+        configured.rows[:] = [config]
         await manager.reconcile_clients()
         await asyncio.wait_for(client.ping_started.wait(), 5)
         assert manager.live_source(agent_id) == stream_source(config)
@@ -287,8 +284,9 @@ async def test_feishu_reconcile_starts_a_row_saved_after_boot_keeps_it_and_stops
         assert manager._tasks[agent_id] is task
         assert len(built) == 1
         assert client.calls == ["connect"]
+        assert configured.loads == [[config.id]]
         # When the row is revoked, the next pass stops the client.
-        list_configured.return_value = []
+        configured.rows.clear()
         await manager.reconcile_clients()
         assert task.done()
         assert manager.tracked_agents() == set()

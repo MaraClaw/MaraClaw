@@ -130,6 +130,7 @@ async def test_the_company_catalog_lists_only_the_enabled_keyed_rows_of_that_com
         "get_for_tenant_channel",
         "get_configured_for_agent",
         "get_for_admission",
+        "load_stream_rows",
     ],
 )
 async def test_channel_field_substitution_fails_on_every_secret_read(db: DbConnection, reader: str) -> None:
@@ -171,6 +172,8 @@ async def test_channel_field_substitution_fails_on_every_secret_read(db: DbConne
                 await channels.get_configured_for_agent(agent_id, channel_type=ChannelType.WECOM)
             case "get_for_admission":
                 await channels.get_for_admission(config.id)
+            case "load_stream_rows":
+                await channels.load_stream_rows([config.id], ChannelType.WECOM, lambda _authority: True)
 
     with pytest.raises(StoredCredentialError):
         await read()
@@ -188,6 +191,30 @@ async def test_channel_field_substitution_fails_on_every_secret_read(db: DbConne
     assert replaced.app_secret == "provider-secret"
     assert replaced.verification_token == "replacement-token"
     assert await channels.delete(record_id=config.id) is not None
+
+
+async def test_the_stream_projection_reads_a_substituted_row_without_opening_it(db: DbConnection) -> None:
+    company = await tenant(db)
+    owner = await member(db, company)
+    agent_id = await agent(db, company, owner)
+    config = await channels.create(
+        obj_in={
+            "agent_id": agent_id,
+            "channel_type": ChannelType.WECOM,
+            "app_secret": "provider-secret",
+            "verification_token": "callback-token",
+            "is_configured": True,
+            "extra_config": {"connection_mode": "stream", "bot_id": "bot", "bot_secret": "bot-secret"},
+        }
+    )
+    await db.execute("UPDATE channel_configs SET verification_token = app_secret WHERE id = %(id)s", {"id": config.id})
+
+    projected = await channels.list_configured_authority(ChannelType.WECOM)
+
+    assert [row.id for row in projected] == [config.id]
+    assert projected[0].extra["bot_id"] == "bot"
+    with pytest.raises(StoredCredentialError):
+        await channels.load_stream_rows([config.id], ChannelType.WECOM, lambda _authority: True)
 
 
 async def test_existing_channel_columns_can_store_full_length_authenticated_replacements(db: DbConnection) -> None:

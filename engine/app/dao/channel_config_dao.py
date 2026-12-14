@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import ClassVar, final, override
 from uuid import UUID, uuid4
 
@@ -11,6 +11,7 @@ from app.core.json_types import str_from_row
 from app.core.stored_credentials import StoredCredentialError
 from app.dao.base import BaseDAO
 from app.dao.channel_credentials import channel_credentials
+from app.records.channel_authority import ChannelStreamAuthority, LoadedChannelStream
 from app.records.channel_config import ChannelConfigRecord
 
 _COLUMNS = (
@@ -30,6 +31,12 @@ _COLUMNS = (
 )
 # Compare text so old database enums can have retired labels and lack current labels.
 _SUPPORTED_TYPES = [channel.value for channel in ChannelType]
+# The stored authority a stream source derives from, read without opening anything (see ChannelStreamAuthority).
+_AUTHORITY_COLUMNS = (
+    "extra_config->'connection_mode' AS connection_mode, "
+    "extra_config->'bot_id' AS bot_id, "
+    "extra_config->'bot_secret' AS bot_secret"
+)
 
 
 @final
@@ -125,6 +132,35 @@ class ChannelConfigDAO(BaseDAO[ChannelConfigRecord]):
                 {"channel_type": channel_type.value},
             )
             return [self._from_row(row) for row in rows]
+
+    async def list_configured_authority(self, channel_type: ChannelType) -> Sequence[ChannelStreamAuthority]:
+        """The stored authority of every configured row of a provider; opens no credential, so it never fails on one."""
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT id, agent_id, channel_type, is_connected, app_id, app_secret, {_AUTHORITY_COLUMNS} "
+                "FROM channel_configs WHERE is_configured IS TRUE AND channel_type = %(channel_type)s",
+                {"channel_type": channel_type.value},
+            )
+            return [ChannelStreamAuthority.from_row(row) for row in rows]
+
+    async def load_stream_rows(
+        self, ids: Sequence[UUID], channel_type: ChannelType, wanted: Callable[[ChannelStreamAuthority], bool]
+    ) -> list[LoadedChannelStream]:
+        """Open the configured rows of a provider among ``ids`` whose stored authority ``wanted`` accepts.
+
+        Each is paired with the authority of the same statement. A row that was disabled, moved or switched away from a
+        stream since it was projected is not opened and not returned; an opened row fails like any opened read.
+        """
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT {self._select_list()}, {_AUTHORITY_COLUMNS} FROM channel_configs "
+                "WHERE id = ANY(%(ids)s) AND is_configured IS TRUE AND channel_type = %(channel_type)s",
+                {"ids": list(ids), "channel_type": channel_type.value},
+            )
+            stored = ((ChannelStreamAuthority.from_row(row), row) for row in rows)
+            return [
+                LoadedChannelStream(authority, self._from_row(row)) for authority, row in stored if wanted(authority)
+            ]
 
     async def get_for_tenant_channel(
         self,
