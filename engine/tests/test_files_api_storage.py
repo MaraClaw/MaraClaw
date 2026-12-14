@@ -18,7 +18,7 @@ from app.core.thread_slots import SlotsBusyError
 from app.records.agent import AgentRecord
 from app.records.user import UserRecord
 from app.services.agent_manager import AgentManager
-from app.services.document_parser import MAX_INPUT_BYTES
+from app.services.document_parser import MAX_INPUT_BYTES, OwnedDocumentInput
 from app.services.storage_runtime.base import (
     ConditionalWriteResult,
     MaterializedFile,
@@ -27,7 +27,7 @@ from app.services.storage_runtime.base import (
     StorageVersion,
 )
 from app.services.storage_runtime.fallback import FallbackStorageBackend
-from materialize_fixtures import GatedObject, Pause, temp_contents, temp_files, temp_root
+from materialize_fixtures import GatedObject, Pause, temp_files, temp_root
 from upload_body_fixtures import assert_multipart_ceiling_refuses
 
 __all__ = ["temp_root"]
@@ -529,18 +529,18 @@ async def test_s3_office_preview_parses_a_copy_that_is_gone_once_it_returns(
 ):
     # Given
     source = preview_over_s3(monkeypatch, agent_id, "report.docx", b"docx-bytes")
-    copies_while_parsing: list[list[bytes]] = []
+    inputs_while_parsing: list[bytes] = []
 
-    async def parse(data: bytes, filename: str, **_options: object) -> str:
-        copies_while_parsing.append(temp_contents(temp_root))
+    async def parse(owned: OwnedDocumentInput, filename: str, **_options: object) -> str:
+        inputs_while_parsing.append(owned.path.read_bytes())
         return "extracted"
 
-    monkeypatch.setattr(files, "convert_document_isolated_async", parse)
+    monkeypatch.setattr(files, "convert_document_input_async", parse)
     # When
     result = await preview(agent_id, "report.docx")
     # Then
     assert result["text"] == "extracted"
-    assert copies_while_parsing == [[b"docx-bytes"]]
+    assert inputs_while_parsing == [b"docx-bytes"]
     assert source.get_calls == 1
     assert temp_files(temp_root) == []
 
@@ -554,7 +554,7 @@ async def test_s3_office_preview_releases_its_copy_when_the_parser_raises(
     async def parse(*_args: object, **_kwargs: object) -> str:
         raise RuntimeError("parser crashed")
 
-    monkeypatch.setattr(files, "convert_document_isolated_async", parse)
+    monkeypatch.setattr(files, "convert_document_input_async", parse)
     # When / Then
     with pytest.raises(RuntimeError, match="parser crashed"):
         _ = await preview(agent_id, "report.docx")
@@ -570,7 +570,7 @@ async def test_s3_spreadsheet_preview_releases_its_copy_when_extraction_raises(
     async def extract(*_args: object, **_kwargs: object) -> list[dict[str, object]]:
         raise RuntimeError("extractor crashed")
 
-    monkeypatch.setattr(files, "extract_xlsx_sheets_isolated_async", extract)
+    monkeypatch.setattr(files, "extract_xlsx_sheets_input_async", extract)
     # When
     result = await preview(agent_id, "report.xlsx")
     # Then
@@ -621,11 +621,11 @@ async def test_s3_preview_cancelled_while_parsing_releases_its_copy(
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
 
-    monkeypatch.setattr(files, "convert_document_isolated_async", parse)
-    monkeypatch.setattr(files, "extract_xlsx_sheets_isolated_async", parse)
+    monkeypatch.setattr(files, "convert_document_input_async", parse)
+    monkeypatch.setattr(files, "extract_xlsx_sheets_input_async", parse)
     task = asyncio.create_task(preview(agent_id, name))
     await asyncio.wait_for(parsing.wait(), 5)
-    assert len(temp_files(temp_root)) == 1
+    assert temp_files(temp_root)
     # When
     _ = task.cancel()
     with pytest.raises(asyncio.CancelledError):

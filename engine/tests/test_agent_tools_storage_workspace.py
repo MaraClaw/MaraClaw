@@ -76,7 +76,7 @@ async def test_read_document_cancel_reaches_owned_parser(monkeypatch, tmp_path, 
         finally:
             cancelled.set()
 
-    monkeypatch.setattr(document_reading, "convert_document_isolated_async", parse, raising=False)
+    monkeypatch.setattr(document_reading, "convert_document_input_async", parse)
     monkeypatch.setattr("app.services.storage.get_storage_backend", lambda: backend)
     operation = (
         documents._read_document(tmp_path, rel)
@@ -275,7 +275,7 @@ async def test_storage_document_cancellation_during_bounded_read_never_starts_pa
     backend = MemoryStorageBackend({f"{agent_id}/workspace/report.docx": b"document"})
     started, cancelled = asyncio.Event(), asyncio.Event()
 
-    async def read(key: str, max_bytes: int) -> bytes:
+    async def read(key: str, max_bytes: int, *, offset: int | None = None) -> bytes:
         started.set()
         try:
             await asyncio.Event().wait()
@@ -287,7 +287,7 @@ async def test_storage_document_cancellation_during_bounded_read_never_starts_pa
         pytest.fail("a cancelled read must never launch the parser")
 
     monkeypatch.setattr(backend, "read_bytes_bounded", read)
-    monkeypatch.setattr(document_reading, "convert_document_isolated_async", forbidden)
+    monkeypatch.setattr(document_reading, "convert_document_input_async", forbidden)
     monkeypatch.setattr("app.services.storage.get_storage_backend", lambda: backend)
     task = asyncio.create_task(documents._read_document_from_storage(agent_id, "workspace/report.docx"))
     try:

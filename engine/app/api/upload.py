@@ -21,17 +21,19 @@ from app.services.document_parser import (
     MAX_INPUT_BYTES,
     OFFICE_EXTENSIONS,
     TEXT_EXTENSIONS,
-    convert_document_isolated_async,
+    OwnedDocumentInput,
+    convert_document_input_async,
     decode_text_bytes,
     document_type,
     format_parse_failure,
     needs_extraction,
-    read_bytes_limited,
+    prepare_document_input,
 )
 from app.services.document_parser.errors import DocumentParseError, DocumentTooLargeError, ScannedDocumentError
 from app.services.document_sidecar import queue_ocr_for_scanned, sidecar_destination, sidecar_rel_options
 from app.services.openclaw_update_exclusion import guest_write_section
 from app.services.storage import get_storage_backend, guess_content_type, normalize_storage_key
+from app.services.storage_runtime.base import WriteCondition
 
 router = APIRouter(prefix="/chat", tags=["chat"], route_class=MultipartBodyRoute)
 
@@ -74,28 +76,33 @@ def validate_upload_filename(filename: str) -> str:
 
 
 async def extract_text_async(
-    content: bytes,
+    source: OwnedDocumentInput,
     filename: str,
     extension: str,
     *,
     agent_id: uuid.UUID | None = None,
     workspace_path: str = "",
 ) -> str:
-    """Extract text from upload bytes; ``workspace_path`` is where the original was stored for ``agent_id``."""
+    """Extract text from an upload; ``workspace_path`` is where the original was stored for ``agent_id``.
+
+    An office document goes to the parser, which takes ``source`` over and deletes it.
+    """
     if extension in TEXT_EXTENSIONS:
-        return decode_text_bytes(content)
+        return decode_text_bytes(await source.read_bytes())
     if not needs_extraction(filename):
         return f"[Unsupported file format: {extension}]"
     try:
-        extracted = await convert_document_isolated_async(content, filename)
+        extracted = await convert_document_input_async(source, filename)
     except ScannedDocumentError:
-        return await _scanned_pdf_message(content, filename, agent_id, workspace_path)
+        return await _scanned_pdf_message(source, filename, agent_id, workspace_path)
     except DocumentParseError as exc:
         return _upload_extract_failure(filename, exc)
     return extracted or _upload_extract_failure(filename, None)
 
 
-async def _scanned_pdf_message(content: bytes, filename: str, agent_id: uuid.UUID | None, workspace_path: str) -> str:
+async def _scanned_pdf_message(
+    source: OwnedDocumentInput, filename: str, agent_id: uuid.UUID | None, workspace_path: str
+) -> str:
     """Queue the OCR of a stored scanned PDF and tell the model where its text will appear."""
     if agent_id is None:
         return (
@@ -110,7 +117,8 @@ async def _scanned_pdf_message(content: bytes, filename: str, agent_id: uuid.UUI
         storage_key=normalize_storage_key(f"{agent_id}/{workspace_path}"),
         sidecar_keys=[normalize_storage_key(f"{agent_id}/{rel}") for rel in sidecar_rels],
         filename=filename,
-        content=content,
+        content_sha256=source.sha256,
+        size_bytes=source.size_bytes,
     )
     if not queued:
         return (
@@ -159,63 +167,74 @@ async def upload_file(
     is_image = ext in IMAGE_EXTENSIONS
     max_bytes = IMAGE_UPLOAD_MAX_BYTES if is_image else MAX_INPUT_BYTES
     try:
-        content = await read_bytes_limited(file.read, max_bytes)
+        source = await prepare_document_input(file.read, max_bytes)
     except DocumentTooLargeError as exc:
         raise HTTPException(status_code=400, detail=format_parse_failure(exc)) from exc
 
-    # Determine save directory
-    workspace_path = ""
-    agent_uuid: uuid.UUID | None = None
-    if agent_id:
-        try:
-            agent_uuid = uuid.UUID(agent_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="Invalid agent_id") from exc
-        async with optional_connection_ctx():
-            _ = await check_agent_access(current_user, agent_uuid)
-        async with guest_write_section(agent_uuid):
-            storage = get_storage_backend()
-            stem = filename.removesuffix(suffix)
-            for counter in range(100):
-                candidate = filename if counter == 0 else f"{stem}_{counter}{suffix}"
-                candidate_path = f"workspace/uploads/{candidate}"
-                key = normalize_storage_key(f"{agent_id}/{candidate_path}")
-                result = await storage.create_bytes_if_absent(key, content, content_type=guess_content_type(candidate))
-                if result.ok:
-                    filename = candidate
-                    workspace_path = candidate_path
-                    break
-                if not result.conflict:
-                    raise HTTPException(status_code=503, detail="Storage did not accept the upload")
-            else:
-                raise HTTPException(status_code=409, detail="Too many attachments share this filename; rename the file")
-        saved_filename = filename
-    else:
-        # No agent workspace exists to retain this upload. Keep its bytes request-scoped.
-        file_id = str(uuid.uuid4())[:8]
-        saved_filename = f"{file_id}_{filename}"
+    with source:
+        # Determine save directory
+        workspace_path = ""
+        agent_uuid: uuid.UUID | None = None
+        if agent_id:
+            try:
+                agent_uuid = uuid.UUID(agent_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid agent_id") from exc
+            async with optional_connection_ctx():
+                _ = await check_agent_access(current_user, agent_uuid)
+            async with guest_write_section(agent_uuid):
+                storage = get_storage_backend()
+                stem = filename.removesuffix(suffix)
+                with await source.upload_source() as upload:
+                    for counter in range(100):
+                        candidate = filename if counter == 0 else f"{stem}_{counter}{suffix}"
+                        candidate_path = f"workspace/uploads/{candidate}"
+                        key = normalize_storage_key(f"{agent_id}/{candidate_path}")
+                        result = await storage.write_source_if_match(
+                            key,
+                            upload,
+                            condition=WriteCondition(require_absent=True),
+                            content_type=guess_content_type(candidate),
+                        )
+                        if result.ok:
+                            filename = candidate
+                            workspace_path = candidate_path
+                            break
+                        if not result.conflict:
+                            raise HTTPException(status_code=503, detail="Storage did not accept the upload")
+                    else:
+                        raise HTTPException(
+                            status_code=409, detail="Too many attachments share this filename; rename the file"
+                        )
+            saved_filename = filename
+        else:
+            # No agent workspace exists to retain this upload. Keep it request-scoped.
+            file_id = str(uuid.uuid4())[:8]
+            saved_filename = f"{file_id}_{filename}"
 
-    image_data_url = ""
-    if is_image:
-        mime = MIME_MAP.get(ext, "image/png")
-        b64 = base64.b64encode(content).decode("ascii")
-        image_data_url = f"data:{mime};base64,{b64}"
-        extracted = f"[Image file: {filename}; visual model analysis required]"
-    elif ext in EXTRACTABLE:
-        extracted = await extract_text_async(content, filename, ext, agent_id=agent_uuid, workspace_path=workspace_path)
-    else:
-        extracted = f"[File saved. Text extraction is not supported for {ext}.]"
+        image_data_url = ""
+        if is_image:
+            mime = MIME_MAP.get(ext, "image/png")
+            b64 = base64.b64encode(await source.read_bytes()).decode("ascii")
+            image_data_url = f"data:{mime};base64,{b64}"
+            extracted = f"[Image file: {filename}; visual model analysis required]"
+        elif ext in EXTRACTABLE:
+            extracted = await extract_text_async(
+                source, filename, ext, agent_id=agent_uuid, workspace_path=workspace_path
+            )
+        else:
+            extracted = f"[File saved. Text extraction is not supported for {ext}.]"
 
-    # Truncate if too long
-    if len(extracted) > 6000:
-        extracted = extracted[:6000] + "\n\n...[content truncated; " + str(len(extracted)) + " characters total]"
+        # Truncate if too long
+        if len(extracted) > 6000:
+            extracted = extracted[:6000] + "\n\n...[content truncated; " + str(len(extracted)) + " characters total]"
 
-    return {
-        "filename": filename,
-        "saved_filename": saved_filename,
-        "size": len(content),
-        "extracted_text": extracted,
-        "workspace_path": workspace_path,
-        "is_image": is_image,
-        "image_data_url": image_data_url,
-    }
+        return {
+            "filename": filename,
+            "saved_filename": saved_filename,
+            "size": source.size_bytes,
+            "extracted_text": extracted,
+            "workspace_path": workspace_path,
+            "is_image": is_image,
+            "image_data_url": image_data_url,
+        }

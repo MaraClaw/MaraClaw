@@ -40,6 +40,16 @@ same bytes once the first job settled, queue a new job. `document_ocr_state` ret
 key, so a replacement upload reports its own job. A settled job disappears after `DOCUMENT_OCR_RETENTION_DAYS`; the key
 then reports `None` again, and the original may be queued again by the next read.
 
+`document_ocr_input_state` is the lookup that proves content: the state of the newest job, in any state, with the same
+`storage_key`, scope, owner id and `content_sha256` (`ix_document_ocr_jobs_input`; the unique index above covers active jobs
+only). Other bytes under the key, another agent, the other scope and a purged job are no match, and the key-only
+`document_ocr_state` is never a proof. `read_document` asks `document_ocr_input_state` for every PDF before the parser, with the digest of the bytes it
+has just read from storage, and answers a match without taking a parse slot: the sidecar when it holds text, else the
+reply for the job's state (a `done` job with no readable sidecar queues the job again, as a scan found by the parse does).
+The digest is of bytes from independent ranged reads, so a match answers only after one bounded version lookup confirms the
+stored object still has the spool's size and content hash (the SHA-256 on local storage, the single-part ETag on S3).
+No match, a mismatch, or a lookup that fails, parses the file as before, and a scan the parse finds still reads the key-only state.
+
 ## States
 
 The states are the `DocumentOcrState` StrEnum in `app/core/domain/documents.py`; the `document_ocr_jobs.state` CHECK keeps the same six values as text.

@@ -345,7 +345,7 @@ async def test_spreadsheet_transport_keeps_absence_and_arbitrary_sheet_metadata(
     extractor = (
         AsyncMock(return_value=[sheet]) if has_sheets else AsyncMock(side_effect=files.DocumentParseError("bad"))
     )
-    monkeypatch.setattr(files, "extract_xlsx_sheets_isolated_async", extractor)
+    monkeypatch.setattr(files, "extract_xlsx_sheets_input_async", extractor)
     monkeypatch.setattr(files, "_extract_document_text", AsyncMock(return_value="extracted"))
 
     response = await client.get(f"/api/agents/{agent.id}/files/preview", params={"path": path})

@@ -29,6 +29,7 @@ from app.services import file_download_tickets, workspace_collaboration
 from app.services.storage_runtime.base import StorageReadChangedError, StorageVersion
 from app.services.storage_runtime.disposition import content_disposition
 from app.services.storage_runtime.local import LocalStorageBackend
+from document_input_fixtures import owned_input
 from materialize_fixtures import GatedObject, temp_files, temp_root
 
 __all__ = ["temp_root"]
@@ -70,8 +71,8 @@ async def test_preview_cancel_reaches_owned_parser(monkeypatch, tmp_path, suffix
     monkeypatch.setattr(files_api, "check_agent_access", AsyncMock())
     monkeypatch.setattr(files_api, "get_storage_backend", lambda: storage)
     monkeypatch.setattr("app.services.storage_runtime.facade.get_storage_backend", lambda: storage)
-    monkeypatch.setattr(files_api, "convert_document_isolated_async", parse)
-    monkeypatch.setattr(files_api, "extract_xlsx_sheets_isolated_async", sheets)
+    monkeypatch.setattr(files_api, "convert_document_input_async", parse)
+    monkeypatch.setattr(files_api, "extract_xlsx_sheets_input_async", sheets)
     task = asyncio.create_task(files_api.preview_file(agent_id=agent_id, path=rel, current_user=user))
     # When
     try:
@@ -102,7 +103,7 @@ async def test_local_preview_never_removes_the_workspace_file(monkeypatch, tmp_p
     monkeypatch.setattr(files_api, "check_agent_access", AsyncMock())
     monkeypatch.setattr(files_api, "get_storage_backend", lambda: storage)
     monkeypatch.setattr("app.services.storage_runtime.facade.get_storage_backend", lambda: storage)
-    monkeypatch.setattr(files_api, "convert_document_isolated_async", parse)
+    monkeypatch.setattr(files_api, "convert_document_input_async", parse)
     # When
     request = files_api.preview_file(agent_id=agent_id, path="workspace/report.docx", current_user=user)
     if outcome == "raise":
@@ -195,15 +196,17 @@ async def test_cancelled_office_sidecar_keeps_attachment_without_markdown(monkey
         started.set()
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(files_api, "convert_document_isolated_async", parse)
-    task = asyncio.create_task(
-        files_api._persist_office_sidecar(storage, lambda rel: rel, "report.docx", "report.docx", b"document")
-    )
-    await started.wait()
-    # When
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    monkeypatch.setattr(files_api, "convert_document_input_async", parse)
+    source = await owned_input(b"document")
+    with source:
+        task = asyncio.create_task(
+            files_api._persist_office_sidecar(storage, lambda rel: rel, "report.docx", "report.docx", source)
+        )
+        await started.wait()
+        # When
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
     # Then
     assert await storage.read_bytes("report.docx") == b"document"
     assert not await storage.is_file("report.md")
