@@ -1,7 +1,8 @@
 """Isolated, opt-in PostgreSQL dataset for the real OKR HTTP routes."""
 
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Final
@@ -78,7 +79,7 @@ def sql_reads(monkeypatch: pytest.MonkeyPatch) -> list[SQLRead]:
     return reads
 
 
-async def _seed(db: DbConnection, tenant_ids: tuple[UUID, UUID]) -> tuple[str, str]:
+async def seed_tenants(db: DbConnection, tenant_ids: tuple[UUID, UUID]) -> tuple[str, str]:
     tokens: list[str] = []
     for tenant_id in tenant_ids:
         identity, user = uuid4(), uuid4()
@@ -92,6 +93,11 @@ async def _seed(db: DbConnection, tenant_ids: tuple[UUID, UUID]) -> tuple[str, s
             {"id": user, "identity": identity, "tenant": tenant_id},
         )
         tokens.append(await create_access_token(str(user), "member", identity_id=identity))
+    return tokens[0], tokens[1]
+
+
+async def _seed(db: DbConnection, tenant_ids: tuple[UUID, UUID]) -> tuple[str, str]:
+    tokens = await seed_tenants(db, tenant_ids)
     creator = await db.fetchval("SELECT id FROM users WHERE tenant_id = %(id)s", {"id": tenant_ids[0]})
     await db.executemany(
         "INSERT INTO users (id, tenant_id, display_name) VALUES (%(id)s,%(tenant)s,%(name)s)",
@@ -161,8 +167,11 @@ async def _seed(db: DbConnection, tenant_ids: tuple[UUID, UUID]) -> tuple[str, s
     return tokens[0], tokens[1]
 
 
-@pytest.fixture
-async def okr_postgres(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[OKRPostgres]:
+type Seed = Callable[[DbConnection, tuple[UUID, UUID]], Awaitable[tuple[str, str]]]
+
+
+@asynccontextmanager
+async def open_world(monkeypatch: pytest.MonkeyPatch, seed: Seed) -> AsyncGenerator[OKRPostgres]:
     conninfo = os.environ.get("BOOTSTRAP_TEST_DATABASE_URL", "")
     if not conninfo:
         pytest.skip("BOOTSTRAP_TEST_DATABASE_URL is required for isolated PostgreSQL OKR QA")
@@ -179,7 +188,7 @@ async def okr_postgres(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[OKRPost
                 await db.execute(statement)
             await init_pool(conninfo=make_conninfo(conninfo, options=f"-csearch_path={schema}"), min_size=1, max_size=4)
             tenant_ids = (uuid4(), uuid4())
-            token, other_token = await _seed(db, tenant_ids)
+            token, other_token = await seed(db, tenant_ids)
             app = FastAPI()
             app.include_router(okr.router, dependencies=[Depends(bind_crud_connection)])
             async with AsyncClient(
@@ -205,3 +214,9 @@ async def okr_postgres(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[OKRPost
                         orjson.dumps({"schema": schema, "pool_closed": True, "schema_exists": remaining}).decode()
                         + "\n"
                     )
+
+
+@pytest.fixture
+async def okr_postgres(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[OKRPostgres]:
+    async with open_world(monkeypatch, _seed) as world:
+        yield world
