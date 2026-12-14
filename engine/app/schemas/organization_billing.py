@@ -50,7 +50,10 @@ class OrganizationBillingAttempt(BaseModel):
 
 class OrganizationBillingInvoiceDetail(BaseModel):
     invoice: OrganizationBillingInvoice
+    # One window of the history, oldest first; the latest attempt is the same on every window.
     attempts: list[OrganizationBillingAttempt]
+    latest_attempt: OrganizationBillingAttempt | None
+    next_before_attempt_id: UUID | None
 
 
 class OrganizationBillingInvoicePage(BaseModel):
