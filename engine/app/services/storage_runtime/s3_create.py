@@ -1,7 +1,7 @@
 from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
-from typing import override
+from typing import ClassVar, override
 
 from botocore.exceptions import ClientError, ParamValidationError
 
@@ -34,48 +34,11 @@ def _created(key: str, size: int, response: Mapping[str, object]) -> Conditional
     )
 
 
-def _create_failure(exc: ClientError, key: str, attempt: int) -> ConditionalWriteResult | None:
-    """A 412 is an occupied key and ``None`` retries a 409; every other failure propagates."""
-    response = client_error_response(exc)
-    code = response.get("Error", {}).get("Code", "")
-    status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-    match status, code:
-        case (412, _) | (_, "PreconditionFailed" | "412"):
-            return ConditionalWriteResult(ok=False, conflict=True)
-        case (409, _) | (_, "ConditionalRequestConflict"):
-            if attempt == _ATTEMPTS - 1:
-                raise StorageConditionalRaceError(key, _ATTEMPTS) from exc
-            return None
-        case (_, "NotImplemented" | "UnsupportedOperation" | "InvalidRequest" | "InvalidArgument"):
-            raise AtomicCreateUnsupportedError("S3 endpoint", key) from exc
-        case _:
-            raise exc
-
-
-def _put_source(
-    send: Callable[[UploadSource], Mapping[str, object]], key: str, source: UploadSource
-) -> ConditionalWriteResult:
-    """Send ``source`` from the lane worker, rewinding for each 409 retry; the caller keeps ownership and closes it."""
-    for attempt in range(_ATTEMPTS):
-        try:
-            response = send(source)
-        except ParamValidationError as exc:
-            raise AtomicCreateUnsupportedError("S3 SDK model", key) from exc
-        except ClientError as exc:
-            result = _create_failure(exc, key, attempt)
-            if result is None:
-                continue
-            return result
-        return _created(key, source.size, response)
-    raise StorageConditionalRaceError(key, _ATTEMPTS)
-
-
-def _put_file(send: Callable[[UploadSource], Mapping[str, object]], key: str, path: Path) -> ConditionalWriteResult:
-    with open_upload_source(path, with_md5=False) as source:
-        return _put_source(send, key, source)
-
-
 class S3CreateBackend(S3Connection):
+    # A 409 is S3's `ConditionalRequestConflict`: the same request may be sent again. A backend whose write is never
+    # replayed (native GCS) sets this to False, and its first 409 reaches the caller as the provider sent it.
+    replays_conflict: ClassVar[bool] = True
+
     @override
     async def create_bytes_if_absent(
         self, key: str, data: bytes, content_type: str | None = None
@@ -98,7 +61,7 @@ class S3CreateBackend(S3Connection):
             except ParamValidationError as exc:
                 raise AtomicCreateUnsupportedError("S3 SDK model", key) from exc
             except ClientError as exc:
-                result = _create_failure(exc, key, attempt)
+                result = self._create_failure(exc, key, attempt)
                 if result is None:
                     continue
                 return result
@@ -112,7 +75,7 @@ class S3CreateBackend(S3Connection):
         """Stream ``path`` as one PutObject; the worker opens, sends and closes the file."""
         if self._is_gcs():
             raise AtomicCreateUnsupportedError("GCS S3-compatible endpoint", key)
-        return await self.lane.run(partial(_put_file, self._sender(key, content_type, absent=True), key, path))
+        return await self.lane.run(partial(self._put_file, self._sender(key, content_type, absent=True), key, path))
 
     async def create_from_source(
         self, key: str, source: UploadSource, content_type: str | None
@@ -120,11 +83,13 @@ class S3CreateBackend(S3Connection):
         """Stream an already-open source as one PutObject that fails on an occupied key; the caller closes it."""
         if self._is_gcs():
             raise AtomicCreateUnsupportedError("GCS S3-compatible endpoint", key)
-        return await self.lane.run(partial(_put_source, self._sender(key, content_type, absent=True), key, source))
+        return await self.lane.run(partial(self._put_source, self._sender(key, content_type, absent=True), key, source))
 
     async def put_source(self, key: str, source: UploadSource, content_type: str | None) -> ConditionalWriteResult:
         """Stream an already-open source as one unconditional PutObject; the caller closes it."""
-        return await self.lane.run(partial(_put_source, self._sender(key, content_type, absent=False), key, source))
+        return await self.lane.run(
+            partial(self._put_source, self._sender(key, content_type, absent=False), key, source)
+        )
 
     @override
     async def write_source_if_match(
@@ -161,3 +126,45 @@ class S3CreateBackend(S3Connection):
             return client.put_object(**arguments)
 
         return send
+
+    def _create_failure(self, exc: ClientError, key: str, attempt: int) -> ConditionalWriteResult | None:
+        """A 412 is an occupied key and ``None`` retries a 409 (raised as sent if not `replays_conflict`); all else propagates."""
+        response = client_error_response(exc)
+        code = response.get("Error", {}).get("Code", "")
+        status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        match status, code:
+            case (412, _) | (_, "PreconditionFailed" | "412"):
+                return ConditionalWriteResult(ok=False, conflict=True)
+            case (409, _) | (_, "ConditionalRequestConflict"):
+                if not self.replays_conflict:
+                    raise exc
+                if attempt == _ATTEMPTS - 1:
+                    raise StorageConditionalRaceError(key, _ATTEMPTS) from exc
+                return None
+            case (_, "NotImplemented" | "UnsupportedOperation" | "InvalidRequest" | "InvalidArgument"):
+                raise AtomicCreateUnsupportedError("S3 endpoint", key) from exc
+            case _:
+                raise exc
+
+    def _put_source(
+        self, send: Callable[[UploadSource], Mapping[str, object]], key: str, source: UploadSource
+    ) -> ConditionalWriteResult:
+        """Send ``source`` from the lane worker, rewinding for each 409 retry; the caller keeps ownership and closes it."""
+        for attempt in range(_ATTEMPTS):
+            try:
+                response = send(source)
+            except ParamValidationError as exc:
+                raise AtomicCreateUnsupportedError("S3 SDK model", key) from exc
+            except ClientError as exc:
+                result = self._create_failure(exc, key, attempt)
+                if result is None:
+                    continue
+                return result
+            return _created(key, source.size, response)
+        raise StorageConditionalRaceError(key, _ATTEMPTS)
+
+    def _put_file(
+        self, send: Callable[[UploadSource], Mapping[str, object]], key: str, path: Path
+    ) -> ConditionalWriteResult:
+        with open_upload_source(path, with_md5=False) as source:
+            return self._put_source(send, key, source)
