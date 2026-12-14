@@ -300,8 +300,14 @@ async def _stop_goal_of(task: TaskRecord, note: str, stop: _Stop) -> GoalPauseOu
         except Exception as error:
             logger.warning("[TaskGoal] Could not look up the start of task {}: {}", task.id, type(error).__name__)
             return GoalPauseOutcome(GoalPauseResult.FAILED, None, START_LOOKUP_FAILED_CODE)
-        if message is None or message.status != GatewayMessageStatus.DELIVERED:
+        if message is None or message.status == GatewayMessageStatus.COMPLETED:
             return outcome
+        # A dispatcher can return an unadmitted start to the queue during the pause.
+        # If another dispatcher takes it before cancellation, keep waiting for that start.
+        if message.status == GatewayMessageStatus.PENDING and await gateway_message_dao.cancel_pending(
+            message.id, agent.id, result=START_CANCELLED_RESULT
+        ):
+            return None
         stop.start_in_flight = True
         await anyio.sleep(START_RETRY_SECONDS)
 
