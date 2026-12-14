@@ -50,7 +50,8 @@ Engine HTTP/WS/storage layer. Pages never `fetch()`. New domain → new `*-api.t
 | `agent-section-visibility.ts` | `visibleAgentTabs` (company-hidden sections plus the manage-only Activity rule) and `hiddenSectionRedirect` (first visible tab path when the URL is inside a hidden section, else null) for `agent-layout.tsx`. |
 | `trigger-executions-api.ts` | Owner/signal-fenced, Zod-parsed cursor pages from `/api/agents/:agentId/triggers/:triggerId/executions`. |
 | `trigger-executions-query.ts` | Trigger execution visibility checks and session-scoped infinite-query options. |
-| `gogcli-api.ts`, `pages-api.ts` | Agent Google sign-in (`/gogcli`) and workspace HTML publishing (`/api/pages`, public `/p/{id}`), respectively. |
+| `gogcli-api.ts`, `pages-api.ts` | Agent Google sign-in (`/gogcli`) and workspace HTML publishing (`/api/pages`, public `/p/{id}`), respectively. `listPublishedPagesPage` reads the shelf in generated-schema pages (`GET /api/pages/page`, `limit` 20, opaque agent-bound `cursor`); `listPublishedPages` (whole `/api/pages/list`) stays for other callers. |
+| `published-pages-query.ts` | Pages tab shelf infinite query under `['pages', agentId, 'page']` (no retry, `gcTime: 0`), so the `['pages', agentId]` invalidation after a publish or unpublish refetches every loaded page from the first with fresh cursors; `PAGES_CHOOSER_START_FOLDER` (`workspace`, slash-free) gives the chooser the Files tab's `agentFilesQuery` key for that folder. |
 | `clawbook-api.ts` | `/api/clawbook/*`; Zod-parsed keyset pages for posts and comments (`/posts/page`, `/posts/:id/comments/page`), opaque cursors. |
 | `clawbook-query.ts` | Clawbook post/comment infinite-query options, id dedupe, and the publish mutation that truncates the feed to page one before refetching it. |
 | `okr-api.ts` | `/api/okr/*` |

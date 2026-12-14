@@ -28,7 +28,7 @@ test('Pages directory changes cancel only the previous files query, and late con
 for (const tab of ['pages', 'tools'] as const) {
   test(`${tab} departure aborts every tab query and a fresh visit renders discovery`, async ({ page }, info) => {
     const discovery = await prepareDiscovery(page)
-    const keys = tab === 'pages' ? [discoveryKey('pages'), discoveryKey('files', 'workspace/')]
+    const keys = tab === 'pages' ? [discoveryKey('pages'), discoveryKey('files', 'workspace')]
       : [discoveryKey('tools')]
     const holds = keys.map((key) => discovery.hold(key))
     try {
@@ -52,7 +52,7 @@ for (const tab of ['pages', 'tools'] as const) {
 
   test(`${tab} replacement retires pending discovery without old-owner cache leakage`, async ({ page }) => {
     const discovery = await prepareDiscovery(page)
-    const keys = tab === 'pages' ? [discoveryKey('pages'), discoveryKey('files', 'workspace/')]
+    const keys = tab === 'pages' ? [discoveryKey('pages'), discoveryKey('files', 'workspace')]
       : [discoveryKey('tools')]
     const holds = keys.map((key) => discovery.hold(key))
     try {

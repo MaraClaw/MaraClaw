@@ -6,6 +6,7 @@ import { ZodError } from 'zod'
 import { createSessionQueryScope } from '../src/hooks/session-query-scope.ts'
 import { authSession } from '../src/lib/auth-session.ts'
 import { agentFilesQuery, loadedFiles } from '../src/lib/agent-files-query.ts'
+import { PAGES_CHOOSER_START_FOLDER } from '../src/lib/published-pages-query.ts'
 import { StaleSessionError } from '../src/lib/http.ts'
 import { listFiles, listFilesPage, readFileContent, type FileInfo } from '../src/lib/workspace-api.ts'
 
@@ -91,6 +92,47 @@ test('file traversal loads on demand, retains rows after a failure, retries the 
   assert.deepEqual(loadedFiles(folder.data?.pages).map((entry) => entry.name), ['inside'])
   assert.deepEqual(requests, [{ path: '', cursor: null }, { path: '', cursor }, { path: '', cursor }, { path: 'docs', cursor: null }])
   assert.ok(client.getQueryCache().findAll({ queryKey: ['files', 'agent'] }).length > 0)
+})
+
+test('the Pages chooser shares the Files tab listing of a folder and never shows a late page of the folder it left', async (t) => {
+  // Given the chooser's start folder loaded, with its next page held in flight
+  const client = new QueryClient()
+  const scope = createSessionQueryScope(authSession, authSession.capture(), client)
+  const requests: { path: string; cursor: string | null }[] = []
+  const held = Promise.withResolvers<Response>()
+  const nextRequested = Promise.withResolvers<void>()
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
+    const url = new URL(String(input), 'https://fixture.test')
+    const path = url.searchParams.get('path') ?? ''
+    const position = url.searchParams.get('cursor')
+    requests.push({ path, cursor: position })
+    if (path === 'workspace' && position) { nextRequested.resolve(); return held.promise }
+    return Response.json(path === 'workspace'
+      ? { items: [file('workspace/site', true), file('workspace/a.html')], next_cursor: cursor }
+      : { items: [file('workspace/site/index.html')], next_cursor: null })
+  })
+  const chooser = new InfiniteQueryObserver(client, { ...agentFilesQuery(scope, 'agent', PAGES_CHOOSER_START_FOLDER), staleTime: Infinity })
+  const shown: string[][] = []
+  const unsubscribe = chooser.subscribe((result) => shown.push(loadedFiles(result.data?.pages).map((entry) => entry.path)))
+  t.after(() => { unsubscribe(); client.clear() })
+  await chooser.refetch()
+  const filesTab = new InfiniteQueryObserver(client, { ...agentFilesQuery(scope, 'agent', 'workspace'), staleTime: Infinity })
+  assert.equal(filesTab.getCurrentResult().data, chooser.getCurrentResult().data)
+  const next = chooser.fetchNextPage()
+  await nextRequested.promise
+
+  // When the chooser opens a subfolder and only then the old folder's page arrives
+  const switched = shown.length
+  chooser.setOptions({ ...agentFilesQuery(scope, 'agent', 'workspace/site'), staleTime: Infinity })
+  const site = await chooser.refetch()
+  held.resolve(Response.json({ items: [file('workspace/z.html')], next_cursor: null }))
+  await next
+
+  // Then the subfolder is shown alone, before and after the late page, and nothing was read twice
+  assert.deepEqual(loadedFiles(site.data?.pages).map((entry) => entry.path), ['workspace/site/index.html'])
+  assert.deepEqual(loadedFiles(chooser.getCurrentResult().data?.pages).map((entry) => entry.path), ['workspace/site/index.html'])
+  assert.ok(shown.slice(switched).every((paths) => paths.every((path) => path.startsWith('workspace/site/'))), JSON.stringify(shown))
+  assert.deepEqual(requests, [{ path: 'workspace', cursor: null }, { path: 'workspace', cursor }, { path: 'workspace/site', cursor: null }])
 })
 
 for (const retire of ['owner', 'signal'] as const) {
