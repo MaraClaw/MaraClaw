@@ -76,10 +76,11 @@ def _normalize_atlassian_tool(mcp_tool: JsonObject) -> AtlassianToolDefinition |
 async def _sync_atlassian_tools_for_agent(agent_id: uuid.UUID, api_key: str) -> None:
     """Connect to Atlassian Rovo MCP and ensure all tools are seeded + assigned to this agent.
 
-    Discovers tools from the MCP server, creates Tool records if needed,
-    and creates AgentTool assignments for this specific agent.
+    Discovers tools from the MCP server, then in one transaction creates the missing Tool records, refreshes the
+    description and schema of existing ones, and enables this agent's assignments with only the given key.
     """
     from app.dao.tool_dao import agent_tool_dao, tool_dao
+    from app.db.session import connection_ctx
     from app.services.mcp_client import MCPClient
 
     logger.info(f"[AtlassianChannel] Syncing tools for agent {agent_id} ...")
@@ -96,71 +97,61 @@ async def _sync_atlassian_tools_for_agent(agent_id: uuid.UUID, api_key: str) -> 
 
     logger.info(f"[AtlassianChannel] Found {len(tools_discovered)} tools, assigning to agent {agent_id}")
 
-    assigned = 0
+    # A repeated name keeps its first place and its last definition, as the former row-by-row writes left it.
+    definitions: dict[str, AtlassianToolDefinition] = {}
     for mcp_tool in tools_discovered:
         tool_definition = _normalize_atlassian_tool(mcp_tool)
-        if tool_definition is None:
-            continue
+        if tool_definition is not None:
+            definitions[f"atlassian_rovo_{tool_definition['name']}"] = tool_definition
 
-        raw_name = tool_definition["name"]
-        tool_name = f"atlassian_rovo_{raw_name}"
-        tool_desc = tool_definition["description"]
-        tool_schema = tool_definition["parameters_schema"]
-
-        if "jira" in raw_name.lower() or "issue" in raw_name.lower():
-            icon = "🔵"
-        elif "confluence" in raw_name.lower() or "page" in raw_name.lower():
-            icon = "📘"
-        elif "compass" in raw_name.lower() or "component" in raw_name.lower():
-            icon = "🧭"
-        else:
-            icon = "🔷"
-
-        tool = await tool_dao.get_by_name(tool_name)
-        if not tool:
-            tool = await tool_dao.create(
-                obj_in={
-                    "name": tool_name,
-                    "display_name": f"Atlassian: {raw_name}",
-                    "description": tool_desc,
-                    "type": "mcp",
-                    "category": "atlassian",
-                    "icon": icon,
-                    "parameters_schema": tool_schema,
-                    "config": {},
-                    "config_schema": {},
-                    "mcp_server_url": ATLASSIAN_MCP_URL,
-                    "mcp_server_name": "Atlassian Rovo",
-                    "mcp_tool_name": raw_name,
-                    "enabled": True,
-                    "is_default": False,
-                    "source": "admin",
-                }
-            )
-        else:
-            tool = await tool_dao.update(
-                db_obj=tool,
-                obj_in={"description": tool_desc, "parameters_schema": tool_schema},
-            )
-
-        agent_tool_config: JsonObject = {"api_key": api_key}
-        existing = await agent_tool_dao.get_assignment(agent_id, tool.id)
-        if existing:
-            _ = await agent_tool_dao.update(
-                db_obj=existing,
-                obj_in={"enabled": True, "config": agent_tool_config},
-            )
-        else:
-            _ = await agent_tool_dao.create(
-                obj_in={
-                    "agent_id": agent_id,
-                    "tool_id": tool.id,
-                    "enabled": True,
-                    "source": "user_installed",
-                    "installed_by_agent_id": agent_id,
-                    "config": agent_tool_config,
-                }
-            )
-            assigned += 1
+    agent_tool_config: JsonObject = {"api_key": api_key}
+    async with connection_ctx() as db, db.raw.transaction():
+        await agent_tool_dao.lock_inventory(agent_id)
+        existing = {tool.name: tool.id for tool in await tool_dao.list_by_names(list(definitions))}
+        await tool_dao.refresh_definitions(
+            [
+                (tool_id, definitions[name]["description"], definitions[name]["parameters_schema"])
+                for name, tool_id in existing.items()
+            ]
+        )
+        created = await tool_dao.create_many(
+            [_atlassian_tool_row(name, definition) for name, definition in definitions.items() if name not in existing]
+        )
+        assigned = await agent_tool_dao.replace_assignments(
+            agent_id,
+            [*existing.values(), *(tool.id for tool in created)],
+            config=agent_tool_config,
+            source="user_installed",
+            installed_by_agent_id=agent_id,
+        )
 
     logger.info(f"[AtlassianChannel] {assigned} new tool assignments for agent {agent_id}")
+
+
+def _atlassian_tool_row(name: str, definition: AtlassianToolDefinition) -> dict[str, object]:
+    raw_name = definition["name"]
+    if "jira" in raw_name.lower() or "issue" in raw_name.lower():
+        icon = "🔵"
+    elif "confluence" in raw_name.lower() or "page" in raw_name.lower():
+        icon = "📘"
+    elif "compass" in raw_name.lower() or "component" in raw_name.lower():
+        icon = "🧭"
+    else:
+        icon = "🔷"
+    return {
+        "name": name,
+        "display_name": f"Atlassian: {raw_name}",
+        "description": definition["description"],
+        "type": "mcp",
+        "category": "atlassian",
+        "icon": icon,
+        "parameters_schema": definition["parameters_schema"],
+        "config": {},
+        "config_schema": {},
+        "mcp_server_url": ATLASSIAN_MCP_URL,
+        "mcp_server_name": "Atlassian Rovo",
+        "mcp_tool_name": raw_name,
+        "enabled": True,
+        "is_default": False,
+        "source": "admin",
+    }

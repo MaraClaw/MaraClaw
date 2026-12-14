@@ -1,3 +1,4 @@
+import re
 from unittest.mock import AsyncMock
 
 import anyio
@@ -11,9 +12,12 @@ from app.db.session import get_connection
 from app.records.organization_plan import OrganizationPlanId
 from app.services.mcp_client import MCPClient
 from app.services.tool_config import decrypt_sensitive_fields
+from catalog_seed_fixtures import recorded_statements
 from tool_management_fixtures import ToolScenario, organization_scenario, tool_scenario
 
 __all__ = ["organization_scenario", "tool_scenario"]
+
+_TOOL_STATEMENT = re.compile(r"\b(agent_)?tools\b", re.IGNORECASE)
 
 INVENTORY: list[JsonObject] = [
     {"name": "search", "description": "Search", "inputSchema": {"type": "object"}},
@@ -167,14 +171,13 @@ async def test_insert_failure_rolls_back_previous_rows(
     tool_scenario: ToolScenario, discovery: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     scenario = tool_scenario
-    create = tool_dao.create
+    create_many = tool_dao.create_many
 
-    async def fail_second(*, obj_in):
-        if obj_in["name"] == "qa_fetch":
-            raise RuntimeError("injected persistence failure")
-        return await create(obj_in=obj_in)
+    async def fail_after_insert(rows):
+        await create_many(rows)
+        raise RuntimeError("injected persistence failure")
 
-    monkeypatch.setattr(tool_dao, "create", fail_second)
+    monkeypatch.setattr(tool_dao, "create_many", fail_after_insert)
     with pytest.raises(RuntimeError, match="injected persistence failure"):
         await scenario.client.post("/api/tools/mcp/import", headers=scenario.headers, json=payload())
     assert await scenario.organization.db.fetchval("SELECT count(*) FROM tools") == 0
@@ -190,3 +193,48 @@ async def test_members_and_foreign_targets_are_denied(tool_scenario: ToolScenari
     foreign["tenant_id"] = str(scenario.organization.genesis.id)
     response = await scenario.client.post("/api/tools/mcp/import", headers=scenario.headers, json=foreign)
     assert response.status_code == 403
+
+
+def inventory_of(size: int) -> list[JsonObject]:
+    return [
+        {"name": f"tool_{index:04d}", "description": "", "inputSchema": {"type": "object"}} for index in range(size)
+    ]
+
+
+async def measured_import(scenario: ToolScenario, size: int) -> tuple[list[str], int]:
+    """Import a ``size``-tool selection over HTTP: the statements sent, and how many had been sent at discovery."""
+    selected = inventory_of(size)
+    data = payload(f"flat{size}")
+    data["tools"] = [dict(tool) for tool in selected]
+    discovered_after: list[int] = []
+    with recorded_statements() as log, pytest.MonkeyPatch.context() as patch:
+
+        async def remote(_self: MCPClient) -> list[JsonObject]:
+            assert get_connection() is None
+            discovered_after.append(len(log.statements))
+            return selected
+
+        patch.setattr(MCPClient, "list_tools", remote)
+        response = await scenario.client.post("/api/tools/mcp/import", headers=scenario.headers, json=data)
+    assert response.status_code == 200
+    assert len(response.json()["tools"]) == size
+    (discovered,) = discovered_after
+    return log.statements, discovered
+
+
+async def test_import_statements_stay_flat_from_10_to_500_tools(tool_scenario: ToolScenario, discovery: None) -> None:
+    # Given a 10-tool and a 500-tool server selected for import.
+    scenario = tool_scenario
+    counts: dict[int, tuple[int, int]] = {}
+    for size in (10, 500):
+        # When the import runs through the HTTP route.
+        statements, discovered = await measured_import(scenario, size)
+        # Then every tool statement follows the remote discovery, which held no connection.
+        tool_statements = [index for index, statement in enumerate(statements) if _TOOL_STATEMENT.search(statement)]
+        assert tool_statements
+        assert min(tool_statements) >= discovered
+        counts[size] = (len(statements) - discovered, len(tool_statements))
+    # Then persistence sends as many statements, and as many tool statements, for 500 tools as for 10 (the
+    # authentication reads before discovery are left out: the first request also fills the session cache).
+    assert counts[500] == counts[10]
+    assert await scenario.organization.db.fetchval("SELECT count(*) FROM tools") == 510

@@ -1,5 +1,5 @@
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -7,9 +7,15 @@ from app.api import atlassian as atlassian_api
 from app.config import get_settings
 from app.core.json_types import JsonObject, JsonValue
 from app.core.security import encrypt_data
+from app.dao.tool_dao import agent_tool_dao, tool_dao
+from app.db.errors import DbError
 from app.records.channel_config import ChannelConfigRecord
 from app.records.user import UserRecord
 from app.services import atlassian_mcp_tools as atlassian
+from catalog_seed_fixtures import recorded_statements
+from test_mcp_installation_postgres import installation_db, inventory, refused_assignments
+
+__all__ = ["installation_db"]
 
 
 def test_preview_tools_when_provider_tool_is_valid():
@@ -184,3 +190,104 @@ async def test_saved_channel_check_uses_original_api_key(monkeypatch: pytest.Mon
     result = await atlassian_api.check_atlassian_channel(agent_id, UserRecord(id=uuid4()))
     assert result["ok"] is True
     assert supplied_keys == ["atlassian-wire-key"]
+
+
+def serve_atlassian(monkeypatch: pytest.MonkeyPatch, listing: list[JsonObject]) -> None:
+    class Client:
+        def __init__(self, url: str, *, api_key: str | None) -> None:
+            assert url == atlassian.ATLASSIAN_MCP_URL
+
+        async def list_tools(self) -> list[JsonObject]:
+            return listing
+
+    monkeypatch.setattr("app.services.mcp_client.MCPClient", Client)
+
+
+async def test_agent_sync_reenables_replaces_and_refreshes_its_assignments(
+    installation_db: tuple[UUID, UUID, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a synced tool disabled for this agent with stale configuration, and another agent's assignment of it.
+    agent, other, _ = installation_db
+    existing = await tool_dao.create(
+        obj_in={
+            "name": "atlassian_rovo_jira_search",
+            "display_name": "Atlassian: jira_search",
+            "description": "old",
+            "type": "mcp",
+            "category": "atlassian",
+            "icon": "🔵",
+            "mcp_server_url": atlassian.ATLASSIAN_MCP_URL,
+            "mcp_server_name": "Atlassian Rovo",
+            "mcp_tool_name": "jira_search",
+            "source": "admin",
+        }
+    )
+    stale: JsonObject = {"api_key": "old", "stale": True}
+    await agent_tool_dao.create(obj_in={"agent_id": agent, "tool_id": existing.id, "enabled": False, "config": stale})
+    kept: JsonObject = {"api_key": "other"}
+    await agent_tool_dao.create(obj_in={"agent_id": other, "tool_id": existing.id, "enabled": False, "config": kept})
+    schema: JsonObject = {"type": "object", "properties": {"jql": {"type": "string"}}, "required": ["jql"]}
+    serve_atlassian(
+        monkeypatch,
+        [
+            {"name": "jira_search", "description": "new", "inputSchema": schema},
+            {"name": "confluence_page", "description": "Pages"},
+            {"name": "compass_component", "description": "first"},
+            {"name": "compass_component", "description": "last"},
+            {"name": 7, "description": "dropped"},
+            {"name": "rovo_misc", "description": "Misc"},
+        ],
+    )
+    # When the agent's channel syncs.
+    await atlassian._sync_atlassian_tools_for_agent(agent, "rovo-key")
+    # Then each normalized tool is stored once, a repeated name keeping its last definition as before.
+    tools = {tool.name: tool for tool in await tool_dao.list_mcp_by_name_prefixes(["atlassian_rovo_"])}
+    assert {name: (tool.icon, tool.description) for name, tool in tools.items()} == {
+        "atlassian_rovo_jira_search": ("🔵", "new"),
+        "atlassian_rovo_confluence_page": ("📘", "Pages"),
+        "atlassian_rovo_compass_component": ("🧭", "last"),
+        "atlassian_rovo_rovo_misc": ("🔷", "Misc"),
+    }
+    assert tools["atlassian_rovo_jira_search"].id == existing.id
+    assert tools["atlassian_rovo_jira_search"].parameters_schema == schema
+    # Then every assignment of this agent is enabled with only the new key, and the other agent's is untouched.
+    rows = await agent_tool_dao.list_for_agent(agent)
+    assert sorted(str(row.tool_id) for row in rows) == sorted(str(tool.id) for tool in tools.values())
+    assert all(row.enabled and row.config == {"api_key": "rovo-key"} for row in rows)
+    (untouched,) = await agent_tool_dao.list_for_agent(other)
+    assert (untouched.enabled, untouched.config) == (False, kept)
+
+
+async def test_agent_sync_statements_stay_flat_from_10_to_500_tools(
+    installation_db: tuple[UUID, UUID, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given Atlassian listings of 10 and 500 tools, each synced fresh and then again.
+    agent, _, _ = installation_db
+    counts: list[list[int]] = []
+    for size in (10, 500):
+        serve_atlassian(
+            monkeypatch, [{"name": f"jira_{size}_{index:04d}", "description": "Jira"} for index in range(size)]
+        )
+        runs: list[int] = []
+        for _ in range(2):
+            with recorded_statements() as log:
+                await atlassian._sync_atlassian_tools_for_agent(agent, "rovo-key")
+            runs.append(len(log.statements))
+        counts.append(runs)
+        assert len(await tool_dao.list_mcp_by_name_prefixes([f"atlassian_rovo_jira_{size}_"])) == size
+    # Then a sync sends as many statements for 500 tools as for 10.
+    assert counts[0] == counts[1]
+
+
+async def test_agent_sync_failure_leaves_no_partial_inventory(
+    installation_db: tuple[UUID, UUID, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a three-tool listing whose last tool the database refuses to assign.
+    agent, _, isolated = installation_db
+    serve_atlassian(monkeypatch, [{"name": f"jira_{index}", "description": "Jira"} for index in range(3)])
+    async with refused_assignments(isolated, "atlassian_rovo_jira_2") as db:
+        # When the sync fails on that assignment.
+        with pytest.raises(DbError):
+            await atlassian._sync_atlassian_tools_for_agent(agent, "rovo-key")
+        # Then none of its tools or assignments are left behind.
+        assert await inventory(db) == []
