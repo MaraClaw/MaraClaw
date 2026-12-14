@@ -17,7 +17,7 @@ from app.api import dingtalk
 from app.core.domain.channels import ChannelType
 from app.core.json_types import JsonObject
 from app.dao.channel_config_dao import channel_config_dao
-from app.services.channels import feishu_submissions, slack_submissions, submissions
+from app.services.channels import feishu_submissions, slack_submissions, submissions, wecom_kf
 from app.services.channels.stream_source import stream_source
 from app.services.channels.submissions import AcceptedChannelEvent, ChannelEvent
 
@@ -36,8 +36,8 @@ def native_events(monkeypatch):
         captured.append(event)
         return True
 
-    monkeypatch.setattr(submissions, "accept_channel_event", accept)
-    monkeypatch.setattr(dingtalk, "accept_channel_event", accept)
+    for module in (submissions, dingtalk, wecom_kf):
+        monkeypatch.setattr(module, "accept_channel_event", accept)
     for module in (submissions, feishu_submissions, slack_submissions):
         monkeypatch.setattr(module, "is_channel_event_replay", replay)
     return captured

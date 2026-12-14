@@ -16,7 +16,7 @@ from app.api import wecom
 from app.core.outbound_policy import OutboundPolicyError
 from app.services import wecom_stream
 from app.services.channel_user_service import ChannelUserResolutionError
-from app.services.channels import submissions, wecom_media
+from app.services.channels import submissions, wecom_kf, wecom_media
 from app.services.storage_runtime import facade
 from im_webhook_fixtures import AGENT_ID, channel_config, webhook_client
 from stream_source_fixtures import connection_config
@@ -29,6 +29,7 @@ def intake(monkeypatch, tmp_path):
     monkeypatch.setattr(wecom.channel_config_dao, "get_for_agent", AsyncMock(return_value=config))
     monkeypatch.setattr(wecom.wecom_kf_cursor_dao, "read", AsyncMock(return_value=None))
     monkeypatch.setattr(wecom.wecom_kf_cursor_dao, "compare_and_set", AsyncMock(return_value=True))
+    monkeypatch.setattr(wecom.wecom_kf_cursor_dao, "wake", AsyncMock())
     monkeypatch.setattr(submissions, "_take_claim", AsyncMock(return_value=None))
     monkeypatch.setattr(facade, "_storage_backend", None)
     monkeypatch.setattr(
@@ -136,7 +137,9 @@ async def test_kf_sync_media_keeps_kf_account_identity(intake, monkeypatch, kind
     original = httpx.AsyncClient
     async with webhook_client(wecom.router) as client:
         monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
-        monkeypatch.setattr(wecom, "get_wecom_access_token", AsyncMock(return_value={"access_token": "provider-token"}))
+        monkeypatch.setattr(
+            wecom_kf, "get_wecom_access_token", AsyncMock(return_value={"access_token": "provider-token"})
+        )
         response = await post_xml(
             client, config, "<xml><MsgType>event</MsgType><Event>kf_msg_or_event</Event><Token>cursor</Token></xml>"
         )
@@ -235,6 +238,7 @@ async def test_stream_media_untrusted_origin_is_rejected_before_storage(intake, 
 def text_accept(monkeypatch):
     accept = AsyncMock()
     monkeypatch.setattr(submissions, "accept_channel_event", accept)
+    monkeypatch.setattr(wecom_kf, "accept_channel_event", accept)
     return accept
 
 
@@ -297,7 +301,9 @@ async def post_kf_page(intake, monkeypatch, page):
     original = httpx.AsyncClient
     async with webhook_client(wecom.router) as client:
         monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
-        monkeypatch.setattr(wecom, "get_wecom_access_token", AsyncMock(return_value={"access_token": "provider-token"}))
+        monkeypatch.setattr(
+            wecom_kf, "get_wecom_access_token", AsyncMock(return_value={"access_token": "provider-token"})
+        )
         return await post_xml(
             client, config, "<xml><MsgType>event</MsgType><Event>kf_msg_or_event</Event><Token>cursor</Token></xml>"
         )
