@@ -43,7 +43,6 @@ __all__ = [
     "get_email_templates",
     "render_email_template",
     "resolve_email_config_async",
-    "send_company_invitation_email",
     "send_password_reset_email",
     "send_system_email",
     "send_with_config",
@@ -307,40 +306,6 @@ async def send_password_reset_email(
     }
     subject, body = await render_email_template("password_reset", variables)
     await send_system_email(to, subject, body)
-
-
-async def send_company_invitation_email(
-    to: str,
-    inviter_name: str,
-    company_name: str,
-    invite_url: str,
-    *,
-    tenant_id: UUID,
-    invite_code: str,
-    expires_at: datetime,
-) -> None:
-    """Send a company invitation email using the configured template.
-
-    Args:
-        to: Recipient email
-        inviter_name: Name of the person inviting
-        company_name: Name of the company
-        invite_url: Registration URL with invitation code
-        invite_code: The single-use code, also embedded in the URL
-        expires_at: When the code stops working
-    """
-    expires_text = expires_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
-    variables = {
-        "inviter_name": inviter_name,
-        "company_name": company_name,
-        "invite_url": invite_url,
-        "invite_code": invite_code,
-        "expires_at": expires_text,
-    }
-    subject, body = await render_email_template("company_invitation", variables)
-    if expires_text not in body:
-        body += f"\n\nThis invitation expires on {expires_text}."
-    await send_system_email(to, subject, body, tenant_id=tenant_id)
 
 
 # ── Email Templates ──────────────────────────────────────────────────────────

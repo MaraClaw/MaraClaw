@@ -7,10 +7,9 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from functools import partial
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, EmailStr, Field
-from starlette.background import BackgroundTask
 
 from app.api.invitation_cursor import decode_invitation_cursor, encode_invitation_cursor
 from app.config import get_settings
@@ -32,6 +31,7 @@ from app.dao.enterprise_info_dao import enterprise_info_dao
 from app.dao.identity_dao import identity_dao
 from app.dao.identity_provider_dao import identity_provider_dao
 from app.dao.invitation_code_dao import invitation_code_dao
+from app.dao.invitation_delivery_dao import invitation_delivery_dao
 from app.dao.llm_dao import llm_model_dao
 from app.dao.system_setting_dao import system_setting_dao
 from app.dao.tenant_dao import tenant_dao
@@ -39,6 +39,7 @@ from app.dao.user_dao import user_dao
 from app.db.session import optional_connection_ctx, run_after_commit
 from app.records.identity import IdentityProviderRecord
 from app.records.invitation import InvitationCodeRecord
+from app.records.invitation_delivery import NewInvitationDelivery
 from app.records.llm import LLMModelRecord
 from app.records.tenant import TenantRecord
 from app.records.user import UserRecord
@@ -1581,22 +1582,17 @@ async def _create_invitation_codes(
 async def invite_users(
     request: Request,
     data: UserInviteRequest,
-    background_tasks: BackgroundTasks,
     current_user: UserRecord = Depends(get_current_user),
 ) -> UsersInvitedResponse:
     async with optional_connection_ctx():
-        return await _invite_users(request, data, background_tasks, current_user)
+        return await _invite_users(request, data, current_user)
 
 
-async def _invite_users(
-    request: Request, data: UserInviteRequest, background_tasks: BackgroundTasks, current_user: UserRecord
-) -> UsersInvitedResponse:
-    """Batch-invite users via email to the current user's company."""
+async def _invite_users(request: Request, data: UserInviteRequest, current_user: UserRecord) -> UsersInvitedResponse:
+    """Queue one invitation email per address; each commits with its code, and the worker role sends it."""
     tenant_id = _require_tenant_admin(current_user)
     if not data.emails:
         raise HTTPException(status_code=400, detail="No emails provided")
-
-    from app.services.system_email_service import send_company_invitation_email
 
     tenant = await tenant_dao.get(tenant_id)
     if not tenant:
@@ -1607,42 +1603,25 @@ async def _invite_users(
     base_url = await platform_service.get_public_base_url(request=request)
     await _require_free_account(tenant_id)
 
-    invited_count = 0
+    queued = 0
     expires_at = invitation_expiry(data.ttl_hours)
     for raw_email in data.emails:
         email = normalize_invite_email(raw_email)
         if email is None:
             continue
-
-        code_str = _new_invitation_code()
-        _ = await invitation_code_dao.create(
-            obj_in={
-                "code": code_str,
-                "tenant_id": tenant_id,
-                "max_uses": 1,
-                "created_by": current_user.id,
-                "expires_at": expires_at,
-                "invited_email": email,
-            }
+        await invitation_delivery_dao.issue(
+            NewInvitationDelivery(
+                code=_new_invitation_code(),
+                tenant_id=tenant_id,
+                invited_email=email,
+                expires_at=expires_at,
+                created_by=current_user.id,
+                public_base_url=base_url,
+            )
         )
+        queued += 1
 
-        invite_url = f"{base_url}/transfer#code={code_str}"
-        inviter_name = current_user.display_name or current_user.email or "Admin"
-
-        email_task = BackgroundTask(
-            send_company_invitation_email,
-            to=email,
-            inviter_name=inviter_name,
-            company_name=tenant.name,
-            invite_url=invite_url,
-            tenant_id=tenant_id,
-            invite_code=code_str,
-            expires_at=expires_at,
-        )
-        run_after_commit(partial(background_tasks.tasks.append, email_task))
-        invited_count += 1
-
-    return {"invited": invited_count, "message": "Invitations sent successfully"}
+    return {"invited": queued, "message": "Invitations queued for delivery"}
 
 
 @router.get("/invitation-codes", response_model=None)
