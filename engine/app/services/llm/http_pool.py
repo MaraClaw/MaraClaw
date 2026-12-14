@@ -6,22 +6,9 @@ Callers still construct lightweight ``LLMClient`` wrappers and still call
 
 from __future__ import annotations
 
-from typing import override
-
 import httpx
 
-
-class _NoStoreCookies(httpx.Cookies):
-    """Do not persist Set-Cookie across tenants that share a pooled client."""
-
-    @override
-    def extract_cookies(self, response: object) -> None:
-        return None
-
-    @override
-    def set_cookie_header(self, request: object) -> None:
-        return None
-
+from app.core.loop_local_http import NoStoreJar
 
 _HTTP: dict[float, httpx.AsyncClient] = {}
 
@@ -34,7 +21,7 @@ def acquire_httpx(timeout: float) -> httpx.AsyncClient:
             timeout=timeout,
             follow_redirects=True,
             proxy=None,
-            cookies=_NoStoreCookies(),
+            cookies=NoStoreJar(),
         )
         _HTTP[timeout] = client
     return client
