@@ -33,7 +33,7 @@ from app.records.user import UserRecord
 from app.records.whatsapp_personal import PersonalSource
 from app.records.zalo_personal import ZaloSource
 from app.schemas.telegram import TelegramMessage
-from app.services import chat_goal, gateway_report_relay as relay
+from app.services import chat_goal, chat_goal_worker, gateway_report_relay as relay
 from app.services.channels import personal_burst_gateway, sender_links, submissions, telegram_media
 from app.services.channels.outbound_identity import OutboundPreflight
 from app.services.channels.outbound_plan import ConfiguredOutbound
@@ -324,10 +324,10 @@ async def test_redelivered_update_neither_starts_a_second_goal_nor_acknowledges_
 async def test_failing_handler_never_fails_the_webhook_and_a_redelivery_repairs_it(
     world: World, telegram_chat: TelegramChat, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real = submissions.post_reply
+    real = chat_goal.post_reply
     attempts: list[None] = []
-    handler = AsyncMock(wraps=submissions.run_goal_command)
-    monkeypatch.setattr(submissions, "run_goal_command", handler)
+    handler = AsyncMock(wraps=submissions.run_goal_operation)
+    monkeypatch.setattr(submissions, "run_goal_operation", handler)
 
     async def flaky(session: ChatSessionRecord, agent: AgentRecord, user: UserRecord, text: str, key: str) -> UUID:
         attempts.append(None)
@@ -335,7 +335,7 @@ async def test_failing_handler_never_fails_the_webhook_and_a_redelivery_repairs_
             raise ValueError(f"canary {_COMMAND}")
         return await real(session, agent, user, text, key)
 
-    monkeypatch.setattr(submissions, "post_reply", flaky)
+    monkeypatch.setattr(chat_goal, "post_reply", flaky)
     with captured_app_log() as lines:
         failed = await telegram_chat.say(1, _COMMAND)
     logged = "".join(lines)
@@ -353,8 +353,8 @@ async def test_failing_handler_never_fails_the_webhook_and_a_redelivery_repairs_
 async def test_redelivery_of_a_command_whose_ack_was_posted_never_runs_the_handler_again(
     world: World, telegram_chat: TelegramChat, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    handler = AsyncMock(wraps=submissions.run_goal_command)
-    monkeypatch.setattr(submissions, "run_goal_command", handler)
+    handler = AsyncMock(wraps=submissions.run_goal_operation)
+    monkeypatch.setattr(submissions, "run_goal_operation", handler)
 
     for _ in range(2):
         assert (await telegram_chat.say(1, _COMMAND)).status_code == 200
@@ -448,3 +448,29 @@ def test_a_plain_text_event_carries_a_command() -> None:
 )
 def test_other_events_never_carry_a_command(event: ChannelEvent) -> None:
     assert submissions._goal_command(event) is None
+
+
+async def test_a_command_cut_off_before_its_reply_is_answered_by_recovery_through_its_chat_without_redelivery(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seat = await _slack(world)
+    event = _event(world, "slack", 1, _COMMAND, seat.conversation, group=False)
+    with monkeypatch.context() as lost:
+        lost.setattr(chat_goal, "post_reply", AsyncMock(side_effect=ValueError("lost")))
+        assert await accept_channel_event(event) == AcceptedChannelEvent(replayed=False)
+    assert await _tally(world) == {**_NOTHING, "tasks": 1}
+    # Slack drops this redelivery before it reaches the command, so only the recovery pass can answer it.
+    assert await submissions.is_channel_event_replay(event)
+
+    await chat_goal_worker.run_pass()
+
+    assert await _tally(world) == _ACKNOWLEDGED
+    (session,) = await _select(
+        world, "SELECT id FROM chat_sessions WHERE external_conv_id = %(external)s", external=seat.conversation
+    )
+    (intent,) = await _select(world, "SELECT destination_kind, destination_id FROM gateway_report_deliveries")
+    assert intent == {"destination_kind": "im", "destination_id": session["id"]}
+    await _delivered_once(world)
+    assert world.sent[0][:2] == (seat.provider, seat.destination)
+    await chat_goal_worker.run_pass()
+    assert await _tally(world) == _ACKNOWLEDGED
