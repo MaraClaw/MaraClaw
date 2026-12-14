@@ -1,5 +1,5 @@
 # ─── Backend Dockerfile (Optimized) ─────────────────────
-# Multi-stage: deps → models → production
+# Multi-stage: deps → docling-fetch → docling-models → production
 # Linux docker CLI for pywhales (host binaries are the wrong OS).
 FROM docker:29.10.1-cli AS dockercli
 
@@ -64,17 +64,23 @@ RUN set -eu; set --; \
     rm -f /tmp/requirements.txt
 
 # ─── Model weights ──────────────────────────────────────
-# The docling weights at pinned revisions (scripts/fetch_docling_models.py, also run by CI). Baked in, so the parser never
-# downloads at runtime. HF_ENDPOINT points the download at a mirror. The optional hf_token build secret becomes HF_TOKEN
-# for this one step (higher Hugging Face rate limits); a secret mount never reaches an image layer.
-FROM deps AS models
+# The docling weights at pinned revisions, sealed with their manifest (scripts/fetch_docling_models.py). Baked in, so the
+# parser never downloads at runtime. A plain build fetches them in docling-fetch, which runs the script beside the deps
+# stage's /app/uv.lock. CI fetches them once per run and passes the checked artifact as
+# `--build-context docling-models=DIR`, which replaces the docling-models stage: docling-fetch is then never built, so a
+# dependency change cannot invalidate the weights. HF_ENDPOINT points the download at a mirror. The optional hf_token
+# build secret becomes HF_TOKEN for this one step (higher Hugging Face rate limits); a secret mount never reaches an image
+# layer.
+FROM deps AS docling-fetch
 ARG HF_ENDPOINT
-COPY scripts/fetch_docling_models.py /tmp/fetch_docling_models.py
+COPY scripts/fetch_docling_models.py /app/scripts/fetch_docling_models.py
 RUN --mount=type=secret,id=hf_token,env=HF_TOKEN \
     set -eu; \
     if [ -z "${HF_ENDPOINT:-}" ]; then unset HF_ENDPOINT; fi; \
-    python /tmp/fetch_docling_models.py /opt/docling-models && \
-    rm -f /tmp/fetch_docling_models.py
+    python /app/scripts/fetch_docling_models.py /opt/docling-models
+
+FROM scratch AS docling-models
+COPY --from=docling-fetch /opt/docling-models /
 
 # ─── Production ─────────────────────────────────────────
 FROM python:3.15.3-slim-trixie AS production
@@ -116,14 +122,16 @@ RUN useradd --create-home maraclaw && \
     mkdir -p /data/agents && \
     chown -R maraclaw:maraclaw /data
 
+# The weights come before the installed packages, so a dependency change does not copy them again.
+COPY --from=docling-models --chown=maraclaw:maraclaw / /opt/docling-models
+ENV DOCLING_ARTIFACTS_PATH=/opt/docling-models \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1
+
 # Copy installed packages from deps stage
 COPY --from=deps /usr/local/lib/python3.15/site-packages/ /usr/local/lib/python3.15/site-packages/
 COPY --from=deps /usr/local/bin/ /usr/local/bin/
 COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
-COPY --from=models --chown=maraclaw:maraclaw /opt/docling-models /opt/docling-models
-ENV DOCLING_ARTIFACTS_PATH=/opt/docling-models \
-    HF_HUB_OFFLINE=1 \
-    TRANSFORMERS_OFFLINE=1
 COPY --from=whatsapp /usr/local/bin/node /usr/local/bin/node
 
 # Copy application code
