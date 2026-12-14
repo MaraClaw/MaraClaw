@@ -6,9 +6,9 @@ import uuid
 from dataclasses import replace
 from typing import NotRequired, TypedDict
 
-from app.core.json_types import JsonValue, is_str_dict, object_attr
+from app.core.json_types import JsonValue
 from app.core.logging import logger
-from app.records.channel_config import ChannelConfigRecord
+from app.records.wechat_poll import WeChatPollState
 from app.services.channel_user_service import ChannelUserResolutionError
 from app.services.channels.wechat_media import WeChatMedia, parse_wechat_media, store_wechat_media
 
@@ -29,12 +29,6 @@ class WeChatInboundMessage(TypedDict):
     session_id: str
     context_token: str | None
     item_list: list[WeChatMessageItem]
-
-
-class WeChatDeliveryConfig(TypedDict):
-    token: str
-    base_url: str
-    route_tag: str | None
 
 
 def _nonempty_string(value: object) -> str | None:
@@ -83,34 +77,26 @@ def _parse_wechat_message(raw_message: JsonValue) -> WeChatInboundMessage | None
     }
 
 
-def _parse_wechat_delivery_config(
-    config: ChannelConfigRecord | object, fallback_base_url: str
-) -> WeChatDeliveryConfig | None:
-    extra_raw = object_attr(config, "extra_config") or dict[str, object]()
-    extra = dict(extra_raw) if is_str_dict(extra_raw) else {}
-    token = _nonempty_string(extra.get("bot_token"))
-    if token is None:
-        return None
-    return {
-        "token": token,
-        "base_url": _nonempty_string(extra.get("baseurl")) or fallback_base_url,
-        "route_tag": _nonempty_string(extra.get("route_tag")),
-    }
+async def process_wechat_message(agent_id: uuid.UUID, raw_message: JsonValue, poll: WeChatPollState) -> None:
+    """Accept one message of a page polled under ``poll``'s login.
 
-
-async def process_wechat_message(agent_id: uuid.UUID, raw_message: JsonValue, config: ChannelConfigRecord) -> None:
-    from app.services.channels.submissions import ChannelEvent, accept_channel_event, is_channel_event_replay
-    from app.services.wechat_channel import (
-        WECHAT_ILINK_BASE_URL,
-        _extract_wechat_text,
-        remember_wechat_context,
+    A relink or deletion since that poll began raises ``WeChatLoginChangedError``, which drops the rest of the page:
+    from the context write, or from the acceptance, which refuses an event whose login no longer owns the row even
+    after the message waited on its media.
+    """
+    from app.services.channels.submissions import (
+        ChannelEvent,
+        ChannelLoginChangedError,
+        accept_channel_event,
+        is_channel_event_replay,
     )
+    from app.services.wechat_channel import WeChatLoginChangedError, _extract_wechat_text, remember_wechat_context
 
     message = _parse_wechat_message(raw_message)
     if message is None:
         return
     from_user_id = message["from_user_id"]
-    if from_user_id == (getattr(config, "app_id", None) or "").strip():
+    if from_user_id == (poll.app_id or "").strip():
         return
     user_text = _extract_wechat_text(message["item_list"])
     media = tuple(attachment for item in message["item_list"] if (attachment := item.get("media")) is not None)
@@ -120,29 +106,29 @@ async def process_wechat_message(agent_id: uuid.UUID, raw_message: JsonValue, co
     if context_token is None:
         logger.warning(f"[WeChat] Missing context_token for agent {agent_id}, message skipped")
         return
-    delivery_config = _parse_wechat_delivery_config(config, WECHAT_ILINK_BASE_URL)
-    if delivery_config is None:
+    if not poll.token:
         return
 
     if not message["message_id"]:
         logger.warning(f"[WeChat] Message without an ID for agent {agent_id}, message skipped")
         return
     native = ChannelEvent(
-        config_id=config.id,
+        config_id=poll.config_id,
         agent_id=agent_id,
         provider="wechat",
-        event_key=f"{config.app_id}:{message['session_id']}:{message['message_id']}",
+        event_key=f"{poll.app_id}:{message['session_id']}:{message['message_id']}",
         sender_id=from_user_id,
         conversation_id=f"wechat_{message['session_id']}",
         text=user_text,
         kind="media" if media else "text",
         media_ids=tuple(item.fingerprint_id() for item in media),
+        login_generation=poll.login_generation,
     )
     try:
         if await is_channel_event_replay(native):
             return
         await remember_wechat_context(
-            agent_id=agent_id,
+            poll=poll,
             from_user_id=from_user_id,
             context_token=context_token,
             conv_id=native.conversation_id,
@@ -155,3 +141,5 @@ async def process_wechat_message(agent_id: uuid.UUID, raw_message: JsonValue, co
             await accept_channel_event(native)
     except ChannelUserResolutionError:
         logger.info(f"[WeChat] Sender is not a linked member of agent {agent_id}, message skipped")
+    except ChannelLoginChangedError as changed:
+        raise WeChatLoginChangedError from changed

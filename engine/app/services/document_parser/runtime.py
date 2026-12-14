@@ -41,7 +41,13 @@ from app.services.document_parser.errors import (
     DocumentParseTimeoutError,
     DocumentTooLargeError,
 )
-from app.services.document_parser.service import MAX_INPUT_BYTES, TIMEOUT_SECONDS, parse_options
+from app.services.document_parser.service import (
+    INPUT_FILENAME,
+    MAX_INPUT_BYTES,
+    TIMEOUT_SECONDS,
+    OwnedDocumentInput,
+    parse_options,
+)
 from app.services.document_parser.worker_cleanup import ProcessLike, kill_process
 
 # What one parse slot is budgeted. A warm worker levels off at 1.6-1.7 GiB resident, its high-water mark (VmHWM) is
@@ -56,6 +62,9 @@ def parse_slots(memory_gib: int) -> int:
 
 PARSE_SLOTS: Final = parse_slots(get_settings().DOCUMENT_PARSER_MEMORY_GIB)
 _Worker = Callable[[str, str, str, str, WorkerRequest], None]
+# What a job reads: bytes it writes into a scratch directory of its own, or the directory of a spooled input that holds
+# them already.
+_JobInput = bytes | tempfile.TemporaryDirectory[str]
 # The parse lane (DOCX, PDF text, previews) and the OCR lane never share a slot: an OCR run takes minutes and would hold
 # up every parse queued behind it.
 _Lane = Literal["parse", "ocr"]
@@ -197,8 +206,16 @@ def _finish_run(run: _ParserRun, *, reaped: bool = True) -> None:
         run.permits.release()
 
 
-def _release_cancelled_job(job: Future[str], run: _ParserRun) -> None:
+def _remove_scratch(scratch: tempfile.TemporaryDirectory[str]) -> None:
+    with contextlib.suppress(OSError):
+        scratch.cleanup()
+
+
+def _release_cancelled_job(job: Future[str], run: _ParserRun, scratch: tempfile.TemporaryDirectory[str] | None) -> None:
+    """A work item the executor cancelled never ran, so no worker has seen its input: free the slot and the spool."""
     if job.cancelled():
+        if scratch is not None:
+            _remove_scratch(scratch)
         _finish_run(run)
 
 
@@ -233,6 +250,28 @@ async def convert_document_isolated_async(
 ) -> str:
     return await _run_owned_async(
         data,
+        filename,
+        convert_worker,
+        _request(timeout_seconds, max_output_chars),
+        timeout_seconds=timeout_seconds,
+        warm=True,
+    )
+
+
+async def convert_document_input_async(
+    source: OwnedDocumentInput,
+    filename: str,
+    *,
+    max_output_chars: int | None = None,
+    timeout_seconds: float = TIMEOUT_SECONDS,
+) -> str:
+    """``convert_document_isolated_async`` for an input spooled to disk, which waits for its slot as a file, not as bytes.
+
+    The call owns ``source`` from its first step: the spool is deleted once no worker can read it, whether the call
+    returns, raises or is cancelled, and the caller's ``close`` afterwards does nothing.
+    """
+    return await _run_owned_async(
+        source,
         filename,
         convert_worker,
         _request(timeout_seconds, max_output_chars),
@@ -302,12 +341,32 @@ async def extract_xlsx_sheets_isolated_async(
     return decode_sheets(raw)
 
 
+async def extract_xlsx_sheets_input_async(
+    source: OwnedDocumentInput,
+    filename: str,
+    *,
+    timeout_seconds: float = TIMEOUT_SECONDS,
+) -> list[dict[str, object]]:
+    """``extract_xlsx_sheets_isolated_async`` for a spooled input.
+
+    The call owns ``source`` as ``convert_document_input_async`` does.
+    """
+    raw = await _run_owned_async(
+        source,
+        filename,
+        xlsx_sheets_worker,
+        _request(timeout_seconds, None),
+        timeout_seconds=timeout_seconds,
+    )
+    return decode_sheets(raw)
+
+
 def _request(timeout_seconds: float, max_output_chars: int | None) -> WorkerRequest:
     return WorkerRequest(parse_options(timeout_seconds), timeout_seconds, max_output_chars)
 
 
 async def _run_owned_async(
-    data: bytes,
+    source: bytes | OwnedDocumentInput,
     filename: str,
     worker: _Worker,
     request: WorkerRequest,
@@ -316,35 +375,50 @@ async def _run_owned_async(
     lane: _Lane = "parse",
     warm: bool = False,
 ) -> str:
-    _check_input_size(data)
-    run = _new_run(lane)
+    # A spooled input is the runtime's before the first wait, so the caller keeps nothing while the job queues and a
+    # failure anywhere below deletes it. The exits that delete it never overlap: this one, only while nothing was
+    # submitted or the submit failed; `_release_cancelled_job`, only for work that never ran; `_settle_job` and
+    # `_reap_quarantine`, only once the child is confirmed gone.
+    scratch: tempfile.TemporaryDirectory[str] | None
+    job_input: _JobInput
+    if isinstance(source, bytes):
+        scratch, job_input = None, source
+    else:
+        scratch = job_input = source.take()
     try:
-        await run.permits.acquire_async()
-    except SlotsClosedError as exc:
-        raise DocumentParseError("Document parser is closed") from exc
-    try:
-        with _PARSER_LOCK:
-            _admit_run(run)
-            try:
-                job = run.executor.submit(
-                    partial(
-                        _run_in_slot,
-                        data,
-                        filename,
-                        worker,
-                        request,
-                        timeout_seconds=timeout_seconds,
-                        run=run,
-                        warm=warm,
+        _check_input_size(len(source) if isinstance(source, bytes) else source.size_bytes)
+        run = _new_run(lane)
+        try:
+            await run.permits.acquire_async()
+        except SlotsClosedError as exc:
+            raise DocumentParseError("Document parser is closed") from exc
+        try:
+            with _PARSER_LOCK:
+                _admit_run(run)
+                try:
+                    job = run.executor.submit(
+                        partial(
+                            _run_in_slot,
+                            job_input,
+                            filename,
+                            worker,
+                            request,
+                            timeout_seconds=timeout_seconds,
+                            run=run,
+                            warm=warm,
+                        )
                     )
-                )
-            except BaseException:
-                _RUNNING_JOBS.remove(run)
-                raise
+                except BaseException:
+                    _RUNNING_JOBS.remove(run)
+                    raise
+        except BaseException:
+            run.permits.release()
+            raise
     except BaseException:
-        run.permits.release()
+        if scratch is not None:
+            _remove_scratch(scratch)
         raise
-    job.add_done_callback(partial(_release_cancelled_job, run=run))
+    job.add_done_callback(partial(_release_cancelled_job, run=run, scratch=scratch))
     owner = asyncio.wrap_future(job)
     try:
         return await asyncio.shield(owner)
@@ -373,7 +447,7 @@ def _run_isolated(
     timeout_seconds: float,
     warm: bool = False,
 ) -> str:
-    _check_input_size(data)
+    _check_input_size(len(data))
     run = _new_run("parse")
     try:
         _ = run.permits.acquire()
@@ -388,11 +462,11 @@ def _run_isolated(
     return _run_in_slot(data, filename, worker, request, timeout_seconds=timeout_seconds, run=run, warm=warm)
 
 
-def _check_input_size(data: bytes) -> None:
-    if len(data) > MAX_INPUT_BYTES:
+def _check_input_size(size_bytes: int) -> None:
+    if size_bytes > MAX_INPUT_BYTES:
         raise DocumentTooLargeError(
-            f"Document is too large to read safely ({len(data) / 1024 / 1024:.1f} MB).",
-            size_bytes=len(data),
+            f"Document is too large to read safely ({size_bytes / 1024 / 1024:.1f} MB).",
+            size_bytes=size_bytes,
         )
 
 
@@ -404,7 +478,7 @@ def _parse_timeout(timeout_seconds: float) -> DocumentParseTimeoutError:
 
 
 def _run_in_slot(
-    data: bytes,
+    job_input: _JobInput,
     filename: str,
     worker: _Worker,
     request: WorkerRequest,
@@ -413,13 +487,22 @@ def _run_in_slot(
     run: _ParserRun,
     warm: bool = False,
 ) -> str:
-    """Run one job in the slot the caller holds; the slot returns only once its child is confirmed reaped or parked."""
+    """Run one job in the slot the caller holds; the slot returns only once its child is confirmed reaped or parked.
+
+    An executor queues a work item before it starts the thread that would run it. When that start fails, `submit` raises
+    and the caller takes its slot and input back, but the item stays queued for a later thread: it is refused here, since
+    its run is no longer admitted, without reading, deleting or releasing anything.
+    """
+    with _PARSER_LOCK:
+        admitted = run in _RUNNING_JOBS
+    if not admitted:
+        raise DocumentParseError("Document parse was abandoned")
     reaped = True
     try:
         if warm and (max_jobs := get_settings().DOCUMENT_PARSER_WORKER_MAX_JOBS):
-            return _warm_job(data, filename, request, timeout_seconds=timeout_seconds, run=run, max_jobs=max_jobs)
+            return _warm_job(job_input, filename, request, timeout_seconds=timeout_seconds, run=run, max_jobs=max_jobs)
         return _spawn_job(
-            data,
+            job_input,
             filename,
             worker,
             request,
@@ -434,7 +517,7 @@ def _run_in_slot(
 
 
 def _spawn_job(
-    data: bytes,
+    job_input: _JobInput,
     filename: str,
     worker: _Worker,
     request: WorkerRequest,
@@ -442,15 +525,16 @@ def _spawn_job(
     timeout_seconds: float,
     run: _ParserRun,
 ) -> str:
-    tmp: tempfile.TemporaryDirectory[str] | None = None
+    tmp = None if isinstance(job_input, bytes) else job_input
     spawned: ProcessLike | None = None
     started = False
     child_reaped = True
     try:
         if run.stopped.is_set():
             raise DocumentParseError("Document parse was stopped")
-        tmp = tempfile.TemporaryDirectory(prefix="docling-")
-        src, out, err = _job_files(tmp, data)
+        if tmp is None:
+            tmp = tempfile.TemporaryDirectory(prefix="docling-")
+        src, out, err = _job_files(tmp, job_input)
         ctx = mp.get_context("spawn")
         spawned = cast(
             "ProcessLike",
@@ -484,7 +568,7 @@ def _spawn_job(
 
 
 def _warm_job(
-    data: bytes,
+    job_input: _JobInput,
     filename: str,
     request: WorkerRequest,
     *,
@@ -498,15 +582,16 @@ def _warm_job(
     ``max_jobs`` reached, a job that ran into docling's own time limit) kills its whole process group, and the next job
     gets a new worker. The worker's own ``fit`` flag is a claim, not proof: the parent checks the time itself.
     """
-    tmp: tempfile.TemporaryDirectory[str] | None = None
+    tmp = None if isinstance(job_input, bytes) else job_input
     worker: _WarmWorker | None = None
     keep = False
     child_reaped = True
     try:
         if run.stopped.is_set():
             raise DocumentParseError("Document parse was stopped")
-        tmp = tempfile.TemporaryDirectory(prefix="docling-")
-        src, out, err = _job_files(tmp, data)
+        if tmp is None:
+            tmp = tempfile.TemporaryDirectory(prefix="docling-")
+        src, out, err = _job_files(tmp, job_input)
         job = ParseJob(next(_JOB_SEQUENCE), str(src), filename, str(out), str(err), request)
         deadline = time.monotonic() + timeout_seconds
         worker = _take_parked_worker()
@@ -549,14 +634,15 @@ def _warm_job(
         _settle_job(None if worker is None else worker.process, tmp, run, child_reaped=child_reaped)
 
 
-def _job_files(tmp: tempfile.TemporaryDirectory[str], data: bytes) -> tuple[Path, Path, Path]:
-    """The input, output and error files of one job, in its own directory; the input is written."""
+def _job_files(tmp: tempfile.TemporaryDirectory[str], job_input: _JobInput) -> tuple[Path, Path, Path]:
+    """The input, output and error files of one job, in its own directory; bytes are written as the input there."""
     root = Path(tmp.name)
-    src = root / "input.bin"
-    try:
-        _ = src.write_bytes(data)
-    except OSError as exc:
-        raise DocumentParseError(f"Document read failed: {exc}") from exc
+    src = root / INPUT_FILENAME
+    if isinstance(job_input, bytes):
+        try:
+            _ = src.write_bytes(job_input)
+        except OSError as exc:
+            raise DocumentParseError(f"Document read failed: {exc}") from exc
     return src, root / "output.md", root / "error.json"
 
 
@@ -582,8 +668,7 @@ def _settle_job(
     """Remove the job's files once its process is gone; otherwise quarantine them with the slot, and raise."""
     if tmp is not None:
         if child_reaped:
-            with contextlib.suppress(OSError):
-                tmp.cleanup()
+            _remove_scratch(tmp)
         elif process is not None:
             job = _QuarantinedJob(process, tmp, run.permits)
             with _PARSER_LOCK:

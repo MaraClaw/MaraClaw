@@ -1,6 +1,6 @@
 [project]
 name = "maraclaw"
-version = "1.1.45"
+version = "1.1.50"
 description = "Backend workspace for the MaraClaw enterprise digital employee platform."
 requires-python = ">=3.15.2"
 dependencies = [
@@ -29,7 +29,7 @@ dependencies = [
     "lark-oapi>=1.9.0",
     "dingtalk-stream>=0.24.3",
     "wecom-aibot-sdk-python>=0.1.7",
-    "pycryptodome>=4.7.0",
+    "pycryptodome>=4.8.0",
     "loguru>=0.8.0",
     "discord.py>=2.7.1",
     "pypinyin>=0.55.0",

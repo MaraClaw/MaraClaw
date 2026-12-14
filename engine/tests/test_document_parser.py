@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import io
 import json
 import multiprocessing as mp
@@ -19,6 +20,7 @@ import pytest
 
 from app.config import get_settings
 from app.core.domain.documents import DocumentType
+from app.services import document_parser
 from app.services.document_parser import (
     MAX_INPUT_BYTES,
     OFFICE_EXTENSIONS,
@@ -51,6 +53,7 @@ from app.services.document_parser.runtime import (
     convert_worker,
 )
 from app.services.document_parser.service import TIMEOUT_SECONDS, ocr_document, parse_options
+from scripts import fetch_docling_models, verify_docling
 
 if TYPE_CHECKING:
     from docling.datamodel.document import ConversionResult
@@ -364,6 +367,11 @@ def _weights_without(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing: s
             (weights / entry.name).symlink_to(entry.resolve())
     monkeypatch.setattr(get_settings(), "DOCLING_ARTIFACTS_PATH", str(weights))
     # A download attempt would also surface as an unavailable parse, so the network itself is watched.
+    return _close_network(monkeypatch)
+
+
+def _close_network(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Refuse every name lookup and connection; the list records the attempts."""
     attempts: list[object] = []
 
     def refuse(*args: object, **kwargs: object) -> NoReturn:
@@ -396,6 +404,131 @@ def test_ocr_document_when_the_granite_weights_are_missing_then_fails_closed_wit
     attempts = _weights_without(monkeypatch, tmp_path, "ibm-granite--granite-docling-v2-500m")
     with pytest.raises(DocumentParseUnavailableError):
         ocr_document(_fixture("scanned_text.pdf"), options=parse_options(max_pages=1))
+    assert attempts == []
+
+
+WEIGHTS_MANIFEST = "docling-weights.json"
+# A file of a whole-repository snapshot: no pin covers it, only the sha256 the seal recorded.
+LAYOUT_PREPROCESSOR = "docling-project--docling-layout-heron/preprocessor_config.json"
+
+
+def _weights_view(real: Path, view: Path) -> Path:
+    """Link every weight file of ``real`` into ``view``: no seal, and none of huggingface_hub's ``.cache`` bookkeeping."""
+    for path in real.rglob("*"):
+        relative = path.relative_to(real)
+        if path.is_file() and relative != Path(WEIGHTS_MANIFEST) and ".cache" not in relative.parts:
+            (view / relative).parent.mkdir(parents=True, exist_ok=True)
+            (view / relative).symlink_to(path.resolve())
+    return view
+
+
+@pytest.fixture(scope="module")
+def weights_seal(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """The manifest the fetch seals the configured weights with. Sealing reads every byte, so it runs once per module."""
+    configured = os.environ.get("DOCLING_ARTIFACTS_PATH", "")
+    assert configured, "DOCLING_ARTIFACTS_PATH must point at the docling model weights"
+    view = _weights_view(Path(configured), tmp_path_factory.mktemp("sealed-weights"))
+    fetch_docling_models.seal_artifact(view)
+    return (view / WEIGHTS_MANIFEST).read_text(encoding="utf-8")
+
+
+def _sealed_weights(tmp_path: Path, seal: str) -> Path:
+    weights = _weights_view(Path(get_settings().DOCLING_ARTIFACTS_PATH), tmp_path / "weights")
+    _ = (weights / WEIGHTS_MANIFEST).write_text(seal, encoding="utf-8")
+    return weights
+
+
+def _replace_link(path: Path, data: bytes) -> None:
+    """Swap one linked weight file for a file of its own, so the real weights behind the link stay untouched."""
+    assert path.is_symlink()
+    path.unlink()
+    _ = path.write_bytes(data)
+
+
+def _verify_offline(monkeypatch: pytest.MonkeyPatch, weights: Path) -> tuple[int, list[object]]:
+    """Run the image's verify_docling.py on ``weights`` with the network closed: its exit code and the connections tried."""
+    monkeypatch.setattr(get_settings(), "DOCLING_ARTIFACTS_PATH", str(weights))
+    for switch in verify_docling.OFFLINE_SWITCHES:
+        monkeypatch.setenv(switch, "1")
+    # main() puts the engine root first on sys.path, as it must when the image runs it by path.
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    attempts = _close_network(monkeypatch)
+    return verify_docling.main(), attempts
+
+
+def _record_conversions(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    converted: list[str] = []
+
+    def convert(data: bytes, filename: str, **_: object) -> str:
+        converted.append(filename)
+        return ""
+
+    monkeypatch.setattr(document_parser, "convert_document", convert)
+    return converted
+
+
+@pytest.mark.usefixtures("docling_weights")
+def test_verify_docling_when_the_weights_carry_no_seal_then_refuses_before_converting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given every weight file, as a stored cache or an image copy holds them without the fetch's manifest
+    weights = _weights_view(Path(get_settings().DOCLING_ARTIFACTS_PATH), tmp_path / "weights")
+    converted = _record_conversions(monkeypatch)
+    # When the image's proof runs on them
+    code, attempts = _verify_offline(monkeypatch, weights)
+    # Then it refuses before any conversion, without touching the network
+    assert code == 1
+    assert converted == []
+    assert attempts == []
+
+
+@pytest.mark.usefixtures("docling_weights")
+@pytest.mark.parametrize("damage", ["partial", "corrupt", "truncated", "moved lock"])
+def test_verify_docling_when_the_sealed_weights_no_longer_match_then_refuses_before_converting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, weights_seal: str, damage: str
+) -> None:
+    # Given the sealed weights, then one file gone, one byte changed, one file cut short, or a lock that moved on
+    weights = _sealed_weights(tmp_path, weights_seal)
+    match damage:
+        case "partial":
+            (weights / "RapidOcr" / "PP-OCRv6_rec_small.pth").unlink()
+        case "corrupt":
+            dictionary = weights / "RapidOcr" / "ppocrv6_dict.txt"
+            data = bytearray(dictionary.read_bytes())
+            data[0] ^= 0x01
+            _replace_link(dictionary, bytes(data))
+        case "truncated":
+            config = weights / LAYOUT_PREPROCESSOR
+            _replace_link(config, config.read_bytes()[: config.stat().st_size // 2])
+        case _:
+            locked = importlib.metadata.version("docling")
+            entry = f'name = "docling"\nversion = "{locked}"\n'
+            text = fetch_docling_models.LOCK_FILE.read_text(encoding="utf-8")
+            assert entry in text
+            lock = tmp_path / "uv.lock"
+            _ = lock.write_text(
+                text.replace(entry, f'name = "docling"\nversion = "{locked}.post1"\n', 1), encoding="utf-8"
+            )
+            monkeypatch.setattr(fetch_docling_models, "LOCK_FILE", lock)
+    converted = _record_conversions(monkeypatch)
+    # When the image's proof runs on them
+    code, attempts = _verify_offline(monkeypatch, weights)
+    # Then it refuses before any conversion, without touching the network
+    assert code == 1
+    assert converted == []
+    assert attempts == []
+
+
+@pytest.mark.usefixtures("docling_weights")
+def test_verify_docling_when_the_weights_are_the_sealed_artifact_then_converts_offline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, weights_seal: str
+) -> None:
+    # Given the sealed weights
+    weights = _sealed_weights(tmp_path, weights_seal)
+    # When the image's proof runs on them with the network closed
+    code, attempts = _verify_offline(monkeypatch, weights)
+    # Then its DOCX, PDF and table-and-picture PDF conversions all pass from the baked weights alone
+    assert code == 0
     assert attempts == []
 
 

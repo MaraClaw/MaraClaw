@@ -4,16 +4,19 @@ import json
 import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Literal, override
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from psycopg import AsyncConnection
+from psycopg.rows import DictRow, dict_row
 
 from app.core.json_types import JsonObject, JsonValue, is_json_object, json_loads_value
-from app.services import agent_tools as agent_tools_module, mcp_client
+from app.db.session import get_connection
+from app.services import agent_tools as agent_tools_module, mcp_client, resource_discovery, tool_seeder
 from app.services.mcp_client import (
     MCP_MAX_TOOL_TEXT_CHARS,
     MCP_SESSION_IDLE_TTL_SECONDS,
@@ -26,6 +29,9 @@ from app.services.mcp_client import (
     _StreamableUnsupportedError,
 )
 from loop_clock_fixtures import LoopClock, freeze_loop_clock
+from test_mcp_installation_postgres import installation_db
+
+__all__ = ["installation_db"]
 
 type Handler = Callable[[httpx.Request], Awaitable[httpx.Response]]
 
@@ -1215,3 +1221,362 @@ async def test_smithery_connect_caps_returned_text_like_other_mcp_results(
 
     # Then text within the cap is untouched; longer text keeps its first cap characters plus the marker line.
     assert returned == (text if extra == 0 else f"{text[:MCP_MAX_TOOL_TEXT_CHARS]}\n{MCP_TOOL_TEXT_TRUNCATION_MARKER}")
+
+
+# ── Platform Atlassian Rovo inventory: the MCP fakes over real PostgreSQL ─────
+
+ROVO_CONFIG_TOOL = "atlassian_rovo"
+
+
+def rovo_listing(
+    *names: str, cursor: str | None = None, description: str = "", keys: list[str | None] | None = None
+) -> Handler:
+    """One Rovo ``tools/list`` page of ``names``; ``keys`` records the credential each request carried."""
+
+    async def send(request: httpx.Request) -> httpx.Response:
+        if keys is not None:
+            keys.append(request.headers.get("authorization"))
+        result: dict[str, object] = {
+            "tools": [
+                {
+                    "name": name,
+                    "description": f"{name}{description}",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
+                for name in names
+            ]
+        }
+        if cursor is not None:
+            result["nextCursor"] = cursor
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+
+    return send
+
+
+@dataclass(frozen=True)
+class RovoRow:
+    id: uuid.UUID
+    version: str
+    description: str
+    config: object
+
+
+@dataclass
+class RovoWorld:
+    """The isolated tools schema, read and written from its own autocommit connection, plus the fake Rovo server."""
+
+    db: AsyncConnection[DictRow]
+    agent: uuid.UUID
+    server: FakeMCPServer
+    keys: list[str | None] = field(default_factory=list)
+
+    def lists(self, *pages: tuple[str, ...]) -> None:
+        """Answer the next listing with ``pages``, each but the last pointing at the next one."""
+        for index, names in enumerate(pages):
+            cursor = f"page-{index + 2}" if index + 1 < len(pages) else None
+            self.server.queue("tools/list", rovo_listing(*names, cursor=cursor, keys=self.keys))
+
+    async def set_key(self, key: str | None) -> None:
+        """Save or clear the platform key on its config row, as the admin tool configuration does."""
+        _ = await self.db.execute(
+            "UPDATE tools SET config = %s::json, updated_at = now() WHERE name = %s",
+            (json.dumps({} if key is None else {"api_key": key}), ROVO_CONFIG_TOOL),
+        )
+
+    async def rows(self) -> dict[str, RovoRow]:
+        """Every MCP row by name, with ``xmin`` as its row version: any UPDATE, even a no-op one, changes it."""
+        cursor = await self.db.execute(
+            "SELECT name, id, xmin::text AS version, description, config::text AS config FROM tools WHERE type = 'mcp'"
+        )
+        return {
+            str(row["name"]): RovoRow(
+                row["id"], str(row["version"]), str(row["description"]), json_loads_value(str(row["config"]))
+            )
+            for row in await cursor.fetchall()
+        }
+
+    async def assign(self, name: str, key: str) -> None:
+        """Assign the named row to the agent with its own key, as the agent's Atlassian channel does."""
+        _ = await self.db.execute(
+            "INSERT INTO agent_tools (id, agent_id, tool_id, config, source) "
+            "SELECT %s, %s, id, %s::json, 'user_installed' FROM tools WHERE name = %s",
+            (uuid.uuid4(), self.agent, json.dumps({"api_key": key}), name),
+        )
+
+    async def assignment_config(self, name: str) -> object:
+        cursor = await self.db.execute(
+            "SELECT at.config::text AS config FROM agent_tools at JOIN tools t ON t.id = at.tool_id WHERE t.name = %s",
+            (name,),
+        )
+        row = await cursor.fetchone()
+        assert row is not None
+        return json_loads_value(str(row["config"]))
+
+    async def wait_for_a_lock_waiter(self) -> None:
+        """Return once some session of this database waits for a lock another one holds."""
+        while True:
+            cursor = await self.db.execute(
+                "SELECT count(*) AS waiting FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid "
+                "WHERE a.datname = current_database() AND NOT l.granted"
+            )
+            row = await cursor.fetchone()
+            if row is not None and int(str(row["waiting"])):
+                return
+            await asyncio.sleep(0.01)
+
+    async def open_transactions(self) -> int:
+        cursor = await self.db.execute(
+            "SELECT count(*) AS open FROM pg_stat_activity WHERE datname = current_database() "
+            "AND pid <> pg_backend_pid() AND state IN ('idle in transaction', 'idle in transaction (aborted)')"
+        )
+        row = await cursor.fetchone()
+        assert row is not None
+        return int(str(row["open"]))
+
+
+@dataclass
+class HeldListing:
+    """A one-page listing that answers only once released, noting what the refresh held while it waited."""
+
+    world: RovoWorld
+    names: tuple[str, ...]
+    opened: asyncio.Event = field(default_factory=asyncio.Event)
+    released: asyncio.Event = field(default_factory=asyncio.Event)
+    held: list[tuple[object, int]] = field(default_factory=list)
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.held.append((get_connection(), await self.world.open_transactions()))
+        self.opened.set()
+        await self.released.wait()
+        return await rovo_listing(*self.names, keys=self.world.keys)(request)
+
+
+@pytest.fixture
+async def rovo(
+    installation_db: tuple[uuid.UUID, uuid.UUID, str], server: FakeMCPServer, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[RovoWorld]:
+    agent, _, conninfo = installation_db
+    monkeypatch.delenv("ATLASSIAN_API_KEY", raising=False)
+    await tool_seeder.seed_atlassian_rovo_config()
+    async with await AsyncConnection[DictRow].connect(conninfo, autocommit=True, row_factory=dict_row) as db:
+        # A write that finds the key row locked fails at once instead of waiting for the lock.
+        _ = await db.execute("SET lock_timeout = '1s'")
+        yield RovoWorld(db, agent, server)
+
+
+async def test_an_unchanged_rovo_refresh_writes_nothing_and_a_changed_one_writes_only_the_difference(
+    rovo: RovoWorld,
+) -> None:
+    # Given: a two-page inventory published under the current platform key, one tool assigned to an agent.
+    await rovo.set_key("key-one")
+    rovo.lists(("getJiraIssue", "getPage"), ("lookupCompass", "searchConfluence"))
+    await resource_discovery.refresh_atlassian_rovo_tools()
+    await rovo.assign("atlassian_rovo_lookupCompass", "agent-key")
+    published = await rovo.rows()
+    assert sorted(published) == [
+        "atlassian_rovo_getJiraIssue",
+        "atlassian_rovo_getPage",
+        "atlassian_rovo_lookupCompass",
+        "atlassian_rovo_searchConfluence",
+    ]
+    assert all(row.config == {"api_key": "key-one"} for row in published.values())
+
+    # When: the next refresh lists exactly the same inventory.
+    rovo.lists(("getJiraIssue", "getPage"), ("lookupCompass", "searchConfluence"))
+    await resource_discovery.refresh_atlassian_rovo_tools()
+
+    # Then: every row keeps its id and its row version, so no statement wrote any of them.
+    assert await rovo.rows() == published
+
+    # When: one description changes, one tool is new, and two are gone, one of them assigned to the agent.
+    rovo.server.queue(
+        "tools/list",
+        rovo_listing("getJiraIssue", cursor="page-2", description=" v2", keys=rovo.keys),
+        rovo_listing("searchConfluence", "createJiraIssue", keys=rovo.keys),
+    )
+    await resource_discovery.refresh_atlassian_rovo_tools()
+
+    # Then: only the changed row is rewritten in place, the new one is added, the unassigned dropped one is removed
+    # and the assigned one stays as it was.
+    after = await rovo.rows()
+    assert sorted(after) == [
+        "atlassian_rovo_createJiraIssue",
+        "atlassian_rovo_getJiraIssue",
+        "atlassian_rovo_lookupCompass",
+        "atlassian_rovo_searchConfluence",
+    ]
+    changed, before = after["atlassian_rovo_getJiraIssue"], published["atlassian_rovo_getJiraIssue"]
+    assert (changed.id, changed.description) == (before.id, "getJiraIssue v2")
+    assert changed.version != before.version
+    assert after["atlassian_rovo_searchConfluence"] == published["atlassian_rovo_searchConfluence"]
+    assert after["atlassian_rovo_lookupCompass"] == published["atlassian_rovo_lookupCompass"]
+    assert after["atlassian_rovo_createJiraIssue"].config == {"api_key": "key-one"}
+    assert rovo.keys == ["Bearer key-one"] * 6
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "partial", "empty"])
+async def test_a_failed_or_empty_rovo_listing_leaves_the_previous_inventory(rovo: RovoWorld, failure: str) -> None:
+    # Given: a published inventory.
+    await rovo.set_key("key-one")
+    rovo.lists(("getJiraIssue", "getPage"))
+    await resource_discovery.refresh_atlassian_rovo_tools()
+    published = await rovo.rows()
+
+    # When: the next listing fails, fails on its second page, or comes back empty.
+    if failure == "unavailable":
+        rovo.server.queue("tools/list", reply(httpx.Response(503)))
+    elif failure == "partial":
+        page_error = {"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "page lost"}}
+        rovo.server.queue(
+            "tools/list", rovo_listing("getJiraIssue", cursor="page-2"), reply(httpx.Response(200, json=page_error))
+        )
+    else:
+        rovo.lists(())
+    await resource_discovery.refresh_atlassian_rovo_tools()
+
+    # Then: nothing was published, emptied or rewritten.
+    assert await rovo.rows() == published
+
+
+async def test_refreshes_that_finish_listing_together_publish_the_inventory_once(rovo: RovoWorld) -> None:
+    # Given: two refreshes (two booting replicas) whose listings both answer only once released.
+    await rovo.set_key("key-one")
+    listings = [HeldListing(rovo, ("getJiraIssue", "getPage")) for _ in range(2)]
+    rovo.server.queue("tools/list", *listings)
+    refreshes = [asyncio.create_task(resource_discovery.refresh_atlassian_rovo_tools()) for _ in listings]
+    for listing in listings:
+        await asyncio.wait_for(listing.opened.wait(), 5)
+    # When: both listings answer at once.
+    for listing in listings:
+        listing.released.set()
+    outcomes = await asyncio.wait_for(asyncio.gather(*refreshes, return_exceptions=True), 5)
+    # Then: neither failed, and the inventory exists once.
+    assert outcomes == [None, None]
+    assert sorted(await rovo.rows()) == ["atlassian_rovo_getJiraIssue", "atlassian_rovo_getPage"]
+
+
+async def test_a_refresh_cancelled_inside_its_publish_leaves_no_partial_inventory(
+    rovo: RovoWorld, installation_db: tuple[uuid.UUID, uuid.UUID, str]
+) -> None:
+    # Given: a published inventory, and another session holding one of its rows, so that the next publish stalls on
+    # that row after it has already inserted a new one.
+    await rovo.set_key("key-one")
+    rovo.lists(("getJiraIssue",))
+    await resource_discovery.refresh_atlassian_rovo_tools()
+    published = await rovo.rows()
+    async with await AsyncConnection[DictRow].connect(installation_db[2], row_factory=dict_row) as holder:
+        _ = await holder.execute("SELECT 1 FROM tools WHERE name = 'atlassian_rovo_getJiraIssue' FOR UPDATE")
+        rovo.server.queue("tools/list", rovo_listing("createJiraIssue", "getJiraIssue", description=" v2"))
+        refreshing = asyncio.create_task(resource_discovery.refresh_atlassian_rovo_tools())
+        await asyncio.wait_for(rovo.wait_for_a_lock_waiter(), 5)
+        # When: the refresh is cancelled while its publish waits, as shutdown or its deadline cancels it.
+        _ = refreshing.cancel()
+        await holder.rollback()
+        _ = await asyncio.wait_for(asyncio.gather(refreshing, return_exceptions=True), 5)
+    # Then: the publish rolled back as a whole: the row it had inserted is gone and the held row is unchanged.
+    assert refreshing.cancelled()
+    assert await rovo.rows() == published
+
+
+async def test_a_listed_rovo_name_another_row_holds_is_skipped_and_the_rest_is_published(rovo: RovoWorld) -> None:
+    # Given: a company's own MCP row that already holds the name a listed Rovo tool would get.
+    await rovo.set_key("key-one")
+    _ = await rovo.db.execute(
+        "INSERT INTO tools (id, name, display_name, description, type, category, icon, parameters_schema, "
+        "config, config_schema, mcp_server_name, mcp_tool_name, is_default, source, tenant_id) "
+        "VALUES (%s, 'atlassian_rovo_getPage', 'Company page tool', 'company', 'mcp', 'mcp', '🔌', '{}', "
+        "%s::json, '{}', 'Company', 'getPage', false, 'admin', %s)",
+        (uuid.uuid4(), json.dumps({"api_key": "company-key"}), uuid.uuid4()),
+    )
+    company = (await rovo.rows())["atlassian_rovo_getPage"]
+    # When: the platform listing includes that tool.
+    rovo.lists(("getJiraIssue", "getPage"))
+    await resource_discovery.refresh_atlassian_rovo_tools()
+    # Then: the rest of the inventory is published and the company's row is neither taken over nor rewritten.
+    rows = await rovo.rows()
+    assert sorted(rows) == ["atlassian_rovo_getJiraIssue", "atlassian_rovo_getPage"]
+    assert rows["atlassian_rovo_getPage"] == company
+
+
+async def test_a_refresh_whose_key_is_rotated_mid_listing_never_publishes(rovo: RovoWorld) -> None:
+    # Given: an inventory published under key-one, and a refresh still listing with key-one.
+    await rovo.set_key("key-one")
+    rovo.lists(("getJiraIssue",))
+    await resource_discovery.refresh_atlassian_rovo_tools()
+    published = await rovo.rows()
+    listing = HeldListing(rovo, ("getJiraIssue", "createJiraIssue"))
+    rovo.server.queue("tools/list", listing)
+    refreshing = asyncio.create_task(resource_discovery.refresh_atlassian_rovo_tools())
+    await asyncio.wait_for(listing.opened.wait(), 5)
+
+    # When: the key is rotated while the listing is in flight (the write fails if the refresh holds the key row),
+    # and then the listing answers.
+    await rovo.set_key("key-two")
+    listing.released.set()
+    await asyncio.wait_for(refreshing, 5)
+
+    # Then: the refresh held no connection or open transaction across the listing, and published nothing.
+    assert listing.held == [(None, 0)]
+    assert await rovo.rows() == published
+
+    # And: the next refresh lists with the new key and publishes the inventory under it, keeping the row ids.
+    rovo.lists(("getJiraIssue", "createJiraIssue"))
+    await resource_discovery.refresh_atlassian_rovo_tools()
+    rows = await rovo.rows()
+    assert rovo.keys == ["Bearer key-one", "Bearer key-one", "Bearer key-two"]
+    assert sorted(rows) == ["atlassian_rovo_createJiraIssue", "atlassian_rovo_getJiraIssue"]
+    assert all(row.config == {"api_key": "key-two"} for row in rows.values())
+    assert rows["atlassian_rovo_getJiraIssue"].id == published["atlassian_rovo_getJiraIssue"].id
+
+
+async def test_a_refresh_whose_key_is_removed_mid_listing_never_publishes_and_the_sweep_keeps_assigned_rows(
+    rovo: RovoWorld,
+) -> None:
+    # Given: an inventory published under key-one, one tool assigned to an agent with its own key, and a refresh
+    # still listing with key-one.
+    await rovo.set_key("key-one")
+    rovo.lists(("getJiraIssue", "lookupCompass"))
+    await resource_discovery.refresh_atlassian_rovo_tools()
+    await rovo.assign("atlassian_rovo_lookupCompass", "agent-key")
+    published = await rovo.rows()
+    listing = HeldListing(rovo, ("getJiraIssue", "lookupCompass", "createJiraIssue"))
+    rovo.server.queue("tools/list", listing)
+    refreshing = asyncio.create_task(resource_discovery.refresh_atlassian_rovo_tools())
+    await asyncio.wait_for(listing.opened.wait(), 5)
+
+    # When: the platform key is removed while the listing is in flight, and then the listing answers.
+    await rovo.set_key(None)
+    listing.released.set()
+    await asyncio.wait_for(refreshing, 5)
+
+    # Then: nothing was published.
+    assert listing.held == [(None, 0)]
+    assert await rovo.rows() == published
+
+    # When: the next boot sweeps orphaned MCP rows with no platform key current.
+    await tool_seeder.clean_orphaned_mcp_tools()
+
+    # Then: the unassigned Rovo row is collected, and the assigned one stays as it was, with the agent's own key.
+    assert await rovo.rows() == {"atlassian_rovo_lookupCompass": published["atlassian_rovo_lookupCompass"]}
+    assert await rovo.assignment_config("atlassian_rovo_lookupCompass") == {"api_key": "agent-key"}
+
+
+async def test_the_stored_rovo_key_wins_over_the_env_fallback_and_agent_channels_keep_their_own(
+    rovo: RovoWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: a stored platform key, the env fallback, and a Rovo row an agent's channel assigned with its own key.
+    monkeypatch.setenv("ATLASSIAN_API_KEY", "env-key")
+    await rovo.set_key("db-key")
+    rovo.lists(("getJiraIssue",))
+    await resource_discovery.refresh_atlassian_rovo_tools()
+    await rovo.assign("atlassian_rovo_getJiraIssue", "agent-key")
+
+    # When: the stored key is cleared and the platform refreshes again.
+    await rovo.set_key(None)
+    rovo.lists(("getJiraIssue",))
+    await resource_discovery.refresh_atlassian_rovo_tools()
+
+    # Then: the stored key was used while it was set and the env fallback only after; the agent keeps its own key.
+    assert rovo.keys == ["Bearer db-key", "Bearer env-key"]
+    assert (await rovo.rows())["atlassian_rovo_getJiraIssue"].config == {"api_key": "env-key"}
+    assert await rovo.assignment_config("atlassian_rovo_getJiraIssue") == {"api_key": "agent-key"}

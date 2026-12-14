@@ -1,12 +1,12 @@
 """File management API routes for agent workspaces."""
 
-import asyncio
 import base64
 import csv
 import io
 import mimetypes
 import uuid
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack
 from pathlib import Path
 
 import aiofiles
@@ -60,12 +60,14 @@ from app.services.auth_throttle import throttle_ticket_address, throttle_ticket_
 from app.services.document_parser import (
     MAX_INPUT_BYTES,
     PREVIEW_MAX_CHARS,
-    convert_document_isolated_async,
-    extract_xlsx_sheets_isolated_async,
+    OwnedDocumentInput,
+    convert_document_input_async,
+    extract_xlsx_sheets_input_async,
     format_parse_failure,
     needs_extraction,
+    prepare_document_input,
+    prepare_document_input_from_path,
     preview_kind,
-    read_bytes_limited,
     sheets_preview_text,
 )
 from app.services.document_parser.errors import DocumentParseError, DocumentTooLargeError, ScannedDocumentError
@@ -621,24 +623,17 @@ def _find_companion_text_preview(target: Path) -> Path | None:
     return None
 
 
-async def _extract_document_text(target: Path, filename: str) -> str:
-    """Best-effort rich document text extraction for lightweight previews."""
+def _preview_failure(exc: DocumentParseError | OSError) -> str:
+    detail = format_parse_failure(exc) if isinstance(exc, DocumentParseError) else str(exc)[:200]
+    return f"Preview extraction failed: {detail}"
+
+
+async def _extract_document_text(source: OwnedDocumentInput, filename: str) -> str:
+    """Best-effort rich document text extraction for lightweight previews; the parser takes ``source`` over."""
     try:
-        size = (await asyncio.to_thread(target.stat)).st_size
-    except OSError as exc:
-        return f"Preview extraction failed: {str(exc)[:200]}"
-    if size > MAX_INPUT_BYTES:
-        return f"Preview extraction failed: {format_parse_failure(DocumentTooLargeError('too large', size_bytes=size))}"
-    try:
-        return await convert_document_isolated_async(
-            await asyncio.to_thread(target.read_bytes),
-            filename,
-            max_output_chars=PREVIEW_MAX_CHARS,
-        )
-    except DocumentParseError as exc:
-        return f"Preview extraction failed: {format_parse_failure(exc)}"
-    except OSError as exc:
-        return f"Preview extraction failed: {str(exc)[:200]}"
+        return await convert_document_input_async(source, filename, max_output_chars=PREVIEW_MAX_CHARS)
+    except (DocumentParseError, OSError) as exc:
+        return _preview_failure(exc)
 
 
 async def _oversize_preview_text(storage: StorageBackend, key: str) -> str | None:
@@ -655,8 +650,13 @@ async def _extract_stored_document_text(storage: StorageBackend, key: str, filen
     oversize = await _oversize_preview_text(storage, key)
     if oversize is not None:
         return oversize
-    async with materialized_local_path(key) as target:
-        return await _extract_document_text(target, filename)
+    with ExitStack() as stack:
+        async with materialized_local_path(key) as target:
+            try:
+                source = stack.enter_context(await prepare_document_input_from_path(target))
+            except (DocumentParseError, OSError) as exc:
+                return _preview_failure(exc)
+        return await _extract_document_text(source, filename)
 
 
 async def _binary_preview_parts(storage: StorageBackend, key: str) -> tuple[int, bytes]:
@@ -677,9 +677,9 @@ def _companion_rel_candidates(path: str) -> list[str]:
     ]
 
 
-async def _extract_office_markdown(content: bytes, filename: str) -> str | None:
+async def _extract_office_markdown(source: OwnedDocumentInput, filename: str) -> str | None:
     try:
-        text = await convert_document_isolated_async(content, filename)
+        text = await convert_document_input_async(source, filename)
     except ScannedDocumentError:
         raise
     except DocumentParseError:
@@ -692,15 +692,15 @@ async def _persist_office_sidecar(
     make_key: Callable[[str], str | None],
     office_rel: str,
     filename: str,
-    content: bytes,
+    source: OwnedDocumentInput,
 ) -> str | None:
     """Parse in isolation and store `{stem}.md` under the real storage key.
 
     Names come from ``filename``, not from a materialized copy (S3 uses a
     random temp-file stem). An existing file is never replaced. A scanned PDF raises
-    ``ScannedDocumentError``: it has no text to store yet.
+    ``ScannedDocumentError``: it has no text to store yet. The parser takes ``source`` over.
     """
-    text = await _extract_office_markdown(content, filename)
+    text = await _extract_office_markdown(source, filename)
     if text in (None, ""):
         return None
     for rel in _sidecar_rel_options(office_rel, filename):
@@ -721,14 +721,14 @@ async def _sidecar_or_queue_ocr(
     make_key: Callable[[str], str | None],
     office_rel: str,
     filename: str,
-    content: bytes,
+    source: OwnedDocumentInput,
     *,
     agent_id: uuid.UUID | None,
     tenant_id: uuid.UUID | None,
 ) -> tuple[str | None, FileOcrStatus | None]:
     """The sidecar path of an uploaded document, or ``queued`` when a scanned PDF is left to the OCR job."""
     try:
-        return await _persist_office_sidecar(storage, make_key, office_rel, filename, content), None
+        return await _persist_office_sidecar(storage, make_key, office_rel, filename, source), None
     except ScannedDocumentError:
         original_key = make_key(office_rel)
         if original_key is None:
@@ -742,7 +742,8 @@ async def _sidecar_or_queue_ocr(
                 key for rel in _sidecar_rel_options(office_rel, filename) if (key := make_key(rel)) is not None
             ],
             filename=filename,
-            content=content,
+            content_sha256=source.sha256,
+            size_bytes=source.size_bytes,
         )
         return None, "queued" if queued else None
 
@@ -848,12 +849,14 @@ async def preview_file(
                     "text": oversize,
                     "download_url": download_url,
                 }
-            async with materialized_local_path(key) as target:
-                data = target.read_bytes()
+            with ExitStack() as stack:
+                async with materialized_local_path(key) as target:
+                    snapshot = stack.enter_context(await prepare_document_input_from_path(target))
                 sheets: list[dict[str, object]] | None = None
                 sheets_error = ""
                 try:
-                    sheets = await extract_xlsx_sheets_isolated_async(data, Path(path).name)
+                    with await snapshot.share() as shared:
+                        sheets = await extract_xlsx_sheets_input_async(shared, Path(path).name)
                 except DocumentParseError as exc:
                     sheets_error = f"Preview extraction failed: {format_parse_failure(exc)}"
                 companion_content, companion_rel = await _read_storage_companion(
@@ -866,7 +869,7 @@ async def preview_file(
                 elif sheets is not None and sheets:
                     text = sheets_preview_text(sheets, PREVIEW_MAX_CHARS)
                 else:
-                    text = await _extract_document_text(target, Path(path).name)
+                    text = await _extract_document_text(snapshot, Path(path).name)
                     if text.startswith("Preview extraction failed") and sheets_error:
                         text = sheets_error
             payload: SpreadsheetFilePreview = {
@@ -1342,38 +1345,40 @@ async def upload_file_to_workspace(
     file_key = _agent_storage_key(agent_id, rel)
 
     try:
-        content = await read_bytes_limited(file.read, MAX_INPUT_BYTES)
+        source = await prepare_document_input(file.read, MAX_INPUT_BYTES)
     except DocumentTooLargeError as exc:
         raise HTTPException(status_code=400, detail=format_parse_failure(exc)) from exc
-    async with optional_connection_ctx() as conn:
-        if conn is not None:
-            _ = await _fresh_agent_authority(current_user, agent)
-    await storage.write_bytes(file_key, content, content_type=guess_content_type(filename))
+    with source:
+        async with optional_connection_ctx() as conn:
+            if conn is not None:
+                _ = await _fresh_agent_authority(current_user, agent)
+        with await source.upload_source() as upload:
+            _ = await storage.write_source_if_match(file_key, upload, content_type=guess_content_type(filename))
 
-    extracted_path = None
-    ocr_status = None
-    if needs_extraction(filename):
-        extracted_path, ocr_status = await _sidecar_or_queue_ocr(
-            storage,
-            lambda sidecar_rel: (
-                _agent_storage_key(agent_id, sidecar_rel) if is_member_reachable(agent_id, sidecar_rel) else None
-            ),
-            rel,
-            filename,
-            content,
-            agent_id=agent_id,
-            tenant_id=None,
-        )
+        extracted_path = None
+        ocr_status = None
+        if needs_extraction(filename):
+            extracted_path, ocr_status = await _sidecar_or_queue_ocr(
+                storage,
+                lambda sidecar_rel: (
+                    _agent_storage_key(agent_id, sidecar_rel) if is_member_reachable(agent_id, sidecar_rel) else None
+                ),
+                rel,
+                filename,
+                source,
+                agent_id=agent_id,
+                tenant_id=None,
+            )
 
-    return {
-        "status": "ok",
-        "path": rel,
-        "url": f"/api/agents/{agent_id}/files/download?path={rel}",
-        "filename": filename,
-        "size": len(content),
-        "extracted_text_path": extracted_path,
-        "ocr_status": ocr_status,
-    }
+        return {
+            "status": "ok",
+            "path": rel,
+            "url": f"/api/agents/{agent_id}/files/download?path={rel}",
+            "filename": filename,
+            "size": source.size_bytes,
+            "extracted_text_path": extracted_path,
+            "ocr_status": ocr_status,
+        }
 
 
 # ─── Enterprise Knowledge Base ─────────────────────────────────
@@ -1455,33 +1460,35 @@ async def upload_enterprise_kb_file(
     storage_key = _enterprise_storage_key(str(current_user.tenant_id), rel_path)
 
     try:
-        content = await read_bytes_limited(file.read, MAX_INPUT_BYTES)
+        source = await prepare_document_input(file.read, MAX_INPUT_BYTES)
     except DocumentTooLargeError as exc:
         raise HTTPException(status_code=400, detail=format_parse_failure(exc)) from exc
-    await _recheck_enterprise_admin(current_user, "Only admins can upload to enterprise knowledge base")
-    await storage.write_bytes(storage_key, content, content_type=guess_content_type(filename))
+    with source:
+        await _recheck_enterprise_admin(current_user, "Only admins can upload to enterprise knowledge base")
+        with await source.upload_source() as upload:
+            _ = await storage.write_source_if_match(storage_key, upload, content_type=guess_content_type(filename))
 
-    extracted_path = None
-    ocr_status = None
-    if needs_extraction(filename):
-        extracted_path, ocr_status = await _sidecar_or_queue_ocr(
-            storage,
-            lambda sidecar_rel: _enterprise_storage_key(str(current_user.tenant_id), sidecar_rel),
-            rel_path,
-            filename,
-            content,
-            agent_id=None,
-            tenant_id=current_user.tenant_id,
-        )
-    return {
-        "status": "ok",
-        "path": rel_path,
-        "url": f"/api/enterprise/knowledge-base/download?path={rel_path}",
-        "filename": filename,
-        "size": len(content),
-        "extracted_text_path": extracted_path,
-        "ocr_status": ocr_status,
-    }
+        extracted_path = None
+        ocr_status = None
+        if needs_extraction(filename):
+            extracted_path, ocr_status = await _sidecar_or_queue_ocr(
+                storage,
+                lambda sidecar_rel: _enterprise_storage_key(str(current_user.tenant_id), sidecar_rel),
+                rel_path,
+                filename,
+                source,
+                agent_id=None,
+                tenant_id=current_user.tenant_id,
+            )
+        return {
+            "status": "ok",
+            "path": rel_path,
+            "url": f"/api/enterprise/knowledge-base/download?path={rel_path}",
+            "filename": filename,
+            "size": source.size_bytes,
+            "extracted_text_path": extracted_path,
+            "ocr_status": ocr_status,
+        }
 
 
 @enterprise_kb_router.get("/content", response_model=None)

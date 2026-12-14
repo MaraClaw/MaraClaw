@@ -8,9 +8,8 @@ import discord
 import pytest
 from fastapi import HTTPException
 
-from app.dao.channel_config_dao import channel_config_dao
 from app.services.channels import submissions
-from stream_source_fixtures import connection_config
+from stream_source_fixtures import configured_rows, connection_config
 
 
 @pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
@@ -19,7 +18,7 @@ async def test_actual_sdk_dispatch_bounds_durable_waiters_before_typing_and_rest
 
     manager, agent_id = discord_gateway.DiscordGatewayManager(), uuid4()
     config = connection_config(monkeypatch, agent_id, "discord", credential="token")
-    monkeypatch.setattr(channel_config_dao, "list_configured", AsyncMock(return_value=[config]))
+    _ = configured_rows(monkeypatch, [config])
     connected, started, refused, release = (asyncio.Event() for _ in range(4))
     clients, entered, committed, typing, replies = [], [], [], [], []
     reply_release = asyncio.Event()
@@ -190,7 +189,7 @@ async def test_a_row_switched_from_gateway_to_webhook_loses_its_gateway_client_o
     # Given a gateway client started by a connector pass.
     manager, agent_id = discord_gateway.DiscordGatewayManager(), uuid4()
     config = connection_config(monkeypatch, agent_id, "discord", credential="token")
-    monkeypatch.setattr(channel_config_dao, "list_configured", AsyncMock(return_value=[config]))
+    _ = configured_rows(monkeypatch, [config])
     connected = asyncio.Event()
 
     async def start(client, token, *, reconnect):

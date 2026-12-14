@@ -65,6 +65,10 @@ class FakeStorage:
     async def write_bytes(self, *_args: object, **_kwargs: object) -> None:
         await self._probe.external("storage")
 
+    async def write_source_if_match(self, *_args: object, **_kwargs: object) -> SimpleNamespace:
+        await self._probe.external("storage")
+        return SimpleNamespace(ok=True, conflict=False)
+
     async def write_text(self, *_args: object, **_kwargs: object) -> None:
         await self._probe.external("storage")
 

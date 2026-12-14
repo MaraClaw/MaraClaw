@@ -97,7 +97,54 @@ jobs:
       - name: Test bridge contracts
         run: npm test
 
+  # The one producer of the docling weights: it names the artifact from the locked parser and the pins, and fetches,
+  # checks and stores it only when no run has stored it under that name yet. Every consumer restores that artifact.
+  docling-weights:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      key: ${{ steps.identity.outputs.key }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          working-directory: engine
+          version: "0.13.15"
+          # A warm run installs nothing, so this job must not store the dependency cache the other jobs restore.
+          enable-cache: false
+      - name: Name the docling weights artifact
+        id: identity
+        run: |
+          key="$(uv run --no-project python scripts/fetch_docling_models.py --identity)"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Look up the docling weights artifact
+        id: lookup
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/docling-models
+          key: ${{ steps.identity.outputs.key }}
+          lookup-only: true
+      - name: Sync dependencies
+        if: ${{ steps.lookup.outputs.cache-hit != 'true' }}
+        run: uv sync --locked
+      - name: Download docling model weights
+        if: ${{ steps.lookup.outputs.cache-hit != 'true' }}
+        timeout-minutes: 10
+        run: uv run --no-sync python scripts/fetch_docling_models.py "$RUNNER_TEMP/docling-models"
+      - name: Check the downloaded weights against the lock and the pins
+        if: ${{ steps.lookup.outputs.cache-hit != 'true' }}
+        run: uv run --no-sync python scripts/fetch_docling_models.py --check "$RUNNER_TEMP/docling-models"
+      - name: Store the docling weights artifact
+        if: ${{ steps.lookup.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/docling-models
+          key: ${{ steps.identity.outputs.key }}
+
   image:
+    needs: docling-weights
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -127,8 +174,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Restore the docling weights artifact
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/docling-models
+          key: ${{ needs.docling-weights.outputs.key }}
+          fail-on-cache-miss: true
       - name: Build the engine image
-        run: docker build --tag maraclaw-engine:ci .
+        # The artifact replaces the Dockerfile's docling-models stage, so the build downloads no weights; the image's
+        # scripts/verify_docling.py checks it against the image's lock and pins before converting offline.
+        run: docker build --build-context "docling-models=$RUNNER_TEMP/docling-models" --tag maraclaw-engine:ci .
       - name: Boot the image against PostgreSQL and Redis
         env:
           SMOKE_DATABASE_URL: postgresql://image_smoke:image_smoke@host.docker.internal:5432/image_smoke
@@ -186,6 +241,7 @@ jobs:
         run: uv run --extra dev ty check --force-exclude .
 
   test:
+    needs: docling-weights
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -200,20 +256,15 @@ jobs:
       - name: Sync dependencies
         id: sync
         run: uv sync --locked --extra dev
-      - name: Resolve the locked docling version
-        id: docling
-        run: echo "version=$(uv run --no-sync python -c 'import importlib.metadata; print(importlib.metadata.version("docling"))')" >> "$GITHUB_OUTPUT"
-      - name: Restore docling model weights
-        id: docling-weights
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore the docling weights artifact
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/docling-models
-          key: docling-models-${{ steps.docling.outputs.version }}-${{ hashFiles('engine/scripts/fetch_docling_models.py') }}
-      - name: Download docling model weights
-        if: ${{ steps.docling-weights.outputs.cache-hit != 'true' }}
-        timeout-minutes: 10
-        run: uv run --no-sync python scripts/fetch_docling_models.py "$RUNNER_TEMP/docling-models"
-      - name: Parse documents offline from the downloaded weights
+          key: ${{ needs.docling-weights.outputs.key }}
+          fail-on-cache-miss: true
+      - name: Check the restored weights against the lock and the pins
+        run: uv run --no-sync python scripts/fetch_docling_models.py --check "$RUNNER_TEMP/docling-models"
+      - name: Parse documents offline from the checked weights
         run: |
           {
             echo "DOCLING_ARTIFACTS_PATH=$RUNNER_TEMP/docling-models"
@@ -247,6 +298,7 @@ jobs:
           if-no-files-found: error
 
   lifecycle-postgres:
+    needs: docling-weights
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -295,20 +347,15 @@ jobs:
           enable-cache: true
       - name: Sync dependencies
         run: uv sync --locked --extra dev
-      - name: Resolve the locked docling version
-        id: docling
-        run: echo "version=$(uv run --no-sync python -c 'import importlib.metadata; print(importlib.metadata.version("docling"))')" >> "$GITHUB_OUTPUT"
-      - name: Restore docling model weights
-        id: docling-weights
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore the docling weights artifact
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/docling-models
-          key: docling-models-${{ steps.docling.outputs.version }}-${{ hashFiles('engine/scripts/fetch_docling_models.py') }}
-      - name: Download docling model weights
-        if: ${{ steps.docling-weights.outputs.cache-hit != 'true' }}
-        timeout-minutes: 10
-        run: uv run --no-sync python scripts/fetch_docling_models.py "$RUNNER_TEMP/docling-models"
-      - name: Parse documents offline from the downloaded weights
+          key: ${{ needs.docling-weights.outputs.key }}
+          fail-on-cache-miss: true
+      - name: Check the restored weights against the lock and the pins
+        run: uv run --no-sync python scripts/fetch_docling_models.py --check "$RUNNER_TEMP/docling-models"
+      - name: Parse documents offline from the checked weights
         run: |
           {
             echo "DOCLING_ARTIFACTS_PATH=$RUNNER_TEMP/docling-models"

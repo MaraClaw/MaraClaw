@@ -21,11 +21,17 @@ from app.core.logging import logger, new_trace_id
 from app.dao.agent_dao import agent_dao
 from app.dao.document_ocr_job_dao import document_ocr_job_dao
 from app.db.errors import DbError
-from app.records.document_ocr_job import DocumentOcrJobRecord
+from app.records.document_ocr_job import (
+    OCR_CHECKPOINT_MAX_BYTES,
+    DocumentOcrCheckpoint,
+    DocumentOcrCheckpointIdentity,
+    DocumentOcrJobRecord,
+)
 from app.records.organization_plan import OrganizationOcrPageLimit
 from app.runtime.tasks import capped_backoff, loop_progress
 from app.services.document_parser import (
     MAX_INPUT_BYTES,
+    OCR_MODEL_OPTIONS,
     DocumentParseError,
     DocumentParseTimeoutError,
     DocumentParseUnavailableError,
@@ -141,22 +147,55 @@ async def _page_cap(claim: DocumentOcrJobRecord) -> int:
     return int(plan_for(await tier_for_tenant(tenant_id)).ocr_max_pages)
 
 
-async def _ocr_and_publish(claim: DocumentOcrJobRecord) -> Outcome:
-    storage = get_storage_backend()
-    original = await _read_original(storage, claim)
-    if original is None:
-        return DocumentOcrState.SUPERSEDED
-    max_pages = await _page_cap(claim)
+async def _checkpoint(claim: DocumentOcrJobRecord, checkpoint: DocumentOcrCheckpoint) -> None:
+    """Keep the inference output so a failed publish resumes from it; one past the bound is published without."""
+    if len(checkpoint.markdown.encode("utf-8")) > OCR_CHECKPOINT_MAX_BYTES:
+        return
     try:
-        markdown = await ocr_document_isolated_async(original, claim.filename, max_pages=max_pages)
+        stored = await document_ocr_job_dao.save_checkpoint(claim, checkpoint)
+    except (DbError, PsycopgError, OSError) as exc:
+        logger.warning("[DocumentOcr] Checkpoint not stored job_id={}: {}", claim.id, type(exc).__name__)
+        return
+    if not stored:
+        raise _LeaseLostError
+
+
+async def _infer(claim: DocumentOcrJobRecord, original: bytes, identity: DocumentOcrCheckpointIdentity) -> str | None:
+    """Granite's markdown of the original, kept as the job's checkpoint; None when the scan holds no text."""
+    try:
+        markdown = await ocr_document_isolated_async(original, claim.filename, max_pages=identity.max_pages)
     except UnsupportedDocumentError:
-        return DocumentOcrState.EMPTY
-    del original
+        return None
     if not markdown.strip():
-        return DocumentOcrState.EMPTY
-    # Minutes may have passed: a sidecar of replaced bytes would occupy the name the new original's job needs.
-    if await _read_original(storage, claim) is None:
-        return DocumentOcrState.SUPERSEDED
+        return None
+    await _checkpoint(claim, DocumentOcrCheckpoint(identity, markdown))
+    return markdown
+
+
+async def _put_sidecar(storage: StorageBackend, claim: DocumentOcrJobRecord, key: str, payload: bytes) -> bool:
+    """Whether ``key`` holds the payload after this: written now, or left by an earlier run of this same job.
+
+    A taken name that holds exactly the payload is the job's own earlier write, whose settlement was lost, so it counts.
+    Any other content is somebody's file and is never overwritten.
+    """
+    for _ in range(2):  # A name that frees up between the refusal and the read is asked for once more.
+        if (await storage.create_bytes_if_absent(key, payload, content_type=SIDECAR_CONTENT_TYPE)).ok:
+            logger.info("[DocumentOcr] Sidecar written job_id={} bytes={}", claim.id, len(payload))
+            return True
+        try:
+            found = await storage.read_bytes_bounded(key, len(payload)) == payload
+        except StorageReadLimitExceededError:
+            return False
+        except FileNotFoundError:
+            continue
+        if found:
+            logger.info("[DocumentOcr] Sidecar already written by an earlier attempt job_id={}", claim.id)
+        return found
+    return False
+
+
+async def _publish(storage: StorageBackend, claim: DocumentOcrJobRecord, markdown: str) -> None:
+    """Write the sidecar inside the guest write gate, with the lease renewed for it."""
     payload = markdown.encode("utf-8")
     async with _write_section(claim):
         settings = get_settings()
@@ -165,10 +204,34 @@ async def _ocr_and_publish(claim: DocumentOcrJobRecord) -> Outcome:
         ):
             raise _LeaseLostError
         for key in claim.sidecar_keys:
-            if (await storage.create_bytes_if_absent(key, payload, content_type=SIDECAR_CONTENT_TYPE)).ok:
-                logger.info("[DocumentOcr] Sidecar written job_id={} chars={}", claim.id, len(markdown))
-                return DocumentOcrState.DONE
+            if await _put_sidecar(storage, claim, key, payload):
+                return
     logger.info("[DocumentOcr] Every sidecar name is taken; nothing written job_id={}", claim.id)
+
+
+async def _ocr_and_publish(claim: DocumentOcrJobRecord) -> Outcome:
+    storage = get_storage_backend()
+    original = await _read_original(storage, claim)
+    if original is None:
+        return DocumentOcrState.SUPERSEDED
+    identity = DocumentOcrCheckpointIdentity.for_claim(
+        claim, max_pages=await _page_cap(claim), model_options=OCR_MODEL_OPTIONS
+    )
+    checkpoint = await document_ocr_job_dao.load_checkpoint(claim)
+    if checkpoint is not None and checkpoint.identity == identity:
+        del original
+        logger.info("[DocumentOcr] Publishing from the checkpoint job_id={}", claim.id)
+        markdown = checkpoint.markdown
+    else:
+        inferred = await _infer(claim, original, identity)
+        del original
+        if inferred is None:
+            return DocumentOcrState.EMPTY
+        markdown = inferred
+        # Minutes may have passed: a sidecar of replaced bytes would occupy the name the new original's job needs.
+        if await _read_original(storage, claim) is None:
+            return DocumentOcrState.SUPERSEDED
+    await _publish(storage, claim, markdown)
     return DocumentOcrState.DONE
 
 

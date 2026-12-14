@@ -494,11 +494,6 @@ class AgentDAO(BaseDAO[AgentRecord]):
         memo_drop("agent", agent_id)
         return row is not None
 
-    async def list_all_ids(self) -> Sequence[UUID]:
-        async with self.session() as db:
-            rows = await db.fetchall("SELECT id FROM agents")
-            return uuid_list_from_rows(rows)
-
     async def list_ids_page(self, *, after_id: UUID | None, limit: int) -> list[UUID]:
         """Page all agents by primary key with an index bound even in a generic plan."""
         async with self.session() as db:

@@ -2,8 +2,11 @@ import asyncio
 import importlib
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from dataclasses import dataclass
 from functools import partial
+from types import SimpleNamespace
 from typing import Final, Literal, override
+from unittest.mock import AsyncMock
 
 import anyio
 import httpx
@@ -13,15 +16,26 @@ from fastapi import FastAPI
 from app.api import background_tasks
 from app.config import get_settings
 from app.core.thread_slots import SlotsClosedError
-from app.runtime import lifecycle, loop_lag, tasks as owned_tasks
+from app.db import session as db_session
+from app.process_roles import parse_process_roles
+from app.runtime import (
+    bootstrap as bootstrap_module,
+    lifecycle,
+    loop_lag,
+    readiness,
+    shutdown_budget,
+    tasks as owned_tasks,
+)
 from app.runtime.tasks import OwnedTasks, RestartPolicy
 from app.services import mcp_client
 from app.services.document_parser import runtime as document_parser
 from app.services.mcp_client import MCPSessionPool
 from app.services.storage_runtime import facade
 from app.services.storage_runtime.quota_s3 import ManagedS3StorageBackend
+from loop_clock_fixtures import freeze_loop_clock
 from producer_admission_fixtures import producer_admission
-from test_mcp_recovery import TOOL_RESULT, FakeMCPServer, call
+from test_mcp_recovery import TOOL_RESULT, FakeMCPServer, call, reply, rovo_listing
+from test_runtime_bootstrap_retirement import seed_calls
 from worker_progress_fixtures import (
     CONNECTOR_BUDGETED_LOOPS,
     PROCESS_BUDGETED_LOOPS,
@@ -32,7 +46,7 @@ from worker_progress_fixtures import (
     Pacing,
 )
 
-__all__ = ["producer_admission"]
+__all__ = ["producer_admission", "seed_calls"]
 
 
 @pytest.fixture(autouse=True)
@@ -793,15 +807,13 @@ async def test_producer_gates_close_before_the_first_awaited_cleanup(monkeypatch
 @pytest.mark.asyncio
 async def test_a_reconcile_pass_in_flight_at_drain_starts_no_client(monkeypatch: pytest.MonkeyPatch) -> None:
     # Given a connector pass parked while acquiring the source of a configured WeCom stream.
-    from unittest.mock import AsyncMock
-
     from app.services import wecom_stream
     from app.services.channels import stream_source
-    from stream_source_fixtures import connection_config
+    from stream_source_fixtures import configured_rows, connection_config
 
     manager, agent_id = wecom_stream.WeComStreamManager(), uuid.uuid4()
     config = connection_config(monkeypatch, agent_id, "wecom")
-    monkeypatch.setattr(wecom_stream.channel_config_dao, "list_configured", AsyncMock(return_value=[config]))
+    _ = configured_rows(monkeypatch, [config])
     acquiring, release = asyncio.Event(), asyncio.Event()
 
     async def acquire(*args: object) -> stream_source.StreamSource:
@@ -1672,3 +1684,202 @@ async def test_runtime_runs_the_event_loop_lag_sampler_from_settings_and_cancels
     # And shutdown cancels it with the other owned loops, before the database closes.
     assert sampler_task.cancelled()
     assert events.index("sampler") < events.index("database")
+
+
+@dataclass
+class RovoBoot:
+    """A runtime with recorded seeds, a platform Rovo key, a fake Rovo server and the real `/api/ready` route."""
+
+    runtime: lifecycle.Runtime
+    server: FakeMCPServer
+    client: httpx.AsyncClient
+    events: list[str]
+    checkouts: list[str]
+
+    def refresh_tasks(self) -> list[asyncio.Task[object]]:
+        return [task for task in self.runtime.tasks.tasks if task.get_name() == "atlassian_rovo_refresh"]
+
+    async def ready_status(self) -> int:
+        return (await self.client.get("/api/ready")).status_code
+
+
+@pytest.fixture
+async def rovo_boot(monkeypatch: pytest.MonkeyPatch, seed_calls: list[str]) -> AsyncIterator[RovoBoot]:
+    from app.services import audit_logger
+
+    events: list[str] = []
+    checkouts: list[str] = []
+    fake_resources(monkeypatch, events)
+
+    async def noop(*_args: object) -> None:
+        return None
+
+    async def reachable() -> bool:
+        return True
+
+    async def idle(*_args: object) -> None:
+        await asyncio.Event().wait()
+
+    def no_database() -> object:
+        checkouts.append("pool")
+        raise RuntimeError("this runtime has no database")
+
+    monkeypatch.setattr(lifecycle, "configure_logging", lambda **_kwargs: None)
+    monkeypatch.setattr(lifecycle, "intercept_standard_logging", lambda: None)
+    monkeypatch.setattr(lifecycle, "log_bwrap_startup_status", lambda: None)
+    monkeypatch.setattr(lifecycle, "init_pool", noop)
+    monkeypatch.setattr(lifecycle, "get_redis", noop)
+    monkeypatch.setattr(lifecycle, "sync_default_skills", noop)
+    monkeypatch.setattr(lifecycle, "sample_event_loop_lag", idle)
+    monkeypatch.setattr(lifecycle.realtime_router, "start", noop)
+    monkeypatch.setattr(audit_logger, "write_audit_log", noop)
+    monkeypatch.setattr(readiness, "ping_pool", reachable)
+    monkeypatch.setattr(readiness, "ping_redis", reachable)
+    monkeypatch.setattr(readiness, "realtime_router", SimpleNamespace(ready=True))
+    monkeypatch.setattr(db_session, "get_pool", no_database)
+    monkeypatch.setattr("app.services.tool_seeder.get_atlassian_api_key", AsyncMock(return_value="platform-key"))
+    server = FakeMCPServer()
+    monkeypatch.setattr(mcp_client, "public_http_client", server.factory)
+    runtime = lifecycle.Runtime()
+    monkeypatch.setattr(runtime.incidents, "start", lambda: None)
+    monkeypatch.setattr(runtime.incidents, "stop", noop)
+    app = FastAPI()
+    app.include_router(readiness.router)
+    app.state.readiness = runtime.readiness
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://engine.test") as client:
+        try:
+            yield RovoBoot(runtime, server, client, events, checkouts)
+        finally:
+            if not runtime.readiness.draining:
+                await runtime.stop()
+
+
+@pytest.mark.parametrize("listing", ["delayed", "failing"])
+async def test_a_delayed_or_failing_first_rovo_refresh_does_not_delay_readiness(
+    rovo_boot: RovoBoot, listing: str
+) -> None:
+    # Given: a Rovo server whose first listing never answers, or fails.
+    opened = asyncio.Event()
+
+    async def answer(_request: httpx.Request) -> httpx.Response:
+        opened.set()
+        if listing == "failing":
+            return httpx.Response(503)
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    rovo_boot.server.queue("tools/list", answer)
+    # When: a process that seeds and serves the API starts, and the refresh opens its listing.
+    starting = asyncio.create_task(rovo_boot.runtime.start(parse_process_roles("bootstrap,api")))
+    await asyncio.wait_for(opened.wait(), 5)
+    # Then: startup finishes and /api/ready answers 200 while the listing is still delayed, or after it failed.
+    await asyncio.wait_for(starting, 5)
+    assert await rovo_boot.ready_status() == 200
+    refresh = rovo_boot.refresh_tasks()
+    if listing == "delayed":
+        assert len(refresh) == 1
+        assert not refresh[0].done()
+    await rovo_boot.runtime.stop()
+    assert all(task.cancelled() for task in refresh)
+    assert rovo_boot.checkouts == []
+
+
+@pytest.mark.parametrize(
+    "seed", ["platform_admin_seeder.ensure_platform_admin", "transfer_policy.seed_transfer_policy"]
+)
+async def test_genesis_and_the_transfer_policy_seed_still_hold_readiness(
+    rovo_boot: RovoBoot, monkeypatch: pytest.MonkeyPatch, seed: str
+) -> None:
+    # Given: a required seed that has not finished yet.
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def pending() -> None:
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(f"app.services.{seed}", pending)
+    rovo_boot.server.queue("tools/list", reply(httpx.Response(503)))
+    # When
+    starting = asyncio.create_task(rovo_boot.runtime.start(parse_process_roles("bootstrap,api")))
+    await asyncio.wait_for(entered.wait(), 5)
+    # Then: /api/ready stays 503 until the seed finishes, and turns 200 after it.
+    assert await rovo_boot.ready_status() == 503
+    release.set()
+    await asyncio.wait_for(starting, 5)
+    assert await rovo_boot.ready_status() == 200
+
+
+@pytest.mark.parametrize(("role", "refreshes"), [("bootstrap", True), ("api", False)])
+async def test_the_seeding_role_owns_the_rovo_refresh_and_stop_cancels_it_mid_listing_without_publishing(
+    rovo_boot: RovoBoot, monkeypatch: pytest.MonkeyPatch, role: str, refreshes: bool
+) -> None:
+    # Given: a Rovo listing whose second page never answers, and shutdown joins that name what they abandon.
+    second_page = asyncio.Event()
+    abandoned: list[str] = []
+
+    def record_abandoned(label: str, _tasks: object) -> None:
+        abandoned.append(label)
+
+    monkeypatch.setattr(shutdown_budget, "abandoned", record_abandoned)
+    monkeypatch.setattr(lifecycle, "abandoned", record_abandoned)
+
+    async def stalls(_request: httpx.Request) -> httpx.Response:
+        second_page.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            rovo_boot.events.append("listing cancelled")
+        raise AssertionError("unreachable")
+
+    rovo_boot.server.queue("tools/list", rovo_listing("getJiraIssue", cursor="page-2"), stalls)
+    # When: the process starts, the refresh reaches the second page, and the process stops.
+    await asyncio.wait_for(rovo_boot.runtime.start(parse_process_roles(role)), 5)
+    if refreshes:
+        await asyncio.wait_for(second_page.wait(), 5)
+    refresh = rovo_boot.refresh_tasks()
+    await rovo_boot.runtime.stop()
+    # Then: only the seeding role owned the refresh; stop cancelled and joined it within its step and before the
+    # database closed, and the partial listing never reached the database.
+    assert len(refresh) == int(refreshes)
+    assert all(task.cancelled() for task in refresh)
+    assert ("listing cancelled" in rovo_boot.events) == refreshes
+    if refreshes:
+        assert rovo_boot.events.index("listing cancelled") < rovo_boot.events.index("database")
+    assert abandoned == []
+    assert rovo_boot.checkouts == []
+
+
+async def test_a_hung_rovo_refresh_gives_up_at_its_deadline_without_publishing(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given: a refresh whose listing never answers.
+    server = FakeMCPServer()
+    monkeypatch.setattr(mcp_client, "public_http_client", server.factory)
+    monkeypatch.setattr("app.services.tool_seeder.get_atlassian_api_key", AsyncMock(return_value="platform-key"))
+    checkouts: list[str] = []
+    warnings: list[str] = []
+
+    def no_database() -> object:
+        checkouts.append("pool")
+        raise RuntimeError("this test has no database")
+
+    monkeypatch.setattr(db_session, "get_pool", no_database)
+    monkeypatch.setattr(bootstrap_module.logger, "warning", lambda message, *args: warnings.append(str(message)))
+    opened = asyncio.Event()
+
+    async def never_answers(_request: httpx.Request) -> httpx.Response:
+        opened.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    server.queue("tools/list", never_answers)
+    refreshing = asyncio.create_task(bootstrap_module.refresh_atlassian_rovo())
+    await asyncio.wait_for(opened.wait(), 5)
+    clock = freeze_loop_clock(monkeypatch)
+    # When: its deadline passes.
+    await clock.advance(bootstrap_module.ATLASSIAN_ROVO_REFRESH_SECONDS)
+    # Then: the refresh ended by itself with one warning, nothing published, and nothing left for shutdown to cancel.
+    assert refreshing.done()
+    assert not refreshing.cancelled()
+    assert refreshing.exception() is None
+    assert len(warnings) == 1
+    assert checkouts == []

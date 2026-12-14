@@ -1,5 +1,6 @@
 """Inbound office-document parsing through local docling."""
 
+from app.services.document_parser.docling_adapter import OCR_MODEL_OPTIONS
 from app.services.document_parser.errors import (
     DocumentParseError,
     DocumentParseTimeoutError,
@@ -14,8 +15,10 @@ from app.services.document_parser.errors import (
 )
 from app.services.document_parser.runtime import (
     TIMEOUT_SECONDS,
+    convert_document_input_async,
     convert_document_isolated,
     convert_document_isolated_async,
+    extract_xlsx_sheets_input_async,
     extract_xlsx_sheets_isolated,
     extract_xlsx_sheets_isolated_async,
     ocr_document_isolated_async,
@@ -28,6 +31,7 @@ from app.services.document_parser.service import (
     OFFICE_EXTENSIONS,
     PREVIEW_MAX_CHARS,
     TEXT_EXTENSIONS,
+    OwnedDocumentInput,
     convert_document,
     convert_document_path,
     decode_text_bytes,
@@ -38,18 +42,22 @@ from app.services.document_parser.service import (
     is_plain_text_document,
     needs_extraction,
     normalize_markdown,
+    prepare_document_input,
+    prepare_document_input_from_path,
     preview_kind,
     read_bytes_limited,
     save_extracted_markdown,
     sheets_preview_text,
     unsupported_read_document_message,
 )
+from app.services.document_parser.sniff import has_pdf_magic
 
 __all__ = [
     "IMAGE_EXTENSIONS",
     "IMAGE_UPLOAD_MAX_BYTES",
     "MAX_INPUT_BYTES",
     "MAX_OUTPUT_CHARS",
+    "OCR_MODEL_OPTIONS",
     "OFFICE_EXTENSIONS",
     "PREVIEW_MAX_CHARS",
     "TEXT_EXTENSIONS",
@@ -61,10 +69,12 @@ __all__ = [
     "EncryptedDocumentError",
     "MalformedDocumentError",
     "MissingDocumentPartError",
+    "OwnedDocumentInput",
     "ResourceLimitedDocumentError",
     "ScannedDocumentError",
     "UnsupportedDocumentError",
     "convert_document",
+    "convert_document_input_async",
     "convert_document_isolated",
     "convert_document_isolated_async",
     "convert_document_path",
@@ -72,13 +82,17 @@ __all__ = [
     "document_type",
     "extract_document_text",
     "extract_xlsx_sheets",
+    "extract_xlsx_sheets_input_async",
     "extract_xlsx_sheets_isolated",
     "extract_xlsx_sheets_isolated_async",
     "format_parse_failure",
+    "has_pdf_magic",
     "is_plain_text_document",
     "needs_extraction",
     "normalize_markdown",
     "ocr_document_isolated_async",
+    "prepare_document_input",
+    "prepare_document_input_from_path",
     "preview_kind",
     "read_bytes_limited",
     "save_extracted_markdown",

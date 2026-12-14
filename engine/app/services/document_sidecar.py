@@ -1,6 +1,5 @@
 """Sidecar names for extracted document text, and the OCR job a scanned PDF queues for its sidecar."""
 
-import hashlib
 from collections.abc import Sequence
 from pathlib import Path
 from uuid import UUID
@@ -38,12 +37,14 @@ async def queue_ocr_for_scanned(
     storage_key: str,
     sidecar_keys: Sequence[str],
     filename: str,
-    content: bytes,
+    content_sha256: str,
+    size_bytes: int,
 ) -> bool:
     """Queue the OCR of a stored scanned PDF; True when a job is queued or already active for these bytes.
 
-    ``content`` is the stored original, so the job's digest and size describe what the worker will read back. A queue
-    failure is logged and returns False: the original is already stored, so no caller fails its request over it.
+    ``content_sha256`` and ``size_bytes`` are those of the stored original, so the job describes what the worker will
+    read back. A queue failure is logged and returns False: the original is already stored, so no caller fails its
+    request over it.
     """
     try:
         _ = await enqueue_document_ocr(
@@ -53,10 +54,10 @@ async def queue_ocr_for_scanned(
             storage_key=storage_key,
             sidecar_keys=sidecar_keys,
             filename=filename,
-            content_sha256=hashlib.sha256(content).hexdigest(),
-            size_bytes=len(content),
+            content_sha256=content_sha256,
+            size_bytes=size_bytes,
         )
     except Exception:
-        logger.exception("[DocumentOcr] Could not queue scope={} size_bytes={}", scope, len(content))
+        logger.exception("[DocumentOcr] Could not queue scope={} size_bytes={}", scope, size_bytes)
         return False
     return True

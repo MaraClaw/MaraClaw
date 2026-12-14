@@ -63,6 +63,13 @@ _OCR_PRESET: Final = "granite_docling_v2_500m"
 _OCR_DTYPE: Final = "float32"
 # A page that reaches this has no closing </doclang>, so docling parses it to nothing: `_finish_ocr` reports it.
 _OCR_MAX_NEW_TOKENS: Final = 2048
+_OCR_PICTURE_CLASSES: Final = False
+# Everything that decides what the OCR reads from the same pages. The worker keeps it in a job's checkpoint, so a model or
+# option change makes a stored output stale and the pages are read again. The weights revision is not in it: a new one
+# ships with an image rebuild, and a checkpoint only lives until its job settles.
+OCR_MODEL_OPTIONS: Final = (
+    f"{_OCR_PRESET};dtype={_OCR_DTYPE};max_new_tokens={_OCR_MAX_NEW_TOKENS};picture_classes={_OCR_PICTURE_CLASSES}"
+)
 _CHAIN_DEPTH: Final = 16
 
 
@@ -331,7 +338,7 @@ def _ocr(data: bytes, options: ParseOptions) -> str:
 
 def _ocr_markdown(document: DoclingDocument) -> str:
     # A picture's classification is the model's guess at its kind ("Other" for a shape), not text read from the page.
-    return document.export_to_markdown(image_placeholder="", include_picture_classification=False)
+    return document.export_to_markdown(image_placeholder="", include_picture_classification=_OCR_PICTURE_CLASSES)
 
 
 def _finish_ocr(result: ConversionResult, total_pages: int, options: ParseOptions) -> str:

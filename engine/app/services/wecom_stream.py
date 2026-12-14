@@ -33,7 +33,6 @@ from app.services.channels.stream_source import (
     acquire_stream_source,
     authorize_stream_source,
     connection_credentials,
-    desired_stream_source,
 )
 from app.services.im_sdk_types import is_object_dict
 
@@ -457,15 +456,10 @@ class WeComStreamManager:
 
     async def reconcile_clients(self) -> None:
         """One connector pass, then re-assert each row's persisted ``is_connected``, correcting a stale True."""
-        for config in await self._reconciler.reconcile(self):
-            source = desired_stream_source(config)
-            connected = (
-                source is not None
-                and self.live_source(config.agent_id) == source
-                and self._connected.get(config.agent_id, False)
-            )
-            if config.is_connected != connected:
-                await _persist_connected(config.id, connected)
+        for row in await self._reconciler.reconcile(self):
+            connected = row.current and self._connected.get(row.agent_id, False)
+            if row.is_connected != connected:
+                await _persist_connected(row.config_id, connected)
 
     async def stop_all(self) -> None:
         self.close()

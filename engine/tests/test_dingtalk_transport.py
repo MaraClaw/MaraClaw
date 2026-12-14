@@ -1,7 +1,6 @@
 import asyncio
 import json
 import threading
-from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import dingtalk_stream
@@ -11,12 +10,11 @@ from websockets.asyncio.server import serve
 
 from app.api import dingtalk
 from app.core.domain.channels import ChannelType
-from app.dao.channel_config_dao import channel_config_dao
 from app.services import dingtalk_stream as dingtalk_manager
 from app.services.channels import dingtalk_stream_transport, stream_reconcile
 from app.services.channels.stream_source import stream_source
 from app.services.dingtalk_stream import DingTalkStreamManager
-from stream_source_fixtures import connection_config
+from stream_source_fixtures import configured_rows, connection_config
 
 
 @pytest.mark.parametrize("phase", ["open", "receive", "callback"])
@@ -383,17 +381,17 @@ async def test_restart_joins_old_worker_before_replacing_its_stop_event(monkeypa
 
 
 async def test_reconcile_never_opens_a_stream_for_a_webhook_mode_row(monkeypatch):
-    # Given a configured DingTalk row in webhook mode.
-    manager, agent_id = DingTalkStreamManager(), uuid4()
-    config = connection_config(monkeypatch, agent_id, "dingtalk")
-    config.extra_config = {"connection_mode": "webhook"}
-    monkeypatch.setattr(channel_config_dao, "list_configured", AsyncMock(return_value=[config]))
-    workers = []
-    monkeypatch.setattr(manager, "_run_client_thread", lambda *args: workers.append(args))
-    # When a pass runs, Then it neither raises nor starts a thread.
+    # Given a configured DingTalk row in webhook mode beside one in stream mode.
+    manager, webhook_agent, stream_agent = DingTalkStreamManager(), uuid4(), uuid4()
+    webhook = connection_config(monkeypatch, webhook_agent, "dingtalk")
+    webhook.extra_config = {"connection_mode": "webhook"}
+    streaming = connection_config(monkeypatch, stream_agent, "dingtalk")
+    configured = configured_rows(monkeypatch, [webhook, streaming])
+    monkeypatch.setattr(manager, "_run_client_thread", lambda *args: None)
+    # When a pass runs, Then it neither raises, opens nor starts the webhook row, and serves the stream row.
     await manager.reconcile_clients()
-    assert manager.tracked_agents() == set()
-    assert workers == []
+    assert manager.tracked_agents() == {stream_agent}
+    assert configured.loads == [[streaming.id]]
 
 
 async def test_a_thread_that_outlives_its_stop_is_stopped_again_and_never_joined_by_a_second_connection(monkeypatch):
@@ -401,7 +399,7 @@ async def test_a_thread_that_outlives_its_stop_is_stopped_again_and_never_joined
     now = 0.0
     manager, agent_id = DingTalkStreamManager(), uuid4()
     config = connection_config(monkeypatch, agent_id, "dingtalk")
-    monkeypatch.setattr(channel_config_dao, "list_configured", AsyncMock(return_value=[config]))
+    _ = configured_rows(monkeypatch, [config])
     manager._reconciler = stream_reconcile.StreamReconciler(ChannelType.DINGTALK, "[test]", clock=lambda: now)
     stuck_release = threading.Event()
 

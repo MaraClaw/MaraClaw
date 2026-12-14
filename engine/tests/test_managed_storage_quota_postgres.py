@@ -1,6 +1,6 @@
 """Managed S3 quota against live PostgreSQL and a loopback S3 provider (opt-in ``MARACLAW_TEST_POSTGRES_DSN``)."""
 
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import anyio
 import pytest
@@ -8,7 +8,9 @@ from botocore.exceptions import ClientError
 
 from agent_deletion_fixtures import deletion_scenario
 from app.records.organization_plan import OrganizationPlanId
+from app.services.channels.media_spool import media_spool
 from app.services.organization_plans import plan_for
+from app.services.storage_runtime.agent_files import store_agent_upload, store_agent_upload_source
 from app.services.storage_runtime.quota_errors import (
     StorageFileTooLargeError,
     StorageKeyPendingError,
@@ -26,6 +28,18 @@ REAL_LIMITS = {
     OrganizationPlanId.MAX: (5 * GIB, 50 * MIB),
     OrganizationPlanId.ULTRA: (10 * GIB, 100 * MIB),
 }
+PAYLOADS = ["bytes", "spool"]
+
+
+async def upload(payload: str, agent: UUID, filename: str, data: bytes) -> tuple[str, str]:
+    """Store ``data`` as a channel attachment, from bytes or from a filled attachment spool."""
+    if payload == "bytes":
+        key, path, _ = await store_agent_upload(agent, filename, data)
+        return key, path
+    with media_spool() as spool:
+        spool.write(data)
+        key, path, _ = await store_agent_upload_source(agent, filename, spool.source())
+    return key, path
 
 
 async def test_single_file_ceiling_is_exact_and_refusal_never_reaches_the_provider(quota_world: StorageWorld):
@@ -277,3 +291,49 @@ async def test_catalog_total_allowances_are_exact_for_every_tier(quota_world: St
     with pytest.raises(StorageQuotaExceededError) as raised:
         await world.backend.write_bytes(world.key(agent, "three"), b"x")
     assert (raised.value.limits["storage_limit_bytes"], await world.usage(agent)) == (limit, limit)
+
+
+@pytest.mark.parametrize("payload", PAYLOADS)
+async def test_an_attachment_whose_name_is_taken_is_sent_again_under_the_next_name(
+    quota_world: StorageWorld, payload: str
+):
+    world = quota_world
+    world.scale(LIMIT, CEILING)
+    agent = await world.agent()
+    taken = world.key(agent)
+    await world.backend.write_bytes(taken, b"w" * 100)
+    key, path = await upload(payload, agent, "report.bin", b"n" * 200)
+    assert (key, path) == (world.key(agent, "workspace/uploads/report_1.bin"), "workspace/uploads/report_1.bin")
+    assert (world.stored(taken), world.stored(key)) == (b"w" * 100, b"n" * 200)
+    assert (world.s3.state.count("PUT", taken), world.s3.state.count("PUT", key)) == (2, 1)
+    assert await world.usage(agent) == 300
+
+
+@pytest.mark.parametrize("payload", PAYLOADS)
+async def test_an_attachment_over_the_file_ceiling_is_refused_with_413_before_any_put(
+    quota_world: StorageWorld, payload: str
+):
+    world = quota_world
+    world.scale(LIMIT, CEILING)
+    agent = await world.agent()
+    with pytest.raises(StorageFileTooLargeError) as raised:
+        await upload(payload, agent, "over.bin", b"a" * (CEILING + 1))
+    assert raised.value.status_code == 413
+    assert world.s3.state.count("PUT", world.key(agent, "workspace/uploads/")) == 0
+    assert await world.usage(agent) == 0
+
+
+@pytest.mark.parametrize("payload", PAYLOADS)
+async def test_an_attachment_past_the_total_allowance_is_refused_with_507_before_any_put(
+    quota_world: StorageWorld, payload: str
+):
+    world = quota_world
+    world.scale(LIMIT, CEILING)
+    agent = await world.agent()
+    for name, size in (("a", CEILING), ("b", CEILING), ("c", LIMIT - 2 * CEILING)):
+        await world.backend.write_bytes(world.key(agent, name), b"x" * size)
+    with pytest.raises(StorageQuotaExceededError) as raised:
+        await upload(payload, agent, "report.bin", b"x")
+    assert raised.value.status_code == 507
+    assert world.s3.state.count("PUT", world.key(agent, "workspace/uploads/")) == 0
+    assert await world.usage(agent) == LIMIT

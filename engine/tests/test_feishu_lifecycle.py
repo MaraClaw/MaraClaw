@@ -6,8 +6,14 @@ import pytest
 
 from app.api import feishu
 from app.dao.channel_config_dao import channel_config_dao
+from app.services import feishu_ws
 from app.services.channels.stream_source import stream_source
-from stream_source_fixtures import connection_config
+from stream_source_fixtures import (
+    check_corrupt_row_fails_the_pass_before_any_client_is_touched,
+    check_failed_start_backs_off_and_loads_only_when_due,
+    configured_rows,
+    connection_config,
+)
 from test_feishu_acceptance_ack import event_frame, live_frame_adapter
 
 __all__ = ["live_frame_adapter"]
@@ -75,30 +81,43 @@ async def test_reconcile_keeps_an_unchanged_source_and_restarts_or_stops_on_conf
 ):
     manager, agent_id, clients, connected = live_frame_adapter
     original_task = manager._tasks[agent_id]
-    rows = [await channel_config_dao.get(manager.live_source(agent_id).config_id)]
+    live = await channel_config_dao.get(manager.live_source(agent_id).config_id)
+    assert live is not None
+    configured = configured_rows(monkeypatch, [live])
 
-    async def list_configured(_channel_type):
-        return rows
-
-    monkeypatch.setattr(channel_config_dao, "list_configured", list_configured)
-
+    # A cold reconciler over a running client opens the row once to confirm it, and never again while it is unchanged.
+    await manager.reconcile_clients()
     await manager.reconcile_clients()
 
     assert len(clients) == 1
     assert manager._tasks[agent_id] is original_task
+    assert len(configured.loads) == 1
 
     connected.clear()
     rotated = connection_config(monkeypatch, agent_id, "feishu", credential="rotated")
-    rows[:] = [rotated]
+    configured.rows[:] = [rotated]
     await manager.reconcile_clients()
     await asyncio.wait_for(connected.wait(), 1)
 
     assert len(clients) == 2
     assert original_task.done()
     assert manager.live_source(agent_id) == stream_source(rotated)
+    assert len(configured.loads) == 2
 
-    rows.clear()
+    configured.rows.clear()
     await manager.reconcile_clients()
 
     assert manager.tracked_agents() == set()
     assert manager.live_source(agent_id) is None
+
+
+async def test_a_failed_feishu_start_backs_off_and_loads_the_row_only_when_a_retry_is_due(monkeypatch):
+    monkeypatch.setattr(feishu_ws, "_HAS_LARK", True)
+    await check_failed_start_backs_off_and_loads_only_when_due(monkeypatch, feishu_ws.FeishuWSManager(), "feishu")
+
+
+async def test_a_corrupt_feishu_row_fails_the_pass_before_any_client_is_touched(monkeypatch):
+    monkeypatch.setattr(feishu_ws, "_HAS_LARK", True)
+    await check_corrupt_row_fails_the_pass_before_any_client_is_touched(
+        monkeypatch, feishu_ws.FeishuWSManager(), "feishu"
+    )

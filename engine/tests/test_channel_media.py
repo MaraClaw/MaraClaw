@@ -1,4 +1,6 @@
-from contextlib import asynccontextmanager, closing
+import hashlib
+from collections.abc import Generator
+from contextlib import asynccontextmanager, closing, contextmanager
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -13,12 +15,22 @@ from app.records.gateway_message import GatewayMessageRecord
 from app.services import openclaw_channel_media
 from app.services.agent_manager import agent_manager
 from app.services.channels import channel_media as media
+from app.services.channels.media_spool import MediaSpool, media_spool
 from app.services.openclaw_transcript import ReplyMediaError
 from app.services.openclaw_turns import runtime_session_key
 from app.services.storage_runtime import facade
-from app.services.storage_runtime.base import StorageLinkRefusedError
+from app.services.storage_runtime.base import StorageLinkRefusedError, WriteCondition
 from app.services.storage_runtime.local import LocalStorageBackend
 from test_openclaw_delayed_replies import append, transcript
+
+
+@contextmanager
+def spool_of(data: bytes, *, repeat: int = 1) -> Generator[MediaSpool]:
+    """A spool holding ``data`` ``repeat`` times, as the bridge's transfer leaves it."""
+    with media_spool() as spool:
+        for _ in range(repeat):
+            spool.write(data)
+        yield spool
 
 
 @pytest.fixture
@@ -107,10 +119,8 @@ async def test_local_atomic_creation_refuses_symlink_parent(local_media, tmp_pat
     other = tmp_path / "other"
     other.mkdir()
     (root / "workspace").symlink_to(other, target_is_directory=True)
-    with pytest.raises(StorageLinkRefusedError):
-        await media.store_inbound_media(
-            agent, ChatAttachment(path="workspace/a.pdf", name="a.pdf"), b"private", kind="file"
-        )
+    with spool_of(b"private") as spool, pytest.raises(StorageLinkRefusedError):
+        await media.store_inbound_media(agent, ChatAttachment(path="workspace/a.pdf", name="a.pdf"), spool, kind="file")
     assert list(other.iterdir()) == []
 
 
@@ -129,11 +139,80 @@ async def test_attempt_cleanup_never_follows_replaced_directory(local_media, tmp
 @pytest.mark.parametrize(("kind", "size"), [("image", 10 * 1024 * 1024 + 1), ("file", 50 * 1024 * 1024 + 1)])
 async def test_inbound_actual_bytes_cap_before_creation(local_media, kind, size):
     agent, root, _storage = local_media
-    with pytest.raises(media.ChannelMediaError, match="too_large"):
-        await media.store_inbound_media(
-            agent, ChatAttachment(path="workspace/a.bin", name="a.bin"), b"a" * size, kind=kind
-        )
+    block = 1024 * 1024
+    with spool_of(b"a" * block, repeat=size // block) as spool:
+        spool.write(b"a" * (size % block))
+        with pytest.raises(media.ChannelMediaError, match="too_large"):
+            await media.store_inbound_media(
+                agent, ChatAttachment(path="workspace/a.bin", name="a.bin"), spool, kind=kind
+            )
     assert list(root.iterdir()) == []
+
+
+async def test_inbound_media_is_created_from_the_spool_by_a_conditional_streamed_write(local_media, monkeypatch):
+    agent, root, storage = local_media
+    data = b"%PDF-1.7\n" + bytes(range(256)) * 40
+    calls: list[tuple[str, WriteCondition | None, int, str | None]] = []
+    write_source = storage.write_source_if_match
+
+    async def recording(key, source, *, condition=None, content_type=None):
+        calls.append((key, condition, source.size, content_type))
+        return await write_source(key, source, condition=condition, content_type=content_type)
+
+    async def whole_file_write(*_args, **_kwargs):
+        pytest.fail("the body was published by a write that holds it whole")
+
+    monkeypatch.setattr(storage, "write_source_if_match", recording)
+    for name in ("create_bytes_if_absent", "create_file_if_absent", "write_bytes", "write_bytes_if_match"):
+        monkeypatch.setattr(storage, name, whole_file_write)
+    with spool_of(data) as spool:
+        file = await media.store_inbound_media(
+            agent, ChatAttachment(path="workspace/offer.pdf", name="offer.pdf"), spool, kind="file"
+        )
+    assert calls == [(file.storage_key, WriteCondition(require_absent=True), len(data), "application/pdf")]
+    assert (file.size, file.sha256, file.kind) == (len(data), hashlib.sha256(data).hexdigest(), "file")
+    assert (root / file.path).read_bytes() == data
+
+
+async def test_a_key_collision_sends_the_same_spool_again_under_another_name(local_media, monkeypatch):
+    agent, root, _storage = local_media
+    first, second = uuid4(), uuid4()
+    attempts = iter([first, second])
+    monkeypatch.setattr(media, "uuid4", lambda: next(attempts))
+    taken = root / f"workspace/uploads/zalo/inbound/{first.hex}/offer.pdf"
+    taken.parent.mkdir(parents=True)
+    taken.write_bytes(b"someone else")
+    with spool_of(b"mine") as spool:
+        file = await media.store_inbound_media(
+            agent, ChatAttachment(path="workspace/offer.pdf", name="offer.pdf"), spool, kind="file"
+        )
+    assert file.path == f"workspace/uploads/zalo/inbound/{second.hex}/offer.pdf"
+    assert taken.read_bytes() == b"someone else"
+    assert (root / file.path).read_bytes() == b"mine"
+
+
+@pytest.mark.parametrize(
+    ("head", "accepted"),
+    [
+        (b"\xff\xd8\xff\xe0JFIF", True),
+        (b"\x89PNG\r\n\x1a\nIHDR", True),
+        (b"RIFF\x00\x00\x00\x00WEBPVP8 ", True),
+        (b"GIF89a\x01\x00\x01\x00", False),
+        (b"short", False),
+    ],
+)
+async def test_image_magic_is_read_from_the_head_of_the_spool(local_media, head, accepted):
+    agent, root, _storage = local_media
+    data = head + bytes(1000)
+    attachment = ChatAttachment(path="workspace/a.png", name="a.png")
+    with spool_of(data) as spool:
+        if accepted:
+            file = await media.store_inbound_media(agent, attachment, spool, kind="image")
+            assert (root / file.path).read_bytes() == data
+        else:
+            with pytest.raises(media.ChannelMediaError, match="unsupported_image"):
+                await media.store_inbound_media(agent, attachment, spool, kind="image")
+            assert list(root.iterdir()) == []
 
 
 def test_stored_file_boundary_rejects_noncanonical_paths():

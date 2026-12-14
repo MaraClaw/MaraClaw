@@ -1,6 +1,7 @@
 import hashlib
 import json
 import shutil
+import tracemalloc
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,6 +19,7 @@ from app.services.channels import (
     zalo_personal_intake as intake_module,
     zalo_personal_journal as journal,
 )
+from app.services.channels.media_spool import media_spool
 from app.services.channels.zalo_personal_child import ZaloChild, spawn_child
 from app.services.channels.zalo_personal_media_transport import MediaTransferError
 from app.services.channels.zalo_personal_protocol import CredsSet, Heartbeat, MediaOffer, Message, SendResult
@@ -44,6 +46,21 @@ def connection() -> ZaloConnection:
         claim_token=uuid4(),
         account_id="10001",
     )
+
+
+def init_frame(child: ZaloChild) -> dict[str, JsonValue]:
+    return {
+        "id": "init",
+        "token": child.token,
+        "type": "init",
+        "lease_ms": 120000,
+        "credentials": json.dumps(
+            {"cookie": [{"key": "s", "value": "private", "domain": "zalo.me"}], "imei": "test", "userAgent": "test"}
+        ),
+        "keepalive_interval_ms": 60000,
+        "media_allowed_hosts": ["media.example"],
+        "media_transfer_timeout_ms": 120000,
+    }
 
 
 @pytest.mark.anyio
@@ -76,7 +93,9 @@ async def test_real_node_media_pipe_demultiplexes_control_and_authorizes_only_af
         if frame.message_id == "blocked":
             return
         assert frame.message_id == "allowed"
-        assert await download(frame) == data
+        with media_spool() as spool:
+            await download(frame, spool)
+            assert spool.source().body().read() == data
         downloaded.set()
 
     async def handle(current, frame):
@@ -134,24 +153,7 @@ async def test_real_node_media_pipe_demultiplexes_control_and_authorizes_only_af
     try:
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(child.read)
-            await child.write(
-                {
-                    "id": "init",
-                    "token": child.token,
-                    "type": "init",
-                    "lease_ms": 120000,
-                    "credentials": json.dumps(
-                        {
-                            "cookie": [{"key": "s", "value": "private", "domain": "zalo.me"}],
-                            "imei": "test",
-                            "userAgent": "test",
-                        }
-                    ),
-                    "keepalive_interval_ms": 60000,
-                    "media_allowed_hosts": ["media.example"],
-                    "media_transfer_timeout_ms": 120000,
-                }
-            )
+            await child.write(init_frame(child))
             with anyio.fail_after(10):
                 await ready.wait()
                 await child.write({"id": "lease", "token": child.token, "type": "lease", "lease_ms": 120000})
@@ -173,6 +175,70 @@ async def test_real_node_media_pipe_demultiplexes_control_and_authorizes_only_af
             await child.process.wait()
         await child.process.aclose()
     assert child.process.returncode == 0
+
+
+@pytest.mark.anyio
+async def test_real_node_child_streams_a_large_body_into_the_spool_in_bounded_memory_with_live_control_frames(
+    monkeypatch,
+):
+    node = shutil.which("node")
+    assert node is not None
+    fixture = Path(__file__).parents[1] / "connectors/zalo_personal/dist/test/media_child.js"
+    assert fixture.is_file(), "Build the Zalo bridge before running its controlled-child tests"
+    size = 16 * 1024 * 1024
+    expected = hashlib.sha256(bytes([37]) * size).hexdigest()
+    child = ZaloChild(connection())
+    order: list[str] = []
+    ready, finished = anyio.Event(), anyio.Event()
+    peak = 0
+
+    async def intake(_current, frame, *, download=None):
+        nonlocal peak
+        assert download is not None
+        if frame.message_id == "blocked":
+            return
+        with media_spool() as spool:
+            tracemalloc.start()
+            try:
+                await download(frame, spool)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            assert (spool.size, spool.sha256) == (size, expected)
+        order.append("downloaded")
+        finished.set()
+
+    async def handle(_current, frame):
+        match frame:
+            case Heartbeat():
+                order.append("heartbeat")
+            case _:
+                if frame.type == "ready":
+                    ready.set()
+
+    monkeypatch.setattr(child_module, "handle_frame", handle)
+    monkeypatch.setattr(intake_module, "intake", intake)
+    child.process = await spawn_child([node, str(fixture), f"--bytes={size}"])
+    try:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(child.read)
+            await child.write(init_frame(child))
+            with anyio.fail_after(60):
+                await ready.wait()
+                await child.write({"id": "lease", "token": child.token, "type": "lease", "lease_ms": 120000})
+                await finished.wait()
+            await child.write({"id": "stop", "token": child.token, "type": "shutdown"})
+            with anyio.fail_after(3):
+                await child.process.wait()
+            tasks.cancel_scope.cancel()
+    finally:
+        child.media.close()
+        if child.process.returncode is None:
+            child.process.kill()
+            await child.process.wait()
+        await child.process.aclose()
+    assert peak < size // 4, f"peak {peak} bytes while receiving {size}"
+    assert order.index("heartbeat") < order.index("downloaded")
 
 
 @pytest.mark.anyio
@@ -207,5 +273,5 @@ async def test_media_event_does_not_open_an_encompassing_transaction(monkeypatch
     monkeypatch.setattr(intake_module, "intake", intake)
     await events.handle_frame(child.connection, frame, download=child.download_message_media)
     assert calls == ["m"]
-    with pytest.raises(MediaTransferError, match="invalid"):
-        await child.download_message_media(frame.model_copy(update={"media": None}))
+    with media_spool() as spool, pytest.raises(MediaTransferError, match="invalid"):
+        await child.download_message_media(frame.model_copy(update={"media": None}), spool)

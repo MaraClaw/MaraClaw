@@ -36,7 +36,7 @@ Flat FastAPI routers. Most export `router` and are mounted from `app/main.py`.
 
 ## Dependencies
 
-- Multipart uploads set FastAPI's `max_body_size` on the POST (file ceiling plus 64 KiB of framing). Use `MultipartBodyRoute` so the framework checks the entire body, including chunked uploads, before form parsing can spool it or a dependency runs. Accepted bodies are buffered in memory up to the route ceiling; keep each handler's exact file checks. Do not set an app-wide or router-wide body default.
+- Multipart uploads set FastAPI's `max_body_size` on the POST (file ceiling plus 64 KiB of framing). Use `MultipartBodyRoute` so the framework checks the entire body, including chunked uploads, before form parsing can spool it or a dependency runs. Accepted bodies are buffered in memory up to the route ceiling; keep each handler's exact file checks. The document upload handlers (`upload.py`, the workspace and enterprise knowledge-base uploads in `files.py`) copy the file out of that body into a private owned input (`prepare_document_input`, per-type cap) before anything waits, store the original from it with `write_source_if_match`, and hand it to the parser, which takes it over, so no handler keeps a second in-memory copy while a parse waits for a slot; the XLSX, DOCX and PPTX previews spool the materialized copy off the event loop the same way (`prepare_document_input_from_path`). Evidence uploads keep `read_bytes_limited`. Do not set an app-wide or router-wide body default.
 
 - Users: `current_user: UserRecord = Depends(get_current_user)` - not `User`.
 - Admin: `get_current_admin` / `require_role(...)` (both inherit `must_change_password` gate from `get_current_user`).

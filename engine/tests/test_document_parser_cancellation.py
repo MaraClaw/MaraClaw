@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
-from typing import override
+from typing import TYPE_CHECKING, override
 
 import pytest
 
 from app.config import get_settings
 from app.core.thread_slots import ThreadSlots
 from app.services.document_parser import DocumentParseError, runtime
+from document_input_fixtures import count_cleanups, owned_input
 from thread_lane_fixtures import forbid_shared_threads
+
+if TYPE_CHECKING:
+    from app.services.document_parser.service import OwnedDocumentInput
 
 
 class ControlledProcess:
@@ -276,3 +281,190 @@ async def test_temporary_directory_failure_restores_capacity(monkeypatch: pytest
     assert not process.started.is_set()
     assert permits.acquire(blocking=False)
     permits.release()
+
+
+@pytest.mark.parametrize("sheets", [False, True])
+async def test_cancel_when_an_input_waits_for_admission_deletes_it_once_and_never_starts_a_worker(
+    monkeypatch: pytest.MonkeyPatch, sheets: bool
+) -> None:
+    # Given
+    calls = count_cleanups(monkeypatch)
+    process = ControlledProcess()
+    process.allow_reap.set()
+    permits = bind_process(monkeypatch, process)
+    assert permits.acquire(blocking=False)
+    source = await owned_input(b"document")
+    spool = source.path.parent
+    convert = runtime.extract_xlsx_sheets_input_async if sheets else runtime.convert_document_input_async
+    with source:
+        task = asyncio.create_task(convert(source, "report.xlsx", timeout_seconds=0.1))
+        await asyncio.sleep(0)
+        assert permits.snapshot() == (1, 1)
+        assert spool.exists()
+        # When
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    # Then: the runtime deleted it when the waiter left, and the caller's exit added no second delete
+    assert not spool.exists()
+    assert calls[str(spool)] == 1
+    assert not process.started.is_set()
+    assert permits.snapshot() == (1, 0)
+    permits.release()
+
+
+async def test_cancel_when_an_input_is_parsing_keeps_the_spool_until_the_child_is_reaped_then_deletes_it_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given
+    calls = count_cleanups(monkeypatch)
+    process = ControlledProcess()
+    permits = bind_process(monkeypatch, process)
+    source = await owned_input(b"document")
+    spool = source.path.parent
+
+    async def route() -> str:
+        with source:
+            return await runtime.convert_document_input_async(source, "report.docx", timeout_seconds=0.2)
+
+    task = asyncio.create_task(route())
+    await wait_event(process.started)
+    assert process.root == spool
+    # When
+    task.cancel()
+    await wait_event(process.cleaning)
+    task.cancel()
+    await asyncio.sleep(0)
+    try:
+        # Then: the child is still alive, so the file it reads stays
+        assert not task.done()
+        assert spool.exists()
+        assert calls[str(spool)] == 0
+        assert not permits.acquire(blocking=False)
+    finally:
+        process.allow_reap.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await wait_event(process.reaped)
+    assert permits.acquire(timeout=1)
+    permits.release()
+    assert not spool.exists()
+    assert calls[str(spool)] == 1
+
+
+@pytest.mark.parametrize("failure", ["start", "join"])
+async def test_lifecycle_failure_of_an_input_job_deletes_the_spool_once_after_the_reap(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    # Given
+    calls = count_cleanups(monkeypatch)
+    process = ControlledProcess(start_error=failure == "start", join_error=failure == "join")
+    process.allow_reap.set()
+    permits = bind_process(monkeypatch, process)
+    source = await owned_input(b"document")
+    spool = source.path.parent
+    # When
+    with source, pytest.raises(DocumentParseError):
+        _ = await runtime.convert_document_input_async(source, "report.docx")
+    # Then
+    assert process.reaped.is_set()
+    assert not spool.exists()
+    assert calls[str(spool)] == 1
+    assert permits.acquire(blocking=False)
+    permits.release()
+
+
+async def test_unreaped_worker_keeps_the_input_spool_past_the_callers_exit_until_the_reap_is_confirmed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given
+    calls = count_cleanups(monkeypatch)
+    process = ControlledProcess()
+    permits = bind_process(monkeypatch, process)
+    monkeypatch.setattr(runtime, "kill_process", lambda _process: False)
+    source = await owned_input(b"document")
+    spool = source.path.parent
+    # When: the route's exit runs while the child may still be reading its input
+    with pytest.raises(runtime.DocumentParseTimeoutError) as exc, source:
+        _ = await runtime.convert_document_input_async(source, "report.docx", timeout_seconds=0)
+    # Then
+    retained = runtime._QUARANTINED_JOBS.pop()
+    try:
+        assert not exc.value.child_reaped
+        assert retained.process is process
+        assert retained.directory.name == str(spool)
+        assert spool.exists()
+        assert calls[str(spool)] == 0
+        assert not permits.acquire(blocking=False)
+    finally:
+        process.alive = False
+        monkeypatch.setattr(runtime, "kill_process", lambda _process: True)
+        runtime._reap_quarantine((retained,))
+    assert not spool.exists()
+    assert calls[str(spool)] == 1
+    assert permits.acquire(blocking=False)
+    permits.release()
+
+
+async def test_input_whose_job_is_cancelled_before_it_runs_is_deleted_once_and_frees_its_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given: an executor that cancels the work item it was handed, as a shutdown does for work still queued
+    class CancellingExecutor(ThreadPoolExecutor):
+        @override
+        def submit(self, fn, /, *args, **kwargs) -> Future[object]:
+            future: Future[object] = Future()
+            assert future.cancel()
+            return future
+
+    calls = count_cleanups(monkeypatch)
+    process = ControlledProcess()
+    permits = bind_process(monkeypatch, process)
+    executor = CancellingExecutor(max_workers=1)
+    monkeypatch.setattr(runtime, "_parser_threads", executor)
+    source = await owned_input(b"document")
+    spool = source.path.parent
+    # When
+    with source, pytest.raises(DocumentParseError, match="parser is closed"):
+        _ = await runtime.convert_document_input_async(source, "report.docx")
+    executor.shutdown()
+    # Then: no worker ever saw the path, so the runtime deleted it
+    assert not process.started.is_set()
+    assert not spool.exists()
+    assert calls[str(spool)] == 1
+    assert permits.snapshot() == (0, 0)
+
+
+async def test_shutdown_deletes_the_input_spools_of_queued_and_refused_jobs_once_each(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given
+    calls = count_cleanups(monkeypatch)
+    process = ControlledProcess()
+    permits = bind_process(monkeypatch, process)
+    assert permits.acquire(blocking=False)
+    queued = await owned_input(b"queued")
+    refused = await owned_input(b"refused")
+
+    async def route(source: OwnedDocumentInput) -> None:
+        with source:
+            _ = await runtime.convert_document_input_async(source, "report.docx")
+
+    pending = asyncio.create_task(route(queued))
+    await asyncio.sleep(0)
+    assert permits.snapshot() == (1, 1)
+    try:
+        # When
+        with forbid_shared_threads(monkeypatch):
+            await asyncio.wait_for(runtime.shutdown_document_parser(), 5)
+        # Then
+        with pytest.raises(DocumentParseError, match="parser is closed"):
+            await pending
+        with refused, pytest.raises(DocumentParseError, match="parser is closed"):
+            _ = await runtime.convert_document_input_async(refused, "async.docx")
+    finally:
+        runtime.reopen_document_parser()
+        permits.release()
+    for source in (queued, refused):
+        assert not source.path.parent.exists()
+        assert calls[str(source.path.parent)] == 1

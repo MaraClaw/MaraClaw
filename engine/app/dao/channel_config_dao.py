@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import ClassVar, final, override
 from uuid import UUID, uuid4
 
 from app.core.domain.channels import ChannelType
-from app.core.json_types import str_from_row
+from app.core.json_types import JsonObject, json_object_from, str_from_row, uuid_from_row
 from app.core.stored_credentials import StoredCredentialError
 from app.dao.base import BaseDAO
 from app.dao.channel_credentials import channel_credentials
+from app.db.types import as_jsonb
+from app.records.channel_authority import ChannelStreamAuthority, LoadedChannelStream
 from app.records.channel_config import ChannelConfigRecord
+from app.records.wechat_poll import WECHAT_CONTEXT_CACHE_KEY, WeChatPollState
 
 _COLUMNS = (
     "id",
@@ -25,11 +28,23 @@ _COLUMNS = (
     "is_connected",
     "last_tested_at",
     "extra_config",
+    "login_generation",
     "created_at",
     "updated_at",
 )
 # Compare text so old database enums can have retired labels and lack current labels.
 _SUPPORTED_TYPES = [channel.value for channel in ChannelType]
+# The stored authority a stream source derives from, read without opening anything (see ChannelStreamAuthority).
+_AUTHORITY_COLUMNS = (
+    "extra_config->'connection_mode' AS connection_mode, "
+    "extra_config->'bot_id' AS bot_id, "
+    "extra_config->'bot_secret' AS bot_secret"
+)
+
+
+def _wechat_row(config_id: UUID, agent_id: UUID, extra: Mapping[str, object]) -> dict[str, object]:
+    """A partial row for the credential walker, bound to the record's id, owner and channel like a full save."""
+    return {"id": config_id, "agent_id": agent_id, "channel_type": ChannelType.WECHAT.value, "extra_config": extra}
 
 
 @final
@@ -126,6 +141,35 @@ class ChannelConfigDAO(BaseDAO[ChannelConfigRecord]):
             )
             return [self._from_row(row) for row in rows]
 
+    async def list_configured_authority(self, channel_type: ChannelType) -> Sequence[ChannelStreamAuthority]:
+        """The stored authority of every configured row of a provider; opens no credential, so it never fails on one."""
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT id, agent_id, channel_type, is_connected, app_id, app_secret, {_AUTHORITY_COLUMNS} "
+                "FROM channel_configs WHERE is_configured IS TRUE AND channel_type = %(channel_type)s",
+                {"channel_type": channel_type.value},
+            )
+            return [ChannelStreamAuthority.from_row(row) for row in rows]
+
+    async def load_stream_rows(
+        self, ids: Sequence[UUID], channel_type: ChannelType, wanted: Callable[[ChannelStreamAuthority], bool]
+    ) -> list[LoadedChannelStream]:
+        """Open the configured rows of a provider among ``ids`` whose stored authority ``wanted`` accepts.
+
+        Each is paired with the authority of the same statement. A row that was disabled, moved or switched away from a
+        stream since it was projected is not opened and not returned; an opened row fails like any opened read.
+        """
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT {self._select_list()}, {_AUTHORITY_COLUMNS} FROM channel_configs "
+                "WHERE id = ANY(%(ids)s) AND is_configured IS TRUE AND channel_type = %(channel_type)s",
+                {"ids": list(ids), "channel_type": channel_type.value},
+            )
+            stored = ((ChannelStreamAuthority.from_row(row), row) for row in rows)
+            return [
+                LoadedChannelStream(authority, self._from_row(row)) for authority, row in stored if wanted(authority)
+            ]
+
     async def get_for_tenant_channel(
         self,
         *,
@@ -169,14 +213,120 @@ class ChannelConfigDAO(BaseDAO[ChannelConfigRecord]):
             )
             return {ChannelType(str_from_row(row["channel_type"])) for row in rows if row.get("channel_type")}
 
-    async def set_connected(self, config_id: UUID, *, connected: bool) -> None:
-        """Record connector health only; leaves credentials, options and ``updated_at`` alone."""
+    async def set_connected(self, config_id: UUID, *, connected: bool, login_generation: str | None = None) -> None:
+        """Record connector health only; leaves credentials, options and ``updated_at`` alone.
+
+        With ``login_generation`` the write lands only while that login still owns the row.
+        """
+        fence = "" if login_generation is None else " AND login_generation=%(generation)s"
         async with self.session() as db:
             await db.execute(
                 "UPDATE channel_configs SET is_connected=%(connected)s "
-                "WHERE id=%(id)s AND is_connected IS DISTINCT FROM %(connected)s",
-                {"id": config_id, "connected": connected},
+                "WHERE id=%(id)s AND is_connected IS DISTINCT FROM %(connected)s" + fence,
+                {"id": config_id, "connected": connected, "generation": login_generation},
             )
+
+    async def poll_state(self, agent_id: UUID) -> WeChatPollState | None:
+        """The poll fields of an agent's WeChat row; of all its sealed values only the bot token is opened."""
+        async with self.session() as db:
+            row = await db.fetchone(
+                "SELECT id, agent_id, app_id, is_connected, login_generation, "
+                "extra_config->'bot_token' AS bot_token, extra_config->'baseurl' AS baseurl, "
+                "extra_config->'route_tag' AS route_tag, extra_config->'get_updates_buf' AS get_updates_buf, "
+                "extra_config->'session_expired' AS session_expired "
+                "FROM channel_configs WHERE agent_id = %(agent_id)s AND channel_type = %(channel_type)s LIMIT 1",
+                {"agent_id": agent_id, "channel_type": ChannelType.WECHAT.value},
+            )
+        if row is None:
+            return None
+        token_row = _wechat_row(uuid_from_row(row["id"]), agent_id, {"bot_token": row["bot_token"]})
+        opened = json_object_from(channel_credentials(token_row, "open")["extra_config"])
+        return WeChatPollState.from_row({**row, "bot_token": opened.get("bot_token")})
+
+    async def record_poll(
+        self, poll: WeChatPollState, *, cursor: str | None = None, session_expired: bool | None = None
+    ) -> bool:
+        """Store a poll's cursor and session flag; False once its login no longer owns the row.
+
+        A merge on the JSON column through jsonb, so the sealed values and the context cache are not rewritten and
+        ``updated_at`` keeps marking the last edit by a person.
+        """
+        patch: JsonObject = {}
+        if cursor is not None:
+            patch["get_updates_buf"] = cursor
+        if session_expired is not None:
+            patch["session_expired"] = session_expired
+        async with self.session() as db:
+            row = await db.fetchone(
+                "UPDATE channel_configs SET extra_config = (extra_config::jsonb || %(patch)s)::json "
+                "WHERE id = %(id)s AND login_generation = %(generation)s RETURNING id",
+                {"id": poll.config_id, "generation": poll.login_generation, "patch": as_jsonb(patch)},
+            )
+        return row is not None
+
+    async def merge_context(self, poll: WeChatPollState, *, from_user_id: str, entry: JsonObject, limit: int) -> bool:
+        """Add or replace one sender's context entry, sealed under the paths a full save uses.
+
+        False when the login no longer owns the row, and when the cache already holds ``limit`` senders and this one
+        is new: the entries are sealed, so only ``rewrite_context`` can tell which one is oldest.
+        """
+        sealed = channel_credentials(
+            _wechat_row(poll.config_id, poll.agent_id, {WECHAT_CONTEXT_CACHE_KEY: {from_user_id: entry}}), "seal"
+        )
+        patch = json_object_from(json_object_from(sealed["extra_config"]).get(WECHAT_CONTEXT_CACHE_KEY))
+        async with self.session() as db:
+            row = await db.fetchone(
+                "UPDATE channel_configs SET extra_config = jsonb_set(extra_config::jsonb, ARRAY[%(key)s::text], "
+                "(CASE WHEN jsonb_typeof(extra_config::jsonb->%(key)s::text) = 'object' "
+                "THEN extra_config::jsonb->%(key)s::text ELSE '{}'::jsonb END) || %(patch)s)::json "
+                "WHERE id = %(id)s AND login_generation = %(generation)s AND "
+                "CASE WHEN jsonb_typeof(extra_config::jsonb->%(key)s::text) = 'object' "
+                "THEN extra_config::jsonb->%(key)s::text ? %(sender)s::text "
+                "OR (SELECT count(*) FROM jsonb_object_keys(extra_config::jsonb->%(key)s::text)) < %(limit)s "
+                "ELSE TRUE END RETURNING id",
+                {
+                    "id": poll.config_id,
+                    "generation": poll.login_generation,
+                    "key": WECHAT_CONTEXT_CACHE_KEY,
+                    "patch": as_jsonb(patch),
+                    "sender": from_user_id,
+                    "limit": limit,
+                },
+            )
+        return row is not None
+
+    async def rewrite_context(self, poll: WeChatPollState, *, edit: Callable[[JsonObject], JsonObject]) -> bool:
+        """Replace the context cache with what ``edit`` makes of the opened one, under the row lock.
+
+        Only that subtree is written. False when the login no longer owns the row, with ``edit`` never called.
+        """
+        async with self.session() as db:
+            row = await db.fetchone(
+                "SELECT extra_config->%(key)s::text AS cache FROM channel_configs "
+                "WHERE id = %(id)s AND login_generation = %(generation)s FOR UPDATE",
+                {"id": poll.config_id, "generation": poll.login_generation, "key": WECHAT_CONTEXT_CACHE_KEY},
+            )
+            if row is None:
+                return False
+            opened = channel_credentials(
+                _wechat_row(poll.config_id, poll.agent_id, {WECHAT_CONTEXT_CACHE_KEY: row["cache"]}), "open"
+            )
+            cache = json_object_from(json_object_from(opened["extra_config"]).get(WECHAT_CONTEXT_CACHE_KEY))
+            sealed = channel_credentials(
+                _wechat_row(poll.config_id, poll.agent_id, {WECHAT_CONTEXT_CACHE_KEY: edit(cache)}), "seal"
+            )
+            await db.execute(
+                "UPDATE channel_configs SET extra_config = jsonb_set("
+                "extra_config::jsonb, ARRAY[%(key)s::text], %(cache)s)::json "
+                "WHERE id = %(id)s AND login_generation = %(generation)s",
+                {
+                    "id": poll.config_id,
+                    "generation": poll.login_generation,
+                    "key": WECHAT_CONTEXT_CACHE_KEY,
+                    "cache": as_jsonb(json_object_from(sealed["extra_config"]).get(WECHAT_CONTEXT_CACHE_KEY)),
+                },
+            )
+        return True
 
 
 channel_config_dao = ChannelConfigDAO()

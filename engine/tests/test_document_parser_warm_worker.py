@@ -29,6 +29,7 @@ from app.services.document_parser import (
     MalformedDocumentError,
     ScannedDocumentError,
     convert_document,
+    convert_document_input_async,
     convert_document_isolated,
     convert_document_isolated_async,
     docling_adapter,
@@ -47,6 +48,7 @@ from app.services.document_parser.child_workers import (
 )
 from app.services.document_parser.docling_adapter import ParseOptions
 from app.services.document_parser.service import parse_options
+from document_input_fixtures import count_cleanups, owned_input
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "documents"
 # One CPU and a half-second budget: each job may use 6 s of CPU time (the allowance adds 5 s of slack).
@@ -436,6 +438,56 @@ async def test_convert_async_when_cancelled_mid_parse_then_the_worker_is_killed_
     _assert_worker_discarded(worker)
     assert await convert_document_isolated_async(b"", "second.docx") == "gated"
     assert _parked_pid() != worker.process.pid
+
+
+async def test_convert_input_async_when_the_job_finishes_then_the_worker_is_parked_and_the_spool_is_deleted_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a spooled input that a warm worker reads
+    monkeypatch.setattr(runtime, "convert_job", gated_job)
+    calls = count_cleanups(monkeypatch)
+    source = await owned_input(b"")
+    spool = source.path.parent
+    # When
+    with source:
+        assert await convert_document_input_async(source, "first.docx") == "gated"
+    # Then the worker is idle again, and the input went exactly once
+    _ = _parked()
+    assert not spool.exists()
+    assert calls[str(spool)] == 1
+
+
+async def test_convert_input_async_when_cancelled_mid_parse_then_the_spool_stays_until_the_worker_is_killed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given a warm worker that has started a job, reading a spooled input, that it will not finish
+    monkeypatch.setattr(runtime, "convert_job", gated_job)
+    calls = count_cleanups(monkeypatch)
+    _ = await convert_document_isolated_async(b"", "first.docx")
+    worker = _parked()
+    started = _observe_job_start(monkeypatch)
+    source = await owned_input(str(_make_gate(tmp_path, "never")).encode())
+    spool = source.path.parent
+    present_when_killed: list[bool] = []
+    discard = runtime._discard
+
+    def observed_discard(busy: runtime._WarmWorker) -> bool:
+        present_when_killed.append(spool.exists())
+        return discard(busy)
+
+    monkeypatch.setattr(runtime, "_discard", observed_discard)
+    with source:
+        task = asyncio.create_task(convert_document_input_async(source, "stuck.docx"))
+        assert await asyncio.to_thread(started.wait, 60), "the worker never started the job"
+        # When
+        _ = task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 30)
+    # Then the worker was killed while its input was still there, and the input went once, afterwards
+    assert present_when_killed == [True]
+    _assert_worker_discarded(worker)
+    assert not spool.exists()
+    assert calls[str(spool)] == 1
 
 
 def test_convert_when_a_parked_worker_was_killed_then_the_next_job_runs_on_a_new_one() -> None:

@@ -28,6 +28,7 @@ from app.services.document_parser import IMAGE_UPLOAD_MAX_BYTES
 from app.services.storage_runtime.quota_errors import StorageQuotaError
 from channel_media_fixtures import CountingStream, serve
 from test_channel_shared_binding import context
+from wechat_poll_fixtures import wechat_poll
 
 __all__ = ["context"]
 
@@ -152,7 +153,12 @@ async def invoke_processor(name, pipeline, *, group=False, native_id="native-id"
                     "session_id": "external-session",
                     "item_list": [{"type": 1, "text_item": {"text": "hello"}}],
                 },
-                config,
+                wechat_poll(
+                    config_id=config.id,
+                    agent_id=agent.id,
+                    app_id=config.app_id,
+                    login_generation=config.login_generation,
+                ),
             )
         case "discord_gateway":
             message = MagicMock(spec=discord_gateway._DiscordMessageLike)

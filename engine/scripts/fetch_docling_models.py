@@ -1,8 +1,10 @@
-"""Download the docling model weights the document parser runs offline, at pinned revisions and checksums.
+"""Download the docling model weights the document parser runs offline, at pinned revisions and checksums, and seal them.
 
-The production image (the `models` stage of the Dockerfile) and CI both run it:
+The production image (the `docling-fetch` stage of the Dockerfile) and CI's `docling-weights` job run it:
 
     python scripts/fetch_docling_models.py DESTINATION
+    python scripts/fetch_docling_models.py --check DESTINATION
+    python scripts/fetch_docling_models.py --identity
 
 DESTINATION is what `DOCLING_ARTIFACTS_PATH` points at. Two kinds of weights land there, in the layout docling reads from
 an artifacts path:
@@ -16,23 +18,42 @@ an artifacts path:
   does not reach that host: a build without access to it needs its own copy of these four files.
 
 A checksum mismatch fails the run and leaves no file behind. The network is needed here and nowhere else. Move a revision
-or a URL only with the docling version that needs it; CI keys its weights cache on this file.
+or a URL only with the docling version that needs it.
+
+The fetch ends by sealing DESTINATION with `docling-weights.json`: the artifact's identity (the docling version of the
+`uv.lock` beside `scripts/`, and every revision, checksum and URL pinned below) and the size and sha256 of every file it
+holds. huggingface_hub's `.cache` bookkeeping goes first, so the same pins always seal the same bytes. `--check` hashes
+every file again and refuses DESTINATION unless every weight directory holds files, every pinned file has its pinned
+sha256 and the seal is exactly what the fetch would write for those files under the current lock and pins: a partial,
+damaged or stale artifact never passes, however it was stored or transferred. `--identity` prints the name CI stores the
+artifact under; it needs nothing but the standard library, so it runs before any dependency is installed.
 """
 
 from __future__ import annotations
 
+import difflib
 import hashlib
+import json
 import os
+import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-import httpx
-
 _CHUNK_BYTES: Final = 1024 * 1024
 _TIMEOUT_SECONDS: Final = 30.0
 _HF_ENDPOINT: Final = "https://huggingface.co"
+# The seal at the root of DESTINATION, and the version of its layout. CI names the stored artifact by the identity, not by
+# this script's hash: bump _MANIFEST_FORMAT with any change to what a fetch leaves or seals, or every --check refuses the
+# artifact CI already stored under the unchanged name.
+MANIFEST: Final = "docling-weights.json"
+_MANIFEST_FORMAT: Final = 1
+# The lock of this checkout (the image keeps it at /app, beside /app/scripts); its docling entry names the parser.
+LOCK_FILE: Final = Path(__file__).resolve().parents[1] / "uv.lock"
+_LOCKED_DOCLING: Final = 'name = "docling"\nversion = "'
+# What huggingface_hub keeps in a local_dir besides the repository's files: locks and per-download metadata.
+_HF_BOOKKEEPING: Final = ".cache"
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +131,10 @@ RAPIDOCR_FILES: Final = (
 WEIGHT_DIRECTORIES: Final = (*(model.directory for model in MODELS), RAPIDOCR_DIRECTORY)
 
 
+class ArtifactError(Exception):
+    """DESTINATION is not the complete artifact this script seals for the current lock and pins."""
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -119,6 +144,8 @@ def _sha256(path: Path) -> str:
 
 
 def _download(url: str, sha256: str, target: Path) -> None:
+    import httpx
+
     if target.is_file() and _sha256(target) == sha256:
         return
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -138,9 +165,96 @@ def _download(url: str, sha256: str, target: Path) -> None:
     _ = partial.replace(target)
 
 
+def locked_docling_version() -> str:
+    """The docling version `uv.lock` pins: the parser these weights are fetched for."""
+    packages = LOCK_FILE.read_text(encoding="utf-8").split("[[package]]\n")
+    entries = [package.removeprefix(_LOCKED_DOCLING) for package in packages if package.startswith(_LOCKED_DOCLING)]
+    if len(entries) != 1:
+        raise ArtifactError(f"{LOCK_FILE} pins {len(entries)} docling versions, not one")
+    return entries[0].partition('"')[0]
+
+
+def _identity(docling: str) -> dict[str, object]:
+    return {
+        "format": _MANIFEST_FORMAT,
+        "docling": docling,
+        "models": [
+            {
+                "repo_id": model.repo_id,
+                "revision": model.revision,
+                "files": {file.path: file.sha256 for file in model.files},
+            }
+            for model in MODELS
+        ],
+        "rapidocr": {file.path: {"url": file.url, "sha256": file.sha256} for file in RAPIDOCR_FILES},
+    }
+
+
+def _dumps(value: object) -> str:
+    return json.dumps(value, indent=2, sort_keys=True) + "\n"
+
+
+def artifact_key() -> str:
+    """The name of the artifact the current lock and pins describe: CI stores and restores the weights under it."""
+    docling = locked_docling_version()
+    return f"docling-models-{docling}-{hashlib.sha256(_dumps(_identity(docling)).encode()).hexdigest()}"
+
+
+def _files(destination: Path) -> dict[str, tuple[int, str]]:
+    """The size and sha256 of every file under DESTINATION but the seal, by its path relative to DESTINATION."""
+    return {
+        path.relative_to(destination).as_posix(): (path.stat().st_size, _sha256(path))
+        for path in sorted(destination.rglob("*"))
+        if path.is_file() and path != destination / MANIFEST
+    }
+
+
+def _manifest(files: dict[str, tuple[int, str]]) -> str:
+    return _dumps(
+        {
+            "identity": _identity(locked_docling_version()),
+            "files": {path: {"size": size, "sha256": sha256} for path, (size, sha256) in files.items()},
+        }
+    )
+
+
+def seal_artifact(destination: Path) -> None:
+    """Record the identity of the current lock and pins and every file DESTINATION holds now."""
+    _ = (destination / MANIFEST).write_text(_manifest(_files(destination)), encoding="utf-8")
+
+
+def _pinned_files() -> tuple[tuple[str, str], ...]:
+    return (
+        *((f"{model.directory}/{file.path}", file.sha256) for model in MODELS for file in model.files),
+        *((f"{RAPIDOCR_DIRECTORY}/{file.path}", file.sha256) for file in RAPIDOCR_FILES),
+    )
+
+
+def check_artifact(destination: Path) -> None:
+    """Refuse DESTINATION unless it is, byte for byte, the artifact the fetch seals for the current lock and pins."""
+    seal = destination / MANIFEST
+    if not seal.is_file():
+        raise ArtifactError(f"{seal} is missing: the weights were not sealed by scripts/fetch_docling_models.py")
+    files = _files(destination)
+    if empty := [name for name in WEIGHT_DIRECTORIES if not any(path.startswith(f"{name}/") for path in files)]:
+        raise ArtifactError(f"no weights in {', '.join(empty)}")
+    for path, sha256 in _pinned_files():
+        if (found := files.get(path)) is None or found[1] != sha256:
+            raise ArtifactError(f"{path} is missing or not the pinned sha256 {sha256}")
+    sealed = seal.read_bytes().decode("utf-8", errors="replace")
+    expected = _manifest(files)
+    if sealed != expected:
+        diff = difflib.unified_diff(
+            sealed.splitlines(keepends=True), expected.splitlines(keepends=True), "sealed", "present", n=0
+        )
+        raise ArtifactError(f"{seal} does not describe these files under this lock and these pins:\n{''.join(diff)}")
+
+
 def fetch_models(destination: Path) -> None:
     from docling.models.utils.hf_model_download import download_hf_model
 
+    # An earlier seal does not describe what this run leaves: the seal is written again once every file is in place.
+    (destination / MANIFEST).unlink(missing_ok=True)
     endpoint = (os.environ.get("HF_ENDPOINT") or _HF_ENDPOINT).rstrip("/")
     for model in MODELS:
         directory = destination / model.directory
@@ -150,17 +264,35 @@ def fetch_models(destination: Path) -> None:
                 _download(url, file.sha256, directory / file.path)
         else:
             _ = download_hf_model(model.repo_id, local_dir=directory, revision=model.revision)
+            if (bookkeeping := directory / _HF_BOOKKEEPING).exists():
+                shutil.rmtree(bookkeeping)
         print(f"fetched={model.repo_id}@{model.revision}")
     for file in RAPIDOCR_FILES:
         _download(file.url, file.sha256, destination / RAPIDOCR_DIRECTORY / file.path)
         print(f"fetched={file.url} sha256={file.sha256}")
+    seal_artifact(destination)
+    print(f"sealed={destination / MANIFEST}")
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("usage: python scripts/fetch_docling_models.py DESTINATION", file=sys.stderr)
-        return 2
-    fetch_models(Path(sys.argv[1]))
+    match sys.argv[1:]:
+        case ["--identity"]:
+            print(artifact_key())
+        case ["--check", destination]:
+            try:
+                check_artifact(Path(destination))
+            except ArtifactError as exc:
+                print(f"{destination} is not the pinned docling weights artifact: {exc}", file=sys.stderr)
+                return 1
+            print(f"checked={destination}")
+        case [destination] if not destination.startswith("-"):
+            fetch_models(Path(destination))
+        case _:
+            print(
+                "usage: python scripts/fetch_docling_models.py DESTINATION | --check DESTINATION | --identity",
+                file=sys.stderr,
+            )
+            return 2
     return 0
 
 

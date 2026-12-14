@@ -16,7 +16,8 @@ from app.core.json_types import (
 )
 from app.core.logging import logger
 from app.dao.agent_dao import agent_dao
-from app.dao.tool_dao import agent_tool_dao, tool_dao
+from app.dao.tool_dao import ManagedMCPCatalog, agent_tool_dao, tool_dao
+from app.db.session import connection_ctx
 from app.services.mcp_installation import MCPInstallation, persist_mcp_installation
 from app.services.tool_config import decrypt_sensitive_fields, get_tenant_tool_config
 
@@ -432,97 +433,92 @@ async def import_mcp_direct(
     return result
 
 
-# ── Atlassian Rovo MCP Auto-Seeding ─────────────────────────────────────────
-
-ATLASSIAN_ROVO_MCP_URL = "https://mcp.atlassian.com/v1/mcp"
-ATLASSIAN_ROVO_SERVER_NAME = "Atlassian Rovo"
-ATLASSIAN_ROVO_TOOL_PREFIX = "atlassian_rovo_"
+# ── Atlassian Rovo platform inventory ───────────────────────────────────────
 
 
-async def seed_atlassian_rovo_tools(api_key: str) -> None:
-    """Connect to Atlassian Rovo MCP and seed all available tools as platform-level MCP tools.
+def _rovo_icon(raw_name: str) -> str:
+    lowered = raw_name.lower()
+    if "jira" in lowered or "issue" in lowered:
+        return "🔵"
+    if "confluence" in lowered or "page" in lowered:
+        return "📘"
+    if "compass" in lowered or "component" in lowered:
+        return "🧭"
+    return "🔷"
 
-    Called on startup when an API key is configured. Existing tools are updated in-place;
-    new tools discovered from the server are created. The api_key is stored in each tool's
-    config so _execute_mcp_tool can authenticate requests.
+
+async def refresh_atlassian_rovo_tools() -> None:
+    """Publish the platform Rovo inventory if it changed, and only while the key that listed it is still current.
+
+    The key is read in its own short read and the paged listing holds no connection. A failed or empty listing publishes
+    nothing, so the stored inventory stays. The publish is one short transaction that locks the key's config row first, which serializes it
+    with a key change and with another refresh, and discards the listing if the key changed meanwhile.
     """
     from app.services.mcp_client import MCPClient
+    from app.services.tool_seeder import ATLASSIAN_ROVO_CATALOG, ATLASSIAN_ROVO_CONFIG_TOOL, get_atlassian_api_key
 
-    logger.info(f"[AtlassianRovo] Connecting to {ATLASSIAN_ROVO_MCP_URL} ...")
+    api_key = await get_atlassian_api_key()
+    if not api_key:
+        return
     try:
-        client = MCPClient(ATLASSIAN_ROVO_MCP_URL, api_key=api_key)
-        tools_discovered = await client.list_tools()
-    except Exception as e:
-        logger.error(f"[AtlassianRovo] Could not list tools: {e}")
+        listing = await MCPClient(ATLASSIAN_ROVO_CATALOG.server_url, api_key=api_key).list_tools()
+    except Exception as exc:
+        logger.error("[AtlassianRovo] Could not list tools: {}", exc)
         return
-
-    if not tools_discovered:
-        logger.warning("[AtlassianRovo] No tools returned from server")
+    discovered = [tool for raw in listing if (tool := _normalize_discovered_mcp_tool(raw)) is not None]
+    if not discovered:
+        logger.warning("[AtlassianRovo] No tools returned from server; keeping the stored inventory")
         return
+    async with connection_ctx():
+        await tool_dao.lock_by_name(ATLASSIAN_ROVO_CONFIG_TOOL["name"])
+        if await get_atlassian_api_key() != api_key:
+            logger.info("[AtlassianRovo] Platform key changed during the listing; discarding it")
+            return
+        written = await _publish_rovo_inventory(ATLASSIAN_ROVO_CATALOG, discovered, {"api_key": api_key})
+    logger.info("[AtlassianRovo] Inventory of {} tools; {} rows written", len(discovered), written)
 
-    logger.info(f"[AtlassianRovo] Discovered {len(tools_discovered)} tools")
 
-    upserted = 0
-    for raw_mcp_tool in tools_discovered:
-        mcp_tool = _normalize_discovered_mcp_tool(raw_mcp_tool)
-        if mcp_tool is None:
-            continue
-        raw_name = mcp_tool["name"]
-
-        tool_name = f"{ATLASSIAN_ROVO_TOOL_PREFIX}{raw_name}"
-        tool_display = f"Atlassian: {raw_name}"
-        tool_desc = mcp_tool["description"]
-        tool_schema = mcp_tool["parameters_schema"]
-
-        if "jira" in raw_name.lower() or "issue" in raw_name.lower():
-            icon = "🔵"
-        elif "confluence" in raw_name.lower() or "page" in raw_name.lower():
-            icon = "📘"
-        elif "compass" in raw_name.lower() or "component" in raw_name.lower():
-            icon = "🧭"
-        else:
-            icon = "🔷"
-
-        existing_tool = await tool_dao.get_by_name(tool_name)
-        atlassian_config: JsonObject = {"api_key": api_key}
-
-        if existing_tool:
-            _ = await tool_dao.update(
-                db_obj=existing_tool,
-                obj_in={
-                    "description": tool_desc,
-                    "parameters_schema": tool_schema,
-                    "config": atlassian_config,
-                },
-            )
-        else:
+async def _publish_rovo_inventory(
+    catalog: ManagedMCPCatalog, discovered: list[DiscoveredMCPTool], config: JsonObject
+) -> int:
+    """Write only the difference to the catalog's rows: new tools, rows whose description, schema or key changed, and
+    unassigned rows the listing dropped. Assigned rows (per-agent Atlassian channels included) are never deleted and
+    their assignments never touched; a listed name another row already holds is skipped, not taken over."""
+    stored = {tool.name: tool for tool in await tool_dao.list_managed_mcp(catalog)}
+    wanted = {f"{catalog.name_prefix}{tool['name']}": tool for tool in discovered}
+    taken = {tool.name for tool in await tool_dao.list_by_names([name for name in wanted if name not in stored])}
+    written = 0
+    for name, tool in wanted.items():
+        schema: dict[str, object] = dict(tool["parameters_schema"])
+        fields: dict[str, object] = {"description": tool["description"], "parameters_schema": schema, "config": config}
+        current = stored.get(name)
+        if current is None and name not in taken:
             _ = await tool_dao.create(
                 obj_in={
-                    "name": tool_name,
-                    "display_name": tool_display,
-                    "description": tool_desc,
+                    **fields,
+                    "name": name,
+                    "display_name": f"Atlassian: {tool['name']}",
                     "type": "mcp",
                     "category": "atlassian",
-                    "icon": icon,
-                    "parameters_schema": tool_schema,
-                    "mcp_server_url": ATLASSIAN_ROVO_MCP_URL,
-                    "mcp_server_name": ATLASSIAN_ROVO_SERVER_NAME,
-                    "mcp_tool_name": raw_name,
+                    "icon": _rovo_icon(tool["name"]),
+                    "mcp_server_url": catalog.server_url,
+                    "mcp_server_name": catalog.server_name,
+                    "mcp_tool_name": tool["name"],
                     "enabled": True,
                     "is_default": False,
-                    "config": atlassian_config,
                     "source": "admin",
                 }
             )
-            upserted += 1
-
-    logger.info(f"[AtlassianRovo] Seeded {upserted} new Atlassian Rovo tools")
-
-
-async def refresh_atlassian_rovo_api_key(api_key: str) -> None:
-    """Update the stored api_key in all Atlassian Rovo tool records.
-
-    Called when the user updates the API key via the config UI.
-    """
-    _ = await tool_dao.update_config_for_mcp_server(ATLASSIAN_ROVO_SERVER_NAME, {"api_key": api_key})
-    logger.info("[AtlassianRovo] API key refreshed for all Rovo tools")
+            written += 1
+        elif current is not None and (current.description, current.parameters_schema, current.config) != (
+            tool["description"],
+            schema,
+            config,
+        ):
+            _ = await tool_dao.update(db_obj=current, obj_in=fields)
+            written += 1
+    if dropped := [tool.id for name, tool in stored.items() if name not in wanted]:
+        written += await tool_dao.delete_unassigned(dropped)
+    if taken:
+        logger.warning("[AtlassianRovo] Skipped {} listed tools whose names other rows hold", len(taken))
+    return written

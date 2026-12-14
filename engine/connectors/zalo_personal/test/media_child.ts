@@ -10,7 +10,9 @@ import { Frames, childFrame } from '../src/protocol.js';
 import { Runtime } from '../src/runtime.js';
 import { TestSdk, messageData } from './support.js';
 
-const data = Buffer.alloc(1024 * 1024 + 333, 37);
+// The body defaults to a little over 1 MiB; `--bytes=<n>` serves a different size to the real Python transport.
+const size = Number(process.argv.find(argument => argument.startsWith('--bytes='))?.slice('--bytes='.length) ?? 1024 * 1024 + 333);
+const data = Buffer.alloc(size, 37);
 const sdk = new TestSdk();
 mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
 mock.method(dns, 'lookup', async () => [{ address: '8.8.8.8', family: 4 }]);

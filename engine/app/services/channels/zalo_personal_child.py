@@ -23,6 +23,7 @@ from app.db.errors import DbError, UniqueViolationError
 from app.db.session import connection_ctx
 from app.records.channel_media import StoredFile
 from app.records.zalo_personal import ZaloConnection
+from app.services.channels.media_spool import MediaSpool
 from app.services.channels.zalo_personal_dispatch_probe import has_pending, settle_uncertain
 from app.services.channels.zalo_personal_events import handle_frame
 from app.services.channels.zalo_personal_journal import authorize_dispatch
@@ -151,8 +152,8 @@ class ZaloChild:
                     jobs.cancel_scope.cancel()
                     return
 
-    async def download_message_media(self, message: Message) -> bytes:
-        return await self.media.download(message)
+    async def download_message_media(self, message: Message, spool: MediaSpool) -> None:
+        await self.media.download(message, spool)
 
     async def send_file(self, command_id: str, peer_id: str, file: StoredFile, data: bytes) -> None:
         await dispatch_file(self, command_id, peer_id, file, data)

@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -15,6 +15,7 @@ from app.db.session import transaction
 from app.records.agent import AgentRecord
 from app.records.zalo_personal import ZaloConnection
 from app.services.agent_manager import agent_manager
+from app.services.channels.media_spool import MediaSpool
 from app.services.channels.zalo_personal_protocol import MediaOffer, Message
 from app.services.storage_runtime import facade
 from app.services.storage_runtime.base import StorageBackend
@@ -80,3 +81,12 @@ def media_message(*, kind: Literal["image", "file"] = "file") -> Message:
             ),
         }
     )
+
+
+def delivering(data: bytes) -> Callable[[Message, MediaSpool], Awaitable[None]]:
+    """A ``download`` that puts ``data`` into the spool intake hands it, as the bridge's verified transfer does."""
+
+    async def download(_frame: Message, spool: MediaSpool) -> None:
+        spool.write(data)
+
+    return download

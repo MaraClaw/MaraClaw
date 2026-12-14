@@ -24,7 +24,12 @@ from app.services.wecom_stream import (
     _extract_wecom_sender_id,
 )
 from im_token_cache_fakes import captured_app_log
-from stream_source_fixtures import connection_config
+from stream_source_fixtures import (
+    check_corrupt_row_fails_the_pass_before_any_client_is_touched,
+    check_failed_start_backs_off_and_loads_only_when_due,
+    configured_rows,
+    connection_config,
+)
 
 
 def test_extract_wecom_context_from_official_sdk_shape():
@@ -517,7 +522,7 @@ async def test_reconcile_keeps_an_unchanged_live_client_and_records_its_health(m
     manager = WeComStreamManager()
     agent_id = uuid.uuid4()
     config = connection_config(monkeypatch, agent_id, "wecom")
-    monkeypatch.setattr(wecom_stream.channel_config_dao, "list_configured", AsyncMock(return_value=[config]))
+    configured = configured_rows(monkeypatch, [config])
     recorded = asyncio.Event()
     set_connected = AsyncMock(side_effect=lambda *_args, **_kwargs: recorded.set())
     monkeypatch.setattr(wecom_stream.channel_config_dao, "set_connected", set_connected)
@@ -538,6 +543,8 @@ async def test_reconcile_keeps_an_unchanged_live_client_and_records_its_health(m
         assert manager._tasks[agent_id] is owner
         assert client.connect_calls == 1
         assert set_connected.await_count == 1
+        # And a cold manager opened the row once, to start the client.
+        assert configured.loads == [[config.id]]
         # When: the client is stopped, Then: the row records it as disconnected
         await manager.stop_client(agent_id)
         assert set_connected.await_args_list[-1] == call(config.id, connected=False)
@@ -558,15 +565,16 @@ async def test_reconcile_corrects_a_stale_connected_flag_on_a_row_without_a_live
     config = connection_config(monkeypatch, uuid.uuid4(), "wecom")
     config.extra_config = {"connection_mode": "webhook"}
     config.is_connected = True
-    monkeypatch.setattr(wecom_stream.channel_config_dao, "list_configured", AsyncMock(return_value=[config]))
+    configured = configured_rows(monkeypatch, [config])
     set_connected = AsyncMock()
     monkeypatch.setattr(wecom_stream.channel_config_dao, "set_connected", set_connected)
 
     # When: a connector pass runs
     await manager.reconcile_clients()
 
-    # Then: no client starts and the stale flag is corrected
+    # Then: no client starts, the row is never opened, and the stale flag is corrected
     assert manager.tracked_agents() == set()
+    assert configured.loads == []
     set_connected.assert_awaited_once_with(config.id, connected=False)
 
 
@@ -664,3 +672,15 @@ async def test_stream_message_without_a_sender_id_is_refused_before_any_download
     acceptance.assert_not_awaited()
     download.assert_not_called()
     store.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_wecom_start_backs_off_and_loads_the_row_only_when_a_retry_is_due(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await check_failed_start_backs_off_and_loads_only_when_due(monkeypatch, WeComStreamManager(), "wecom")
+
+
+@pytest.mark.asyncio
+async def test_a_corrupt_wecom_row_fails_the_pass_before_any_client_is_touched(monkeypatch: pytest.MonkeyPatch) -> None:
+    await check_corrupt_row_fails_the_pass_before_any_client_is_touched(monkeypatch, WeComStreamManager(), "wecom")

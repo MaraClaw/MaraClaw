@@ -235,7 +235,10 @@ Transfer frames carry the usual `id` and `token` plus these fields:
 { type: "media_error", transfer_id, code }
 ```
 
-`data` is canonical base64 of at most 65536 decoded bytes. At most two transfers
+`data` is canonical base64 of at most 65536 decoded bytes. An inbound download
+reads the provider body only as far as the next chunk, holds one unacknowledged
+chunk, computes `media_end`'s size and SHA-256 as it goes and closes the provider
+body when the transfer ends early. At most two transfers
 share a 100 MiB staging budget, with a fixed 120-second transfer deadline. Images
 are limited to 10 MiB and other files to 50 MiB. Every transfer verifies size and
 SHA-256 before use. Demultiplexed readers keep lease, heartbeat and credential

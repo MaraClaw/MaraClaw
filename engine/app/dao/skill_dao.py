@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import ClassVar, final
 from uuid import UUID
 
-from app.core.json_types import uuid_from_row
+from app.core.json_types import object_attr, uuid_from_row
 from app.dao.base import BaseDAO
+from app.db.connection import DbConnection
 from app.records.skill import SkillFileRecord, SkillRecord, SkillSource
 from app.services.skill_content import skill_fingerprint
 from app.services.skill_provider import SkillFilePayload
@@ -28,6 +30,77 @@ _SKILL_COLUMNS = (
 )
 
 _SKILL_FILE_COLUMNS = ("id", "skill_id", "path", "content")
+
+
+@dataclass(frozen=True, slots=True)
+class BuiltinSkillPackage:
+    """A built-in skill as the code ships it: its registry metadata and its files as ``(path, content)``."""
+
+    name: str
+    description: str
+    category: str
+    icon: str
+    folder_name: str
+    is_default: bool
+    files: Sequence[tuple[str, str]]
+
+
+@dataclass(frozen=True, slots=True)
+class SkillCatalogChanges:
+    """Folder names one reconciliation created or changed; both empty when the catalog already matched."""
+
+    created: tuple[str, ...] = ()
+    updated: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _PackageWrites:
+    metadata: dict[str, object]
+    new_files: Sequence[tuple[str, str]]
+    changed_files: Sequence[tuple[SkillFileRecord, str]]
+    dropped_file_ids: Sequence[UUID]
+
+
+def _package_metadata(package: BuiltinSkillPackage) -> dict[str, object]:
+    return {
+        "name": package.name,
+        "description": package.description,
+        "category": package.category,
+        "icon": package.icon,
+        "is_builtin": True,
+        "is_default": package.is_default,
+    }
+
+
+def _package_writes(package: BuiltinSkillPackage, skill: SkillRecord, drop_missing_files: bool) -> _PackageWrites:
+    stored = {file.path: file for file in skill.files}
+    listed = {path for path, _ in package.files}
+    return _PackageWrites(
+        metadata={key: value for key, value in _package_metadata(package).items() if object_attr(skill, key) != value},
+        new_files=[(path, content) for path, content in package.files if path not in stored],
+        changed_files=[
+            (stored[path], content)
+            for path, content in package.files
+            if path in stored and stored[path].content != content
+        ],
+        dropped_file_ids=[file.id for file in skill.files if file.path not in listed] if drop_missing_files else [],
+    )
+
+
+def _plan(
+    packages: Sequence[BuiltinSkillPackage], stored: dict[str, SkillRecord], drop_missing_files: bool
+) -> list[tuple[BuiltinSkillPackage, SkillRecord | None, _PackageWrites]]:
+    """The packages that need writes, each with its stored skill (``None`` when missing) and what differs."""
+    plan: list[tuple[BuiltinSkillPackage, SkillRecord | None, _PackageWrites]] = []
+    for package in packages:
+        skill = stored.get(package.folder_name)
+        if skill is None:
+            plan.append((package, None, _PackageWrites({}, package.files, [], [])))
+            continue
+        writes = _package_writes(package, skill, drop_missing_files)
+        if writes.metadata or writes.new_files or writes.changed_files or writes.dropped_file_ids:
+            plan.append((package, skill, writes))
+    return plan
 
 
 @final
@@ -217,66 +290,61 @@ class SkillDAO(BaseDAO[SkillRecord]):
     async def list_files(self, skill_id: UUID) -> Sequence[SkillFileRecord]:
         return await skill_file_dao.list_for_skill(skill_id)
 
-    async def upsert_skill_package(
-        self,
-        *,
-        name: str,
-        description: str,
-        category: str,
-        icon: str,
-        folder_name: str,
-        is_builtin: bool,
-        is_default: bool,
-        files: Sequence[tuple[str, str]],
-        drop_missing_files: bool = False,
-    ) -> SkillRecord:
-        """Idempotently upsert a skill and its files (seeder helper)."""
-        existing = await self.get_by_folder_name(folder_name)
-        if existing is None:
-            skill = await self.create(
-                obj_in={
-                    "name": name,
-                    "description": description,
-                    "category": category,
-                    "icon": icon,
-                    "folder_name": folder_name,
-                    "is_builtin": is_builtin,
-                    "is_default": is_default,
-                }
-            )
-            for path, content in files:
-                _ = await skill_file_dao.create(
-                    obj_in={"skill_id": skill.id, "path": path, "content": content},
-                )
-            skill.files = list(await skill_file_dao.list_for_skill(skill.id))
-            return skill
+    async def reconcile_builtin_packages(
+        self, packages: Sequence[BuiltinSkillPackage], *, drop_missing_files: bool
+    ) -> SkillCatalogChanges:
+        """Bring each package's skill row and files to the code's version in one transaction, matched by folder.
 
-        skill = await self.update(
-            db_obj=existing,
-            obj_in={
-                "name": name,
-                "description": description,
-                "category": category,
-                "icon": icon,
-                "is_builtin": is_builtin,
-                "is_default": is_default,
-            },
+        A catalog that already matches costs one joined read. Otherwise the seed lock is taken, the skills are read
+        again with their rows locked, and only what still differs is written: changed metadata columns, missing or
+        changed files. Files a package does not list stay unless ``drop_missing_files``.
+        """
+        folders = [package.folder_name for package in packages]
+        async with self.session() as db:
+            plan = _plan(packages, await self._stored_packages(db, folders, locked=False), drop_missing_files)
+            if not plan:
+                return SkillCatalogChanges()
+            await db.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%(key)s, 0))", {"key": "maraclaw:seed:builtin-skills"}
+            )
+            plan = _plan(packages, await self._stored_packages(db, folders, locked=True), drop_missing_files)
+            for package, stored, writes in plan:
+                skill = stored
+                if skill is None:
+                    skill = await self.create(obj_in={**_package_metadata(package), "folder_name": package.folder_name})
+                elif writes.metadata:
+                    _ = await self.update(db_obj=skill, obj_in=writes.metadata)
+                for path, content in writes.new_files:
+                    _ = await skill_file_dao.create(obj_in={"skill_id": skill.id, "path": path, "content": content})
+                for file, content in writes.changed_files:
+                    _ = await skill_file_dao.update(db_obj=file, obj_in={"content": content})
+                if writes.dropped_file_ids:
+                    await db.execute(
+                        "DELETE FROM skill_files WHERE id = ANY(%(ids)s)", {"ids": list(writes.dropped_file_ids)}
+                    )
+            return SkillCatalogChanges(
+                created=tuple(package.folder_name for package, existing, _ in plan if existing is None),
+                updated=tuple(package.folder_name for package, existing, _ in plan if existing is not None),
+            )
+
+    async def _stored_packages(
+        self, db: DbConnection, folders: Sequence[str], *, locked: bool
+    ) -> dict[str, SkillRecord]:
+        rows = await db.fetchall(
+            f"SELECT {self._select_list('s')}, f.id AS file_id, f.path, f.content "
+            "FROM skills s LEFT JOIN skill_files f ON f.skill_id = s.id WHERE s.folder_name = ANY(%(folders)s)"
+            + (" FOR NO KEY UPDATE OF s" if locked else ""),
+            {"folders": list(folders)},
         )
-        existing_files = {f.path: f for f in await skill_file_dao.list_for_skill(skill.id)}
-        seen: set[str] = set()
-        for path, content in files:
-            seen.add(path)
-            existing_file = existing_files.get(path)
-            if existing_file is None:
-                _ = await skill_file_dao.create(obj_in={"skill_id": skill.id, "path": path, "content": content})
-            elif existing_file.content != content:
-                _ = await skill_file_dao.update(db_obj=existing_file, obj_in={"content": content})
-        if drop_missing_files:
-            for path, existing_file in existing_files.items():
-                if path not in seen:
-                    _ = await skill_file_dao.delete(record_id=existing_file.id)
-        skill.files = list(await skill_file_dao.list_for_skill(skill.id))
-        return skill
+        skills: dict[str, SkillRecord] = {}
+        for row in rows:
+            folder = str(row["folder_name"])
+            skill = skills.get(folder)
+            if skill is None:
+                skill = skills[folder] = SkillRecord.from_row(row)
+            if row["file_id"] is not None:
+                skill.files.append(SkillFileRecord.from_row({**row, "id": row["file_id"], "skill_id": skill.id}))
+        return skills
 
 
 @final

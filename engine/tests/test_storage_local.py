@@ -28,6 +28,7 @@ from app.services.storage_runtime.base import (
 )
 from app.services.storage_runtime.bounded import BoundedReader
 from app.services.storage_runtime.local import LocalStorageBackend
+from app.services.storage_runtime.upload_source import open_upload_source
 from materialize_fixtures import temp_files, temp_root
 from storage_walk_fixtures import (
     EXPECTED_WALK,
@@ -329,6 +330,38 @@ async def test_local_atomic_create_metadata_never_rereads_content(tmp_path, monk
     else:
         assert result.current_version is not None
         assert result.current_version.size == 3
+        assert target.read_bytes() == b"new"
+
+
+@pytest.mark.parametrize("occupied", [False, True])
+async def test_local_source_create_metadata_never_rereads_content(tmp_path, monkeypatch, occupied):
+    root = tmp_path / "root"
+    root.mkdir()
+    backend = LocalStorageBackend(str(root))
+    target = root / "report.bin"
+    if occupied:
+        with target.open("wb") as stream:
+            stream.truncate(100_000_000)
+    body = tmp_path / "body.bin"
+    body.write_bytes(b"new")
+
+    async def forbidden(*_args):
+        pytest.fail("a streamed create must not reread the created file or conflict winner")
+
+    for operation in ("read_bytes", "get_version", "stat"):
+        monkeypatch.setattr(backend, operation, forbidden)
+
+    with open_upload_source(body, with_md5=False) as source:
+        result = await backend.write_source_if_match(
+            "report.bin", source, condition=WriteCondition(require_absent=True)
+        )
+
+    assert result.ok is not occupied
+    assert result.conflict is occupied
+    if occupied:
+        assert target.stat().st_size == 100_000_000
+    else:
+        assert result.current_version == await LocalStorageBackend(str(root)).get_version("report.bin")
         assert target.read_bytes() == b"new"
 
 

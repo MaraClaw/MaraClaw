@@ -1,14 +1,16 @@
 """Seed builtin tools into the database on startup."""
 
+import os
 from collections.abc import Sequence
 from typing import TypedDict, TypeIs
-from uuid import UUID
 
-from app.core.json_types import JsonObject, is_json_object
+from app.core.json_types import JsonObject, is_json_object, object_attr
 from app.core.logging import logger
 from app.core.tool_types import ToolConfigSchema, ToolParameterSchema
-from app.dao import agent_dao, agent_tool_dao, tool_dao
+from app.dao import agent_tool_dao, tool_dao
+from app.dao.tool_dao import ManagedMCPCatalog
 from app.db.session import connection_ctx
+from app.records.tool import ToolRecord
 from app.services import tool_definitions
 from app.services.tool_definition_types import BuiltinToolDefinition
 
@@ -107,107 +109,61 @@ def _is_builtin_tool_definition(value: object) -> TypeIs[BuiltinToolDefinition]:
     )
 
 
-def _global_builtin_config(tool_data: BuiltinToolDefinition) -> JsonObject:
-    """Return config safe to store on the global builtin Tool row."""
-    # Builtin tools specify defaults (like 'allow_network': True) in their 'config' dict.
-    # The actual sensitive data defaults are empty strings ("") so this is safe to store globally.
-    return tool_data["config"]
+def _builtin_updates(t: BuiltinToolDefinition, existing: ToolRecord) -> dict[str, object]:
+    """Seeded columns that differ from ``existing``; stored config values win over the seed's defaults."""
+    seed: dict[str, object] = {
+        "category": t["category"],
+        "description": t["description"],
+        "display_name": t["display_name"],
+        "icon": t["icon"],
+        "parameters_schema": t["parameters_schema"],
+        "config": {**t["config"], **existing.config},
+    }
+    if t["name"] in SYNC_IS_DEFAULT_TOOL_NAMES:
+        seed["is_default"] = t["is_default"]
+    if t["config_schema"]:
+        seed["config_schema"] = t["config_schema"]
+    return {key: value for key, value in seed.items() if object_attr(existing, key) != value}
+
+
+def _plan(
+    stored: Sequence[ToolRecord],
+) -> tuple[list[BuiltinToolDefinition], list[tuple[ToolRecord, dict[str, object]]]]:
+    rows = {tool.name: tool for tool in stored}
+    missing = [t for t in BUILTIN_TOOLS if t["name"] not in rows]
+    changed = [(rows[t["name"]], _builtin_updates(t, rows[t["name"]])) for t in BUILTIN_TOOLS if t["name"] in rows]
+    return missing, [(tool, updates) for tool, updates in changed if updates]
 
 
 async def seed_builtin_tools():
-    """Insert or update builtin tools in the database."""
+    """Reconcile the builtin tool rows; an unchanged catalog is one read and no write."""
+    if not all(_is_builtin_tool_definition(t) for t in BUILTIN_TOOLS):
+        raise ValueError("Builtin tool definition has an invalid seed schema")
+    names = [t["name"] for t in BUILTIN_TOOLS]
     async with connection_ctx():
-        new_tool_ids: list[UUID] = []
-        for t in BUILTIN_TOOLS:
-            if not _is_builtin_tool_definition(t):
-                raise ValueError("Builtin tool definition has an invalid seed schema")
-            seed_config = _global_builtin_config(t)
-            existing = await tool_dao.get_by_name(t["name"])
-            if not existing:
-                tool = await tool_dao.create(
-                    obj_in={
-                        "name": t["name"],
-                        "display_name": t["display_name"],
-                        "description": t["description"],
-                        "type": "builtin",
-                        "category": t["category"],
-                        "icon": t["icon"],
-                        "is_default": t["is_default"],
-                        "parameters_schema": t.get("parameters_schema", {"type": "object", "properties": {}}),
-                        "config": seed_config,
-                        "config_schema": t.get("config_schema", {}),
-                        "source": "builtin",
-                    }
-                )
-                if t["is_default"]:
-                    new_tool_ids.append(tool.id)
-                logger.info(f"[ToolSeeder] Created builtin tool: {t['name']}")
-            else:
-                updated_fields: list[str] = []
-                updates: dict[str, object] = {}
-                if existing.category != t["category"]:
-                    updates["category"] = t["category"]
-                    updated_fields.append("category")
-                if existing.description != t["description"]:
-                    updates["description"] = t["description"]
-                    updated_fields.append("description")
-                if existing.display_name != t["display_name"]:
-                    updates["display_name"] = t["display_name"]
-                    updated_fields.append("display_name")
-                if existing.icon != t["icon"]:
-                    updates["icon"] = t["icon"]
-                    updated_fields.append("icon")
-                if t["name"] in SYNC_IS_DEFAULT_TOOL_NAMES and existing.is_default != t["is_default"]:
-                    updates["is_default"] = t["is_default"]
-                    updated_fields.append("is_default")
-                    if t["is_default"]:
-                        new_tool_ids.append(existing.id)
-                config: JsonObject = dict(existing.config or {})
-                config_schema = dict(existing.config_schema or {})
-                if t.get("config_schema") and config_schema != t["config_schema"]:
-                    updates["config_schema"] = t["config_schema"]
-                    updated_fields.append("config_schema")
-                    if seed_config:
-                        config = {**seed_config, **config}
-                        updates["config"] = config
-                        updated_fields.append("config")
-                if not config and seed_config:
-                    updates["config"] = seed_config
-                    updated_fields.append("config")
-                    config = dict(seed_config)
-                elif seed_config and config != seed_config:
-                    merged: JsonObject = {**seed_config, **config}
-                    if merged != config:
-                        updates["config"] = merged
-                        updated_fields.append("config")
-                        config = merged
-                if existing.parameters_schema != t["parameters_schema"]:
-                    updates["parameters_schema"] = t["parameters_schema"]
-                    updated_fields.append("parameters_schema")
-                if updates:
-                    _ = await tool_dao.update(db_obj=existing, obj_in=updates)
-                    logger.info(f"[ToolSeeder] Updated {', '.join(updated_fields)}: {t['name']}")
-
-        if new_tool_ids:
-            agent_ids = await agent_dao.list_all_ids()
-            for agent_id in agent_ids:
-                for tool_id in new_tool_ids:
-                    _ = await agent_tool_dao.ensure_enabled(agent_id, tool_id)
-            logger.info(f"[ToolSeeder] Auto-assigned {len(new_tool_ids)} new tools to {len(agent_ids)} agents")
-
+        missing, changed = _plan(await tool_dao.list_by_names(names))
+        if missing or changed:
+            missing, changed = _plan(await tool_dao.lock_builtin_seed(names))
+        new_defaults = [tool.id for tool, updates in changed if updates.get("is_default") is True]
+        for tool, updates in changed:
+            _ = await tool_dao.update(db_obj=tool, obj_in=updates)
+            logger.info(f"[ToolSeeder] Updated {', '.join(updates)}: {tool.name}")
+        for t in missing:
+            tool = await tool_dao.create(obj_in={**t, "type": "builtin", "source": "builtin"})
+            new_defaults += [tool.id] if t["is_default"] else []
+            logger.info(f"[ToolSeeder] Created builtin tool: {t['name']}")
+        if new_defaults:
+            granted = await agent_tool_dao.assign_to_every_agent(new_defaults)
+            logger.info(f"[ToolSeeder] Auto-assigned {len(new_defaults)} new tools ({granted} grants)")
     logger.info("[ToolSeeder] Builtin tools seeded")
 
 
 async def clean_orphaned_mcp_tools():
-    """Clean up orphan MCP tools that lost all their AgentTool assignments.
-
-    This happens when an Agent is deleted (cascade deletes AgentTool) but the
-    shared Tool record remains. We run this periodically/on-startup to prevent
-    the database from filling up with abandoned tool records.
-    """
+    """Delete unassigned global MCP tools, except the managed Rovo catalog while a platform key is current."""
     async with connection_ctx():
         assigned_ids = await agent_tool_dao.list_distinct_tool_ids()
-        deleted_count = await tool_dao.delete_orphan_mcp_tools(assigned_ids)
+        kept = ATLASSIAN_ROVO_CATALOG if await get_atlassian_api_key() else None
+        deleted_count = await tool_dao.delete_orphan_mcp_tools(assigned_ids, kept)
         if deleted_count > 0:
             logger.info(f"[ToolSeeder] Cleaned up {deleted_count} orphaned MCP tools")
 
@@ -215,6 +171,8 @@ async def clean_orphaned_mcp_tools():
 # ── Atlassian Rovo MCP Server Integration ──────────────────────────────────
 
 ATLASSIAN_ROVO_MCP_URL = "https://mcp.atlassian.com/v1/mcp"
+# The platform inventory discovery publishes: exactly these global rows are Rovo's, not every MCP row.
+ATLASSIAN_ROVO_CATALOG = ManagedMCPCatalog("Atlassian Rovo", ATLASSIAN_ROVO_MCP_URL, "atlassian_rovo_")
 
 ATLASSIAN_ROVO_CONFIG_TOOL: AtlassianRovoConfigTool = {
     "name": "atlassian_rovo",
@@ -253,8 +211,6 @@ async def seed_atlassian_rovo_config():
     If the env var ATLASSIAN_API_KEY is set, it will be written into the tool config
     so the platform is immediately ready without manual UI setup.
     """
-    import os
-
     env_key = os.environ.get("ATLASSIAN_API_KEY", "").strip()
 
     async with connection_ctx():
@@ -280,7 +236,7 @@ async def seed_atlassian_rovo_config():
                     "config": initial_config,
                     "config_schema": config_schema,
                     "mcp_server_url": ATLASSIAN_ROVO_MCP_URL,
-                    "mcp_server_name": "Atlassian Rovo",
+                    "mcp_server_name": ATLASSIAN_ROVO_CATALOG.server_name,
                     "source": "admin",
                 }
             )
@@ -300,10 +256,7 @@ async def seed_atlassian_rovo_config():
 
 
 async def get_atlassian_api_key() -> str:
-    """Read the Atlassian API key from the platform config tool."""
-    tool = await tool_dao.get_by_name("atlassian_rovo")
-    if tool and tool.config:
-        api_key = tool.config.get("api_key")
-        if isinstance(api_key, str):
-            return api_key
-    return ""
+    """The platform Rovo key: the config tool's stored key, else the ATLASSIAN_API_KEY env fallback."""
+    tool = await tool_dao.get_by_name(ATLASSIAN_ROVO_CONFIG_TOOL["name"])
+    stored = tool.config.get("api_key") if tool else None
+    return stored if isinstance(stored, str) and stored else os.environ.get("ATLASSIAN_API_KEY", "").strip()

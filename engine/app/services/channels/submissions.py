@@ -80,6 +80,8 @@ class ChannelEvent:
     provider_timestamp: datetime | None = None
     provider_account_id: str | None = None
     provider_timestamp_source: str | None = None
+    # The login the event was polled under: acceptance refuses it once the channel row belongs to another login.
+    login_generation: str | None = None
     personal_source: PersonalSource | None = None
     stream_source: StreamSource | None = None
     zalo_source: ZaloSource | None = None
@@ -121,6 +123,10 @@ class ChannelEvent:
             separators=(",", ":"),
         )
         return "v1:" + hashlib.sha256(canonical.encode()).hexdigest()
+
+
+class ChannelLoginChangedError(Exception):
+    """The login an event was received under no longer owns its channel row: nothing of the event is accepted."""
 
 
 @dataclass(slots=True)
@@ -180,7 +186,7 @@ async def _authorize(event: ChannelEvent) -> tuple[AgentRecord, UserRecord]:
         return await resolve_personal_sender(event.personal_source, event.agent_id)
     config = (
         await lock_channel_source(event.config_id)
-        if event.stream_source is not None
+        if event.stream_source is not None or event.login_generation is not None
         else await channel_config_dao.get(event.config_id)
     )
     if (
@@ -191,6 +197,8 @@ async def _authorize(event: ChannelEvent) -> tuple[AgentRecord, UserRecord]:
         or (event.provider == "whatsapp" and (config.extra_config or {}).get("mode") == "personal_qr")
     ):
         raise HTTPException(403, "Channel configuration is unavailable")
+    if event.login_generation is not None and config.login_generation != event.login_generation:
+        raise ChannelLoginChangedError
     if event.stream_source is not None:
         check_stream_source(config, event.stream_source)
     elif connection_mode(config) == STREAM_MODES.get(config.channel_type):

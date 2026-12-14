@@ -26,6 +26,7 @@ class ChannelConfigRecord:
     is_connected: bool = False
     last_tested_at: datetime | None = None
     extra_config: JsonObject = field(default_factory=dict[str, JsonValue])
+    login_generation: str = ""
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -44,6 +45,7 @@ class ChannelConfigRecord:
             is_connected=bool(row.get("is_connected", False)),
             last_tested_at=datetime_from_row(row.get("last_tested_at")),
             extra_config=extra,
+            login_generation=str_from_row(row.get("login_generation")),
             created_at=datetime_from_row(row.get("created_at")),
             updated_at=datetime_from_row(row.get("updated_at")),
         )

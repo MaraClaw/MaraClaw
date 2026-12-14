@@ -4,8 +4,10 @@ Runs at image build time, after the application and the baked weights are in pla
 
     python /app/scripts/verify_docling.py
 
-It reads `DOCLING_ARTIFACTS_PATH` like the engine does, requires the offline switches the image sets, and converts the
-supported.docx, supported.pdf and table_image.pdf fixtures through `convert_document`. The PDFs take the standard pipeline
+It reads `DOCLING_ARTIFACTS_PATH` like the engine does, requires the offline switches the image sets, refuses weights that
+are not the artifact `scripts/fetch_docling_models.py` seals for this image's lock and pins (every file is hashed again
+against the seal; a partial, damaged or stale artifact stops here), and converts the supported.docx, supported.pdf and
+table_image.pdf fixtures through `convert_document`. The PDFs take the standard pipeline
 from the baked layout, TableFormer and RapidOCR weights: table_image.pdf must come back with its table rows and the text of
 its picture. The granite-docling weights only have to be there: a CPU run of them takes minutes per page.
 """
@@ -32,7 +34,7 @@ def main() -> int:
     sys.path.insert(0, str(ENGINE))
     from app.config import get_settings
     from app.services.document_parser import DocumentParseError, convert_document
-    from scripts.fetch_docling_models import WEIGHT_DIRECTORIES
+    from scripts.fetch_docling_models import ArtifactError, check_artifact
 
     print(f"python={sys.version.split()[0]}")
     print(f"docling={importlib.metadata.version('docling')}")
@@ -41,12 +43,12 @@ def main() -> int:
             print(f"{switch} must be 1: the image has to parse without a network", file=sys.stderr)
             return 1
     artifacts = Path(get_settings().DOCLING_ARTIFACTS_PATH)
-    for name in WEIGHT_DIRECTORIES:
-        directory = artifacts / name
-        if not directory.is_dir() or not any(not entry.name.startswith(".") for entry in directory.iterdir()):
-            print(f"missing or empty model weights: {directory}", file=sys.stderr)
-            return 1
-        print(f"weights_ok={name}")
+    try:
+        check_artifact(artifacts)
+    except ArtifactError as exc:
+        print(f"{artifacts} is not the pinned docling weights artifact: {exc}", file=sys.stderr)
+        return 1
+    print(f"weights_ok={artifacts}")
     for name, needles in CONVERSIONS:
         try:
             markdown = convert_document((FIXTURES / name).read_bytes(), name)

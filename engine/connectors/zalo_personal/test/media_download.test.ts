@@ -10,6 +10,7 @@ import { MediaFault } from '../src/media_protocol.js';
 import { MediaOffers } from '../src/media_offers.js';
 import { MediaTransport } from '../src/media_transport.js';
 import type { ChildPayload } from '../src/protocol.js';
+import { collect, recordAllocations, serve } from './media_support.js';
 
 const cookies = { getCookieString: async (_url: string) => '', setCookie: async (_cookie: string, _url: string) => undefined };
 const signal = new AbortController().signal;
@@ -25,9 +26,10 @@ test('only exact HTTPS hosts and globally routable DNS answers are eligible, inc
     '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:a00:1', '2001:db8::1']) assert.equal(publicAddress(address), false, address);
   assert.equal(publicAddress('8.8.8.8'), true);
   assert.equal(publicAddress('2606:4700:4700::1111'), true);
-  await assert.rejects(downloadMedia('https://media.example/a', 100, { hosts: [], cookies, signal }), { code: 'forbidden' });
+  await assert.rejects(collect(downloadMedia('https://media.example/a', 100, { hosts: [], cookies, signal })), { code: 'forbidden' });
   context.mock.method(dns, 'lookup', async () => [{ address: '8.8.8.8', family: 4 }, { address: '10.0.0.1', family: 4 }]);
-  await assert.rejects(downloadMedia('https://media.example/a', 100, { hosts: ['media.example'], cookies, signal }), { code: 'forbidden' });
+  await assert.rejects(collect(downloadMedia('https://media.example/a', 100, { hosts: ['media.example'], cookies, signal })),
+    { code: 'forbidden' });
   assert.equal(requests, 0);
 });
 
@@ -58,16 +60,16 @@ test('redirects revalidate the full URL and cookie jar per hop, cap streamed byt
   const jar = { getCookieString: async (url: string) => { lookedUp.push(url); return `cookie-for:${url}`; },
     setCookie: async (cookie: string, url: string) => { set.push(`${url}:${cookie}`); } };
   const contextValue = { hosts: ['media.example'], cookies: jar, signal };
-  assert.deepEqual(await downloadMedia('https://media.example/first', 5, contextValue), Buffer.from('abc'));
+  assert.deepEqual(await collect(downloadMedia('https://media.example/first', 5, contextValue)), Buffer.from('abc'));
   assert.deepEqual(lookedUp, ['https://media.example/first', 'https://media.example/second?token=private']);
   assert.deepEqual(set, ['https://media.example/first:session=secret; Path=/']);
   scenario = 'external';
-  await assert.rejects(downloadMedia('https://media.example/first', 5, contextValue), { code: 'forbidden', message: 'forbidden' });
+  await assert.rejects(collect(downloadMedia('https://media.example/first', 5, contextValue)), { code: 'forbidden', message: 'forbidden' });
   assert.equal(visited.includes('https://evil.example/private'), false);
   scenario = 'oversize';
-  await assert.rejects(downloadMedia('https://media.example/direct', 5, contextValue), { code: 'too_large' });
+  await assert.rejects(collect(downloadMedia('https://media.example/direct', 5, contextValue)), { code: 'too_large' });
   scenario = 'encoded';
-  await assert.rejects(downloadMedia('https://media.example/direct', 5, contextValue), { code: 'download_failed' });
+  await assert.rejects(collect(downloadMedia('https://media.example/direct', 5, contextValue)), { code: 'download_failed' });
 });
 
 test('unknown attachment shapes are skipped and bounded stages reject sequence, digest and deadline violations', context => {
@@ -100,4 +102,51 @@ test('unknown attachment shapes are skipped and bounded stages reject sequence, 
   media.receive({ ...common, type: 'media_put', transfer_id: 'fresh', size: 3, sha256 });
   context.mock.timers.tick(120000);
   assert.deepEqual(frames.at(-1), { type: 'media_error', transfer_id: 'fresh', code: 'expired' });
+});
+
+const url = 'https://media.example/body';
+const everything = 50 * 1024 * 1024;
+const allowed = { hosts: ['media.example'], cookies };
+
+test('a body leaves as 64 KiB frames whatever size the provider chunks have, never allocating the permitted size', async context => {
+  const body = Buffer.from(Array.from({ length: 200_000 }, (_value, index) => index % 251));
+  const pieces: Buffer[] = [];
+  let offset = 0;
+  for (const size of [1, 40_000, 70_000, 5, 89_994]) {
+    pieces.push(body.subarray(offset, offset + size));
+    offset += size;
+  }
+  const served = serve(context, pieces);
+  const allocated = recordAllocations(context);
+  const frames: Buffer[] = [];
+  for await (const frame of downloadMedia(url, everything, { ...allowed, signal })) frames.push(frame);
+  assert.ok(Math.max(...allocated) < 1024 * 1024, `allocated ${Math.max(...allocated)} bytes for a 200000 byte body`);
+  assert.deepEqual(frames.map(frame => frame.length), [65_536, 65_536, 65_536, 3_392]);
+  assert.deepEqual(Buffer.concat(frames), body);
+  assert.equal(served.response?.destroyed, true);
+});
+
+test('a body with no bytes is a failed download, not an empty file', async context => {
+  serve(context, []);
+  await assert.rejects(collect(downloadMedia(url, everything, { ...allowed, signal })), { code: 'download_failed' });
+});
+
+test('the provider body is closed when the consumer stops while holding a frame', async context => {
+  const served = serve(context, [Buffer.alloc(70_000, 1)], 'unfinished');
+  const frames = downloadMedia(url, everything, { ...allowed, signal });
+  assert.equal((await frames.next()).done, false);
+  assert.equal(served.response?.destroyed, false);
+  await frames.return(undefined);
+  assert.equal(served.response?.destroyed, true);
+  assert.equal(served.response?.readableEnded, false);
+});
+
+test('the provider body is closed the moment the signal aborts, and the next frame reports expiry', async context => {
+  const served = serve(context, [Buffer.alloc(70_000, 1)], 'unfinished');
+  const controller = new AbortController();
+  const frames = downloadMedia(url, everything, { ...allowed, signal: controller.signal });
+  assert.equal((await frames.next()).done, false);
+  controller.abort();
+  assert.equal(served.response?.destroyed, true);
+  await assert.rejects(frames.next(), { code: 'expired' });
 });

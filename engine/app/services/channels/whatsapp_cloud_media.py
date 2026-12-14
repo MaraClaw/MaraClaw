@@ -18,10 +18,12 @@ from app.services.channels.media_limits import (
     MediaTooLargeError,
     deadline_note,
     read_capped,
+    spool_capped,
     too_large_note,
 )
+from app.services.channels.media_spool import media_spool
 from app.services.channels.submissions import ChannelEvent
-from app.services.storage import store_agent_upload
+from app.services.storage import store_agent_upload_source
 
 
 class _MediaURL(httpx.URL):
@@ -43,45 +45,46 @@ async def enrich_media(config: ChannelConfigRecord, event: ChannelEvent, media: 
         raise HTTPException(503, "WhatsApp API version is invalid")
     headers = {"Authorization": f"Bearer {config.app_secret or ''}"}
     budget = MediaBudget.for_acknowledgement()
-    try:
-        async with (
-            budget.window(),
-            public_http_client(timeout=30, origin="https://graph.facebook.com") as client,
-            client.stream(
-                "GET",
-                f"https://graph.facebook.com/{version}/{quote(media_id, safe='')}",
-                headers=headers,
-                params={"phone_number_id": config.app_id or ""},
-            ) as response,
-        ):
-            metadata = json_loads_object(await read_capped(response, 64 * 1024, budget))
-        url = httpx.URL(json_as_str_or(metadata.get("url")))
-        if (
-            url.scheme != "https"
-            or url.host != "lookaside.fbsbx.com"
-            or url.port not in (None, 443)
-            or url.userinfo
-            or url.fragment
-        ):
-            raise OutboundPolicyError("Untrusted WhatsApp media destination")
-        limit = budget.limit_for(filename)
-        async with budget.window(), public_http_client(timeout=60, origin="https://lookaside.fbsbx.com") as client:
-            request = client.build_request("GET", "https://lookaside.fbsbx.com/[redacted]", headers=headers)
-            request.url = _MediaURL(url)
-            response = await client.send(request, stream=True, follow_redirects=False)
-            try:
-                data = await read_capped(response, limit, budget)
-            finally:
-                await response.aclose()
-        budget.check()
-    except MediaTooLargeError as exc:
-        return event, f"{event.text}\n{too_large_note(filename, exc.limit)}".strip()
-    except MediaDeadlineError:
-        return event, f"{event.text}\n{deadline_note(filename)}".strip()
-    except httpx.HTTPError:
-        raise HTTPException(503, "WhatsApp media download failed") from None
-    _, path, _ = await store_agent_upload(
-        config.agent_id, filename, data, content_type=json_as_str_or(media.get("mime_type")) or None
-    )
+    with media_spool() as spool:
+        try:
+            async with (
+                budget.window(),
+                public_http_client(timeout=30, origin="https://graph.facebook.com") as client,
+                client.stream(
+                    "GET",
+                    f"https://graph.facebook.com/{version}/{quote(media_id, safe='')}",
+                    headers=headers,
+                    params={"phone_number_id": config.app_id or ""},
+                ) as response,
+            ):
+                metadata = json_loads_object(await read_capped(response, 64 * 1024, budget))
+            url = httpx.URL(json_as_str_or(metadata.get("url")))
+            if (
+                url.scheme != "https"
+                or url.host != "lookaside.fbsbx.com"
+                or url.port not in (None, 443)
+                or url.userinfo
+                or url.fragment
+            ):
+                raise OutboundPolicyError("Untrusted WhatsApp media destination")
+            limit = budget.limit_for(filename)
+            async with budget.window(), public_http_client(timeout=60, origin="https://lookaside.fbsbx.com") as client:
+                request = client.build_request("GET", "https://lookaside.fbsbx.com/[redacted]", headers=headers)
+                request.url = _MediaURL(url)
+                response = await client.send(request, stream=True, follow_redirects=False)
+                try:
+                    await spool_capped(response, spool, limit, budget)
+                finally:
+                    await response.aclose()
+            budget.check()
+        except MediaTooLargeError as exc:
+            return event, f"{event.text}\n{too_large_note(filename, exc.limit)}".strip()
+        except MediaDeadlineError:
+            return event, f"{event.text}\n{deadline_note(filename)}".strip()
+        except httpx.HTTPError:
+            raise HTTPException(503, "WhatsApp media download failed") from None
+        _, path, _ = await store_agent_upload_source(
+            config.agent_id, filename, spool.source(), content_type=json_as_str_or(media.get("mime_type")) or None
+        )
     reference = ChatAttachment(path=path, name=PurePosixPath(path).name)
     return replace(event, attachments=(reference,)), f"{event.text}\n[file:{path}]".strip()

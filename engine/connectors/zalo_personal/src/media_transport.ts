@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { ChildPayload, ParentFrame, SendCommand } from './protocol.js';
 import { assertNever } from './protocol.js';
-import { CHUNK_BYTES, FILE_BYTES, IMAGE_BYTES, MEDIA_TIMEOUT_MS, MediaFault } from './media_protocol.js';
+import { FILE_BYTES, IMAGE_BYTES, MEDIA_TIMEOUT_MS, MediaFault } from './media_protocol.js';
 import { MediaOffers } from './media_offers.js';
 import { downloadMedia } from './media_download.js';
 import type { MediaCookies } from './media_download.js';
@@ -85,18 +85,22 @@ export class MediaTransport {
     this.bytes += FILE_BYTES;
     try {
       const offer = this.offers.get(frame.message_id, frame.source_id);
-      const data = await downloadMedia(offer.href, Math.min(frame.limit, offer.kind === 'image' ? IMAGE_BYTES : FILE_BYTES),
-        { hosts: this.host.hosts, cookies: this.host.cookies(), signal: controller.signal });
-      for (let offset = 0, seq = 0; offset < data.length; offset += CHUNK_BYTES, seq++) {
+      const digest = createHash('sha256');
+      let size = 0;
+      let seq = 0;
+      // One frame at a time: the next one is not read from the provider until the receiver has acknowledged this one.
+      for await (const chunk of downloadMedia(offer.href, Math.min(frame.limit, offer.kind === 'image' ? IMAGE_BYTES : FILE_BYTES),
+        { hosts: this.host.hosts, cookies: this.host.cookies(), signal: controller.signal })) {
         controller.signal.throwIfAborted();
+        digest.update(chunk);
+        size += chunk.length;
         const ack = new Promise<void>((resolve, reject) => { state.ack = { seq, resolve, reject }; });
-        this.host.emit({ type: 'media_chunk', transfer_id: frame.transfer_id, seq,
-          data: data.subarray(offset, offset + CHUNK_BYTES).toString('base64') });
+        this.host.emit({ type: 'media_chunk', transfer_id: frame.transfer_id, seq, data: chunk.toString('base64') });
         await ack;
+        seq++;
       }
       if (!this.active || controller.signal.aborted) return;
-      this.host.emit({ type: 'media_end', transfer_id: frame.transfer_id, size: data.length,
-        sha256: createHash('sha256').update(data).digest('hex') });
+      this.host.emit({ type: 'media_end', transfer_id: frame.transfer_id, size, sha256: digest.digest('hex') });
     } catch (error) { if (this.downloads.has(frame.transfer_id)) this.error(frame.transfer_id, error); }
     finally { this.remove(frame.transfer_id); }
   }

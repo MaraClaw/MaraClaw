@@ -16,6 +16,7 @@ from app.core.json_types import JsonObject, http_header, json_as_str_or, json_ob
 from app.core.permissions import check_agent_access, is_agent_creator
 from app.core.security import get_current_user
 from app.dao.channel_config_dao import channel_config_dao
+from app.process_roles import parse_process_roles, role_enabled
 from app.records.user import UserRecord
 from app.schemas.schemas import ChannelConfigOut
 from app.services.channels.config import get_channel_config_metadata
@@ -28,12 +29,6 @@ settings = get_settings()
 
 class WeChatQRCodePayload(TypedDict, total=False):
     route_tag: str
-
-
-def _role_enabled(*required: str) -> bool:
-    raw = (settings.PROCESS_ROLE or "all").strip().lower()
-    roles = {part.strip() for part in raw.split(",") if part.strip()} or {"all"}
-    return "all" in roles or any(role in roles for role in required)
 
 
 def _route_tag(data: WeChatQRCodePayload | None = None) -> str | None:
@@ -111,6 +106,8 @@ async def get_wechat_qrcode_status(
         if route_tag not in (None, ""):
             extra["route_tag"] = route_tag
 
+        # A new login generation fences out every poll that started under the previous one.
+        login_generation = uuid.uuid4().hex
         if existing:
             _ = await channel_config_dao.update(
                 db_obj=existing,
@@ -118,6 +115,7 @@ async def get_wechat_qrcode_status(
                     "app_id": payload.get("ilink_bot_id", ""),
                     "app_secret": payload.get("bot_token", ""),
                     "extra_config": extra,
+                    "login_generation": login_generation,
                     "is_configured": True,
                     "is_connected": False,
                 },
@@ -130,12 +128,13 @@ async def get_wechat_qrcode_status(
                     "app_id": payload.get("ilink_bot_id", ""),
                     "app_secret": payload.get("bot_token", ""),
                     "extra_config": extra,
+                    "login_generation": login_generation,
                     "is_configured": True,
                     "is_connected": False,
                 }
             )
 
-        if _role_enabled("connector"):
+        if role_enabled(parse_process_roles(settings.PROCESS_ROLE), "connector"):
             from app.api.background_tasks import schedule_background_task
 
             schedule_background_task(wechat_poll_manager.start_client(agent_id), "start WeChat polling client")
@@ -179,5 +178,7 @@ async def delete_wechat_channel(agent_id: uuid.UUID, current_user: UserRecord = 
     if not config:
         raise HTTPException(status_code=404, detail="WeChat not configured")
 
-    await wechat_poll_manager.stop_client(agent_id)
+    # Deleting first revokes the login: a poll that was suspended meanwhile can store nothing when it resumes.
     _ = await channel_config_dao.delete(record_id=config.id)
+    if role_enabled(parse_process_roles(settings.PROCESS_ROLE), "connector"):
+        await wechat_poll_manager.stop_client(agent_id)

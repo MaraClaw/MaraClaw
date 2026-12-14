@@ -1,10 +1,11 @@
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from botocore.exceptions import ClientError
 
 from app.records.chat_attachment import ChatAttachment
+from app.services.channels.media_spool import media_spool
 from app.services.storage_runtime import agent_files
 from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
@@ -12,6 +13,18 @@ from app.services.storage_runtime.s3 import S3StorageBackend
 from s3_wire_server import S3Server
 
 
+async def store_upload(payload: str, agent_id: UUID, filename: str, data: bytes) -> tuple[str, str]:
+    """Store ``data`` as a channel attachment, from bytes or from a filled attachment spool."""
+    if payload == "bytes":
+        key, path, _ = await agent_files.store_agent_upload(agent_id, filename, data)
+        return key, path
+    with media_spool() as spool:
+        spool.write(data)
+        key, path, _ = await agent_files.store_agent_upload_source(agent_id, filename, spool.source())
+    return key, path
+
+
+@pytest.mark.parametrize("payload", ["bytes", "spool"])
 @pytest.mark.parametrize(
     "filename",
     [
@@ -27,7 +40,7 @@ from s3_wire_server import S3Server
     ],
 )
 async def test_channel_upload_retains_both_files_when_names_repeat(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, filename: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, filename: str, payload: str
 ) -> None:
     # Given: the configured backend already contains a same-name IM attachment.
     storage = LocalStorageBackend(str(tmp_path))
@@ -35,8 +48,8 @@ async def test_channel_upload_retains_both_files_when_names_repeat(
     agent_id = uuid4()
     first_key, first_path, _ = await agent_files.store_agent_upload(agent_id, filename, b"original")
 
-    # When: a later message sends different bytes with that filename.
-    second_key, second_path, _ = await agent_files.store_agent_upload(agent_id, filename, b"later")
+    # When: a later message sends different bytes with that filename, as bytes or from its download spool.
+    second_key, second_path = await store_upload(payload, agent_id, filename, b"later")
 
     # Then: both chat references resolve to their original bytes.
     assert first_path != second_path
