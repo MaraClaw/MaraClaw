@@ -12,15 +12,17 @@ from app.records.agent import AgentRecord
 from app.records.channel_media import StoredFile
 from app.records.chat_attachment import ChatAttachment
 from app.services.agent_manager import agent_manager
+from app.services.channels.media_spool import MediaSpool
 from app.services.openclaw_transcript import recover_media
 from app.services.openclaw_update_exclusion import guest_write_section
 from app.services.storage_runtime.agent_files import agent_storage_key
-from app.services.storage_runtime.base import StorageReadLimitExceededError
+from app.services.storage_runtime.base import StorageReadLimitExceededError, WriteCondition
 from app.services.storage_runtime.channel_files import publish_guest_file, read_guest_file
 from app.services.storage_runtime.facade import get_storage_backend, guess_content_type
 
 MAX_FILE_BYTES = 50 * 1024 * 1024
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_HEAD_BYTES = 12
 
 
 @dataclass(slots=True)
@@ -32,18 +34,19 @@ class ChannelMediaError(Exception):
         return self.code
 
 
-def _check_bytes(data: bytes, kind: Literal["image", "file"]) -> None:
+def _check_media(size: int, head: bytes, kind: Literal["image", "file"]) -> None:
+    """Size cap and image signature; ``head`` holds at least the body's first _HEAD_BYTES bytes, or all of a shorter one."""
     match kind:
         case "image":
-            if len(data) > MAX_IMAGE_BYTES:
+            if size > MAX_IMAGE_BYTES:
                 raise ChannelMediaError("image_too_large")
             if not (
-                data.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n"))
-                or (data.startswith(b"RIFF") and data[8:12] == b"WEBP")
+                head.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n"))
+                or (head.startswith(b"RIFF") and head[8:_HEAD_BYTES] == b"WEBP")
             ):
                 raise ChannelMediaError("unsupported_image")
         case "file":
-            if len(data) > MAX_FILE_BYTES:
+            if size > MAX_FILE_BYTES:
                 raise ChannelMediaError("file_too_large")
         case _:
             assert_never(kind)
@@ -55,10 +58,15 @@ def _check_owner(agent: AgentRecord, file: StoredFile) -> None:
 
 
 async def store_inbound_media(
-    agent: AgentRecord, attachment: ChatAttachment, data: bytes, *, kind: Literal["image", "file"]
+    agent: AgentRecord, attachment: ChatAttachment, spool: MediaSpool, *, kind: Literal["image", "file"]
 ) -> StoredFile:
-    """Create one uniquely owned attempt; collisions never replace or own the occupied key."""
-    _check_bytes(data, kind)
+    """Create one uniquely owned attempt streamed from the verified spool; collisions never replace or own the occupied key.
+
+    The spool stays open and owned by the caller: a collision sends the same source again under another name.
+    """
+    source = spool.source()
+    head = await anyio.to_thread.run_sync(source.body().read, _HEAD_BYTES)
+    _check_media(source.size, head, kind)
     storage = get_storage_backend()
     async with guest_write_section(agent.id):
         for _ in range(8):
@@ -67,11 +75,16 @@ async def store_inbound_media(
                 storage_key=agent_storage_key(agent.id, path),
                 path=path,
                 name=attachment.name,
-                size=len(data),
-                sha256=hashlib.sha256(data).hexdigest(),
+                size=source.size,
+                sha256=spool.sha256,
                 kind=kind,
             )
-            created = await storage.create_bytes_if_absent(file.storage_key, data, guess_content_type(file.name))
+            created = await storage.write_source_if_match(
+                file.storage_key,
+                source,
+                condition=WriteCondition(require_absent=True),
+                content_type=guess_content_type(file.name),
+            )
             if created.ok:
                 return file
             if not created.conflict:
@@ -87,7 +100,7 @@ async def read_stored_media(agent: AgentRecord, file: StoredFile) -> bytes:
         raise ChannelMediaError("stored_file_changed") from None
     if len(data) != file.size or hashlib.sha256(data).hexdigest() != file.sha256:
         raise ChannelMediaError("stored_file_changed")
-    _check_bytes(data, file.kind)
+    _check_media(len(data), data, file.kind)
     return data
 
 
@@ -113,7 +126,7 @@ async def snapshot_reply_file(agent: AgentRecord, attachment: ChatAttachment) ->
     if suffix == ".gif" or data.startswith((b"GIF87a", b"GIF89a")):
         raise ChannelMediaError("unsupported_image")
     kind: Literal["image", "file"] = "image" if suffix in (".jpg", ".jpeg", ".png", ".webp") else "file"
-    _check_bytes(data, kind)
+    _check_media(len(data), data, kind)
     digest = hashlib.sha256(data).hexdigest()
     path = f"workspace/uploads/zalo/replies/{digest}/{attachment.name}"
     file = StoredFile(

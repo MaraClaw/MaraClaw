@@ -11,6 +11,7 @@ from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStre
 from pydantic import JsonValue
 
 from app.records.channel_media import StoredFile
+from app.services.channels.media_spool import MediaSpool
 from app.services.channels.zalo_personal_protocol import (
     MediaAck,
     MediaChunk,
@@ -96,7 +97,7 @@ class MediaTransport:
         except TimeoutError:
             raise MediaTransferError("expired") from None
 
-    async def download(self, message: Message) -> bytes:
+    async def download(self, message: Message, spool: MediaSpool) -> None:
         media = message.media
         if media is None:
             raise MediaTransferError("invalid")
@@ -105,7 +106,6 @@ class MediaTransport:
             await self.emit(
                 "media_get", transfer.id, message_id=message.message_id, source_id=media.source_id, limit=limit
             )
-            data = bytearray()
             seq = 0
             while True:
                 frame = await transfer.next()
@@ -114,15 +114,16 @@ class MediaTransport:
                         chunk = base64.b64decode(frame.data, validate=True)
                         if frame.seq != seq:
                             raise MediaTransferError("invalid")
-                        if len(data) + len(chunk) > limit:
+                        if spool.size + len(chunk) > limit:
                             raise MediaTransferError("too_large")
-                        data.extend(chunk)
+                        # The acknowledgment releases the bridge's next chunk, so it follows the write, never precedes it.
+                        await anyio.to_thread.run_sync(spool.write, chunk)
                         seq += 1
                         await self.emit("media_ack", transfer.id, seq=frame.seq)
                     case MediaEnd():
-                        if len(data) != frame.size or hashlib.sha256(data).hexdigest() != frame.sha256:
+                        if spool.size != frame.size or spool.sha256 != frame.sha256:
                             raise MediaTransferError("digest_mismatch")
-                        return bytes(data)
+                        return
                     case MediaAck() | MediaReady():
                         raise MediaTransferError("invalid")
                     case _:

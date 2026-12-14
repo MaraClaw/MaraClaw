@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 from tests.test_openclaw_delayed_replies import append, transcript
 from tests.test_openclaw_gateway_rpc import _Turn, wire_terminal
-from tests.zalo_media_fixtures import MediaDatabase, channel_db, media_db, media_message, receipt_db
+from tests.zalo_media_fixtures import MediaDatabase, channel_db, delivering, media_db, media_message, receipt_db
 
 from app.api.websocket import manager
 from app.core.domain.gateway import GatewayMessageStatus
@@ -52,7 +52,7 @@ def statements(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 async def intake_media(world: MediaDatabase) -> tuple[StoredFile, GatewayMessageRecord]:
     """One accepted Zalo Personal event: its stored file and the queued gateway message that carries it."""
-    await intake(world.connection, media_message(), download=AsyncMock(return_value=b"mounted input"))
+    await intake(world.connection, media_message(), download=delivering(b"mounted input"))
     async with connection_ctx() as db:
         row = await db.fetchone("SELECT * FROM channel_event_media")
         assert row is not None
@@ -295,7 +295,7 @@ async def test_no_pool_connection_is_held_while_media_is_materialized_or_the_gue
 @pytest.mark.parametrize("media_db", ["local", "s3"], indirect=True)
 async def test_normal_terminal_file_only_completion_is_durable_and_visible(media_db, monkeypatch, source):
     world = media_db
-    await intake(world.connection, media_message(), download=AsyncMock(return_value=b"input"))
+    await intake(world.connection, media_message(), download=delivering(b"input"))
     async with connection_ctx() as db:
         row = await db.fetchone("SELECT gateway_message_id FROM channel_event_media")
         assert row is not None
@@ -350,7 +350,7 @@ async def test_normal_terminal_file_only_completion_is_durable_and_visible(media
 @pytest.mark.parametrize("source", ["missing", "symlink", "foreign"])
 async def test_invalid_output_file_has_explicit_durable_failure_without_attachment(media_db, tmp_path, source):
     world = media_db
-    await intake(world.connection, media_message(), download=AsyncMock(return_value=b"input"))
+    await intake(world.connection, media_message(), download=delivering(b"input"))
     async with connection_ctx() as db:
         row = await db.fetchone("SELECT gateway_message_id FROM channel_event_media")
         assert row is not None

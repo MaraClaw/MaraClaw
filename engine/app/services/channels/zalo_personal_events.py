@@ -11,6 +11,7 @@ from app.dao.zalo_personal_dao import fail, fenced
 from app.dao.zalo_personal_runtime_dao import interrupted, observe
 from app.db.session import connection_ctx
 from app.records.zalo_personal import ZaloConnection
+from app.services.channels.media_spool import MediaSpool
 from app.services.channels.whatsapp_personal_crypto import AuthCipher, AuthKey
 from app.services.channels.zalo_personal_journal import record_result
 from app.services.channels.zalo_personal_protocol import (
@@ -28,7 +29,10 @@ from app.services.channels.zalo_personal_protocol import (
 
 
 async def handle_frame(
-    connection: ZaloConnection, frame: ChildFrame, *, download: Callable[[Message], Awaitable[bytes]] | None = None
+    connection: ZaloConnection,
+    frame: ChildFrame,
+    *,
+    download: Callable[[Message, MediaSpool], Awaitable[None]] | None = None,
 ) -> None:
     match frame:
         case CredsSet():
