@@ -8,6 +8,7 @@ Scope: query-option factories, context providers, session ownership and consumer
 - `admin-audit-options.ts`: validated audit queries (recent list and cursor page).
 - `admission-options.ts`: admission query keys, reads and decision cache updates.
 - `organization-admission-options.ts`: new-organization status/cursor reads (`staleTime: 0`, so a filter or page change always reads the queue again), guarded decisions and credentials-email retry.
+- `organization-renewal-options.ts`: `renewalKeys` (`list`, `detail`, `history` per tenant and invoice). `renewalDetailOptions` polls every 30 s; `renewalHistoryOptions` reads one older window (keyed by the latest attempt id and the boundary, `retry: false`, `staleTime: 0`, never polled) and a 409 invalidates the case. `invalidateRenewalCase` refetches the detail and marks older windows stale without reading them; `resetRenewalCase` drops both. It imports `../lib/*.ts` relatively so Node tests can load it; `use-organization-renewal-mutation.ts` applies the same invalidate/reset after upload and decision.
 - `notification-options.ts`: notification keys, reads, read/archive/restore cache updates.
 - `agent-deletion-options.ts`: deletion queue/detail reads and the approval mutation.
 - `agent-transfer-options.ts`: transfer source/recipient reads and the ownership-transfer mutation.
