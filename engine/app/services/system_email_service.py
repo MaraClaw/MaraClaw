@@ -17,7 +17,7 @@ from typing import Literal, TypedDict
 from uuid import UUID
 
 from app.config import get_settings
-from app.core.email import send_smtp_email
+from app.core.email import SMTPHandoff, send_smtp_email
 from app.core.json_types import json_as_str, json_object_from
 from app.core.logging import get_logger
 from app.core.outbound_policy import OutboundPolicyError
@@ -31,10 +31,15 @@ __all__ = [
     "DEFAULT_EMAIL_TEMPLATES",
     "EMAIL_TEMPLATE_VARIABLES",
     "EmailAttemptOutcome",
+    "EmailHandoffOutcome",
     "EmailTemplate",
     "EmailTemplates",
+    "OutgoingEmail",
+    "SendThreads",
     "SystemEmailConfig",
+    "attempt_config",
     "attempt_email",
+    "attempt_handoff",
     "get_email_templates",
     "render_email_template",
     "resolve_email_config_async",
@@ -58,21 +63,50 @@ class EmailTemplate(TypedDict):
 type EmailTemplates = dict[str, EmailTemplate]
 
 
+type SMTPRefusal = Literal["permanent", "transient"]
+
+
 @dataclass(frozen=True, slots=True)
 class EmailAttemptOutcome:
     """Broadcast SMTP result; error codes never include message content or credentials."""
 
-    kind: Literal["sent", "not_configured", "permanent", "transient"]
+    kind: Literal["sent", "not_configured"] | SMTPRefusal
     error: str | None = None
 
 
-class _SendThreads:
+@dataclass(frozen=True, slots=True)
+class EmailHandoffOutcome:
+    """One handoff: ``transient`` left the relay without the message (safe to retry), ``permanent`` is final, and
+    ``uncertain`` means the payload left and no verdict came back, so the message must never be sent again.
+    """
+
+    kind: Literal["sent", "uncertain"] | SMTPRefusal
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OutgoingEmail:
+    """One plain-text message and the stable Message-ID every attempt of it carries."""
+
+    to: str
+    subject: str
+    body: str
+    message_id: str
+
+
+class SendThreads:
     """SMTP sends running on threads, including ones whose cancelled caller abandoned them."""
 
     def __init__(self) -> None:
         self._lock: threading.Lock = threading.Lock()
         self._running: int = 0
         self._idle: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
+
+    @property
+    def running(self) -> int:
+        """Sends whose thread has not returned yet, whether or not anyone still awaits them."""
+        with self._lock:
+            return self._running
 
     def run(self, send: Callable[[], None]) -> None:
         """Run ``send`` on the current worker thread, counted until it returns."""
@@ -109,12 +143,39 @@ def _resolve(idle: asyncio.Future[None]) -> None:
         idle.set_result(None)
 
 
-_SENDS = _SendThreads()
+_SENDS = SendThreads()
+
+
+_SEND_FAILURES = (smtplib.SMTPException, OSError, ValueError, OutboundPolicyError)
 
 
 async def wait_for_abandoned_sends() -> None:
-    """Return once no ``attempt_email`` SMTP thread is running; each ends within its SMTP timeout."""
+    """Return once no ``attempt_email`` or ``attempt_handoff`` SMTP thread is running; each ends within its timeout."""
     await _SENDS.wait_idle()
+
+
+async def attempt_config(tenant_id: UUID | None) -> SystemEmailConfig | None:
+    """The transport for one attempt, read outside any caller transaction, with every SMTP wait capped at 15 seconds.
+
+    ``None`` means no enabled SMTP; a database error propagates.
+    """
+    resolution = resolve_email_config_async() if tenant_id is None else resolve_email_config_async(tenant_id)
+    config = await asyncio.create_task(resolution, context=Context())
+    return None if config is None else replace(config, smtp_timeout_seconds=min(config.smtp_timeout_seconds, 15))
+
+
+def _refusal(exc: smtplib.SMTPException | OSError | ValueError | OutboundPolicyError) -> tuple[SMTPRefusal, str]:
+    match exc:
+        case smtplib.SMTPRecipientsRefused():
+            codes = [code for code, _message in exc.recipients.values()]
+            permanent = bool(codes) and all(500 <= code < 600 for code in codes)
+            return ("permanent" if permanent else "transient"), "recipient_refused"
+        case smtplib.SMTPResponseException():
+            return ("permanent" if 500 <= exc.smtp_code < 600 else "transient"), f"smtp_{exc.smtp_code}"
+        case smtplib.SMTPNotSupportedError() | ValueError() | OutboundPolicyError():
+            return "permanent", type(exc).__name__
+        case _:
+            return "transient", type(exc).__name__
 
 
 async def attempt_email(
@@ -125,32 +186,44 @@ async def attempt_email(
     Cancellation propagates, even while the native SMTP thread is still running.
     The worker must then exit without settling or starting another batch.
     """
-    resolution = resolve_email_config_async() if tenant_id is None else resolve_email_config_async(tenant_id)
-    config = await asyncio.create_task(resolution, context=Context())
+    config = await attempt_config(tenant_id)
     if config is None:
         return EmailAttemptOutcome("not_configured", "not_configured")
-    send = partial(
-        _send_email_with_config_sync,
-        replace(config, smtp_timeout_seconds=min(config.smtp_timeout_seconds, 15)),
-        to,
-        subject,
-        body,
-        message_id=message_id,
-    )
+    send = partial(_send_email_with_config_sync, config, to, subject, body, message_id=message_id)
     try:
         await SYSTEM_EMAIL_LANE.run(partial(Context().run, partial(_SENDS.run, send)), abandon_on_cancel=True)
-    except smtplib.SMTPRecipientsRefused as exc:
-        codes = [code for code, _message in exc.recipients.values()]
-        permanent = bool(codes) and all(500 <= code < 600 for code in codes)
-        return EmailAttemptOutcome("permanent" if permanent else "transient", "recipient_refused")
-    except smtplib.SMTPResponseException as exc:
-        kind = "permanent" if 500 <= exc.smtp_code < 600 else "transient"
-        return EmailAttemptOutcome(kind, f"smtp_{exc.smtp_code}")
-    except (smtplib.SMTPNotSupportedError, ValueError, UnicodeError, OutboundPolicyError) as exc:
-        return EmailAttemptOutcome("permanent", type(exc).__name__)
-    except (smtplib.SMTPException, OSError) as exc:
-        return EmailAttemptOutcome("transient", type(exc).__name__)
+    except _SEND_FAILURES as exc:
+        return EmailAttemptOutcome(*_refusal(exc))
     return EmailAttemptOutcome("sent")
+
+
+async def attempt_handoff(config: SystemEmailConfig, email: OutgoingEmail, threads: SendThreads) -> EmailHandoffOutcome:
+    """Hand one message to the relay of ``config`` (from ``attempt_config``) and report how far it got; no DB I/O.
+
+    A failure once the payload began to leave is ``uncertain`` unless the relay answered it (a 4xx or 5xx DATA reply
+    is a refusal), and a failure after the relay accepted the message (a refused QUIT) is ``sent``. Cancellation
+    propagates at once; the thread goes on and counts in ``threads`` and ``wait_for_abandoned_sends`` until it returns.
+    """
+    handoff = SMTPHandoff()
+    send = partial(
+        _send_email_with_config_sync,
+        config,
+        email.to,
+        email.subject,
+        email.body,
+        message_id=email.message_id,
+        handoff=handoff,
+    )
+    counted = partial(Context().run, partial(_SENDS.run, partial(threads.run, send)))
+    try:
+        await SYSTEM_EMAIL_LANE.run(counted, abandon_on_cancel=True)
+    except _SEND_FAILURES as exc:
+        if handoff.accepted:
+            return EmailHandoffOutcome("sent")
+        if handoff.payload_started and not isinstance(exc, smtplib.SMTPDataError):
+            return EmailHandoffOutcome("uncertain", type(exc).__name__)
+        return EmailHandoffOutcome(*_refusal(exc))
+    return EmailHandoffOutcome("sent")
 
 
 async def send_system_email(to: str, subject: str, body: str, *, tenant_id: UUID | None = None) -> None:
@@ -181,9 +254,15 @@ async def send_with_config(config: SystemEmailConfig, to: str, subject: str, bod
 
 
 def _send_email_with_config_sync(
-    config: SystemEmailConfig, to: str, subject: str, body: str, *, message_id: str | None = None
+    config: SystemEmailConfig,
+    to: str,
+    subject: str,
+    body: str,
+    *,
+    message_id: str | None = None,
+    handoff: SMTPHandoff | None = None,
 ) -> None:
-    """Send email with provided config."""
+    """Send email with provided config; `handoff` records how far the send got."""
     msg = MIMEMultipart()
     msg["From"] = formataddr((config.from_name, config.from_address))
     msg["To"] = to
@@ -203,6 +282,7 @@ def _send_email_with_config_sync(
         use_ssl=config.smtp_ssl,
         timeout=config.smtp_timeout_seconds,
         public_only=config.public_only,
+        handoff=handoff,
     )
 
 
