@@ -56,6 +56,10 @@ text and the files already stored are still accepted, and the receipt fingerprin
 attachment ID. Accepting the event (`accept_channel_event`, one database transaction) and the replay check before
 the fetch run outside the budget.
 
+Slack, Telegram and WhatsApp Cloud write each file body to an unlinked temporary file as it downloads and store it from
+there once the download response is closed, so an attachment is never held in engine memory whole. The file is removed
+when its store returns or fails, when the deadline stops the store from starting, and when the delivery is cancelled.
+
 Slack, Telegram and WhatsApp Cloud also take a short in-flight claim before they fetch (Redis, keyed like the event receipt,
 lasting the budget plus ten seconds, which covers the replay check and the acceptance transaction that run
 outside the budget). A provider redelivery that arrives while the first delivery still holds the claim is

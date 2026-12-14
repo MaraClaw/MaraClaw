@@ -26,6 +26,7 @@ from app.services.channels.media_limits import (
 from app.services.document_parser import IMAGE_UPLOAD_MAX_BYTES
 from app.services.storage_runtime.quota_errors import StorageQuotaError
 from channel_media_fixtures import (
+    HANG_GUARD_SECONDS,
     ClaimStore,
     ClockedStream,
     CountingStream,
@@ -38,11 +39,12 @@ from channel_media_fixtures import (
     serve,
     set_ack_budget,
     set_attachment_limit,
+    spool_files,
     store_overrunning_the_deadline,
 )
 from channel_shared_webhook_fixtures import context, pipeline
 
-__all__ = ["ack_clock", "claim_store", "context", "pipeline"]
+__all__ = ["ack_clock", "claim_store", "context", "pipeline", "spool_files"]
 
 
 @pytest.fixture(autouse=True)
@@ -144,7 +146,7 @@ def slack_acceptance(pipeline, monkeypatch):
     config = pipeline[4]
     config.channel_type, config.app_secret = "slack", "xoxb-token"
     upload = AsyncMock(return_value=("key", "workspace/uploads/photo.png", "path"))
-    monkeypatch.setattr(slack_submissions, "store_agent_upload", upload)
+    monkeypatch.setattr(slack_submissions, "store_agent_upload_source", upload)
     return config, upload, pipeline[6], pipeline[7]
 
 
@@ -482,7 +484,7 @@ async def test_slacks_final_retry_proceeds_despite_a_held_claim_and_the_receipt_
 
 
 async def test_a_slack_file_fetched_as_the_deadline_passes_is_not_stored_and_every_file_gets_a_note(
-    slack_acceptance, ack_clock, monkeypatch
+    slack_acceptance, ack_clock, monkeypatch, spool_files
 ):
     # Given: a 2 second budget, and a first file whose body ends after it
     config, upload, persist, _ = slack_acceptance
@@ -496,9 +498,11 @@ async def test_a_slack_file_fetched_as_the_deadline_passes_is_not_stored_and_eve
     serve(monkeypatch, handler)
     # When
     await slack_submissions.accept_slack_event(config, slack_body(SMALL_FILES))
-    # Then: the file was fetched but not stored, the others were never requested, and each has a note
+    # Then: the file was fetched but not stored, its spool is gone, the others were never requested, and each has a note
     assert requested == ["/file1.txt"]
     upload.assert_not_awaited()
+    assert spool_files
+    assert all(spool.closed for spool in spool_files)
     assert persist.await_args.kwargs["attachments"] == ()
     expected = "\n".join(["see attached", *(deadline_note(f"file{n}.txt") for n in (1, 2, 3))])
     assert persist.await_args.kwargs["content"] == expected
@@ -511,7 +515,10 @@ async def test_a_slack_store_that_starts_before_the_deadline_runs_to_completion_
     config, upload, persist, _ = slack_acceptance
     set_ack_budget(monkeypatch, 2.0)
 
-    async def store(agent_id, filename, data, content_type=None):
+    bodies = []
+
+    async def store(agent_id, filename, source, content_type=None):
+        bodies.append(source.body().read())
         return "key", f"workspace/uploads/{filename}", None
 
     upload.side_effect = store_overrunning_the_deadline(ack_clock, store)
@@ -524,11 +531,42 @@ async def test_a_slack_store_that_starts_before_the_deadline_runs_to_completion_
     serve(monkeypatch, handler)
     # When
     await slack_submissions.accept_slack_event(config, slack_body(SMALL_FILES[:1]))
-    # Then: the file was stored once and attached, with no note
+    # Then: the file was stored once from its spool and attached, with no note
     assert requested == ["/file1.txt"]
     upload.assert_awaited_once()
+    assert bodies == [b"small"]
     assert [ref.path for ref in persist.await_args.kwargs["attachments"]] == ["workspace/uploads/file1.txt"]
     assert persist.await_args.kwargs["content"] == "see attached\n[file:workspace/uploads/file1.txt]"
+
+
+async def test_a_slack_delivery_cancelled_during_its_store_removes_the_spool(slack_acceptance, monkeypatch):
+    # Given: a store that has taken the file's spool and is still running when the delivery is cancelled
+    config, upload, persist, _ = slack_acceptance
+    storing = anyio.Event()
+    sources = []
+
+    async def store(agent_id, filename, source, content_type=None):
+        sources.append(source)
+        storing.set()
+        await anyio.sleep_forever()
+
+    upload.side_effect = store
+    serve(monkeypatch, lambda _: httpx.Response(200, content=b"file-bytes"))
+
+    async def deliver():
+        await slack_submissions.accept_slack_event(config, slack_body(SMALL_FILES[:1]))
+        storing.set()
+
+    # When
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(deliver)
+        with anyio.fail_after(HANG_GUARD_SECONDS):
+            await storing.wait()
+        tasks.cancel_scope.cancel()
+    # Then: the store was given the spool, which went with the cancelled delivery, and nothing was accepted
+    (source,) = sources
+    assert source.stream.closed
+    persist.assert_not_awaited()
 
 
 async def post_signed_slack_event(monkeypatch, config, *, retry_num=None, payload=None):

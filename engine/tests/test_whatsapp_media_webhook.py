@@ -17,10 +17,13 @@ from app.api import whatsapp
 from app.core.events import RedisPoolOverloadError
 from app.services.channels import submissions, whatsapp_cloud_media
 from app.services.channels.media_limits import READ_CHUNK_BYTES, deadline_note
-from app.services.channels.submissions import AcceptedChannelEvent, ChannelEventConflictError
+from app.services.channels.submissions import AcceptedChannelEvent, ChannelEvent, ChannelEventConflictError
 from app.services.storage_runtime import agent_files
+from app.services.storage_runtime.base import ConditionalWriteResult
 from app.services.storage_runtime.local import LocalStorageBackend
+from app.services.storage_runtime.upload_source import UploadSource
 from channel_media_fixtures import (
+    HANG_GUARD_SECONDS,
     ClaimStore,
     ClockedStream,
     GatedStream,
@@ -30,10 +33,11 @@ from channel_media_fixtures import (
     assert_in_flight_refusal,
     claim_store,
     set_ack_budget,
+    spool_files,
     store_overrunning_the_deadline,
 )
 
-__all__ = ["ack_clock", "claim_store"]
+__all__ = ["ack_clock", "claim_store", "spool_files"]
 
 
 @pytest.fixture(autouse=True)
@@ -282,16 +286,18 @@ async def test_a_media_message_is_not_lost_when_the_delivery_that_held_its_claim
 
 
 async def test_a_whatsapp_file_fetched_as_the_deadline_passes_is_not_stored_and_the_message_is_accepted(
-    cloud_media, ack_clock, monkeypatch
+    cloud_media, ack_clock, monkeypatch, spool_files
 ):
     # Given: a 2 second budget, and a file whose body ends after it
     set_ack_budget(monkeypatch, 2.0)
     cloud_media.serve_file = lambda _: httpx.Response(200, stream=ClockedStream(ack_clock, 3.0))
     # When
     response = await cloud_media.post()
-    # Then: the file was fetched but not stored, and the message was accepted with a note
+    # Then: the file was fetched but not stored, its spool is gone, and the message was accepted with a note
     assert (response.status_code, response.json()) == (200, {"ok": True})
     assert not await cloud_media.storage.list_dir(str(AGENT_ID))
+    assert spool_files
+    assert all(spool.closed for spool in spool_files)
     assert cloud_media.accept.await_args.args[0].attachments == ()
     assert cloud_media.accept.await_args.kwargs["content"] == deadline_note("report.xlsx")
 
@@ -301,16 +307,58 @@ async def test_a_whatsapp_store_that_starts_before_the_deadline_runs_to_completi
 ):
     # Given: a 2 second budget, and a store that starts in time and finishes after the deadline
     set_ack_budget(monkeypatch, 2.0)
-    store = store_overrunning_the_deadline(ack_clock, whatsapp_cloud_media.store_agent_upload)
-    monkeypatch.setattr(whatsapp_cloud_media, "store_agent_upload", store)
+    store = store_overrunning_the_deadline(ack_clock, cloud_media.storage.write_source_if_match)
+    monkeypatch.setattr(cloud_media.storage, "write_source_if_match", store)
     # When
     response = await cloud_media.post()
-    # Then: the file was stored once and attached, with no note and no other file left in the workspace
+    # Then: the store from the spool ran past the deadline, and the file was attached with no note and no other file
     assert (response.status_code, response.json()) == (200, {"ok": True})
+    assert ack_clock.now >= 2.0
     (reference,) = cloud_media.accept.await_args.args[0].attachments
     assert cloud_media.accept.await_args.kwargs["content"] == f"[file:{reference.path}]"
     assert await cloud_media.storage.read_bytes(f"{AGENT_ID}/{reference.path}") == b"file payload"
     assert len(await cloud_media.storage.list_dir(f"{AGENT_ID}/workspace/uploads")) == 1
+
+
+async def test_a_whatsapp_delivery_cancelled_during_its_store_removes_the_spool(cloud_media, monkeypatch):
+    # Given: a store that has taken the attachment's spool and is still running when the delivery is cancelled
+    storing = anyio.Event()
+    sources: list[UploadSource] = []
+
+    async def store(key: str, source: UploadSource, **_options: object) -> ConditionalWriteResult:
+        sources.append(source)
+        storing.set()
+        await anyio.sleep_forever()
+        raise AssertionError("A cancelled store resumed")
+
+    monkeypatch.setattr(cloud_media.storage, "write_source_if_match", store)
+    config = channel_config("whatsapp")
+    event = ChannelEvent(
+        config_id=config.id,
+        agent_id=AGENT_ID,
+        provider="whatsapp",
+        event_key="native-media",
+        sender_id="15550001",
+        conversation_id="direct",
+        text="",
+        kind="document",
+        media_ids=("media1",),
+    )
+
+    async def deliver() -> None:
+        await whatsapp_cloud_media.enrich_media(config, event, {"id": "media1", "filename": "report.xlsx"})
+        storing.set()
+
+    # When
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(deliver)
+        with anyio.fail_after(HANG_GUARD_SECONDS):
+            await storing.wait()
+        tasks.cancel_scope.cancel()
+    # Then: the store was given the spool, which went with the cancelled delivery, and nothing was stored
+    (source,) = sources
+    assert source.stream.closed
+    assert not await cloud_media.storage.list_dir(str(AGENT_ID))
 
 
 async def test_a_conflicting_media_message_keeps_its_retryable_answer_and_releases_the_claim(cloud_media, claim_store):

@@ -11,12 +11,14 @@ abandoned, and a store is not started. A store that has already started runs to 
 storage cannot interrupt a write a worker thread has begun and abandoning it would leave a file in the workspace that no
 message refers to. The overrun is at most that one store, limited by the storage client's timeouts. The event is accepted
 with a note for each file left out.
+
+A file body a webhook stores is read into an owned disk spool (``spool_capped`` into ``media_spool``) and published from it,
+so it is never held in memory whole. ``read_capped`` is the bytes adapter over the same read, for small metadata responses
+and for the providers that still store bytes.
 """
 
 from __future__ import annotations
 
-import io
-import tempfile
 import time
 import zlib
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
@@ -30,13 +32,13 @@ import httpx
 
 from app.config import get_settings
 from app.core.json_types import http_header
+from app.services.channels.media_spool import MediaSpool, media_spool
 from app.services.document_parser import IMAGE_EXTENSIONS, IMAGE_UPLOAD_MAX_BYTES, MAX_INPUT_BYTES
 
 # One event may carry many files. Charge successful and aborted reads against the largest web upload allowance.
 # The final read may exceed the allowance by one decoded chunk; exhausted events make no further media requests.
 EVENT_MAX_BYTES: Final = MAX_INPUT_BYTES
 READ_CHUNK_BYTES: Final = 64 * 1024
-_SPOOL_BUFFER_BYTES: Final = 8 * 1024
 _MIB: Final = 1024 * 1024
 
 
@@ -123,50 +125,72 @@ class MediaBudget:
         self.remaining = max(0, self.remaining - size)
 
 
+async def spool_capped(
+    response: httpx.Response, spool: MediaSpool, limit: int, budget: MediaBudget | None = None
+) -> None:
+    """Write an open streaming response into ``spool`` under the rules of ``read_capped``, which raises the same way.
+
+    The caller owns the spool (``media_spool``), closes the response, and only then checks the budget and stores
+    ``spool.source()``. ``MediaTooLargeError.read`` still counts the decoded bytes pulled before the abort, kept or not.
+    """
+    content = _admitted_content(response, limit)
+    if content is not None:
+        spool.write(content)
+        return
+    await _spool_stream(response, spool, limit, budget)
+
+
 async def read_capped(response: httpx.Response, limit: int, budget: MediaBudget | None = None) -> bytes:
     """Read an open streaming response, raising ``MediaTooLargeError`` the moment decoded bytes pass ``limit``.
 
     With a ``budget`` the read is also abandoned with ``MediaDeadlineError`` once its deadline has passed, checked as each
     chunk arrives; a host that sends nothing is bounded by ``MediaBudget.window`` around the request instead.
 
-    HTTP errors (including 5xx) and timeouts propagate unchanged. A disk file with an 8 KiB buffer holds the body until
-    decoding finishes; all streaming generators are released before the single final allocation of at most ``limit`` bytes.
-    With C = min(64 KiB, (limit + 64 KiB - 8 KiB) // 4), compressed transport yields must be at most C bytes.
+    HTTP errors (including 5xx) and timeouts propagate unchanged. An unbuffered disk spool (``media_spool``) holds the body
+    until decoding finishes; all streaming generators are released before the single final allocation of at most ``limit``
+    bytes. With C = min(64 KiB, (limit + 64 KiB) // 4), compressed transport yields must be at most C bytes.
     Identity yields may use min(64 KiB, 4C), since they have no decoder copies. Both bounds are checked before decoding.
-    Wire, old/new unconsumed tails, decoder output and the file buffer use at most 4C + 8 KiB <= limit + 64 KiB.
-    The final body coexists only with the 8 KiB file buffer, also within that combined payload bound.
-    This excludes fixed Python metadata, decompressor state and OS disk cache. HTTPX retains native transport yields;
+    Wire, old/new unconsumed tails and decoder output use at most 4C <= limit + 64 KiB. The final body coexists with none
+    of them. This excludes fixed Python metadata, decompressor state and OS disk cache. HTTPX retains native transport yields;
     a consumer cannot prevent an upstream transport from allocating an oversized yield before this check sees it.
     Attachment HTTP policy accepts identity, gzip and deflate only; other/stacked encodings fail closed with DecodingError
     before reading. In particular, Brotli's output-buffer limit is not an exact bound. Never fall back to HTTPX decoding.
     """
+    content = _admitted_content(response, limit)
+    if content is not None:
+        return content
+    with media_spool() as spool:
+        await _spool_stream(response, spool, limit, budget)
+        # One allocation of exactly the body: ``FileIO.readall`` on a file that was opened empty overallocates as it grows.
+        return spool.source().body().read()
+
+
+def _admitted_content(response: httpx.Response, limit: int) -> bytes | None:
+    """Refuse an error status or a declared oversize; the body HTTPX already decoded, or None for an unread stream."""
     _ = response.raise_for_status()
     declared = http_header(response.headers, "content-length")
     if declared.isdecimal() and int(declared) > limit:
         raise MediaTooLargeError(limit)
-    if response.is_stream_consumed:
-        # HTTPX may already have decoded an in-memory response before this helper was called; do not copy it again.
-        content = response.content
-        if len(content) > limit:
-            raise MediaTooLargeError(limit, read=min(len(content), limit + READ_CHUNK_BYTES))
-        return content
-    chunk_size = min(READ_CHUNK_BYTES, (limit + READ_CHUNK_BYTES - _SPOOL_BUFFER_BYTES) // 4)
-    with (
-        tempfile.TemporaryFile(mode="w+b", buffering=0) as spool,
-        io.BufferedRandom(spool, buffer_size=_SPOOL_BUFFER_BYTES) as body,
-    ):
-        async with aclosing(_bounded_chunks(response, chunk_size)) as chunks:
-            async for chunk in chunks:
-                if budget is not None:
-                    budget.check()
-                total = body.tell() + len(chunk)
-                if total > limit:
-                    raise MediaTooLargeError(limit, read=total)
-                _ = body.write(chunk)
-                del chunk
-        size = body.tell()
-        _ = body.seek(0)
-        return body.read(size)
+    if not response.is_stream_consumed:
+        return None
+    # HTTPX may already have decoded an in-memory response before this helper was called; do not copy it again.
+    content = response.content
+    if len(content) > limit:
+        raise MediaTooLargeError(limit, read=min(len(content), limit + READ_CHUNK_BYTES))
+    return content
+
+
+async def _spool_stream(response: httpx.Response, spool: MediaSpool, limit: int, budget: MediaBudget | None) -> None:
+    chunk_size = min(READ_CHUNK_BYTES, (limit + READ_CHUNK_BYTES) // 4)
+    async with aclosing(_bounded_chunks(response, chunk_size)) as chunks:
+        async for chunk in chunks:
+            if budget is not None:
+                budget.check()
+            total = spool.size + len(chunk)
+            if total > limit:
+                raise MediaTooLargeError(limit, read=total)
+            spool.write(chunk)
+            del chunk
 
 
 def _is_closable_wire(value: AsyncIterator[bytes]) -> TypeIs[AsyncGenerator[bytes, Never]]:

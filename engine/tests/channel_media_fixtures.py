@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import math
+import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from typing import override
+from io import FileIO
+from typing import Literal, override
 
 import anyio
 import httpx
@@ -107,22 +109,36 @@ class ClockedStream(httpx.AsyncByteStream):
         self.clock.advance(self.seconds)
 
 
-type Store = Callable[..., Awaitable[tuple[str, str, object]]]
-
-
-def store_overrunning_the_deadline(clock: FakeClock, store: Store, seconds: float = 3.0) -> Store:
-    """Wrap a ``store_agent_upload`` so ``clock`` passes the deadline while the store is running.
+def store_overrunning_the_deadline[**P, R](
+    clock: FakeClock, store: Callable[P, Awaitable[R]], seconds: float = 3.0
+) -> Callable[P, Awaitable[R]]:
+    """Wrap a store (an upload helper or a storage write) so ``clock`` passes the deadline while the store is running.
 
     Fails the test if the store runs under a cancel scope with a deadline: a store that has started must not be cancellable.
     """
 
-    async def run(*args: object, **kwargs: object) -> tuple[str, str, object]:
+    async def run(*args: P.args, **kwargs: P.kwargs) -> R:
         assert anyio.current_effective_deadline() == math.inf
         result = await store(*args, **kwargs)
         clock.advance(seconds)
         return result
 
     return run
+
+
+@pytest.fixture
+def spool_files(monkeypatch: pytest.MonkeyPatch) -> list[FileIO]:
+    """Every attachment spool opened during the test, so the test can check that each one was removed."""
+    opened: list[FileIO] = []
+    make = tempfile.TemporaryFile
+
+    def record(mode: Literal["w+b"], buffering: Literal[0]) -> FileIO:
+        spool = make(mode=mode, buffering=buffering)
+        opened.append(spool)
+        return spool
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", record)
+    return opened
 
 
 def assert_in_flight_refusal(response: httpx.Response) -> None:

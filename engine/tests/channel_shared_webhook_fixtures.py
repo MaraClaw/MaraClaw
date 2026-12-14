@@ -48,7 +48,7 @@ def webhook_pipeline(pipeline, monkeypatch):
         feishu_submissions.feishu_service, "download_message_resource", AsyncMock(return_value=b"image-bytes")
     )
     upload = AsyncMock(return_value=("key", "workspace/uploads/upload.bin", "path"))
-    monkeypatch.setattr(slack_submissions, "store_agent_upload", upload)
+    monkeypatch.setattr(slack_submissions, "store_agent_upload_source", upload)
     monkeypatch.setattr(feishu_submissions, "store_agent_upload", upload)
     monkeypatch.setattr("asyncio.sleep", AsyncMock())
     client_class = httpx.AsyncClient

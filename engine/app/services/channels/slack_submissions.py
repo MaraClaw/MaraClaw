@@ -10,7 +10,7 @@ from app.core.json_types import JsonObject, json_as_str_or, json_object_from
 from app.core.outbound_transport import public_http_client
 from app.records.channel_config import ChannelConfigRecord
 from app.records.chat_attachment import ChatAttachment
-from app.services.storage import store_agent_upload
+from app.services.storage import store_agent_upload_source
 
 from .media_limits import (
     MediaBudget,
@@ -18,10 +18,11 @@ from .media_limits import (
     MediaTooLargeError,
     deadline_note,
     limit_attachments,
-    read_capped,
     skipped_attachments_note,
+    spool_capped,
     too_large_note,
 )
+from .media_spool import media_spool
 from .submissions import ChannelEvent, accept_channel_event, claim_channel_event, is_channel_event_replay
 
 
@@ -72,7 +73,8 @@ async def _fetch_files(
     """Fetch and store the files within the acknowledgement budget; returns the message text with its file notes.
 
     A file is left out, with every file after it, when the deadline passes before its fetch ends or before its store
-    starts. A store that has started runs to completion and is attached.
+    starts. A store that has started runs to completion and is attached. Each body is stored from its download spool once
+    the response is closed, and the spool is removed however the file ends.
     """
     enriched = text
     attachments: list[ChatAttachment] = []
@@ -81,26 +83,31 @@ async def _fetch_files(
     for index, file in enumerate(retrieved):
         url = json_as_str_or(file.get("url_private_download")) or json_as_str_or(file.get("url_private"))
         filename = _filename(file)
-        try:
-            limit = budget.limit_for(filename)
-            async with (
-                budget.window(),
-                public_http_client(timeout=30, follow_redirects=True, origin="https://files.slack.com") as client,
-                client.stream("GET", url, headers={"Authorization": f"Bearer {config.app_secret or ''}"}) as response,
-            ):
-                data = await read_capped(response, limit, budget)
-                content_type = str(response.headers.get("content-type") or "")
-            budget.check()
-        except MediaTooLargeError as error:
-            budget.spend(error.read)
-            enriched = f"{enriched}\n{too_large_note(filename, error.limit)}".strip()
-            continue
-        except MediaDeadlineError:
-            for omitted in retrieved[index:]:
-                enriched = f"{enriched}\n{deadline_note(_filename(omitted))}".strip()
-            break
-        budget.spend(len(data))
-        _, workspace_path, _ = await store_agent_upload(config.agent_id, filename, data, content_type=content_type)
+        with media_spool() as spool:
+            try:
+                limit = budget.limit_for(filename)
+                async with (
+                    budget.window(),
+                    public_http_client(timeout=30, follow_redirects=True, origin="https://files.slack.com") as client,
+                    client.stream(
+                        "GET", url, headers={"Authorization": f"Bearer {config.app_secret or ''}"}
+                    ) as response,
+                ):
+                    await spool_capped(response, spool, limit, budget)
+                    content_type = str(response.headers.get("content-type") or "")
+                budget.check()
+            except MediaTooLargeError as error:
+                budget.spend(error.read)
+                enriched = f"{enriched}\n{too_large_note(filename, error.limit)}".strip()
+                continue
+            except MediaDeadlineError:
+                for omitted in retrieved[index:]:
+                    enriched = f"{enriched}\n{deadline_note(_filename(omitted))}".strip()
+                break
+            budget.spend(spool.size)
+            _, workspace_path, _ = await store_agent_upload_source(
+                config.agent_id, filename, spool.source(), content_type=content_type
+            )
         attachments.append(ChatAttachment(path=workspace_path, name=PurePosixPath(workspace_path).name))
         enriched = f"{enriched}\n[file:{workspace_path}]".strip()
     if skipped:

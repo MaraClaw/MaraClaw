@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
+import tempfile
 import tracemalloc
 import zlib
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import override
+from uuid import uuid4
 
 import anyio
 import httpx
@@ -12,7 +17,10 @@ import pytest
 from pydantic import ValidationError
 
 from app.config import Settings
-from app.services.channels import media_limits
+from app.core.domain.channels import ChannelType
+from app.records.channel_config import ChannelConfigRecord
+from app.schemas.telegram import TelegramMessage
+from app.services.channels import slack_submissions, telegram_media, whatsapp_cloud_media
 from app.services.channels.media_limits import (
     EVENT_MAX_BYTES,
     READ_CHUNK_BYTES,
@@ -22,9 +30,25 @@ from app.services.channels.media_limits import (
     file_limit,
     limit_attachments,
     read_capped,
+    spool_capped,
 )
+from app.services.channels.media_spool import media_spool
+from app.services.channels.submissions import ChannelEvent
 from app.services.document_parser import IMAGE_UPLOAD_MAX_BYTES, MAX_INPUT_BYTES
-from channel_media_fixtures import CountingStream, FakeClock, SlowStream, set_ack_budget, set_attachment_limit
+from app.services.storage_runtime import agent_files
+from app.services.storage_runtime.base import ConditionalWriteResult, WriteCondition
+from app.services.storage_runtime.local import LocalStorageBackend
+from app.services.storage_runtime.upload_source import UploadSource
+from channel_media_fixtures import (
+    CountingStream,
+    FakeClock,
+    SlowStream,
+    ack_clock,
+    set_ack_budget,
+    set_attachment_limit,
+)
+
+__all__ = ["ack_clock"]
 
 LIMIT = 1024 * 1024
 
@@ -91,6 +115,50 @@ async def test_read_capped_holds_the_body_once():
     # Then: a list of chunks joined at the end would peak at twice the body
     assert len(data) == size
     assert peak <= size + READ_CHUNK_BYTES
+
+
+@asynccontextmanager
+async def streamed(handler: Callable[[httpx.Request], httpx.Response]) -> AsyncGenerator[httpx.Response]:
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client,
+        client.stream("GET", "https://files.invalid/f") as response,
+    ):
+        yield response
+
+
+async def test_spool_capped_measures_the_body_on_disk_without_holding_it():
+    # Given: an 8 MiB body in read-sized blocks
+    size = 8 * 1024 * 1024
+    # When
+    tracemalloc.start()
+    try:
+        async with streamed(lambda _: httpx.Response(200, stream=CountingStream(total=size))) as response:
+            with media_spool() as spool:
+                await spool_capped(response, spool, size)
+                peak = tracemalloc.get_traced_memory()[1]
+                measured = (spool.size, spool.sha256, spool.source().size)
+    finally:
+        tracemalloc.stop()
+    # Then: the spool holds the whole body, measured and hashed, and memory never held more than a few chunks of it
+    assert measured == (size, hashlib.sha256(b"x" * size).hexdigest(), size)
+    assert peak < size // 8
+
+
+async def test_spool_capped_stops_one_chunk_past_the_limit_and_reports_what_it_pulled():
+    # Given: a body ten times the limit that never declares its size, on an event budget
+    stream = CountingStream(total=10 * LIMIT)
+    budget = MediaBudget()
+    # When
+    async with streamed(lambda _: httpx.Response(200, stream=stream)) as response:
+        with media_spool() as spool, pytest.raises(MediaTooLargeError) as raised:
+            await spool_capped(response, spool, LIMIT, budget)
+    # Then: nothing past the limit plus one chunk was pulled, nothing past the limit was kept, and the abort is charged
+    assert raised.value.limit == LIMIT
+    assert LIMIT < stream.consumed <= LIMIT + READ_CHUNK_BYTES
+    assert raised.value.read == stream.consumed
+    assert spool.size <= LIMIT
+    budget.spend(raised.value.read)
+    assert budget.remaining == EVENT_MAX_BYTES - stream.consumed
 
 
 def test_a_spent_event_budget_refuses_the_next_file_instead_of_requesting_it():
@@ -272,8 +340,8 @@ async def test_stream_and_disk_file_are_released_on_success_and_oversize(monkeyp
             finally:
                 finished.append(True)
 
-    with media_limits.tempfile.TemporaryFile(mode="w+b", buffering=0) as body:
-        monkeypatch.setattr(media_limits.tempfile, "TemporaryFile", lambda **kwargs: body)
+    with tempfile.TemporaryFile(mode="w+b", buffering=0) as body:
+        monkeypatch.setattr(tempfile, "TemporaryFile", lambda **kwargs: body)
         limit = min(total, LIMIT)
         if total > limit:
             with pytest.raises(MediaTooLargeError):
@@ -454,3 +522,142 @@ def test_acknowledgement_budget_setting_accepts_a_positive_time_up_to_thirty_sec
 def test_acknowledgement_budget_setting_rejects_values_outside_that_range(seconds):
     with pytest.raises(ValidationError):
         Settings(CHANNEL_MEDIA_ACK_BUDGET_SECONDS=seconds)
+
+
+BODY_BYTES = 16 * 1024 * 1024
+
+
+class RecordedBody(httpx.AsyncByteStream):
+    """An attachment body of ``total`` bytes without Content-Length that records when the reader closes it."""
+
+    def __init__(self, total: int, events: list[str]) -> None:
+        self.total = total
+        self.events = events
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        block = b"x" * READ_CHUNK_BYTES
+        for _ in range(self.total // len(block)):
+            yield block
+
+    @override
+    async def aclose(self) -> None:
+        if "closed" not in self.events:
+            self.events.append("closed")
+
+
+class RecordingStorage(LocalStorageBackend):
+    """The local backend, recording which create each upload used and the source it was given."""
+
+    def __init__(self, root: Path, events: list[str]) -> None:
+        super().__init__(str(root))
+        self.events = events
+        self.sources: list[tuple[UploadSource, WriteCondition | None]] = []
+
+    @override
+    async def create_bytes_if_absent(
+        self, key: str, data: bytes, content_type: str | None = None
+    ) -> ConditionalWriteResult:
+        self.events.append("bytes store")
+        return await super().create_bytes_if_absent(key, data, content_type)
+
+    @override
+    async def write_source_if_match(
+        self,
+        key: str,
+        source: UploadSource,
+        *,
+        condition: WriteCondition | None = None,
+        content_type: str | None = None,
+    ) -> ConditionalWriteResult:
+        self.events.append("source store")
+        self.sources.append((source, condition))
+        return await super().write_source_if_match(key, source, condition=condition, content_type=content_type)
+
+
+async def fetch_and_store(
+    provider: str, monkeypatch: pytest.MonkeyPatch, body: httpx.AsyncByteStream
+) -> tuple[str, tuple[str, ...]]:
+    """Run one provider's webhook fetch and store of a single ``logs.bin`` attachment served as ``body``."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/getFile"):
+            return httpx.Response(200, json={"ok": True, "result": {"file_path": "documents/logs.bin"}})
+        if request.url.host == "graph.facebook.com":
+            return httpx.Response(200, json={"url": "https://lookaside.fbsbx.com/media/file1"})
+        return httpx.Response(200, stream=body)
+
+    @asynccontextmanager
+    async def client(**_kwargs: object) -> AsyncGenerator[httpx.AsyncClient]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            yield http
+
+    module = {"slack": slack_submissions, "telegram": telegram_media, "whatsapp": whatsapp_cloud_media}[provider]
+    monkeypatch.setattr(module, "public_http_client", client)
+    config = ChannelConfigRecord(
+        id=uuid4(), agent_id=uuid4(), channel_type=ChannelType(provider), app_id="123", app_secret="123:token"
+    )
+    if provider == "slack":
+        content, attachments = await slack_submissions._fetch_files(
+            config,
+            [{"id": "F1", "name": "logs.bin", "url_private_download": "https://files.slack.com/logs.bin"}],
+            "caption",
+        )
+        return content, tuple(f"{config.agent_id}/{attachment.path}" for attachment in attachments)
+    event = ChannelEvent(
+        config_id=config.id,
+        agent_id=config.agent_id,
+        provider=provider,
+        event_key="native",
+        sender_id="42",
+        conversation_id="direct",
+        text="caption",
+        kind="document",
+        media_ids=("file1",),
+    )
+    if provider == "telegram":
+        message = TelegramMessage.model_validate(
+            {
+                "message_id": 1,
+                "chat": {"id": 42, "type": "private"},
+                "document": {"file_id": "file1", "file_name": "logs.bin"},
+            }
+        )
+        enriched, content = await telegram_media.enrich_media(config, event, message)
+    else:
+        enriched, content = await whatsapp_cloud_media.enrich_media(
+            config, event, {"id": "file1", "filename": "logs.bin"}
+        )
+    return content, tuple(f"{config.agent_id}/{attachment.path}" for attachment in enriched.attachments)
+
+
+@pytest.mark.parametrize("provider", ["slack", "telegram", "whatsapp"])
+async def test_webhook_attachments_are_stored_from_the_spool_once_the_response_is_closed(
+    provider, monkeypatch, tmp_path, ack_clock, record_property
+):
+    # Given: a 16 MiB attachment streamed without Content-Length, a budget that cannot expire, and the local backend
+    set_ack_budget(monkeypatch, 30)
+    events: list[str] = []
+    storage = RecordingStorage(tmp_path, events)
+    monkeypatch.setattr(agent_files, "get_storage_backend", lambda: storage)
+    # When
+    tracemalloc.start()
+    try:
+        content, keys = await fetch_and_store(provider, monkeypatch, RecordedBody(BODY_BYTES, events))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    record_property("peak_bytes", peak)
+    # Then: the attachment and its transcript line are what the bytes path produced
+    (key,) = keys
+    assert key.endswith("/workspace/uploads/logs.bin")
+    assert content == "caption\n[file:workspace/uploads/logs.bin]"
+    # And: the body reached storage as one source create, after the provider's response was closed
+    assert events == ["closed", "source store"]
+    ((source, condition),) = storage.sources
+    assert (source.size, condition) == (BODY_BYTES, WriteCondition(require_absent=True))
+    # And: no allocation came near the body's size, and the spool was removed once the store returned
+    assert peak < BODY_BYTES // 4
+    assert source.stream.closed
+    with (tmp_path / key).open("rb") as stored:
+        assert hashlib.file_digest(stored, "sha256").hexdigest() == hashlib.sha256(b"x" * BODY_BYTES).hexdigest()

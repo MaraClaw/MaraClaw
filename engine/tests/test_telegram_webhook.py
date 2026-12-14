@@ -16,13 +16,17 @@ from app.core.domain.channels import ChannelType
 from app.core.events import RedisPoolOverloadError
 from app.core.request_body import CHANNEL_WEBHOOK_MAX_BODY_SIZE
 from app.records.channel_config import ChannelConfigRecord
+from app.schemas.telegram import TelegramMessage
 from app.services.channel_user_service import ChannelUserResolutionError
 from app.services.channels import submissions, telegram_media
 from app.services.channels.media_limits import READ_CHUNK_BYTES, deadline_note
 from app.services.channels.submissions import AcceptedChannelEvent, ChannelEvent, ChannelEventConflictError
 from app.services.storage_runtime import agent_files
+from app.services.storage_runtime.base import ConditionalWriteResult
 from app.services.storage_runtime.local import LocalStorageBackend
+from app.services.storage_runtime.upload_source import UploadSource
 from channel_media_fixtures import (
+    HANG_GUARD_SECONDS,
     ClaimStore,
     ClockedStream,
     GatedStream,
@@ -32,10 +36,11 @@ from channel_media_fixtures import (
     assert_in_flight_refusal,
     claim_store,
     set_ack_budget,
+    spool_files,
     store_overrunning_the_deadline,
 )
 
-__all__ = ["ack_clock", "claim_store"]
+__all__ = ["ack_clock", "claim_store", "spool_files"]
 
 
 @pytest.fixture(autouse=True)
@@ -427,7 +432,7 @@ async def test_a_media_update_is_not_lost_when_the_delivery_that_held_its_claim_
 
 
 async def test_a_telegram_file_fetched_as_the_deadline_passes_is_not_stored_and_the_message_is_accepted(
-    webhook_api, telegram_download, ack_clock, monkeypatch
+    webhook_api, telegram_download, ack_clock, monkeypatch, spool_files
 ) -> None:
     # Given: a 2 second budget, and a file whose body ends after it
     client, accept, _ = webhook_api
@@ -435,9 +440,11 @@ async def test_a_telegram_file_fetched_as_the_deadline_passes_is_not_stored_and_
     telegram_download.serve_file = lambda _: httpx.Response(200, stream=ClockedStream(ack_clock, 3.0))
     # When
     response = await client.post(PATH, json=MEDIA_UPDATE, headers=HEADERS)
-    # Then: the file was fetched but not stored, and the message was accepted with a note
+    # Then: the file was fetched but not stored, its spool is gone, and the message was accepted with a note
     assert (response.status_code, response.json()) == (200, {"ok": True})
     assert not await telegram_download.storage.list_dir(str(AGENT_ID))
+    assert spool_files
+    assert all(spool.closed for spool in spool_files)
     assert accept.await_args.args[0].attachments == ()
     assert accept.await_args.kwargs["content"] == deadline_note("report.pdf")
 
@@ -448,16 +455,62 @@ async def test_a_telegram_store_that_starts_before_the_deadline_runs_to_completi
     # Given: a 2 second budget, and a store that starts in time and finishes after the deadline
     client, accept, _ = webhook_api
     set_ack_budget(monkeypatch, 2.0)
-    store = store_overrunning_the_deadline(ack_clock, telegram_media.store_agent_upload)
-    monkeypatch.setattr(telegram_media, "store_agent_upload", store)
+    storage = telegram_download.storage
+    store = store_overrunning_the_deadline(ack_clock, storage.write_source_if_match)
+    monkeypatch.setattr(storage, "write_source_if_match", store)
     # When
     response = await client.post(PATH, json=MEDIA_UPDATE, headers=HEADERS)
-    # Then: the file was stored once and attached, with no note and no other file left in the workspace
+    # Then: the store from the spool ran past the deadline, and the file was attached with no note and no other file
     assert (response.status_code, response.json()) == (200, {"ok": True})
+    assert ack_clock.now >= 2.0
     (reference,) = accept.await_args.args[0].attachments
     assert accept.await_args.kwargs["content"] == f"[file:{reference.path}]"
     assert await telegram_download.storage.read_bytes(f"{AGENT_ID}/{reference.path}") == b"file bytes"
     assert len(await telegram_download.storage.list_dir(f"{AGENT_ID}/workspace/uploads")) == 1
+
+
+async def test_a_telegram_delivery_cancelled_during_its_store_removes_the_spool(
+    webhook_api, telegram_download, monkeypatch
+) -> None:
+    # Given: a store that has taken the attachment's spool and is still running when the delivery is cancelled
+    _, _, config = webhook_api
+    storing = anyio.Event()
+    sources: list[UploadSource] = []
+
+    async def store(key: str, source: UploadSource, **_options: object) -> ConditionalWriteResult:
+        sources.append(source)
+        storing.set()
+        await anyio.sleep_forever()
+        raise AssertionError("A cancelled store resumed")
+
+    monkeypatch.setattr(telegram_download.storage, "write_source_if_match", store)
+    event = ChannelEvent(
+        config_id=CONFIG_ID,
+        agent_id=AGENT_ID,
+        provider="telegram",
+        event_key="9",
+        sender_id="4503599627370495",
+        conversation_id="direct",
+        text="",
+        kind="document",
+        media_ids=("media1",),
+    )
+    message = TelegramMessage.model_validate(MEDIA_UPDATE["message"])
+
+    async def deliver() -> None:
+        await telegram_media.enrich_media(config, event, message)
+        storing.set()
+
+    # When
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(deliver)
+        with anyio.fail_after(HANG_GUARD_SECONDS):
+            await storing.wait()
+        tasks.cancel_scope.cancel()
+    # Then: the store was given the spool, which went with the cancelled delivery, and nothing was stored
+    (source,) = sources
+    assert source.stream.closed
+    assert not await telegram_download.storage.list_dir(str(AGENT_ID))
 
 
 @pytest.mark.parametrize(
