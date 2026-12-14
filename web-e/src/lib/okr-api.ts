@@ -1,7 +1,7 @@
 import { apiRequest } from './http.ts'
 import { z } from 'zod'
-import { CompanyReportOutSchema, KeyResultOutSchema, MemberDailyReportOutSchema, ObjectiveOutSchema, ObjectivePageOutSchema, OKRSettingsOutSchema, PeriodOutSchema } from './engine-contracts.generated.ts'
-import type { CompanyReportRegenerate, KeyResultCreate, ObjectiveCreate, ObjectiveUpdate, OKRSettingsUpdate } from './engine-contracts.generated.ts'
+import { CompanyReportOutSchema, KeyResultOutSchema, MemberDailyReportOutSchema, MemberDailyReportPageOutSchema, ObjectiveOutSchema, ObjectivePageOutSchema, OKRSettingsOutSchema, PeriodOutSchema } from './engine-contracts.generated.ts'
+import type { CompanyReportRegenerate, KeyResultCreate, MemberDailyReportOut, ObjectiveCreate, ObjectiveUpdate, OKRSettingsUpdate } from './engine-contracts.generated.ts'
 export type { CompanyReportOut as CompanyReport, KeyResultOut as OkrKeyResult, MemberDailyReportOut as DailyReport, OKRSettingsOut as OkrSettings, PeriodOut as OkrPeriod } from './engine-contracts.generated.ts'
 const objectiveSchema = ObjectiveOutSchema.extend({ key_results: z.array(KeyResultOutSchema).default([]) })
 export type OkrObjective = z.infer<typeof objectiveSchema>
@@ -69,9 +69,47 @@ export async function updateKrProgress(krId: string, value: number, note?: strin
   return apiRequest(`/api/okr/key-results/${krId}/progress`, { schema: KeyResultOutSchema, method: 'POST', body: { value, note } })
 }
 
-export async function listDailyReports(reportDate?: string) {
-  const suffix = reportDate ? `?report_date=${reportDate}` : ''
-  return apiRequest(`/api/okr/member-daily-reports${suffix}`, { schema: z.array(MemberDailyReportOutSchema) })
+const dailyStatuses: ReadonlySet<string> = new Set(['missing', 'submitted', 'revised', 'late'])
+
+function dailyRowProblem(item: MemberDailyReportOut, reportDate: string, seen: ReadonlySet<string>): string | null {
+  if (item.report_date !== reportDate) return 'Report belongs to another day'
+  if (item.member_type !== 'agent' && item.member_type !== 'user') return 'Unknown member type'
+  if (!item.member_id.trim()) return 'Missing member identity'
+  if (item.id !== `${item.member_type}:${item.member_id}:${reportDate}`) return 'Report identity does not match its member and day'
+  if (seen.has(item.id)) return 'Member appears twice on one page'
+  if (!dailyStatuses.has(item.status)) return 'Unknown report status'
+  const filed = item.status !== 'missing'
+  if (!filed && (item.content !== '' || (item.submitted_at ?? null) !== null || (item.updated_at ?? null) !== null)) {
+    return 'A missing report carries content or times'
+  }
+  return null
+}
+
+/** A page is for one day: a row of another day, a repeated member or a malformed row rejects the whole page. */
+function dailyPageSchema(reportDate: string) {
+  return MemberDailyReportPageOutSchema.superRefine((page, context) => {
+    if (page.next_cursor !== null && (!page.next_cursor.trim() || page.items.length === 0)) {
+      context.addIssue({ code: 'custom', message: 'Invalid report continuation', path: ['next_cursor'] })
+    }
+    const seen = new Set<string>()
+    page.items.forEach((item, index) => {
+      const problem = dailyRowProblem(item, reportDate, seen)
+      if (problem !== null) context.addIssue({ code: 'custom', message: problem, path: ['items', index] })
+      seen.add(item.id)
+    })
+  })
+}
+
+export async function listDailyReportPage(options: {
+  readonly reportDate: string
+  readonly cursor: string | null
+  readonly signal?: AbortSignal
+}) {
+  const query = new URLSearchParams({ report_date: options.reportDate, limit: '50' })
+  if (options.cursor !== null) query.set('cursor', options.cursor)
+  return apiRequest(`/api/okr/member-daily-reports/page?${query}`, {
+    schema: dailyPageSchema(options.reportDate), ...(options.signal === undefined ? {} : { signal: options.signal }),
+  })
 }
 
 export async function submitDailyReport(body: { report_date: string; content: string }) {
