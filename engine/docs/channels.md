@@ -303,6 +303,11 @@ acknowledgement could not reach the web socket.
 A recognised command is consumed: no gateway turn is queued for it, and it is never
 charged a conversation, workspace or daily-message quota.
 
+Acceptance records the command and reply session in `chat_goal_operations`. A pause also records the sender's
+current task IDs and execution tokens. The handler, a retry and the `chat_goal` worker compete for the same
+operation. A worker can finish it without a live socket or another webhook. It reuses the saved answer, never
+repeats an uncertain start, and posts the pause outcome separately under the `:pause` key.
+
 - Web: `chat_submissions.accept_submission` parses the stored text after the replay lookup
   and the writable-session and expiry checks, reserves the submission like a turn and
   skips the charges and the enqueue. A start still runs the model and update-gate checks
@@ -312,11 +317,10 @@ charged a conversation, workspace or daily-message quota.
   commit the handler in `websocket.py` runs the command and answers with one assistant
   message, sent as one `done` frame whose `message_id`, `entry_id` and `turn_id` are all
   that message's own id. No `status` `thinking` frame is sent. A resent
-  `client_submission_id` re-sends the stored ack and never creates a second task; once the
-  ack was posted the command is not run again, because a pause would act on the goals
-  started since. If the handler fails, the socket gets a non-fatal `error` frame that tells
+  `client_submission_id` re-sends the stored ack and never creates a second task.
+  If the handler fails, the socket gets a non-fatal `error` frame that tells
   the user to send `/goal status` before trying again, since the start may already have
-  committed. Resending the same message runs the handler only when no ack was posted;
+  committed. Resending the same message can resume unfinished work;
   typing the command again is a new message that starts a second goal or gets the busy
   reply.
 - Provider chats: `accept_channel_event` parses `event.text` untouched before anything
@@ -329,9 +333,8 @@ charged a conversation, workspace or daily-message quota.
   intent pinned to the chat's reply session, which `gateway_report_relay` delivers like
   any report: for a direct message that is the provider chat, not the sender's canonical
   web session, and for a group it is the group session. A failing handler is logged by
-  exception type and never fails the webhook. A redelivery whose reply was already posted
-  runs nothing, so a repeated `/goal pause` never acts on the goals the chat has now; one
-  whose reply was not posted yet repairs it. Slack and Feishu check
+  exception type and never fails the webhook. A redelivery can resume unfinished work
+  but never selects new tasks for a pause. Slack and Feishu check
   `is_channel_event_replay` before accepting and return on a replay, so a redelivery never
   re-runs the handler there.
 
