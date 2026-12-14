@@ -4,9 +4,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import anyio
 import discord
+import httpx
 import pytest
 from fastapi import HTTPException
+from tests.channel_media_fixtures import HANG_GUARD_SECONDS, REAL_CLIENT
 
 from app.services.channels import submissions
 from stream_source_fixtures import configured_rows, connection_config
@@ -211,3 +214,63 @@ async def test_a_row_switched_from_gateway_to_webhook_loses_its_gateway_client_o
         assert manager.tracked_agents() == set()
     finally:
         await manager.stop_all()
+
+
+@pytest.mark.parametrize(
+    ("answer", "outcome"),
+    [
+        (httpx.Response(204), "acknowledged"),
+        (httpx.Response(400, json={"code": 40060}), "acknowledged"),
+        (httpx.Response(400, json={"code": 50035}), "refused"),
+        (httpx.Response(404, json={"code": 10062}), "refused"),
+        (httpx.Response(429, json={"retry_after": 1}), "refused"),
+        (httpx.Response(400, content=b"invalid-json"), "refused"),
+        (httpx.Response(503), "lost"),
+        (httpx.ReadTimeout("lost"), "lost"),
+        (httpx.ConnectError("unreachable"), "lost"),
+    ],
+)
+async def test_a_deferral_tells_acknowledgement_refusal_and_a_lost_answer_apart(monkeypatch, answer, outcome):
+    from app.services.channels import discord_media
+
+    requests, clients = [], []
+
+    def handle(request):
+        requests.append(request)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def client(**kwargs):
+        clients.append(kwargs)
+        return REAL_CLIENT(transport=httpx.MockTransport(handle))
+
+    monkeypatch.setattr(discord_media, "public_http_client", client)
+    assert await discord_media.defer_discord_media("123", "token/with?marks", 2.0) == outcome
+    assert clients == [{"timeout": 2, "origin": "https://discord.com"}]
+    assert [request.url.raw_path for request in requests] == [
+        b"/api/v10/interactions/123/token%2Fwith%3Fmarks/callback"
+    ]
+    assert requests[0].content == b'{"type":5}'
+    assert "authorization" not in requests[0].headers
+
+
+@pytest.mark.parametrize("window", [0.0, 0.05])
+async def test_a_deferral_ends_lost_when_its_window_closes_before_discord_answers(monkeypatch, window):
+    from app.services.channels import discord_media
+
+    # Given: discord.com takes the request and never answers
+    requests = []
+
+    async def stall(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        with anyio.fail_after(HANG_GUARD_SECONDS):
+            await anyio.Event().wait()
+        raise AssertionError("discord.com never answers")
+
+    monkeypatch.setattr(
+        discord_media, "public_http_client", lambda **_kwargs: REAL_CLIENT(transport=httpx.MockTransport(stall))
+    )
+    # When / Then: wall time ends it, and a window already spent sends nothing at all
+    assert await discord_media.defer_discord_media("123", "token", window) == "lost"
+    assert len(requests) == (0 if window == 0 else 1)
