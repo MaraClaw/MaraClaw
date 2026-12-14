@@ -1,12 +1,14 @@
 import { expect, test } from '@playwright/test'
 
-import { directoryPath, orgDepartment, orgMembers, prepareOrgDepartments, siblingDepartment } from './org-departments-fixture'
+import { directoryPath, orgDepartment, orgMembers, prepareOrgDepartments, rosterRequest, siblingDepartment } from './org-departments-fixture'
 import {
   originalToken, replacementCompany, replacementToken, switchFromSettings, tokenKey, writeFromOtherTab,
 } from './session-fencing-fixture'
 
-const rosterPath = `/api/departments/${orgDepartment.id}/members`
-const siblingRosterPath = `/api/departments/${siblingDepartment.id}/members`
+const rosterPath = `/api/departments/${orgDepartment.id}/members/page`
+const siblingRosterPath = `/api/departments/${siblingDepartment.id}/members/page`
+const orgRoster = (url: URL) => url.pathname === rosterPath
+const siblingRoster = (url: URL) => url.pathname === siblingRosterPath
 
 export function registerOrgDepartmentRosterTests() {
   test('keyboard disclosure lazily loads only its own roster and preserves duplicate and unnamed members privately', async ({ page }) => {
@@ -33,7 +35,7 @@ export function registerOrgDepartmentRosterTests() {
     await expect(roster.getByText('Alex Morgan', { exact: true })).toHaveCount(2)
     await expect(roster.getByText('Name unavailable', { exact: true })).toHaveCount(2)
     await expect(roster).not.toContainText(/private-roster|@example/)
-    expect(state.rosterRequests).toEqual([rosterPath])
+    expect(state.rosterRequests).toEqual([rosterRequest(orgDepartment)])
     await expect(page.getByRole('button', { name: `Show members for ${siblingDepartment.name}`, exact: true })).toHaveAttribute('aria-expanded', 'false')
     await hide.press('Space')
     await expect(roster).toBeHidden()
@@ -47,11 +49,11 @@ export function registerOrgDepartmentRosterTests() {
     const state = await prepareOrgDepartments(page)
     const requested = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
-    await page.route(`**${rosterPath}`, async (route) => {
-      state.rosterRequests.push(rosterPath)
+    await page.route(orgRoster, async (route) => {
+      state.rosterRequests.push(rosterRequest(orgDepartment))
       requested.resolve()
       await release.promise
-      await route.fulfill({ json: { members: orgMembers } })
+      await route.fulfill({ json: { items: orgMembers, next_cursor: null } })
     })
     await page.goto(directoryPath)
     // When
@@ -65,7 +67,7 @@ export function registerOrgDepartmentRosterTests() {
       const sibling = page.getByRole('region', { name: `${siblingDepartment.name} members`, exact: true })
       await expect(sibling.getByRole('status')).toHaveText('No members in this department yet.')
       await expect(roster.getByRole('status')).toHaveText('Loading members...')
-      expect(state.rosterRequests).toEqual([rosterPath, siblingRosterPath])
+      expect(state.rosterRequests).toEqual([rosterRequest(orgDepartment), rosterRequest(siblingDepartment)])
     } finally {
       release.resolve()
     }
@@ -75,7 +77,7 @@ export function registerOrgDepartmentRosterTests() {
   test('roster errors retry in place without disturbing sibling members or org-admin rename focus', async ({ page }) => {
     // Given
     const state = await prepareOrgDepartments(page, 'org_admin')
-    await page.route(`**${siblingRosterPath}`, (route) => route.fulfill({ status: 503, json: { detail: 'Unavailable' } }))
+    await page.route(siblingRoster, (route) => route.fulfill({ status: 503, json: { detail: 'Unavailable' } }))
     await page.goto(directoryPath)
     await page.getByRole('button', { name: 'Show members for Engineering', exact: true }).click()
     const roster = page.getByRole('region', { name: 'Engineering members', exact: true })
@@ -90,13 +92,13 @@ export function registerOrgDepartmentRosterTests() {
     const renamedRoster = page.getByRole('region', { name: 'Product engineering members', exact: true })
     await expect(renamedRoster.getByRole('listitem')).toHaveCount(4)
     await expect(page.getByRole('button', { name: 'Hide members for Product engineering', exact: true })).toHaveAttribute('aria-expanded', 'true')
-    await page.unroute(`**${siblingRosterPath}`)
+    await page.unroute(siblingRoster)
     // When
     await sibling.getByRole('button', { name: 'Retry', exact: true }).click()
     // Then
     await expect(sibling.getByRole('status')).toHaveText('No members in this department yet.')
     await expect(renamedRoster.getByRole('listitem')).toHaveCount(4)
-    expect(state.rosterRequests).toEqual([rosterPath, siblingRosterPath])
+    expect(state.rosterRequests).toEqual([rosterRequest(orgDepartment), rosterRequest(siblingDepartment)])
     expect(state.patches).toEqual([{ name: 'Product engineering' }])
     expect(state.optionsRequests).toBe(2)
   })
@@ -110,14 +112,14 @@ export function registerOrgDepartmentRosterTests() {
       const handled = Promise.withResolvers<void>()
       const requests: string[] = []
       let replaced = false
-      await page.route(`**${rosterPath}`, async (route) => {
+      await page.route(orgRoster, async (route) => {
         expect(route.request().headers().authorization).toBe(`Bearer ${originalToken}`)
         requests.push(replaced ? 'replacement' : 'original')
-        if (replaced) return route.fulfill({ json: { members: [{ ...orgMembers[0], display_name: 'Replacement member' }] } })
+        if (replaced) return route.fulfill({ json: { items: [{ ...orgMembers[0], display_name: 'Replacement member' }], next_cursor: null } })
         requested.resolve()
         await release.promise
         await route.fulfill({ status, json: status === 200
-          ? { members: [{ ...orgMembers[0], display_name: 'Obsolete member' }] }
+          ? { items: [{ ...orgMembers[0], display_name: 'Obsolete member' }], next_cursor: null }
           : { detail: 'Retired roster owner' } })
         handled.resolve()
       })
@@ -160,9 +162,9 @@ export function registerOrgDepartmentRosterTests() {
     const requested = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
     const handled = Promise.withResolvers<void>()
-    await page.route(`**${rosterPath}`, async (route) => {
+    await page.route(orgRoster, async (route) => {
       if (route.request().headers().authorization === `Bearer ${replacementToken}`) {
-        return route.fulfill({ json: { members: [{ ...orgMembers[0], display_name: 'Cross-tab member' }] } })
+        return route.fulfill({ json: { items: [{ ...orgMembers[0], display_name: 'Cross-tab member' }], next_cursor: null } })
       }
       requested.resolve()
       await release.promise

@@ -14,6 +14,31 @@ export const orgMembers = [
   { membership_id: '169eb789-1689-49c0-aa96-5da877a58036', display_name: null },
   { membership_id: '1dbec938-cfca-4c75-8dbf-3df663483b89', display_name: '   ' },
 ]
+type Roster = readonly { readonly membership_id: string, readonly display_name: string | null }[]
+
+/** `count` distinct members whose names sort in order, so a page reads as a run such as Member 051 to Member 100. */
+export function longRoster(count: number): Roster {
+  return Array.from({ length: count }, (_, index) => ({
+    membership_id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+    display_name: `Member ${String(index + 1).padStart(3, '0')}`,
+  }))
+}
+
+/** The request path the client sends for one roster page; the fake's position is `<department id>:<offset>`. */
+export function rosterRequest(department: { readonly id: string }, offset?: number) {
+  const params = new URLSearchParams({ limit: '50' })
+  if (offset !== undefined) params.set('cursor', `${department.id}:${offset}`)
+  return `/api/departments/${department.id}/members/page?${params}`
+}
+
+function rosterPage(department: string, members: Roster, url: URL) {
+  expect(url.searchParams.get('limit')).toBe('50')
+  const cursor = url.searchParams.get('cursor')
+  if (cursor !== null) expect(cursor).toMatch(new RegExp(`^${department}:\\d+$`))
+  const start = cursor === null ? 0 : Number(cursor.slice(department.length + 1))
+  const end = start + 50
+  return { items: members.slice(start, end), next_cursor: end < members.length ? `${department}:${end}` : null }
+}
 
 export async function prepareOrgDepartments(page: Page, role = 'member', switchToken = replacementToken) {
   await prepareWorkspace(page, switchToken === originalToken ? { ...originalUser, tenant_id: replacementCompany.id } : replacementUser, switchToken)
@@ -25,6 +50,7 @@ export async function prepareOrgDepartments(page: Page, role = 'member', switchT
     privilegedRequests: 0,
     patches,
     rosterRequests,
+    rosters: { [orgDepartment.id]: orgMembers, [siblingDepartment.id]: [] } as Record<string, Roster>,
   }
   await page.route('**/api/**', async (route) => {
     const request = route.request()
@@ -49,14 +75,22 @@ export async function prepareOrgDepartments(page: Page, role = 'member', switchT
         state.optionsRequests++
         await route.fulfill({ json: { departments: state.departments } })
         return
+      case `/api/departments/${orgDepartment.id}/members/page`:
+      case `/api/departments/${siblingDepartment.id}/members/page`: {
+        expect(request.method()).toBe('GET')
+        state.rosterRequests.push(url.pathname + url.search)
+        const department = url.pathname.split('/')[3] ?? ''
+        const { items, next_cursor } = rosterPage(department, state.rosters[department] ?? [], url)
+        await route.fulfill({ json: { items: items.map((member) => ({
+          ...member, email: 'private-roster@example.test', username: 'private-roster', user_id: 'private-roster-user',
+        })), next_cursor } })
+        return
+      }
       case `/api/departments/${orgDepartment.id}/members`:
       case `/api/departments/${siblingDepartment.id}/members`:
-        expect(request.method()).toBe('GET')
-        expect(url.search).toBe('')
-        state.rosterRequests.push(url.pathname)
-        await route.fulfill({ json: { members: url.pathname.includes(orgDepartment.id) ? orgMembers.map((member) => ({
-          ...member, email: 'private-roster@example.test', username: 'private-roster', user_id: 'private-roster-user',
-        })) : [] } })
+        // The whole-roster route stays for other callers; the card must never reach it.
+        state.rosterRequests.push(url.pathname + url.search)
+        await route.fulfill({ status: 500, json: { detail: 'The card must read roster pages' } })
         return
       case `/api/departments/${orgDepartment.id}`: {
         expect(request.method()).toBe('PATCH')
