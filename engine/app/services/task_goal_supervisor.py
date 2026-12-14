@@ -238,7 +238,7 @@ class _Stop:
     start_in_flight: bool = False
 
 
-async def stop_task_goal(task: TaskRecord, note: str, *, log_failure: bool = True) -> None:
+async def stop_task_goal(task: TaskRecord, note: str, *, log_failure: bool = True) -> GoalPauseOutcome | None:
     """Stop the goal of a ``doing`` task's attempt, best effort, before its status is rewritten or its row deleted.
 
     A task that is not ``doing`` under a claim has no goal to stop. A start still queued is cancelled, so no goal can
@@ -246,7 +246,8 @@ async def stop_task_goal(task: TaskRecord, note: str, *, log_failure: bool = Tru
     is asked again every ``START_RETRY_SECONDS``. The whole stop gets ``STOP_DEADLINE_SECONDS`` and never blocks or
     fails the caller's mutation, whatever goes wrong inside it: when a goal could not be stopped, one task log row says
     so (``log_failure=False`` for a delete, which takes the log with it). ``task`` must be read before the mutation,
-    because a status change revokes the claim and the goal's session is named by its token.
+    because a status change revokes the claim and the goal's session is named by its token. Return the guest verdict
+    independently of the diagnostic log, or ``None`` if there was no claim or the queued start was cancelled.
     """
     stop = _Stop()
     outcome: GoalPauseOutcome | None = GoalPauseOutcome(GoalPauseResult.FAILED, None, STOP_DEADLINE_CODE)
@@ -256,7 +257,7 @@ async def stop_task_goal(task: TaskRecord, note: str, *, log_failure: bool = Tru
         except Exception as error:
             outcome = GoalPauseOutcome(GoalPauseResult.FAILED, None, type(error).__name__)
     if outcome is None or outcome.result != GoalPauseResult.FAILED or not log_failure:
-        return
+        return outcome
     logger.warning("[TaskGoal] Could not stop the goal of task {} before changing it: {}", task.id, outcome.code)
     in_flight = stop.start_in_flight and outcome.code == STOP_DEADLINE_CODE
     content = STOP_IN_FLIGHT_LOG if in_flight else STOP_UNPAUSED_LOG.format(outcome.code or "unknown")
@@ -264,6 +265,7 @@ async def stop_task_goal(task: TaskRecord, note: str, *, log_failure: bool = Tru
         _ = await task_log_dao.create(obj_in={"task_id": task.id, "content": content})
     except Exception as error:
         logger.warning("[TaskGoal] Could not log the unstopped goal of task {}: {}", task.id, type(error).__name__)
+    return outcome
 
 
 async def _stop_goal_of(task: TaskRecord, note: str, stop: _Stop) -> GoalPauseOutcome | None:
