@@ -2963,6 +2963,68 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_tasks_do
 -- Idempotency key of a task started from a chat (the same message never starts two); NULL for every other task.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ix_tasks_origin_key ON tasks (origin_key) WHERE origin_key IS NOT NULL$ddl$);
 
+-- One row per accepted chat `/goal` command, keyed like the task a start creates. It is inserted in the transaction that
+-- accepts the message, held by that process (claim_token + lease_expires_at), and records each step before the next:
+-- the reply text (result), the task and claim token a start created, whether that start was dispatched (never twice),
+-- and whether the reply was posted. A replay of the message or the recovery worker takes over an unfinished command
+-- whose hold lapsed or was given back; every write is fenced on the token, which changes on each takeover.
+CREATE TABLE IF NOT EXISTS chat_goal_operations (
+	origin_key VARCHAR(200) NOT NULL,
+	agent_id UUID NOT NULL,
+	user_id UUID NOT NULL,
+	session_id UUID NOT NULL,
+	kind VARCHAR(10) NOT NULL,
+	objective TEXT NOT NULL DEFAULT '',
+	result TEXT,
+	task_id UUID,
+	start_token UUID,
+	dispatched_at TIMESTAMP WITH TIME ZONE,
+	replied_at TIMESTAMP WITH TIME ZONE,
+	finished_at TIMESTAMP WITH TIME ZONE,
+	claim_token UUID,
+	lease_expires_at TIMESTAMP WITH TIME ZONE,
+	attempts INTEGER NOT NULL DEFAULT 0,
+	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+	PRIMARY KEY (origin_key),
+	FOREIGN KEY(agent_id) REFERENCES agents (id) ON DELETE CASCADE,
+	FOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE,
+	FOREIGN KEY(session_id) REFERENCES chat_sessions (id) ON DELETE CASCADE,
+	FOREIGN KEY(task_id) REFERENCES tasks (id) ON DELETE SET NULL,
+	CONSTRAINT ck_chat_goal_operations_kind CHECK (kind IN ('start', 'status', 'pause')),
+	CONSTRAINT ck_chat_goal_operations_hold CHECK ((claim_token IS NULL) = (lease_expires_at IS NULL)),
+	CONSTRAINT ck_chat_goal_operations_start CHECK (start_token IS NULL OR kind = 'start')
+);
+
+-- The recovery worker scans unfinished commands oldest first.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_goal_operations_unfinished ON chat_goal_operations (created_at, origin_key) WHERE finished_at IS NULL$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_goal_operations_agent_id ON chat_goal_operations (agent_id)$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_goal_operations_user_id ON chat_goal_operations (user_id)$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_goal_operations_session_id ON chat_goal_operations (session_id)$ddl$);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_goal_operations_task_id ON chat_goal_operations (task_id) WHERE task_id IS NOT NULL$ddl$);
+
+-- The runs a `/goal pause` captured when it was accepted: each task with the claim token it ran under then (NULL for a
+-- task set to doing by hand), in list order. A target is stopped and released only while its task still runs under
+-- that token, so a run started later is never touched. state: pending (not stopped yet), stopping (the stop was sent
+-- and its result is unknown), paused, unstopped (released, but the stop failed) or ended (the captured run had ended).
+-- A deleted task leaves its target with no task_id and its title, which the outcome still names.
+CREATE TABLE IF NOT EXISTS chat_goal_pause_targets (
+	origin_key VARCHAR(200) NOT NULL,
+	position INTEGER NOT NULL,
+	task_id UUID,
+	claim_token UUID,
+	title VARCHAR(500) NOT NULL,
+	state VARCHAR(10) NOT NULL DEFAULT 'pending',
+	PRIMARY KEY (origin_key, position),
+	FOREIGN KEY(origin_key) REFERENCES chat_goal_operations (origin_key) ON DELETE CASCADE,
+	FOREIGN KEY(task_id) REFERENCES tasks (id) ON DELETE SET NULL,
+	CONSTRAINT ck_chat_goal_pause_targets_state CHECK (state IN ('pending', 'stopping', 'paused', 'unstopped', 'ended'))
+);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_goal_pause_targets_task_id ON chat_goal_pause_targets (task_id) WHERE task_id IS NOT NULL$ddl$);
 CREATE TABLE IF NOT EXISTS user_tenant_onboardings (
 	id UUID NOT NULL, 
 	user_id UUID NOT NULL, 
