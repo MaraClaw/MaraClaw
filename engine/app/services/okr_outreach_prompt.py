@@ -26,10 +26,11 @@ def _clip(text: str, limit: int) -> str:
 
 
 def ask_message(period: OkrPeriod) -> str:
-    """What an agent is asked: its primary objectives and key results for the period, in the form its reply is read in."""
+    """What an agent is asked: its objectives and key results for the period, in the form its reply is read in."""
     return (
         "[OKR Agent] Based on the company OKRs, describe your primary Objectives and Key Results "
-        f"for this period ({period.start.isoformat()} ~ {period.end.isoformat()}). Reply in one message as: {REPLY_FORMAT}"
+        f"for this period ({period.start.isoformat()} ~ {period.end.isoformat()}). "
+        f"Reply in one message as: {REPLY_FORMAT}"
     )
 
 
@@ -77,17 +78,18 @@ def _person_block(number: int, run: TargetRun) -> str:
     )
 
 
+def _quoted(title: str) -> str:
+    return json.dumps(_clip(title, KEY_RESULT_CHARS), ensure_ascii=False)
+
+
 def _key_result_steps(effects: OutreachEffects, objective: str, lead: str) -> list[str]:
     """The key results still to record: a call for each promised title missing, else the generic call after ``lead``."""
     if titles := effects.missing_key_results()[:MAX_KEY_RESULTS]:
-        quoted = (json.dumps(_clip(title, KEY_RESULT_CHARS), ensure_ascii=False) for title in titles)
-        return [
-            "  Key results still to record, with exactly these titles:",
-            *(
-                f'    create_key_result(objective_id="{objective}", title={title}, target_value=..., unit=...)'
-                for title in quoted
-            ),
+        calls = [
+            f'    create_key_result(objective_id="{objective}", title={_quoted(title)}, target_value=..., unit=...)'
+            for title in titles
         ]
+        return ["  Key results still to record, with exactly these titles:", *calls]
     return [f'  {lead}: create_key_result(objective_id="{objective}", title=..., target_value=..., unit=...)']
 
 
