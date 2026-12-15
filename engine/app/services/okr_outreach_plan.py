@@ -28,7 +28,7 @@ _TRIMMED: Final = " \t\"'`*.,:;"
 
 def _titles(reply: str) -> Iterator[str]:
     listing = False
-    for clause in re.split(r"[;\n]", reply):
+    for clause in reply.replace("\n", ";").split(";"):
         if listing and (bullet := _BULLET.match(clause)):
             yield clause[bullet.end() :]
             continue
@@ -38,7 +38,7 @@ def _titles(reply: str) -> Iterator[str]:
             end = labels[index + 1].start() if index + 1 < len(labels) else len(clause)
             content = clause[label.end() : end]
             if label["label"].lower().endswith("s"):
-                yield from _LIST_SEPARATOR.split(content)
+                yield from _LIST_SEPARATOR.sub(";", content).split(";")
                 listing = not content.strip()
             else:
                 yield content
