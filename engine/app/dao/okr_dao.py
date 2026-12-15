@@ -258,19 +258,22 @@ class OKRObjectiveDAO(BaseDAO[OKRObjectiveRecord]):
         period_start: date,
         period_end: date,
         owner_types: Sequence[str] = ("user", "agent"),
+        owner_ids: Sequence[UUID] | None = None,
     ) -> set[UUID]:
+        only_owners = "AND owner_id = ANY(%(owner_ids)s) " if owner_ids is not None else ""
         async with self.session() as db:
             rows = await db.fetchall(
                 "SELECT owner_id FROM okr_objectives "
                 "WHERE tenant_id = %(tenant_id)s "
                 "AND owner_type = ANY(%(owner_types)s) "
                 "AND period_start >= %(period_start)s AND period_end <= %(period_end)s "
-                "AND status <> 'archived' AND owner_id IS NOT NULL",
+                f"AND status <> 'archived' {only_owners}AND owner_id IS NOT NULL",
                 {
                     "tenant_id": tenant_id,
                     "owner_types": list(owner_types),
                     "period_start": period_start,
                     "period_end": period_end,
+                    "owner_ids": list(owner_ids) if owner_ids is not None else None,
                 },
             )
             return {uuid_from_row(row["owner_id"]) for row in rows if row.get("owner_id") is not None}
