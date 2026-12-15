@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Final, NotRequired, Protocol, TypedDict, TypeI
 if TYPE_CHECKING:
     from botocore.config import Config
 
+from app.core.json_types import is_str_dict
 from app.core.thread_lanes import ThreadLane
 from app.services.storage_runtime.base import StorageBackend
 from app.services.storage_runtime.s3_types import new_s3_client
@@ -47,6 +48,7 @@ class S3PutArguments(S3ObjectArguments):
     ContentType: str
     ContentLength: NotRequired[int]
     IfNoneMatch: NotRequired[str]
+    Metadata: NotRequired[dict[str, str]]
 
 
 class S3CopySource(TypedDict):
@@ -92,6 +94,12 @@ class S3Client(Protocol):
 
 def _is_s3_client(value: object) -> TypeIs[S3Client]:
     return value is not None
+
+
+def response_publication_id(response: Mapping[str, object]) -> str | None:
+    metadata = response.get("Metadata")
+    value = metadata.get("maraclaw-publication") if is_str_dict(metadata) else None
+    return value if isinstance(value, str) else None
 
 
 def response_version_id(response: Mapping[str, object]) -> str:

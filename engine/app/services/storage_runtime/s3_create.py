@@ -124,6 +124,8 @@ class S3CreateBackend(S3Connection):
             }
             if absent:
                 arguments["IfNoneMatch"] = "*"
+                if source.publication_id is not None:
+                    arguments["Metadata"] = {"maraclaw-publication": source.publication_id}
             return client.put_object(**arguments)
 
         return send
