@@ -4,8 +4,8 @@ import hashlib
 import hmac
 import time
 import uuid
-from collections.abc import Mapping
-from typing import TypedDict
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Final, TypedDict
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
@@ -27,6 +27,16 @@ router = APIRouter(tags=["slack"])
 SLACK_MSG_LIMIT = 4000  # Slack text message char limit
 # Slack redelivers a failed or slow event up to three times (X-Slack-Retry-Num 1 to 3); the third is the last.
 SLACK_FINAL_RETRY_NUM = "3"
+# Slack documents these as raised after part of the operation succeeded: the message may have been posted anyway.
+SLACK_MAY_HAVE_POSTED: Final = frozenset({"internal_error", "fatal_error"})
+
+
+class SlackRejectedError(RuntimeError):
+    """Slack answered ``ok: false`` to the first part of a message and named the reason: nothing was posted."""
+
+    def __init__(self, error: str) -> None:
+        super().__init__(f"Slack rejected the message: {error}")
+        self.error: str = error
 
 
 class SlackChannelPayload(TypedDict, total=False):
@@ -118,13 +128,26 @@ def _verify_slack_signature(signing_secret: str, body: bytes, headers: Mapping[s
     return hmac.compare_digest(expected.encode(), sig.encode())
 
 
-async def _send_slack_messages(bot_token: str, channel: str, text: str, *, strict: bool = False) -> None:
-    """Send text to Slack, splitting into SLACK_MSG_LIMIT chunks if needed."""
+async def _send_slack_messages(
+    bot_token: str,
+    channel: str,
+    text: str,
+    *,
+    strict: bool = False,
+    before_post: Callable[[], Awaitable[None]] | None = None,
+) -> None:
+    """Send text to Slack, splitting into SLACK_MSG_LIMIT chunks if needed.
+
+    ``before_post`` runs right before each chunk's request. Strict mode raises unless Slack acknowledges every chunk;
+    a first chunk it refuses with a reason is a ``SlackRejectedError``, any other failure may have posted something.
+    """
     import httpx
 
     chunks = [text[i : i + SLACK_MSG_LIMIT] for i in range(0, len(text), SLACK_MSG_LIMIT)]
     async with httpx.AsyncClient(timeout=10) as client:
-        for chunk in chunks:
+        for index, chunk in enumerate(chunks):
+            if before_post is not None:
+                await before_post()
             resp = await client.post(
                 "https://slack.com/api/chat.postMessage",
                 headers={"Authorization": f"Bearer {bot_token}", "Content-Type": "application/json"},
@@ -134,6 +157,9 @@ async def _send_slack_messages(bot_token: str, channel: str, text: str, *, stric
                 _ = resp.raise_for_status()
                 data = json_object_from_response(resp)
                 if data.get("ok") is not True:
+                    error = json_as_str_or(data.get("error"))
+                    if index == 0 and error and error not in SLACK_MAY_HAVE_POSTED:
+                        raise SlackRejectedError(error)
                     raise RuntimeError("Slack rejected the message")
 
 

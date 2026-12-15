@@ -13,6 +13,7 @@ from app.dao.channel_config_dao import channel_config_dao
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
 from app.records.org import OrgMemberRecord
 from app.services.agent_tool_exec.channel_provider_common import _save_channel_message
+from app.services.agent_tool_exec.delivery_target import ensure_lease_held
 from app.services.channel_user_service import linked_platform_user
 
 
@@ -23,7 +24,7 @@ async def _send_slack_message(
     target_member: OrgMemberRecord,
 ) -> str:
     """Send proactive Slack DM via conversations.open + chat.postMessage."""
-    from app.api.slack import _send_slack_messages
+    from app.api.slack import SlackRejectedError, _send_slack_messages
 
     try:
         config = await channel_config_dao.get_configured_for_agent(agent_id, channel_type=ChannelType.SLACK)
@@ -37,11 +38,14 @@ async def _send_slack_message(
             return "❌ Slack bot token is missing"
 
         async with httpx.AsyncClient(timeout=10) as client:
-            open_resp = await client.post(
-                "https://slack.com/api/conversations.open",
-                headers={"Authorization": f"Bearer {bot_token}", "Content-Type": "application/json"},
-                json={"users": user_id},
-            )
+            try:
+                open_resp = await client.post(
+                    "https://slack.com/api/conversations.open",
+                    headers={"Authorization": f"Bearer {bot_token}", "Content-Type": "application/json"},
+                    json={"users": user_id},
+                )
+            except httpx.TransportError as error:
+                return f"❌ Slack conversations.open failed: {str(error) or type(error).__name__}"
             data = json_object_from_response(open_resp)
             if open_resp.status_code >= 400 or (ok := data.get("ok")) is None or not ok:
                 err = json_as_str(data.get("error")) or open_resp.text[:200]
@@ -52,7 +56,10 @@ async def _send_slack_message(
         if not channel_id:
             return f"❌ Slack DM channel unavailable for {member_name}"
 
-        await _send_slack_messages(bot_token, channel_id, message_text)
+        try:
+            await _send_slack_messages(bot_token, channel_id, message_text, strict=True, before_post=ensure_lease_held)
+        except SlackRejectedError as rejected:
+            return f"❌ Slack send failed: {rejected.error}"
         try:
             await _save_channel_message(
                 None,
