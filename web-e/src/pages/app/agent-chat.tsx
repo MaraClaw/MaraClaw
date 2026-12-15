@@ -118,6 +118,8 @@ export function AgentChatPage() {
   const [readOnlyId, setReadOnlyId] = useState<string | null>(null)
   const [info, setInfo] = useState<string | null>(null)
   const sendRef = useRef<((payload: ChatOutbound) => void) | null>(null)
+  // The latest `connection`, readable after an await, where the render's value is stale.
+  const connectionRef = useRef<ChatConnectionState>('connecting')
   const retryRef = useRef<(() => void) | null>(null)
   const queuedSendRef = useRef<{ readonly line: Line; readonly sessionId?: string } | null>(null)
   const threadRef = useRef<HTMLDivElement | null>(null)
@@ -344,7 +346,9 @@ export function AgentChatPage() {
         void queryClient.invalidateQueries({ queryKey: ['messages', agent.id, activeId] })
       },
       onConnectionState(state) {
-        if (current()) setConnection(state)
+        if (!current()) return
+        connectionRef.current = state
+        setConnection(state)
       },
       onEvent(event: ChatInbound) {
         if (!current()) return
@@ -503,6 +507,7 @@ export function AgentChatPage() {
       active = false
       if (sendRef.current === conn.send) sendRef.current = null
       if (retryRef.current === conn.retry) retryRef.current = null
+      connectionRef.current = 'connecting'
       setConnection('connecting')
       conn.close()
     }
@@ -572,7 +577,8 @@ export function AgentChatPage() {
     try {
       const uploaded = await upload.mutateAsync(attached)
       if (!current()) return
-      const sendFn = sendRef.current
+      // A socket lost during the upload would queue the message and resend it unasked after the reconnect; keep the draft editable instead.
+      const sendFn = connectionRef.current === 'connected' ? sendRef.current : null
       if (!sendFn) {
         toast.error(translate("Chat is not connected yet. Try again in a moment."))
         return
