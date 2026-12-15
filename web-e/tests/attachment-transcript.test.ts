@@ -153,3 +153,34 @@ for (const malformed of [
     assert.equal(parsed.success, false)
   })
 }
+
+test('a submission binds the composer prose with its skill mention to one frozen payload', () => {
+  // Given
+  const prose = {
+    content: 'Use the installed skills requested below.\n- @audit-review: "skills/audit-review/SKILL.md"\n\nUser request:\nCheck @audit-review',
+    display_content: 'Check @audit-review',
+  }
+  // When
+  const submission = createAttachmentSubmission(uploaded, prose)
+  // Then
+  assert.equal(submission.content, `${prose.content}\n\n${uploaded.extracted_text}`)
+  assert.equal(submission.display_content, 'Check @audit-review')
+  assert.equal(submission.file_name, uploaded.filename)
+  assert.deepEqual(submission.attachments, attachments)
+  assert.ok(Object.isFrozen(submission) && Object.isFrozen(submission.attachments) && submission.attachments?.every(Object.isFrozen))
+})
+
+test('a submission is unaffected by later edits to the prose or the upload record it was built from', () => {
+  // Given
+  const prose = { content: 'Please review', display_content: 'Please review' }
+  const record = { ...uploaded }
+  const submission = createAttachmentSubmission(record, prose)
+  const frozen = JSON.stringify(submission)
+  // When
+  prose.content = 'Something else'
+  record.extracted_text = 'Replaced text'
+  record.workspace_path = 'uploads/other/report.pdf'
+  // Then
+  assert.equal(JSON.stringify(submission), frozen)
+  assert.throws(() => { (submission as { content: string }).content = 'tampered' }, TypeError)
+})
