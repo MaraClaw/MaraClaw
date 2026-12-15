@@ -1441,6 +1441,63 @@ CREATE TABLE IF NOT EXISTS okr_progress_logs (
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_progress_logs_kr_id ON okr_progress_logs (kr_id)$ddl$);
 
+-- A manual "Nudge missing OKRs" request and the work it queued. The run keeps who asked, for which OKR agent and
+-- period. Each target is one person or digital employee to reach, with the effects already confirmed so a restarted
+-- worker finishes only what is missing. A target repeats its run's tenant, agent, initiator and period so one partial
+-- unique index keeps overlapping requests from queueing a subject twice. Everything cascades from its owners.
+CREATE TABLE IF NOT EXISTS okr_outreach_runs (
+    id UUID PRIMARY KEY,
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    initiated_by UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    period_start DATE NOT NULL,
+    period_end DATE NOT NULL CHECK (period_end >= period_start),
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now()
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_outreach_runs_tenant_id ON okr_outreach_runs (tenant_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_outreach_runs_agent_id ON okr_outreach_runs (agent_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_outreach_runs_initiator ON okr_outreach_runs (initiated_by)$ddl$);
+
+CREATE TABLE IF NOT EXISTS okr_outreach_targets (
+    id UUID PRIMARY KEY,
+    run_id UUID NOT NULL REFERENCES okr_outreach_runs(id) ON DELETE CASCADE,
+    tenant_id UUID NOT NULL,
+    agent_id UUID NOT NULL,
+    initiated_by UUID NOT NULL,
+    period_start DATE NOT NULL,
+    period_end DATE NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('member', 'agent')),
+    member_id UUID REFERENCES org_members(id) ON DELETE CASCADE,
+    subject_agent_id UUID REFERENCES agents(id) ON DELETE CASCADE,
+    subject_id UUID GENERATED ALWAYS AS (COALESCE(member_id, subject_agent_id)) STORED,
+    state TEXT NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'running', 'done', 'skipped', 'failed', 'unresolved')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    available_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+    claim_token UUID,
+    lease_expires_at TIMESTAMP WITH TIME ZONE,
+    effects JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(effects) = 'object'),
+    detail TEXT NOT NULL DEFAULT '' CHECK (char_length(detail) <= 500),
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+    finished_at TIMESTAMP WITH TIME ZONE,
+    CHECK ((kind = 'member' AND member_id IS NOT NULL AND subject_agent_id IS NULL)
+        OR (kind = 'agent' AND subject_agent_id IS NOT NULL AND member_id IS NULL)),
+    CHECK ((claim_token IS NULL) = (lease_expires_at IS NULL)),
+    CHECK ((state = 'running') = (claim_token IS NOT NULL)),
+    CHECK ((state IN ('pending', 'running')) = (finished_at IS NULL))
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_outreach_targets_run_id ON okr_outreach_targets (run_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_outreach_targets_member ON okr_outreach_targets (member_id)
+    WHERE member_id IS NOT NULL$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_outreach_targets_subject_agent ON okr_outreach_targets (subject_agent_id)
+    WHERE subject_agent_id IS NOT NULL$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_outreach_targets_subject
+    ON okr_outreach_targets (agent_id, period_start, kind, subject_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_outreach_targets_due
+    ON okr_outreach_targets ((COALESCE(lease_expires_at, available_at))) WHERE state IN ('pending', 'running')$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_okr_outreach_targets_active_subject
+    ON okr_outreach_targets (agent_id, period_start, kind, subject_id) WHERE state IN ('pending', 'running')$ddl$);
 CREATE TABLE IF NOT EXISTS agent_activity_logs (
 	id UUID NOT NULL, 
 	agent_id UUID NOT NULL, 
