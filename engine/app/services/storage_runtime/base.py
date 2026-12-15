@@ -58,6 +58,7 @@ class StorageVersion:
     etag: str = ""
     version_id: str = ""
     content_hash: str = ""
+    legacy_version: StorageVersion | None = None
 
     @property
     def token(self) -> str:
@@ -434,6 +435,10 @@ class StorageBackend:
         except FileNotFoundError:
             return StorageVersion(key=key, exists=False, is_dir=False)
         return entry.version()
+
+    async def get_move_source(self, key: str) -> StorageVersion:
+        """Capture every version that finalization may remove, before the copy starts."""
+        return await self.get_version(key)
 
     async def get_version_bounded(self, key: str, max_bytes: int) -> StorageVersion:
         """Resolve the normal version identity without unbounded hashing/promotion.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import AsyncGenerator, Sequence
+from dataclasses import replace
 from heapq import merge
 from pathlib import Path
 from typing import BinaryIO, override
@@ -189,6 +190,13 @@ class FallbackStorageBackend(StorageBackend):
         if await self._primary_serves(key):
             return await self.primary.get_version(key)
         return await self.fallback.get_version(key)
+
+    @override
+    async def get_move_source(self, key: str) -> StorageVersion:
+        if not await self._primary_serves(key):
+            return await self.fallback.get_version(key)
+        primary = await self.primary.get_version(key)
+        return replace(primary, legacy_version=await self.fallback.get_version(key))
 
     @override
     async def create_bytes_if_absent(
