@@ -125,6 +125,9 @@ class Settings(BaseSettings):
 
     # Database
     DATABASE_URL: str = "postgresql://localhost:5432/maraclaw"
+    DATABASE_POOL_MODE: Literal["direct", "transaction"] = "direct"
+    # Required in transaction mode; validated against the effective init_pool() conninfo.
+    DATABASE_PGBOUNCER_DURABLE_DATABASE: str = ""
     # Psycopg connection pool sizing.
     DATABASE_POOL_MIN_SIZE: int = 2
     DATABASE_POOL_MAX_SIZE: int = 30

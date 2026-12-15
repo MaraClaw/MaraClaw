@@ -29,6 +29,7 @@ from app.services.storage_runtime.quota_ledger import ledger_tx
 
 _ENV_NAMES = (
     "DATABASE_URL",
+    "DATABASE_POOL_MODE",
     "DATABASE_POOL_MIN_SIZE",
     "DATABASE_POOL_MAX_SIZE",
     "DATABASE_POOL_TIMEOUT",

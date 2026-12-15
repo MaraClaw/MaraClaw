@@ -262,9 +262,8 @@ async def bind_crud_connection() -> AsyncIterator[None]:
     When the process pool is unset (unit tests without ``init_pool``), this is
     a no-op so ASGI tests keep working.
 
-    The checkout carries ``DATABASE_REQUEST_LOCK_TIMEOUT_MS`` as a session-level ``lock_timeout`` (0 leaves the
-    server default), so a request cannot wait on a row lock longer than a client would wait for the response; the
-    pool's reset clears it before the connection is reused.
+    Direct pooling applies ``DATABASE_REQUEST_LOCK_TIMEOUT_MS`` as a session-level ``lock_timeout`` and resets it
+    on return. Transaction pooling applies it locally on first use of each transaction. Zero leaves the server default.
     """
     try:
         _ = get_pool()
