@@ -7,6 +7,7 @@ import httpx
 import pytest
 from tests.channel_wire_fixtures import LeaseLostError, Wire, configure_offline_providers, failing, reply
 
+from app.api import teams
 from app.records.channel_config import ChannelConfigRecord
 from app.records.org import OrgMemberRecord
 from app.services import feishu_service
@@ -103,6 +104,21 @@ async def test_wecom_posts_to_the_configured_agent_only_while_leased(
         result = await im._send_wecom_message(config.agent_id, "Alex", "hello", member)
     assert wire.events == (["gettoken", "lease"] if expired else ["gettoken", "lease", "send"])
     assert result.startswith("✅") is not expired
+
+
+async def test_teams_renews_token_but_cannot_post_again_after_lease_loss(
+    monkeypatch: pytest.MonkeyPatch, config: ChannelConfigRecord
+):
+    wire = Wire(monkeypatch, {"activities": reply(401, {})})
+
+    async def renew(*_args: object) -> None:
+        wire.lose_lease()
+
+    monkeypatch.setattr(teams, "_get_teams_access_token", AsyncMock(side_effect=["old", "new"]))
+    monkeypatch.setattr(teams, "_drop_rejected_teams_token", renew)
+    with wire.fenced(uuid4()), pytest.raises(LeaseLostError):
+        await teams._send_teams_message(config, "room", {"text": "check in"})
+    assert wire.events == ["lease", "activities", "lease"]
 
 
 @pytest.mark.parametrize("response", [{}, {"errcode": 0, "invaliduser": "alex"}])
