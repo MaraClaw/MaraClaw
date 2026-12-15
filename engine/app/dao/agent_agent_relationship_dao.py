@@ -58,6 +58,7 @@ class AgentAgentRelationshipDAO(BaseDAO[AgentAgentRelationshipRecord]):
         *,
         exclude_system: bool = True,
         exclude_statuses: Sequence[str] | None = None,
+        agent_ids: Sequence[UUID] | None = None,
     ) -> Sequence[AgentRecord]:
         """Agents linked as targets of agent_id, with optional filters."""
         from app.dao.agent_dao import agent_dao
@@ -72,6 +73,9 @@ class AgentAgentRelationshipDAO(BaseDAO[AgentAgentRelationshipRecord]):
         if exclude_statuses is not None and exclude_statuses:
             clauses.append("NOT (a.status = ANY(%(exclude_statuses)s))")
             params["exclude_statuses"] = list(exclude_statuses)
+        if agent_ids is not None:
+            clauses.append("a.id = ANY(%(agent_ids)s)")
+            params["agent_ids"] = list(agent_ids)
         async with self.session() as db:
             rows = await db.fetchall(
                 f"SELECT {agent_cols} FROM agents a "
