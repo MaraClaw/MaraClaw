@@ -15,7 +15,7 @@ from app.dao.trigger_dao import trigger_execution_dao
 from app.db import session as session_module
 from app.db.session import connection_ctx
 from app.records.trigger import AgentTriggerRecord, TriggerExecutionRecord
-from app.services.trigger_runtime import dispatch, executions, invoker
+from app.services.trigger_runtime import dispatch, executions, invoker, okr
 from test_crud_perf import _FakeCursor, _FakePool, _FakeRawConnection, _PoolConnectionCM
 
 
@@ -1335,6 +1335,71 @@ async def test_okr_failure_does_not_fail_the_model_triggers_of_the_same_invocati
     await asyncio.wait_for(invoker.invoke_agent_for_triggers(trigger.agent_id, [firing, ordinary]), 1)
     # Then the model trigger still completed on its own
     assert table.rows[other_execution.id]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_incomplete_okr_collection_is_queued_again_with_its_persisted_outcome(table, monkeypatch):
+    # Given a claimed collection execution that left recipients waiting for a safe retry, and a recorded retry write
+    lease, trigger = await claimed_lease(monkeypatch, table)
+    firing = okr_firing(trigger, "daily_okr_collection")
+    fail_when_model_runs(monkeypatch, trigger)
+    retries = []
+
+    async def run(_owned, *, guard):
+        guard()
+        raise okr.CollectionIncompleteError("1 pending")
+
+    async def retry_later(execution_id, **kwargs):
+        retries.append((execution_id, kwargs["lease_token"], kwargs["error_text"]))
+        return True
+
+    monkeypatch.setattr(invoker, "run_okr_firing", run)
+    monkeypatch.setattr(trigger_execution_dao, "retry_later", retry_later)
+    # When the invocation runs
+    await asyncio.wait_for(invoker.invoke_agent_for_triggers(trigger.agent_id, [firing]), 1)
+    # Then the execution is queued again under its lease with the outcome as the error, and is not settled
+    assert retries == [(lease.execution_ids[0], lease.token, "1 pending")]
+    assert table.rows[lease.execution_ids[0]]["status"] == "processing"
+
+
+@pytest.mark.asyncio
+async def test_unresolved_okr_collection_fails_the_execution_and_leaves_the_model_triggers_alone(table, monkeypatch):
+    # Given a collection with recipients that can never be retried, beside an ordinary trigger of the same agent
+    lease, trigger = await claimed_lease(monkeypatch, table)
+    other_execution, other_trigger = queued(table, started=True)
+    table.rows[other_execution.id].update(status="processing", lease_owner=lease.token)
+    ordinary = replace(
+        trigger, id=other_trigger.id, config={**trigger.config, "_execution_id": str(other_execution.id)}
+    )
+    firing = okr_firing(trigger, "daily_okr_collection")
+    model_runs = []
+
+    async def llm(**_kwargs):
+        model_runs.append(True)
+        return "reply"
+
+    fake_invoker(monkeypatch, trigger, llm)
+    record_messages(monkeypatch)
+    retries = []
+
+    async def run(_owned, *, guard):
+        raise okr.CollectionUnresolvedError("2 uncertain")
+
+    async def retry_later(*args, **kwargs):
+        retries.append((args, kwargs))
+        return True
+
+    monkeypatch.setattr(invoker, "run_okr_firing", run)
+    monkeypatch.setattr(trigger_execution_dao, "retry_later", retry_later)
+    # When they are invoked together
+    await asyncio.wait_for(invoker.invoke_agent_for_triggers(trigger.agent_id, [firing, ordinary]), 1)
+    # Then the collection failed with its own error and was not queued again, and the model ran once for its own trigger
+    collection_row = table.rows[lease.execution_ids[0]]
+    assert (collection_row["status"], collection_row["last_error"]) == ("failed", "2 uncertain")
+    assert collection_row["lease_owner"] is None
+    assert retries == []
+    assert table.rows[other_execution.id]["status"] == "completed"
+    assert model_runs == [True]
 
 
 @pytest.mark.asyncio
