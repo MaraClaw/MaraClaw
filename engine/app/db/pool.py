@@ -10,18 +10,19 @@ from weakref import WeakSet
 from psycopg import AsyncConnection
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import DictRow, dict_row
-from psycopg_pool import AsyncConnectionPool
+from psycopg_pool import AsyncConnectionPool as PsycopgPool
 from psycopg_pool.abc import AsyncConninfoParam
 
 from app.config import get_settings
 from app.core.logging import logger
 from app.db.connection import DbConnection
 from app.db.errors import DbError
+from app.db.measured_pool import MeasuredPool as AsyncConnectionPool
 from app.db.types import configure_connection
 from app.db.url import normalize_psycopg_conninfo
 from app.process_roles import parse_process_roles
 
-type EnginePool = AsyncConnectionPool[AsyncConnection[DictRow]]
+type EnginePool = PsycopgPool[AsyncConnection[DictRow]]
 
 type PoolConfigure = Callable[[AsyncConnection[DictRow]], Awaitable[None]]
 

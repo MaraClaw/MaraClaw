@@ -11,10 +11,12 @@ import math
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 from app.core.logging import get_logging_service
-from app.db.pool import PoolStats, pool_stats
+
+if TYPE_CHECKING:
+    from app.db.pool import PoolStats
 
 CONTENT_TYPE: Final = "text/plain; version=0.0.4; charset=utf-8"
 
@@ -78,6 +80,7 @@ class Histogram:
 # Route latency spans milliseconds to the longest handler; lag is normally sub-millisecond, so its scale starts lower.
 _LATENCY_BUCKETS: Final = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0)
 _LAG_BUCKETS: Final = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
+_POOL_BUCKETS: Final = (0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.0025, *_LATENCY_BUCKETS)
 # Any other request method (a scanner can send any token) shares one label so the series count stays bounded.
 _METHODS: Final = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 
@@ -92,6 +95,18 @@ EVENT_LOOP_LAG_SECONDS: Final = Histogram(
     "Seconds an event-loop timer woke later than scheduled.",
     (),
     _LAG_BUCKETS,
+)
+DB_POOL_CHECKOUT_SECONDS: Final = Histogram(
+    "maraclaw_db_pool_checkout_seconds",
+    "Seconds to acquire a usable connection on successful checkout, including queueing and checks.",
+    ("pool",),
+    _POOL_BUCKETS,
+)
+DB_POOL_HOLD_SECONDS: Final = Histogram(
+    "maraclaw_db_pool_hold_seconds",
+    "Seconds from successful checkout through context exit and return, including failed or cancelled work.",
+    ("pool",),
+    _POOL_BUCKETS,
 )
 
 
@@ -126,8 +141,13 @@ def _per_pool(
 
 
 def _pool_families() -> tuple[Family, ...]:
+    # The measured pool imports the instruments above. Only the scrape needs the pool registry.
+    from app.db.pool import pool_stats
+
     readings = pool_stats()
     return (
+        DB_POOL_CHECKOUT_SECONDS.collect(),
+        DB_POOL_HOLD_SECONDS.collect(),
         _per_pool(
             "maraclaw_db_pool_max_connections",
             "gauge",
