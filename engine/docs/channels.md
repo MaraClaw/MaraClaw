@@ -216,10 +216,11 @@ merged into the JSON in place without touching `updated_at`. Every one of those 
 before the connector role stops its poller. A poll that was suspended across either gets `WeChatLoginChangedError`,
 drops its page without accepting a message or backing off, and reads the row again, so a stale cursor, token, context
 or health value never lands on the new login. A message that waited on its media across a relink is refused the same
-way: its event carries the login generation, and acceptance, under the channel row lock, rejects another one. The column
-has no guarded upgrade, and every channel type's reads select
-it: an existing database needs `ALTER TABLE channel_configs ADD COLUMN login_generation TEXT NOT NULL DEFAULT ''`
-before any channel configuration can be read.
+way: its event carries the login generation, and acceptance, under the channel row lock, rejects another one.
+
+All channel types read `login_generation`. For existing databases, run `uv run python -m app.scripts.bootstrap_db`
+from `engine/` before starting upgraded services, or use the `bootstrap` or `all` role. Bootstrap adds the column
+if missing. Existing WeChat logins use the empty generation until the next QR confirmation. No relink is required.
 
 WhatsApp free-form replies require a signed inbound `metadata.phone_number_id`
 matching the configured receiving phone number. Its Unix-second message timestamp,

@@ -9,6 +9,7 @@ from app.core.json_types import JsonObject
 from app.dao.channel_config_dao import channel_config_dao
 from app.db.connection import DbConnection
 from app.records.wechat_poll import WeChatPollState
+from app.scripts import bootstrap_db
 from app.services.wechat_channel import get_wechat_context_entry
 from test_openclaw_update_postgres import db
 from wechat_poll_fixtures import context_entries, count_opened_credentials, new_agent, seed_wechat_channel
@@ -38,6 +39,23 @@ async def replace_login(db: DbConnection, agent_id: UUID, generation: str = "g2"
         "UPDATE channel_configs SET login_generation = %(generation)s WHERE agent_id = %(agent)s",
         {"generation": generation, "agent": agent_id},
     )
+
+
+async def test_bootstrap_restores_legacy_wechat_configs_without_resetting_a_relinked_login(db: DbConnection) -> None:
+    agent_id = await new_agent(db)
+    config = await seed_wechat_channel(agent_id, generation="")
+    before = await raw_row(db, agent_id)
+    await db.execute("ALTER TABLE channel_configs DROP COLUMN login_generation")
+
+    await bootstrap_db._apply_sql_script(bootstrap_db.SCHEMA_BASELINE)
+
+    assert await channel_config_dao.list_configured(ChannelType.WECHAT) == [config]
+    assert await raw_row(db, agent_id) == before
+
+    await replace_login(db, agent_id)
+    relinked = await raw_row(db, agent_id)
+    await bootstrap_db._apply_sql_script(bootstrap_db.SCHEMA_BASELINE)
+    assert await raw_row(db, agent_id) == relinked
 
 
 async def test_the_poll_projection_reads_the_poll_fields_and_opens_only_the_bot_token(
