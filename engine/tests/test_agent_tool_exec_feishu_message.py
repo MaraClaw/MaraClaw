@@ -4,11 +4,14 @@ import importlib
 import uuid
 from collections import deque
 from types import SimpleNamespace
+from typing import override
 
 import pytest
 
 from app.records.org import OrgMemberRecord
 from app.services import agent_tools
+from app.services.agent_tool_exec import channel_providers
+from app.services.agent_tool_exec.delivery_target import DeliveryTarget, delivery_target
 from app.services.agent_tool_exec.registry import ToolArguments
 from app.services.feishu_service import FeishuAPIError
 from im_token_cache_fakes import captured_app_log
@@ -320,3 +323,101 @@ async def test_send_feishu_registry_handler_uses_extracted_implementation(monkey
 
     assert result == "sent through extracted module"
     assert calls == [(agent_id, arguments)]
+
+
+class _OrderedSender(_FeishuSender):
+    """A sender that logs each call next to the lease checks of the same send."""
+
+    def __init__(self, responses, events: list[str]) -> None:
+        super().__init__(responses)
+        self.events = events
+
+    @override
+    async def send_message(self, *args, **kwargs):
+        self.events.append("send")
+        return await super().send_message(*args, **kwargs)
+
+
+def _fenced(member_id: uuid.UUID, events: list[str], *, lost: bool = False):
+    async def check_lease() -> None:
+        events.append("lease")
+        if lost:
+            raise RuntimeError("the execution lease is gone")
+
+    return delivery_target.set(DeliveryTarget("member", member_id, check_lease))
+
+
+def _same_named_members() -> tuple[OrgMemberRecord, OrgMemberRecord]:
+    wrong = OrgMemberRecord(id=uuid.uuid4(), name="Alex", external_id="ou_wrong")
+    right = OrgMemberRecord(id=uuid.uuid4(), name="Alex", external_id="ou_right")
+    return wrong, right
+
+
+async def test_a_channel_send_reaches_the_member_it_selected_not_the_first_one_with_the_same_name(monkeypatch) -> None:
+    target = _message_module()
+    wrong, right = _same_named_members()
+    sender = _FeishuSender([{"code": 0, "msg": "ok"}])
+    _patch_dependencies(
+        monkeypatch,
+        target,
+        config=_config(),
+        named_relationships=[_relationship(member=wrong), _relationship(member=right)],
+        sender=sender,
+    )
+
+    result = await channel_providers._send_feishu_channel_message(uuid.uuid4(), "Alex", "hello", right)
+
+    assert result == "✅ Successfully sent message to Alex"
+    assert [call[2] for call in sender.calls] == ["ou_right"]
+
+
+async def test_a_fenced_channel_send_checks_the_lease_right_before_the_provider_call(monkeypatch) -> None:
+    target = _message_module()
+    _, right = _same_named_members()
+    events: list[str] = []
+    sender = _OrderedSender([{"code": 0, "msg": "ok"}], events)
+    _patch_dependencies(
+        monkeypatch, target, config=_config(), named_relationships=[_relationship(member=right)], sender=sender
+    )
+
+    with _fenced(right.id, events):
+        result = await channel_providers._send_feishu_channel_message(uuid.uuid4(), "Alex", "hello", right)
+
+    assert result.startswith("✅")
+    assert events == ["lease", "send"]
+
+
+async def test_a_channel_send_posts_nothing_once_the_lease_is_lost(monkeypatch) -> None:
+    target = _message_module()
+    _, right = _same_named_members()
+    events: list[str] = []
+    sender = _OrderedSender([{"code": 0, "msg": "ok"}], events)
+    _patch_dependencies(
+        monkeypatch, target, config=_config(), named_relationships=[_relationship(member=right)], sender=sender
+    )
+
+    with _fenced(right.id, events, lost=True):
+        result = await channel_providers._send_feishu_channel_message(uuid.uuid4(), "Alex", "hello", right)
+
+    assert not result.startswith("✅")
+    assert events == ["lease"]
+
+
+async def test_a_fenced_name_lookup_that_lands_on_another_member_sends_nothing(monkeypatch) -> None:
+    target = _message_module()
+    wrong, right = _same_named_members()
+    events: list[str] = []
+    sender = _OrderedSender([{"code": 0, "msg": "ok"}], events)
+    _patch_dependencies(
+        monkeypatch,
+        target,
+        config=_config(),
+        named_relationships=[_relationship(member=wrong), _relationship(member=right)],
+        sender=sender,
+    )
+
+    with _fenced(right.id, events):
+        result = await agent_tools._send_feishu_message(uuid.uuid4(), {"member_name": "Alex", "message": "hello"})
+
+    assert result.startswith("❌")
+    assert events == []
