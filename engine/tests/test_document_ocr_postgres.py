@@ -1356,3 +1356,93 @@ async def test_a_worker_that_lost_the_job_stores_no_checkpoint_of_its_own(
     assert storage.writes == []
     assert await checkpointed(broadcast_db) == set()
     assert await jobs.load_checkpoint(replacement[0]) is None
+
+
+# The columns in table order, without their positions: a dropped column leaves its position unused.
+JOB_TABLE_SHAPE = (
+    "SELECT column_name, data_type, is_nullable FROM information_schema.columns "
+    "WHERE table_schema = current_schema() AND table_name = 'document_ocr_jobs' ORDER BY ordinal_position"
+)
+JOB_CONSTRAINTS = (
+    "SELECT conname, pg_get_constraintdef(oid) AS definition FROM pg_constraint "
+    "WHERE conrelid = 'document_ocr_jobs'::regclass AND contype = 'c' ORDER BY conname"
+)
+JOB_TABLE_FILENODE = "SELECT relfilenode::text AS filenode FROM pg_class WHERE oid = 'document_ocr_jobs'::regclass"
+JOB_SNAPSHOT = (
+    "SELECT storage_key, state, publication, output_key, output_sha256, output_size_bytes FROM document_ocr_jobs "
+    "ORDER BY storage_key"
+)
+
+
+async def settled_jobs_of_every_kind(db: PersistenceDB) -> list[NewDocumentOcrJob]:
+    """Four scans of one agent: done with an output, done as occupied, failed, and still pending."""
+    _, agent_id = await owner(db)
+    scans = [
+        new_job(agent_id=agent_id, storage_key=f"a/{name}.pdf")
+        for name in ("published", "occupied", "failed", "pending")
+    ]
+    for scan in scans:
+        assert await jobs.enqueue(scan)
+    await make_due(db)
+    now = await database_now(db)
+    first, second, third = [await claim_one(db, at=now) for _ in range(3)]
+    assert await jobs.mark_done(first, PUBLISHED, now=now)
+    assert await jobs.mark_done(second, DocumentOcrOccupied(), now=now)
+    assert await jobs.mark_failed(third, error="encrypted", now=now)
+    return scans
+
+
+async def test_a_baseline_rerun_keeps_every_job_with_the_publication_it_recorded(broadcast_db: PersistenceDB) -> None:
+    # Given jobs that ended with an output, with a collision, with a failure, and one still queued.
+    scans = await settled_jobs_of_every_kind(broadcast_db)
+    before = await broadcast_db.admin.fetchall(JOB_SNAPSHOT)
+    results = [await result_of(scan) for scan in scans]
+    filenode = await broadcast_db.admin.fetchall(JOB_TABLE_FILENODE)
+    # When the baseline runs again and the connections restart.
+    await bootstrap_db.main()
+    await broadcast_db.restart()
+    # Then the table was not rebuilt, no row changed, and every result still reads back as it did.
+    assert await broadcast_db.admin.fetchall(JOB_TABLE_FILENODE) == filenode
+    assert await broadcast_db.admin.fetchall(JOB_SNAPSHOT) == before
+    assert [await result_of(scan) for scan in scans] == results
+    assert [result and result.publication for result in results] == [PUBLISHED, DocumentOcrOccupied(), None, None]
+
+
+async def test_a_job_table_from_before_publications_is_upgraded_in_place_and_its_done_jobs_stay_unverified(
+    broadcast_db: PersistenceDB,
+) -> None:
+    # Given the shape of a fresh table, and jobs of every kind in it.
+    scans = await settled_jobs_of_every_kind(broadcast_db)
+    fresh_columns = await broadcast_db.admin.fetchall(JOB_TABLE_SHAPE)
+    fresh_constraints = await broadcast_db.admin.fetchall(JOB_CONSTRAINTS)
+    # And the table as an earlier version made it: no publication columns, so no record of what a done job wrote.
+    await broadcast_db.admin.execute(
+        "ALTER TABLE document_ocr_jobs DROP CONSTRAINT ck_document_ocr_jobs_publication, "
+        "DROP COLUMN publication, DROP COLUMN output_key, DROP COLUMN output_sha256, DROP COLUMN output_size_bytes"
+    )
+    old_columns = await broadcast_db.admin.fetchall(JOB_TABLE_SHAPE)
+    assert len(old_columns) == len(fresh_columns) - 4
+    # When the baseline runs, and then again.
+    await bootstrap_db.main()
+    upgraded = await broadcast_db.admin.fetchall(JOB_TABLE_FILENODE)
+    await bootstrap_db.main()
+    await broadcast_db.restart()
+    # Then the table has the fresh definition, was not rebuilt by the rerun, and kept every job.
+    assert await broadcast_db.admin.fetchall(JOB_TABLE_SHAPE) == fresh_columns
+    assert await broadcast_db.admin.fetchall(JOB_CONSTRAINTS) == fresh_constraints
+    assert await broadcast_db.admin.fetchall(JOB_TABLE_FILENODE) == upgraded
+    assert await states(broadcast_db) == [
+        DocumentOcrState.DONE,
+        DocumentOcrState.DONE,
+        DocumentOcrState.FAILED,
+        DocumentOcrState.PENDING,
+    ]
+    # And a job that was done before records no output, so it is no proof of where its text went.
+    assert [await result_of(scan) for scan in scans] == [
+        DocumentOcrResult(DocumentOcrState.DONE, None, SIDECARS),
+        DocumentOcrResult(DocumentOcrState.DONE, None, SIDECARS),
+        DocumentOcrResult(DocumentOcrState.FAILED, None, SIDECARS),
+        DocumentOcrResult(DocumentOcrState.PENDING, None, SIDECARS),
+    ]
+    assert await jobs.mark_done(await claim_one(broadcast_db), PUBLISHED, now=await database_now(broadcast_db))
+    assert (await result_of(scans[3])) == DocumentOcrResult(DocumentOcrState.DONE, PUBLISHED, SIDECARS)
