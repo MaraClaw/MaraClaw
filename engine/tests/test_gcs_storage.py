@@ -460,3 +460,23 @@ def assert_only_generations_matched(gcs: FakeGCS) -> None:
     names = ("ifGenerationMatch", "ifSourceGenerationMatch")
     matched = {value for call in gcs.sent for name in names if (value := call.params.get(name)) is not None}
     assert all(value.isdigit() and len(value) <= 19 for value in matched)
+
+
+@pytest.mark.parametrize("edited", [False, True])
+async def test_a_legacy_only_file_is_deleted_by_its_own_version_and_the_bucket_is_never_asked(
+    gcs: FakeGCS, open_storage: Callable[..., StorageBackend], tmp_path: Path, edited: bool
+) -> None:
+    key = f"state-snapshots/{uuid4()}/draft.md"
+    (tmp_path / key).parent.mkdir(parents=True)
+    (tmp_path / key).write_bytes(b"legacy draft")
+    storage = open_storage(fallback=True, root=tmp_path, mirror=True)
+    version = await storage.get_version(key)
+    if edited:
+        (tmp_path / key).write_bytes(b"legacy draft, edited meanwhile")
+
+    result = (await storage.delete_batch_if_match([version]))[key]
+
+    assert (result.ok, result.conflict) == (not edited, edited)
+    assert (tmp_path / key).exists() == edited
+    assert gcs.calls("delete") == []
+    assert_only_generations_matched(gcs)

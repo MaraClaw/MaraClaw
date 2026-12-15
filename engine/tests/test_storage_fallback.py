@@ -1,5 +1,6 @@
 import io
 import os
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from tempfile import mkstemp
 from typing import override
@@ -953,6 +954,109 @@ async def test_fallback_batch_copy_does_not_read_a_destination_conflict_as_a_mis
     assert (result.ok, result.conflict, result.destination_conflict) == (False, True, True)
     assert not await primary.exists("t/report")
     assert await legacy.read_bytes("s/draft") == b"a stale legacy draft"
+
+
+async def delete_while_the_guest_acts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guest: Callable[[Path], object], *, shadow: bool
+) -> tuple[ConditionalWriteResult, Path]:
+    """Batch-delete the primary's draft while the guest changes the legacy file beside it, under the primary's delete."""
+    storage, primary, legacy = await copy_world(tmp_path)
+    await primary.write_bytes("s/draft", b"the draft")
+    if shadow:
+        await legacy.write_bytes("s/draft", b"the draft, as the guest has it")
+    version = await storage.get_version("s/draft")
+    delete_in_primary = primary.delete_batch_if_match
+
+    async def guest_acts_during_the_delete(versions: Sequence[StorageVersion]) -> dict[str, ConditionalWriteResult]:
+        _ = guest(tmp_path / "l" / "s" / "draft")
+        return await delete_in_primary(versions)
+
+    monkeypatch.setattr(primary, "delete_batch_if_match", guest_acts_during_the_delete)
+
+    result = (await storage.delete_batch_if_match([version]))["s/draft"]
+
+    assert not await primary.exists("s/draft")
+    return result, tmp_path / "l" / "s" / "draft"
+
+
+def replace_with_a_folder(path: Path) -> None:
+    path.unlink()
+    path.mkdir()
+    _ = (path / "keep.md").write_bytes(b"keep")
+
+
+def create_beside_nothing(path: Path) -> None:
+    path.parent.mkdir(parents=True)
+    _ = path.write_bytes(b"created by the guest")
+
+
+async def test_fallback_batch_delete_keeps_a_legacy_copy_the_guest_edited_while_the_primary_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    result, copy = await delete_while_the_guest_acts(
+        tmp_path, monkeypatch, lambda path: path.write_bytes(b"edited by the guest"), shadow=True
+    )
+
+    assert (result.ok, result.conflict, result.destination_conflict) == (False, True, False)
+    assert result.current_version is not None
+    assert result.current_version.exists
+    assert copy.read_bytes() == b"edited by the guest"
+
+
+async def test_fallback_batch_delete_keeps_a_legacy_folder_that_replaced_the_copy_while_the_primary_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    result, copy = await delete_while_the_guest_acts(tmp_path, monkeypatch, replace_with_a_folder, shadow=True)
+
+    assert (result.ok, result.conflict) == (False, True)
+    assert (copy / "keep.md").read_bytes() == b"keep"
+
+
+async def test_fallback_batch_delete_keeps_a_legacy_file_created_while_the_primary_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    result, copy = await delete_while_the_guest_acts(tmp_path, monkeypatch, create_beside_nothing, shadow=False)
+
+    assert result.ok
+    assert copy.read_bytes() == b"created by the guest"
+
+
+async def test_fallback_batch_delete_never_removes_a_legacy_folder_that_sits_at_the_key(tmp_path: Path):
+    storage, primary, legacy = await copy_world(tmp_path)
+    await primary.write_bytes("s/draft", b"the draft")
+    await legacy.write_bytes("s/draft/keep.md", b"keep")
+
+    result = (await storage.delete_batch_if_match([await primary.get_version("s/draft")]))["s/draft"]
+
+    assert result.ok
+    assert not await primary.exists("s/draft")
+    assert await legacy.read_bytes("s/draft/keep.md") == b"keep"
+
+
+@pytest.mark.parametrize("edited", [False, True])
+async def test_fallback_conditional_delete_removes_the_legacy_copy_only_while_it_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edited: bool
+):
+    storage, primary, legacy = await copy_world(tmp_path)
+    await primary.write_bytes("s/draft", b"the draft")
+    await legacy.write_bytes("s/draft", b"the draft, as the guest has it")
+    version = await storage.get_version("s/draft")
+    delete_in_primary = primary.delete_if_match
+
+    async def guest_acts_during_the_delete(
+        key: str, *, condition: WriteCondition | None = None
+    ) -> ConditionalWriteResult:
+        if edited:
+            _ = (tmp_path / "l" / "s" / "draft").write_bytes(b"edited by the guest")
+        return await delete_in_primary(key, condition=condition)
+
+    monkeypatch.setattr(primary, "delete_if_match", guest_acts_during_the_delete)
+
+    result = await storage.delete_if_match("s/draft", condition=WriteCondition(version_token=version.token))
+
+    assert (result.ok, result.conflict) == (not edited, edited)
+    assert not await primary.exists("s/draft")
+    assert await legacy.exists("s/draft") == edited
 
 
 class StreamingBackend(MemoryStorageBackend):
