@@ -365,3 +365,23 @@ async def test_a_batch_copy_with_destination_versions_refuses_only_the_files_who
     assert moved == {"00000": b"x" * 10, "00001": b"theirs", "00002": b"x" * 10, "00003": b"edited"}
     assert world.s3.state.count("COPY") == 4
     assert await world.usage(agent) == 40 + 10 + 6 + 10 + 6
+
+
+async def test_a_folder_move_still_copies_server_side_and_leaves_a_revision_per_file(quota_world: StorageWorld):
+    world = quota_world
+    world.scale(LIMIT, CEILING)
+    agent = await world.agent()
+    await seed_tree(world, agent, 3, folder="workspace/tree")
+
+    result = await world.move(agent, "workspace/tree", "workspace/moved")
+
+    assert (result.ok, result.path) == (True, "workspace/moved")
+    assert sorted(key.removeprefix(f"{agent}/") for key in world.s3.state.objects) == [
+        f"workspace/moved/{index:05d}" for index in range(3)
+    ]
+    assert (world.s3.state.count("COPY"), await world.usage(agent)) == (3, 30)
+    assert await world.revisions(agent) == sorted(
+        [(f"workspace/tree/{index:05d}", "move_source") for index in range(3)]
+        + [(f"workspace/moved/{index:05d}", "move_destination") for index in range(3)]
+    )
+    assert world.invalidated == [("workspace/tree", "workspace/moved")]
