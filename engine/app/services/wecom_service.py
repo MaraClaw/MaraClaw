@@ -4,6 +4,7 @@ import httpx
 
 from app.core.json_types import JsonObject, json_as_int, json_as_str_or, json_object_from_response
 from app.core.logging import logger
+from app.services.agent_tool_exec.delivery_target import ensure_lease_held
 from app.services.im_token_cache import (
     ImTokenKey,
     ImTokenRefusedError,
@@ -91,6 +92,7 @@ async def send_wecom_message(
     }
 
     async with httpx.AsyncClient(timeout=30) as client:
+        await ensure_lease_held()
         resp = await client.post(url, params=params, json=payload)
         if strict:
             _ = resp.raise_for_status()

@@ -95,7 +95,13 @@ async def _send_wecom_message(
         app_secret = config.app_secret
         if app_id in (None, "") or app_secret in (None, ""):
             return "❌ This agent has no WeCom channel configured"
-        result = await send_wecom_message(app_id, app_secret, user_id, message_text)
+        result = await send_wecom_message(
+            app_id,
+            app_secret,
+            user_id,
+            message_text,
+            agent_id=json_as_str_or(config.extra_config.get("wecom_agent_id")),
+        )
 
         if result.get("errcode") == 0:
             try:

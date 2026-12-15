@@ -10,7 +10,7 @@ from tests.channel_wire_fixtures import LeaseLostError, Wire, configure_offline_
 from app.records.channel_config import ChannelConfigRecord
 from app.records.org import OrgMemberRecord
 from app.services import feishu_service
-from app.services.agent_tool_exec import channel_provider_chat as chat
+from app.services.agent_tool_exec import channel_provider_chat as chat, channel_provider_im as im
 from app.services.agent_tool_exec.feishu_message import _send_feishu_message
 from app.services.okr_outreach_effects import ResultKind, classify_result
 
@@ -84,3 +84,22 @@ async def test_feishu_token_timeout_is_safe_to_retry(monkeypatch: pytest.MonkeyP
         )
     assert wire.count("messages") == 0
     assert classify_result("send_channel_message", result).kind == ResultKind.FAILED
+
+
+@pytest.mark.parametrize("expired", [True, False])
+async def test_wecom_posts_to_the_configured_agent_only_while_leased(
+    monkeypatch: pytest.MonkeyPatch, config: ChannelConfigRecord, expired: bool
+):
+    wire = Wire(monkeypatch, {"send": reply(200, {"errcode": 0})})
+
+    def token(_request: httpx.Request) -> httpx.Response:
+        if expired:
+            wire.lose_lease()
+        return httpx.Response(200, json={"errcode": 0, "access_token": "token", "expires_in": 7200})
+
+    wire.routes["gettoken"] = token
+    member = OrgMemberRecord(id=uuid4(), external_id="alex", name="Alex")
+    with wire.fenced(member.id):
+        result = await im._send_wecom_message(config.agent_id, "Alex", "hello", member)
+    assert wire.events == (["gettoken", "lease"] if expired else ["gettoken", "lease", "send"])
+    assert result.startswith("✅") is not expired
