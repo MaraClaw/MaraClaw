@@ -11,10 +11,12 @@ from tests.channel_wire_fixtures import LeaseLostError, Wire, configure_offline_
 from app.api import teams
 from app.records.channel_config import ChannelConfigRecord
 from app.records.org import OrgMemberRecord
+from app.records.outbound_plan import OutboundChunk, OutboundProvider, OutboundTarget
 from app.services import feishu_service, wechat_channel
 from app.services.agent_tool_exec import channel_provider_chat as chat, channel_provider_im as im
 from app.services.agent_tool_exec.feishu_message import _send_feishu_message
-from app.services.channels import google_chat
+from app.services.channels import google_chat, outbound_transport
+from app.services.channels.outbound_plan import ConfiguredOutbound
 from app.services.okr_outreach_effects import ResultKind, classify_result
 
 
@@ -167,6 +169,22 @@ async def test_wechat_does_not_post_the_rest_after_losing_the_lease(monkeypatch:
             token="test", base_url="https://example.test", to_user_id="a", context_token="c", text="a" * 2001
         )
     assert wire.events == ["lease", "sendmessage", "lease"]
+
+
+async def test_whatsapp_checks_lease_after_reply_window_lookup(
+    monkeypatch: pytest.MonkeyPatch, config: ChannelConfigRecord
+):
+    wire = Wire(monkeypatch, {"messages": reply(200, {"messages": [{"id": "ok"}]})})
+    monkeypatch.setattr(outbound_transport, "outbound_client", httpx.AsyncClient)
+
+    async def window(*_args: object) -> None:
+        wire.lose_lease()
+
+    monkeypatch.setattr(outbound_transport, "require_reply_window", window)
+    target = OutboundTarget(provider=OutboundProvider.WHATSAPP, config_id=config.id, account=(), destination="1")
+    with wire.fenced(uuid4()), pytest.raises(LeaseLostError):
+        await outbound_transport.send_chunk(ConfiguredOutbound(target, config), OutboundChunk(text="ok", key=uuid4()))
+    assert wire.events == ["lease"]
 
 
 @pytest.mark.parametrize("response", [{}, {"errcode": 0, "invaliduser": "alex"}])
