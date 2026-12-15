@@ -6,7 +6,7 @@ from uuid import UUID
 import anyio
 import anyio.lowlevel
 
-from app.services.storage_runtime.base import ConditionalWriteResult, CopyRequest, kept_result
+from app.services.storage_runtime.base import ConditionalWriteResult, CopyRequest, destination_conflict_result
 from app.services.storage_runtime.quota_batch import CopyBatchClaim, CopyCharge, begin_copy_batch, finish_copy_batch
 from app.services.storage_runtime.quota_errors import StorageKeyPendingError
 from app.services.storage_runtime.quota_keys import ManagedKey
@@ -20,10 +20,11 @@ async def copy_managed_batch(
 ) -> dict[str, ConditionalWriteResult]:
     """Copy at most 1000 files into one agent's prefix; each entry pairs a request with its destination key.
 
-    The destinations are charged before the first provider call, so a batch that does not fit is refused whole. A copy
-    the provider refused (its source changed or is gone) returns its destination to what it held; a copy that failed
-    without telling whether it landed keeps its charge and blocks the key. Destinations held by an unresolved
-    operation are skipped and reported as left alone.
+    The destinations are charged before the first provider call, so a batch that does not fit is refused whole; a
+    replacement is charged for the larger of the old and new size until the provider answers. A copy the provider
+    refused (its source changed or is gone, or its destination is not as the request expects) returns its destination
+    to what it held; a copy that failed without telling whether it landed keeps its charge and blocks the key.
+    Destinations held by an unresolved operation are skipped and reported as destination conflicts.
     """
     async with shielded():
         claim = await begin_copy_batch(
@@ -37,7 +38,7 @@ async def copy_managed_batch(
     try:
         for request, managed in entries:
             if managed.relative in claim.held:
-                results[request.source.key] = kept_result(request.source.key, exists=True)
+                results[request.source.key] = destination_conflict_result(request.destination_key, exists=True)
                 continue
             await anyio.lowlevel.checkpoint()  # a cancel lands here, between files, with nothing in flight
             in_flight = managed.relative

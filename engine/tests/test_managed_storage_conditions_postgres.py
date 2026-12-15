@@ -6,11 +6,16 @@ from botocore.config import Config
 
 from agent_deletion_fixtures import deletion_scenario
 from app.services.storage_runtime import quota_s3
-from app.services.storage_runtime.base import StorageVersion, WriteCondition
-from app.services.storage_runtime.quota_errors import StorageAccountingUnavailableError, StorageKeyPendingError
-from app.services.storage_runtime.quota_ledger import Reservation
+from app.services.storage_runtime.base import ConditionalWriteResult, CopyRequest, StorageVersion, WriteCondition
+from app.services.storage_runtime.quota_errors import (
+    StorageAccountingUnavailableError,
+    StorageKeyPendingError,
+    StorageQuotaExceededError,
+)
+from app.services.storage_runtime.quota_keys import ManagedKey
+from app.services.storage_runtime.quota_ledger import Reservation, reserve_write
 from app.services.storage_runtime.quota_outcomes import Outcome
-from managed_storage_fixtures import StorageWorld, quota_world
+from managed_storage_fixtures import DRAFT, REPORT, StorageWorld, quota_world
 from s3_wire_server import Gate
 
 __all__ = ["deletion_scenario", "quota_world"]
@@ -206,3 +211,119 @@ async def test_the_returned_version_is_read_before_another_writer_can_claim_the_
     assert result.current_version is not None
     assert (result.current_version.exists, result.current_version.size) == (not deleting, 0 if deleting else 4)
     assert world.stored(key) == b"rival-bytes"
+
+
+@pytest.mark.parametrize("rival", ["create", "edit", "delete"])
+async def test_a_destination_changed_after_it_was_read_is_kept_and_its_charge_restored(
+    quota_world: StorageWorld, rival: str
+):
+    world = quota_world
+    world.scale(1000, 400)
+    agent, draft, report = await world.seed_move(draft=b"d" * 300, report=None if rival == "create" else b"r" * 100)
+    request = await world.publication(draft, report)
+    if rival == "delete":
+        await world.backend.delete(report)
+    else:
+        await world.backend.write_bytes(report, b"t" * 60)
+
+    result = (await world.backend.copy_batch_if_match([request]))[draft]
+
+    assert (result.ok, result.conflict, result.destination_conflict) == (False, True, True)
+    theirs = None if rival == "delete" else b"t" * 60
+    assert (world.stored(report), world.stored(draft)) == (theirs, b"d" * 300)
+    assert await world.usage(agent) == 300 + len(theirs or b"")
+    assert await world.scenario.rows("SELECT 1 FROM agent_storage_objects WHERE operation_id IS NOT NULL") == []
+
+
+@pytest.mark.parametrize("change", ["edited", "removed"])
+async def test_a_source_changed_after_it_was_read_is_reported_as_the_source_and_the_report_is_kept(
+    quota_world: StorageWorld, change: str
+):
+    world = quota_world
+    world.scale(1000, 400)
+    agent, draft, report = await world.seed_move(draft=b"d" * 300, report=b"r" * 100)
+    request = await world.publication(draft, report)
+    if change == "removed":
+        await world.backend.delete(draft)
+    else:
+        await world.backend.write_bytes(draft, b"e" * 50)
+
+    result = (await world.backend.copy_batch_if_match([request]))[draft]
+
+    assert (result.ok, result.conflict, result.destination_conflict) == (False, True, False)
+    assert result.current_version is not None
+    assert result.current_version.exists is (change == "edited")
+    assert world.stored(report) == b"r" * 100
+    assert await world.usage(agent) == 100 + (50 if change == "edited" else 0)
+
+
+async def test_a_copy_pinned_to_the_destination_version_it_read_replaces_that_version(quota_world: StorageWorld):
+    world = quota_world
+    world.scale(1000, 400)
+    agent, draft, report = await world.seed_move(draft=b"d" * 300, report=b"r" * 100)
+
+    results = await world.backend.copy_batch_if_match([await world.publication(draft, report)])
+
+    assert results[draft].ok
+    assert (world.stored(report), world.stored(draft), await world.usage(agent)) == (b"d" * 300, b"d" * 300, 600)
+    assert world.s3.state.count("COPY", report) == 1
+
+
+async def test_a_replacement_that_does_not_fit_is_refused_before_the_provider_and_changes_nothing(
+    quota_world: StorageWorld,
+):
+    world = quota_world
+    world.scale(1000, 400)
+    agent, draft, report = await world.seed_move(draft=b"d" * 400, report=b"r" * 100)
+    await world.backend.write_bytes(world.key(agent, "workspace/other.bin"), b"o" * 400)
+    request = await world.publication(draft, report)
+
+    with pytest.raises(StorageQuotaExceededError):
+        _ = await world.backend.copy_batch_if_match([request])
+
+    assert (world.s3.state.count("COPY"), world.stored(report), await world.usage(agent)) == (0, b"r" * 100, 900)
+
+
+async def test_a_replacement_of_equal_size_fits_an_account_that_is_full(quota_world: StorageWorld):
+    world = quota_world
+    world.scale(1000, 400)
+    agent, draft, report = await world.seed_move(draft=b"d" * 400, report=b"r" * 400)
+    await world.backend.write_bytes(world.key(agent, "workspace/other.bin"), b"o" * 200)
+
+    results = await world.backend.copy_batch_if_match([await world.publication(draft, report)])
+
+    assert (results[draft].ok, world.stored(report), await world.usage(agent)) == (True, b"d" * 400, 1000)
+
+
+async def test_a_replacement_stays_charged_for_the_larger_size_until_the_provider_answers(quota_world: StorageWorld):
+    world = quota_world
+    world.scale(1000, 400)
+    agent, draft, report = await world.seed_move(draft=b"d" * 100, report=b"r" * 400)
+    request = await world.publication(draft, report)
+    during: list[int] = []
+    copy = world.backend.copy_if_match
+
+    async def watched(copying: CopyRequest) -> ConditionalWriteResult:
+        during.append(await world.usage(agent))
+        return await copy(copying)
+
+    world.monkeypatch.setattr(world.backend, "copy_if_match", watched)
+
+    results = await world.backend.copy_batch_if_match([request])
+
+    assert (results[draft].ok, during, await world.usage(agent)) == (True, [500], 200)
+
+
+async def test_a_destination_held_by_an_unresolved_write_is_a_destination_conflict_without_a_provider_call(
+    quota_world: StorageWorld,
+):
+    world = quota_world
+    world.scale(1000, 400)
+    agent, draft, report = await world.seed_move(draft=b"d" * 300, report=None)
+    held = await reserve_write(ManagedKey(agent, REPORT), 300, "0" * 32)
+    assert isinstance(held, Reservation)
+
+    result = (await world.backend.copy_batch_if_match([await world.publication(draft, report)]))[draft]
+
+    assert (result.ok, result.destination_conflict, world.s3.state.count("COPY")) == (False, True, 0)
+    assert await world.usage(agent) == 600
