@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, date, datetime, time
 from uuid import UUID, uuid4
 
 import anyio
@@ -11,10 +13,16 @@ import pytest
 
 from app.config import get_settings
 from app.core.domain.users import UserRole
+from app.core.json_types import int_from_row, str_from_row, uuid_from_row
+from app.dao.trigger_dao import agent_trigger_dao
 from app.db.connection import DbConnection
+from app.records.trigger import AgentTriggerRecord
 from app.records.user import UserRecord
 from app.scripts import bootstrap_db
 from app.scripts.bootstrap_db import SCHEMA_BASELINE, _statement_bodies
+from app.services import okr_daily_collection as collection
+from app.services.trigger_runtime import dispatch, executions
+from app.services.trigger_runtime.okr import OKR_COLLECTION_TRIGGER
 from test_bootstrap_postgres import schema_db
 
 __all__ = ["schema_db"]
@@ -170,3 +178,96 @@ async def seed_mixed_roster(world: CollectionWorld) -> MixedRoster:
         "Olu": await add_member(world, "Olu", provider_id=feishu, open_id="OOLU"),
     }
     return MixedRoster(platform_user, blank_user, linked_user, members, await add_tracked_agent(world, "Worker"))
+
+
+class ScriptedProvider:
+    """Stands in for the three send helpers: records each call and answers from a per-recipient script.
+
+    A recipient is the platform name, member name or agent name the helper is asked to reach. An answer is a result
+    string or an exception to raise; the last scripted answer repeats, an unscripted recipient gets ``default``.
+    """
+
+    def __init__(self, default: str = "✅ sent") -> None:
+        self.default: str = default
+        self.script: defaultdict[str, deque[str | BaseException]] = defaultdict(deque)
+        self.calls: list[tuple[str, str]] = []
+
+    def answer(self, recipient: str, *answers: str | BaseException) -> None:
+        self.script[recipient].extend(answers)
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for sender in ("_send_platform_message", "_send_channel_message", "_send_message_to_agent"):
+            monkeypatch.setattr(collection, sender, self)
+
+    @property
+    def recipients(self) -> list[str]:
+        return [recipient for recipient, _message in self.calls]
+
+    async def __call__(self, _agent_id: UUID, args: Mapping[str, object]) -> str:
+        recipient = str(args.get("username") or args.get("member_name") or args.get("agent_name"))
+        self.calls.append((recipient, str(args.get("message"))))
+        queue = self.script[recipient]
+        answer = queue.popleft() if len(queue) > 1 else (queue[0] if queue else self.default)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimedFiring:
+    """A daily_okr_collection execution a worker claimed under a real lease: the runtime trigger it would run."""
+
+    trigger: AgentTriggerRecord
+    execution_id: UUID
+    token: str
+
+
+async def _claim_one() -> ClaimedFiring:
+    [(execution, trigger)] = await executions.claim_pending_trigger_executions(max_agents=1)
+    return ClaimedFiring(
+        executions.build_execution_runtime_trigger(trigger, execution), execution.id, str(execution.lease_owner)
+    )
+
+
+async def collection_trigger(world: CollectionWorld) -> AgentTriggerRecord:
+    """The OKR agent's daily collection trigger, created the way the seeder defines it when it is missing."""
+    trigger = await agent_trigger_dao.get_by_agent_and_name(world.agent_id, OKR_COLLECTION_TRIGGER)
+    if trigger is not None:
+        return trigger
+    return await agent_trigger_dao.create(
+        obj_in={
+            "agent_id": world.agent_id,
+            "name": OKR_COLLECTION_TRIGGER,
+            "type": "cron",
+            "config": {"expr": "0 18 * * *"},
+            "is_system": True,
+            "cooldown_seconds": 3600,
+        }
+    )
+
+
+async def claim_firing(world: CollectionWorld, day: date) -> ClaimedFiring:
+    """Queue the collection of ``day`` through the real enqueue path and claim it like a worker's tick."""
+    trigger = await collection_trigger(world)
+    await dispatch.enqueue_due_trigger(trigger, datetime.combine(day, time(12), tzinfo=UTC), "UTC")
+    return await _claim_one()
+
+
+async def take_over(world: CollectionWorld, firing: ClaimedFiring) -> ClaimedFiring:
+    """Let the lease of ``firing`` lapse, then claim the same execution again as another worker."""
+    await world.db.execute(
+        "UPDATE trigger_executions SET lease_expires_at = now() - interval '1 second' WHERE id = %(id)s",
+        {"id": firing.execution_id},
+    )
+    return await _claim_one()
+
+
+async def deliveries(world: CollectionWorld, execution_id: UUID) -> list[tuple[UUID, str, int]]:
+    """The (target id, status, attempts) of an execution's deliveries in roster order."""
+    rows = await world.db.fetchall(
+        "SELECT target_id, status, attempts FROM okr_collection_deliveries WHERE execution_id = %(id)s ORDER BY position",
+        {"id": execution_id},
+    )
+    return [
+        (uuid_from_row(row["target_id"]), str_from_row(row["status"]), int_from_row(row["attempts"])) for row in rows
+    ]

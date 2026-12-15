@@ -34,6 +34,7 @@ from app.schemas.channel_response_contracts import WebhookUrlResponse
 from app.schemas.content_response_catalog import OkAcknowledgement
 from app.schemas.schemas import ChannelConfigOut
 from app.services import im_token_cache
+from app.services.agent_tool_exec.delivery_target import ensure_lease_held
 from app.services.channels.config import get_channel_config_metadata
 from app.services.channels.redact import channel_config_out
 from app.services.channels.teams_auth import (
@@ -335,6 +336,7 @@ async def _send_teams_message_single_chunk(
     }
     try:
         async with httpx.AsyncClient(timeout=10) as client:
+            await ensure_lease_held()
             resp = await client.post(post_url, headers=headers, json=activity)
     except httpx.TransportError as e:
         logger.error(

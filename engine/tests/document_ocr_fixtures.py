@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from uuid import UUID
 
 from app.core.domain.documents import DocumentScope
-from app.records.document_ocr_job import NewDocumentOcrJob
+from app.records.document_ocr_job import DocumentOcrOutput, NewDocumentOcrJob
 from app.services.storage_runtime.base import ConditionalWriteResult, StorageReadLimitExceededError
 from broadcast_email_persistence_fixtures import PersistenceDB, member, tenant
 from broadcast_job_fixtures import agent
@@ -19,6 +19,15 @@ SIDECARS = ("agent/inbox/scan.md", "agent/inbox/scan.pdf.md")
 
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def output_at(key: str, data: bytes) -> DocumentOcrOutput:
+    """What a job records for ``data`` written at ``key``, built from the bytes themselves."""
+    return DocumentOcrOutput(key=key, sha256=sha256_hex(data), size_bytes=len(data))
+
+
+SCANNED_TEXT = b"# Scanned text"  # What ``FakeOCR`` reads by default, as written to storage.
+PUBLISHED = output_at(SIDECARS[0], SCANNED_TEXT)
 
 
 def new_job(

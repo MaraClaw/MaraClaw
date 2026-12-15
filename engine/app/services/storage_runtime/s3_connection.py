@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Final, NotRequired, Protocol, TypedDict, TypeI
 if TYPE_CHECKING:
     from botocore.config import Config
 
+from app.core.json_types import is_str_dict
 from app.core.thread_lanes import ThreadLane
 from app.services.storage_runtime.base import StorageBackend
 from app.services.storage_runtime.s3_types import new_s3_client
@@ -47,6 +48,7 @@ class S3PutArguments(S3ObjectArguments):
     ContentType: str
     ContentLength: NotRequired[int]
     IfNoneMatch: NotRequired[str]
+    Metadata: NotRequired[dict[str, str]]
 
 
 class S3CopySource(TypedDict):
@@ -57,6 +59,8 @@ class S3CopySource(TypedDict):
 class S3CopyArguments(S3ObjectArguments):
     CopySource: S3CopySource
     CopySourceIfMatch: str
+    IfMatch: NotRequired[str]
+    IfNoneMatch: NotRequired[str]
 
 
 class S3PresignArguments(TypedDict):
@@ -90,6 +94,12 @@ class S3Client(Protocol):
 
 def _is_s3_client(value: object) -> TypeIs[S3Client]:
     return value is not None
+
+
+def response_publication_id(response: Mapping[str, object]) -> str | None:
+    metadata = response.get("Metadata")
+    value = metadata.get("maraclaw-publication") if is_str_dict(metadata) else None
+    return value if isinstance(value, str) else None
 
 
 def response_version_id(response: Mapping[str, object]) -> str:
@@ -133,6 +143,10 @@ class S3Connection(StorageBackend):
         if self.endpoint_url in (None, ""):
             return False
         return "storage.googleapis.com" in self.endpoint_url
+
+    def _can_carry(self, etag: str) -> bool:
+        """Whether an object of this provider can have `etag`; a version whose ETag it cannot have matches no object."""
+        return bool(etag)
 
     def _boto_config(self) -> Config:
         """The mutation client's config: the shared endpoint settings and the SDK's own retries."""

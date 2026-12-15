@@ -1654,6 +1654,35 @@ async def test_drain_during_recovery_stops_the_next_claim(
         await runtime.stop()
 
 
+async def test_drain_during_okr_outreach_stops_the_next_claim(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given the worker role running the real outreach pass, whose batch starts a drain when it ends.
+    path = RECOVERY_PASSES["okr_outreach"]
+    module = importlib.import_module(path.removesuffix(".run_pass"))
+    real_pass = module.run_pass
+    runtime = worker_runtime(monkeypatch, Pacing(), {})
+    monkeypatch.setattr(path, real_pass)
+    claimed = AsyncMock(side_effect=[[SimpleNamespace(attempts=1)], []])
+    finished = asyncio.Event()
+
+    async def finish(_claims: object) -> None:
+        runtime.begin_drain()
+        finished.set()
+
+    monkeypatch.setattr(module.okr_outreach_dao, "fail_exhausted", AsyncMock(return_value=[]))
+    monkeypatch.setattr(module.okr_outreach_dao, "claim", claimed)
+    monkeypatch.setattr(module, "process_batch", finish)
+
+    # When the role starts and the first batch ends.
+    await runtime.start(parse_process_roles("worker"))
+    try:
+        await asyncio.wait_for(finished.wait(), 2)
+
+        # Then no second claim was taken once the drain began.
+        claimed.assert_awaited_once()
+    finally:
+        await runtime.stop()
+
+
 @pytest.mark.parametrize(
     ("worker", "failure"),
     [

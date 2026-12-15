@@ -12,7 +12,9 @@ from app.dao.agent_dao import agent_dao
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
 from app.dao.participant_dao import participant_dao
 from app.records.agent import AgentRecord
+from app.records.chat import ChatSessionRecord
 from app.records.llm import LLMModelRecord
+from app.services.agent_tool_exec.delivery_target import destination_matches
 from app.services.agent_tool_exec.registry import ToolArguments
 
 
@@ -20,7 +22,7 @@ from app.services.agent_tool_exec.registry import ToolArguments
 class A2AContext:
     source_agent: AgentRecord
     target_agent: AgentRecord
-    chat_session_id: str
+    chat_session: ChatSessionRecord
     session_agent_id: uuid.UUID
     owner_id: uuid.UUID
     src_participant_id: uuid.UUID | None
@@ -31,6 +33,17 @@ class A2AContext:
     origin_session_id: str | None
     primary_model: LLMModelRecord | None = None
     fallback_model: LLMModelRecord | None = None
+
+    async def record_message(self) -> None:
+        _ = await chat_message_dao.insert_message(
+            agent_id=self.session_agent_id,
+            user_id=self.owner_id,
+            role="user",
+            content=self.message_text,
+            conversation_id=str(self.chat_session.id),
+            participant_id=self.src_participant_id,
+        )
+        _ = await chat_session_dao.update(db_obj=self.chat_session, obj_in={"last_message_at": datetime.now(UTC)})
 
 
 async def _resolve_target_agent(
@@ -131,6 +144,8 @@ async def _build_a2a_context(
         tgt_participant = await participant_dao.get_by_type_ref("agent", target.id)
         tgt_participant_id = tgt_participant.id if tgt_participant else None
 
+        if not await destination_matches("agent", target.id):
+            return "❌ The digital employee changed; nothing was sent"
         session_agent_id = min(from_agent_id, target.id, key=str)
         session_peer_id = max(from_agent_id, target.id, key=str)
         chat_session = await chat_session_dao.get_agent_peer_session(
@@ -149,24 +164,10 @@ async def _build_a2a_context(
                 }
             )
 
-        session_id = str(chat_session.id)
-        _ = await chat_message_dao.insert_message(
-            agent_id=session_agent_id,
-            user_id=owner_id,
-            role="user",
-            content=message_text,
-            conversation_id=session_id,
-            participant_id=src_participant_id,
-        )
-        _ = await chat_session_dao.update(
-            db_obj=chat_session,
-            obj_in={"last_message_at": datetime.now(UTC)},
-        )
-
         return A2AContext(
             source_agent=source_agent,
             target_agent=target,
-            chat_session_id=session_id,
+            chat_session=chat_session,
             session_agent_id=session_agent_id,
             owner_id=owner_id,
             src_participant_id=src_participant_id,

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 from pathlib import Path
+from typing import assert_never
 
 from app.dao.workspace_dao import workspace_edit_lock_dao, workspace_file_revision_dao
 from app.records.workspace import WorkspaceEditLockRecord, WorkspaceFileRevisionRecord
@@ -431,111 +432,84 @@ async def move_workspace_path(
                     locked_by_user_id=str(lock.user_id),
                 )
 
-    destination_exists = await storage.exists(destination_key)
-    destination_is_dir = await storage.is_dir(destination_key)
-    failure: WorkspaceWriteResult | None = None
-    tree: TreeOutcome | None = None
+    move = ResolvedMove(
+        agent_id=agent_id,
+        source=source_normalized,
+        destination=destination_normalized,
+        source_key=source_key,
+        destination_key=destination_key,
+        overwrite=overwrite,
+        expected_source_token=expected_source_version_token,
+        expected_destination_token=expected_destination_version_token,
+    )
     async with workspace_locks(agent_id, [source_normalized, destination_normalized]):
-        source_before = (
-            await read_revision_text(storage, source_key) if source_exists and not source_is_dir else RevisionText()
-        )
-        destination_before = (
-            await read_revision_text(storage, destination_key)
-            if destination_exists and not destination_is_dir
-            else RevisionText()
-        )
-        if destination_exists or destination_is_dir:
-            if not overwrite:
-                return WorkspaceWriteResult(
-                    False,
-                    destination_normalized,
-                    f"Destination already exists: {destination_normalized}. Set overwrite=true to replace it.",
-                )
-            if destination_is_dir:
-                await storage.delete_tree(destination_key)
-            else:
-                delete_result = await storage.delete_if_match(
-                    destination_key,
-                    condition=WriteCondition(version_token=expected_destination_version_token)
-                    if expected_destination_version_token is not None
-                    else None,
-                )
-                if not delete_result.ok:
-                    return WorkspaceWriteResult(
-                        False, destination_normalized, f"Conflict detected while replacing {destination_normalized}"
+        outcome = await (_move_folder(storage, move) if source_is_dir else _move_file(storage, move))
+
+    failure: WorkspaceWriteResult | None = None
+    touched = (source_normalized, destination_normalized)
+    match outcome:
+        case WorkspaceWriteResult():
+            return outcome
+        case FolderMove(tree=tree, failure=failure):
+            moved = [key.removeprefix(f"{agent_id}/{source_normalized}/") for key in tree.done]
+            revision = await _record_each_file(
+                agent_id,
+                [
+                    entry
+                    for rel in moved
+                    for entry in (
+                        (f"{source_normalized}/{rel}", "move_source"),
+                        (f"{destination_normalized}/{rel}", "move_destination"),
                     )
-
-        if source_is_dir:
-            tree = await move_storage_tree(storage, source_key, destination_key)
-            failure = tree_failure(agent_id, "moving", source_normalized, tree)
-            if failure is not None and not tree.done:
-                return failure
-        else:
-            source_version = await storage.get_version(source_key)
-            if expected_source_version_token is not None and source_version.token != expected_source_version_token:
-                return WorkspaceWriteResult(
-                    False, source_normalized, f"Conflict detected while moving {source_normalized}"
+                ],
+                actor_type=actor_type,
+                actor_id=actor_id,
+                session_id=session_id,
+            )
+        case FileMove() as published:
+            source_revision = (
+                await record_revision(
+                    agent_id=agent_id,
+                    path=source_normalized,
+                    operation="move_source",
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    before_content=published.source_before.text,
+                    after_content=None,
+                    session_id=session_id,
+                    content_omitted=published.source_before.omitted,
                 )
-            copied = await storage.copy_batch_if_match([CopyRequest(source_version, destination_key)])
-            if not copied[source_key].ok:
-                return WorkspaceWriteResult(
-                    False, source_normalized, f"Conflict detected while moving {source_normalized}"
+                if published.removed
+                else None
+            )
+            destination_revision = await record_revision(
+                agent_id=agent_id,
+                path=destination_normalized,
+                operation="move_destination",
+                actor_type=actor_type,
+                actor_id=actor_id,
+                before_content=published.destination_before.text,
+                after_content=published.destination_after.text,
+                session_id=session_id,
+                content_omitted=published.destination_before.omitted or published.destination_after.omitted,
+            )
+            revision = destination_revision or source_revision
+            if not published.removed:
+                touched = (destination_normalized,)
+                failure = WorkspaceWriteResult(
+                    False,
+                    source_normalized,
+                    (
+                        f"Conflict detected while finalizing move for {source_normalized}: {destination_normalized} "
+                        f"now holds the copy, and {source_normalized} was not removed because it changed after it "
+                        "was copied"
+                    ),
                 )
-            deleted = await storage.delete_batch_if_match([source_version])
-            if not deleted[source_key].ok:
-                return WorkspaceWriteResult(
-                    False, source_normalized, f"Conflict detected while finalizing move for {source_normalized}"
-                )
-
-        destination_after = (
-            await read_revision_text(storage, destination_key)
-            if await storage.is_file(destination_key)
-            else RevisionText()
-        )
-
-    if tree is not None:
-        moved = [key.removeprefix(f"{agent_id}/{source_normalized}/") for key in tree.done]
-        revision = await _record_each_file(
-            agent_id,
-            [
-                entry
-                for rel in moved
-                for entry in (
-                    (f"{source_normalized}/{rel}", "move_source"),
-                    (f"{destination_normalized}/{rel}", "move_destination"),
-                )
-            ],
-            actor_type=actor_type,
-            actor_id=actor_id,
-            session_id=session_id,
-        )
-    else:
-        source_revision = await record_revision(
-            agent_id=agent_id,
-            path=source_normalized,
-            operation="move_source",
-            actor_type=actor_type,
-            actor_id=actor_id,
-            before_content=source_before.text,
-            after_content=None,
-            session_id=session_id,
-            content_omitted=source_before.omitted,
-        )
-        destination_revision = await record_revision(
-            agent_id=agent_id,
-            path=destination_normalized,
-            operation="move_destination",
-            actor_type=actor_type,
-            actor_id=actor_id,
-            before_content=destination_before.text,
-            after_content=destination_after.text,
-            session_id=session_id,
-            content_omitted=destination_before.omitted or destination_after.omitted,
-        )
-        revision = destination_revision or source_revision
+        case _:
+            assert_never(outcome)
     from app.services.agent_context_cache import invalidate_for_workspace_paths
 
-    await invalidate_for_workspace_paths(agent_id, source_normalized, destination_normalized)
+    await invalidate_for_workspace_paths(agent_id, *touched)
     if failure is not None:
         return failure
     return WorkspaceWriteResult(
@@ -544,6 +518,107 @@ async def move_workspace_path(
         f"Moved {source_normalized} to {destination_normalized}",
         revision_id=str(revision.id) if revision else None,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedMove:
+    """A move whose paths are settled: workspace paths and storage keys, and what the caller expects to find."""
+
+    agent_id: uuid.UUID
+    source: str
+    destination: str
+    source_key: str
+    destination_key: str
+    overwrite: bool
+    expected_source_token: str | None
+    expected_destination_token: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class FileMove:
+    """A file now published at its destination; ``removed`` is false when its source stayed because it changed."""
+
+    source_before: RevisionText
+    destination_before: RevisionText
+    destination_after: RevisionText
+    removed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class FolderMove:
+    """A folder move that moved at least one file; ``failure`` says what stayed behind."""
+
+    tree: TreeOutcome
+    failure: WorkspaceWriteResult | None
+
+
+def _destination_exists(destination: str) -> WorkspaceWriteResult:
+    return WorkspaceWriteResult(
+        False, destination, f"Destination already exists: {destination}. Set overwrite=true to replace it."
+    )
+
+
+def _replace_conflict(destination: str) -> WorkspaceWriteResult:
+    return WorkspaceWriteResult(False, destination, f"Conflict detected while replacing {destination}")
+
+
+async def _move_file(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWriteResult | FileMove:
+    """Publish the source over the destination version read now, then remove only the version that was copied.
+
+    Nothing is deleted first, so a source or destination that changed since it was read leaves both files as they
+    were, and a destination that appeared meanwhile is never replaced unless the caller allowed replacing it. A file
+    never takes the place of a folder.
+    """
+    if await storage.is_dir(move.destination_key):
+        return WorkspaceWriteResult(
+            False, move.destination, f"{move.destination} is a folder; a file cannot replace a folder"
+        )
+    source_version = await storage.get_move_source(move.source_key)
+    destination_version = await storage.get_version(move.destination_key)
+    if move.expected_source_token is not None and source_version.token != move.expected_source_token:
+        return WorkspaceWriteResult(False, move.source, f"Conflict detected while moving {move.source}")
+    if move.expected_destination_token is not None and destination_version.token != move.expected_destination_token:
+        return _replace_conflict(move.destination)
+    if destination_version.exists and not move.overwrite:
+        return _destination_exists(move.destination)
+    source_before = await read_revision_text(storage, move.source_key)
+    destination_before = (
+        await read_revision_text(storage, move.destination_key) if destination_version.exists else RevisionText()
+    )
+    request = CopyRequest(source_version, move.destination_key, destination_version)
+    copied = (await storage.copy_batch_if_match([request]))[move.source_key]
+    if not copied.ok:
+        if not copied.destination_conflict:
+            return WorkspaceWriteResult(False, move.source, f"Conflict detected while moving {move.source}")
+        return _replace_conflict(move.destination) if move.overwrite else _destination_exists(move.destination)
+    removed = (await storage.delete_batch_if_match([source_version]))[move.source_key].ok
+    destination_after = await read_revision_text(storage, move.destination_key)
+    return FileMove(source_before, destination_before, destination_after, removed)
+
+
+async def _move_folder(storage: StorageBackend, move: ResolvedMove) -> WorkspaceWriteResult | FolderMove:
+    """Move a folder file by file; what it replaces at the destination is removed first."""
+    destination_exists = await storage.exists(move.destination_key)
+    destination_is_dir = await storage.is_dir(move.destination_key)
+    if destination_exists or destination_is_dir:
+        if not move.overwrite:
+            return _destination_exists(move.destination)
+        if destination_is_dir:
+            await storage.delete_tree(move.destination_key)
+        else:
+            deleted = await storage.delete_if_match(
+                move.destination_key,
+                condition=WriteCondition(version_token=move.expected_destination_token)
+                if move.expected_destination_token is not None
+                else None,
+            )
+            if not deleted.ok:
+                return _replace_conflict(move.destination)
+    tree = await move_storage_tree(storage, move.source_key, move.destination_key)
+    failure = tree_failure(move.agent_id, "moving", move.source, tree)
+    if failure is not None and not tree.done:
+        return failure
+    return FolderMove(tree, failure)
 
 
 @dataclass(frozen=True, slots=True)

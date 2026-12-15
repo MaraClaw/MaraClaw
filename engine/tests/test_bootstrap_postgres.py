@@ -3,7 +3,7 @@ import re
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -27,6 +27,7 @@ from app.core.security import check_generations, create_access_token, load_user_
 from app.dao.agent_dao import agent_dao
 from app.dao.channel_config_dao import channel_config_dao
 from app.dao.gateway_message_dao import gateway_message_dao
+from app.dao.trigger_dao import trigger_execution_dao
 from app.dao.user_dao import user_dao
 from app.dao.workspace_dao import workspace_file_revision_dao
 from app.db.connection import DbConnection
@@ -69,6 +70,24 @@ async def schema_db(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[DbConnecti
         finally:
             await close_pool()
             await db.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+async def test_repeat_bootstrap_keeps_unresolved_chat_upload(schema_db: DbConnection) -> None:
+    await bootstrap_db.main()
+    await bootstrap_db.init_pool()
+    user_id = uuid4()
+    await schema_db.execute("INSERT INTO users (id, display_name) VALUES (%(id)s, 'Owner')", {"id": user_id})
+    owner = await agent_dao.create(obj_in={"name": "Assistant", "creator_id": user_id})
+    await schema_db.execute(
+        """INSERT INTO chat_uploads(user_id, agent_id, upload_id, filename, sha256, candidate)
+           VALUES (%(user)s, %(agent)s, gen_random_uuid(), 'scan.pdf', repeat('b', 64), 'scan_1.pdf')""",
+        {"user": user_id, "agent": owner.id},
+    )
+    await close_pool()
+    await bootstrap_db.main()
+    assert await schema_db.fetchval("SELECT candidate FROM chat_uploads") == "scan_1.pdf"
+    await schema_db.execute("DELETE FROM agents WHERE id = %(agent)s", {"agent": owner.id})
+    assert await schema_db.fetchval("SELECT count(*) FROM chat_uploads") == 0
 
 
 async def test_agent_workspace_id_is_generated_on_create_and_loaded_unchanged(schema_db: DbConnection) -> None:
@@ -1560,6 +1579,77 @@ async def test_the_live_claim_index_is_partial_beside_the_lease_index_and_a_reru
     # When the baseline reruns, Then neither index was dropped, rebuilt or replaced.
     await bootstrap_db.main()
     assert await schema_db.fetchall(_LIVE_CLAIM_INDEX_ROWS) == first
+
+
+async def test_okr_collection_deliveries_follow_their_execution_and_a_rerun_manufactures_none(
+    schema_db: DbConnection,
+) -> None:
+    # Given a bootstrapped schema holding executions from before: one finished long ago and one still waiting
+    await bootstrap_db.main()
+    tenant_id = await insert_tenant(schema_db)
+    agent_id = await insert_agent(schema_db, tenant_id, await member(schema_db, tenant_id))
+    trigger_id, finished, waiting = uuid4(), uuid4(), uuid4()
+    await schema_db.execute(
+        "INSERT INTO agent_triggers (id, agent_id, name, type, config, reason, fire_count, cooldown_seconds) "
+        "VALUES (%(id)s, %(agent)s, 'daily_okr_collection', 'cron', '{}', '', 0, 60)",
+        {"id": trigger_id, "agent": agent_id},
+    )
+    for execution, status, finished_at in (
+        (finished, "completed", datetime.now(UTC) - timedelta(days=90)),
+        (waiting, "pending", None),
+    ):
+        await schema_db.execute(
+            "INSERT INTO trigger_executions (id, trigger_id, agent_id, source, status, idempotency_key, payload, "
+            "payload_text, finished_at) "
+            "VALUES (%(id)s, %(trigger)s, %(agent)s, 'cron', %(status)s, %(key)s, '{}', '', %(finished_at)s)",
+            {
+                "id": execution,
+                "trigger": trigger_id,
+                "agent": agent_id,
+                "status": status,
+                "key": str(execution),
+                "finished_at": finished_at,
+            },
+        )
+    # When the baseline reruns over them, Then it manufactured no plan and no delivery for either
+    await bootstrap_db.main()
+    assert await schema_db.fetchval("SELECT count(*) FROM okr_collection_plans") == 0
+    assert await schema_db.fetchval("SELECT count(*) FROM okr_collection_deliveries") == 0
+    # And a delivery needs the plan of its execution, is one row per typed target, and has a known kind and state
+    for execution in (finished, waiting):
+        await schema_db.execute(
+            "INSERT INTO okr_collection_plans (execution_id) VALUES (%(execution)s)", {"execution": execution}
+        )
+    insert = (
+        "INSERT INTO okr_collection_deliveries (id, execution_id, target_kind, target_id, position, status) "
+        "VALUES (gen_random_uuid(), %(execution)s, %(kind)s, %(target)s, 1, %(status)s)"
+    )
+    target = uuid4()
+    for execution in (finished, waiting):
+        await schema_db.execute(insert, {"execution": execution, "kind": "member", "target": target, "status": "sent"})
+    with pytest.raises(UniqueViolationError):
+        await schema_db.execute(insert, {"execution": waiting, "kind": "member", "target": target, "status": "sent"})
+    await schema_db.execute(insert, {"execution": waiting, "kind": "agent", "target": target, "status": "pending"})
+    for kind, status in (("team", "pending"), ("agent", "done")):
+        with pytest.raises(CheckViolationError):
+            await schema_db.execute(insert, {"execution": waiting, "kind": kind, "target": uuid4(), "status": status})
+    with pytest.raises(ForeignKeyViolationError):
+        await schema_db.execute(insert, {"execution": uuid4(), "kind": "member", "target": uuid4(), "status": "sent"})
+    # When the baseline reruns over rows it did not write, Then they are not rewritten
+    rows = "SELECT id, execution_id, xmin::text AS version FROM okr_collection_deliveries ORDER BY id"
+    before = await schema_db.fetchall(rows)
+    await bootstrap_db.main()
+    assert await schema_db.fetchall(rows) == before
+    # And retiring the finished execution takes its plan and deliveries with it, and the deleted trigger the rest
+    await bootstrap_db.init_pool()
+    assert await trigger_execution_dao.purge_finished_before(finished_before=datetime.now(UTC), limit=10) == 1
+    plans = await schema_db.fetchall("SELECT execution_id FROM okr_collection_plans")
+    assert [row["execution_id"] for row in plans] == [waiting]
+    left = await schema_db.fetchall("SELECT DISTINCT execution_id FROM okr_collection_deliveries")
+    assert [row["execution_id"] for row in left] == [waiting]
+    await schema_db.execute("DELETE FROM agent_triggers WHERE id = %(id)s", {"id": trigger_id})
+    assert await schema_db.fetchval("SELECT count(*) FROM okr_collection_plans") == 0
+    assert await schema_db.fetchval("SELECT count(*) FROM okr_collection_deliveries") == 0
 
 
 async def test_clearing_messages_revokes_bindings_only_for_a_canonical_session_id(schema_db: DbConnection) -> None:

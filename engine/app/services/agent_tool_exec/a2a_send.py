@@ -18,6 +18,7 @@ from app.services.storage_runtime.utils import normalize_storage_key
 
 from .a2a_context import _build_a2a_context, _resolve_target_agent
 from .a2a_handlers import _a2a_handle_openclaw
+from .delivery_target import destination_matches
 from .publish import _published_page_storage_key
 from .registry import ToolArguments
 
@@ -236,6 +237,8 @@ async def _send_message_to_agent(
         return ctx_or_err
     ctx = ctx_or_err
 
+    if not await destination_matches("agent", ctx.target_agent.id):
+        return "❌ The digital employee changed; nothing was queued"
     return await _a2a_handle_openclaw(ctx)
 
 

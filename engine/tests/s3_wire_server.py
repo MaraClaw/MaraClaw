@@ -1,8 +1,8 @@
 """A loopback S3 wire server for storage tests: real botocore requests, scriptable provider faults.
 
-It speaks just the path-style calls the storage backend makes (PutObject with ``If-None-Match``, HeadObject,
-GetObject, DeleteObject, DeleteObjects, ListObjectsV2) and records every call, so tests can assert both what was
-stored and whether the provider was reached at all. A ListObjectsV2 ``Delimiter`` groups the keys below each folder
+It speaks just the path-style calls the storage backend makes (PutObject with ``If-None-Match``, CopyObject with
+its source and destination preconditions, HeadObject, GetObject, DeleteObject, DeleteObjects, ListObjectsV2) and
+records every call, so tests can assert both what was stored and whether the provider was reached at all. A ListObjectsV2 ``Delimiter`` groups the keys below each folder
 into one ``CommonPrefixes`` row, as S3 does. It also keeps the bucket's ``?versioning`` status and
 ``?lifecycle`` document (``state.versioning`` and ``state.lifecycle``), recorded as ``?versioning`` / ``?lifecycle`` calls.
 
@@ -32,6 +32,7 @@ from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from email.message import Message
 from html import escape, unescape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Literal, override
@@ -67,6 +68,7 @@ class Throttle:
 class S3State:
     objects: dict[str, bytes] = field(default_factory=dict)
     content_types: dict[str, str] = field(default_factory=dict)
+    publications: dict[str, str] = field(default_factory=dict)
     calls: list[tuple[str, str]] = field(default_factory=list)
     put_faults: dict[str, PutFault] = field(default_factory=dict)
     gates: dict[str, Gate] = field(default_factory=dict)
@@ -95,6 +97,24 @@ class S3State:
 
 def _etag(data: bytes) -> str:
     return hashlib.md5(data, usedforsecurity=False).hexdigest()
+
+
+def _copy_refusal(source: bytes, destination: bytes | None, headers: Message) -> tuple[int, str] | None:
+    """The error S3 answers a CopyObject with while a precondition fails, or None when every one holds.
+
+    The source must still have the ETag in ``x-amz-copy-source-if-match``. The destination must be absent under
+    ``If-None-Match: *`` and must have the ETag in ``If-Match`` (404 when it is missing altogether).
+    """
+    wanted, replaces = headers.get("x-amz-copy-source-if-match", "").strip('"'), headers.get("If-Match", "").strip('"')
+    if wanted and wanted != _etag(source):
+        return 412, "PreconditionFailed"
+    if headers.get("If-None-Match") == "*" and destination is not None:
+        return 412, "PreconditionFailed"
+    if replaces and destination is None:
+        return 404, "NoSuchKey"
+    if replaces and destination is not None and replaces != _etag(destination):
+        return 412, "PreconditionFailed"
+    return None
 
 
 def _select_range(header: str, size: int) -> RangeOutcome:
@@ -265,6 +285,7 @@ class _Handler(BaseHTTPRequestHandler):
         with state.lock:
             state.objects[key] = data
             state.content_types[key] = self.headers.get("Content-Type", "")
+            state.publications[key] = self.headers.get("x-amz-meta-maraclaw-publication", "")
         if gate is not None and gate.apply_before_hold:
             gate.arrived.set()
             _ = gate.release.wait(30)
@@ -276,19 +297,20 @@ class _Handler(BaseHTTPRequestHandler):
             self._reply(200, headers={"ETag": f'"{_etag(data)}"'})
 
     def _copy_object(self, key: str, source: str) -> None:
-        """CopyObject: the bytes move inside the provider; ``x-amz-copy-source-if-match`` must equal the source's ETag."""
+        """CopyObject: the bytes move inside the provider once the source and destination preconditions hold."""
         state = self._state()
-        wanted = self.headers.get("x-amz-copy-source-if-match", "").strip('"')
         with state.lock:
             state.calls.append(("COPY", key))
             fault, data = state.put_faults.get(key), state.objects.get(source)
-            if data is not None and (not wanted or wanted == _etag(data)) and fault != "reject_500":
+            refusal = None if data is None else _copy_refusal(data, state.objects.get(key), self.headers)
+            if data is not None and refusal is None and fault != "reject_500":
                 state.objects[key] = data
                 state.content_types[key] = state.content_types.get(source, "")
+                state.publications[key] = state.publications.get(source, "")
         if data is None:
             self._error(404, "NoSuchKey")
-        elif wanted and wanted != _etag(data):
-            self._error(412, "PreconditionFailed")
+        elif refusal is not None:
+            self._error(*refusal)
         elif fault is not None:
             self._error(500, "InternalError")
         else:
@@ -301,13 +323,17 @@ class _Handler(BaseHTTPRequestHandler):
         with state.lock:
             state.calls.append(("HEAD", key))
             data = state.objects.get(key)
+            publication = state.publications.get(key)
         if self._throttled("HEAD", key):
             return
         if data is None:
             self._reply(404)
             return
         modified = datetime.now(UTC).strftime("%a, %d %b %Y %H:%M:%S GMT")
-        self._reply(200, b"", {"ETag": f'"{_etag(data)}"', "Last-Modified": modified}, length=len(data))
+        headers = {"ETag": f'"{_etag(data)}"', "Last-Modified": modified}
+        if bool(publication):
+            headers["x-amz-meta-maraclaw-publication"] = publication
+        self._reply(200, b"", headers, length=len(data))
 
     def do_GET(self) -> None:
         key, query = self._target()
@@ -324,7 +350,9 @@ class _Handler(BaseHTTPRequestHandler):
                     state.calls.append(("RANGE", f"{requested}@{key}"))
                 if (replacement := state.replace_next_get.pop(key, None)) is not None:
                     state.objects[key] = replacement
+                    _ = state.publications.pop(key, None)
                 data, archived = state.objects.get(key), key in state.archived
+                publication = state.publications.get(key)
             if self._throttled("GET", key):
                 return
             if data is None:
@@ -334,7 +362,7 @@ class _Handler(BaseHTTPRequestHandler):
             elif (wanted := self.headers.get("If-Match")) is not None and wanted.strip('"') not in {"*", _etag(data)}:
                 self._error(412, "PreconditionFailed")
             else:
-                self._serve_object(key, data, requested)
+                self._serve_object(key, data, requested, publication)
             return
         prefix = query.get("prefix", [""])[0]
         after = query.get("continuation-token", [""])[0]
@@ -383,8 +411,10 @@ class _Handler(BaseHTTPRequestHandler):
             with suppress(OSError):
                 _ = self.wfile.write(data[gate.after_bytes :])
 
-    def _serve_object(self, key: str, data: bytes, requested: str | None) -> None:
+    def _serve_object(self, key: str, data: bytes, requested: str | None, publication: str | None) -> None:
         headers = {"ETag": f'"{_etag(data)}"'}
+        if bool(publication):
+            headers["x-amz-meta-maraclaw-publication"] = publication
         selected = "ignored" if requested is None else _select_range(requested, len(data))
         if selected == "unsatisfiable":
             self._error(416, "InvalidRange", {"Content-Range": f"bytes */{len(data)}"})

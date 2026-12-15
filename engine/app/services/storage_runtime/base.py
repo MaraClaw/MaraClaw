@@ -58,6 +58,8 @@ class StorageVersion:
     etag: str = ""
     version_id: str = ""
     content_hash: str = ""
+    publication_id: str | None = None
+    legacy_version: StorageVersion | None = None
 
     @property
     def token(self) -> str:
@@ -81,9 +83,22 @@ class WriteCondition:
 
 @dataclass
 class ConditionalWriteResult:
+    """The answer to a conditional change; ``destination_conflict`` is a copy's: its destination was the one left alone."""
+
     ok: bool
     conflict: bool = False
     current_version: StorageVersion | None = None
+    destination_conflict: bool = False
+
+    @property
+    def key_gone(self) -> bool:
+        """A conflict because the key the call named holds nothing, so the other side of a fallback may hold it."""
+        return (
+            self.conflict
+            and not self.destination_conflict
+            and self.current_version is not None
+            and not self.current_version.exists
+        )
 
 
 def deleted_result(key: str) -> ConditionalWriteResult:
@@ -98,16 +113,44 @@ def kept_result(key: str, *, exists: bool) -> ConditionalWriteResult:
     )
 
 
+def destination_conflict_result(key: str, *, exists: bool) -> ConditionalWriteResult:
+    """A copy's answer for a destination left alone: it changed since it was read, or held a file when none was due.
+
+    ``current_version`` describes the destination, not the source.
+    """
+    return ConditionalWriteResult(
+        ok=False,
+        conflict=True,
+        current_version=StorageVersion(key=key, exists=exists, is_dir=False),
+        destination_conflict=True,
+    )
+
+
 BATCH_KEY_LIMIT = 1000
 """The most keys one batch call takes: the ``DeleteObjects`` limit, which sizes every caller's chunks too."""
 
 
 @dataclass(frozen=True, slots=True)
 class CopyRequest:
-    """Copy ``source`` to ``destination_key`` while the source still holds the version it was listed with."""
+    """Copy ``source`` to ``destination_key`` while the source still holds the version it was listed with.
+
+    ``destination_version`` is what the copy may replace: None replaces whatever is there, a version that does not
+    exist publishes only while nothing is there, and one that exists replaces only that version.
+    """
 
     source: StorageVersion
     destination_key: str
+    destination_version: StorageVersion | None = None
+
+
+def copy_destination_condition(copy: CopyRequest) -> WriteCondition | None:
+    """The write condition ``copy.destination_version`` stands for; None when the copy replaces whatever is there."""
+    destination = copy.destination_version
+    if destination is None:
+        return None
+    return (
+        WriteCondition(version_token=destination.token) if destination.exists else WriteCondition(require_absent=True)
+    )
 
 
 DOWNLOAD_CHUNK_BYTES: Final = 1024 * 1024
@@ -394,6 +437,10 @@ class StorageBackend:
             return StorageVersion(key=key, exists=False, is_dir=False)
         return entry.version()
 
+    async def get_move_source(self, key: str) -> StorageVersion:
+        """Capture every version that finalization may remove, before the copy starts."""
+        return await self.get_version(key)
+
     async def get_version_bounded(self, key: str, max_bytes: int) -> StorageVersion:
         """Resolve the normal version identity without unbounded hashing/promotion.
 
@@ -457,9 +504,12 @@ class StorageBackend:
     async def copy_batch_if_match(self, copies: Sequence[CopyRequest]) -> dict[str, ConditionalWriteResult]:
         """Copy each source to its destination while the source holds its listed version; results keyed by source key.
 
-        ``ok`` means the destination now holds the bytes (an existing destination is replaced). ``conflict`` means the
-        source changed or is gone, and nothing was written. Backends with a server-side copy never move a body through
-        the engine. This default reads and writes each body, so only a backend that cannot copy natively inherits it.
+        ``ok`` means the destination now holds the bytes (an existing destination is replaced). ``conflict`` means
+        nothing was written: the source changed or is gone (``destination_conflict`` false), or the destination no
+        longer held the ``destination_version`` the request named (``destination_conflict`` true, ``current_version``
+        the destination). A request with no destination version replaces whatever is there. Backends with a
+        server-side copy never move a body through the engine. This default reads and writes each body, so only a
+        backend that cannot copy natively inherits it.
         """
         results: dict[str, ConditionalWriteResult] = {}
         for copy in copies:
@@ -467,9 +517,15 @@ class StorageBackend:
             if current.token != copy.source.token:
                 results[copy.source.key] = ConditionalWriteResult(ok=False, conflict=True, current_version=current)
                 continue
-            await self.write_bytes(copy.destination_key, await self.read_bytes(copy.source.key))
-            results[copy.source.key] = ConditionalWriteResult(
-                ok=True, current_version=await self.get_version(copy.destination_key)
+            data = await self.read_bytes(copy.source.key)
+            condition = copy_destination_condition(copy)
+            written = await self.write_bytes_if_match(copy.destination_key, data, condition=condition)
+            results[copy.source.key] = (
+                written
+                if written.ok
+                else ConditionalWriteResult(
+                    ok=False, conflict=True, current_version=written.current_version, destination_conflict=True
+                )
             )
         return results
 

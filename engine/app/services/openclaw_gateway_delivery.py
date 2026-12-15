@@ -17,6 +17,7 @@ from app.dao.agent_dao import agent_dao
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.gateway_report_delivery_dao import gateway_report_delivery_dao
+from app.dao.okr_outreach_ask_dao import capture_reply
 from app.dao.participant_dao import participant_dao
 from app.dao.personal_burst_dispatch_dao import personal_burst_dispatch_dao
 from app.db.session import connection_ctx
@@ -50,7 +51,7 @@ def _utcnow() -> datetime:
 
 
 async def settle_native_report(
-    agent: AgentRecord, message_id: UUID, result: str, *, binding_id: UUID | None = None
+    agent: AgentRecord, message_id: UUID, result: str, *, binding_id: UUID | None = None, answered: bool = True
 ) -> RecordedReport | None:
     """Take scope locks before the human-lane session lock and reject a stale execution owner.
 
@@ -72,7 +73,9 @@ async def settle_native_report(
             if binding_id is not None and candidate.reply_binding_id != binding_id:
                 return None
             if binding_id is not None:
-                return await record_report(current, message_id, result, binding_id=binding_id)
+                return await record_report(current, message_id, result, binding_id=binding_id, answered=answered)
+            if not answered:
+                return await record_report(current, message_id, result, answered=False)
             return await record_report(current, message_id, result)
     except HTTPException as error:
         if error.status_code in (404, 409):
@@ -81,7 +84,13 @@ async def settle_native_report(
 
 
 async def record_report(
-    agent: AgentRecord, message_id: UUID, result: str, *, now: datetime | None = None, binding_id: UUID | None = None
+    agent: AgentRecord,
+    message_id: UUID,
+    result: str,
+    *,
+    now: datetime | None = None,
+    binding_id: UUID | None = None,
+    answered: bool = True,
 ) -> RecordedReport | None:
     """Commit the winning completion, chat, last-seen touch, and delivery intents."""
     at = now or _utcnow()
@@ -92,6 +101,7 @@ async def record_report(
             attachments = media.attachments
             display_text = media.text
         except ReplyMediaError as error:
+            answered = False
             result = f"The agent could not return the generated file ({error.code})."
             display_text = result
     else:
@@ -143,7 +153,7 @@ async def record_report(
                     participant_id=participant.id if participant else None,
                 )
             assistant_message_id = inserted.id
-        await _finalize_report(agent, won, at)
+        await _finalize_report(agent, won, at, answer if answered else "")
     return RecordedReport(won, assistant_message_id, answer, attachments)
 
 
@@ -160,11 +170,11 @@ async def adopt_recovered_report(
         won = await gateway_message_dao.complete_recovered(claimed, assistant.content, at)
         if won is None:
             return None
-        await _finalize_report(agent, won, at)
+        await _finalize_report(agent, won, at, assistant.content)
         return RecordedReport(won, assistant.id)
 
 
-async def _finalize_report(agent: AgentRecord, won: GatewayMessageRecord, at: datetime) -> None:
+async def _finalize_report(agent: AgentRecord, won: GatewayMessageRecord, at: datetime, answer: str) -> None:
     _ = await agent_dao.update(db_obj=agent, obj_in={"openclaw_last_seen": at})
     if won.conversation_id not in (None, ""):
         try:
@@ -185,7 +195,7 @@ async def _finalize_report(agent: AgentRecord, won: GatewayMessageRecord, at: da
                     tenant_id=agent.tenant_id,
                 )
                 wake_gateway_report_relay()
-    if won.sender_agent_id is not None:
+    if won.sender_agent_id is not None and not await capture_reply(won, agent.tenant_id, answer, at):
         sender = await agent_dao.get(won.sender_agent_id)
         if sender is not None and sender.tenant_id == agent.tenant_id:
             _ = await gateway_report_delivery_dao.create_intent(

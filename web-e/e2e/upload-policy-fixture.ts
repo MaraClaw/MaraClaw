@@ -1,4 +1,4 @@
-import { expect, type Page } from '@playwright/test'
+import { expect, type Page, type Request } from '@playwright/test'
 import { prepareChat, chatPath } from './chat-identity-fixture'
 import { originalAgent } from './session-fencing-fixture'
 import { uploadPolicy } from './upload-policy-data'
@@ -48,3 +48,51 @@ export async function selectNativeUploadFile(page: Page, filePath: string) {
     return Number(await input.getAttribute('data-upload-observed-size'))
   } finally { await cdp.detach() }
 }
+
+export type UploadAttempt = { readonly id: string | undefined; readonly agent: string | undefined; readonly file: string | null }
+export type UploadAnswer = { readonly status: number; readonly json: unknown } | 'drop'
+export const uploadIdentity = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+/** The text fields and the file name of a multipart upload, read from the wire. */
+export function uploadForm(request: Request) {
+  const boundary = /boundary=(.+)$/.exec(request.headers()['content-type'] ?? '')?.[1]
+  expect(boundary).toBeDefined()
+  const fields = new Map<string, string>()
+  let file: string | null = null
+  for (const part of (request.postDataBuffer() ?? Buffer.alloc(0)).toString('latin1').split(`--${boundary}`)) {
+    const head = /^\r\nContent-Disposition: form-data; name="([^"]+)"(?:; filename="([^"]*)")?\r\n(?:Content-Type: [^\r\n]+\r\n)?\r\n/.exec(part)
+    if (head?.[1] === undefined) continue
+    if (head[2] === undefined) fields.set(head[1], part.slice(head[0].length, -2))
+    else file = head[2]
+  }
+  return { fields, file }
+}
+
+/** Answers each chat upload with `answer` (`'drop'` loses the response) and returns the attempts in request order. */
+export async function routeUploads(page: Page, answer: (attempt: UploadAttempt, call: number) => UploadAnswer | Promise<UploadAnswer>) {
+  const attempts: UploadAttempt[] = []
+  await page.route('**/api/chat/upload', async (route) => {
+    const form = uploadForm(route.request())
+    const attempt = { id: form.fields.get('upload_id'), agent: form.fields.get('agent_id'), file: form.file }
+    attempts.push(attempt)
+    const answered = await answer(attempt, attempts.length)
+    if (answered === 'drop') return route.abort('connectionreset')
+    return route.fulfill(answered)
+  })
+  return attempts
+}
+
+/** An engine that keeps what each upload identity saved: a repeat gets the first answer, a new identity a suffixed copy. */
+export function idempotentEngine() {
+  const saved = new Map<string, { readonly filename: string; readonly extracted_text: string; readonly workspace_path: string }>()
+  return (attempt: UploadAttempt, call: number): UploadAnswer => {
+    const key = attempt.id ?? `unkeyed-${call}`
+    const name = saved.size === 0 ? 'accepted.txt' : `accepted-${saved.size}.txt`
+    const found = saved.get(key) ?? { filename: name, extracted_text: 'Accepted upload', workspace_path: `uploads/${name}` }
+    saved.set(key, found)
+    return { status: 200, json: found }
+  }
+}
+
+/** The toasts with this text still on screen: one that was dismissed is already marked removed while it animates out. */
+export const liveToasts = (page: Page, text: string) => page.locator('[data-sonner-toast][data-removed="false"]').filter({ hasText: text })

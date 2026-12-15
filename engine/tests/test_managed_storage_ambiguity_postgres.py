@@ -18,8 +18,8 @@ from app.services.storage_runtime.quota_errors import (
 )
 from app.services.storage_runtime.quota_keys import ManagedKey
 from app.services.storage_runtime.quota_ledger import Reservation, reserve_write
-from managed_storage_fixtures import StorageWorld, quota_world
-from s3_wire_server import Gate
+from managed_storage_fixtures import DRAFT, REPORT, StorageWorld, quota_world
+from s3_wire_server import Gate, PutFault
 
 __all__ = ["deletion_scenario", "quota_world"]
 
@@ -213,3 +213,42 @@ async def test_reserving_never_commits_the_enclosing_request_transaction(quota_w
         await request()
     name = await world.scenario.db.fetchval("SELECT name FROM tenants WHERE id = %(id)s", probe)
     assert (name, await world.usage(agent)) == ("Acme", 100)
+
+
+@pytest.mark.parametrize("existing", [True, False], ids=["replacing", "creating"])
+@pytest.mark.parametrize("fault", ["reject_500", "apply_then_500"])
+async def test_a_copy_that_may_have_landed_keeps_the_destination_charged_and_blocked(
+    quota_world: StorageWorld, fault: PutFault, existing: bool
+):
+    world = quota_world
+    world.scale(LIMIT, CEILING)
+    agent, draft, report = await world.seed_move(draft=b"d" * 300, report=b"r" * 100 if existing else None)
+    request = await world.publication(draft, report)
+    world.s3.state.put_faults[report] = fault
+
+    with pytest.raises(StorageKeyPendingError):
+        _ = await world.backend.copy_batch_if_match([request])
+
+    del world.s3.state.put_faults[report]
+    pending = await world.row(agent, REPORT)
+    assert pending is not None
+    assert (pending.pending, pending.outcome_unknown, pending.charged_bytes) == (True, True, 300)
+    on_provider = b"d" * 300 if fault == "apply_then_500" else (b"r" * 100 if existing else None)
+    assert (world.stored(report), world.stored(draft), await world.usage(agent)) == (on_provider, b"d" * 300, 600)
+    with pytest.raises(StorageKeyPendingError):
+        await world.backend.write_bytes(report, b"new")
+    again = (await world.backend.copy_batch_if_match([request]))[draft]
+    assert (again.ok, again.destination_conflict, world.s3.state.count("COPY", report)) == (False, True, 1)
+
+
+async def test_a_move_whose_copy_may_have_landed_reports_nothing_and_loses_nothing(quota_world: StorageWorld):
+    world = quota_world
+    world.scale(LIMIT, CEILING)
+    agent, draft, report = await world.seed_move(draft=b"d" * 300, report=b"r" * 100)
+    world.s3.state.put_faults[report] = "reject_500"
+
+    with pytest.raises(StorageKeyPendingError):
+        _ = await world.move(agent, DRAFT, REPORT, overwrite=True)
+
+    assert (world.stored(report), world.stored(draft), await world.usage(agent)) == (b"r" * 100, b"d" * 300, 600)
+    assert (await world.revisions(agent), world.invalidated) == ([], [])

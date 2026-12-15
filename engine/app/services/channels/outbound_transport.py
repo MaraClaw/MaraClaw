@@ -8,6 +8,7 @@ import httpx
 from app.core.json_types import JsonObject, json_as_str_or, json_object_from, json_object_from_response
 from app.records.outbound_plan import OutboundChunk, OutboundFileChunk, OutboundProvider
 from app.services import im_token_cache
+from app.services.agent_tool_exec.delivery_target import ensure_lease_held
 from app.services.channels.outbound_errors import (
     ProviderDeliveryError,
     delivery_error,
@@ -141,6 +142,7 @@ async def send_chunk(
             if not app_id or not app_secret:
                 raise ValueError("WhatsApp credentials are unavailable")
             await require_reply_window(outbound, clock)
+            await ensure_lease_held()
             response = await client.post(
                 f"https://graph.facebook.com/{target.endpoint}/{app_id}/messages",
                 headers={"Authorization": f"Bearer {app_secret}"},

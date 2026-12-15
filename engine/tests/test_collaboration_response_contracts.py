@@ -16,7 +16,7 @@ from tests.route_dispatch import effective_routes
 from typing_extensions import TypeForm  # noqa: UP035 - pydantic TypeAdapter and GetPydanticSchema are typed against typing_extensions.TypeForm
 
 from app import main
-from app.api import advanced, agents, background_tasks, okr, relationships
+from app.api import advanced, agents, okr, relationships
 from app.core import permissions
 from app.core.domain.agents import AgentAccessReason, AgentSharingMode, PermissionAccessLevel, PermissionGrantScope
 from app.core.domain.users import UserRole
@@ -45,7 +45,7 @@ from app.schemas.collaboration_response_agents import (
 from app.schemas.collaboration_response_metrics import AgentMetricsResponse
 from app.schemas.collaboration_response_okr import MemberOutreachResponse, MembersWithoutOkrResponse
 from app.schemas.schemas import AgentOut, AgentUpdate
-from app.services import heartbeat, okr_daily_collection, onboarding
+from app.services import okr_audience, okr_daily_collection, onboarding
 from app.services.agent_manager import agent_manager
 from app.services.autonomy_service import autonomy_service
 from app.services.guest_limits import GuestLimits
@@ -330,9 +330,13 @@ async def test_missing_okr_members_keep_fallback_omissions_and_tracked_warnings(
     monkeypatch.setattr(okr.okr_objective_dao, "company_exists_for_period", AsyncMock(return_value=False))
     monkeypatch.setattr(okr.okr_objective_dao, "list_owner_ids_for_period", AsyncMock(return_value=set()))
     monkeypatch.setattr(
-        okr.agent_relationship_dao, "list_for_agent_with_members_and_providers", AsyncMock(return_value=[relation])
+        okr_audience.agent_relationship_dao,
+        "list_for_agent_with_members_and_providers",
+        AsyncMock(return_value=[relation]),
     )
-    monkeypatch.setattr(okr.agent_agent_relationship_dao, "list_target_agents", AsyncMock(return_value=[agent]))
+    monkeypatch.setattr(
+        okr_audience.agent_agent_relationship_dao, "list_target_agents", AsyncMock(return_value=[agent])
+    )
     monkeypatch.setattr(
         okr.agent_dao,
         "list_id_name_avatar_active_nonsystem",
@@ -401,17 +405,7 @@ async def test_member_outreach_omits_count_only_for_no_action(
         AsyncMock(return_value=OKRSettingsRecord(actor.tenant_id, enabled=True, okr_agent_id=agent.id)),
     )
     monkeypatch.setattr(okr.agent_dao, "get", AsyncMock(return_value=agent))
-    monkeypatch.setattr(okr.okr_objective_dao, "list_owner_ids_for_period", AsyncMock(return_value=set()))
-    monkeypatch.setattr(okr.okr_objective_dao, "list_for_period", AsyncMock(return_value=[]))
-    monkeypatch.setattr(okr.agent_relationship_dao, "list_for_agent_with_members", AsyncMock(return_value=[]))
-    monkeypatch.setattr(
-        okr.agent_agent_relationship_dao, "list_target_agents", AsyncMock(return_value=[agent] if accepted else [])
-    )
-    monkeypatch.setattr(okr.user_dao, "display_name_for_id", AsyncMock(return_value="Owner"))
-    monkeypatch.setattr(heartbeat, "run_agent_oneshot", AsyncMock())
-    monkeypatch.setattr(
-        background_tasks, "schedule_background_task", Mock(side_effect=lambda task, _description: task.close())
-    )
+    monkeypatch.setattr(okr, "accept_outreach", AsyncMock(return_value=1 if accepted else 0))
 
     response = await client.post("/api/okr/trigger-member-outreach")
 

@@ -14,7 +14,6 @@ from app.core.json_types import json_as_int
 from app.services.storage_runtime.base import (
     BATCH_KEY_LIMIT,
     ConditionalWriteResult,
-    CopyRequest,
     DownloadedObject,
     MaterializedFile,
     StorageDeleteFailedError,
@@ -31,20 +30,18 @@ from app.services.storage_runtime.base import (
 )
 from app.services.storage_runtime.disposition import content_disposition
 from app.services.storage_runtime.s3_batch import (
-    copied_result,
-    copy_conflict,
     delete_verdicts,
     error_codes,
     quoted_etag,
 )
 from app.services.storage_runtime.s3_connection import (
-    S3CopySource,
     S3GetArguments,
     S3ListArguments,
     S3ObjectIdentity,
+    response_publication_id,
     response_version_id,
 )
-from app.services.storage_runtime.s3_create import S3CreateBackend
+from app.services.storage_runtime.s3_copy import S3CopyBackend
 from app.services.storage_runtime.s3_read import (
     download_pinned,
     materialize_object,
@@ -58,7 +55,7 @@ from app.services.storage_runtime.utils import normalize_storage_key
 _LAST_CODE_POINT = "\U0010ffff"
 
 
-class S3StorageBackend(S3CreateBackend):
+class S3StorageBackend(S3CopyBackend):
     @override
     async def exists(self, key: str) -> bool:
         return await self._object_exists(key)
@@ -317,16 +314,21 @@ class S3StorageBackend(S3CreateBackend):
         """One ``DeleteObjects`` per 1000 keys, each key carrying the ETag it was listed with.
 
         The provider compares that ETag as it deletes, so a key that changed since the listing comes back refused and
-        stays. A version with no ETag matches no object and is left alone; keys the provider does not answer for raise.
+        stays. A version whose ETag no object here can have (none, or another store's) matches no object and is left
+        alone without a request; keys the provider does not answer for raise.
         """
         client = self._client_or_raise()
         results: dict[str, ConditionalWriteResult] = {}
         unconfirmed: list[str] = []
         codes: frozenset[str] = frozenset()
         for chunk in batched(versions, BATCH_KEY_LIMIT, strict=False):
-            sendable = {self._object_key(version.key): version for version in chunk if version.etag}
+            sendable = {self._object_key(version.key): version for version in chunk if self._can_carry(version.etag)}
             results.update(
-                {version.key: kept_result(version.key, exists=False) for version in chunk if not version.etag}
+                {
+                    version.key: kept_result(version.key, exists=False)
+                    for version in chunk
+                    if not self._can_carry(version.etag)
+                }
             )
             if not sendable:
                 continue
@@ -350,34 +352,6 @@ class S3StorageBackend(S3CreateBackend):
         if unconfirmed:
             raise StorageDeleteFailedError(unconfirmed[0], len(unconfirmed), codes)
         return results
-
-    @override
-    async def copy_batch_if_match(self, copies: Sequence[CopyRequest]) -> dict[str, ConditionalWriteResult]:
-        """A server-side ``CopyObject`` per file, sent only while the source still has its listed ETag; no body is read."""
-        return {copy.source.key: await self.copy_if_match(copy) for copy in copies}
-
-    async def copy_if_match(self, copy: CopyRequest) -> ConditionalWriteResult:
-        """Copy one object on the provider; a source that changed or is gone is a conflict, every other failure raises."""
-        if not copy.source.etag:
-            return kept_result(copy.source.key, exists=False)
-        client = self._client_or_raise()
-        source: S3CopySource = {"Bucket": self.bucket, "Key": self._object_key(copy.source.key)}
-        try:
-            response = await self.lane.run(
-                partial(
-                    client.copy_object,
-                    Bucket=self.bucket,
-                    Key=self._object_key(copy.destination_key),
-                    CopySource=source,
-                    CopySourceIfMatch=quoted_etag(copy.source.etag),
-                )
-            )
-        except ClientError as exc:
-            conflict = copy_conflict(exc, copy.source.key)
-            if conflict is None:
-                raise
-            return conflict
-        return copied_result(copy.destination_key, copy.source.size, response)
 
     @override
     async def stat(self, key: str) -> StorageEntry:
@@ -420,6 +394,7 @@ class S3StorageBackend(S3CreateBackend):
             modified_at=str(response.get("LastModified") or ""),
             etag=_clean_etag(response.get("ETag")),
             version_id=response_version_id(response),
+            publication_id=response_publication_id(response),
             content_hash=_clean_etag(response.get("ETag")),
         )
 

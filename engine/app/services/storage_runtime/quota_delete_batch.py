@@ -81,10 +81,15 @@ async def delete_versions_batch(
 ) -> tuple[dict[str, ConditionalWriteResult], int]:
     """Delete at most 1000 listed versions of one agent; returns the per-key results and how many keys are unconfirmed.
 
-    A version with no ETag matches no object and is left alone without a claim.
+    A version whose ETag no object here can have (none, or another store's) matches no object and is left alone
+    without a claim.
     """
-    checkable = [(version, managed) for version, managed in entries if version.etag]
-    results = {version.key: kept_result(version.key, exists=False) for version, _ in entries if not version.etag}
+    checkable = [(version, managed) for version, managed in entries if storage._can_carry(version.etag)]
+    results = {
+        version.key: kept_result(version.key, exists=False)
+        for version, _ in entries
+        if not storage._can_carry(version.etag)
+    }
     if not checkable:
         return results, 0
     by_relative = {managed.relative: version.key for version, managed in checkable}

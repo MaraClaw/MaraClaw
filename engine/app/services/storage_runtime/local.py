@@ -35,6 +35,7 @@ from app.services.storage_runtime.base import (
 from app.services.storage_runtime.bounded import read_bounded
 from app.services.storage_runtime.local_batch import copy_batch, delete_batch
 from app.services.storage_runtime.local_contained import (
+    local_publication_id,
     local_version_token,
     lstat_entry,
     open_regular_file,
@@ -173,6 +174,8 @@ class LocalStorageBackend(StorageBackend):
             published = await self._in_thread(publish, key, abandon=False)
             if published is None:
                 return ConditionalWriteResult(ok=False, conflict=True)
+            if source.record_local_create is not None:
+                await source.record_local_create(local_publication_id(published[0]))
             return _created(key, *published)
         current = await self.get_version(key)
         if condition is not None and condition.version_token is not None and current.token != condition.version_token:
@@ -222,6 +225,7 @@ def _created(key: str, info: os.stat_result, file_hash: str) -> ConditionalWrite
             modified_at=str(info.st_mtime),
             etag=file_hash,
             version_id=local_version_token(info, file_hash),
+            publication_id=local_publication_id(info),
             content_hash=file_hash,
         ),
     )

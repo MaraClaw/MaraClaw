@@ -4,13 +4,14 @@ The production ``ManagedGCSStorageBackend`` runs over a fake Google wire: only `
 credentials are replaced, so every ledger claim and settlement is the real one.
 """
 
+import hashlib
 from collections.abc import Iterator
 
 import httpx
 import pytest
 
 from agent_deletion_fixtures import deletion_scenario
-from app.services.storage_runtime.base import StorageVersion
+from app.services.storage_runtime.base import CopyRequest, StorageVersion
 from app.services.storage_runtime.gcs import ManagedGCSStorageBackend
 from app.services.storage_runtime.gcs_auth import GCSAuth
 from app.services.storage_runtime.quota_errors import StorageDeleteIncompleteError
@@ -110,3 +111,53 @@ async def test_a_batch_delete_refunds_only_the_key_the_provider_confirmed(
     assert not conflict.pending
     assert unknown is not None
     assert unknown.pending
+
+
+def local_version(key: str) -> StorageVersion:
+    """A version another store issued: a local file's stamp and SHA-256, which no object of this bucket ever carried."""
+    digest = hashlib.sha256(key.encode()).hexdigest()
+    return StorageVersion(
+        key=key,
+        exists=True,
+        is_dir=False,
+        size=10,
+        etag=digest,
+        version_id=f"1700000000:10:{digest}",
+        content_hash=digest,
+    )
+
+
+async def test_a_copy_of_a_version_the_bucket_never_held_reserves_nothing_and_blocks_nothing(
+    quota_world: StorageWorld, provider: Provider, gcs: ManagedGCSStorageBackend
+):
+    world = quota_world
+    agent = await world.agent()
+    source, destination = world.key(agent, "tree/legacy"), world.key(agent, "tree/report")
+
+    result = (await gcs.copy_batch_if_match([CopyRequest(local_version(source), destination)]))[source]
+
+    assert (result.ok, result.conflict, result.destination_conflict) == (False, True, False)
+    assert result.current_version is not None
+    assert not result.current_version.exists
+    assert await world.usage(agent) == 0
+    assert await world.row(agent, "tree/report") is None
+    assert provider.objects == {}
+    await gcs.write_bytes(destination, b"x" * 10)
+    assert await world.usage(agent) == 10
+
+
+async def test_a_batch_delete_of_a_version_the_bucket_never_held_claims_nothing(
+    quota_world: StorageWorld, provider: Provider, gcs: ManagedGCSStorageBackend
+):
+    world = quota_world
+    agent = await world.agent()
+    key = world.key(agent, "tree/legacy")
+
+    result = (await gcs.delete_batch_if_match([local_version(key)]))[key]
+
+    assert (result.ok, result.conflict) == (False, True)
+    assert result.current_version is not None
+    assert not result.current_version.exists
+    assert provider.deletes == {}
+    assert await world.usage(agent) == 0
+    assert await world.row(agent, "tree/legacy") is None

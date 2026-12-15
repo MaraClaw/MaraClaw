@@ -40,6 +40,7 @@ from app.dao.invitation_code_dao import invitation_code_dao
 from app.dao.invitation_delivery_dao import invitation_delivery_dao
 from app.dao.llm_dao import llm_model_dao
 from app.dao.notification_dao import notification_dao
+from app.dao.okr_collection_delivery_dao import okr_collection_delivery_dao
 from app.dao.okr_dao import (
     company_report_dao,
     member_daily_report_dao,
@@ -133,6 +134,7 @@ __all__ = [
     "llm_model_dao",
     "member_daily_report_dao",
     "notification_dao",
+    "okr_collection_delivery_dao",
     "okr_key_result_dao",
     "okr_objective_dao",
     "okr_progress_log_dao",

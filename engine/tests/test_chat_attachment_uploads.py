@@ -18,6 +18,25 @@ from test_websocket_turn_transaction import TurnConnection, TurnState, drive_tur
 __all__ = ["preview_context", "turn"]
 
 
+async def test_bad_staged_identity_never_writes(
+    monkeypatch: pytest.MonkeyPatch, turn: tuple[TurnState, TurnConnection]
+) -> None:
+    state, _ = turn
+    open_guest_write_gate(monkeypatch)
+    monkeypatch.setattr(upload, "check_agent_access", AsyncMock(return_value=(state.agent, "use")))
+    monkeypatch.setitem(app.dependency_overrides, upload.get_current_user, lambda: state.user)
+    storage = AsyncMock()
+    monkeypatch.setattr(upload, "get_storage_backend", lambda: storage)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+        response = await client.post(
+            "/api/chat/upload",
+            data={"agent_id": str(state.agent.id), "upload_id": "invalid"},
+            files={"file": ("note.txt", b"hello")},
+        )
+    assert response.status_code == 400
+    storage.write_source_if_match.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "filename",
     [

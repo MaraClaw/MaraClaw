@@ -52,7 +52,9 @@ const LIVE_QUIET_MS = 15_000
 const LIVE_QUIET_CHECK_MS = 1_000
 
 // A file chosen in the composer waits for Send; it belongs to one submissions ledger (owner, agent and conversation).
-type StagedAttachment = { readonly file: File; readonly scope: ChatSubmissions }
+// `uploadId` is minted when the file is staged and names every upload attempt of it, so the engine can answer a repeat after a
+// lost response with the first result; replacing or removing the file, or leaving its ledger, retires the id with the stage.
+type StagedAttachment = { readonly file: File; readonly scope: ChatSubmissions; readonly uploadId: string }
 
 function ThinkingStatus() {
   const { t: translate } = useTranslation()
@@ -91,6 +93,16 @@ export function AgentChatPage() {
   const [uploading, setUploading] = useState<StagedAttachment | null>(null)
   // Block duplicate sends before React renders the cleared draft, without retaining sent files.
   const claimedAttachments = useRef(new WeakSet<StagedAttachment>())
+  // The toast of the last failed upload belongs to that try: the retry or the end of the stage takes it down, and only it (a bare dismiss clears every toast).
+  const uploadFailure = useRef<string | number | null>(null)
+  const dismissUploadFailure = useCallback(() => {
+    if (uploadFailure.current === null) return
+    toast.dismiss(uploadFailure.current)
+    uploadFailure.current = null
+  }, [])
+  useEffect(() => {
+    if (attachment === null) dismissUploadFailure()
+  }, [attachment, dismissUploadFailure])
   const [lines, setLines] = useState<Line[]>([])
   const [liveStore] = useState(createLiveStreamStore)
   useLayoutEffect(() => () => liveStore.reset(), [liveStore])
@@ -106,6 +118,8 @@ export function AgentChatPage() {
   const [readOnlyId, setReadOnlyId] = useState<string | null>(null)
   const [info, setInfo] = useState<string | null>(null)
   const sendRef = useRef<((payload: ChatOutbound) => void) | null>(null)
+  // The latest `connection`, readable after an await, where the render's value is stale.
+  const connectionRef = useRef<ChatConnectionState>('connecting')
   const retryRef = useRef<(() => void) | null>(null)
   const queuedSendRef = useRef<{ readonly line: Line; readonly sessionId?: string } | null>(null)
   const threadRef = useRef<HTMLDivElement | null>(null)
@@ -144,7 +158,7 @@ export function AgentChatPage() {
     queryFn: ({ signal }) => getUploadPolicy({ signal, owner }),
     retry: false,
   })
-  const upload = useWorkspaceMutation({ mutationFn: (file: File) => uploadChatFile(file, agent.id) })
+  const upload = useWorkspaceMutation({ mutationFn: ({ file, uploadId }: StagedAttachment) => uploadChatFile(file, agent.id, uploadId) })
 
   const ownSessionQuery = useQuery({
     queryKey: ['own-session', agent.id],
@@ -185,7 +199,7 @@ export function AgentChatPage() {
       // Only the default route's own conversation resolving carries the staged file over; any other change drops it.
       const resolvedOwn = !sessionId && activeId !== undefined && previous.matches(owner, agent.id, undefined)
       previous.retire()
-      setAttachment((current) => current?.scope === previous && resolvedOwn ? { file: current.file, scope: submissions } : null)
+      setAttachment((current) => current?.scope === previous && resolvedOwn ? { ...current, scope: submissions } : null)
     }
     submissionScopeRef.current = submissions
     const queued = queuedSendRef.current
@@ -332,7 +346,9 @@ export function AgentChatPage() {
         void queryClient.invalidateQueries({ queryKey: ['messages', agent.id, activeId] })
       },
       onConnectionState(state) {
-        if (current()) setConnection(state)
+        if (!current()) return
+        connectionRef.current = state
+        setConnection(state)
       },
       onEvent(event: ChatInbound) {
         if (!current()) return
@@ -491,6 +507,7 @@ export function AgentChatPage() {
       active = false
       if (sendRef.current === conn.send) sendRef.current = null
       if (retryRef.current === conn.retry) retryRef.current = null
+      connectionRef.current = 'connecting'
       setConnection('connecting')
       conn.close()
     }
@@ -552,14 +569,16 @@ export function AgentChatPage() {
     const snapshot = draft
     const prose = snapshot.trim() ? buildSkillMentionContent(snapshot, installedSkillsQuery.data ?? []) : undefined
     claimedAttachments.current.add(attached)
+    dismissUploadFailure()
     setUploading(attached)
     setSlow(false)
     setRetryStartedAt(null)
     let sent = false
     try {
-      const uploaded = await upload.mutateAsync(attached.file)
+      const uploaded = await upload.mutateAsync(attached)
       if (!current()) return
-      const sendFn = sendRef.current
+      // A socket lost during the upload would queue the message and resend it unasked after the reconnect; keep the draft editable instead.
+      const sendFn = connectionRef.current === 'connected' ? sendRef.current : null
       if (!sendFn) {
         toast.error(translate("Chat is not connected yet. Try again in a moment."))
         return
@@ -577,7 +596,7 @@ export function AgentChatPage() {
       sendFn(submission)
       sent = true
     } catch (error) {
-      if (current()) toast.error(userFacingRequestError(error, translate("Upload failed")))
+      if (current()) uploadFailure.current = toast.error(userFacingRequestError(error, translate("Upload failed")))
     } finally {
       if (!sent) claimedAttachments.current.delete(attached)
       if (isCurrent()) setUploading((pending) => pending === attached ? null : pending)
@@ -591,7 +610,7 @@ export function AgentChatPage() {
       toast.error(translate("File exceeds the {limit} chat upload limit.", { limit: formatUploadLimit(limit, locale) }))
       return
     }
-    setAttachment({ file, scope: submissions })
+    setAttachment({ file, scope: submissions, uploadId: crypto.randomUUID() })
     composerRef.current?.focus()
   }
 

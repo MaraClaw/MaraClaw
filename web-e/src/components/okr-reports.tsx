@@ -1,23 +1,51 @@
 import { useTranslation } from '@/hooks/use-translation'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { useQuery, useWorkspaceSession } from '@/hooks/session-workspace'
+import { useMutation, useQuery, useWorkspaceSession } from '@/hooks/session-workspace'
 import { userFacingRequestError } from '@/lib/http'
 import { showRequestError } from '@/lib/request-error-toast'
 import { RequestErrorToast } from '@/components/request-error-toast'
 import { createKeyResult, listCompanyReports, membersWithoutOkr, syncOkrRelationships, triggerOkrOutreach } from '@/lib/okr-api'
+import type { OutreachResponse } from '@/lib/okr-api'
+
+function OutreachNotice({ outreach }: { readonly outreach: OutreachResponse }) {
+  const { t: translate, formatNumber } = useTranslation()
+  switch (outreach.status) {
+    case 'accepted':
+      return <p role="status" className="text-base sm:text-sm">{translate("Outreach accepted. Members to contact: {count}.", { count: formatNumber(outreach.members_count) })}</p>
+    case 'no_action':
+      return <p role="status" className="text-base sm:text-sm">{translate("Nobody to contact. No new reminders were queued.")}</p>
+    default:
+      return outreach satisfies never
+  }
+}
 
 export function OkrReports({ isAdmin, enabled }: { readonly isAdmin: boolean; readonly enabled: boolean }) {
-  const { t: translate, owned, formatNumber } = useTranslation()
+  const { t: translate, owned, formatNumber, formatDate } = useTranslation()
   const scope = useWorkspaceSession()
   const company = useQuery({ queryKey: ['okr', 'company'], queryFn: listCompanyReports })
   const gaps = useQuery({ queryKey: ['okr', 'gaps'], queryFn: membersWithoutOkr, enabled })
+  // Blocks a second click before React renders the pending state; one nudge runs at a time.
+  const nudging = useRef(false)
+  const nudge = useMutation({
+    mutationFn: triggerOkrOutreach,
+    onSettled() {
+      nudging.current = false
+      void scope.client.invalidateQueries({ queryKey: ['okr', 'gaps'] })
+    },
+  })
   function fail(error: unknown, fallback: string) {
     if (!scope.isCurrent()) return
     toast.error(userFacingRequestError(error, owned(fallback)))
   }
+  function nudgeMissing() {
+    if (!scope.isCurrent() || nudging.current) return
+    nudging.current = true
+    nudge.mutate()
+  }
+  const failure = gaps.data?.last_outreach_error
   return (
     <>
       <section className="space-y-3">
@@ -48,15 +76,24 @@ export function OkrReports({ isAdmin, enabled }: { readonly isAdmin: boolean; re
             <Button
               size="sm"
               variant="outline"
-              onClick={() => scope.isCurrent() &&
-                void triggerOkrOutreach().then(scope.effect(() => toast.success(translate("Outreach started")))).catch((error) => fail(error, 'Outreach failed'))
-              }
+              className="aria-disabled:pointer-events-none aria-disabled:opacity-70"
+              aria-disabled={nudge.isPending}
+              onClick={nudgeMissing}
             >
               {translate("Nudge missing OKRs")}</Button>
           </div>
+          {/* Height floors keep the Nudge button from moving when feedback or the list shrinks. */}
+          <div className="min-h-18 space-y-3 sm:min-h-10">
+            {nudge.isSuccess ? <OutreachNotice outreach={nudge.data} /> : null}
+            {nudge.isError ? <p role="alert" className="max-w-[60ch] wrap-anywhere text-base text-destructive sm:text-sm">{userFacingRequestError(nudge.error, translate("Outreach failed"))}</p> : null}
+            {failure ? <p role="status" className="max-w-[60ch] wrap-anywhere text-base text-destructive sm:text-sm">
+              {translate("The last outreach did not finish: {message}", { message: failure.message })}
+              {Number.isNaN(Date.parse(failure.timestamp)) ? null : <>{' '}<time dateTime={failure.timestamp} className="text-muted-foreground">{formatDate(failure.timestamp, { dateStyle: 'medium', timeStyle: 'short' })}</time></>}
+            </p> : null}
+          </div>
           {gaps.isError ? <RequestErrorToast error={gaps.error} message="Unable to load members without OKRs. Try again." /> : <p className="text-sm text-muted-foreground">
             {formatNumber(gaps.data?.total ?? 0)} {translate("tracked members without an OKR this period.")}</p>}
-          <ul className="space-y-1 text-sm">
+          <ul className="min-h-5 space-y-1 text-sm">
             {(gaps.data?.members_without_okr ?? []).slice(0, 20).map((member) => (
               <li key={`${member.type}-${member.id}`}>
                 {member.display_name} <span className="text-muted-foreground">{owned(member.type)}</span>

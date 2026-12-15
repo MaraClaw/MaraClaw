@@ -9,17 +9,24 @@ from uuid import uuid4
 import anyio
 import pytest
 from tests.okr_collection_postgres_fixtures import (
+    ClaimedFiring,
     CollectionWorld,
+    ScriptedProvider,
     StalledProvider,
     add_member,
     add_provider,
     add_tracked_agent,
+    add_user,
+    claim_firing,
     collection_world,
+    deliveries,
     schema_db,
     seed_mixed_roster,
+    take_over,
 )
 from tests.test_background_llm import background_case, tool_response
 
+from app.core.json_types import int_from_row, str_from_row
 from app.dao.agent_dao import agent_dao
 from app.db.session import connection_ctx
 from app.records.agent import AgentRecord
@@ -30,8 +37,9 @@ from app.services import okr_daily_collection as collection
 from app.services.llm import caller
 from app.services.llm.background_guard import ScheduleLeaseLostError
 from app.services.llm.types import LLMResponse
+from app.services.trigger_runtime import okr
 from app.services.trigger_runtime.executions import ExecutionLeaseLostError
-from app.services.trigger_runtime.okr import OKR_COLLECTION_TRIGGER, OKR_PERIOD_KEY, run_okr_firing
+from app.services.trigger_runtime.okr import run_okr_firing
 from test_finish_protocol import FakeStreamClient, _async_return, _model
 
 __all__ = ["collection_world", "schema_db"]
@@ -342,22 +350,27 @@ async def test_okr_collection_stops_sending_when_the_lease_is_lost_between_messa
     send.assert_awaited_once()
 
 
-def _collection_firing(world: CollectionWorld, day: str) -> AgentTriggerRecord:
-    return AgentTriggerRecord(uuid4(), world.agent_id, name=OKR_COLLECTION_TRIGGER, config={OKR_PERIOD_KEY: day})
+def _install(monkeypatch: pytest.MonkeyPatch, sender: object) -> None:
+    for name in ("_send_platform_message", "_send_channel_message", "_send_message_to_agent"):
+        monkeypatch.setattr(collection, name, sender)
+
+
+DAY = date(2026, 11, 25)
 
 
 async def test_scheduled_collection_leaves_the_only_connection_free_while_a_provider_stalls(
     collection_world: CollectionWorld, monkeypatch
 ):
-    # Given a pool of size one, the stored period of a due firing and a provider that stalls on its first send
+    # Given a pool of size one, a claimed firing of a stored day and a provider that stalls on its first send
     world = collection_world
     _ = await seed_mixed_roster(world)
+    firing = await claim_firing(world, DAY)
     provider = StalledProvider()
-    for sender in ("_send_platform_message", "_send_channel_message", "_send_message_to_agent"):
-        monkeypatch.setattr(collection, sender, provider)
+    _install(monkeypatch, provider)
+    in_flight: list[tuple[str, int]] = []
 
     async def fire():
-        await run_okr_firing(_collection_firing(world, "2026-11-25"), guard=lambda: None)
+        await run_okr_firing(firing.trigger, guard=lambda: None)
 
     async with anyio.create_task_group() as tasks:
         tasks.start_soon(fire)
@@ -368,9 +381,14 @@ async def test_scheduled_collection_leaves_the_only_connection_free_while_a_prov
             with anyio.fail_after(2):
                 async with connection_ctx() as db:
                     assert await db.fetchval("SELECT 1") == 1
+                    rows = await db.fetchall(
+                        "SELECT status, attempts FROM okr_collection_deliveries WHERE status = 'sending'"
+                    )
+                    in_flight = [(str_from_row(row["status"]), int_from_row(row["attempts"])) for row in rows]
         finally:
             provider.release.set()
-    # Then it got one, and every message names the stored day
+    # Then it got one, the stalled send's intent was already committed, and every message names the stored day
+    assert in_flight == [("sending", 1)]
     assert provider.messages
     assert all("2026-11-25" in str(message) for message in provider.messages)
 
@@ -381,18 +399,19 @@ async def test_scheduled_collection_checks_the_guard_right_before_each_send(
     # Given a mixed roster and a firing whose guard and senders log into one timeline
     world = collection_world
     _ = await seed_mixed_roster(world)
+    firing = await claim_firing(world, DAY)
     events: list[str] = []
 
     async def send(_agent_id, _args):
         events.append("send")
         return "✅"
 
-    for sender in ("_send_platform_message", "_send_channel_message", "_send_message_to_agent"):
-        monkeypatch.setattr(collection, sender, send)
+    _install(monkeypatch, send)
     # When the execution runs
-    await run_okr_firing(_collection_firing(world, "2026-11-25"), guard=lambda: events.append("guard"))
-    # Then the firing checks once, then each of the five targets checks before its turn, and every send follows a check
-    assert events.count("guard") == 1 + 4 + 1
+    await run_okr_firing(firing.trigger, guard=lambda: events.append("guard"))
+    # Then the firing checks once, every one of the four sends is checked right before it, and the member with no
+    # destination, who is never sent to, needs no check
+    assert events.count("guard") == 1 + 4
     assert events.count("send") == 4
     assert all(events[index - 1] == "guard" for index, event in enumerate(events) if event == "send")
 
@@ -403,9 +422,10 @@ async def test_scheduled_collection_stops_at_the_first_guard_that_reports_a_lost
     # Given two external recipients, a tracked agent and a lease that is lost at the second recipient's check
     world = collection_world
     provider = await add_provider(world, "slack")
-    for index in range(2):
-        _ = await add_member(world, f"External {index}", provider_id=provider, external_id=f"U{index}")
-    _ = await add_tracked_agent(world, "Worker")
+    first = await add_member(world, "External 0", provider_id=provider, external_id="U0")
+    second = await add_member(world, "External 1", provider_id=provider, external_id="U1")
+    agent = await add_tracked_agent(world, "Worker")
+    firing = await claim_firing(world, DAY)
     sends: list[str] = []
     checks = 0
 
@@ -419,13 +439,238 @@ async def test_scheduled_collection_stops_at_the_first_guard_that_reports_a_lost
         if checks == 3:
             lost()
 
-    for sender in ("_send_platform_message", "_send_channel_message", "_send_message_to_agent"):
-        monkeypatch.setattr(collection, sender, send)
+    _install(monkeypatch, send)
     # When the execution runs
     with pytest.raises(ExecutionLeaseLostError):
-        await run_okr_firing(_collection_firing(world, "2026-11-25"), guard=guard)
-    # Then only the recipient checked while the lease was held was messaged
-    assert len(sends) == 1
+        await run_okr_firing(firing.trigger, guard=guard)
+    # Then only the recipient checked while the lease was held was messaged, and no other send was started
+    assert sends == ["External 0"]
+    assert await deliveries(world, firing.execution_id) == [
+        (first, "sent", 1),
+        (second, "pending", 0),
+        (agent, "pending", 0),
+    ]
+
+
+async def test_an_interrupted_send_is_uncertain_and_the_next_owner_never_repeats_it(
+    collection_world: CollectionWorld, monkeypatch
+):
+    # Given a mixed roster, a claimed firing and a send to Eve that never returns
+    world = collection_world
+    roster = await seed_mixed_roster(world)
+    firing = await claim_firing(world, DAY)
+    provider = ScriptedProvider()
+    entered = anyio.Event()
+
+    async def send(agent_id, args):
+        if args.get("member_name") == "Eve":
+            entered.set()
+            await anyio.sleep_forever()
+        return await provider(agent_id, args)
+
+    _install(monkeypatch, send)
+    task = asyncio.create_task(run_okr_firing(firing.trigger, guard=lambda: None))
+    await asyncio.wait_for(entered.wait(), 5)
+    # When the owner is stopped in the middle of that send, as a lost lease or a spent budget does
+    _ = task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # Then that send is recorded as unknown and no later recipient was started
+    members = roster.members
+    assert await deliveries(world, firing.execution_id) == [
+        (members["Blank"], "ineligible", 0),
+        (members["Eve"], "uncertain", 1),
+        (members["Olu"], "pending", 0),
+        (members["Pia"], "pending", 0),
+        (roster.tracked_agent_id, "pending", 0),
+    ]
+    # And the worker that takes the execution over finishes the rest without repeating the unknown send
+    successor = await take_over(world, firing)
+    resumed = ScriptedProvider()
+    resumed.install(monkeypatch)
+    with pytest.raises(okr.CollectionUnresolvedError, match="1 uncertain"):
+        await run_okr_firing(successor.trigger, guard=lambda: None)
+    assert resumed.recipients == ["Olu", "Pia Platform", "Worker"]
+    assert await deliveries(world, firing.execution_id) == [
+        (members["Blank"], "ineligible", 0),
+        (members["Eve"], "uncertain", 1),
+        (members["Olu"], "sent", 1),
+        (members["Pia"], "sent", 1),
+        (roster.tracked_agent_id, "sent", 1),
+    ]
+
+
+class Crash(BaseException):
+    """A process death: nothing in the owner runs after it, so no outcome is recorded."""
+
+
+async def test_a_crash_after_the_intent_is_closed_as_unknown_by_the_next_owner(
+    collection_world: CollectionWorld, monkeypatch
+):
+    # Given a mixed roster and an owner that dies in the middle of its send to Eve
+    world = collection_world
+    roster = await seed_mixed_roster(world)
+    firing = await claim_firing(world, DAY)
+    provider = ScriptedProvider()
+    provider.answer("Eve", Crash())
+    provider.install(monkeypatch)
+    with pytest.raises(Crash):
+        await run_okr_firing(firing.trigger, guard=lambda: None)
+    members = roster.members
+    # Then her send is left open: intent committed, no outcome
+    assert await deliveries(world, firing.execution_id) == [
+        (members["Blank"], "ineligible", 0),
+        (members["Eve"], "sending", 1),
+        (members["Olu"], "pending", 0),
+        (members["Pia"], "pending", 0),
+        (roster.tracked_agent_id, "pending", 0),
+    ]
+    # And the owner that takes the execution over closes it as unknown instead of repeating it
+    successor = await take_over(world, firing)
+    resumed = ScriptedProvider()
+    resumed.install(monkeypatch)
+    with pytest.raises(okr.CollectionUnresolvedError, match="1 uncertain"):
+        await run_okr_firing(successor.trigger, guard=lambda: None)
+    assert resumed.recipients == ["Olu", "Pia Platform", "Worker"]
+    assert (members["Eve"], "uncertain", 1) in await deliveries(world, firing.execution_id)
+
+
+async def test_an_owner_replaced_during_a_send_cannot_record_it_and_the_successor_closes_it_as_unknown(
+    collection_world: CollectionWorld, monkeypatch
+):
+    # Given a mixed roster and an owner whose lease is taken over while its send to Eve is in flight
+    world = collection_world
+    roster = await seed_mixed_roster(world)
+    firing = await claim_firing(world, DAY)
+    provider = ScriptedProvider()
+    replacements: list[ClaimedFiring] = []
+
+    async def send(agent_id, args):
+        if args.get("member_name") == "Eve" and not replacements:
+            replacements.append(await take_over(world, firing))
+        return await provider(agent_id, args)
+
+    _install(monkeypatch, send)
+    # When the send returns to the owner that no longer holds the lease
+    with pytest.raises(ExecutionLeaseLostError):
+        await run_okr_firing(firing.trigger, guard=lambda: None)
+    # Then it recorded nothing for the replacement's claim and started no send after that one
+    members = roster.members
+    assert provider.recipients == ["Eve"]
+    assert await deliveries(world, firing.execution_id) == [
+        (members["Blank"], "ineligible", 0),
+        (members["Eve"], "sending", 1),
+        (members["Olu"], "pending", 0),
+        (members["Pia"], "pending", 0),
+        (roster.tracked_agent_id, "pending", 0),
+    ]
+    # And the replacement closes that send as unknown instead of repeating it, then reaches the rest of the roster
+    resumed = ScriptedProvider()
+    resumed.install(monkeypatch)
+    with pytest.raises(okr.CollectionUnresolvedError, match="1 uncertain"):
+        await run_okr_firing(replacements[0].trigger, guard=lambda: None)
+    assert resumed.recipients == ["Olu", "Pia Platform", "Worker"]
+    assert (members["Eve"], "uncertain", 1) in await deliveries(world, firing.execution_id)
+
+
+async def test_relationship_changes_after_the_plan_are_respected_and_the_audience_never_grows(
+    collection_world: CollectionWorld, monkeypatch
+):
+    # Given a mixed roster planned by a firing that lost its lease before it sent anything
+    world = collection_world
+    roster = await seed_mixed_roster(world)
+    firing = await claim_firing(world, DAY)
+    checks = 0
+
+    def guard():
+        nonlocal checks
+        checks += 1
+        if checks > 1:
+            lost()
+
+    ScriptedProvider().install(monkeypatch)
+    with pytest.raises(ExecutionLeaseLostError):
+        await run_okr_firing(firing.trigger, guard=guard)
+    # When Olu leaves the relationship network and a new member joins before another worker resumes it
+    members = roster.members
+    await world.db.execute("DELETE FROM agent_relationships WHERE member_id = %(member)s", {"member": members["Olu"]})
+    newt = await add_member(world, "Newt", provider_id=await add_provider(world, "slack"), external_id="UNEWT")
+    successor = await take_over(world, firing)
+    resumed = ScriptedProvider()
+    resumed.install(monkeypatch)
+    await run_okr_firing(successor.trigger, guard=lambda: None)
+    # Then Olu is skipped as untracked, the newcomer was never part of this execution, and the rest were sent once
+    assert resumed.recipients == ["Eve", "Pia Platform", "Worker"]
+    rows = await deliveries(world, firing.execution_id)
+    assert rows == [
+        (members["Blank"], "ineligible", 0),
+        (members["Eve"], "sent", 1),
+        (members["Olu"], "ineligible", 0),
+        (members["Pia"], "sent", 1),
+        (roster.tracked_agent_id, "sent", 1),
+    ]
+    assert newt not in {target for target, _status, _attempts in rows}
+    reasons = await world.db.fetchall(
+        "SELECT target_id, detail FROM okr_collection_deliveries WHERE status = 'ineligible' ORDER BY position"
+    )
+    assert [str_from_row(row["detail"]) for row in reasons] == ["no_destination", "not_tracked"]
+
+
+async def test_a_shared_name_is_never_credited_to_another_target(collection_world: CollectionWorld, monkeypatch):
+    # Given two members named Kai on different providers, two users sharing a display name, two agents sharing a
+    # name, and one member, one user and one agent whose names identify them
+    world = collection_world
+    slack, feishu = await add_provider(world, "slack"), await add_provider(world, "feishu")
+    shared = [
+        await add_member(world, "Kai", provider_id=slack, external_id="UKAI"),
+        await add_member(world, "Kai", provider_id=feishu, open_id="OKAI"),
+        await add_member(world, "Dana One", user_id=await add_user(world, "Dana Dup")),
+        await add_member(world, "Dana Two", user_id=await add_user(world, "Dana Dup")),
+        await add_tracked_agent(world, "Twin"),
+        await add_tracked_agent(world, "Twin"),
+    ]
+    named = [
+        await add_member(world, "Una", user_id=await add_user(world, "Una Unique")),
+        await add_tracked_agent(world, "Solo"),
+    ]
+    firing = await claim_firing(world, DAY)
+    provider = ScriptedProvider()
+    provider.install(monkeypatch)
+    # When the collection runs
+    await run_okr_firing(firing.trigger, guard=lambda: None)
+    # Then only the targets whose name identifies them were messaged, and each ambiguous one is recorded as such
+    assert sorted(provider.recipients) == ["Solo", "Una Unique"]
+    rows = {target: (status, attempts) for target, status, attempts in await deliveries(world, firing.execution_id)}
+    assert {target: rows[target] for target in shared} == dict.fromkeys(shared, ("ineligible", 0))
+    assert {target: rows[target] for target in named} == dict.fromkeys(named, ("sent", 1))
+    details = await world.db.fetchall("SELECT detail FROM okr_collection_deliveries WHERE status = 'ineligible'")
+    assert {str_from_row(row["detail"]) for row in details} == {"ambiguous_name"}
+
+
+async def test_a_refusal_is_recorded_and_retried_until_its_attempts_are_spent(
+    collection_world: CollectionWorld, monkeypatch
+):
+    # Given one external recipient whose provider refuses with a normal result, and a budget of two attempts
+    world = collection_world
+    eve = await add_member(world, "Eve", provider_id=await add_provider(world, "slack"), external_id="UEVE")
+    monkeypatch.setattr("app.services.okr_collection_run.MAX_SEND_ATTEMPTS", 2)
+    provider = ScriptedProvider()
+    provider.answer("Eve", "❌ Slack send failed: rate limited")
+    provider.install(monkeypatch)
+    firing = await claim_firing(world, DAY)
+    # When the first attempt runs
+    with pytest.raises(okr.CollectionIncompleteError, match="1 pending"):
+        await run_okr_firing(firing.trigger, guard=lambda: None)
+    # Then the refusal is recorded against her and she stays queued for another attempt
+    assert await deliveries(world, firing.execution_id) == [(eve, "pending", 1)]
+    # And when the next owner's attempt is refused too, her attempts are spent and the failure is unresolved
+    second = await take_over(world, firing)
+    with pytest.raises(okr.CollectionUnresolvedError, match="1 failed"):
+        await run_okr_firing(second.trigger, guard=lambda: None)
+    assert await deliveries(world, firing.execution_id) == [(eve, "failed", 2)]
+    stored = await world.db.fetchval("SELECT detail FROM okr_collection_deliveries")
+    assert stored == "❌ Slack send failed: rate limited"
+    assert provider.recipients == ["Eve", "Eve"]
 
 
 async def test_a_relationship_removed_after_preparation_refuses_that_recipient(

@@ -1441,6 +1441,63 @@ CREATE TABLE IF NOT EXISTS okr_progress_logs (
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_progress_logs_kr_id ON okr_progress_logs (kr_id)$ddl$);
 
+-- A manual "Nudge missing OKRs" request and the work it queued. The run keeps who asked, for which OKR agent and
+-- period. Each target is one person or digital employee to reach, with the effects already confirmed so a restarted
+-- worker finishes only what is missing. A target repeats its run's tenant, agent, initiator and period so one partial
+-- unique index keeps overlapping requests from queueing a subject twice. Everything cascades from its owners.
+CREATE TABLE IF NOT EXISTS okr_outreach_runs (
+    id UUID PRIMARY KEY,
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    initiated_by UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    period_start DATE NOT NULL,
+    period_end DATE NOT NULL CHECK (period_end >= period_start),
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now()
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_outreach_runs_tenant_id ON okr_outreach_runs (tenant_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_outreach_runs_agent_id ON okr_outreach_runs (agent_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_outreach_runs_initiator ON okr_outreach_runs (initiated_by)$ddl$);
+
+CREATE TABLE IF NOT EXISTS okr_outreach_targets (
+    id UUID PRIMARY KEY,
+    run_id UUID NOT NULL REFERENCES okr_outreach_runs(id) ON DELETE CASCADE,
+    tenant_id UUID NOT NULL,
+    agent_id UUID NOT NULL,
+    initiated_by UUID NOT NULL,
+    period_start DATE NOT NULL,
+    period_end DATE NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('member', 'agent')),
+    member_id UUID REFERENCES org_members(id) ON DELETE CASCADE,
+    subject_agent_id UUID REFERENCES agents(id) ON DELETE CASCADE,
+    subject_id UUID GENERATED ALWAYS AS (COALESCE(member_id, subject_agent_id)) STORED,
+    state TEXT NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'running', 'done', 'skipped', 'failed', 'unresolved')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    available_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+    claim_token UUID,
+    lease_expires_at TIMESTAMP WITH TIME ZONE,
+    effects JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(effects) = 'object'),
+    detail TEXT NOT NULL DEFAULT '' CHECK (char_length(detail) <= 500),
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+    finished_at TIMESTAMP WITH TIME ZONE,
+    CHECK ((kind = 'member' AND member_id IS NOT NULL AND subject_agent_id IS NULL)
+        OR (kind = 'agent' AND subject_agent_id IS NOT NULL AND member_id IS NULL)),
+    CHECK ((claim_token IS NULL) = (lease_expires_at IS NULL)),
+    CHECK ((state = 'running') = (claim_token IS NOT NULL)),
+    CHECK ((state IN ('pending', 'running')) = (finished_at IS NULL))
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_outreach_targets_run_id ON okr_outreach_targets (run_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_outreach_targets_member ON okr_outreach_targets (member_id)
+    WHERE member_id IS NOT NULL$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_outreach_targets_subject_agent ON okr_outreach_targets (subject_agent_id)
+    WHERE subject_agent_id IS NOT NULL$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_outreach_targets_subject
+    ON okr_outreach_targets (agent_id, period_start, kind, subject_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_outreach_targets_due
+    ON okr_outreach_targets ((COALESCE(lease_expires_at, available_at))) WHERE state IN ('pending', 'running')$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_okr_outreach_targets_active_subject
+    ON okr_outreach_targets (agent_id, period_start, kind, subject_id) WHERE state IN ('pending', 'running')$ddl$);
 CREATE TABLE IF NOT EXISTS agent_activity_logs (
 	id UUID NOT NULL, 
 	agent_id UUID NOT NULL, 
@@ -2026,6 +2083,34 @@ $$ LANGUAGE plpgsql;
 SELECT pg_temp.baseline_ensure_trigger('channel_event_receipts', 'channel_event_receipt_immutable',
     $ddl$BEFORE UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION protect_channel_event_receipt()$ddl$);
 
+-- A candidate without a version may already have been created. Never age it
+-- out or move to a suffix just because its owner stopped responding.
+CREATE TABLE IF NOT EXISTS chat_uploads (
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    upload_id UUID NOT NULL,
+    filename TEXT NOT NULL,
+    sha256 TEXT NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+    candidate TEXT,
+    publication_id TEXT,
+    version_token TEXT,
+    claim_token UUID UNIQUE,
+    lease_until TIMESTAMPTZ,
+    extracted BYTEA,
+    completed_at TIMESTAMPTZ,
+    PRIMARY KEY (user_id, agent_id, upload_id),
+    CHECK ((claim_token IS NULL) = (lease_until IS NULL)),
+    CHECK (version_token IS NULL OR candidate IS NOT NULL),
+    CHECK (completed_at IS NULL OR (version_token IS NOT NULL AND claim_token IS NULL)),
+    CHECK (extracted IS NULL OR completed_at IS NOT NULL)
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_uploads_agent
+    ON chat_uploads (agent_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_chat_uploads_writing
+    ON chat_uploads (agent_id, candidate) WHERE candidate IS NOT NULL AND version_token IS NULL$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_uploads_cleanup
+    ON chat_uploads (completed_at) WHERE extracted IS NOT NULL$ddl$);
+
 CREATE TABLE IF NOT EXISTS chat_messages (
 	id UUID NOT NULL, 
 	agent_id UUID NOT NULL, 
@@ -2306,6 +2391,14 @@ CREATE TABLE IF NOT EXISTS gateway_messages (
 	FOREIGN KEY(agent_id) REFERENCES agents (id), 
 	FOREIGN KEY(sender_agent_id) REFERENCES agents (id), 
 	FOREIGN KEY(sender_user_id) REFERENCES users (id)
+);
+
+-- A manual OKR ask owns its reply instead of turning it into a new, autonomous A2A request.
+-- Keep that routing decision until the message goes away, even if its initiator is deleted.
+CREATE TABLE IF NOT EXISTS okr_outreach_asks (
+    message_id UUID PRIMARY KEY REFERENCES gateway_messages(id) ON DELETE CASCADE,
+    target_id UUID UNIQUE REFERENCES okr_outreach_targets(id) ON DELETE SET NULL,
+    conversation_id VARCHAR(100) NOT NULL
 );
 
 -- Explicit legacy upgrade: gateway rows created before reply bindings lack the binding column that every gateway
@@ -2708,7 +2801,10 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_broadcas
 
 -- Off-request OCR of scanned PDFs: the worker role claims one job under a lease, OCRs the stored original and writes
 -- the markdown sidecar beside it. storage_key and sidecar_keys are storage keys, never bytes; the enqueuer orders the
--- candidate sidecar keys. An agent job carries agent_id only and an enterprise job tenant_id only.
+-- candidate sidecar keys. An agent job carries agent_id only and an enterprise job tenant_id only. A job that settled
+-- done records what it published: 'published' with the candidate key it wrote or verified byte for byte and the SHA-256
+-- and size of those bytes (never the text), or 'occupied' when every candidate name held somebody else's file. A done
+-- job with no publication predates this record: nothing proves where its text went, and a reader queues it again.
 CREATE TABLE IF NOT EXISTS document_ocr_jobs (
     id UUID PRIMARY KEY,
     scope TEXT NOT NULL CHECK (scope IN ('agent', 'enterprise')),
@@ -2729,12 +2825,47 @@ CREATE TABLE IF NOT EXISTS document_ocr_jobs (
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
     settled_at TIMESTAMP WITH TIME ZONE,
+    publication TEXT CHECK (publication IN ('published', 'occupied')),
+    output_key TEXT,
+    output_sha256 TEXT CHECK (output_sha256 ~ '^[0-9a-f]{64}$'),
+    output_size_bytes BIGINT CHECK (output_size_bytes > 0),
     CHECK ((scope = 'agent') = (agent_id IS NOT NULL)),
     CHECK ((scope = 'enterprise') = (tenant_id IS NOT NULL)),
     CHECK ((claim_token IS NULL) = (lease_expires_at IS NULL)),
     CHECK ((state = 'running') = (claim_token IS NOT NULL)),
-    CHECK ((state IN ('pending', 'running')) = (settled_at IS NULL))
+    CHECK ((state IN ('pending', 'running')) = (settled_at IS NULL)),
+    CONSTRAINT ck_document_ocr_jobs_publication CHECK (
+        (publication IS NULL OR state = 'done')
+        AND ((publication IS NOT DISTINCT FROM 'published') = (output_key IS NOT NULL))
+        AND ((output_key IS NULL) = (output_sha256 IS NULL))
+        AND ((output_key IS NULL) = (output_size_bytes IS NULL))
+        AND (output_key IS NULL OR output_key = ANY (sidecar_keys))
+    )
 );
+
+-- Explicit legacy upgrade: jobs created before publications lack their four columns. One statement adds them with the
+-- checks (matching the inline fresh definition, which also places them last) so every row is kept as it is, a done job
+-- stays unpublished and so unverified, and reruns skip.
+DO $$ BEGIN
+	IF NOT EXISTS (
+		SELECT 1 FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'document_ocr_jobs' AND column_name = 'publication'
+	) THEN
+		ALTER TABLE document_ocr_jobs
+			ADD COLUMN publication TEXT CHECK (publication IN ('published', 'occupied')),
+			ADD COLUMN output_key TEXT,
+			ADD COLUMN output_sha256 TEXT CHECK (output_sha256 ~ '^[0-9a-f]{64}$'),
+			ADD COLUMN output_size_bytes BIGINT CHECK (output_size_bytes > 0),
+			ADD CONSTRAINT ck_document_ocr_jobs_publication CHECK (
+				(publication IS NULL OR state = 'done')
+				AND ((publication IS NOT DISTINCT FROM 'published') = (output_key IS NOT NULL))
+				AND ((output_key IS NULL) = (output_sha256 IS NULL))
+				AND ((output_key IS NULL) = (output_size_bytes IS NULL))
+				AND (output_key IS NULL OR output_key = ANY (sidecar_keys))
+			);
+	END IF;
+END $$;
+
 -- One active job per original: an enqueue of the same bytes under the same key is a no-op while it is pending or running.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_document_ocr_jobs_active
     ON document_ocr_jobs (storage_key, content_sha256) WHERE state IN ('pending', 'running')$ddl$);
@@ -2745,8 +2876,6 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document
     ON document_ocr_jobs (available_at, id) WHERE state = 'pending'$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_lease
     ON document_ocr_jobs (lease_expires_at, id) WHERE state = 'running'$ddl$);
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_latest
-    ON document_ocr_jobs (storage_key, created_at DESC, id DESC)$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_settled
     ON document_ocr_jobs (settled_at, id) WHERE settled_at IS NOT NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_agent ON document_ocr_jobs (agent_id)$ddl$);
@@ -3153,6 +3282,35 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_executions_trigger_id ON trigger_executions (trigger_id)$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_executions_finished_at ON trigger_executions (finished_at) WHERE status IN ('completed', 'failed')$ddl$);
+
+-- A plan with zero recipients is still a snapshot, not permission to plan a different audience after a crash.
+-- A scheduled OKR collection execution has its recipients planned once, even when there are none; a retry never plans
+-- again. Each recipient is one delivery, named by kind and id, never by display name; both leave with the execution.
+CREATE TABLE IF NOT EXISTS okr_collection_plans (
+	execution_id UUID PRIMARY KEY REFERENCES trigger_executions (id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS okr_collection_deliveries (
+	id UUID NOT NULL,
+	execution_id UUID NOT NULL,
+	target_kind VARCHAR(16) NOT NULL,
+	target_id UUID NOT NULL,
+	position INTEGER NOT NULL,
+	status VARCHAR(16) NOT NULL DEFAULT 'pending',
+	attempts INTEGER NOT NULL DEFAULT 0,
+	claim_token VARCHAR(128),
+	detail TEXT,
+	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+	updated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+	PRIMARY KEY (id),
+	CONSTRAINT uq_okr_collection_delivery_target UNIQUE (execution_id, target_kind, target_id),
+	CONSTRAINT ck_okr_collection_delivery_kind CHECK (target_kind IN ('member', 'agent')),
+	CONSTRAINT ck_okr_collection_delivery_status CHECK (
+		status IN ('pending', 'sending', 'sent', 'ineligible', 'failed', 'uncertain')
+	),
+	CONSTRAINT ck_okr_collection_delivery_attempts CHECK (attempts >= 0),
+	FOREIGN KEY(execution_id) REFERENCES okr_collection_plans (execution_id) ON DELETE CASCADE
+);
 
 CREATE TABLE IF NOT EXISTS tavily_api_keys (
 	id UUID NOT NULL,

@@ -3,6 +3,7 @@
 import hashlib
 import os
 import stat
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from io import FileIO
 from pathlib import Path
@@ -68,6 +69,8 @@ class UploadSource:
     stream: FileIO
     size: int
     md5: str
+    publication_id: str | None = None
+    record_local_create: Callable[[str], Awaitable[None]] | None = None
 
     def body(self) -> SizedBody:
         _ = self.stream.seek(0)

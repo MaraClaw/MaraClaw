@@ -10,9 +10,11 @@ from zoneinfo import ZoneInfo
 import pytest
 from tests.okr_collection_postgres_fixtures import (
     CollectionWorld,
+    ScriptedProvider,
     add_member,
     add_provider,
     add_user,
+    claim_firing,
     collection_world,
     schema_db,
     seed_mixed_roster,
@@ -28,6 +30,7 @@ from app.records.trigger import AgentTriggerRecord
 from app.records.user import UserRecord
 from app.services import okr_daily_collection as collection
 from app.services.agent_tool_exec import channel_providers
+from app.services.trigger_runtime.okr import run_okr_firing
 
 __all__ = ["collection_world", "schema_db", "statements"]
 
@@ -240,3 +243,44 @@ async def test_a_duplicate_display_name_reaches_nobody_while_a_unique_one_reache
     )
     assert [row["user_id"] for row in stored] == [unique]
     assert (result["human_targets"], result["sent_humans"]) == (3, 1)
+
+
+async def test_manual_collection_counts_what_was_acknowledged_and_records_no_delivery_progress(
+    collection_world: CollectionWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a mixed roster whose provider refuses the Feishu member
+    world = collection_world
+    _ = await seed_mixed_roster(world)
+    provider = ScriptedProvider()
+    provider.answer("Olu", "❌ Feishu send failed: refused")
+    provider.install(monkeypatch)
+    # When an admin triggers the collection for a given day
+    result = await collection.trigger_daily_collection_for_tenant(world.tenant_id, date(2026, 12, 14))
+    # Then the counts are those of the acknowledged sends, the day is the given one and nothing was kept for a retry
+    assert (result["human_targets"], result["sent_humans"], result["agent_targets"], result["sent_agents"]) == (
+        4,
+        2,
+        1,
+        1,
+    )
+    assert result["report_date"] == "2026-12-14"
+    assert await world.db.fetchval("SELECT count(*) FROM okr_collection_deliveries") == 0
+
+
+async def test_a_scheduled_collection_uses_its_stored_day_and_never_asks_for_a_timezone(
+    collection_world: CollectionWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a claimed firing of 14 December and an OKR agent whose timezone is already on the next day
+    world = collection_world
+    _ = await seed_mixed_roster(world)
+    firing = await claim_firing(world, date(2026, 12, 14))
+    zone = AsyncMock(return_value="Pacific/Kiritimati")
+    monkeypatch.setattr(collection, "get_agent_timezone", zone)
+    provider = ScriptedProvider()
+    provider.install(monkeypatch)
+    # When the firing runs
+    await run_okr_firing(firing.trigger, guard=lambda: None)
+    # Then every message names the stored day and no timezone was read
+    zone.assert_not_awaited()
+    assert provider.calls
+    assert all("2026-12-14" in message for _recipient, message in provider.calls)

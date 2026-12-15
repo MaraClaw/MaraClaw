@@ -5,6 +5,7 @@ from __future__ import annotations
 import json as _json
 import uuid
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from typing import TypedDict
@@ -35,7 +36,7 @@ from app.services.trigger_runtime import (
     mark_trigger_executions_retry,
     trigger_execution_leases,
 )
-from app.services.trigger_runtime.okr import is_okr_firing, run_okr_firing
+from app.services.trigger_runtime.okr import CollectionUnresolvedError, is_okr_firing, run_okr_firing
 
 
 class TriggerDeliveryTarget(TypedDict):
@@ -119,7 +120,8 @@ async def invoke_agent_for_triggers(agent_id: uuid.UUID, triggers: list[AgentTri
     """Run one invocation within its run budget; a spent budget fails the still-owned rows while they renew.
 
     The deterministic OKR firings run first and never reach the model. One that fails is queued again on the
-    execution retry schedule; the rest of the invocation settles as before.
+    execution retry schedule, unless a collection settled its recipients with failures that cannot be retried, which
+    fails it; the rest of the invocation settles as before.
     """
     leases = trigger_execution_leases(triggers)
     okr_firings = [trigger for trigger in triggers if is_okr_firing(trigger)]
@@ -128,7 +130,7 @@ async def invoke_agent_for_triggers(agent_id: uuid.UUID, triggers: list[AgentTri
         async with hold_trigger_execution_leases(leases) as hold:
             try:
                 async with hold.within_budget(get_settings().TRIGGER_RUN_BUDGET_SECONDS):
-                    okr_succeeded, okr_failed = await _run_okr_firings(okr_firings, hold)
+                    okr_outcomes = await _run_okr_firings(okr_firings, hold)
                     error_text = (
                         await _run_trigger_invocation(agent_id, model_triggers, hold) if model_triggers else None
                     )
@@ -140,21 +142,31 @@ async def invoke_agent_for_triggers(agent_id: uuid.UUID, triggers: list[AgentTri
         logger.warning(f"Agent {agent_id} stopped after execution lease loss: {exc.reason}")
         _ = await mark_trigger_executions_failed(leases, LEASE_LOST_ERROR)
         return
-    for firing, okr_error in okr_failed:
+    for firing, okr_error in okr_outcomes.retry:
         _ = await mark_trigger_executions_retry(trigger_execution_leases([firing]), okr_error)
+    for firing, okr_error in okr_outcomes.unresolved:
+        _ = await mark_trigger_executions_failed(trigger_execution_leases([firing]), okr_error)
     if error_text is None:
-        _ = await mark_trigger_executions_completed(trigger_execution_leases([*okr_succeeded, *model_triggers]))
+        _ = await mark_trigger_executions_completed(
+            trigger_execution_leases([*okr_outcomes.succeeded, *model_triggers])
+        )
     else:
-        _ = await mark_trigger_executions_completed(trigger_execution_leases(okr_succeeded))
+        _ = await mark_trigger_executions_completed(trigger_execution_leases(okr_outcomes.succeeded))
         _ = await mark_trigger_executions_failed(trigger_execution_leases(model_triggers), error_text)
 
 
-async def _run_okr_firings(
-    firings: list[AgentTriggerRecord], hold: ExecutionLeaseHold
-) -> tuple[list[AgentTriggerRecord], list[tuple[AgentTriggerRecord, str]]]:
-    """Run each OKR firing under the lease; returns the ones that succeeded and the failed ones with their error."""
-    succeeded: list[AgentTriggerRecord] = []
-    failed: list[tuple[AgentTriggerRecord, str]] = []
+@dataclass(frozen=True, slots=True)
+class _OkrOutcomes:
+    """How the OKR firings of one invocation settle: complete, queue again with the error, or fail with it."""
+
+    succeeded: list[AgentTriggerRecord]
+    retry: list[tuple[AgentTriggerRecord, str]]
+    unresolved: list[tuple[AgentTriggerRecord, str]]
+
+
+async def _run_okr_firings(firings: list[AgentTriggerRecord], hold: ExecutionLeaseHold) -> _OkrOutcomes:
+    """Run each OKR firing under the lease and sort it by how its own outcome settles it."""
+    outcomes = _OkrOutcomes([], [], [])
     for firing in firings:
         try:
             await hold.confirm()
@@ -162,12 +174,15 @@ async def _run_okr_firings(
             await run_okr_firing(firing, guard=hold.ensure_held)
         except ExecutionLeaseLostError:
             raise
+        except CollectionUnresolvedError as exc:
+            logger.error(f"OKR firing {firing.name} left recipients unresolved: {exc}")
+            outcomes.unresolved.append((firing, str(exc)[:2000]))
         except Exception as exc:
             logger.error(f"OKR firing {firing.name} failed: {exc}")
-            failed.append((firing, str(exc)[:2000]))
+            outcomes.retry.append((firing, str(exc)[:2000]))
         else:
-            succeeded.append(firing)
-    return succeeded, failed
+            outcomes.succeeded.append(firing)
+    return outcomes
 
 
 async def _run_trigger_invocation(

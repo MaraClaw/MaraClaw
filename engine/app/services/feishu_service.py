@@ -27,6 +27,7 @@ from app.core.json_types import (
     object_list_from_row,
 )
 from app.core.outbound_transport import public_http_client
+from app.services.agent_tool_exec.delivery_target import delivery_target, ensure_lease_held
 from app.services.channels.media_limits import read_capped
 from app.services.document_parser import IMAGE_UPLOAD_MAX_BYTES, MAX_INPUT_BYTES
 from app.services.im_token_cache import ImTokenKey, ImTokenRefusedError, MintedToken, get_or_mint_im_token
@@ -287,10 +288,15 @@ class FeishuService:
             content: JSON string of message content
             receive_id_type: "open_id" or "chat_id"
         """
-        # Get app access token for this specific agent's bot
+        fenced = delivery_target.get() is not None
         try:
             app_token = await get_feishu_app_token(app_id, app_secret)
-        except ImTokenRefusedError as refused:
+        except (ImTokenRefusedError, httpx.TransportError) as refused:
+            if fenced:
+                # No message has left yet, so even a timeout here is safe to retry.
+                raise FeishuAPIError(stage="app_access_token", msg="Could not obtain a token") from refused
+            if not isinstance(refused, ImTokenRefusedError):
+                raise
             if strict:
                 _ = refused.response.raise_for_status()
                 _ = self._parse_api_response(refused.response, stage="app_access_token")
@@ -298,6 +304,7 @@ class FeishuService:
             app_token = ""
         async with httpx.AsyncClient() as client:
             typed_client: httpx.AsyncClient = client
+            await ensure_lease_held()
             resp: httpx.Response = await typed_client.post(
                 f"{FEISHU_SEND_MSG_URL}?receive_id_type={receive_id_type}",
                 json={
@@ -307,9 +314,14 @@ class FeishuService:
                 },
                 headers={"Authorization": f"Bearer {app_token}"},
             )
-            if strict:
+            if fenced and resp.is_client_error and resp.status_code != 408:
+                raise FeishuAPIError(stage=stage, http_status=resp.status_code, msg="Feishu refused the request")
+            if strict or fenced:
                 _ = resp.raise_for_status()
-            return self._parse_api_response(resp, stage=stage)
+            result = self._parse_api_response(resp, stage=stage)
+            if fenced and _json_int(result.get("code")) is None:
+                raise RuntimeError("Feishu did not acknowledge the message")
+            return result
 
     async def patch_message(
         self,

@@ -28,7 +28,7 @@ from app.services.storage_runtime.base import (
 from app.services.storage_runtime.bounded import read_bounded
 from app.services.storage_runtime.object_failures import refused_object
 from app.services.storage_runtime.owned_copy import materialize_copy
-from app.services.storage_runtime.s3_connection import response_version_id
+from app.services.storage_runtime.s3_connection import response_publication_id, response_version_id
 from app.services.storage_runtime.s3_types import client_error_response
 
 
@@ -112,6 +112,7 @@ def _response_version(response: Mapping[str, object], key: str, size: int) -> St
         modified_at=str(response.get("LastModified") or ""),
         etag=etag,
         version_id=response_version_id(response),
+        publication_id=response_publication_id(response),
         content_hash=etag,
     )
 

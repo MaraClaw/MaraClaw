@@ -1,7 +1,7 @@
 from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
-from typing import ClassVar, override
+from typing import ClassVar, Final, override
 
 from botocore.exceptions import ClientError, ParamValidationError
 
@@ -17,7 +17,8 @@ from app.services.storage_runtime.s3_types import client_error_response
 from app.services.storage_runtime.upload_source import UploadSource, open_upload_source
 from app.services.storage_runtime.utils import normalize_storage_key
 
-_ATTEMPTS = 3
+CONFLICT_ATTEMPTS: Final = 3
+"""How many times a conditional write that met a 409 ``ConditionalRequestConflict`` is sent before it gives up."""
 
 
 def _created(key: str, size: int, response: Mapping[str, object]) -> ConditionalWriteResult:
@@ -46,7 +47,7 @@ class S3CreateBackend(S3Connection):
         if self._is_gcs():
             raise AtomicCreateUnsupportedError("GCS S3-compatible endpoint", key)
         client = self._client_or_raise()
-        for attempt in range(_ATTEMPTS):
+        for attempt in range(CONFLICT_ATTEMPTS):
             try:
                 response = await self.lane.run(
                     partial(
@@ -66,7 +67,7 @@ class S3CreateBackend(S3Connection):
                     continue
                 return result
             return _created(key, len(data), response)
-        raise StorageConditionalRaceError(key, _ATTEMPTS)
+        raise StorageConditionalRaceError(key, CONFLICT_ATTEMPTS)
 
     @override
     async def create_file_if_absent(
@@ -123,6 +124,8 @@ class S3CreateBackend(S3Connection):
             }
             if absent:
                 arguments["IfNoneMatch"] = "*"
+                if source.publication_id is not None:
+                    arguments["Metadata"] = {"maraclaw-publication": source.publication_id}
             return client.put_object(**arguments)
 
         return send
@@ -138,8 +141,8 @@ class S3CreateBackend(S3Connection):
             case (409, _) | (_, "ConditionalRequestConflict"):
                 if not self.replays_conflict:
                     raise exc
-                if attempt == _ATTEMPTS - 1:
-                    raise StorageConditionalRaceError(key, _ATTEMPTS) from exc
+                if attempt == CONFLICT_ATTEMPTS - 1:
+                    raise StorageConditionalRaceError(key, CONFLICT_ATTEMPTS) from exc
                 return None
             case (_, "NotImplemented" | "UnsupportedOperation" | "InvalidRequest" | "InvalidArgument"):
                 raise AtomicCreateUnsupportedError("S3 endpoint", key) from exc
@@ -150,7 +153,7 @@ class S3CreateBackend(S3Connection):
         self, send: Callable[[UploadSource], Mapping[str, object]], key: str, source: UploadSource
     ) -> ConditionalWriteResult:
         """Send ``source`` from the lane worker, rewinding for each 409 retry; the caller keeps ownership and closes it."""
-        for attempt in range(_ATTEMPTS):
+        for attempt in range(CONFLICT_ATTEMPTS):
             try:
                 response = send(source)
             except ParamValidationError as exc:
@@ -161,7 +164,7 @@ class S3CreateBackend(S3Connection):
                     continue
                 return result
             return _created(key, source.size, response)
-        raise StorageConditionalRaceError(key, _ATTEMPTS)
+        raise StorageConditionalRaceError(key, CONFLICT_ATTEMPTS)
 
     def _put_file(
         self, send: Callable[[UploadSource], Mapping[str, object]], key: str, path: Path

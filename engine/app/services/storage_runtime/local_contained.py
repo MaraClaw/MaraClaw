@@ -143,13 +143,39 @@ def local_version_stamp(info: os.stat_result) -> str:
     return f"{info.st_mtime_ns}:{info.st_size}"
 
 
+def entry_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    """Inode and change times for a single read; restoring mtime does not restore ctime."""
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def entry_unchanged(directory: int, name: str, before: os.stat_result, after: os.stat_result) -> bool:
+    """The descriptor stayed stable and the directory entry still names that exact file."""
+    if entry_identity(before) != entry_identity(after):
+        return False
+    try:
+        current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return entry_identity(after) == entry_identity(current)
+
+
 def local_version_token(info: os.stat_result, file_hash: str | None) -> str:
     return f"{local_version_stamp(info)}:{file_hash or ''}"
+
+
+def local_publication_id(info: os.stat_result) -> str:
+    """Identity of the staged inode, unchanged by publishing and unlinking its temporary name."""
+    return f"local:{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}"
 
 
 def token_stamp(token: str) -> str:
     """The stamp inside a version token, so a listing's token (no hash) and ``read_version``'s (hashed) compare equal."""
     return token.rpartition(":")[0]
+
+
+def token_digest(token: str) -> str:
+    """The content hash inside a version token; a listing's token has none, so this is empty for it."""
+    return token.rpartition(":")[2]
 
 
 def _read_regular(fd: int, info: os.stat_result, relative: str, max_bytes: int | None) -> bytes:
@@ -185,6 +211,7 @@ def read_version(root: Path, relative: str, max_bytes: int | None) -> StorageVer
         modified_at=str(info.st_mtime),
         etag=digest,
         version_id=local_version_token(info, digest),
+        publication_id=local_publication_id(info),
         content_hash=digest,
     )
 

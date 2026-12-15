@@ -2,8 +2,9 @@
 
 import base64
 import uuid
+from contextlib import AsyncExitStack, nullcontext
 from pathlib import Path
-from typing import ClassVar
+from typing import Annotated, ClassVar
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, ConfigDict
@@ -12,9 +13,11 @@ from app.api.multipart_body import MULTIPART_OVERHEAD_BYTES, MultipartBodyRoute
 from app.core.domain.documents import DocumentScope, DocumentType
 from app.core.permissions import check_agent_access
 from app.core.security import get_current_user
-from app.db.session import optional_connection_ctx
+from app.dao import chat_upload_dao
+from app.db.session import connection_ctx, optional_connection_ctx
 from app.records.user import UserRecord
 from app.schemas.content_response_files import ChatUploadResponse
+from app.services import chat_upload
 from app.services.document_parser import (
     IMAGE_EXTENSIONS,
     IMAGE_UPLOAD_MAX_BYTES,
@@ -31,9 +34,7 @@ from app.services.document_parser import (
 )
 from app.services.document_parser.errors import DocumentParseError, DocumentTooLargeError, ScannedDocumentError
 from app.services.document_sidecar import queue_ocr_for_scanned, sidecar_destination, sidecar_rel_options
-from app.services.openclaw_update_exclusion import guest_write_section
-from app.services.storage import get_storage_backend, guess_content_type, normalize_storage_key
-from app.services.storage_runtime.base import WriteCondition
+from app.services.storage import get_storage_backend, normalize_storage_key
 
 router = APIRouter(prefix="/chat", tags=["chat"], route_class=MultipartBodyRoute)
 
@@ -70,7 +71,7 @@ async def get_upload_policy() -> UploadPolicy:
 
 def validate_upload_filename(filename: str) -> str:
     """Accept a single filename, never a client-provided storage path."""
-    if filename in {"", ".", ".."} or "/" in filename or "\\" in filename:
+    if filename.rstrip() in {"", ".", ".."} or "/" in filename or "\\" in filename or "\0" in filename:
         raise ValueError("filename must not contain path components")
     return filename
 
@@ -79,11 +80,8 @@ async def extract_text_async(
     source: OwnedDocumentInput,
     filename: str,
     extension: str,
-    *,
-    agent_id: uuid.UUID | None = None,
-    workspace_path: str = "",
-) -> str:
-    """Extract text from an upload; ``workspace_path`` is where the original was stored for ``agent_id``.
+) -> str | None:
+    """Extract text, deferring a scanned PDF's OCR enqueue to receipt settlement.
 
     An office document goes to the parser, which takes ``source`` over and deletes it.
     """
@@ -94,7 +92,7 @@ async def extract_text_async(
     try:
         extracted = await convert_document_input_async(source, filename)
     except ScannedDocumentError:
-        return await _scanned_pdf_message(source, filename, agent_id, workspace_path)
+        return None
     except DocumentParseError as exc:
         return _upload_extract_failure(filename, exc)
     return extracted or _upload_extract_failure(filename, None)
@@ -152,6 +150,7 @@ async def upload_file(
     file: UploadFile = File(...),
     agent_id: str = Form(""),
     current_user: UserRecord = Depends(get_current_user),
+    upload_id: Annotated[str | None, Form()] = None,
 ) -> ChatUploadResponse:
     """Upload a file for chat context. Saves to agent workspace/uploads/ and returns extracted text."""
     if file.filename in (None, ""):
@@ -162,6 +161,10 @@ async def upload_file(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    if upload_id is not None and agent_id:
+        # Use the same final segment as normalize_storage_key before choosing
+        # size limits, extraction format, a durable identity, or a suffix.
+        filename = filename.rstrip()
     suffix = Path(filename.lstrip(".")).suffix
     ext = suffix.lower()
     is_image = ext in IMAGE_EXTENSIONS
@@ -171,10 +174,11 @@ async def upload_file(
     except DocumentTooLargeError as exc:
         raise HTTPException(status_code=400, detail=format_parse_failure(exc)) from exc
 
-    with source:
-        # Determine save directory
+    async with AsyncExitStack() as stack:
+        _ = stack.enter_context(source)
         workspace_path = ""
         agent_uuid: uuid.UUID | None = None
+        stored: chat_upload.StoredAttachment | None = None
         if agent_id:
             try:
                 agent_uuid = uuid.UUID(agent_id)
@@ -182,30 +186,17 @@ async def upload_file(
                 raise HTTPException(status_code=400, detail="Invalid agent_id") from exc
             async with optional_connection_ctx():
                 _ = await check_agent_access(current_user, agent_uuid)
-            async with guest_write_section(agent_uuid):
-                storage = get_storage_backend()
-                stem = filename.removesuffix(suffix)
-                with await source.upload_source() as upload:
-                    for counter in range(100):
-                        candidate = filename if counter == 0 else f"{stem}_{counter}{suffix}"
-                        candidate_path = f"workspace/uploads/{candidate}"
-                        key = normalize_storage_key(f"{agent_id}/{candidate_path}")
-                        result = await storage.write_source_if_match(
-                            key,
-                            upload,
-                            condition=WriteCondition(require_absent=True),
-                            content_type=guess_content_type(candidate),
-                        )
-                        if result.ok:
-                            filename = candidate
-                            workspace_path = candidate_path
-                            break
-                        if not result.conflict:
-                            raise HTTPException(status_code=503, detail="Storage did not accept the upload")
-                    else:
-                        raise HTTPException(
-                            status_code=409, detail="Too many attachments share this filename; rename the file"
-                        )
+            identity = None
+            if upload_id is not None:
+                try:
+                    identity = chat_upload_dao.UploadIdentity(current_user.id, agent_uuid, uuid.UUID(upload_id))
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail="Invalid upload_id") from exc
+            stored = await stack.enter_async_context(
+                chat_upload.store(get_storage_backend(), chat_upload.Attachment(agent_uuid, filename, source), identity)
+            )
+            filename = stored.filename
+            workspace_path = stored.path
             saved_filename = filename
         else:
             # No agent workspace exists to retain this upload. Keep it request-scoped.
@@ -218,16 +209,27 @@ async def upload_file(
             b64 = base64.b64encode(await source.read_bytes()).decode("ascii")
             image_data_url = f"data:{mime};base64,{b64}"
             extracted = f"[Image file: {filename}; visual model analysis required]"
+        elif stored is not None and stored.extracted is not None:
+            extracted = stored.extracted
         elif ext in EXTRACTABLE:
-            extracted = await extract_text_async(
-                source, filename, ext, agent_id=agent_uuid, workspace_path=workspace_path
-            )
+            extracted = await extract_text_async(source, filename, ext)
         else:
             extracted = f"[File saved. Text extraction is not supported for {ext}.]"
 
-        # Truncate if too long
-        if len(extracted) > 6000:
-            extracted = extracted[:6000] + "\n\n...[content truncated; " + str(len(extracted)) + " characters total]"
+        # The queue insert and its receipt commit together. A lost claim
+        # rolls back the insert, even when the worker could finish immediately.
+        token = stored.token if stored is not None else None
+        if stored is not None and token is not None:
+            await stored.check_current()
+        async with connection_ctx() if token is not None else nullcontext():
+            if extracted is None:
+                extracted = await _scanned_pdf_message(source, filename, agent_uuid, workspace_path)
+            if len(extracted) > 6000 and (stored is None or stored.extracted is None):
+                extracted = (
+                    extracted[:6000] + "\n\n...[content truncated; " + str(len(extracted)) + " characters total]"
+                )
+            if token is not None:
+                await chat_upload_dao.complete(token, extracted)
 
         return {
             "filename": filename,

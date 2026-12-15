@@ -6,21 +6,27 @@ import pytest
 
 from app.core.notification_kinds import NotificationKind
 from app.dao.notification_dao import notification_dao
+from app.dao.okr_outreach_dao import okr_outreach_dao
 from app.dao.openclaw_update_dao import OpenClawUpdateNoticeDAO
 from app.db import session
 from app.db.connection import DbConnection
 from app.records.notification import NotificationRecord
-from app.services.heartbeat import _notify_oneshot_error
+from app.records.okr_outreach import OutreachFailure, OutreachState
+from app.services.okr_outreach_notice import sync_failure_notice
 
 
-async def test_heartbeat_persists_system_kind_as_plain_string(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Given
+async def test_okr_outreach_notice_persists_system_kind_as_plain_string(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given an administrator with one unresolved outreach failure and no notice yet.
     stored = NotificationRecord(id=UUID(int=1), type=NotificationKind.SYSTEM, title="Failed")
     create = AsyncMock(return_value=stored)
     monkeypatch.setattr(notification_dao, "create", create)
-    # When
-    await _notify_oneshot_error(UUID(int=2), UUID(int=3), "Agent", "Failure")
-    # Then
+    monkeypatch.setattr(notification_dao, "latest_system_task_failed", AsyncMock(return_value=None))
+    monkeypatch.setattr(notification_dao, "delete_system_task_failed", AsyncMock())
+    failure = OutreachFailure("Bob", OutreachState.FAILED, "No channel available")
+    monkeypatch.setattr(okr_outreach_dao, "open_failures", AsyncMock(return_value=[failure]))
+    # When the notice is synced.
+    await sync_failure_notice(UUID(int=2), UUID(int=3), "Agent")
+    # Then it is stored as a system notification whose kind is a plain string.
     create.assert_awaited_once()
     assert create.call_args is not None
     fields = create.call_args.kwargs["obj_in"]

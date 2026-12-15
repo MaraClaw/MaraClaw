@@ -13,6 +13,7 @@ from app.dao.channel_config_dao import channel_config_dao
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
 from app.records.org import OrgMemberRecord
 from app.services.agent_tool_exec.channel_provider_common import _save_channel_message
+from app.services.agent_tool_exec.delivery_target import delivery_target, ensure_lease_held
 from app.services.channel_user_service import linked_platform_user
 
 
@@ -23,7 +24,7 @@ async def _send_slack_message(
     target_member: OrgMemberRecord,
 ) -> str:
     """Send proactive Slack DM via conversations.open + chat.postMessage."""
-    from app.api.slack import _send_slack_messages
+    from app.api.slack import SlackRejectedError, _send_slack_messages
 
     try:
         config = await channel_config_dao.get_configured_for_agent(agent_id, channel_type=ChannelType.SLACK)
@@ -37,11 +38,14 @@ async def _send_slack_message(
             return "❌ Slack bot token is missing"
 
         async with httpx.AsyncClient(timeout=10) as client:
-            open_resp = await client.post(
-                "https://slack.com/api/conversations.open",
-                headers={"Authorization": f"Bearer {bot_token}", "Content-Type": "application/json"},
-                json={"users": user_id},
-            )
+            try:
+                open_resp = await client.post(
+                    "https://slack.com/api/conversations.open",
+                    headers={"Authorization": f"Bearer {bot_token}", "Content-Type": "application/json"},
+                    json={"users": user_id},
+                )
+            except httpx.TransportError as error:
+                return f"❌ Slack conversations.open failed: {str(error) or type(error).__name__}"
             data = json_object_from_response(open_resp)
             if open_resp.status_code >= 400 or (ok := data.get("ok")) is None or not ok:
                 err = json_as_str(data.get("error")) or open_resp.text[:200]
@@ -52,7 +56,10 @@ async def _send_slack_message(
         if not channel_id:
             return f"❌ Slack DM channel unavailable for {member_name}"
 
-        await _send_slack_messages(bot_token, channel_id, message_text)
+        try:
+            await _send_slack_messages(bot_token, channel_id, message_text, strict=True, before_post=ensure_lease_held)
+        except SlackRejectedError as rejected:
+            return f"❌ Slack send failed: {rejected.error}"
         try:
             await _save_channel_message(
                 None,
@@ -97,7 +104,10 @@ async def _send_teams_channel_message(
         if platform_user is None:
             return requires_first_message
         sessions = await chat_session_dao.list_for_user(agent_id=agent_id, user_id=platform_user.id)
-        session = next((s for s in sessions if s.source_channel == "microsoft_teams"), None)
+        fenced = delivery_target.get() is not None
+        session = next(
+            (s for s in sessions if s.source_channel == "microsoft_teams" and not (fenced and s.is_group)), None
+        )
         conversation_id = str(session.external_conv_id or "").strip() if session else ""
         if session is None or not conversation_id:
             return requires_first_message
@@ -106,6 +116,7 @@ async def _send_teams_channel_message(
             config,
             conversation_id,
             {"type": "message", "text": message_text, "conversation": {"id": conversation_id}},
+            strict=fenced,
         )
         _ = await chat_message_dao.insert_message(
             agent_id=agent_id,
@@ -151,7 +162,13 @@ async def _send_google_chat_message(
         # Prefer DM sessions owned by the member, then agent-scoped google_chat sessions
         # (includes creator-owned group rooms the member previously messaged).
         dm_sessions = await chat_session_dao.list_for_user(agent_id=agent_id, user_id=platform_user.id)
-        session = next((s for s in dm_sessions if s.source_channel == "google_chat"), None)
+        fenced = delivery_target.get() is not None
+        session = next(
+            (s for s in dm_sessions if s.source_channel == "google_chat" and not (fenced and s.is_group)), None
+        )
+        if session is None and fenced:
+            # A workspace-wide space cannot prove delivery to this particular member.
+            return requires_first_message
         if session is None:
             channel_sessions = await chat_session_dao.list_for_agent_channel(
                 agent_id=agent_id,
@@ -188,6 +205,7 @@ async def _send_google_chat_message(
             space_name=space_name,
             text=message_text,
             thread_name=thread_name,
+            strict=fenced,
         )
         await _save_channel_message(
             None,
@@ -240,6 +258,7 @@ async def _send_wechat_channel_message(
             context_token=context_token,
             text=message_text,
             route_tag=route_tag,
+            strict=delivery_target.get() is not None,
         )
         await _save_channel_message(
             None,

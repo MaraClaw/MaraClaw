@@ -14,6 +14,7 @@ from app.dao.channel_config_dao import channel_config_dao
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
 from app.records.org import OrgMemberRecord
 from app.services import feishu_service as feishu_service_module
+from app.services.agent_tool_exec.delivery_target import destination_matches
 from app.services.agent_tool_exec.registry import ToolArguments
 from app.services.channel_session import find_or_create_channel_session
 from app.services.channel_user_service import linked_platform_user
@@ -61,8 +62,13 @@ async def _save_outgoing_to_feishu_session(outgoing: _OutgoingFeishuMessage) -> 
         logger.error(f"[Feishu] Failed to save outgoing message to history: {error}")
 
 
-async def _send_feishu_message(agent_id: uuid.UUID, args: ToolArguments) -> str:
-    """Send a Feishu message to a person in the agent's relationship list."""
+async def _send_feishu_message(
+    agent_id: uuid.UUID, args: ToolArguments, *, member: OrgMemberRecord | None = None
+) -> str:
+    """Send a Feishu message to a person in the agent's relationship list.
+
+    ``member`` is a recipient the caller already selected: it is used as it is, never looked up again by name.
+    """
     member_name_value = args.get("member_name", "")
     direct_user_id_value = args.get("user_id", "")
     message_text_value = args.get("message", "")
@@ -122,18 +128,18 @@ async def _send_feishu_message(agent_id: uuid.UUID, args: ToolArguments) -> str:
                 logger.info(f"❌ 发送失败(user_id): {user_id_error.msg}")
                 return f"❌ 飞书发送失败：{user_id_error.user_message}"
 
-        relationships = await agent_relationship_dao.list_for_agent_with_members(agent_id)
-
-        target_member = None
-        for relationship in relationships:
-            status_info = await evaluate_human_relationship_status(relationship)
-            if (
-                relationship.member
-                and status_info["access_status"] == "active"
-                and relationship.member.name == member_name
-            ):
-                target_member = relationship.member
-                break
+        target_member = member
+        if target_member is None:
+            relationships = await agent_relationship_dao.list_for_agent_with_members(agent_id)
+            for relationship in relationships:
+                status_info = await evaluate_human_relationship_status(relationship)
+                if (
+                    relationship.member
+                    and status_info["access_status"] == "active"
+                    and relationship.member.name == member_name
+                ):
+                    target_member = relationship.member
+                    break
 
         if not target_member:
             logger.info(f"❌ {member_name} has no Feishu user_id in relationship")
@@ -146,6 +152,9 @@ async def _send_feishu_message(agent_id: uuid.UUID, args: ToolArguments) -> str:
         if target_member.external_id in (None, ""):
             logger.error(f"❌ {member_name} has no linked Feishu user_id")
             return f"❌ {member_name} 没有关联可用的飞书 user_id"
+
+        if not await destination_matches("member", target_member.id):
+            return "❌ The channel recipient changed; nothing was sent"
 
         try:
             response = await feishu_service_module.feishu_service.send_message(

@@ -1,7 +1,8 @@
 """Live PostgreSQL + loopback S3 world for managed-storage quota tests."""
 
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from uuid import UUID, uuid4
 
 import pytest
@@ -10,12 +11,16 @@ from agent_deletion_fixtures import DeletionScenario
 from app.dao.tenant_dao import tenant_dao
 from app.records.agent_storage import StorageObjectRecord
 from app.records.organization_plan import OrganizationPlan, OrganizationPlanId
+from app.services import agent_context_cache, workspace_collaboration
 from app.services.storage_runtime import facade, quota_ledger, quota_transfer
-from app.services.storage_runtime.base import StorageBackend
+from app.services.storage_runtime.base import CopyRequest, StorageBackend
 from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.storage_runtime.quota_s3 import ManagedS3StorageBackend
+from app.services.workspace_collaboration import WorkspaceWriteResult
 from s3_wire_server import S3Server
+
+DRAFT, REPORT = "workspace/draft.md", "workspace/report.md"
 
 
 @dataclass
@@ -26,6 +31,7 @@ class StorageWorld:
     s3: S3Server
     backend: ManagedS3StorageBackend
     monkeypatch: pytest.MonkeyPatch
+    invalidated: list[tuple[str, ...]] = field(default_factory=list)
 
     def scale(
         self, storage_bytes: int, file_bytes: int, per_tier: dict[OrganizationPlanId, tuple[int, int]] | None = None
@@ -73,6 +79,47 @@ class StorageWorld:
         )
         return StorageObjectRecord.from_row(fetched) if fetched is not None else None
 
+    async def seed_move(self, *, draft: bytes, report: bytes | None) -> tuple[UUID, str, str]:
+        """An agent holding ``DRAFT`` and, unless ``report`` is None, ``REPORT``: the agent and both object keys."""
+        agent = await self.agent()
+        await self.backend.write_bytes(self.key(agent, DRAFT), draft)
+        if report is not None:
+            await self.backend.write_bytes(self.key(agent, REPORT), report)
+        return agent, self.key(agent, DRAFT), self.key(agent, REPORT)
+
+    async def publication(self, draft: str, report: str) -> CopyRequest:
+        """The copy a move makes from the versions of both files as they stand now."""
+        return CopyRequest(await self.backend.get_version(draft), report, await self.backend.get_version(report))
+
+    async def move(
+        self,
+        agent_id: UUID,
+        source: str,
+        destination: str,
+        *,
+        overwrite: bool = False,
+        source_token: str | None = None,
+    ) -> WorkspaceWriteResult:
+        """A member's workspace move against the managed backend, recording revisions in the live table."""
+        return await workspace_collaboration.move_workspace_path(
+            agent_id=agent_id,
+            source_path=source,
+            destination_path=destination,
+            actor_type="user",
+            actor_id=agent_id,
+            enforce_human_lock=False,
+            overwrite=overwrite,
+            expected_source_version_token=source_token,
+        )
+
+    async def revisions(self, agent_id: UUID) -> list[tuple[str, str]]:
+        """The (path, operation) of every revision the agent's moves recorded, sorted."""
+        rows = await self.scenario.rows(
+            "SELECT path, operation FROM workspace_file_revisions WHERE agent_id = %(a)s ORDER BY path, operation",
+            {"a": agent_id},
+        )
+        return [(str(row["path"]), str(row["operation"])) for row in rows]
+
     async def assert_ledger_consistent(self) -> None:
         drift = await self.scenario.db.fetchall(
             "SELECT u.agent_id FROM agent_storage_usage u LEFT JOIN (SELECT agent_id, "
@@ -102,6 +149,18 @@ async def quota_world(
     )
     monkeypatch.setattr(facade, "_storage_backend", backend)
     world = StorageWorld(deletion_scenario, server, backend, monkeypatch)
+
+    @asynccontextmanager
+    async def free_workspace_locks(
+        _agent_id: UUID, _paths: Sequence[str], *, _ttl_seconds: int = 60
+    ) -> AsyncGenerator[None]:
+        yield
+
+    async def note_invalidation(_agent_id: UUID, *paths: str) -> None:
+        world.invalidated.append(paths)
+
+    monkeypatch.setattr(workspace_collaboration, "workspace_locks", free_workspace_locks)
+    monkeypatch.setattr(agent_context_cache, "invalidate_for_workspace_paths", note_invalidation)
     try:
         yield world
         await world.assert_ledger_consistent()

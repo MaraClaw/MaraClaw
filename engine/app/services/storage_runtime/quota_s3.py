@@ -235,11 +235,20 @@ class ManagedS3StorageBackend(S3StorageBackend):
 
     @override
     async def copy_batch_if_match(self, copies: Sequence[CopyRequest]) -> dict[str, ConditionalWriteResult]:
-        """Server-side copies into an agent's prefix, charged by one ledger reservation per 1000 destinations."""
+        """Server-side copies into an agent's prefix, charged by one ledger reservation per 1000 destinations.
+
+        A destination condition the endpoint cannot enforce is refused for the whole call before anything is reserved
+        or sent, and a copy whose version no object here can have is answered at once, never reserved.
+        """
+        for copy in copies:
+            self.ensure_copy_supported(copy)
         results: dict[str, ConditionalWriteResult] = {}
         by_agent: dict[UUID, list[tuple[CopyRequest, ManagedKey]]] = {}
         unmanaged: list[CopyRequest] = []
         for copy in copies:
+            if (refusal := self.refusal_without_sending(copy)) is not None:
+                results[copy.source.key] = refusal
+                continue
             managed = parse_managed_key(copy.destination_key)
             if managed is None:
                 unmanaged.append(copy)

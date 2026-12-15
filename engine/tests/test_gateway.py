@@ -426,6 +426,7 @@ class _DeliveryStore:
 @pytest.fixture
 def delivery_store(monkeypatch: pytest.MonkeyPatch) -> _DeliveryStore:
     store = _DeliveryStore()
+    monkeypatch.setattr(delivery, "capture_reply", AsyncMock(return_value=False))
     for name in ("complete", "get_for_agent"):
         monkeypatch.setattr(gateway_message_dao, name, getattr(store, name))
     monkeypatch.setattr(delivery, "connection_ctx", store.connection_ctx)

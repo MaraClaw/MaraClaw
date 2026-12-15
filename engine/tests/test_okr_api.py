@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import asdict, astuple
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -24,6 +25,7 @@ from app.records.okr import (
     OKRObjectiveRecord,
     OKRSettingsRecord,
 )
+from app.records.okr_outreach import NewOutreachRun
 from app.records.user import UserRecord
 from app.schemas.okr import MemberDailyReportOut, MemberDailyReportPageOut, OKRSettingsOut, OKRSettingsUpdate
 from app.services import okr_daily_page, okr_reporting
@@ -657,3 +659,93 @@ async def test_daily_page_rejects_a_foreign_or_malformed_cursor_before_reading(
         assert response.status_code == 400
 
     assert len(roster_reads) == 1
+
+
+OUTREACH_PERIOD = (date(2026, 10, 1), date(2026, 12, 31))
+
+
+def _outreach(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    queued: int = 0,
+    enabled: bool = True,
+    agent_id: uuid.UUID | None = AGENT_ID,
+    agent_found: bool = True,
+) -> AsyncMock:
+    settings = _settings(enabled=enabled, okr_agent_id=agent_id)
+    monkeypatch.setattr(okr_api, "_get_or_create_settings", AsyncMock(return_value=settings))
+    monkeypatch.setattr(okr_api, "_compute_current_period", lambda *_args: OUTREACH_PERIOD)
+    found = SimpleNamespace(id=AGENT_ID) if agent_found else None
+    monkeypatch.setattr(okr_api.agent_dao, "get", AsyncMock(return_value=found))
+    accept = AsyncMock(return_value=queued)
+    monkeypatch.setattr(okr_api, "accept_outreach", accept)
+    return accept
+
+
+async def test_member_outreach_reports_no_action_when_nobody_is_left_to_contact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ = _outreach(monkeypatch, queued=0)
+
+    response = await okr_api.trigger_member_outreach(user=_admin())
+
+    assert response["status"] == "no_action"
+    assert set(response) == {"status", "message", "okr_agent_id"}
+    assert response["okr_agent_id"] == str(AGENT_ID)
+
+
+async def test_member_outreach_accepts_with_the_queued_count_for_the_current_period_and_the_requester(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accept = _outreach(monkeypatch, queued=3)
+
+    response = await okr_api.trigger_member_outreach(user=_admin())
+
+    assert response["status"] == "accepted"
+    assert response["members_count"] == 3
+    accept.assert_awaited_once_with(NewOutreachRun(TENANT_ID, AGENT_ID, USER_ID, *OUTREACH_PERIOD))
+
+
+@pytest.mark.parametrize(
+    ("enabled", "agent_id", "agent_found", "status"),
+    [(False, AGENT_ID, True, 403), (True, None, True, 404), (True, AGENT_ID, False, 404)],
+    ids=["disabled", "no-agent-setting", "agent-missing"],
+)
+async def test_member_outreach_keeps_its_checks_before_anything_is_queued(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, agent_id: uuid.UUID | None, agent_found: bool, status: int
+) -> None:
+    accept = _outreach(monkeypatch, queued=2, enabled=enabled, agent_id=agent_id, agent_found=agent_found)
+
+    with pytest.raises(HTTPException) as failure:
+        _ = await okr_api.trigger_member_outreach(user=_admin())
+
+    assert failure.value.status_code == status
+    accept.assert_not_awaited()
+
+
+@pytest.mark.parametrize("queued", [0, 2])
+async def test_member_outreach_commits_the_queue_before_it_says_accepted(
+    monkeypatch: pytest.MonkeyPatch, queued: int
+) -> None:
+    calls = Mock()
+    calls.accept = _outreach(monkeypatch, queued=queued)
+    calls.flush = AsyncMock()
+    monkeypatch.setattr(okr_api, "flush_request_transaction", calls.flush)
+
+    _ = await okr_api.trigger_member_outreach(user=_admin())
+
+    assert [call[0] for call in calls.mock_calls] == (["accept", "flush"] if queued else ["accept"])
+
+
+async def test_overlapping_member_outreach_clicks_are_each_told_the_whole_audience(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accept = _outreach(monkeypatch, queued=2)
+
+    first, second = await asyncio.gather(
+        okr_api.trigger_member_outreach(user=_admin()), okr_api.trigger_member_outreach(user=_admin())
+    )
+
+    assert first == second
+    assert first.get("members_count") == 2
+    assert accept.await_count == 2

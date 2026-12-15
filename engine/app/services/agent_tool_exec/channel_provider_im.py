@@ -10,6 +10,7 @@ from app.records.org import OrgMemberRecord
 from app.services import agent_tools
 
 from . import channel_provider_common
+from .delivery_target import delivery_target, ensure_lease_held
 
 
 async def _send_dingtalk_message(
@@ -44,6 +45,7 @@ async def _send_dingtalk_message(
             user_id=user_id,
             message=message_text,
             agent_id=dingtalk_agent_id,
+            before_post=ensure_lease_held,
         )
 
         if result.get("errcode") == 0:
@@ -93,9 +95,18 @@ async def _send_wecom_message(
         app_secret = config.app_secret
         if app_id in (None, "") or app_secret in (None, ""):
             return "❌ This agent has no WeCom channel configured"
-        result = await send_wecom_message(app_id, app_secret, user_id, message_text)
+        result = await send_wecom_message(
+            app_id,
+            app_secret,
+            user_id,
+            message_text,
+            agent_id=json_as_str_or(config.extra_config.get("wecom_agent_id")),
+            strict=delivery_target.get() is not None,
+        )
 
         if result.get("errcode") == 0:
+            if any(result.get(key) for key in ("invaliduser", "invalidparty", "invalidtag", "unlicenseduser")):
+                return f"❌ WeCom refused the recipient {member_name}"
             try:
                 await channel_provider_common._save_channel_message(
                     agent_tools,

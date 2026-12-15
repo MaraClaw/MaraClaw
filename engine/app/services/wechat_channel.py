@@ -27,6 +27,7 @@ from app.core.logging import logger
 from app.dao.channel_config_dao import channel_config_dao
 from app.records.wechat_poll import WECHAT_CONTEXT_CACHE_KEY, WeChatPollState
 from app.runtime.tasks import jittered_backoff
+from app.services.agent_tool_exec.delivery_target import ensure_lease_held
 from app.services.service_contracts import WeChatContextEntry
 
 if TYPE_CHECKING:
@@ -97,6 +98,7 @@ async def send_wechat_text_message(
     """Send one or more WeChat iLink text messages."""
     async with httpx.AsyncClient(timeout=20) as client:
         for chunk in split_wechat_text(text):
+            await ensure_lease_held()
             resp = await client.post(
                 f"{base_url.rstrip('/')}/ilink/bot/sendmessage",
                 headers=build_wechat_headers(token, route_tag=route_tag),

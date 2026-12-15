@@ -1,11 +1,15 @@
 """Sidecar names for extracted document text, and the OCR job a scanned PDF queues for its sidecar."""
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from uuid import UUID
 
+from psycopg.pq import TransactionStatus
+
 from app.core.domain.documents import DocumentScope
 from app.core.logging import logger
+from app.db.session import get_connection
 from app.services.document_ocr_jobs import enqueue_document_ocr
 
 
@@ -47,16 +51,22 @@ async def queue_ocr_for_scanned(
     request over it.
     """
     try:
-        _ = await enqueue_document_ocr(
-            scope=scope,
-            agent_id=agent_id,
-            tenant_id=tenant_id,
-            storage_key=storage_key,
-            sidecar_keys=sidecar_keys,
-            filename=filename,
-            content_sha256=content_sha256,
-            size_bytes=size_bytes,
-        )
+        # A refused insert must not abort the caller's upload receipt. Start
+        # its transaction first so the nested block can only be a savepoint.
+        db = get_connection()
+        if db is not None and db.raw.info.transaction_status == TransactionStatus.IDLE:
+            await db.execute("BEGIN")
+        async with db.raw.transaction() if db is not None else nullcontext():
+            _ = await enqueue_document_ocr(
+                scope=scope,
+                agent_id=agent_id,
+                tenant_id=tenant_id,
+                storage_key=storage_key,
+                sidecar_keys=sidecar_keys,
+                filename=filename,
+                content_sha256=content_sha256,
+                size_bytes=size_bytes,
+            )
     except Exception:
         logger.exception("[DocumentOcr] Could not queue scope={} size_bytes={}", scope, size_bytes)
         return False

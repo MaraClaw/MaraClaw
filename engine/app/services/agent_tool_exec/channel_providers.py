@@ -7,7 +7,6 @@ from types import ModuleType
 from typing import Protocol, TypeGuard
 
 from app.records.org import OrgMemberRecord
-from app.services import agent_tools
 
 __all__ = (
     "_send_dingtalk_message",
@@ -162,5 +161,8 @@ async def _send_feishu_channel_message(
     message_text: str,
     target_member: OrgMemberRecord,
 ) -> str:
-    del target_member
-    return await agent_tools._send_feishu_message(agent_id, {"member_name": member_name, "message": message_text})
+    from app.services.agent_tool_exec.feishu_message import _send_feishu_message
+
+    return await _send_feishu_message(
+        agent_id, {"member_name": member_name, "message": message_text}, member=target_member
+    )

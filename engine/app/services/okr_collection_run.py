@@ -1,0 +1,167 @@
+"""One scheduled OKR daily collection: the recipients are planned once and then settled one send at a time.
+
+Progress is kept per recipient under the execution's lease, so an attempt that stops part-way is resumed by the next
+one: it never sends to a recipient that was already reached, never widens the audience, and never repeats a send
+whose outcome is unknown.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import date
+from functools import partial
+
+from app.core.domain.okr import CollectionDeliveryStatus as Status, CollectionTargetKind as Kind
+from app.core.logging import logger
+from app.dao.okr_collection_delivery_dao import DeliveryFence, okr_collection_delivery_dao as ledger
+from app.db.session import optional_connection_ctx
+from app.records.agent import AgentRecord
+from app.records.agent_relationship import AgentRelationshipRecord
+from app.records.okr_collection_delivery import (
+    DeliveryOutcome,
+    DeliveryTally,
+    OkrCollectionDeliveryRecord,
+    PlannedTarget,
+)
+from app.services import okr_daily_collection as collection
+from app.services.agent_tool_exec.delivery_target import DeliveryTarget, delivery_target
+from app.services.okr_collection_recipients import (
+    AgentReminder,
+    MemberReminder,
+    Reminder,
+    Skip,
+    resolve_agent,
+    resolve_member,
+)
+
+MAX_SEND_ATTEMPTS = 5
+"""Times one recipient is sent to before a provider that keeps refusing makes the failure final."""
+CLAIM_BATCH = 25
+"""Recipients read from the ledger at a time."""
+DETAIL_LIMIT = 500
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionRun:
+    """The execution a collection belongs to, under the lease its owner holds, and the day it collects for."""
+
+    fence: DeliveryFence
+    tenant_id: uuid.UUID
+    report_day: date
+
+
+@dataclass(frozen=True, slots=True)
+class _Turn:
+    run: CollectionRun
+    okr_agent: AgentRecord
+    guard: Callable[[], None]
+
+
+def _intended(
+    rel_rows: Sequence[AgentRelationshipRecord], tracked_agents: Sequence[AgentRecord]
+) -> list[PlannedTarget]:
+    """Members, then digital employees, each once and in name order, so a roster always plans the same way."""
+    members = {rel.member.id: rel.member for rel in rel_rows if rel.member is not None}
+    return [
+        *(
+            PlannedTarget(Kind.MEMBER, member.id)
+            for member in sorted(members.values(), key=lambda m: (m.name.casefold(), m.id))
+        ),
+        *(
+            PlannedTarget(Kind.AGENT, agent.id)
+            for agent in sorted(tracked_agents, key=lambda a: (a.name.casefold(), a.id))
+        ),
+    ]
+
+
+async def run_collection(run: CollectionRun, *, guard: Callable[[], None]) -> DeliveryTally:
+    """Send every reminder the execution has not settled yet and return where each recipient stands.
+
+    ``guard`` raises once the lease is lost and runs right before each send; no database connection is held while a
+    provider answers. A fenced write that finds the lease gone raises ``DeliveryFenceError``.
+    """
+    async with optional_connection_ctx():
+        okr_agent = await collection.load_okr_agent(run.tenant_id)
+        planned = await ledger.planned(run.fence.execution_id)
+        roster = [] if planned else _intended(*await collection.tracked_roster(okr_agent.id))
+    if not planned:
+        _ = await ledger.plan(run.fence, roster)
+    _ = await ledger.recover_interrupted(run.fence)
+    turn = _Turn(run, okr_agent, guard)
+    while batch := await ledger.claim_open(run.fence, CLAIM_BATCH):
+        for delivery in batch:
+            await _deliver(turn, delivery)
+    return await ledger.tally(run.fence.execution_id)
+
+
+async def _deliver(turn: _Turn, delivery: OkrCollectionDeliveryRecord) -> None:
+    fence = turn.run.fence
+    reminder = await _resolve(turn, delivery)
+    if isinstance(reminder, Skip):
+        await ledger.settle(fence, delivery.id, DeliveryOutcome(Status.INELIGIBLE, reminder.detail))
+        return
+    turn.guard()
+    started = await ledger.begin_send(fence, delivery.id)
+    try:
+        result = await _send(turn, reminder)
+    except asyncio.CancelledError:
+        await _record_unknown(turn, started, "cancelled during the send")
+        raise
+    except Exception as error:
+        logger.error(f"[OKR] Daily collection send to {started.target_kind} {started.target_id} failed: {error}")
+        await ledger.settle(
+            fence, started.id, DeliveryOutcome(Status.UNCERTAIN, f"{type(error).__name__}: {error}"[:DETAIL_LIMIT])
+        )
+        return
+    await ledger.settle(fence, started.id, _outcome(result, started.attempts))
+
+
+async def _resolve(turn: _Turn, delivery: OkrCollectionDeliveryRecord) -> Reminder | Skip:
+    match delivery.target_kind:
+        case Kind.MEMBER:
+            return await resolve_member(turn.okr_agent, turn.run.tenant_id, delivery.target_id)
+        case Kind.AGENT:
+            return await resolve_agent(turn.okr_agent, turn.run.tenant_id, delivery.target_id)
+
+
+async def _send(turn: _Turn, reminder: Reminder) -> str:
+    check_lease = partial(ledger.check_lease, turn.run.fence)
+    match reminder:
+        case MemberReminder(member=member, platform_name=platform_name):
+            target = (
+                DeliveryTarget("user", member.user_id, check_lease)
+                if platform_name is not None and member.user_id is not None
+                else DeliveryTarget("member", member.id, check_lease)
+            )
+            with delivery_target.set(target):
+                return await collection.remind_member(turn.okr_agent.id, member, platform_name, turn.run.report_day)
+        case AgentReminder(agent=agent):
+            with delivery_target.set(DeliveryTarget("agent", agent.id, check_lease)):
+                return await collection.remind_agent(turn.okr_agent.id, agent, turn.run.report_day)
+
+
+def _outcome(result: str, attempts: int) -> DeliveryOutcome:
+    """Only a definite refusal is retryable. The tools also return caught exceptions as strings."""
+    if collection.delivered(result):
+        return DeliveryOutcome(Status.SENT)
+    detail = result[:DETAIL_LIMIT]
+    # Channel, platform and OpenClaw wrap transport errors, including errors
+    # after handoff. Warnings and unrecognized replies prove no refusal either.
+    if not result.startswith("❌") or any(
+        marker in detail.lower() for marker in ("message error:", "send error", "a2a context error")
+    ):
+        return DeliveryOutcome(Status.UNCERTAIN, detail)
+    return DeliveryOutcome(Status.FAILED if attempts >= MAX_SEND_ATTEMPTS else Status.PENDING, detail)
+
+
+async def _record_unknown(turn: _Turn, started: OkrCollectionDeliveryRecord, detail: str) -> None:
+    """Best effort while being cancelled; a send left open is closed as unknown by the next owner anyway."""
+    try:
+        await asyncio.shield(ledger.settle(turn.run.fence, started.id, DeliveryOutcome(Status.UNCERTAIN, detail)))
+    except Exception as error:
+        logger.warning(
+            f"[OKR] Could not record the interrupted send to {started.target_kind} {started.target_id}: {error}"
+        )

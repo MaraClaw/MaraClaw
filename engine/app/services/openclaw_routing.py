@@ -190,6 +190,7 @@ async def _run_inbox_wake(agent: AgentRecord, _content: str, message_id: UUID | 
             case NotAdmittedOutcome():
                 _ = await drain_on_cancel(gateway_message_dao.release_delivery(claimed))
             case TerminalOutcome(status=status, text=text, gateway=gateway):
+                answered = status == "ok" and bool(text.strip())
                 match status:
                     case "ok":
                         from app.services.openclaw_channel_media import native_completion_result
@@ -198,12 +199,16 @@ async def _run_inbox_wake(agent: AgentRecord, _content: str, message_id: UUID | 
                         try:
                             result = await native_completion_result(agent, claimed, text)
                         except ReplyMediaError as error:
+                            answered = False
                             result = f"The agent could not return the generated file ({error.code})."
                     case "error" | "timeout":
                         result = _unanswered_notice(status, gateway)
                     case _:
                         assert_never(status)
-                report = await settle_native_report(agent, claimed.id, result)
+                if claimed.sender_agent_id is not None and not answered:
+                    report = await settle_native_report(agent, claimed.id, result, answered=False)
+                else:
+                    report = await settle_native_report(agent, claimed.id, result)
                 timeline.mark("settled")
                 if report is not None:
                     await publish_report(agent, report)
