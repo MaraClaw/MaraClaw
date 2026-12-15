@@ -3,6 +3,9 @@
 Handles reminder outreach to the OKR Agent's tracked relationship network.
 Human members and tracked digital employees are both expected to reply back to
 the OKR Agent, which then records the report through the standard tool path.
+
+This module sends to the whole network at once for the manual route and owns how one reminder is addressed and
+sent; the scheduled firing sends through the same helpers one recipient at a time (``okr_collection_run``).
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ from app.dao.user_dao import user_dao
 from app.db.session import optional_connection_ctx
 from app.records.agent import AgentRecord
 from app.records.agent_relationship import AgentRelationshipRecord
+from app.records.org import OrgMemberRecord
 from app.services.agent_tool_exec.a2a_send import _send_message_to_agent
 from app.services.agent_tool_exec.channel_messaging import _send_channel_message
 from app.services.agent_tool_exec.platform_messaging import _send_platform_message
@@ -65,6 +69,44 @@ def local_day(now: datetime, zone: tzinfo) -> date:
     return now.astimezone(zone).date()
 
 
+def delivered(send_result: str) -> bool:
+    """Whether a send helper's result acknowledges the message; every other result is a refusal."""
+    return send_result.startswith("✅")
+
+
+def has_external_channel(member: OrgMemberRecord) -> bool:
+    """A member with an external channel id is reached there; only one without is reached by platform name."""
+    return bool(member.open_id or member.external_id)
+
+
+async def remind_member(
+    okr_agent_id: uuid.UUID, member: OrgMemberRecord, platform_name: str | None, report_day: date
+) -> str:
+    """Ask one member for the day's report: through their external channel if they have one, else by platform name.
+
+    Returns the helper's result, or an empty string for a member with neither destination.
+    """
+    message_text = _human_request_message(member.name, report_day)
+    if has_external_channel(member):
+        return await _send_channel_message(okr_agent_id, {"member_name": member.name, "message": message_text})
+    if platform_name not in (None, ""):
+        return await _send_platform_message(okr_agent_id, {"username": platform_name, "message": message_text})
+    return ""
+
+
+async def remind_agent(okr_agent_id: uuid.UUID, agent: AgentRecord, report_day: date) -> str:
+    """Ask one tracked digital employee for the day's report; the message is delegated asynchronously."""
+    return await _send_message_to_agent(
+        okr_agent_id,
+        {
+            "agent_name": agent.name,
+            "message": _agent_request_message(agent.name, report_day),
+            "msg_type": "task_delegate",
+            "force_async": True,
+        },
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _Preparation:
     """Everything the sends need, read before the first provider call."""
@@ -76,33 +118,44 @@ class _Preparation:
     report_day: date
 
 
+async def load_okr_agent(tenant_id: uuid.UUID) -> AgentRecord:
+    """The tenant's OKR Agent; a tenant with OKR or its daily collection switched off has none to send as."""
+    settings = await okr_settings_dao.get_by_tenant(tenant_id)
+    if not settings or not settings.enabled:
+        raise ValueError("OKR is not enabled for this tenant")
+    if not settings.daily_report_enabled:
+        raise ValueError("Daily report collection is not enabled for this tenant")
+    if not settings.okr_agent_id:
+        raise ValueError("OKR Agent not found for this tenant")
+
+    okr_agent = await agent_dao.get(settings.okr_agent_id)
+    if not okr_agent:
+        raise ValueError("OKR Agent not found for this tenant")
+    return okr_agent
+
+
+async def tracked_roster(okr_agent_id: uuid.UUID) -> tuple[list[AgentRelationshipRecord], Sequence[AgentRecord]]:
+    """The active members the OKR Agent tracks and the digital employees it tracks."""
+    rel_rows = await agent_relationship_dao.list_for_agent_with_members(okr_agent_id, active_only=True)
+    tracked_agents = await agent_agent_relationship_dao.list_target_agents(
+        okr_agent_id,
+        exclude_system=True,
+        exclude_statuses=["stopped", "error"],
+    )
+    return rel_rows, tracked_agents
+
+
 async def _prepare_collection(tenant_id: uuid.UUID, report_day: date | None) -> _Preparation:
     """Read the roster in one short database scope; it is closed again before any message is sent."""
     async with optional_connection_ctx():
-        settings = await okr_settings_dao.get_by_tenant(tenant_id)
-        if not settings or not settings.enabled:
-            raise ValueError("OKR is not enabled for this tenant")
-        if not settings.daily_report_enabled:
-            raise ValueError("Daily report collection is not enabled for this tenant")
-        if not settings.okr_agent_id:
-            raise ValueError("OKR Agent not found for this tenant")
-
-        okr_agent = await agent_dao.get(settings.okr_agent_id)
-        if not okr_agent:
-            raise ValueError("OKR Agent not found for this tenant")
-
-        rel_rows = await agent_relationship_dao.list_for_agent_with_members(okr_agent.id, active_only=True)
-        tracked_agents = await agent_agent_relationship_dao.list_target_agents(
-            okr_agent.id,
-            exclude_system=True,
-            exclude_statuses=["stopped", "error"],
-        )
+        okr_agent = await load_okr_agent(tenant_id)
+        rel_rows, tracked_agents = await tracked_roster(okr_agent.id)
 
         # Only a member without an external channel is messaged by platform display name.
         platform_users: dict[uuid.UUID, uuid.UUID] = {}
         for rel in rel_rows:
             org_member = rel.member
-            if org_member is None or not org_member.user_id or bool(org_member.open_id or org_member.external_id):
+            if org_member is None or not org_member.user_id or has_external_channel(org_member):
                 continue
             platform_users[org_member.id] = org_member.user_id
         users = await user_dao.get_many_with_identity(list(dict.fromkeys(platform_users.values())))
@@ -134,40 +187,16 @@ async def trigger_daily_collection_for_tenant(
         org_member = rel.member
         if org_member is None:
             continue
-        platform_name = prepared.platform_names.get(org_member.id)
-        message_text = _human_request_message(org_member.name, report_day)
-        has_external_channel = bool(org_member.open_id or org_member.external_id)
-
-        send_result = ""
         if guard is not None:
             guard()
-        if has_external_channel:
-            send_result = await _send_channel_message(
-                prepared.okr_agent_id,
-                {"member_name": org_member.name, "message": message_text},
-            )
-        elif platform_name not in (None, ""):
-            send_result = await _send_platform_message(
-                prepared.okr_agent_id,
-                {"username": platform_name, "message": message_text},
-            )
-
-        if send_result.startswith("✅"):
+        platform_name = prepared.platform_names.get(org_member.id)
+        if delivered(await remind_member(prepared.okr_agent_id, org_member, platform_name, report_day)):
             sent_humans += 1
 
     for agent_member in prepared.tracked_agents:
         if guard is not None:
             guard()
-        send_result = await _send_message_to_agent(
-            prepared.okr_agent_id,
-            {
-                "agent_name": agent_member.name,
-                "message": _agent_request_message(agent_member.name, report_day),
-                "msg_type": "task_delegate",
-                "force_async": True,
-            },
-        )
-        if send_result.startswith("✅"):
+        if delivered(await remind_agent(prepared.okr_agent_id, agent_member, report_day)):
             sent_agents += 1
 
     return {

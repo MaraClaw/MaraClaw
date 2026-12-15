@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from tests.okr_collection_postgres_fixtures import (
     CollectionWorld,
+    ScriptedProvider,
     add_member,
     add_provider,
     add_user,
@@ -240,3 +241,25 @@ async def test_a_duplicate_display_name_reaches_nobody_while_a_unique_one_reache
     )
     assert [row["user_id"] for row in stored] == [unique]
     assert (result["human_targets"], result["sent_humans"]) == (3, 1)
+
+
+async def test_manual_collection_counts_what_was_acknowledged_and_records_no_delivery_progress(
+    collection_world: CollectionWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a mixed roster whose provider refuses the Feishu member
+    world = collection_world
+    _ = await seed_mixed_roster(world)
+    provider = ScriptedProvider()
+    provider.answer("Olu", "❌ Feishu send failed: refused")
+    provider.install(monkeypatch)
+    # When an admin triggers the collection for a given day
+    result = await collection.trigger_daily_collection_for_tenant(world.tenant_id, date(2026, 12, 14))
+    # Then the counts are those of the acknowledged sends, the day is the given one and nothing was kept for a retry
+    assert (result["human_targets"], result["sent_humans"], result["agent_targets"], result["sent_agents"]) == (
+        4,
+        2,
+        1,
+        1,
+    )
+    assert result["report_date"] == "2026-12-14"
+    assert await world.db.fetchval("SELECT count(*) FROM okr_collection_deliveries") == 0
