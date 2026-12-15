@@ -11,6 +11,7 @@ import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path, PosixPath
 from types import FunctionType, SimpleNamespace
@@ -23,9 +24,17 @@ from fastapi import HTTPException, UploadFile
 from app.api import files as files_api, upload as upload_api
 from app.config import get_settings
 from app.core.domain.documents import DocumentOcrState, DocumentScope, DocumentType
-from app.services import document_sidecar
-from app.services.agent_tool_exec import document_reading, documents
+from app.dao.document_ocr_job_dao import document_ocr_job_dao
+from app.records.document_ocr_job import (
+    DocumentOcrOccupied,
+    DocumentOcrOutput,
+    DocumentOcrPublication,
+    DocumentOcrResult,
+)
+from app.services import document_ocr_worker as worker, document_sidecar
+from app.services.agent_tool_exec import document_reading, documents, scanned_documents
 from app.services.agent_tool_exec._agent_tool_exec_storage import read_document
+from app.services.agent_tool_exec.scanned_documents import ScannedPdf
 from app.services.document_parser import MAX_INPUT_BYTES, OwnedDocumentInput, runtime
 from app.services.storage_runtime.base import ConditionalWriteResult, StorageVersion, WriteCondition
 from app.services.storage_runtime.bounded import BoundedReader
@@ -34,7 +43,7 @@ from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.storage_runtime.upload_source import UploadSource
 from broadcast_email_persistence_fixtures import PersistenceDB, broadcast_db
 from document_input_fixtures import CountingParseLane, HeldParseLane
-from document_ocr_fixtures import owner
+from document_ocr_fixtures import FakeOCR, FakeSection, owner
 from materialize_fixtures import temp_files, temp_root
 from openclaw_update_gate_fixtures import open_guest_write_gate
 
@@ -115,15 +124,13 @@ class JobInput:
 
 
 class OcrJobs:
-    """The document_ocr_jobs boundary: records what is queued; ``state`` answers per key, ``inputs`` per exact input."""
+    """The document_ocr_jobs boundary: records what is queued and answers the result of each exact input."""
 
     def __init__(self) -> None:
         self.queued: list[dict[str, Any]] = []
-        self.state: DocumentOcrState | None = None
-        self.inputs: dict[JobInput, DocumentOcrState] = {}
+        self.inputs: dict[JobInput, DocumentOcrResult] = {}
         self.input_lookups: list[JobInput] = []
         self.enqueue_error: Exception | None = None
-        self.state_error: Exception | None = None
         self.input_error: Exception | None = None
 
     async def enqueue(self, **job: Any) -> bool:
@@ -132,12 +139,7 @@ class OcrJobs:
         self.queued.append(job)
         return True
 
-    async def latest_state(self, _storage_key: str) -> DocumentOcrState | None:
-        if self.state_error is not None:
-            raise self.state_error
-        return self.state
-
-    async def input_state(
+    async def result(
         self,
         *,
         scope: DocumentScope,
@@ -145,7 +147,7 @@ class OcrJobs:
         tenant_id: uuid.UUID | None,
         storage_key: str,
         content_sha256: str,
-    ) -> DocumentOcrState | None:
+    ) -> DocumentOcrResult | None:
         owner_id = agent_id if scope == DocumentScope.AGENT else tenant_id
         assert owner_id is not None
         looked_up = JobInput(storage_key, scope, owner_id, content_sha256)
@@ -159,9 +161,19 @@ class OcrJobs:
 def ocr_jobs(monkeypatch: pytest.MonkeyPatch) -> OcrJobs:
     jobs = OcrJobs()
     monkeypatch.setattr(document_sidecar, "enqueue_document_ocr", jobs.enqueue)
-    monkeypatch.setattr(documents, "document_ocr_state", jobs.latest_state)
-    monkeypatch.setattr(documents, "document_ocr_input_state", jobs.input_state)
+    monkeypatch.setattr(scanned_documents, "document_ocr_result", jobs.result)
     return jobs
+
+
+def _sidecar_keys(storage_key: str) -> tuple[str, str]:
+    """The two names a scan's OCR may publish under, in the order they are tried."""
+    return storage_key.removesuffix(".pdf") + ".md", storage_key + ".md"
+
+
+def _result(
+    state: DocumentOcrState, storage_key: str, publication: DocumentOcrPublication | None = None
+) -> DocumentOcrResult:
+    return DocumentOcrResult(state, publication, _sidecar_keys(storage_key))
 
 
 def _queued_job(
@@ -179,7 +191,7 @@ def _queued_job(
         "agent_id": agent_id,
         "tenant_id": tenant_id,
         "storage_key": storage_key,
-        "sidecar_keys": [storage_key.removesuffix(".pdf") + ".md", storage_key + ".md"],
+        "sidecar_keys": list(_sidecar_keys(storage_key)),
         "filename": filename,
         "content_sha256": hashlib.sha256(data).hexdigest(),
         "size_bytes": len(data),
@@ -867,86 +879,8 @@ async def _scan_in_storage(
     return storage, agent_id, data
 
 
-@pytest.mark.parametrize("sidecar", ["scan.md", "scan.pdf.md"])
-async def test_read_document_when_scanned_pdf_has_a_sidecar_then_returns_its_bounded_text(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, sidecar: str
-) -> None:
-    storage, agent_id, _ = await _scan_in_storage(monkeypatch, tmp_path)
-    await storage.write_bytes(f"{agent_id}/workspace/{sidecar}", b"recognized words")
-
-    full = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
-    bounded = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf", max_chars=4)
-
-    assert full == "recognized words"
-    assert bounded == "reco\n\n...[truncated, 16 chars total]"
-    assert ocr_jobs.queued == []
-
-
-async def test_read_document_when_both_sidecars_exist_then_prefers_the_stem_name(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs
-) -> None:
-    storage, agent_id, _ = await _scan_in_storage(monkeypatch, tmp_path)
-    await storage.write_bytes(f"{agent_id}/workspace/scan.md", b"from the stem name")
-    await storage.write_bytes(f"{agent_id}/workspace/scan.pdf.md", b"from the full name")
-
-    assert await documents._read_document_from_storage(agent_id, "workspace/scan.pdf") == "from the stem name"
-    assert ocr_jobs.queued == []
-
-
-@pytest.mark.parametrize("state", [DocumentOcrState.PENDING, DocumentOcrState.RUNNING])
-async def test_read_document_when_scanned_pdf_ocr_is_active_then_names_the_sidecar_and_queues_nothing(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, state: DocumentOcrState
-) -> None:
-    _, agent_id, _ = await _scan_in_storage(monkeypatch, tmp_path)
-    ocr_jobs.state = state
-
-    result = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
-
-    assert "workspace/scan.md" in result
-    assert ocr_jobs.queued == []
-
-
-@pytest.mark.parametrize("state", [DocumentOcrState.FAILED, DocumentOcrState.SUPERSEDED])
-async def test_read_document_when_scanned_pdf_ocr_did_not_complete_then_promises_no_sidecar(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, state: DocumentOcrState
-) -> None:
-    _, agent_id, _ = await _scan_in_storage(monkeypatch, tmp_path)
-    ocr_jobs.state = state
-
-    result = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
-
-    assert "OCR" in result
-    assert "workspace/scan.md" not in result
-    assert ocr_jobs.queued == []
-
-
-async def test_read_document_when_scanned_pdf_ocr_found_no_text_then_says_so(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs
-) -> None:
-    _, agent_id, _ = await _scan_in_storage(monkeypatch, tmp_path)
-    ocr_jobs.state = DocumentOcrState.EMPTY
-
-    result = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
-
-    assert result == "No text could be recognized in this document."
-    assert ocr_jobs.queued == []
-
-
-@pytest.mark.parametrize("state", [None, DocumentOcrState.DONE])
-async def test_read_document_when_scanned_pdf_has_no_job_or_sidecar_then_queues_ocr(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, state: DocumentOcrState | None
-) -> None:
-    _, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
-    ocr_jobs.state = state
-
-    result = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
-
-    assert "workspace/scan.md" in result
-    assert ocr_jobs.queued == [_queued_job(data, "scan.pdf", f"{agent_id}/workspace/scan.pdf", agent_id=agent_id)]
-
-
 async def test_read_document_when_scanned_pdf_ocr_cannot_be_queued_then_returns_text_without_a_promise(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, parse_lane: CountingParseLane
 ) -> None:
     _, agent_id, _ = await _scan_in_storage(monkeypatch, tmp_path)
     ocr_jobs.enqueue_error = ConnectionError("database unavailable")
@@ -954,23 +888,11 @@ async def test_read_document_when_scanned_pdf_ocr_cannot_be_queued_then_returns_
     result = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
 
     assert "workspace/scan.md" not in result
-    assert ocr_jobs.queued == []
-
-
-async def test_read_document_when_ocr_state_cannot_be_read_then_returns_a_failure_text(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs
-) -> None:
-    _, agent_id, _ = await _scan_in_storage(monkeypatch, tmp_path)
-    ocr_jobs.state_error = ConnectionError("database unavailable")
-
-    result = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
-
-    assert result.startswith("Document read failed")
-    assert ocr_jobs.queued == []
+    assert (parse_lane.jobs, ocr_jobs.queued) == (1, [])
 
 
 async def test_read_document_when_enterprise_pdf_is_scanned_then_queues_ocr_for_the_tenant(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, parse_lane: CountingParseLane
 ) -> None:
     tenant_id = uuid.uuid4()
     agent_id = uuid.uuid4()
@@ -988,6 +910,7 @@ async def test_read_document_when_enterprise_pdf_is_scanned_then_queues_ocr_for_
     assert ocr_jobs.queued == [
         _queued_job(data, "scan.pdf", stored, scope=DocumentScope.ENTERPRISE, tenant_id=tenant_id)
     ]
+    assert parse_lane.jobs == 1
 
 
 async def test_agent_upload_when_markdown_exists_then_does_not_clobber(
@@ -1284,7 +1207,9 @@ async def test_read_document_when_scanned_then_the_callback_captures_the_digest_
         assert isinstance(callback, FunctionType)
         held = [cell.cell_contents for cell in callback.__closure__ or ()]
         assert not any(isinstance(value, bytes | bytearray | memoryview) for value in held)
-        assert hashlib.sha256(data).hexdigest() in held
+        assert [value.content_sha256 for value in held if isinstance(value, ScannedPdf)] == [
+            hashlib.sha256(data).hexdigest()
+        ]
 
 
 class RecordingStorage(LocalStorageBackend):
@@ -1512,14 +1437,19 @@ def _job_input(
     return JobInput(storage_key, scope, owner, hashlib.sha256(data).hexdigest())
 
 
+def _published(agent_id: uuid.UUID, name: str, text: bytes) -> DocumentOcrOutput:
+    """What a job records for ``text`` written as ``name`` beside the scan."""
+    return DocumentOcrOutput(f"{agent_id}/workspace/{name}", hashlib.sha256(text).hexdigest(), len(text))
+
+
 @pytest.mark.parametrize(
-    "state",
+    ("state", "reply"),
     [
-        DocumentOcrState.PENDING,
-        DocumentOcrState.RUNNING,
-        DocumentOcrState.FAILED,
-        DocumentOcrState.SUPERSEDED,
-        DocumentOcrState.EMPTY,
+        (DocumentOcrState.PENDING, "OCR of this scanned PDF is in progress in the background"),
+        (DocumentOcrState.RUNNING, "OCR of this scanned PDF is in progress in the background"),
+        (DocumentOcrState.FAILED, "OCR of this scanned PDF failed, so no text is available"),
+        (DocumentOcrState.SUPERSEDED, "OCR of this scanned PDF was dropped because the file changed"),
+        (DocumentOcrState.EMPTY, "No text could be recognized in this document."),
     ],
 )
 async def test_read_document_when_an_ocr_job_covers_the_exact_bytes_then_the_job_answers_without_a_parse_slot(
@@ -1528,31 +1458,32 @@ async def test_read_document_when_an_ocr_job_covers_the_exact_bytes_then_the_job
     ocr_jobs: OcrJobs,
     parse_lane: CountingParseLane,
     state: DocumentOcrState,
+    reply: str,
 ) -> None:
     _, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
     job = _job_input(data, f"{agent_id}/workspace/scan.pdf", owner=agent_id)
-    ocr_jobs.inputs[job] = state
+    ocr_jobs.inputs[job] = _result(state, job.storage_key)
 
     answered = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
 
+    assert answered.startswith(reply)
+    assert ("workspace/scan.md" in answered) == (state in (DocumentOcrState.PENDING, DocumentOcrState.RUNNING))
     assert (parse_lane.jobs, ocr_jobs.input_lookups, ocr_jobs.queued) == (0, [job], [])
-    ocr_jobs.inputs.clear()
-    ocr_jobs.state = state
-    assert await documents._read_document_from_storage(agent_id, "workspace/scan.pdf") == answered
-    assert parse_lane.jobs == 1
 
 
-@pytest.mark.parametrize("sidecar", ["scan.md", "scan.pdf.md"])
-async def test_read_document_when_a_done_job_covers_the_exact_bytes_then_its_sidecar_answers_without_a_parse_slot(
+@pytest.mark.parametrize("name", ["scan.md", "scan.pdf.md"])
+async def test_read_document_when_a_done_job_published_an_output_then_its_text_answers_without_a_parse_slot(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     ocr_jobs: OcrJobs,
     parse_lane: CountingParseLane,
-    sidecar: str,
+    name: str,
 ) -> None:
     storage, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
-    await storage.write_bytes(f"{agent_id}/workspace/{sidecar}", b"recognized words")
-    ocr_jobs.inputs[_job_input(data, f"{agent_id}/workspace/scan.pdf", owner=agent_id)] = DocumentOcrState.DONE
+    key = f"{agent_id}/workspace/scan.pdf"
+    await storage.write_bytes(f"{agent_id}/workspace/{name}", b"recognized words")
+    published = _published(agent_id, name, b"recognized words")
+    ocr_jobs.inputs[_job_input(data, key, owner=agent_id)] = _result(DocumentOcrState.DONE, key, published)
 
     full = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
     bounded = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf", max_chars=4)
@@ -1561,30 +1492,190 @@ async def test_read_document_when_a_done_job_covers_the_exact_bytes_then_its_sid
     assert (parse_lane.jobs, ocr_jobs.queued) == (0, [])
 
 
-@pytest.mark.parametrize("sidecar", [None, b"", b" \n"])
-async def test_read_document_when_a_done_job_has_no_readable_sidecar_then_ocr_is_queued_again_without_a_parse_slot(
+@pytest.mark.parametrize("occupied", [True, False])
+async def test_ocr_shortcut_on_a_provider_whose_etag_is_a_generation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, parse_lane: CountingParseLane, occupied: bool
+) -> None:
+    storage, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
+    key = f"{agent_id}/workspace/scan.pdf"
+    version = await storage.get_version(key)
+
+    async def generation(_key: str, _limit: int) -> StorageVersion:
+        return replace(version, etag="1750075310140000", content_hash="1750075310140000")
+
+    monkeypatch.setattr(storage, "get_version_bounded", generation)
+    await storage.write_bytes(f"{agent_id}/workspace/scan.md", b"notes")
+    await storage.write_bytes(f"{agent_id}/workspace/scan.pdf.md", b"notes too" if occupied else b"scan words")
+    publication = DocumentOcrOccupied() if occupied else _published(agent_id, "scan.pdf.md", b"scan words")
+    ocr_jobs.inputs[_job_input(data, key, owner=agent_id)] = _result(DocumentOcrState.DONE, key, publication)
+
+    for _ in range(2):
+        answer = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
+        if occupied:
+            assert "already taken" in answer
+        else:
+            assert answer == "scan words"
+    assert (parse_lane.jobs, ocr_jobs.queued) == (0, [])
+
+
+async def test_read_document_when_a_handwritten_file_takes_the_first_name_then_only_the_published_output_answers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, parse_lane: CountingParseLane
+) -> None:
+    # Given notes of the user at the name searched first, and the OCR output the worker published at the second.
+    storage, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
+    key = f"{agent_id}/workspace/scan.pdf"
+    await storage.write_bytes(f"{agent_id}/workspace/scan.md", b"handwritten notes")
+    await storage.write_bytes(f"{agent_id}/workspace/scan.pdf.md", b"recognized words")
+    published = _published(agent_id, "scan.pdf.md", b"recognized words")
+    ocr_jobs.inputs[_job_input(data, key, owner=agent_id)] = _result(DocumentOcrState.DONE, key, published)
+
+    # When the scan is read, then the output answers, and the notes are still read as the text file they are.
+    assert await documents._read_document_from_storage(agent_id, "workspace/scan.pdf") == "recognized words"
+    assert await documents._read_document_from_storage(agent_id, "workspace/scan.md") == "handwritten notes"
+    assert (parse_lane.jobs, ocr_jobs.queued) == (0, [])
+
+
+@pytest.mark.parametrize(
+    "edited",
+    [b"recognized wordz", b"recognized", b"recognized words, and a note of the user"],
+    ids=["same-size", "shorter", "longer"],
+)
+async def test_read_document_when_the_published_output_was_edited_then_none_of_it_answers_and_nothing_is_queued(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    ocr_jobs: OcrJobs,
+    parse_lane: CountingParseLane,
+    edited: bytes,
+) -> None:
+    # Given an output the worker published and a user then edited, beside notes at the first name.
+    storage, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
+    key = f"{agent_id}/workspace/scan.pdf"
+    await storage.write_bytes(f"{agent_id}/workspace/scan.md", b"handwritten notes")
+    await storage.write_bytes(f"{agent_id}/workspace/scan.pdf.md", edited)
+    published = _published(agent_id, "scan.pdf.md", b"recognized words")
+    ocr_jobs.inputs[_job_input(data, key, owner=agent_id)] = _result(DocumentOcrState.DONE, key, published)
+
+    def refuse(_data: bytes) -> str:
+        raise AssertionError("bytes that are not the recorded output are never decoded")
+
+    monkeypatch.setattr(scanned_documents, "decode_text_bytes", refuse)
+
+    # When the scan is read, then neither file answers: the reply names the changed output and tells what to do.
+    answered = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
+
+    assert "workspace/scan.pdf.md" in answered
+    assert "changed" in answered
+    assert b"handwritten notes".decode() not in answered
+    assert edited.decode() not in answered
+    assert (parse_lane.jobs, ocr_jobs.queued) == (0, [])
+
+
+async def test_read_document_when_the_published_output_was_deleted_then_ocr_is_queued_again_and_no_other_name_answers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, parse_lane: CountingParseLane
+) -> None:
+    # Given notes at the first name, and an output at the second that the user has since deleted.
+    storage, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
+    key = f"{agent_id}/workspace/scan.pdf"
+    await storage.write_bytes(f"{agent_id}/workspace/scan.md", b"handwritten notes")
+    published = _published(agent_id, "scan.pdf.md", b"recognized words")
+    ocr_jobs.inputs[_job_input(data, key, owner=agent_id)] = _result(DocumentOcrState.DONE, key, published)
+
+    answered = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
+
+    assert "handwritten notes" not in answered
+    assert (parse_lane.jobs, ocr_jobs.queued) == (0, [_queued_job(data, "scan.pdf", key, agent_id=agent_id)])
+
+
+@pytest.mark.parametrize("sidecar", [None, b"words of an older upload"], ids=["no-file", "unrelated-file"])
+async def test_read_document_when_a_done_job_recorded_no_output_then_ocr_is_queued_again_and_no_name_answers(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     ocr_jobs: OcrJobs,
     parse_lane: CountingParseLane,
     sidecar: bytes | None,
 ) -> None:
+    # Given a done job that predates the record of its output, whatever file sits at the first name.
     storage, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
     key = f"{agent_id}/workspace/scan.pdf"
     if sidecar is not None:
         await storage.write_bytes(f"{agent_id}/workspace/scan.md", sidecar)
-    ocr_jobs.inputs[_job_input(data, key, owner=agent_id)] = DocumentOcrState.DONE
+    ocr_jobs.inputs[_job_input(data, key, owner=agent_id)] = _result(DocumentOcrState.DONE, key)
 
     answered = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
 
-    queued = [_queued_job(data, "scan.pdf", key, agent_id=agent_id)]
-    assert (parse_lane.jobs, ocr_jobs.queued) == (0, queued)
-    assert "workspace/scan.md" in answered
-    ocr_jobs.inputs.clear()
-    ocr_jobs.queued.clear()
-    ocr_jobs.state = DocumentOcrState.DONE
-    assert await documents._read_document_from_storage(agent_id, "workspace/scan.pdf") == answered
-    assert (parse_lane.jobs, ocr_jobs.queued) == (1, queued)
+    assert "words of an older upload" not in answered
+    assert (parse_lane.jobs, ocr_jobs.queued) == (0, [_queued_job(data, "scan.pdf", key, agent_id=agent_id)])
+
+
+async def test_read_document_when_every_name_was_taken_then_the_answer_names_both_files_and_nothing_is_queued(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, parse_lane: CountingParseLane
+) -> None:
+    # Given two files of the user at the names the OCR may use, and a job that found both taken.
+    storage, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
+    key = f"{agent_id}/workspace/scan.pdf"
+    await storage.write_bytes(f"{agent_id}/workspace/scan.md", b"handwritten notes")
+    await storage.write_bytes(f"{agent_id}/workspace/scan.pdf.md", b"minutes of the user")
+    ocr_jobs.inputs[_job_input(data, key, owner=agent_id)] = _result(DocumentOcrState.DONE, key, DocumentOcrOccupied())
+
+    # When the scan is read again and again.
+    answers = [await documents._read_document_from_storage(agent_id, "workspace/scan.pdf") for _ in range(3)]
+
+    # Then each answer explains it, names both files, repeats the first and starts no OCR and no parse.
+    assert len(set(answers)) == 1
+    assert "workspace/scan.md" in answers[0]
+    assert "workspace/scan.pdf.md" in answers[0]
+    assert "handwritten notes" not in answers[0]
+    assert (parse_lane.jobs, ocr_jobs.queued) == (0, [])
+
+
+async def test_read_document_when_a_taken_name_was_freed_since_the_collision_then_ocr_is_queued_again(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, parse_lane: CountingParseLane
+) -> None:
+    # Given a job that found both names taken, and the user has since deleted the file at the first one.
+    storage, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
+    key = f"{agent_id}/workspace/scan.pdf"
+    await storage.write_bytes(f"{agent_id}/workspace/scan.pdf.md", b"minutes of the user")
+    ocr_jobs.inputs[_job_input(data, key, owner=agent_id)] = _result(DocumentOcrState.DONE, key, DocumentOcrOccupied())
+
+    answered = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
+
+    assert "minutes of the user" not in answered
+    assert (parse_lane.jobs, ocr_jobs.queued) == (0, [_queued_job(data, "scan.pdf", key, agent_id=agent_id)])
+
+
+class BoundsRecordingStorage(LocalStorageBackend):
+    """A local backend that records the bound of every whole-object bounded read."""
+
+    def __init__(self, root: str) -> None:
+        super().__init__(root)
+        self.bounds: list[tuple[str, int]] = []
+
+    @override
+    async def read_bytes_bounded(self, key: str, max_bytes: int, *, offset: int | None = None) -> bytes:
+        if offset is None:
+            self.bounds.append((key, max_bytes))
+        return await super().read_bytes_bounded(key, max_bytes, offset=offset)
+
+
+async def test_read_document_when_a_done_job_published_an_output_then_no_more_than_its_recorded_size_is_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, parse_lane: CountingParseLane
+) -> None:
+    agent_id = uuid.uuid4()
+    storage = BoundsRecordingStorage(str(tmp_path))
+    data = _fixture("scanned.pdf")
+    key = f"{agent_id}/workspace/scan.pdf"
+    await storage.write_bytes(key, data)
+    await storage.write_bytes(f"{agent_id}/workspace/scan.md", b"recognized words " * 100_000)
+    monkeypatch.setattr("app.services.storage.get_storage_backend", lambda: storage)
+    published = _published(agent_id, "scan.md", b"recognized words")
+    ocr_jobs.inputs[_job_input(data, key, owner=agent_id)] = _result(DocumentOcrState.DONE, key, published)
+    storage.bounds.clear()
+
+    answered = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
+
+    assert (published.key, published.size_bytes) in storage.bounds
+    assert max(bound for stored, bound in storage.bounds if stored == published.key) == published.size_bytes
+    assert "recognized words recognized" not in answered
 
 
 REPLACED_BYTES_DIGEST = hashlib.sha256(b"the upload before it was replaced").hexdigest()
@@ -1607,7 +1698,7 @@ async def test_read_document_when_an_ocr_job_covers_something_else_then_the_pdf_
     _, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
     key = f"{agent_id}/workspace/scan.pdf"
     job = _job_input(data, key, owner=agent_id)
-    ocr_jobs.inputs[near_miss(job)] = DocumentOcrState.PENDING
+    ocr_jobs.inputs[near_miss(job)] = _result(DocumentOcrState.PENDING, key)
 
     await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
 
@@ -1627,17 +1718,22 @@ async def test_read_document_when_the_ocr_job_was_purged_then_the_pdf_is_parsed_
     assert (parse_lane.jobs, ocr_jobs.queued) == (1, [_queued_job(data, "scan.pdf", key, agent_id=agent_id)])
 
 
-async def test_read_document_when_the_ocr_job_lookup_fails_then_the_pdf_is_parsed(
+async def test_read_document_when_the_ocr_job_lookup_fails_then_the_pdf_is_parsed_and_no_name_answers(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, parse_lane: CountingParseLane
 ) -> None:
-    _, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
+    # Given notes at both names, and a job lookup that fails.
+    storage, agent_id, _ = await _scan_in_storage(monkeypatch, tmp_path)
+    await storage.write_bytes(f"{agent_id}/workspace/scan.md", b"handwritten notes")
+    await storage.write_bytes(f"{agent_id}/workspace/scan.pdf.md", b"minutes of the user")
     ocr_jobs.input_error = ConnectionError("database unavailable")
 
     answered = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
 
-    assert "workspace/scan.md" in answered
-    queued = [_queued_job(data, "scan.pdf", f"{agent_id}/workspace/scan.pdf", agent_id=agent_id)]
-    assert (parse_lane.jobs, ocr_jobs.queued) == (1, queued)
+    # Then the PDF was parsed to find it scanned, but with its status unknown no file answers and no job is queued.
+    assert answered.startswith("Document read failed")
+    assert "handwritten notes" not in answered
+    assert "minutes of the user" not in answered
+    assert (parse_lane.jobs, ocr_jobs.queued) == (1, [])
 
 
 class ReplacedAfterFirstRange(LocalStorageBackend):
@@ -1677,7 +1773,7 @@ async def test_read_document_when_the_pdf_changes_between_ranged_reads_then_the_
     await storage.write_bytes(key, data + b"\n% incremental revision")
     monkeypatch.setattr("app.services.storage.get_storage_backend", lambda: storage)
     monkeypatch.setattr(documents, "_STORAGE_READ_CHUNK_BYTES", len(data))
-    ocr_jobs.inputs[_job_input(data, key, owner=agent_id)] = DocumentOcrState.PENDING
+    ocr_jobs.inputs[_job_input(data, key, owner=agent_id)] = _result(DocumentOcrState.PENDING, key)
 
     # When the spool ends at the old bytes, as the second range finds the end of the replacement
     _ = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
@@ -1687,45 +1783,35 @@ async def test_read_document_when_the_pdf_changes_between_ranged_reads_then_the_
     assert (parse_lane.jobs, ocr_jobs.queued) == (1, [_queued_job(data, "scan.pdf", key, agent_id=agent_id)])
 
 
-async def test_read_document_when_the_version_of_a_matched_job_cannot_be_read_then_the_pdf_is_parsed(
+async def test_read_document_when_the_version_of_a_matched_job_cannot_be_read_then_the_pdf_is_parsed_and_no_job_is_queued(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, parse_lane: CountingParseLane
 ) -> None:
     storage, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
     key = f"{agent_id}/workspace/scan.pdf"
-    ocr_jobs.inputs[_job_input(data, key, owner=agent_id)] = DocumentOcrState.PENDING
+    ocr_jobs.inputs[_job_input(data, key, owner=agent_id)] = _result(DocumentOcrState.PENDING, key)
 
     async def unavailable(_key: str, _max_bytes: int) -> StorageVersion:
         raise ConnectionError("storage unavailable")
 
     monkeypatch.setattr(storage, "get_version_bounded", unavailable)
 
-    _ = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
+    answered = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
 
-    assert (parse_lane.jobs, ocr_jobs.queued) == (1, [_queued_job(data, "scan.pdf", key, agent_id=agent_id)])
-
-
-async def test_read_document_when_only_the_key_has_an_ocr_job_then_its_status_is_no_proof_and_the_pdf_is_parsed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, parse_lane: CountingParseLane
-) -> None:
-    _, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
-    ocr_jobs.state = DocumentOcrState.PENDING
-
-    await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
-
-    assert ocr_jobs.input_lookups == [_job_input(data, f"{agent_id}/workspace/scan.pdf", owner=agent_id)]
+    assert answered.startswith("Document read failed")
     assert (parse_lane.jobs, ocr_jobs.queued) == (1, [])
 
 
-async def test_read_document_when_only_a_sidecar_exists_then_it_is_no_proof_and_the_pdf_is_parsed(
+async def test_read_document_when_only_a_sidecar_exists_then_it_is_no_proof_and_the_pdf_is_parsed_and_queued(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, parse_lane: CountingParseLane
 ) -> None:
-    storage, agent_id, _ = await _scan_in_storage(monkeypatch, tmp_path)
+    storage, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
     await storage.write_bytes(f"{agent_id}/workspace/scan.md", b"words of an older upload")
 
     answered = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
 
-    assert answered == "words of an older upload"
-    assert (parse_lane.jobs, ocr_jobs.queued) == (1, [])
+    assert "words of an older upload" not in answered
+    queued = [_queued_job(data, "scan.pdf", f"{agent_id}/workspace/scan.pdf", agent_id=agent_id)]
+    assert (parse_lane.jobs, ocr_jobs.queued) == (1, queued)
 
 
 @pytest.mark.parametrize(("scope", "parses"), [(DocumentScope.ENTERPRISE, 0), (DocumentScope.AGENT, 1)])
@@ -1745,7 +1831,7 @@ async def test_read_document_when_a_knowledge_base_pdf_has_an_ocr_job_then_only_
     await storage.write_bytes(stored, data)
     monkeypatch.setattr("app.services.storage.get_storage_backend", lambda: storage)
     owner = tenant_id if scope == DocumentScope.ENTERPRISE else agent_id
-    ocr_jobs.inputs[_job_input(data, stored, owner=owner, scope=scope)] = DocumentOcrState.PENDING
+    ocr_jobs.inputs[_job_input(data, stored, owner=owner, scope=scope)] = _result(DocumentOcrState.PENDING, stored)
 
     await documents._read_document_from_storage(
         agent_id, "enterprise_info/knowledge_base/scan.pdf", tenant_id=str(tenant_id)
@@ -1783,35 +1869,137 @@ async def test_read_document_when_a_text_file_holds_pdf_bytes_then_it_is_read_as
     assert (parse_lane.jobs, ocr_jobs.input_lookups) == (0, [])
 
 
-async def test_read_document_when_a_scan_has_a_real_ocr_job_then_only_reads_it_does_not_cover_take_a_parse_slot(
+@dataclass(slots=True)
+class ScanDesk:
+    """An agent of the database with a scanned PDF and notes beside it, read through the real job queue and worker."""
+
+    db: PersistenceDB
+    storage: LocalStorageBackend
+    ocr: FakeOCR
+    lane: CountingParseLane
+    agent_id: uuid.UUID
+    data: bytes
+
+    def key(self, name: str) -> str:
+        return f"{self.agent_id}/workspace/{name}"
+
+    async def read(self, path: str = "workspace/minutes.pdf") -> tuple[str, int]:
+        """What read_document answers for the path, and the parser slots that read took."""
+        before = self.lane.jobs
+        answer = await documents._read_document_from_storage(self.agent_id, path)
+        return answer, self.lane.jobs - before
+
+    async def run_worker(self) -> None:
+        """Claim the oldest due job of the real table and run it, with the fake OCR over the same storage."""
+        due = await self.db.admin.fetchval("SELECT clock_timestamp() + interval '1 hour'")
+        claim = await document_ocr_job_dao.claim(lease_seconds=60, max_attempts=5, now=cast("datetime", due))
+        assert claim is not None
+        await worker._run(claim)
+
+    async def job_count(self) -> int:
+        return cast("int", await self.db.admin.fetchval("SELECT count(*) FROM document_ocr_jobs"))
+
+
+@pytest.fixture
+async def desk(
     broadcast_db: PersistenceDB, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, parse_lane: CountingParseLane
-) -> None:
-    # Given a scanned PDF of an agent of the database and a parser that finds it scanned.
+) -> ScanDesk:
     _, agent_id = await owner(broadcast_db)
-    _, other_agent = await owner(broadcast_db)
     storage = LocalStorageBackend(str(tmp_path))
-    data = _fixture("scanned.pdf")
-    await storage.write_bytes(f"{agent_id}/workspace/scan.pdf", data)
-    await storage.write_bytes(f"{other_agent}/workspace/scan.pdf", data)
+    ocr = FakeOCR()
+    ocr.result = "recognized words"
     monkeypatch.setattr("app.services.storage.get_storage_backend", lambda: storage)
-    slots: list[int] = []
+    monkeypatch.setattr(worker, "get_storage_backend", lambda: storage)
+    monkeypatch.setattr(worker, "ocr_document_isolated_async", ocr)
+    monkeypatch.setattr(worker, "guest_write_section", FakeSection())
+    data = _fixture("scanned.pdf")
+    await storage.write_bytes(f"{agent_id}/workspace/minutes.pdf", data)
+    await storage.write_bytes(f"{agent_id}/workspace/minutes.md", b"handwritten notes")
+    return ScanDesk(broadcast_db, storage, ocr, parse_lane, agent_id, data)
 
-    async def read(agent: uuid.UUID) -> str:
-        before = parse_lane.jobs
-        answer = await documents._read_document_from_storage(agent, "workspace/scan.pdf")
-        slots.append(parse_lane.jobs - before)
-        return answer
 
-    # When it is read again and again, then the first read parses and queues the job, and its retry is answered by it.
-    _ = await read(agent_id)
-    _ = await read(agent_id)
-    assert await broadcast_db.admin.fetchval("SELECT count(*) FROM document_ocr_jobs") == 1
-    # And so is the read after the OCR finished and wrote its sidecar.
-    await broadcast_db.admin.execute("UPDATE document_ocr_jobs SET state = 'done', settled_at = now()")
-    await storage.write_bytes(f"{agent_id}/workspace/scan.md", b"recognized words")
-    assert await read(agent_id) == "recognized words"
-    # But a read of replaced bytes under the same key, and a read of the same bytes by another agent, parse.
-    await storage.write_bytes(f"{agent_id}/workspace/scan.pdf", data + b"\n% replaced")
-    _ = await read(agent_id)
-    _ = await read(other_agent)
-    assert slots == [1, 0, 0, 1, 1]
+async def test_read_document_when_the_worker_published_beside_handwritten_notes_then_only_its_output_answers(
+    desk: ScanDesk,
+) -> None:
+    # Given a scan with handwritten notes at the name the OCR tries first, read, retried and then OCR'd.
+    queued, queued_slots = await desk.read()
+    retried, retried_slots = await desk.read()
+    await desk.run_worker()
+    # Then the first read parsed and queued, its retry took no slot, and the worker left the notes alone.
+    assert (queued_slots, retried_slots) == (1, 0)
+    assert "workspace/minutes.md (workspace/minutes.pdf.md if that name is taken)" in queued
+    assert "in progress" in retried
+    assert await desk.storage.read_bytes(desk.key("minutes.md")) == b"handwritten notes"
+    # And the output the worker wrote answers with no slot, while the notes stay readable as the text file they are.
+    assert await desk.read() == ("recognized words", 0)
+    assert await desk.read("workspace/minutes.md") == ("handwritten notes", 0)
+    assert (await desk.job_count(), len(desk.ocr.calls)) == (1, 1)
+
+
+async def test_read_document_when_the_published_markdown_was_edited_then_it_answers_again_only_after_a_new_ocr(
+    desk: ScanDesk,
+) -> None:
+    # Given a scan whose output was published.
+    _ = await desk.read()
+    await desk.run_worker()
+    assert await desk.read() == ("recognized words", 0)
+    # When the user edits the generated Markdown.
+    await desk.storage.write_bytes(desk.key("minutes.pdf.md"), b"recognized words, corrected by hand")
+    # Then the read neither returns the edit nor starts anything, and names the file.
+    changed, slots = await desk.read()
+    assert (slots, await desk.job_count()) == (0, 1)
+    assert "workspace/minutes.pdf.md" in changed
+    assert "corrected by hand" not in changed
+    # And once the edited file is deleted, OCR is queued again and its new output answers.
+    await desk.storage.delete(desk.key("minutes.pdf.md"))
+    assert (await desk.read())[1] == 0
+    await desk.run_worker()
+    assert await desk.read() == ("recognized words", 0)
+    assert (await desk.job_count(), len(desk.ocr.calls)) == (2, 2)
+
+
+async def test_read_document_when_the_pdf_is_replaced_in_place_then_the_old_output_does_not_answer_for_the_new_bytes(
+    desk: ScanDesk,
+) -> None:
+    # Given the output of the first upload, published at the second name.
+    _ = await desk.read()
+    await desk.run_worker()
+    assert await desk.read() == ("recognized words", 0)
+    # When another scan replaces the PDF under the same name.
+    await desk.storage.write_bytes(desk.key("minutes.pdf"), desk.data + b"\n% a revised scan")
+    desk.ocr.result = "revised words"
+    # Then the old output answers nothing for it: the read parses and queues a job of its own, and both names are taken.
+    queued, slots = await desk.read()
+    assert slots == 1
+    assert "recognized words" not in queued
+    await desk.run_worker()
+    # And the collision is explained, without a parse slot, a new job or a new inference however often it is read.
+    answers = [await desk.read() for _ in range(3)]
+    assert {slots for _, slots in answers} == {0}
+    [explanation] = {answer for answer, _ in answers}
+    assert "workspace/minutes.md" in explanation
+    assert "workspace/minutes.pdf.md" in explanation
+    assert "recognized words" not in explanation
+    assert "revised words" not in explanation
+    assert (await desk.job_count(), len(desk.ocr.calls)) == (2, 2)
+    assert await desk.storage.read_bytes(desk.key("minutes.pdf.md")) == b"recognized words"
+
+
+async def test_read_document_when_the_job_expired_then_the_file_left_behind_answers_again_only_through_a_new_job(
+    desk: ScanDesk,
+) -> None:
+    # Given a scan whose output was published and whose settled job the retention purge then removed.
+    _ = await desk.read()
+    await desk.run_worker()
+    assert await desk.read() == ("recognized words", 0)
+    cutoff = cast("datetime", await desk.db.admin.fetchval("SELECT clock_timestamp() + interval '1 day'"))
+    assert await document_ocr_job_dao.purge_settled(older_than=cutoff, limit=10) == 1
+    # When the scan is read, then the file left behind is no proof: the read parses, queues and returns no text.
+    queued, slots = await desk.read()
+    assert slots == 1
+    assert "recognized words" not in queued
+    # And the new job recognizes its earlier file byte for byte, so the output answers again.
+    await desk.run_worker()
+    assert await desk.read() == ("recognized words", 0)
+    assert (await desk.job_count(), len(desk.ocr.calls)) == (1, 2)
+    assert await desk.storage.read_bytes(desk.key("minutes.pdf.md")) == b"recognized words"
