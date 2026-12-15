@@ -317,16 +317,21 @@ class S3StorageBackend(S3CreateBackend):
         """One ``DeleteObjects`` per 1000 keys, each key carrying the ETag it was listed with.
 
         The provider compares that ETag as it deletes, so a key that changed since the listing comes back refused and
-        stays. A version with no ETag matches no object and is left alone; keys the provider does not answer for raise.
+        stays. A version whose ETag no object here can have (none, or another store's) matches no object and is left
+        alone without a request; keys the provider does not answer for raise.
         """
         client = self._client_or_raise()
         results: dict[str, ConditionalWriteResult] = {}
         unconfirmed: list[str] = []
         codes: frozenset[str] = frozenset()
         for chunk in batched(versions, BATCH_KEY_LIMIT, strict=False):
-            sendable = {self._object_key(version.key): version for version in chunk if version.etag}
+            sendable = {self._object_key(version.key): version for version in chunk if self._can_carry(version.etag)}
             results.update(
-                {version.key: kept_result(version.key, exists=False) for version in chunk if not version.etag}
+                {
+                    version.key: kept_result(version.key, exists=False)
+                    for version in chunk
+                    if not self._can_carry(version.etag)
+                }
             )
             if not sendable:
                 continue
