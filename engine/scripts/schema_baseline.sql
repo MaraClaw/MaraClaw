@@ -2783,8 +2783,6 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document
     ON document_ocr_jobs (available_at, id) WHERE state = 'pending'$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_lease
     ON document_ocr_jobs (lease_expires_at, id) WHERE state = 'running'$ddl$);
-SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_latest
-    ON document_ocr_jobs (storage_key, created_at DESC, id DESC)$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_settled
     ON document_ocr_jobs (settled_at, id) WHERE settled_at IS NOT NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_agent ON document_ocr_jobs (agent_id)$ddl$);

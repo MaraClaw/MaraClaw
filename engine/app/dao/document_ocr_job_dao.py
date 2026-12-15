@@ -92,15 +92,6 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
             )
         return row is not None
 
-    async def latest_state(self, storage_key: str) -> DocumentOcrState | None:
-        async with self.session() as db:
-            state = await db.fetchval(
-                """SELECT state FROM document_ocr_jobs WHERE storage_key = %(storage_key)s
-                   ORDER BY created_at DESC, id DESC LIMIT 1""",
-                {"storage_key": storage_key},
-            )
-        return None if state is None else DocumentOcrState(state)
-
     async def latest_for_input(self, job_input: DocumentOcrInput) -> DocumentOcrJobRecord | None:
         """The newest job for exactly this original in this scope, in any state; None when there is none."""
         async with self.session() as db:
