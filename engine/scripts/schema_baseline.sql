@@ -3218,6 +3218,35 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_executions_finished_at ON trigger_executions (finished_at) WHERE status IN ('completed', 'failed')$ddl$);
 
+-- A plan with zero recipients is still a snapshot, not permission to plan a different audience after a crash.
+-- A scheduled OKR collection execution has its recipients planned once, even when there are none; a retry never plans
+-- again. Each recipient is one delivery, named by kind and id, never by display name; both leave with the execution.
+CREATE TABLE IF NOT EXISTS okr_collection_plans (
+	execution_id UUID PRIMARY KEY REFERENCES trigger_executions (id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS okr_collection_deliveries (
+	id UUID NOT NULL,
+	execution_id UUID NOT NULL,
+	target_kind VARCHAR(16) NOT NULL,
+	target_id UUID NOT NULL,
+	position INTEGER NOT NULL,
+	status VARCHAR(16) NOT NULL DEFAULT 'pending',
+	attempts INTEGER NOT NULL DEFAULT 0,
+	claim_token VARCHAR(128),
+	detail TEXT,
+	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+	updated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+	PRIMARY KEY (id),
+	CONSTRAINT uq_okr_collection_delivery_target UNIQUE (execution_id, target_kind, target_id),
+	CONSTRAINT ck_okr_collection_delivery_kind CHECK (target_kind IN ('member', 'agent')),
+	CONSTRAINT ck_okr_collection_delivery_status CHECK (
+		status IN ('pending', 'sending', 'sent', 'ineligible', 'failed', 'uncertain')
+	),
+	CONSTRAINT ck_okr_collection_delivery_attempts CHECK (attempts >= 0),
+	FOREIGN KEY(execution_id) REFERENCES okr_collection_plans (execution_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS tavily_api_keys (
 	id UUID NOT NULL,
 	tenant_id UUID,
