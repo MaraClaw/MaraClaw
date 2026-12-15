@@ -153,14 +153,14 @@ def open_storage(
     """Builds the backend the way the facade does for STORAGE_BACKEND=gcs and closes its lane when the test ends."""
     lanes: list[ManagedGCSStorageBackend] = []
 
-    def build(*, fallback: bool = False, root: Path = tmp_path / "legacy") -> StorageBackend:
+    def build(*, fallback: bool = False, root: Path = tmp_path / "legacy", mirror: bool = False) -> StorageBackend:
         settings = Settings.model_construct(
             STORAGE_BACKEND="gcs",
             GCS_BUCKET=BUCKET,
             GCS_PREFIX=ROOT,
             STORAGE_LOCAL_ROOT=str(root),
             STORAGE_LOCAL_FALLBACK_ENABLED=fallback,
-            WORKSPACE_MIRROR_ENABLED=False,
+            WORKSPACE_MIRROR_ENABLED=mirror,
         )
         monkeypatch.setattr(facade, "get_settings", lambda: settings)
         backend = facade._new_storage_backend()
@@ -424,3 +424,39 @@ async def test_a_provider_failure_mid_rewrite_raises_and_is_never_reported_as_a_
 
     assert [call.status for call in gcs.calls("rewrite")] == [200, 503]
     assert (gcs.stored(destination), gcs.stored(draft)) == (b"yesterday's report", b"the draft")
+
+
+@pytest.mark.parametrize("report", [None, b"yesterday's report"], ids=["absence", "version"])
+@pytest.mark.parametrize("rival", [False, True], ids=["unchanged", "rival"])
+async def test_a_legacy_only_source_lands_in_the_bucket_only_while_the_destination_is_as_it_was_read(
+    gcs: FakeGCS, open_storage: Callable[..., StorageBackend], tmp_path: Path, report: bytes | None, rival: bool
+) -> None:
+    parent = f"state-snapshots/{uuid4()}"
+    draft, destination = f"{parent}/draft.md", f"{parent}/report.md"
+    (tmp_path / draft).parent.mkdir(parents=True)
+    (tmp_path / draft).write_bytes(b"legacy draft")
+    storage = open_storage(fallback=True, root=tmp_path, mirror=True)
+    if report is not None:
+        _ = await storage.create_bytes_if_absent(destination, report)
+    # The mirror serves the legacy file by its own version, whose ETag is a SHA-256 and so no generation of the bucket.
+    request = CopyRequest(await storage.get_version(draft), destination, await storage.get_version(destination))
+    assert len(request.source.etag) == 64
+    read_as = "0" if report is None else gcs.generation(destination)
+    if rival:
+        await storage.write_bytes(destination, b"their report, written while the move ran")
+
+    result = (await storage.copy_batch_if_match([request]))[draft]
+
+    assert (result.ok, result.conflict, result.destination_conflict) == (not rival, rival, rival)
+    assert gcs.stored(destination) == (b"their report, written while the move ran" if rival else b"legacy draft")
+    assert (tmp_path / draft).read_bytes() == b"legacy draft"
+    assert gcs.calls("rewrite") == []
+    assert gcs.calls("upload")[-1].params["ifGenerationMatch"] == read_as
+    assert_only_generations_matched(gcs)
+
+
+def assert_only_generations_matched(gcs: FakeGCS) -> None:
+    """Every generation any request asked the bucket to match is one a bucket can number an object with."""
+    names = ("ifGenerationMatch", "ifSourceGenerationMatch")
+    matched = {value for call in gcs.sent for name in names if (value := call.params.get(name)) is not None}
+    assert all(value.isdigit() and len(value) <= 19 for value in matched)

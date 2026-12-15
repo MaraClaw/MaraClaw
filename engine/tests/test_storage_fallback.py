@@ -833,6 +833,128 @@ async def test_fallback_batch_copy_takes_legacy_only_sources_without_promoting_t
     assert not await primary.exists("s/old")
 
 
+async def copy_world(tmp_path: Path) -> tuple[FallbackStorageBackend, LocalStorageBackend, LocalStorageBackend]:
+    """A fallback that never promotes, over a primary and a legacy side that are both plain folders."""
+    primary, legacy = LocalStorageBackend(str(tmp_path / "p")), LocalStorageBackend(str(tmp_path / "l"))
+    return FallbackStorageBackend(primary, legacy, promote=False), primary, legacy
+
+
+async def copy_request(storage: StorageBackend, destination: str = "t/report") -> CopyRequest:
+    """The draft and the destination exactly as the caller read them, before anybody else touched anything."""
+    return CopyRequest(await storage.get_version("s/draft"), destination, await storage.get_version(destination))
+
+
+@pytest.mark.parametrize("race", ["edited", "disappeared", "primary_winner", "destination_created"])
+async def test_legacy_copy_checks_the_source_and_destination_after_materializing(
+    tmp_path: Path, temp_root: Path, monkeypatch: pytest.MonkeyPatch, race: str
+):
+    storage, primary, legacy = await copy_world(tmp_path)
+    await legacy.write_bytes("s/draft", b"legacy draft")
+    if race != "destination_created":
+        await primary.write_bytes("t/report", b"their report")
+    request = await copy_request(storage)
+    materialize = legacy.materialize
+
+    async def changed(key: str) -> MaterializedFile:
+        file = await materialize(key)
+        if race == "edited":
+            await legacy.write_bytes(key, b"updated")
+        elif race == "disappeared":
+            await legacy.delete(key)
+        elif race == "primary_winner":
+            await primary.write_bytes(key, b"winner")
+        else:
+            await legacy.write_bytes("t/report", b"their report")
+        return file
+
+    monkeypatch.setattr(legacy, "materialize", changed)
+    result = (await storage.copy_batch_if_match([request]))["s/draft"]
+
+    assert (result.ok, result.conflict, result.destination_conflict) == (False, True, race == "destination_created")
+    assert await storage.read_bytes("t/report") == b"their report"
+    assert temp_files(temp_root) == []
+
+
+async def test_fallback_batch_copy_replaces_a_primary_destination_with_a_legacy_only_source(
+    tmp_path: Path, temp_root: Path
+):
+    storage, primary, legacy = await copy_world(tmp_path)
+    await legacy.write_bytes("s/draft", b"legacy draft")
+    await primary.write_bytes("t/report", b"yesterday's report")
+
+    result = (await storage.copy_batch_if_match([await copy_request(storage)]))["s/draft"]
+
+    assert (result.ok, result.destination_conflict) == (True, False)
+    assert await primary.read_bytes("t/report") == b"legacy draft"
+    assert not await primary.exists("s/draft")
+    assert await legacy.read_bytes("s/draft") == b"legacy draft"
+    assert temp_files(temp_root) == []
+
+
+@pytest.mark.parametrize("winner", ["primary", "legacy"])
+async def test_fallback_batch_copy_leaves_a_destination_created_after_it_was_read_as_absent(
+    tmp_path: Path, temp_root: Path, winner: str
+):
+    storage, primary, legacy = await copy_world(tmp_path)
+    await legacy.write_bytes("s/draft", b"legacy draft")
+    request = await copy_request(storage)
+    await (primary if winner == "primary" else legacy).write_bytes("t/report", b"their report")
+
+    result = (await storage.copy_batch_if_match([request]))["s/draft"]
+
+    assert (result.ok, result.conflict, result.destination_conflict) == (False, True, True)
+    assert await (primary if winner == "primary" else legacy).read_bytes("t/report") == b"their report"
+    assert await primary.exists("t/report") == (winner == "primary")
+    assert await legacy.read_bytes("s/draft") == b"legacy draft"
+    assert temp_files(temp_root) == []
+
+
+async def test_fallback_batch_copy_respects_a_legacy_file_that_occupies_the_destination(tmp_path: Path):
+    storage, primary, legacy = await copy_world(tmp_path)
+    await primary.write_bytes("s/draft", b"the draft")
+    request = await copy_request(storage)
+    await legacy.write_bytes("t/report", b"their legacy report")
+
+    result = (await storage.copy_batch_if_match([request]))["s/draft"]
+
+    assert (result.ok, result.conflict, result.destination_conflict) == (False, True, True)
+    assert not await primary.exists("t/report")
+    assert await legacy.read_bytes("t/report") == b"their legacy report"
+
+
+@pytest.mark.parametrize("edited", [False, True])
+async def test_fallback_batch_copy_replaces_a_legacy_only_destination_only_while_it_is_unchanged(
+    tmp_path: Path, edited: bool
+):
+    storage, primary, legacy = await copy_world(tmp_path)
+    await primary.write_bytes("s/draft", b"the draft")
+    await legacy.write_bytes("t/report", b"legacy report")
+    request = await copy_request(storage)
+    if edited:
+        await legacy.write_bytes("t/report", b"legacy report, edited meanwhile")
+
+    result = (await storage.copy_batch_if_match([request]))["s/draft"]
+
+    assert (result.ok, result.destination_conflict) == (not edited, edited)
+    assert await storage.read_bytes("t/report") == (b"legacy report, edited meanwhile" if edited else b"the draft")
+    assert await legacy.read_bytes("t/report") == (b"legacy report, edited meanwhile" if edited else b"legacy report")
+
+
+async def test_fallback_batch_copy_does_not_read_a_destination_conflict_as_a_missing_source(tmp_path: Path):
+    storage, primary, legacy = await copy_world(tmp_path)
+    await primary.write_bytes("s/draft", b"the draft")
+    await legacy.write_bytes("s/draft", b"a stale legacy draft")
+    await primary.write_bytes("t/report", b"yesterday's report")
+    request = await copy_request(storage)
+    await primary.delete("t/report")
+
+    result = (await storage.copy_batch_if_match([request]))["s/draft"]
+
+    assert (result.ok, result.conflict, result.destination_conflict) == (False, True, True)
+    assert not await primary.exists("t/report")
+    assert await legacy.read_bytes("s/draft") == b"a stale legacy draft"
+
+
 class StreamingBackend(MemoryStorageBackend):
     """A memory backend that reports versions and notes which keys it was asked to open a read stream for."""
 

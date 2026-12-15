@@ -22,9 +22,9 @@ from app.services.storage_runtime.base import (
     StorageSnapshot,
     StorageVersion,
     WriteCondition,
-    kept_result,
     walk_order,
 )
+from app.services.storage_runtime.fallback_copy import copy_batch
 from app.services.storage_runtime.upload_source import UploadSource
 
 
@@ -275,28 +275,7 @@ class FallbackStorageBackend(StorageBackend):
 
     @override
     async def copy_batch_if_match(self, copies: Sequence[CopyRequest]) -> dict[str, ConditionalWriteResult]:
-        """Copy inside the primary; a source only the legacy side holds is streamed from its materialized file.
-
-        Legacy files are not version-checked on the way in: the delete that follows a move checks their stamp, and
-        a file that changed in between stays in place.
-        """
-        results = await self.primary.copy_batch_if_match(copies)
-        for copy in copies:
-            if _absent_in(results[copy.source.key]):
-                results[copy.source.key] = await self._copy_legacy(copy)
-        return results
-
-    async def _copy_legacy(self, copy: CopyRequest) -> ConditionalWriteResult:
-        try:
-            legacy = await self.fallback.materialize(copy.source.key)
-        except FileNotFoundError:
-            return kept_result(copy.source.key, exists=False)
-        if legacy is None:
-            raise RuntimeError(f"Fallback file has no local copy: {copy.source.key}")
-        try:
-            return await self.primary.create_file_if_absent(copy.destination_key, legacy.path)
-        finally:
-            legacy.close()
+        return await copy_batch(self.primary, self.fallback, copies)
 
     @override
     async def open_local_file(self, key: str) -> tuple[BinaryIO, os.stat_result] | None:
