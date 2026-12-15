@@ -110,6 +110,10 @@ class GCSStorageBackend(S3StorageBackend):
     def _read_client_or_raise(self) -> S3Client:
         return self._gcs_client()
 
+    @override
+    def _can_carry(self, etag: str) -> bool:
+        return _is_generation(etag)
+
     async def overwrite_if_generation(self, key: str, payload: Payload, generation: str) -> bool:
         """Overwrite ``key`` with one request the provider applies only while the object holds ``generation``.
 

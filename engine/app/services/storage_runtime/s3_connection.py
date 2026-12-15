@@ -134,6 +134,10 @@ class S3Connection(StorageBackend):
             return False
         return "storage.googleapis.com" in self.endpoint_url
 
+    def _can_carry(self, etag: str) -> bool:
+        """Whether an object of this provider can have `etag`; a version whose ETag it cannot have matches no object."""
+        return bool(etag)
+
     def _boto_config(self) -> Config:
         """The mutation client's config: the shared endpoint settings and the SDK's own retries."""
         return self._endpoint_config()
