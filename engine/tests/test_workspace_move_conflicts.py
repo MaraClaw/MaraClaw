@@ -268,10 +268,12 @@ async def test_guest_draft_changed_before_finalization_is_not_removed_with_the_r
 
     assert world.held.get(REPORT) == b"first"
     if guest_change == "none":
-        assert result.ok and not await storage.exists(key)
+        assert result.ok
+        assert not await storage.exists(key)
         assert effects.operations == [(DRAFT, "move_source"), (REPORT, "move_destination")]
     else:
-        assert not result.ok and "finalizing" in result.message
+        assert not result.ok
+        assert "finalizing" in result.message
         assert await guest.read_bytes(f"{key}/child" if guest_change == "folder" else key) == b"later"
         assert effects.operations == [(REPORT, "move_destination")]
         assert effects.invalidated == [(REPORT,)]
