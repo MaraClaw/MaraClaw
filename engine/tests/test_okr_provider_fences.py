@@ -5,11 +5,14 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from tests.channel_wire_fixtures import LeaseLostError, Wire, configure_offline_providers, reply
+from tests.channel_wire_fixtures import LeaseLostError, Wire, configure_offline_providers, failing, reply
 
 from app.records.channel_config import ChannelConfigRecord
+from app.records.org import OrgMemberRecord
 from app.services import feishu_service
 from app.services.agent_tool_exec import channel_provider_chat as chat
+from app.services.agent_tool_exec.feishu_message import _send_feishu_message
+from app.services.okr_outreach_effects import ResultKind, classify_result
 
 
 @pytest.fixture
@@ -37,3 +40,47 @@ async def test_feishu_loses_lease_during_token_exchange(monkeypatch: pytest.Monk
     with wire.fenced(uuid4()), pytest.raises(LeaseLostError):
         await feishu_service.feishu_service.send_message(config.app_id, config.app_secret, "ou_1", "text", "hello")
     assert wire.events == ["internal", "lease"]
+
+
+@pytest.mark.parametrize(
+    ("token_ok", "status", "code", "expected"),
+    [
+        (False, 200, 0, ResultKind.FAILED),
+        (True, 503, 0, ResultKind.UNCERTAIN),
+        (True, 503, 123, ResultKind.UNCERTAIN),
+        (True, 200, False, ResultKind.UNCERTAIN),
+        (True, 200, 123, ResultKind.FAILED),
+        (True, 200, 0, ResultKind.CONFIRMED),
+    ],
+)
+async def test_feishu_retries_only_a_known_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+    config: ChannelConfigRecord,
+    token_ok: bool,
+    status: int,
+    code: int,
+    expected: ResultKind,
+):
+    monkeypatch.setattr(chat.channel_config_dao, "get_for_agent", AsyncMock(return_value=config))
+    monkeypatch.setattr("app.services.agent_tool_exec.feishu_message._save_outgoing_to_feishu_session", AsyncMock())
+    token: dict[str, object] = {"app_access_token": "token", "expire": 7200} if token_ok else {"code": 999}
+    wire = Wire(monkeypatch, {"internal": reply(200, token), "messages": reply(status, {"code": code})})
+    member = OrgMemberRecord(id=uuid4(), name="Alex", external_id="ou_1")
+    with wire.fenced(member.id):
+        result = await _send_feishu_message(
+            config.agent_id, {"member_name": "Alex", "message": "check in"}, member=member
+        )
+    assert wire.count("messages") == int(token_ok)
+    assert classify_result("send_channel_message", result).kind == expected
+
+
+async def test_feishu_token_timeout_is_safe_to_retry(monkeypatch: pytest.MonkeyPatch, config: ChannelConfigRecord):
+    monkeypatch.setattr(chat.channel_config_dao, "get_for_agent", AsyncMock(return_value=config))
+    member = OrgMemberRecord(id=uuid4(), name="Alex", external_id="ou_1")
+    wire = Wire(monkeypatch, {"internal": failing(httpx.ReadTimeout)})
+    with wire.fenced(member.id):
+        result = await _send_feishu_message(
+            config.agent_id, {"member_name": "Alex", "message": "check in"}, member=member
+        )
+    assert wire.count("messages") == 0
+    assert classify_result("send_channel_message", result).kind == ResultKind.FAILED
