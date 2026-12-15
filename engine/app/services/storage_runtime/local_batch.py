@@ -60,7 +60,7 @@ def _delete_if_unchanged(root: Path, version: StorageVersion) -> ConditionalWrit
             raise StorageLinkRefusedError
         if not stat.S_ISREG(info.st_mode) or local_version_stamp(info) != token_stamp(version.version_id):
             return kept_result(version.key, exists=True)
-        if not holds_digest(directory, name, token_digest(version.version_id)):
+        if not holds_digest(directory, name, token_digest(version.version_id), info):
             return kept_result(version.key, exists=True)
         os.unlink(name, dir_fd=directory)
         return deleted_result(version.key)

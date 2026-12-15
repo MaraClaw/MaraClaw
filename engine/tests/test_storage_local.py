@@ -5,12 +5,13 @@ import os
 import shutil
 from collections.abc import Iterator
 from contextlib import AbstractContextManager
+from io import FileIO
 from multiprocessing.connection import Connection
 from multiprocessing.synchronize import Barrier
 from pathlib import Path
 from stat import S_IMODE
 from threading import Event, get_ident
-from typing import BinaryIO
+from typing import BinaryIO, override
 
 import anyio
 import pytest
@@ -1126,3 +1127,47 @@ async def test_local_batch_delete_checks_the_hash_a_full_version_carries(tmp_pat
 
     assert (result.ok, result.conflict) == (not edited, edited)
     assert (tmp_path / "d" / "a").exists() == edited
+
+
+@pytest.mark.parametrize("operation", ["delete", "replace"])
+@pytest.mark.parametrize("change", ["rename", "rewrite"])
+async def test_a_path_changed_during_digest_verification_is_not_mutated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str, change: str
+):
+    original = b"a" * (2 * 1024 * 1024)
+    edited = b"b" + original[1:]
+    backend, request = await seeded_copy(tmp_path, destination=original)
+    path = tmp_path / "t" / "report"
+    before = path.stat()
+    raced = False
+
+    class CompetingRead(FileIO):
+        @override
+        def read(self, size: int | None = -1, /) -> bytes:
+            nonlocal raced
+            chunk = super().read(size)
+            assert isinstance(chunk, bytes)
+            if not raced and os.path.samestat(before, os.fstat(self.fileno())):
+                assert chunk
+                assert len(chunk) < len(original)
+                raced = True
+                if change == "rename":
+                    replacement = tmp_path / "new"
+                    _ = replacement.write_bytes(edited)
+                    _ = replacement.replace(path)
+                else:
+                    with path.open("r+b") as writer:
+                        _ = writer.write(b"b")
+                    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            return chunk
+
+    monkeypatch.setattr(local_create, "FileIO", CompetingRead)
+    if operation == "delete":
+        assert request.destination_version is not None
+        result = (await backend.delete_batch_if_match([request.destination_version]))["t/report"]
+    else:
+        result = (await backend.copy_batch_if_match([request]))["s/draft"]
+
+    assert raced
+    assert (result.ok, result.conflict, result.destination_conflict) == (False, True, operation == "replace")
+    assert left_in(path.parent) == {"report": edited}

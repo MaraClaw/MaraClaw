@@ -16,6 +16,8 @@ from uuid import uuid4
 from app.services.storage_runtime.base import StorageLinkRefusedError
 from app.services.storage_runtime.local_contained import (
     contained_parent,
+    entry_identity,
+    entry_unchanged,
     local_version_stamp,
     refuse_if_link,
     token_digest,
@@ -49,7 +51,7 @@ def _regular_mode(directory: int, name: str) -> int | None:
     return stat.S_IMODE(info.st_mode) if stat.S_ISREG(info.st_mode) else None
 
 
-def holds_digest(directory: int, name: str, digest: str) -> bool:
+def holds_digest(directory: int, name: str, digest: str, expected: os.stat_result) -> bool:
     """Whether the regular file `name` in `directory` hashes to `digest`; an empty digest asks for nothing.
 
     A listing's version carries no hash, so only a hashed version can fail here. A file that is not a regular file, is
@@ -64,14 +66,17 @@ def holds_digest(directory: int, name: str, digest: str) -> bool:
     except OSError as error:
         refuse_if_link(directory, name, error)
         raise
-    with FileIO(fd, "rb") as stream:
+    try:
         before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode):
+        if not stat.S_ISREG(before.st_mode) or entry_identity(before) != entry_identity(expected):
             return False
         hasher = hashlib.sha256()
-        while chunk := stream.read(_COPY_CHUNK_BYTES):
-            hasher.update(chunk)
-        return hasher.hexdigest() == digest and local_version_stamp(os.fstat(fd)) == local_version_stamp(before)
+        with FileIO(fd, "rb", closefd=False) as stream:
+            while chunk := stream.read(_COPY_CHUNK_BYTES):
+                hasher.update(chunk)
+        return hasher.hexdigest() == digest and entry_unchanged(directory, name, before, os.fstat(fd))
+    finally:
+        os.close(fd)
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +105,7 @@ class StagedFile:
 
     def holds(self, digest: str) -> bool:
         """Whether the staged bytes hash to `digest`; an empty digest asks for nothing."""
-        return holds_digest(self.directory, self.temporary, digest)
+        return holds_digest(self.directory, self.temporary, digest, self.info)
 
     def replace(self, version_id: str | None) -> bool:
         """Rename over the file at the destination name, whole or not at all; with a `version_id`, only while it holds.
@@ -123,7 +128,7 @@ class StagedFile:
                 raise OSError(f"Refusing to replace a non-file storage path: {self.name}")
             if version_id is not None and (
                 local_version_stamp(current) != token_stamp(version_id)
-                or not holds_digest(self.directory, self.name, token_digest(version_id))
+                or not holds_digest(self.directory, self.name, token_digest(version_id), current)
             ):
                 return False
         os.replace(self.temporary, self.name, src_dir_fd=self.directory, dst_dir_fd=self.directory)
