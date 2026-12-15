@@ -239,3 +239,16 @@ async def test_a_copy_that_may_have_landed_keeps_the_destination_charged_and_blo
         await world.backend.write_bytes(report, b"new")
     again = (await world.backend.copy_batch_if_match([request]))[draft]
     assert (again.ok, again.destination_conflict, world.s3.state.count("COPY", report)) == (False, True, 1)
+
+
+async def test_a_move_whose_copy_may_have_landed_reports_nothing_and_loses_nothing(quota_world: StorageWorld):
+    world = quota_world
+    world.scale(LIMIT, CEILING)
+    agent, draft, report = await world.seed_move(draft=b"d" * 300, report=b"r" * 100)
+    world.s3.state.put_faults[report] = "reject_500"
+
+    with pytest.raises(StorageKeyPendingError):
+        _ = await world.move(agent, DRAFT, REPORT, overwrite=True)
+
+    assert (world.stored(report), world.stored(draft), await world.usage(agent)) == (b"r" * 100, b"d" * 300, 600)
+    assert (await world.revisions(agent), world.invalidated) == ([], [])
