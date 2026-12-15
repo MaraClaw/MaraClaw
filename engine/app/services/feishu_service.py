@@ -27,6 +27,7 @@ from app.core.json_types import (
     object_list_from_row,
 )
 from app.core.outbound_transport import public_http_client
+from app.services.agent_tool_exec.delivery_target import ensure_lease_held
 from app.services.channels.media_limits import read_capped
 from app.services.document_parser import IMAGE_UPLOAD_MAX_BYTES, MAX_INPUT_BYTES
 from app.services.im_token_cache import ImTokenKey, ImTokenRefusedError, MintedToken, get_or_mint_im_token
@@ -298,6 +299,7 @@ class FeishuService:
             app_token = ""
         async with httpx.AsyncClient() as client:
             typed_client: httpx.AsyncClient = client
+            await ensure_lease_held()
             resp: httpx.Response = await typed_client.post(
                 f"{FEISHU_SEND_MSG_URL}?receive_id_type={receive_id_type}",
                 json={
