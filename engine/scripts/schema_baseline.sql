@@ -1264,6 +1264,14 @@ CREATE TABLE IF NOT EXISTS company_transfer_runtime_cleanup (
     completed_at TIMESTAMPTZ
 );
 
+-- Legacy pending intents are due immediately. Skip the ALTER on reruns so writers are not blocked.
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='company_transfer_runtime_cleanup'::regclass
+                   AND attname='next_attempt_at' AND NOT attisdropped) THEN
+        ALTER TABLE company_transfer_runtime_cleanup ADD COLUMN next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now();
+    END IF;
+END $$;
+
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_company_transfer_cleanup_pending
 ON company_transfer_runtime_cleanup(created_at,agent_id) WHERE state='pending'$ddl$);
 -- The retry scan reads pending intents in the order they fall due.
