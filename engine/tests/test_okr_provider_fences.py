@@ -1,5 +1,6 @@
 """The execution must still own its recipient when a provider request leaves the engine."""
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -134,6 +135,23 @@ async def test_google_renews_token_but_cannot_post_again_after_lease_loss(monkey
         with wire.fenced(uuid4()), pytest.raises(LeaseLostError):
             await google_chat.post_chat_message(client, {}, "spaces/R", token="old", params={}, payload={"text": "ok"})
     assert wire.events == ["lease", "messages", "lease"]
+
+
+async def test_a_reminder_cannot_use_another_members_google_chat_space(
+    monkeypatch: pytest.MonkeyPatch, config: ChannelConfigRecord
+):
+    member = OrgMemberRecord(id=uuid4(), name="Alex", user_id=uuid4())
+    monkeypatch.setattr(chat.agent_dao, "get", AsyncMock(return_value=None))
+    monkeypatch.setattr(chat, "linked_platform_user", AsyncMock(return_value=SimpleNamespace(id=member.user_id)))
+    monkeypatch.setattr(chat.chat_session_dao, "list_for_user", AsyncMock(return_value=[]))
+    other = SimpleNamespace(is_group=False, external_conv_id="google_chat_spaces/OTHER")
+    monkeypatch.setattr(chat.chat_session_dao, "list_for_agent_channel", AsyncMock(return_value=[other]))
+    post = AsyncMock()
+    monkeypatch.setattr(google_chat, "send_google_chat_message", post)
+    with Wire(monkeypatch, {}).fenced(member.id):
+        result = await chat._send_google_chat_message(config.agent_id, "Alex", "hello", member)
+    post.assert_not_awaited()
+    assert result.startswith("❌")
 
 
 @pytest.mark.parametrize("response", [{}, {"errcode": 0, "invaliduser": "alex"}])

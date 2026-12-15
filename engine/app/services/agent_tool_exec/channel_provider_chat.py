@@ -161,7 +161,13 @@ async def _send_google_chat_message(
         # Prefer DM sessions owned by the member, then agent-scoped google_chat sessions
         # (includes creator-owned group rooms the member previously messaged).
         dm_sessions = await chat_session_dao.list_for_user(agent_id=agent_id, user_id=platform_user.id)
-        session = next((s for s in dm_sessions if s.source_channel == "google_chat"), None)
+        fenced = delivery_target.get() is not None
+        session = next(
+            (s for s in dm_sessions if s.source_channel == "google_chat" and not (fenced and s.is_group)), None
+        )
+        if session is None and fenced:
+            # A workspace-wide space cannot prove delivery to this particular member.
+            return requires_first_message
         if session is None:
             channel_sessions = await chat_session_dao.list_for_agent_channel(
                 agent_id=agent_id,
