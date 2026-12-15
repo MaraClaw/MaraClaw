@@ -13,15 +13,18 @@ from tests.test_transaction_boundaries import pool
 from tests.transaction_pool_fakes import CountingPool
 
 from app.core.json_types import JsonObject
+from app.dao.okr_collection_delivery_dao import DeliveryFence, DeliveryFenceError
 from app.dao.okr_dao import company_report_dao, member_daily_report_dao
 from app.db.session import get_connection
 from app.records.agent import AgentRecord
 from app.records.llm import LLMModelRecord
 from app.records.okr import CompanyReportRecord, MemberDailyReportRecord
+from app.records.okr_collection_delivery import DeliveryTally
 from app.records.trigger import AgentTriggerRecord
 from app.services import okr_report_generation as generation, okr_reporting as reporting
 from app.services.llm.provider_health import Admission, is_unavailable, model_key
 from app.services.llm.retry_policy import LLMHTTPError
+from app.services.okr_collection_run import CollectionRun
 from app.services.trigger_runtime import okr
 from app.services.trigger_runtime.executions import ExecutionLeaseLostError
 
@@ -477,8 +480,14 @@ class SettingsDb:
         return self.row
 
 
+EXECUTION = uuid4()
+TOKEN = "worker:token"
+
+
 def firing(name: str, period: str | None = "2026-11-25") -> AgentTriggerRecord:
-    config: JsonObject = {} if period is None else {"okr_period": period}
+    config: JsonObject = {"_execution_id": str(EXECUTION), "_lease_token": TOKEN}
+    if period is not None:
+        config["okr_period"] = period
     return AgentTriggerRecord(uuid4(), uuid4(), name=name, type="cron", config=config)
 
 
@@ -497,14 +506,15 @@ def okr_run(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         yield SettingsDb(state.settings)
 
     def recorder(label: str) -> AsyncMock:
-        async def call(*args: object, **kwargs: object) -> None:
+        async def call(*args: object, **kwargs: object) -> DeliveryTally | None:
             state.calls.append((label, args, kwargs))
+            return DeliveryTally() if label == "collection" else None
 
         return AsyncMock(side_effect=call)
 
     monkeypatch.setattr(okr, "agent_dao", SimpleNamespace(get=AsyncMock(return_value=state.agent)))
     monkeypatch.setattr(okr, "connection_ctx", connection)
-    monkeypatch.setattr(okr, "trigger_daily_collection_for_tenant", recorder("collection"))
+    monkeypatch.setattr(okr, "run_collection", recorder("collection"))
     monkeypatch.setattr(reporting, "generate_company_daily_report", recorder("daily"))
     monkeypatch.setattr(reporting, "generate_company_weekly_report", recorder("weekly"))
     monkeypatch.setattr(reporting, "generate_company_monthly_report", recorder("monthly"))
@@ -529,8 +539,13 @@ async def test_okr_execution_runs_for_the_period_it_is_keyed_by(
     # Then the one matching generation or send ran for exactly that period, never for the current date
     [(called, args, kwargs)] = okr_run.calls
     assert called == label
-    assert args == (okr_run.tenant_id, date(2026, 11, 25))
-    assert kwargs == ({"guard": guard} if label == "collection" else {})
+    day = date(2026, 11, 25)
+    if label == "collection":
+        assert args == (CollectionRun(DeliveryFence(EXECUTION, TOKEN), okr_run.tenant_id, day),)
+        assert kwargs == {"guard": guard}
+    else:
+        assert args == (okr_run.tenant_id, day)
+        assert kwargs == {}
     guard.assert_called()
 
 
@@ -576,4 +591,47 @@ async def test_okr_execution_stops_before_sending_once_the_lease_is_lost(okr_run
     # When the execution runs, Then the lost lease stops it before any send or generation
     with pytest.raises(ExecutionLeaseLostError):
         await okr.run_okr_firing(firing("daily_okr_collection"), guard=lost)
+    assert okr_run.calls == []
+
+
+@pytest.mark.parametrize(
+    ("tally", "outcome"),
+    [
+        (DeliveryTally(sent=3, ineligible=1), None),
+        (DeliveryTally(sent=1, pending=2, uncertain=1), okr.CollectionIncompleteError),
+        (DeliveryTally(sent=1, failed=1), okr.CollectionUnresolvedError),
+        (DeliveryTally(sent=1, uncertain=1), okr.CollectionUnresolvedError),
+    ],
+)
+async def test_collection_settles_by_what_its_recipients_persisted(
+    okr_run: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tally: DeliveryTally, outcome: type[Exception] | None
+) -> None:
+    # Given a collection whose recipients stand as persisted
+    monkeypatch.setattr(okr, "run_collection", AsyncMock(return_value=tally))
+    # When it finishes, Then it completes only with nothing left to retry or unresolved, and says why it did not
+    if outcome is None:
+        await okr.run_okr_firing(firing("daily_okr_collection"), guard=Mock())
+        return
+    with pytest.raises(outcome, match="2026-11-25"):
+        await okr.run_okr_firing(firing("daily_okr_collection"), guard=Mock())
+
+
+async def test_a_delivery_fence_lost_during_a_collection_is_a_lease_loss(
+    okr_run: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a collection whose ledger write finds another worker owns the execution
+    monkeypatch.setattr(okr, "run_collection", AsyncMock(side_effect=DeliveryFenceError("replaced")))
+    # When it runs, Then the invocation stops as a lease loss, not as a retryable failure
+    with pytest.raises(ExecutionLeaseLostError, match="replaced"):
+        await okr.run_okr_firing(firing("daily_okr_collection"), guard=Mock())
+
+
+async def test_a_collection_without_an_execution_lease_fails_so_it_is_retried(okr_run: SimpleNamespace) -> None:
+    # Given a collection firing that does not name the execution it runs for
+    bare = AgentTriggerRecord(
+        uuid4(), uuid4(), name="daily_okr_collection", type="cron", config={"okr_period": "2026-11-25"}
+    )
+    # When it runs, Then it raises before sending anything instead of sending untracked
+    with pytest.raises(ValueError, match="execution lease"):
+        await okr.run_okr_firing(bare, guard=Mock())
     assert okr_run.calls == []
