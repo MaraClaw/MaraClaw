@@ -143,6 +143,22 @@ def local_version_stamp(info: os.stat_result) -> str:
     return f"{info.st_mtime_ns}:{info.st_size}"
 
 
+def entry_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    """Inode and change times for a single read; restoring mtime does not restore ctime."""
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def entry_unchanged(directory: int, name: str, before: os.stat_result, after: os.stat_result) -> bool:
+    """The descriptor stayed stable and the directory entry still names that exact file."""
+    if entry_identity(before) != entry_identity(after):
+        return False
+    try:
+        current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return entry_identity(after) == entry_identity(current)
+
+
 def local_version_token(info: os.stat_result, file_hash: str | None) -> str:
     return f"{local_version_stamp(info)}:{file_hash or ''}"
 
