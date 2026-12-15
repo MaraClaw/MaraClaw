@@ -1112,3 +1112,17 @@ async def test_local_batch_copy_refuses_a_destination_edited_in_place_with_its_s
     assert (result.ok, result.conflict, result.destination_conflict) == (False, True, True)
     assert left_in(tmp_path / "t") == {"report": b"YESTERDAY'S REPORT"}
     assert (tmp_path / "s" / "draft").read_bytes() == b"the draft"
+
+
+@pytest.mark.parametrize("edited", [False, True])
+async def test_local_batch_delete_checks_the_hash_a_full_version_carries(tmp_path: Path, edited: bool):
+    backend = LocalStorageBackend(str(tmp_path))
+    await backend.write_bytes("d/a", b"old text")
+    version = await backend.get_version("d/a")
+    if edited:
+        edit_keeping_the_stamp(tmp_path / "d" / "a", b"new text")
+
+    result = (await backend.delete_batch_if_match([version]))["d/a"]
+
+    assert (result.ok, result.conflict) == (not edited, edited)
+    assert (tmp_path / "d" / "a").exists() == edited
