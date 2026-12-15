@@ -122,6 +122,33 @@ docker exec -it maraclaw-stress psql -U stress
 
 `stress_plan` holds each probe's plan as JSON (`plan`) and as text (`plan_text`), `stress_tx` the raw pgbench log lines, and `stress_meta`, `stress_run` and `stress_check` the rest of the report. The report reads the views `stress_plan_summary` and `stress_tx_parsed`. Remove the container with `docker stop maraclaw-stress`.
 
+## Application pool sweep
+
+Use [`scripts/benchmark_db_pool.py`](../../scripts/benchmark_db_pool.py) to compare main-pool sizes, separately from the pgbench workload above. HTTPX sends `GET /api/health` through the real FastAPI app [in process](https://www.python-httpx.org/advanced/transports/#asgi-transport). Each successful request checks out a psycopg connection, runs `SELECT 1` and returns it. There is no lifespan, schema setup, seeding or HTTP network hop. This measures the pool and request path, not authenticated CRUD, chat throughput or a production sizing recommendation.
+
+From `engine/`, use **only a dedicated, disposable PostgreSQL server**. For an already running `scripts/pg-throwaway.sh` instance:
+
+```bash
+# Smoke test, then the default sweep
+BENCHMARK_DB_DSN="$(scripts/pg-throwaway.sh dsn)" .venv/bin/python -m scripts.benchmark_db_pool \
+  --sizes 1,2 --concurrency 4 --requests 12 --warmup 4 --connection-budget 3
+BENCHMARK_DB_DSN="$(scripts/pg-throwaway.sh dsn)" .venv/bin/python -m scripts.benchmark_db_pool
+```
+
+For another disposable instance, set `BENCHMARK_DB_DSN` in the environment, never on the argument list. Only `postgresql://user:password@127.0.0.1:port/name_test` is accepted (ASCII letters, digits and underscores, also dots and hyphens in credentials; no query options). The CLI ignores `.env`, `DATABASE_URL` and inherited libpq options. A loopback address and `_test` suffix cannot establish that a server is disposable; do not use a tunnel or a shared server.
+
+The default sweep opens one fixed-size pool at a time (`5,10,15,20,30,40`), waits for it to fill, warms up with 100 requests, then measures 1,000 with 48 closed-loop workers. `--connection-budget` (default 41, maximum 64) must cover the **largest** size plus one observer. Before the first pool opens, the observer also checks [PostgreSQL's connection limits](https://www.postgresql.org/docs/current/runtime-config-connection.html) minus reserved slots and current clients, leaving five ordinary slots spare. The sweep has a 120-second deadline.
+
+Read one JSON line per size. Compare only `ok: true` runs at identical load. Failed warmups, non-200 responses or missing pool observations make the run exit nonzero. Setup failures also exit nonzero.
+
+- `success_rps` counts only HTTP 200s per measured second. `error_rate` is the fraction of all measured requests that were not 200, including `http_503_rate`. Response p95/p99 (ms) include failed responses.
+- `checkout_*` and `hold_*` use differences in the engine's `pool="main"` histogram buckets across the measured interval only. Percentiles are bucket upper bounds in ms, not raw timings; `null` means no observations or overflow. Failed checkouts have no hold sample.
+- `lock_samples` and `max_lock_waiters` summarize `pg_stat_activity` sessions waiting on `Lock` in this database, sampled about every 100 ms. Short waits can be missed. For database CPU, run [`docker stats`](https://docs.docker.com/reference/cli/docker/container/stats/#format) in another terminal during the sweep and stop it with Ctrl-C:
+
+```bash
+docker stats --format '{{.Name}} {{.CPUPerc}}' maraclaw-pg-throwaway
+```
+
 ## Regression tests
 
 `run-regression-tests.sh` starts `maraclaw-stress-tests` on a free localhost port, points the DSN variables of the CI `lifecycle-postgres` job at it and runs four test files; each fixture creates and drops its own schema. It fails when pytest fails, and also when any test is skipped, because a skipped PostgreSQL test never reached the database.
