@@ -15,7 +15,8 @@ from app.services.agent_tool_exec import channel_provider_chat, channel_provider
 from app.services.agent_tool_exec.delivery_target import DeliveryTarget, delivery_target
 from im_token_cache_fakes import install_token_cache
 
-type Route = Callable[[httpx.Request], httpx.Response | Awaitable[httpx.Response]]
+type SyncRoute = Callable[[httpx.Request], httpx.Response]
+type Route = SyncRoute | Callable[[httpx.Request], Awaitable[httpx.Response]]
 
 
 class LeaseLostError(Exception):
@@ -59,11 +60,11 @@ class Wire:
         return self.events.count(endpoint)
 
 
-def reply(status: int, body: dict[str, object]) -> Route:
+def reply(status: int, body: dict[str, object]) -> SyncRoute:
     return lambda _request: httpx.Response(status, json=body)
 
 
-def failing(error: type[httpx.TransportError]) -> Route:
+def failing(error: type[httpx.TransportError]) -> SyncRoute:
     def raise_error(request: httpx.Request) -> httpx.Response:
         raise error("transport failure", request=request)
 
