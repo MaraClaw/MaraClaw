@@ -23,7 +23,8 @@ Operational and reference docs live here. Keep them source-backed; this is not a
 | Agent state snapshots | `agent-state-snapshots.md` | S3 or GCS mode recovery point of the OpenClaw state the mirror does not cover: coverage, digest and quiescence checks, lock order, key layout and held markers, restore and failure classes, deletion/transfer prefix delete, SSE requirement, lifecycle rule |
 | Web search analytics | `web-search-analytics.md` | `web_search_events` capture/export; never log raw `q` / URL / body |
 | Product contracts | `chat-attachments.md`, `chat-history.md`, `company-admissions.md`, `broadcast-email-delivery.md`, `member-timezone.md`, `system-alerts.md` | One feature each; read the matching file before changing that API or table |
-| Stress tests | `stress-tests/` | Chat-turn database stress test: the recorded 2026-11-12 result, a disposable-PostgreSQL reproduction (`run-stress.sh`) and the regression-test runner; start with its `README.md` |
+| PostgreSQL connection pools | `database-pooling.md`, `database-pool-metrics.md`, `pgbouncer.md` | Deployment budgets, role sizing, alert queries and optional transaction pooling. Check `../app/db/AGENTS.md` for connection ownership. |
+| Stress tests | `stress-tests/` | Application pool-size sweep and separate chat-turn SQL stress test (recorded 2026-11-12 result, disposable-PostgreSQL reproduction and regression runner); start with its `README.md` |
 | Refactoring packets | `refactoring/` | July 2026 briefs (stale metrics). Org-sync references are historical: provider directory sync is retired. `psycopg-migration.md` is **historical dual-stack**. |
 
 Offline API contracts are documented in `../contracts/README.md`, not here.
