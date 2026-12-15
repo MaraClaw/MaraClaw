@@ -16,7 +16,9 @@ from app.records.okr_outreach import title_key
 
 MAX_KEY_RESULTS: Final = 8
 TITLE_CHARS: Final = 100
-REPLY_FORMAT: Final = "Objective: <title>; KR: <key result>; KR: <key result> (one KR clause per key result, at most 8)"
+REPLY_FORMAT: Final = (
+    f"Objective: <title>; KR: <key result>; KR: <key result> (one KR clause per key result, at most {MAX_KEY_RESULTS})"
+)
 
 _LABEL: Final = re.compile(r"\b(?P<label>krs?|key[ -]results?)[\s\d*_`]*:", re.IGNORECASE)
 _BULLET: Final = re.compile(r"\s*(?:[-*\u2022]|\d+[.)])\s+")
