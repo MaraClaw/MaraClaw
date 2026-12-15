@@ -1,5 +1,6 @@
-"""Durable OCR jobs for scanned PDFs: stored-original keys, candidate sidecar keys and the leased state."""
+"""Durable OCR jobs for scanned PDFs: stored-original keys, candidate sidecar keys, the leased state and the output."""
 
+import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -33,6 +34,51 @@ class DocumentOcrInput:
 
 
 @dataclass(frozen=True, slots=True)
+class DocumentOcrOutput:
+    """The Markdown a job published: the candidate key it holds and the identity of exactly the bytes written there."""
+
+    key: str
+    sha256: str
+    size_bytes: int
+
+    def holds(self, data: bytes) -> bool:
+        """Whether ``data`` is exactly what the job wrote: the same size and the same SHA-256."""
+        return len(data) == self.size_bytes and hashlib.sha256(data).hexdigest() == self.sha256
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentOcrOccupied:
+    """A finished OCR that published nothing because every candidate name held somebody else's file."""
+
+
+type DocumentOcrPublication = DocumentOcrOutput | DocumentOcrOccupied
+
+# The columns of a job row that carry its publication; the table's checks keep them consistent.
+PUBLICATION_COLUMNS: Final = ("publication", "output_key", "output_sha256", "output_size_bytes")
+
+
+def publication_params(publication: DocumentOcrPublication | None) -> dict[str, object]:
+    """The value of each ``PUBLICATION_COLUMNS`` column for a publication, all NULL for a job that published nothing."""
+    match publication:
+        case None:
+            values: tuple[object, ...] = (None, None, None, None)
+        case DocumentOcrOutput(key=key, sha256=sha256, size_bytes=size_bytes):
+            values = ("published", key, sha256, size_bytes)
+        case DocumentOcrOccupied():
+            values = ("occupied", None, None, None)
+    return dict(zip(PUBLICATION_COLUMNS, values, strict=True))
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentOcrResult:
+    """What the newest job for exact bytes settled on: its state, and what it published when it ended done."""
+
+    state: DocumentOcrState
+    publication: DocumentOcrPublication | None
+    sidecar_keys: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class DocumentOcrJobRecord:
     id: UUID
     scope: DocumentScope
@@ -52,13 +98,31 @@ class DocumentOcrJobRecord:
     created_at: datetime
     updated_at: datetime
     settled_at: datetime | None
+    publication: DocumentOcrPublication | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, object]) -> DocumentOcrJobRecord:
-        return _RECORD_ADAPTER.validate_python(dict(row))
+        return _RECORD_ADAPTER.validate_python({**row, "publication": _publication_of(row)})
 
 
 _RECORD_ADAPTER = TypeAdapter(DocumentOcrJobRecord)
+_OUTPUT_ADAPTER = TypeAdapter(DocumentOcrOutput)
+
+
+def _publication_of(row: Mapping[str, object]) -> DocumentOcrPublication | None:
+    """The publication a row's columns hold; the schema's checks keep them consistent, so a row never half holds one."""
+    match row["publication"]:
+        case None:
+            return None
+        case "published":
+            return _OUTPUT_ADAPTER.validate_python(
+                {"key": row["output_key"], "sha256": row["output_sha256"], "size_bytes": row["output_size_bytes"]}
+            )
+        case "occupied":
+            return DocumentOcrOccupied()
+        case unknown:
+            raise ValueError(f"Unknown OCR publication {unknown!r}")
+
 
 # The most UTF-8 bytes of OCR output a job keeps as its checkpoint. The table's CHECK holds the same number, and a longer
 # output is published without a checkpoint.

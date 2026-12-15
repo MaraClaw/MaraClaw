@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import ClassVar, Final
 from uuid import uuid4
@@ -12,13 +13,25 @@ from app.db.connection import DbConnection
 from app.db.pool import get_pool
 from app.db.session import transaction
 from app.records.document_ocr_job import (
+    PUBLICATION_COLUMNS,
     DocumentOcrCheckpoint,
     DocumentOcrInput,
     DocumentOcrJobRecord,
+    DocumentOcrPublication,
     NewDocumentOcrJob,
+    publication_params,
 )
 
 EXHAUSTED_BATCH: Final = 100
+
+
+@dataclass(frozen=True, slots=True)
+class _Settlement:
+    """How a claimed job ends: its state, the error code of a failure and the publication of a done job."""
+
+    state: DocumentOcrState
+    error: str | None = None
+    publication: DocumentOcrPublication | None = None
 
 
 @asynccontextmanager
@@ -49,6 +62,7 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
         "created_at",
         "updated_at",
         "settled_at",
+        *PUBLICATION_COLUMNS,
     )
     record_factory: Callable[[Mapping[str, object]], DocumentOcrJobRecord] = DocumentOcrJobRecord.from_row
     # A claim token changes on every reclaim, so the token alone fences a holder whose lease lapsed unclaimed.
