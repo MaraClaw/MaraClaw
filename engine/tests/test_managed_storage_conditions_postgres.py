@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from pathlib import Path
 
 import anyio
@@ -327,3 +328,111 @@ async def test_a_destination_held_by_an_unresolved_write_is_a_destination_confli
 
     assert (result.ok, result.destination_conflict, world.s3.state.count("COPY")) == (False, True, 0)
     assert await world.usage(agent) == 600
+
+
+async def test_a_draft_renamed_over_a_report_after_the_draft_changed_fails_with_the_report_in_place(
+    quota_world: StorageWorld,
+):
+    world = quota_world
+    world.scale(1000, 400)
+    agent, draft, report = await world.seed_move(draft=b"the draft I opened", report=b"yesterday's report")
+    opened = await world.backend.get_version(draft)
+    await world.backend.write_bytes(draft, b"the draft, changed since I opened it")
+
+    result = await world.move(agent, DRAFT, REPORT, overwrite=True, source_token=opened.token)
+
+    assert (result.ok, "Conflict detected" in result.message) == (False, True)
+    assert (world.stored(report), world.stored(draft)) == (
+        b"yesterday's report",
+        b"the draft, changed since I opened it",
+    )
+    assert (world.s3.state.count("COPY"), await world.usage(agent)) == (0, 18 + 36)
+    assert (await world.revisions(agent), world.invalidated) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("rival", "overwrite", "message"),
+    [
+        ("create", False, "already exists"),
+        ("create", True, "Conflict detected while replacing"),
+        ("edit", True, "Conflict detected while replacing"),
+        ("delete", True, "Conflict detected while replacing"),
+    ],
+)
+async def test_a_destination_changed_during_a_move_is_respected_up_to_publication(
+    quota_world: StorageWorld, rival: str, overwrite: bool, message: str
+):
+    world = quota_world
+    world.scale(1000, 400)
+    agent, draft, report = await world.seed_move(
+        draft=b"the draft", report=None if rival == "create" else b"old report"
+    )
+    copy = world.backend.copy_batch_if_match
+
+    async def after_another_writer(copies: Sequence[CopyRequest]) -> dict[str, ConditionalWriteResult]:
+        if rival == "delete":
+            await world.backend.delete(report)
+        else:
+            await world.backend.write_bytes(report, b"their report")
+        return await copy(copies)
+
+    world.monkeypatch.setattr(world.backend, "copy_batch_if_match", after_another_writer)
+
+    result = await world.move(agent, DRAFT, REPORT, overwrite=overwrite)
+
+    assert result.ok is False
+    assert message in result.message
+    assert REPORT in result.message
+    theirs = None if rival == "delete" else b"their report"
+    assert (world.stored(report), world.stored(draft)) == (theirs, b"the draft")
+    assert await world.usage(agent) == 9 + len(theirs or b"")
+    assert (await world.revisions(agent), world.invalidated) == ([], [])
+
+
+@pytest.mark.parametrize("change", ["edited", "removed"])
+async def test_a_draft_that_changes_after_the_copy_is_left_alone_and_only_the_copy_is_recorded(
+    quota_world: StorageWorld, change: str
+):
+    world = quota_world
+    world.scale(1000, 400)
+    agent, draft, report = await world.seed_move(draft=b"the draft", report=b"yesterday's report")
+    delete = world.backend.delete_batch_if_match
+
+    async def after_another_writer(versions: Sequence[StorageVersion]) -> dict[str, ConditionalWriteResult]:
+        if change == "removed":
+            await world.backend.delete(draft)
+        else:
+            await world.backend.write_bytes(draft, b"edited after the copy")
+        return await delete(versions)
+
+    world.monkeypatch.setattr(world.backend, "delete_batch_if_match", after_another_writer)
+
+    result = await world.move(agent, DRAFT, REPORT, overwrite=True)
+
+    assert result.ok is False
+    assert "finalizing" in result.message
+    assert REPORT in result.message
+    edited = None if change == "removed" else b"edited after the copy"
+    assert (world.stored(report), world.stored(draft)) == (b"the draft", edited)
+    assert await world.usage(agent) == 9 + len(edited or b"")
+    assert (await world.revisions(agent), world.invalidated) == ([(REPORT, "move_destination")], [(REPORT,)])
+    [published] = await world.scenario.rows(
+        "SELECT before_content, after_content FROM workspace_file_revisions WHERE agent_id = %(a)s", {"a": agent}
+    )
+    assert (published["before_content"], published["after_content"]) == ("yesterday's report", "the draft")
+
+
+async def test_a_move_over_a_report_leaves_one_file_charged_for_the_new_size_and_records_both_sides(
+    quota_world: StorageWorld,
+):
+    world = quota_world
+    world.scale(1000, 400)
+    agent, _draft, report = await world.seed_move(draft=b"the draft", report=b"yesterday's report")
+
+    result = await world.move(agent, DRAFT, REPORT, overwrite=True)
+
+    assert (result.ok, result.path) == (True, REPORT)
+    assert set(world.s3.state.objects) == {report}
+    assert (world.stored(report), await world.usage(agent)) == (b"the draft", 9)
+    assert await world.revisions(agent) == sorted([(DRAFT, "move_source"), (REPORT, "move_destination")])
+    assert world.invalidated == [(DRAFT, REPORT)]
