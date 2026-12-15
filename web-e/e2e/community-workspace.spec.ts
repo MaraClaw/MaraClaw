@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 
 import { pending, prepareAccess, source, workspaceRequests } from './admission-access-fixture'
+import { registerOkrOutreachTests } from './okr-outreach-cases'
 import { originalCompany, originalToken, prepareWorkspace } from './session-fencing-fixture'
 
 const community = { name: 'Renamed community', slug: 'renamed-community', is_default_end_user_org: true }
@@ -341,3 +342,5 @@ test('changing the objectives period keeps the reports day and an unsent draft',
   await expect(rows).toHaveText(firstDailyPage)
   expect(daily.requests).toEqual([null])
 })
+
+registerOkrOutreachTests()
