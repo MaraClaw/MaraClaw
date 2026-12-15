@@ -2393,6 +2393,14 @@ CREATE TABLE IF NOT EXISTS gateway_messages (
 	FOREIGN KEY(sender_user_id) REFERENCES users (id)
 );
 
+-- A manual OKR ask owns its reply instead of turning it into a new, autonomous A2A request.
+-- Keep that routing decision until the message goes away, even if its initiator is deleted.
+CREATE TABLE IF NOT EXISTS okr_outreach_asks (
+    message_id UUID PRIMARY KEY REFERENCES gateway_messages(id) ON DELETE CASCADE,
+    target_id UUID UNIQUE REFERENCES okr_outreach_targets(id) ON DELETE SET NULL,
+    conversation_id VARCHAR(100) NOT NULL
+);
+
 -- Explicit legacy upgrade: gateway rows created before reply bindings lack the binding column that every gateway
 -- query selects. One statement adds it nullable with the fresh foreign key so rows are kept unbound (historical
 -- transcripts are never inferred), and reruns skip.
