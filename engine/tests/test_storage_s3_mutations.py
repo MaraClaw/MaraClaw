@@ -3,12 +3,22 @@ from threading import Event, get_ident
 import anyio
 import anyio.lowlevel
 import pytest
-from botocore.exceptions import ClientError, EndpointConnectionError
+from botocore.exceptions import ClientError, EndpointConnectionError, ParamValidationError
 from botocore.stub import Stubber
 
-from app.services.storage_runtime.base import StorageConditionalRaceError
+from app.services.storage_runtime.base import (
+    AtomicCreateUnsupportedError,
+    CopyRequest,
+    StorageConditionalRaceError,
+    StorageVersion,
+)
 from app.services.storage_runtime.s3 import S3StorageBackend
 from s3_wire_server import S3Server
+
+DRAFT = StorageVersion(key="s/draft", exists=True, is_dir=False, size=9, etag="draftetag")
+REPORT = StorageVersion(key="t/report", exists=True, is_dir=False, size=5, etag="reportetag")
+ABSENT = StorageVersion(key="t/report", exists=False, is_dir=False)
+OTHER = StorageVersion(key="s/other", exists=True, is_dir=False, size=3, etag="otheretag")
 
 
 @pytest.fixture
@@ -174,5 +184,176 @@ async def test_file_create_sends_body_to_real_botocore_wire(tmp_path):
         assert result.ok
         assert server.state.objects["file"] == b"wire payload"
         assert (await backend.create_file_if_absent("file", path)).conflict
+    finally:
+        server.stop()
+
+
+@pytest.mark.parametrize(
+    ("destination", "sent"),
+    [(None, {}), (ABSENT, {"IfNoneMatch": "*"}), (REPORT, {"IfMatch": '"reportetag"'})],
+    ids=["unconditional", "absent", "version"],
+)
+async def test_copy_sends_the_destination_condition_next_to_the_source_guard(s3, destination, sent):
+    backend, stubber = s3
+    stubber.add_response(
+        "copy_object",
+        {"CopyObjectResult": {"ETag": '"new"'}},
+        {
+            "Bucket": "bucket",
+            "Key": "tenant/t/report",
+            "CopySource": {"Bucket": "bucket", "Key": "tenant/s/draft"},
+            "CopySourceIfMatch": '"draftetag"',
+            **sent,
+        },
+    )
+
+    result = (await backend.copy_batch_if_match([CopyRequest(DRAFT, "t/report", destination)]))["s/draft"]
+
+    assert (result.ok, result.destination_conflict) == (True, False)
+
+
+class CopyClient:
+    """Answers each CopyObject with the next status (200 copies) and each HeadObject with the source as it is now."""
+
+    def __init__(self, statuses: list[int], source_now: dict[str, object] | None = None):
+        self.statuses, self.source_now, self.sent = statuses, source_now, []
+
+    def copy_object(self, **kwargs: object) -> dict[str, object]:
+        self.sent.append(kwargs)
+        status = self.statuses[len(self.sent) - 1]
+        if status != 200:
+            raise refusal(status, "CopyObject")
+        return {"CopyObjectResult": {"ETag": '"new"'}}
+
+    def head_object(self, **kwargs: object) -> dict[str, object]:
+        if self.source_now is None:
+            raise refusal(404, "HeadObject")
+        return self.source_now
+
+
+def refusal(status: int, operation: str) -> ClientError:
+    return ClientError({"Error": {"Code": str(status)}, "ResponseMetadata": {"HTTPStatusCode": status}}, operation)
+
+
+@pytest.mark.parametrize(
+    ("statuses", "source_now", "expected"),
+    [
+        ([409, 409, 200], None, (True, False, True)),
+        ([412], {"ETag": '"draftetag"', "ContentLength": 9}, (False, True, True)),
+        ([404], {"ETag": '"draftetag"', "ContentLength": 9}, (False, True, False)),
+        ([412], {"ETag": '"edited"', "ContentLength": 12}, (False, False, True)),
+        ([404], None, (False, False, False)),
+    ],
+    ids=["retried-conflict", "destination-changed", "destination-gone", "source-changed", "source-gone"],
+)
+async def test_copy_tells_a_refused_destination_from_a_lost_source(monkeypatch, statuses, source_now, expected):
+    backend = S3StorageBackend(bucket="bucket")
+    client = CopyClient(statuses, source_now)
+    monkeypatch.setattr(backend, "_client_or_raise", lambda: client)
+
+    result = (await backend.copy_batch_if_match([CopyRequest(DRAFT, "t/report", REPORT)]))["s/draft"]
+
+    current = result.current_version
+    assert (result.ok, result.destination_conflict, current is not None and current.exists) == expected
+    assert len(client.sent) == len(statuses)
+    assert {call["IfMatch"] for call in client.sent} == {'"reportetag"'}
+
+
+async def test_copy_gives_up_on_a_destination_conflict_the_provider_keeps_reporting(monkeypatch):
+    backend = S3StorageBackend(bucket="bucket")
+    client = CopyClient([409, 409, 409])
+    monkeypatch.setattr(backend, "_client_or_raise", lambda: client)
+
+    with pytest.raises(StorageConditionalRaceError):
+        _ = await backend.copy_batch_if_match([CopyRequest(DRAFT, "t/report", ABSENT)])
+
+    assert len(client.sent) == 3
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "destination"),
+    [
+        ("https://storage.googleapis.com", ABSENT),
+        (None, StorageVersion(key="t/report", exists=True, is_dir=False, size=5)),
+    ],
+    ids=["gcs-endpoint", "version-without-etag"],
+)
+async def test_copy_refuses_a_destination_condition_it_cannot_enforce_before_sending_anything(
+    monkeypatch, endpoint, destination
+):
+    backend = S3StorageBackend(bucket="bucket", endpoint_url=endpoint)
+    client = CopyClient([200, 200])
+    monkeypatch.setattr(backend, "_client_or_raise", lambda: client)
+    copies = [CopyRequest(DRAFT, "t/fine"), CopyRequest(OTHER, "t/report", destination)]
+
+    with pytest.raises(AtomicCreateUnsupportedError):
+        _ = await backend.copy_batch_if_match(copies)
+
+    assert client.sent == []
+
+
+async def test_copy_reports_an_sdk_without_conditional_copies_as_unsupported_instead_of_sending_it(monkeypatch):
+    backend = S3StorageBackend(bucket="bucket")
+    sent: list[object] = []
+
+    class OldSdk:
+        def copy_object(self, **kwargs: object) -> dict[str, object]:
+            if "IfNoneMatch" in kwargs or "IfMatch" in kwargs:
+                raise ParamValidationError(report="Unknown parameter in input: IfNoneMatch")
+            sent.append(kwargs)
+            return {"CopyObjectResult": {"ETag": '"new"'}}
+
+    monkeypatch.setattr(backend, "_client_or_raise", OldSdk)
+
+    with pytest.raises(AtomicCreateUnsupportedError):
+        _ = await backend.copy_batch_if_match([CopyRequest(DRAFT, "t/report", ABSENT)])
+
+    assert sent == []
+
+
+@pytest.mark.parametrize("rival", ["create", "edit", "delete"])
+async def test_copy_leaves_what_another_writer_did_to_the_destination_on_the_wire(rival):
+    server = S3Server()
+    server.start()
+    try:
+        backend = S3StorageBackend(
+            bucket="bucket", endpoint_url=server.endpoint, access_key_id="key", secret_access_key="secret"
+        )
+        await backend.write_bytes("s/draft", b"the draft")
+        if rival != "create":
+            await backend.write_bytes("t/report", b"yesterday's report")
+        request = CopyRequest(await backend.get_version("s/draft"), "t/report", await backend.get_version("t/report"))
+        if rival == "delete":
+            await backend.delete("t/report")
+        else:
+            await backend.write_bytes("t/report", b"their report, written while the move ran")
+
+        result = (await backend.copy_batch_if_match([request]))["s/draft"]
+
+        assert (result.ok, result.conflict, result.destination_conflict) == (False, True, True)
+        assert server.state.objects.get("t/report") == (
+            None if rival == "delete" else b"their report, written while the move ran"
+        )
+        assert server.state.objects["s/draft"] == b"the draft"
+        assert server.state.calls.count(("COPY", "t/report")) == 1
+    finally:
+        server.stop()
+
+
+async def test_copy_replaces_the_destination_version_it_was_given_on_the_wire():
+    server = S3Server()
+    server.start()
+    try:
+        backend = S3StorageBackend(
+            bucket="bucket", endpoint_url=server.endpoint, access_key_id="key", secret_access_key="secret"
+        )
+        await backend.write_bytes("s/draft", b"the draft")
+        await backend.write_bytes("t/report", b"yesterday's report")
+        request = CopyRequest(await backend.get_version("s/draft"), "t/report", await backend.get_version("t/report"))
+
+        result = (await backend.copy_batch_if_match([request]))["s/draft"]
+
+        assert (result.ok, result.destination_conflict) == (True, False)
+        assert server.state.objects["t/report"] == b"the draft"
     finally:
         server.stop()
