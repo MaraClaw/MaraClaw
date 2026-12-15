@@ -98,6 +98,8 @@ async def send_wecom_message(
             _ = resp.raise_for_status()
         data = json_object_from_response(resp)
 
+        if strict and data.get("errcode") is None:
+            raise RuntimeError("WeCom did not acknowledge the message")
         if data.get("errcode") == 0:
             logger.info(f"[WeCom] Message sent to {user_id}")
             return data

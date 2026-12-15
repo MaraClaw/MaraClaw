@@ -103,3 +103,23 @@ async def test_wecom_posts_to_the_configured_agent_only_while_leased(
         result = await im._send_wecom_message(config.agent_id, "Alex", "hello", member)
     assert wire.events == (["gettoken", "lease"] if expired else ["gettoken", "lease", "send"])
     assert result.startswith("✅") is not expired
+
+
+@pytest.mark.parametrize("response", [{}, {"errcode": 0, "invaliduser": "alex"}])
+async def test_wecom_does_not_credit_a_missing_or_excluded_recipient(
+    monkeypatch: pytest.MonkeyPatch, config: ChannelConfigRecord, response: dict[str, object]
+):
+    wire = Wire(
+        monkeypatch,
+        {
+            "gettoken": reply(200, {"errcode": 0, "access_token": "token", "expires_in": 7200}),
+            "send": reply(200, response),
+        },
+    )
+    member = OrgMemberRecord(id=uuid4(), external_id="alex", name="Alex")
+    with wire.fenced(member.id):
+        result = await im._send_wecom_message(config.agent_id, "Alex", "hello", member)
+    assert wire.count("send") == 1
+    assert not result.startswith("✅")
+    if not response:
+        assert "message error:" in result
