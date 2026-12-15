@@ -40,6 +40,7 @@ from app.core.logging import logger
 from app.core.outbound_transport import public_http_client
 from app.records.channel_config import ChannelConfigRecord
 from app.services import im_token_cache
+from app.services.agent_tool_exec.delivery_target import ensure_lease_held
 from app.services.channels.google_chat_payloads import (
     GoogleChatAnnotationPayload,
     GoogleChatEventPayload,
@@ -461,9 +462,11 @@ async def post_chat_message(
     and the token that produced it.
     """
     url = f"{CHAT_API_BASE}/{space_name}/messages"
+    await ensure_lease_held()
     response = await client.post(url, params=params, headers={"Authorization": f"Bearer {token}"}, json=payload)
     if response.status_code == 401:
         token = await renew_rejected_service_account_token(sa_info, [CHAT_BOT_SCOPE], token)
+        await ensure_lease_held()
         response = await client.post(url, params=params, headers={"Authorization": f"Bearer {token}"}, json=payload)
     return response, token
 

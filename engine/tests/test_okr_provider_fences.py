@@ -13,6 +13,7 @@ from app.records.org import OrgMemberRecord
 from app.services import feishu_service
 from app.services.agent_tool_exec import channel_provider_chat as chat, channel_provider_im as im
 from app.services.agent_tool_exec.feishu_message import _send_feishu_message
+from app.services.channels import google_chat
 from app.services.okr_outreach_effects import ResultKind, classify_result
 
 
@@ -119,6 +120,20 @@ async def test_teams_renews_token_but_cannot_post_again_after_lease_loss(
     with wire.fenced(uuid4()), pytest.raises(LeaseLostError):
         await teams._send_teams_message(config, "room", {"text": "check in"})
     assert wire.events == ["lease", "activities", "lease"]
+
+
+async def test_google_renews_token_but_cannot_post_again_after_lease_loss(monkeypatch: pytest.MonkeyPatch):
+    wire = Wire(monkeypatch, {"messages": reply(401, {})})
+
+    async def renew(*_args: object) -> str:
+        wire.lose_lease()
+        return "new"
+
+    monkeypatch.setattr(google_chat, "renew_rejected_service_account_token", renew)
+    async with httpx.AsyncClient() as client:
+        with wire.fenced(uuid4()), pytest.raises(LeaseLostError):
+            await google_chat.post_chat_message(client, {}, "spaces/R", token="old", params={}, payload={"text": "ok"})
+    assert wire.events == ["lease", "messages", "lease"]
 
 
 @pytest.mark.parametrize("response", [{}, {"errcode": 0, "invaliduser": "alex"}])
