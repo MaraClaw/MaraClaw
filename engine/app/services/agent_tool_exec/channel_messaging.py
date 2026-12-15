@@ -12,6 +12,7 @@ from app.services import agent_tools
 from app.services.channels.types import outbound_provider_key
 
 from . import channel_provider_whatsapp, channel_providers
+from .delivery_target import delivery_target, destination_matches
 from .registry import ToolArguments
 
 ChannelSender = Callable[[uuid.UUID, str, str, OrgMemberRecord], Awaitable[str]]
@@ -90,6 +91,8 @@ async def _send_channel_message(agent_id: uuid.UUID, args: ToolArguments) -> str
                 )
             _relationship, target_member, provider_type = rows[0]
 
+        if delivery_target.get() is not None and not await destination_matches("member", target_member.id):
+            return "❌ The channel recipient changed; nothing was sent"
         if provider_type in (None, ""):
             if target_member.user_id:
                 platform_user = await user_dao.get_with_identity(target_member.user_id)

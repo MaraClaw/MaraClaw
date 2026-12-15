@@ -11,6 +11,7 @@ from app.db.session import transaction
 from app.schemas.chat_wire import ChatEventType
 from app.services.access_relationships import ensure_access_granted_platform_relationships
 
+from .delivery_target import destination_matches, ensure_lease_held
 from .registry import ToolArgumentMapping
 
 
@@ -53,10 +54,13 @@ async def _send_platform_message(agent_id: uuid.UUID, args: ToolArgumentMapping)
         # Agent-initiated platform messages should always go to the long-lived primary session
         from app.services.chat_session_service import ensure_primary_platform_session
 
+        if not await destination_matches("user", target_user.id):
+            return "❌ The platform recipient changed; nothing was sent"
         session = await ensure_primary_platform_session(agent_id, target_user.id)
 
         # The message and the session's last-message time commit together; the read marker and the push follow the commit.
         async with transaction():
+            await ensure_lease_held()
             _ = await chat_message_dao.insert_message(
                 agent_id=agent_id,
                 user_id=target_user.id,
