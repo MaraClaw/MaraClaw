@@ -328,3 +328,40 @@ async def test_a_batch_copy_that_does_not_fit_is_refused_before_any_provider_cal
         )
 
     assert (world.s3.state.count("COPY"), await world.usage(agent)) == (0, 50)
+
+
+async def test_a_batch_copy_with_destination_versions_refuses_only_the_files_whose_destination_changed(
+    quota_world: StorageWorld,
+):
+    world = quota_world
+    world.scale(LIMIT, CEILING)
+    agent = await world.agent()
+    await seed_tree(world, agent, 4)
+    for index in (2, 3):
+        await world.backend.write_bytes(f"{agent}/moved/{index:05d}", b"old")
+    requests = [
+        CopyRequest(version, destination, await world.backend.get_version(destination))
+        for version in await listed(world, agent)
+        for destination in [version.key.replace("/tree/", "/moved/")]
+    ]
+    await world.backend.write_bytes(f"{agent}/moved/00001", b"theirs")
+    await world.backend.write_bytes(f"{agent}/moved/00003", b"edited")
+    transactions = count_ledger_transactions(world)
+
+    results = await world.backend.copy_batch_if_match(requests)
+
+    assert transactions == [2]
+    assert {
+        key.removeprefix(f"{agent}/tree/"): (result.ok, result.destination_conflict) for key, result in results.items()
+    } == {
+        "00000": (True, False),
+        "00001": (False, True),
+        "00002": (True, False),
+        "00003": (False, True),
+    }
+    moved = {
+        key.removeprefix(f"{agent}/moved/"): data for key, data in world.s3.state.objects.items() if "/moved/" in key
+    }
+    assert moved == {"00000": b"x" * 10, "00001": b"theirs", "00002": b"x" * 10, "00003": b"edited"}
+    assert world.s3.state.count("COPY") == 4
+    assert await world.usage(agent) == 40 + 10 + 6 + 10 + 6
