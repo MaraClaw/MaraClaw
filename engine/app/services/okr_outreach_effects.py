@@ -17,6 +17,7 @@ from app.records.okr_outreach import (
     OutreachKind,
     OutreachTargetRecord,
     RecordedKeyResult,
+    title_key,
 )
 from app.records.okr_outreach_context import Channel, RecentMessage
 from app.services.agent_tool_exec.delivery_target import DeliveryTarget
@@ -270,7 +271,7 @@ class BatchObserver:
             case EffectStep.KEY_RESULT:
                 if not call.ref:
                     return "A key result needs a title."
-                if any(_same(call.ref, recorded.title) for recorded in effects.key_results):
+                if any(title_key(call.ref) == title_key(recorded.title) for recorded in effects.key_results):
                     return f'Key result "{call.ref}" is already recorded.'
                 if len(effects.key_results) >= MAX_KEY_RESULTS:
                     return "Enough key results are recorded."
