@@ -93,6 +93,16 @@ export function AgentChatPage() {
   const [uploading, setUploading] = useState<StagedAttachment | null>(null)
   // Block duplicate sends before React renders the cleared draft, without retaining sent files.
   const claimedAttachments = useRef(new WeakSet<StagedAttachment>())
+  // The toast of the last failed upload belongs to that try: the retry or the end of the stage takes it down, and only it (a bare dismiss clears every toast).
+  const uploadFailure = useRef<string | number | null>(null)
+  const dismissUploadFailure = useCallback(() => {
+    if (uploadFailure.current === null) return
+    toast.dismiss(uploadFailure.current)
+    uploadFailure.current = null
+  }, [])
+  useEffect(() => {
+    if (attachment === null) dismissUploadFailure()
+  }, [attachment, dismissUploadFailure])
   const [lines, setLines] = useState<Line[]>([])
   const [liveStore] = useState(createLiveStreamStore)
   useLayoutEffect(() => () => liveStore.reset(), [liveStore])
@@ -554,6 +564,7 @@ export function AgentChatPage() {
     const snapshot = draft
     const prose = snapshot.trim() ? buildSkillMentionContent(snapshot, installedSkillsQuery.data ?? []) : undefined
     claimedAttachments.current.add(attached)
+    dismissUploadFailure()
     setUploading(attached)
     setSlow(false)
     setRetryStartedAt(null)
@@ -579,7 +590,7 @@ export function AgentChatPage() {
       sendFn(submission)
       sent = true
     } catch (error) {
-      if (current()) toast.error(userFacingRequestError(error, translate("Upload failed")))
+      if (current()) uploadFailure.current = toast.error(userFacingRequestError(error, translate("Upload failed")))
     } finally {
       if (!sent) claimedAttachments.current.delete(attached)
       if (isCurrent()) setUploading((pending) => pending === attached ? null : pending)
