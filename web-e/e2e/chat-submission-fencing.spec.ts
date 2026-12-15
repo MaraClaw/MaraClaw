@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test'
 import { accept, chatPath, complete, firstSession, message, navigateChat, prepareChat, secondSession, submitted } from './chat-identity-fixture'
 import { originalAgent, originalUser, replacementAgent, replacementToken, writeFromOtherTab } from './session-fencing-fixture'
+import { registerUploadIdentityTests } from './chat-upload-identity-cases'
 
 const ownSession = { id: firstSession, agent_id: originalAgent.id, user_id: originalUser.id, title: 'Identity thread 1', source_channel: 'web',
   is_primary: true, writable: true, created_at: '2029-01-01T00:00:00Z', message_count: 0, unread_count: 0 }
@@ -168,3 +169,5 @@ for (const retireOwner of [false, true]) {
     }
   })
 }
+
+registerUploadIdentityTests()
