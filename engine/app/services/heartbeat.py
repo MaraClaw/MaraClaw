@@ -16,24 +16,29 @@ import asyncio
 import json
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from functools import partial
 from time import monotonic
 from typing import Final, assert_never
 
+import anyio
+
 from app.config import get_settings
 from app.core.domain.activity import ActivityAction
 from app.core.logging import logger, new_trace_id
-from app.core.notification_kinds import NotificationKind
 from app.core.tool_types import ToolDefinition
 from app.records.agent import AgentRecord
 from app.records.llm import LLMModelRecord
 from app.runtime.tasks import AdmissionClosedError, TaskAdmission, cancel_tasks, loop_progress
-from app.services.llm.finish import FINISH_PROTOCOL_REMINDER, find_finish_call, parse_tool_arguments
+from app.services import token_tracker
+from app.services.llm.base import LLMClient, LLMError
+from app.services.llm.finish import FINISH_PROTOCOL_REMINDER, FINISH_TOOL_NAME, find_finish_call, parse_tool_arguments
 from app.services.llm.provider_health import ProviderUnavailableError, ensure_available, guarded
 from app.services.llm.router import load_agent_model_bundle, select_turn_model
-from app.services.llm.types import LLMToolCall, LLMToolFunction, ToolPayload
+from app.services.llm.types import LLMMessage, LLMResponse, LLMToolCall, LLMToolFunction, ToolPayload
+from app.services.oneshot_contract import OneshotOutcome, OneshotStatus, OneshotTask, ToolVerdict
 from app.services.quota_guard import QuotaExceeded, consume_agent_llm_call
 from app.services.storage import agent_storage_key, get_storage_backend
 from app.services.storage_runtime.text_head import read_text_capped
@@ -752,301 +757,268 @@ async def start_heartbeat(*, clock: Callable[[], float] = monotonic) -> None:
             await cancel_tasks((reconciliation,))
 
 
-async def _notify_oneshot_error(
-    triggered_by_user_id: uuid.UUID | None,
-    agent_id: uuid.UUID,
-    agent_name: str,
-    error_msg: str,
-) -> None:
-    """Create a platform notification for the admin who triggered a failed oneshot task."""
-    if not triggered_by_user_id:
+@dataclass(slots=True)
+class _OneshotState:
+    """One running one-shot: what was said, what it cost and how far it got."""
+
+    agent_id: uuid.UUID
+    agent_name: str
+    creator_id: uuid.UUID
+    model: LLMModelRecord
+    client: LLMClient
+    task: OneshotTask
+    messages: list[LLMMessage]
+    tools: list[ToolDefinition] = field(default_factory=list)
+    usage: token_tracker.TokenUsage = field(default_factory=token_tracker.TokenUsage)
+    unsaved: token_tracker.TokenUsage = field(default_factory=token_tracker.TokenUsage)
+    rounds: int = 0
+
+    def ended(self, status: OneshotStatus, error: str | None = None) -> OneshotOutcome:
+        return OneshotOutcome(status, error=error, rounds=self.rounds, tokens=self.usage.total_tokens)
+
+    def finished(self, reply: str) -> OneshotOutcome:
+        return OneshotOutcome(OneshotStatus.FINISHED, reply, rounds=self.rounds, tokens=self.usage.total_tokens)
+
+
+def _arguments(function: LLMToolFunction) -> ToolPayload:
+    try:
+        return parse_tool_arguments(function.get("arguments", "{}"))
+    except json.JSONDecodeError:
+        return {}
+
+
+async def _offered_tools(agent_id: uuid.UUID, allowed: frozenset[str] | None) -> list[ToolDefinition]:
+    from app.services.agent_tools import get_agent_tools_for_llm
+
+    catalog = list(await get_agent_tools_for_llm(agent_id))
+    if allowed is None:
+        return catalog
+    return [tool for tool in catalog if tool["function"]["name"] in {*allowed, FINISH_TOOL_NAME}]
+
+
+async def _record_unsaved_usage(state: _OneshotState) -> None:
+    if state.unsaved.total_tokens <= 0:
         return
     try:
-        from app.dao.notification_dao import notification_dao
+        await token_tracker.record_token_usage(state.agent_id, state.unsaved)
+    except Exception as error:
+        logger.warning(f"[Oneshot] Failed to record token usage: {error}")
+    state.unsaved = token_tracker.TokenUsage()
 
-        _ = await notification_dao.create(
-            obj_in={
-                "user_id": triggered_by_user_id,
-                "type": NotificationKind.SYSTEM.value,
-                "title": f"{agent_name} task failed",
-                "body": error_msg[:500],
-                "link": f"/agents/{agent_id}#chat",
-                "ref_id": agent_id,
-                "sender_name": agent_name,
-                "is_read": False,
-            }
+
+async def _release(state: _OneshotState) -> None:
+    """Close the client and save the unsaved usage however the run ended, cancellation included."""
+    with anyio.CancelScope(shield=True):
+        try:
+            await state.client.close()
+        except Exception as error:
+            logger.warning(f"[Oneshot] Failed to close the LLM client: {error}")
+        await _record_unsaved_usage(state)
+
+
+async def _checkpoint(state: _OneshotState, round_i: int) -> OneshotOutcome | None:
+    """Every third round: save the usage so far, and stop once the agent's token limit is spent."""
+    if round_i == 0 or round_i % 3 or state.unsaved.total_tokens <= 0:
+        return None
+    from app.services.llm.caller import _get_agent_config
+
+    await _record_unsaved_usage(state)
+    _, limit_message = await _get_agent_config(state.agent_id)
+    if limit_message in (None, ""):
+        return None
+    logger.warning(f"[Oneshot] Token limit exceeded mid-loop: {limit_message}")
+    return state.ended(OneshotStatus.QUOTA, limit_message)
+
+
+def _account(state: _OneshotState, response: LLMResponse) -> None:
+    usage = token_tracker.extract_token_usage(response.usage)
+    if not usage:
+        chars = sum(len(message.content or "") for message in state.messages) + len(response.content or "")
+        usage = token_tracker.estimate_token_usage_from_chars(chars)
+    state.usage.add(usage)
+    state.unsaved.add(usage)
+
+
+async def _call_tool(state: _OneshotState, name: str, arguments: ToolPayload) -> str | OneshotOutcome:
+    """The tool's result for the model, or the outcome when the task's observer ends the run."""
+    from app.services.agent_tool_exec.delivery_target import delivery_target
+    from app.services.agent_tools import execute_tool
+
+    if state.task.tool_names is not None and name not in state.task.tool_names:
+        return f"Tool `{name}` is not available for this task."
+    observer = state.task.observer
+    target = None
+    actor_id = state.creator_id
+    if observer is not None:
+        gate = await observer.before_tool(name, arguments)
+        match gate.verdict:
+            case ToolVerdict.ABORT:
+                return state.ended(OneshotStatus.ABORTED, gate.message)
+            case ToolVerdict.REFUSE:
+                return gate.message
+            case ToolVerdict.PROCEED:
+                target = gate.delivery
+                actor_id = gate.actor_id or actor_id
+            case _:
+                assert_never(gate.verdict)
+    logger.info(f"[Oneshot:{state.agent_name}] Tool call: {name}({list(arguments)})")
+    with delivery_target.set(target):
+        result = str(await execute_tool(name, arguments, state.agent_id, actor_id))
+    if observer is not None:
+        await observer.after_tool(name, arguments, result)
+    return result
+
+
+async def _act(state: _OneshotState, response: LLMResponse) -> OneshotOutcome | None:
+    """Keep the model's tool calls, then finish or run them in order; the outcome when the run ends here."""
+    calls = [_tool_call_parts(tool_call) for tool_call in response.tool_calls or []]
+    state.messages.append(
+        LLMMessage(
+            role="assistant",
+            content=response.content or None,
+            tool_calls=[{"id": call_id, "type": "function", "function": function} for call_id, _, function in calls],
+            reasoning_content=response.reasoning_content,
+            provider_items=response.provider_items,
         )
-        logger.info(f"[Oneshot] Notified user {triggered_by_user_id} about {agent_name} failure")
-    except Exception as e:
-        logger.warning(f"[Oneshot] Failed to create error notification: {e}")
+    )
+    if (finish := find_finish_call(response.tool_calls)) is not None:
+        if finish.valid:
+            return state.finished(finish.content)
+        invalid = finish.error or "`finish` was invalid."
+        state.messages.append(LLMMessage(role="tool", tool_call_id=finish.call_id, content=invalid))
+        return None
+    for call_id, name, function in calls:
+        match await _call_tool(state, name, _arguments(function)):
+            case OneshotOutcome() as ended:
+                return ended
+            case str() as result:
+                state.messages.append(LLMMessage(role="tool", tool_call_id=call_id, content=result))
+    return None
 
 
-async def run_agent_oneshot(
-    agent_id: uuid.UUID,
-    prompt: str,
-    triggered_by_user_id: uuid.UUID | None = None,
-    max_rounds: int = 40,
-) -> str:
-    """Run an agent with a specific one-shot task prompt.
+async def _round(state: _OneshotState, round_i: int) -> OneshotOutcome | None:
+    """One request and the tool calls it asks for; the outcome when the run ends here, else None."""
+    from app.services.llm import get_max_tokens
 
-    Reuses the same LLM + tools infrastructure as the heartbeat, but:
-    - Accepts an arbitrary task prompt instead of the HEARTBEAT.md instruction
-    - Does NOT update last_heartbeat_at
-    - Does NOT check active hours
-    - Configurable max_rounds to handle multi-member outreach tasks
-    - Sends a platform notification to the triggering user on failure
+    if (limit := await _checkpoint(state, round_i)) is not None:
+        return limit
+    if (refusal := _refusal("Oneshot", state.agent_id, state.model)) is not None:
+        return state.ended(OneshotStatus.REFUSED, f"LLM call failed (round {round_i}): {refusal}")
+    try:
+        await consume_agent_llm_call(state.agent_id)
+    except QuotaExceeded:
+        return state.ended(OneshotStatus.QUOTA, "The agent's daily LLM call quota is spent.")
+    model = state.model
+    try:
+        response = await guarded(
+            model,
+            lambda: state.client.complete(
+                messages=state.messages,
+                tools=state.tools,
+                temperature=model.temperature,
+                max_tokens=get_max_tokens(model.provider, model.model, model.max_output_tokens),
+            ),
+        )
+    except LLMError as error:
+        logger.error(f"[Oneshot] LLM error (round {round_i}): {error}")
+        return state.ended(OneshotStatus.FAILED, f"LLM call failed (round {round_i}): {error}")
+    except Exception as error:
+        logger.error(f"[Oneshot] Unexpected LLM error (round {round_i}): {error}")
+        return state.ended(OneshotStatus.FAILED, f"Unexpected error during LLM call (round {round_i}): {error}")
+    _account(state, response)
+    if response.tool_calls:
+        return await _act(state, response)
+    if response.content:
+        state.messages.append(LLMMessage(role="assistant", content=response.content))
+    state.messages.append(LLMMessage(role="user", content=FINISH_PROTOCOL_REMINDER))
+    return None
 
-    Returns the final reply string (for logging purposes).
+
+async def _play(state: _OneshotState) -> OneshotOutcome:
+    for round_i in range(state.task.max_rounds):
+        state.rounds = round_i + 1
+        if (ended := await _round(state, round_i)) is not None:
+            return ended
+    return state.ended(OneshotStatus.ROUNDS_EXHAUSTED)
+
+
+async def _log_oneshot_activity(agent_id: uuid.UUID, reply: str) -> None:
+    try:
+        from app.services.activity_logger import log_activity
+
+        await log_activity(
+            agent_id,
+            ActivityAction.TASK_UPDATED,
+            f"Oneshot task completed: {reply[:80]}",
+            detail={"reply": reply[:500]},
+        )
+    except Exception as error:
+        logger.warning(f"Failed to log oneshot activity for {agent_id}: {error}")
+
+
+def _failed(error: str) -> OneshotOutcome:
+    return OneshotOutcome(OneshotStatus.FAILED, error=error)
+
+
+async def _run_oneshot(agent_id: uuid.UUID, task: OneshotTask) -> OneshotOutcome:
+    from app.dao.agent_dao import agent_dao
+    from app.services.agent_context import build_agent_context
+    from app.services.llm import create_fresh_llm_client_from_model
+
+    agent = await agent_dao.get(agent_id)
+    if agent is None:
+        logger.warning(f"[Oneshot] Agent {agent_id} not found - aborting")
+        return _failed("Agent not found.")
+    model_id = agent.primary_model_id or agent.fallback_model_id
+    if not model_id:
+        logger.warning(f"[Oneshot] Agent {agent_id} has no model configured - aborting")
+        return _failed("Agent has no LLM model configured. Please assign a model in Agent Settings.")
+    model = await _select_model(agent)
+    if model is None:
+        logger.warning(f"[Oneshot] Model {model_id} not found or not usable - aborting")
+        return _failed(
+            f"The configured LLM model ({model_id}) was not found or is not usable. Please check Agent Settings."
+        )
+    static_prompt, dynamic_prompt = await build_agent_context(agent_id, agent.name, agent.role_description or "")
+    try:
+        model, client = await create_fresh_llm_client_from_model(model, timeout=float(model.request_timeout or 120.0))
+    except Exception as error:
+        logger.error(f"[Oneshot] Failed to create LLM client for {agent.name}: {error}")
+        return _failed(f"Failed to initialise the LLM client: {error}")
+    state = _OneshotState(
+        agent_id=agent_id,
+        agent_name=agent.name,
+        creator_id=agent.creator_id,
+        model=model,
+        client=client,
+        task=task,
+        messages=[
+            LLMMessage(role="system", content=static_prompt, dynamic_content=dynamic_prompt),
+            LLMMessage(role="user", content=task.prompt),
+        ],
+    )
+    try:
+        state.tools = await _offered_tools(agent_id, task.tool_names)
+        outcome = await _play(state)
+    finally:
+        await _release(state)
+    logger.info(f"[Oneshot] {agent.name} completed ({state.rounds} rounds, {state.usage.total_tokens} tokens)")
+    if outcome.reply:
+        await _log_oneshot_activity(agent_id, outcome.reply)
+    return outcome
+
+
+async def run_agent_oneshot(agent_id: uuid.UUID, task: OneshotTask) -> OneshotOutcome:
+    """Run an agent on one task prompt through the heartbeat's LLM and tool loop, and report how it ended.
+
+    Unlike a heartbeat it ignores active hours, leaves last_heartbeat_at alone, runs at most ``task.max_rounds`` rounds,
+    offers only ``task.tool_names`` and lets ``task.observer`` refuse, abort or watch every tool call. The client is
+    closed and the spent usage saved on every path, a cancellation included, which still propagates. The reply is the
+    model's own account, never proof that a tool took effect: that is the observer's to know.
     """
     _ = new_trace_id()
     try:
-        from app.dao.agent_dao import agent_dao
-
-        # ── Phase 1: Read agent + model config ─────────────────────────────────
-        agent_name = ""
-        agent_role = ""
-        agent_creator_id = None
-        model_provider = ""
-        model_model = ""
-        model_temperature = None
-        model_max_output_tokens = None
-        model_request_timeout = None
-
-        agent = await agent_dao.get(agent_id)
-        if not agent:
-            logger.warning(f"[Oneshot] Agent {agent_id} not found - aborting")
-            return ""
-
-        model_id = agent.primary_model_id or agent.fallback_model_id
-        if not model_id:
-            msg = "Agent has no LLM model configured. Please assign a model in Agent Settings."
-            logger.warning(f"[Oneshot] Agent {agent_id} has no model configured - aborting")
-            await _notify_oneshot_error(triggered_by_user_id, agent_id, agent_name or str(agent_id), msg)
-            return ""
-
-        model = await _select_model(agent)
-        if model is None:
-            msg = f"The configured LLM model ({model_id}) was not found or is not usable. Please check Agent Settings."
-            logger.warning(f"[Oneshot] Model {model_id} not found or not usable - aborting")
-            await _notify_oneshot_error(triggered_by_user_id, agent_id, agent_name or str(agent_id), msg)
-            return ""
-
-        agent_name = agent.name
-        agent_role = agent.role_description or ""
-        agent_creator_id = agent.creator_id
-        model_provider = model.provider
-        model_model = model.model
-        model_temperature = model.temperature
-        model_max_output_tokens = getattr(model, "max_output_tokens", None)
-        model_request_timeout = getattr(model, "request_timeout", None)
-
-        from app.services.agent_context import build_agent_context
-
-        static_prompt, dynamic_prompt = await build_agent_context(agent_id, agent_name, agent_role)
-
-        # ── Phase 2: LLM tool-call loop (no DB connection held) ────────────────
-        from app.services.agent_tools import execute_tool, get_agent_tools_for_llm
-        from app.services.llm import (
-            LLMError,
-            LLMMessage,
-            create_fresh_llm_client_from_model,
-            get_max_tokens,
-        )
-        from app.services.token_tracker import (
-            TokenUsage,
-            estimate_token_usage_from_chars,
-            extract_token_usage,
-            record_token_usage,
-        )
-
-        try:
-            model, client = await create_fresh_llm_client_from_model(
-                model, timeout=float(model_request_timeout or 120.0)
-            )
-        except Exception as e:
-            msg = f"Failed to initialise the LLM client: {e}"
-            logger.error(f"[Oneshot] Failed to create LLM client for {agent_name}: {e}")
-            await _notify_oneshot_error(triggered_by_user_id, agent_id, agent_name, msg)
-            return ""
-
-        tool_catalog = await get_agent_tools_for_llm(agent_id)
-        tools_for_llm: list[ToolDefinition] = list(tool_catalog)
-        llm_messages = [
-            LLMMessage(role="system", content=static_prompt, dynamic_content=dynamic_prompt),
-            LLMMessage(role="user", content=prompt),
-        ]
-
-        reply = ""
-        accumulated_usage = TokenUsage()
-        unsaved_usage = TokenUsage()
-
-        completed_rounds = 0
-        for round_i in range(max_rounds):
-            completed_rounds = round_i + 1
-            # Check token usage limit mid-loop (every 3 rounds)
-            if round_i > 0 and round_i % 3 == 0 and agent_id and unsaved_usage.total_tokens > 0:
-                try:
-                    await record_token_usage(agent_id, unsaved_usage)
-                except Exception as e:
-                    logger.warning(f"[Oneshot] Failed to record token usage mid-loop: {e}")
-                unsaved_usage = TokenUsage()
-                from app.services.llm.caller import _get_agent_config
-
-                _, _token_limit_msg = await _get_agent_config(agent_id)
-                if _token_limit_msg not in (None, ""):
-                    logger.warning(f"[Oneshot] Token limit exceeded mid-loop: {_token_limit_msg}")
-                    await client.close()
-                    reply = _token_limit_msg
-                    break
-
-            if (refusal := _refusal("Oneshot", agent_id, model)) is not None:
-                await _notify_oneshot_error(
-                    triggered_by_user_id,
-                    agent_id,
-                    agent_name,
-                    f"LLM call failed (round {round_i}): {refusal}",
-                )
-                break
-
-            try:
-                await consume_agent_llm_call(agent_id)
-            except QuotaExceeded:
-                reply = ""
-                break
-
-            try:
-                response = await guarded(
-                    model,
-                    lambda: client.complete(
-                        messages=llm_messages,
-                        tools=tools_for_llm,
-                        temperature=model_temperature,
-                        max_tokens=get_max_tokens(model_provider, model_model, model_max_output_tokens),
-                    ),
-                )
-            except LLMError as e:
-                logger.error(f"[Oneshot] LLM error (round {round_i}): {e}")
-                await _notify_oneshot_error(
-                    triggered_by_user_id,
-                    agent_id,
-                    agent_name,
-                    f"LLM call failed (round {round_i}): {e}",
-                )
-                break
-            except Exception as e:
-                logger.error(f"[Oneshot] Unexpected LLM error (round {round_i}): {e}")
-                await _notify_oneshot_error(
-                    triggered_by_user_id,
-                    agent_id,
-                    agent_name,
-                    f"Unexpected error during LLM call (round {round_i}): {e}",
-                )
-                break
-
-            # Track token usage
-            usage = extract_token_usage(response.usage)
-            if not usage:
-                round_chars = sum(len(m.content or "") for m in llm_messages) + len(response.content or "")
-                usage = estimate_token_usage_from_chars(round_chars)
-            accumulated_usage.add(usage)
-            unsaved_usage.add(usage)
-
-            if response.tool_calls:
-                tool_call_parts = [_tool_call_parts(tool_call) for tool_call in response.tool_calls]
-                llm_messages.append(
-                    LLMMessage(
-                        role="assistant",
-                        content=response.content or None,
-                        tool_calls=[
-                            {
-                                "id": tool_call_id,
-                                "type": "function",
-                                "function": function,
-                            }
-                            for tool_call_id, _, function in tool_call_parts
-                        ],
-                        reasoning_content=response.reasoning_content,
-                        provider_items=response.provider_items,
-                    )
-                )
-
-                finish_call = find_finish_call(response.tool_calls)
-                if finish_call:
-                    if finish_call.valid:
-                        reply = finish_call.content
-                        break
-                    llm_messages.append(
-                        LLMMessage(
-                            role="tool",
-                            tool_call_id=finish_call.call_id,
-                            content=finish_call.error or "`finish` was invalid.",
-                        )
-                    )
-                    continue
-
-                for tool_call_id, tool_name, function in tool_call_parts:
-                    raw_args = function.get("arguments", "{}")
-                    try:
-                        args = parse_tool_arguments(raw_args)
-                    except json.JSONDecodeError:
-                        args = {}
-
-                    logger.info(f"[Oneshot:{agent_name}] Tool call: {tool_name}({list(args.keys())})")
-                    tool_result = await execute_tool(tool_name, args, agent_id, agent_creator_id)
-
-                    llm_messages.append(
-                        LLMMessage(
-                            role="tool",
-                            tool_call_id=tool_call_id,
-                            content=str(tool_result),
-                        )
-                    )
-            else:
-                if response.content:
-                    llm_messages.append(LLMMessage(role="assistant", content=response.content))
-                llm_messages.append(LLMMessage(role="user", content=FINISH_PROTOCOL_REMINDER))
-                continue
-
-        await client.close()
-
-        # ── Phase 3: Record token usage (best-effort) ───────────────────────────
-        if unsaved_usage.total_tokens > 0:
-            try:
-                await record_token_usage(agent_id, unsaved_usage)
-            except Exception as e:
-                logger.warning(f"[Oneshot] Failed to record token usage: {e}")
-
-        # Log activity
-        if reply:
-            try:
-                from app.services.activity_logger import log_activity
-
-                await log_activity(
-                    agent_id,
-                    ActivityAction.TASK_UPDATED,
-                    f"Oneshot task completed: {reply[:80]}",
-                    detail={"reply": reply[:500], "triggered_by": str(triggered_by_user_id)},
-                )
-            except Exception as error:
-                logger.warning(f"Failed to log oneshot activity for {agent_id}: {error}")
-
-        # ── Phase 4: Clear any previous error notifications ──────────
-        if triggered_by_user_id:
-            try:
-                from app.dao.notification_dao import notification_dao
-
-                await notification_dao.delete_system_task_failed(
-                    user_id=triggered_by_user_id,
-                    agent_id=agent_id,
-                )
-            except Exception as e:
-                logger.warning(f"[Oneshot] Failed to clear error notifications: {e}")
-
-        logger.info(
-            f"[Oneshot] {agent_name} completed ({completed_rounds} rounds, {accumulated_usage.total_tokens} tokens)"
-        )
-        return reply
-
-    except Exception as e:
-        logger.exception(f"[Oneshot] Unexpected error for agent {agent_id}: {e}")
-        return ""
+        return await _run_oneshot(agent_id, task)
+    except Exception as error:
+        logger.exception(f"[Oneshot] Unexpected error for agent {agent_id}: {error}")
+        return _failed(f"Unexpected error: {error}")

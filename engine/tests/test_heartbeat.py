@@ -1,4 +1,5 @@
 import asyncio
+import json
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, replace
@@ -17,6 +18,7 @@ from app.services import heartbeat
 from app.services.llm.provider_health import Admission, is_unavailable, model_key
 from app.services.llm.retry_policy import LLMHTTPError
 from app.services.llm.types import LLMResponse, LLMToolCall, ToolPayload
+from app.services.oneshot_contract import OneshotOutcome, OneshotStatus, OneshotTask, ToolGate, ToolVerdict
 from app.services.storage_runtime.text_head import TRUNCATED_MARKER, head_bytes_for_chars
 from test_finish_protocol import _finish_response, _model
 from worker_progress_fixtures import WorkerHTTP, worker_http
@@ -120,10 +122,10 @@ async def test_run_agent_oneshot_logs_zero_completed_rounds(monkeypatch: pytest.
     monkeypatch.setattr(heartbeat.logger, "exception", record_exception)
 
     # When: the one-shot has a zero-round budget.
-    reply = await heartbeat.run_agent_oneshot(agent_id, "task", max_rounds=0)
+    outcome = await heartbeat.run_agent_oneshot(agent_id, OneshotTask("task", max_rounds=0))
 
-    # Then: it completes normally and records zero executed rounds.
-    assert reply == ""
+    # Then: it completes normally, reports the spent budget and records zero executed rounds.
+    assert (outcome.status, outcome.reply, outcome.rounds) == (OneshotStatus.ROUNDS_EXHAUSTED, "", 0)
     assert client.closed is True
     assert exception_messages == []
     assert any("completed (0 rounds" in message for message in info_messages)
@@ -145,7 +147,7 @@ async def test_daily_quota_charges_each_heartbeat_request_and_skips_when_capped(
     finish.usage = {"total_tokens": 17}
     client = BackgroundClient([LLMResponse(content="continue", usage={"total_tokens": 17}), finish])
     charge = AsyncMock(side_effect=[agent] * budget + [None])
-    usage, activity, execute, notify = AsyncMock(), AsyncMock(), AsyncMock(), AsyncMock()
+    usage, activity, execute = AsyncMock(), AsyncMock(), AsyncMock()
     monkeypatch.setattr(agent_dao, "consume_llm_call", charge, raising=False)
     monkeypatch.setattr(agent_dao, "get", AsyncMock(return_value=agent))
     monkeypatch.setattr("app.dao.llm_dao.llm_model_dao.get_many", AsyncMock(return_value=[model]))
@@ -158,7 +160,6 @@ async def test_daily_quota_charges_each_heartbeat_request_and_skips_when_capped(
     monkeypatch.setattr("app.services.llm.create_fresh_llm_client_from_model", AsyncMock(return_value=(model, client)))
     monkeypatch.setattr("app.services.token_tracker.record_token_usage", usage)
     monkeypatch.setattr("app.services.activity_logger.log_activity", activity)
-    monkeypatch.setattr(heartbeat, "_notify_oneshot_error", notify)
     complete = client.complete
 
     async def charged_complete(**kwargs):
@@ -171,8 +172,9 @@ async def test_daily_quota_charges_each_heartbeat_request_and_skips_when_capped(
     if path == "heartbeat":
         await heartbeat._run_heartbeat(agent.id)
     else:
-        reply = await heartbeat.run_agent_oneshot(agent.id, "task")
-        assert reply == ("done" if budget == 2 else "")
+        outcome = await heartbeat.run_agent_oneshot(agent.id, OneshotTask("task"))
+        expected = (OneshotStatus.FINISHED, "done") if budget == 2 else (OneshotStatus.QUOTA, "")
+        assert (outcome.status, outcome.reply) == expected
 
     # Then: refused requests never dispatch or post and prior token usage survives.
     assert len(client.messages_seen) == budget
@@ -184,14 +186,14 @@ async def test_daily_quota_charges_each_heartbeat_request_and_skips_when_capped(
         assert usage.await_args is not None
         assert usage.await_args.args[1].total_tokens == 17 * budget
     execute.assert_not_awaited()
-    notify.assert_not_awaited()
 
 
 @dataclass(frozen=True, slots=True)
 class _Seams:
     charge: AsyncMock
-    notify: AsyncMock
     mark_read: AsyncMock
+    usage: AsyncMock
+    activity: AsyncMock
     warnings: list[str]
 
 
@@ -199,7 +201,7 @@ def _wire(monkeypatch: pytest.MonkeyPatch, pair: ModelPair, unread: Sequence[Sim
     from app.dao.agent_dao import agent_dao
     from app.dao.notification_dao import notification_dao
 
-    seams = _Seams(AsyncMock(return_value=pair.agent), AsyncMock(), AsyncMock(), [])
+    seams = _Seams(AsyncMock(return_value=pair.agent), AsyncMock(), AsyncMock(), AsyncMock(), [])
     monkeypatch.setattr(agent_dao, "consume_llm_call", seams.charge, raising=False)
     monkeypatch.setattr(agent_dao, "get", AsyncMock(return_value=pair.agent))
     monkeypatch.setattr("app.dao.activity_log_dao.agent_activity_log_dao.list_for_agent", AsyncMock(return_value=[]))
@@ -208,9 +210,8 @@ def _wire(monkeypatch: pytest.MonkeyPatch, pair: ModelPair, unread: Sequence[Sim
     monkeypatch.setattr(heartbeat, "get_storage_backend", lambda: SimpleNamespace(exists=AsyncMock(return_value=False)))
     monkeypatch.setattr("app.services.agent_context.build_agent_context", AsyncMock(return_value=("", "")))
     monkeypatch.setattr("app.services.agent_tools.get_agent_tools_for_llm", AsyncMock(return_value=[]))
-    monkeypatch.setattr("app.services.token_tracker.record_token_usage", AsyncMock())
-    monkeypatch.setattr("app.services.activity_logger.log_activity", AsyncMock())
-    monkeypatch.setattr(heartbeat, "_notify_oneshot_error", seams.notify)
+    monkeypatch.setattr("app.services.token_tracker.record_token_usage", seams.usage)
+    monkeypatch.setattr("app.services.activity_logger.log_activity", seams.activity)
     monkeypatch.setattr(
         heartbeat.logger,
         "warning",
@@ -274,11 +275,11 @@ async def test_a_missing_or_blank_heartbeat_file_keeps_the_default_instruction(m
     assert text.startswith(heartbeat.DEFAULT_HEARTBEAT_INSTRUCTION)
 
 
-async def _run(path: str, agent_id: uuid.UUID) -> None:
+async def _run(path: str, agent_id: uuid.UUID) -> OneshotOutcome | None:
     if path == "heartbeat":
         await heartbeat._run_heartbeat(agent_id)
-    else:
-        _ = await heartbeat.run_agent_oneshot(agent_id, "task")
+        return None
+    return await heartbeat.run_agent_oneshot(agent_id, OneshotTask("task"))
 
 
 @pytest.mark.parametrize("path", ["heartbeat", "oneshot"])
@@ -290,13 +291,14 @@ async def test_open_circuit_refuses_the_run_without_a_request_or_a_charge(monkey
     trip(tracker, pair.primary, failures=2)
 
     # When the run starts.
-    await _run(path, pair.agent.id)
+    outcome = await _run(path, pair.agent.id)
 
-    # Then nothing was sent or charged, and the refusal was logged once (the one-shot also tells its requester).
+    # Then nothing was sent or charged, and the refusal was logged once (the one-shot also reports it as refused).
     assert pair.primary_client.messages_seen == []
     seams.charge.assert_not_awaited()
     assert sum("unavailable" in line for line in seams.warnings) == 1
-    assert seams.notify.await_count == (path == "oneshot")
+    assert (outcome is None) == (path == "heartbeat")
+    assert outcome is None or outcome.status is OneshotStatus.REFUSED
 
 
 async def test_refused_heartbeat_leaves_the_inbox_unread(monkeypatch):
@@ -388,13 +390,190 @@ async def test_circuit_opening_mid_run_stops_before_the_next_request(monkeypatch
     monkeypatch.setattr(pair.primary_client, "complete", provider_goes_down)
 
     # When the run reaches its second round.
-    await _run(path, pair.agent.id)
+    outcome = await _run(path, pair.agent.id)
 
     # Then it stopped there: no second request, no second charge, and the client was closed.
     assert len(pair.primary_client.messages_seen) == 1
     assert seams.charge.await_count == 1
     assert pair.primary_client.closed
-    assert seams.notify.await_count == (path == "oneshot")
+    assert outcome is None or outcome.status is OneshotStatus.REFUSED
+
+
+def _chat(tokens: int = 17) -> LLMResponse:
+    return LLMResponse(content="continue", usage={"total_tokens": tokens})
+
+
+def _call(name: str, **arguments: object) -> LLMResponse:
+    call: LLMToolCall = {
+        "id": f"call_{name}",
+        "type": "function",
+        "function": {"name": name, "arguments": json.dumps(arguments)},
+    }
+    return LLMResponse(content="", usage={"total_tokens": 17}, tool_calls=[call])
+
+
+def _catalog(*names: str) -> list[dict[str, object]]:
+    return [
+        {"type": "function", "function": {"name": name, "description": name, "parameters": {"type": "object"}}}
+        for name in names
+    ]
+
+
+class _Observer:
+    def __init__(self, gate: ToolGate) -> None:
+        self.gate: ToolGate = gate
+        self.after: list[tuple[str, str]] = []
+
+    async def before_tool(self, name: str, arguments: ToolPayload) -> ToolGate:
+        return self.gate
+
+    async def after_tool(self, name: str, arguments: ToolPayload, result: str) -> None:
+        self.after.append((name, result))
+
+
+async def test_oneshot_round_limit_is_reported_with_every_rounds_usage_saved(monkeypatch):
+    # Given a model that answers every round without finishing.
+    pair = install_model_pair(monkeypatch, [_chat(), _chat(), _chat()])
+    seams = _wire(monkeypatch, pair)
+
+    # When the run is allowed two rounds.
+    outcome = await heartbeat.run_agent_oneshot(pair.agent.id, OneshotTask("task", max_rounds=2))
+
+    # Then it reports the spent budget, closes the client and saves both rounds' usage.
+    assert (outcome.status, outcome.reply, outcome.rounds) == (OneshotStatus.ROUNDS_EXHAUSTED, "", 2)
+    assert outcome.tokens == 34
+    assert len(pair.primary_client.messages_seen) == 2
+    assert pair.primary_client.closed
+    seams.usage.assert_awaited_once()
+    assert seams.usage.await_args is not None
+    assert seams.usage.await_args.args[1].total_tokens == 34
+
+
+@pytest.mark.parametrize("failure", [LLMHTTPError(503, "upstream busy"), RuntimeError("upstream busy")])
+async def test_oneshot_failed_call_is_reported_with_its_error_and_the_spent_usage_is_kept(monkeypatch, failure):
+    # Given a provider that answers once and then fails.
+    _ = install_provider_health(monkeypatch, threshold=5)
+    pair = install_model_pair(monkeypatch, [_chat(), failure])
+    seams = _wire(monkeypatch, pair)
+
+    # When the run reaches the failing round.
+    outcome = await heartbeat.run_agent_oneshot(pair.agent.id, OneshotTask("task"))
+
+    # Then the failure is the outcome instead of an empty reply, and nothing is lost or left open.
+    assert (outcome.status, outcome.reply, outcome.rounds) == (OneshotStatus.FAILED, "", 2)
+    assert outcome.error is not None
+    assert "upstream busy" in outcome.error
+    assert pair.primary_client.closed
+    assert seams.usage.await_args is not None
+    assert seams.usage.await_args.args[1].total_tokens == 17
+
+
+async def test_oneshot_cancellation_closes_the_client_and_keeps_the_spent_usage(monkeypatch):
+    # Given a run whose first round started a tool that never returns.
+    pair = install_model_pair(monkeypatch, [_call("send_platform_message", username="Ada", message="hi")])
+    seams = _wire(monkeypatch, pair)
+    started = asyncio.Event()
+
+    async def hang(*_args: object) -> str:
+        started.set()
+        await asyncio.Event().wait()
+        return ""
+
+    monkeypatch.setattr("app.services.agent_tools.execute_tool", hang)
+    run = asyncio.create_task(heartbeat.run_agent_oneshot(pair.agent.id, OneshotTask("task")))
+    async with asyncio.timeout(5):
+        await started.wait()
+
+    # When the run is cancelled mid-tool.
+    _ = run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+
+    # Then the cancellation still propagated, the client is closed and the finished round's usage is saved.
+    assert pair.primary_client.closed
+    assert seams.usage.await_args is not None
+    assert seams.usage.await_args.args[1].total_tokens == 17
+
+
+async def test_oneshot_final_reply_does_not_stand_in_for_a_failed_tool(monkeypatch):
+    # Given a model that finishes cheerfully after its only tool failed.
+    call = _call("send_platform_message", username="Ada", message="hi")
+    pair = install_model_pair(monkeypatch, [call, _finish_response("all sent")])
+    _ = _wire(monkeypatch, pair)
+    failure = "Tool execution error (send_platform_message): RuntimeError: boom"
+    monkeypatch.setattr("app.services.agent_tools.execute_tool", AsyncMock(return_value=failure))
+    observer = _Observer(ToolGate(ToolVerdict.PROCEED))
+
+    # When the run is observed.
+    outcome = await heartbeat.run_agent_oneshot(pair.agent.id, OneshotTask("task", observer=observer))
+
+    # Then the reply is reported as given while the observer holds the tool's own result to judge by.
+    assert (outcome.status, outcome.reply) == (OneshotStatus.FINISHED, "all sent")
+    assert observer.after == [("send_platform_message", failure)]
+
+
+async def test_oneshot_observer_refusal_is_answered_to_the_model_without_running_the_tool(monkeypatch):
+    # Given an observer that refuses the model's only tool call.
+    pair = install_model_pair(monkeypatch, [_call("create_objective", title="x"), _finish_response("done")])
+    _ = _wire(monkeypatch, pair)
+    execute = AsyncMock(return_value="created")
+    monkeypatch.setattr("app.services.agent_tools.execute_tool", execute)
+    observer = _Observer(ToolGate(ToolVerdict.REFUSE, "Objective already recorded for this owner"))
+
+    # When the run is observed.
+    outcome = await heartbeat.run_agent_oneshot(pair.agent.id, OneshotTask("task", observer=observer))
+
+    # Then the model was told why, the tool never ran and the observer saw no result.
+    assert outcome.status is OneshotStatus.FINISHED
+    execute.assert_not_awaited()
+    assert observer.after == []
+    answer = pair.primary_client.messages_seen[1][-1]
+    assert (answer.role, answer.content) == ("tool", "Objective already recorded for this owner")
+
+
+async def test_oneshot_observer_abort_ends_the_run_before_another_request(monkeypatch):
+    # Given an observer that aborts the run at the model's first tool call.
+    call = _call("send_platform_message", username="Ada", message="hi")
+    pair = install_model_pair(monkeypatch, [call, _finish_response("never")])
+    seams = _wire(monkeypatch, pair)
+    execute = AsyncMock()
+    monkeypatch.setattr("app.services.agent_tools.execute_tool", execute)
+    observer = _Observer(ToolGate(ToolVerdict.ABORT, "lease lost"))
+
+    # When the run is observed.
+    outcome = await heartbeat.run_agent_oneshot(pair.agent.id, OneshotTask("task", observer=observer))
+
+    # Then nothing ran or was requested afterwards, and the client is closed.
+    assert (outcome.status, outcome.error) == (OneshotStatus.ABORTED, "lease lost")
+    execute.assert_not_awaited()
+    assert len(pair.primary_client.messages_seen) == 1
+    assert seams.charge.await_count == 1
+    assert pair.primary_client.closed
+
+
+async def test_oneshot_offers_and_runs_only_allowlisted_tools(monkeypatch):
+    # Given a catalog with a tool the task does not allow and a model that calls it anyway.
+    pair = install_model_pair(monkeypatch, [_call("delete_agent", agent="x"), _finish_response("done")])
+    _ = _wire(monkeypatch, pair)
+    catalog = _catalog("send_platform_message", "delete_agent", "finish")
+    monkeypatch.setattr("app.services.agent_tools.get_agent_tools_for_llm", AsyncMock(return_value=catalog))
+    execute = AsyncMock()
+    monkeypatch.setattr("app.services.agent_tools.execute_tool", execute)
+
+    # When the run allows one tool.
+    task = OneshotTask("task", tool_names=frozenset({"send_platform_message"}))
+    outcome = await heartbeat.run_agent_oneshot(pair.agent.id, task)
+
+    # Then only that tool and finish were offered, and the other call was refused unrun.
+    assert outcome.status is OneshotStatus.FINISHED
+    assert [tool["function"]["name"] for tool in pair.primary_client.tools_seen[0]] == [
+        "send_platform_message",
+        "finish",
+    ]
+    execute.assert_not_awaited()
+    refusal = pair.primary_client.messages_seen[1][-1]
+    assert refusal.role == "tool"
+    assert "not available" in str(refusal.content)
 
 
 class _TickHarness:
