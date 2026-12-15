@@ -44499,7 +44499,7 @@
     },
     "/api/okr/trigger-member-outreach": {
       "post": {
-        "description": "Admin-initiated trigger: instruct the OKR Agent to contact all tracked\nmembers who haven't set their OKRs for the current period.\n\nData flow:\n  1. Backend queries tracked members (from AgentRelationship) who lack OKRs.\n  2. Backend injects up to 3 recent chat messages per member as context.\n  3. Builds a structured prompt and fires run_agent_oneshot as a background task.\n  4. The OKR Agent LLM loop sends personalised messages via the correct channel,\n     then reports success/failure back to the triggering admin.\n\nReturns immediately with status=accepted.",
+        "description": "Admin-initiated nudge: queue the OKR Agent's outreach to everyone it tracks that has no OKRs this period.\n\nThe request only decides the audience and records it durably. A worker takes it from there in bounded batches that\nsurvive restarts, so this answers as soon as the work is safely queued: `accepted` with how many people and agents\nare queued, or `no_action` when nobody is left to contact.",
         "operationId": "post_2f6170692f6f6b722f747269676765722d6d656d6265722d6f75747265616368",
         "responses": {
           "200": {

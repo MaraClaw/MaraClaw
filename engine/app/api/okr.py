@@ -18,7 +18,6 @@ POST      /api/okr/trigger-member-outreach         (P4 onboarding: fire OKR Agen
 """
 
 import uuid
-from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated
 
@@ -29,11 +28,8 @@ from app.core.domain.channels import ChannelType
 from app.core.domain.okr import KeyResultStatus
 from app.core.json_types import JsonObject, object_mapping_from, str_from_row, uuid_from_row
 from app.core.logging import logger
-from app.dao.agent_agent_relationship_dao import agent_agent_relationship_dao
 from app.dao.agent_dao import agent_dao
-from app.dao.agent_relationship_dao import agent_relationship_dao
 from app.dao.channel_config_dao import channel_config_dao
-from app.dao.chat_dao import chat_message_dao, chat_session_dao
 from app.dao.notification_dao import notification_dao
 from app.dao.okr_dao import (
     ObjectivePageScope,
@@ -45,12 +41,14 @@ from app.dao.okr_dao import (
 from app.dao.okr_settings_dao import okr_settings_dao
 from app.dao.trigger_dao import agent_trigger_dao
 from app.dao.user_dao import user_dao
+from app.db.session import flush_request_transaction
 from app.records.okr import (
     CompanyReportRecord,
     OKRKeyResultRecord,
     OKRObjectiveRecord,
     OKRSettingsRecord,
 )
+from app.records.okr_outreach import NewOutreachRun
 from app.records.user import UserRecord
 from app.schemas.collaboration_response_okr import (
     ChannelWarning,
@@ -83,8 +81,10 @@ from app.schemas.okr import (
     ProgressUpdate,
     WorkReportOut,
 )
+from app.services.okr_audience import is_covered, tracked_agents, tracked_people
 from app.services.okr_cursor import encode_objective_cursor, parse_objective_cursor
 from app.services.okr_daily_page import read_daily_page
+from app.services.okr_outreach_accept import accept_outreach
 from app.services.okr_owners import owner_names, resolve_owner
 from app.services.okr_periods import advance_period, compute_current_period, compute_period_for_date
 from app.services.okr_relationships import sync_okr_agent_relationships as _sync_okr_agent_relationships
@@ -92,9 +92,6 @@ from app.services.okr_relationships import sync_okr_agent_relationships as _sync
 router = APIRouter(prefix="/api/okr", tags=["okr"])
 regeneration_router = APIRouter(prefix="/api/okr", tags=["okr"])
 collection_router = APIRouter(prefix="/api/okr", tags=["okr"])
-
-
-type TrackedMember = tuple[uuid.UUID, str, uuid.UUID | None, str | None, str | None, str | None]
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -974,67 +971,23 @@ async def members_without_okr(user: UserRecord = Depends(get_current_user)) -> M
     members_without_okr: list[MemberWithoutOkr] = []
 
     if okr_agent_id_val:
-        rel_rows = await agent_relationship_dao.list_for_agent_with_members_and_providers(okr_agent_id_val)
-        all_member_rows: list[TrackedMember] = []
-        for rel in rel_rows:
-            m = rel.member
-            if not m or m.status != "active":
-                continue
-            all_member_rows.append((m.id, m.name, m.user_id, m.external_id, m.avatar_url, rel.provider_name))
-
-        best_by_ext: dict[str, TrackedMember] = {}
-        unkeyed: list[TrackedMember] = []
-        for member in all_member_rows:
-            member_id, member_name, member_user_id, external_id, avatar_url, provider_name = member
-            if external_id in (None, ""):
-                unkeyed.append(member)
-                continue
-            existing = best_by_ext.get(external_id)
-            if existing is None or (existing[2] is None and member_user_id is not None):
-                best_by_ext[external_id] = member
-
-        candidates = list(best_by_ext.values()) + unkeyed
-        seen_user_ids: set[uuid.UUID] = set()
-        canonical_members: list[TrackedMember] = []
-        for member in candidates:
-            member_id, member_name, member_user_id, external_id, avatar_url, provider_name = member
-            if member_user_id is not None:
-                if member_user_id in seen_user_ids:
-                    continue
-                seen_user_ids.add(member_user_id)
-            canonical_members.append(member)
-
-        for member_id, member_name, member_user_id, _external_id, avatar_url, provider_name in canonical_members:
-            if member_user_id is not None:
-                tracked_user_ids.append(str(member_user_id))
-                if member_user_id not in covered_ids and member_id not in covered_ids:
-                    members_without_okr.append(
-                        {
-                            "id": str(member_id),
-                            "type": "user",
-                            "display_name": member_name or "",
-                            "avatar_url": avatar_url or "",
-                            "channel": provider_name or None,
-                            "channel_user_id": None,
-                            "source_label": provider_name or "Platform User",
-                        }
-                    )
-            elif member_id not in covered_ids:
+        for person in await tracked_people(okr_agent_id_val):
+            if person.user_id is not None:
+                tracked_user_ids.append(str(person.user_id))
+            if not is_covered(person, covered_ids):
                 members_without_okr.append(
                     {
-                        "id": str(member_id),
+                        "id": str(person.id),
                         "type": "user",
-                        "display_name": member_name or "",
-                        "avatar_url": avatar_url or "",
-                        "channel": provider_name or None,
+                        "display_name": person.name or "",
+                        "avatar_url": person.avatar_url or "",
+                        "channel": person.provider_name or None,
                         "channel_user_id": None,
-                        "source_label": provider_name or "Platform User",
+                        "source_label": person.provider_name or "Platform User",
                     }
                 )
 
-        for agent in await agent_agent_relationship_dao.list_target_agents(
-            okr_agent_id_val, exclude_system=True, exclude_statuses=["stopped", "error"]
-        ):
+        for agent in await tracked_agents(okr_agent_id_val):
             tracked_agent_ids.append(str(agent.id))
             if agent.id not in covered_ids:
                 members_without_okr.append(
@@ -1162,240 +1115,43 @@ async def members_without_okr(user: UserRecord = Depends(get_current_user)) -> M
 
 @router.post("/trigger-member-outreach", response_model=None)
 async def trigger_member_outreach(user: UserRecord = Depends(get_current_user)) -> MemberOutreachResponse:
-    """Admin-initiated trigger: instruct the OKR Agent to contact all tracked
-    members who haven't set their OKRs for the current period.
+    """Admin-initiated nudge: queue the OKR Agent's outreach to everyone it tracks that has no OKRs this period.
 
-    Data flow:
-      1. Backend queries tracked members (from AgentRelationship) who lack OKRs.
-      2. Backend injects up to 3 recent chat messages per member as context.
-      3. Builds a structured prompt and fires run_agent_oneshot as a background task.
-      4. The OKR Agent LLM loop sends personalised messages via the correct channel,
-         then reports success/failure back to the triggering admin.
-
-    Returns immediately with status=accepted.
+    The request only decides the audience and records it durably. A worker takes it from there in bounded batches that
+    survive restarts, so this answers as soon as the work is safely queued: `accepted` with how many people and agents
+    are queued, or `no_action` when nobody is left to contact.
     """
-    settings = await _get_or_create_settings(_require_tenant_id(user))
+    tenant_id = _require_tenant_id(user)
+    settings = await _get_or_create_settings(tenant_id)
     if not settings.enabled:
         raise HTTPException(403, "OKR is not enabled for this tenant")
 
     ps, pe = _compute_current_period(settings.period_frequency, settings.period_length_days)
 
-    if not settings.okr_agent_id:
-        raise HTTPException(
-            404,
-            "OKR Agent not found. Please ensure OKR is enabled and the agent has been seeded.",
-        )
-    okr_agent = await agent_dao.get(settings.okr_agent_id)
-    if not okr_agent:
+    okr_agent = await agent_dao.get(settings.okr_agent_id) if settings.okr_agent_id else None
+    if okr_agent is None:
         raise HTTPException(
             404,
             "OKR Agent not found. Please ensure OKR is enabled and the agent has been seeded.",
         )
 
-    covered_ids = await okr_objective_dao.list_owner_ids_for_period(
-        _require_tenant_id(user), period_start=ps, period_end=pe
-    )
-    company_okrs = await okr_objective_dao.list_for_period(
-        _require_tenant_id(user), period_start=ps, period_end=pe, owner_types=["company"]
-    )
-    company_okr_krs: dict[uuid.UUID, Sequence[OKRKeyResultRecord]] = {}
-    for co in company_okrs:
-        company_okr_krs[co.id] = await okr_key_result_dao.list_for_objective(co.id)
-
-    rel_rows = await agent_relationship_dao.list_for_agent_with_members(okr_agent.id, active_only=True)
-    tracked_agents = await agent_agent_relationship_dao.list_target_agents(
-        okr_agent.id, exclude_system=True, exclude_statuses=["stopped", "error"]
-    )
-
-    member_user_ids: dict[uuid.UUID, uuid.UUID | None] = {}
-    for rel in rel_rows:
-        org_member = rel.member
-        if not org_member:
-            continue
-        member_user_ids[org_member.id] = org_member.user_id
-        if not org_member.user_id:
-            patterns: list[str] = []
-            if org_member.open_id not in (None, ""):
-                patterns.append(f"feishu_p2p_{org_member.open_id}")
-            if org_member.external_id not in (None, ""):
-                patterns.append(f"feishu_p2p_{org_member.external_id}")
-                patterns.append(f"dingtalk_p2p_{org_member.external_id}")
-            if patterns:
-                found = await chat_session_dao.find_user_id_by_external_patterns(
-                    agent_id=okr_agent.id, patterns=patterns
-                )
-                if found:
-                    member_user_ids[org_member.id] = found
-
-    async def _recent_msgs(target_user_id: uuid.UUID | None) -> list[tuple[str, str, datetime]]:
-        if not target_user_id:
-            return []
-        msgs = await chat_message_dao.list_recent_for_agent_user(agent_id=okr_agent.id, user_id=target_user_id, limit=3)
-        return [(m.role, m.content, created) for m in msgs if (created := m.created_at) is not None]
-
-    admin_username = await user_dao.display_name_for_id(user.id) or user.email or "User"
-
-    members_to_contact: list[str] = []
-    index = 1
-
-    for rel in rel_rows:
-        org_member = rel.member
-        if not org_member:
-            continue
-        platform_uid = member_user_ids.get(org_member.id)
-        if platform_uid and platform_uid in covered_ids:
-            continue
-
-        msgs = await _recent_msgs(platform_uid) if platform_uid else []
-
-        has_channel = bool(org_member.open_id or org_member.external_id)
-        if has_channel:
-            channel_hint = f'send_channel_message(member_name="{org_member.name}", message=...)'
-            if platform_uid:
-                channel_hint += "  (They also have a Platform account, but prefer channel message here)"
-        elif platform_uid:
-            channel_hint = 'send_platform_message(username="<email_or_display_name>", message=...)'
-        else:
-            channel_hint = "No channel available - note this in your summary"
-
-        if msgs:
-            history_lines: list[str] = []
-            for role, content, created_at in msgs:
-                ts = created_at.strftime("%m-%d %H:%M") if created_at else ""
-                speaker = "You" if role == "assistant" else org_member.name
-                history_lines.append(f"  [{ts}] {speaker}: {content[:120]}")
-            history_str = "\n".join(history_lines)
-        else:
-            history_str = "  (No previous conversation - treat this as first contact)"
-
-        username_hint = ""
-        if platform_uid:
-            display = await user_dao.display_name_for_id(platform_uid)
-            if display not in (None, ""):
-                username_hint = (
-                    f'\n  Platform account: "{display}"'
-                    "  (use this as the recipient identifier in send_platform_message)"
-                )
-
-        member_block = (
-            f"--- Member {index}: {org_member.name} ---\n"
-            f"  Type: Channel member{username_hint}\n"
-            f"  How to send: {channel_hint}\n"
-            "  Recent chat history (last 3 messages):\n"
-            f"{history_str}"
-        )
-        members_to_contact.append(member_block)
-        index += 1
-
-    for agent_member in tracked_agents:
-        if agent_member.id in covered_ids:
-            continue
-        member_block = (
-            f"--- Member {index}: {agent_member.name} [Agent] ---\n"
-            f'  STEP 1 → send_message_to_agent(agent_name="{agent_member.name}",\n'
-            '             message="[OKR Agent] Based on the company OKRs, describe your primary Objectives and Key Results '
-            f'for this period ({ps.isoformat()} ~ {pe.isoformat()}).")\n'
-            "  STEP 2 → Read the reply carefully from the tool result.\n"
-            "  STEP 3 → Call this EXACTLY (use the UUID below verbatim, do NOT invent one):\n"
-            '    create_objective(title="<their objective>", owner_type="agent",\n'
-            f'                    owner_id="{agent_member.id}",\n'
-            f'                    period_start="{ps.isoformat()}", period_end="{pe.isoformat()}")\n'
-            "  STEP 4 → For EACH Key Result they mentioned:\n"
-            '    create_key_result(objective_id="<id from STEP 3 result>",\n'
-            '                     title="<KR title>", target_value=<number>, unit="<unit if stated>")'
-        )
-        members_to_contact.append(member_block)
-        index += 1
-
-    if not members_to_contact:
+    queued = await accept_outreach(NewOutreachRun(tenant_id, okr_agent.id, user.id, ps, pe))
+    if not queued:
         return {
             "status": "no_action",
             "message": "All tracked members already have OKRs set for this period. No outreach needed.",
             "okr_agent_id": str(okr_agent.id),
         }
-
-    # ── Compose the final task prompt ─────────────────────────────────────────
-    period_label = f"{ps.strftime('%Y-%m-%d')} to {pe.strftime('%Y-%m-%d')}"
-    members_block = "\n\n".join(members_to_contact)
-
-    # Build company OKR + KR context summary
-    if company_okrs:
-        company_okr_lines: list[str] = []
-        for i, co in enumerate(company_okrs, 1):
-            company_okr_lines.append(f"  {i}. **{co.title}**")
-            if co.description not in (None, ""):
-                company_okr_lines.append(f"     Description: {co.description[:120]}")
-            krs = company_okr_krs.get(co.id, [])
-            for j, kr in enumerate(krs, 1):
-                target_str = f"(Target: {kr.target_value} {kr.unit or ''})" if kr.target_value else ""
-                company_okr_lines.append(f"     KR{j}: {kr.title}{target_str}")
-        company_okrs_block = "\n".join(company_okr_lines)
-    else:
-        company_okrs_block = "  (No company OKRs set yet for this period)"
-
-    # Count agent vs human members for adaptive max_rounds
-    n_agents = sum(1 for m in members_to_contact if "[Agent]" in m)
-    n_humans = len(members_to_contact) - n_agents
-    # human: 2 rounds (compose + send); agent: 6 rounds (send + reply + objective + 3 KRs)
-    safe_max_rounds = n_humans * 2 + n_agents * 6 + 3
-
-    task_prompt = f"""[ADMIN TRIGGER - OKR Member Outreach - ONE-SHOT TASK]
-
-Current OKR period: {period_label}
-Admin who triggered this: {admin_username}
-
-━━━ COMPANY OBJECTIVES (share this context with each member) ━━━
-{company_okrs_block}
-
-━━━ YOUR TASK ━━━
-Contact the {len(members_to_contact)} member(s) below who have NOT set their OKRs for this period.
-• For [Agent] members: collect their OKR and record it immediately (see STEP 1-4 per member).
-• For human members: send a warm reminder that includes the company OKR context above.
-
-━━━ TOOL RULES (MANDATORY - DO NOT DEVIATE) ━━━
-• For members tagged [Agent]:
-  → Follow the STEP 1-4 sequence in their block exactly.
-  → Use ONLY send_message_to_agent - never channel tools for agents.
-• For human members:
-  → If Platform account shown: send_platform_message(username="<display_name>", message="...")
-  → If Feishu/DingTalk channel: send_channel_message(member_name="<name>", message="...")
-  → If neither: skip and note in summary.
-  → Humans are fire-and-forget - do NOT wait for their reply.
-
-━━━ STEP-BY-STEP ━━━
-1. Process each member in order, following per-member instructions.
-2. If a send or create fails: log the failure and continue.
-3. STOP completely after processing all members - do not respond further.
-
-━━━ MEMBERS TO CONTACT ({len(members_to_contact)} total) ━━━
-
-{members_block}
-
-━━━ BEGIN NOW ━━━
-"""
-
-    # ── Launch background task ────────────────────────────────────────────────
-    from app.api.background_tasks import schedule_background_task
-    from app.services.heartbeat import run_agent_oneshot
-
-    schedule_background_task(
-        run_agent_oneshot(
-            agent_id=okr_agent.id,
-            prompt=task_prompt,
-            triggered_by_user_id=user.id,
-            max_rounds=safe_max_rounds,
-        ),
-        "run OKR report",
-    )
-
+    # The response promises the work survives a restart: commit it before saying so, not when the request ends.
+    await flush_request_transaction()
     return {
         "status": "accepted",
         "message": (
-            f"OKR Agent outreach task triggered for {len(members_to_contact)} member(s). "
+            f"OKR Agent outreach task triggered for {queued} member(s). "
             "You can check the conversation details in the OKR Agent's chat history."
         ),
         "okr_agent_id": str(okr_agent.id),
-        "members_count": len(members_to_contact),
+        "members_count": queued,
     }
 
 
