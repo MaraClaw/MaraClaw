@@ -1,6 +1,6 @@
 [project]
 name = "maraclaw"
-version = "1.1.65"
+version = "1.1.70"
 description = "Backend workspace for the MaraClaw enterprise digital employee platform."
 requires-python = ">=3.15.2"
 dependencies = [
@@ -17,8 +17,8 @@ dependencies = [
     "pywhales>=1.4.4",
     "websockets>=17.4",
     "aiofiles>=25.1.0",
-    "croniter>=7.0.0",
-    "pyyaml>=6.0.4",
+    "croniter>=8.0.0",
+    "pyyaml>=6.0.5",
     "trafilatura>=2.4.0",
     "lxml>=6.2.1",
     "lxml-html-clean>=0.4.7",
