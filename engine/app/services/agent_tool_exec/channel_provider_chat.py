@@ -13,7 +13,7 @@ from app.dao.channel_config_dao import channel_config_dao
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
 from app.records.org import OrgMemberRecord
 from app.services.agent_tool_exec.channel_provider_common import _save_channel_message
-from app.services.agent_tool_exec.delivery_target import ensure_lease_held
+from app.services.agent_tool_exec.delivery_target import delivery_target, ensure_lease_held
 from app.services.channel_user_service import linked_platform_user
 
 
@@ -104,7 +104,10 @@ async def _send_teams_channel_message(
         if platform_user is None:
             return requires_first_message
         sessions = await chat_session_dao.list_for_user(agent_id=agent_id, user_id=platform_user.id)
-        session = next((s for s in sessions if s.source_channel == "microsoft_teams"), None)
+        fenced = delivery_target.get() is not None
+        session = next(
+            (s for s in sessions if s.source_channel == "microsoft_teams" and not (fenced and s.is_group)), None
+        )
         conversation_id = str(session.external_conv_id or "").strip() if session else ""
         if session is None or not conversation_id:
             return requires_first_message
