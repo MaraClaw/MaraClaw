@@ -38,6 +38,7 @@ from app.services.storage_runtime.s3_connection import (
     S3GetArguments,
     S3ListArguments,
     S3ObjectIdentity,
+    response_publication_id,
     response_version_id,
 )
 from app.services.storage_runtime.s3_copy import S3CopyBackend
@@ -393,6 +394,7 @@ class S3StorageBackend(S3CopyBackend):
             modified_at=str(response.get("LastModified") or ""),
             etag=_clean_etag(response.get("ETag")),
             version_id=response_version_id(response),
+            publication_id=response_publication_id(response),
             content_hash=_clean_etag(response.get("ETag")),
         )
 

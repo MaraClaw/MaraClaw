@@ -68,6 +68,7 @@ class Throttle:
 class S3State:
     objects: dict[str, bytes] = field(default_factory=dict)
     content_types: dict[str, str] = field(default_factory=dict)
+    publications: dict[str, str] = field(default_factory=dict)
     calls: list[tuple[str, str]] = field(default_factory=list)
     put_faults: dict[str, PutFault] = field(default_factory=dict)
     gates: dict[str, Gate] = field(default_factory=dict)
@@ -284,6 +285,7 @@ class _Handler(BaseHTTPRequestHandler):
         with state.lock:
             state.objects[key] = data
             state.content_types[key] = self.headers.get("Content-Type", "")
+            state.publications[key] = self.headers.get("x-amz-meta-maraclaw-publication", "")
         if gate is not None and gate.apply_before_hold:
             gate.arrived.set()
             _ = gate.release.wait(30)
@@ -304,6 +306,7 @@ class _Handler(BaseHTTPRequestHandler):
             if data is not None and refusal is None and fault != "reject_500":
                 state.objects[key] = data
                 state.content_types[key] = state.content_types.get(source, "")
+                state.publications[key] = state.publications.get(source, "")
         if data is None:
             self._error(404, "NoSuchKey")
         elif refusal is not None:
@@ -320,13 +323,17 @@ class _Handler(BaseHTTPRequestHandler):
         with state.lock:
             state.calls.append(("HEAD", key))
             data = state.objects.get(key)
+            publication = state.publications.get(key)
         if self._throttled("HEAD", key):
             return
         if data is None:
             self._reply(404)
             return
         modified = datetime.now(UTC).strftime("%a, %d %b %Y %H:%M:%S GMT")
-        self._reply(200, b"", {"ETag": f'"{_etag(data)}"', "Last-Modified": modified}, length=len(data))
+        headers = {"ETag": f'"{_etag(data)}"', "Last-Modified": modified}
+        if bool(publication):
+            headers["x-amz-meta-maraclaw-publication"] = publication
+        self._reply(200, b"", headers, length=len(data))
 
     def do_GET(self) -> None:
         key, query = self._target()
@@ -343,7 +350,9 @@ class _Handler(BaseHTTPRequestHandler):
                     state.calls.append(("RANGE", f"{requested}@{key}"))
                 if (replacement := state.replace_next_get.pop(key, None)) is not None:
                     state.objects[key] = replacement
+                    _ = state.publications.pop(key, None)
                 data, archived = state.objects.get(key), key in state.archived
+                publication = state.publications.get(key)
             if self._throttled("GET", key):
                 return
             if data is None:
@@ -353,7 +362,7 @@ class _Handler(BaseHTTPRequestHandler):
             elif (wanted := self.headers.get("If-Match")) is not None and wanted.strip('"') not in {"*", _etag(data)}:
                 self._error(412, "PreconditionFailed")
             else:
-                self._serve_object(key, data, requested)
+                self._serve_object(key, data, requested, publication)
             return
         prefix = query.get("prefix", [""])[0]
         after = query.get("continuation-token", [""])[0]
@@ -402,8 +411,10 @@ class _Handler(BaseHTTPRequestHandler):
             with suppress(OSError):
                 _ = self.wfile.write(data[gate.after_bytes :])
 
-    def _serve_object(self, key: str, data: bytes, requested: str | None) -> None:
+    def _serve_object(self, key: str, data: bytes, requested: str | None, publication: str | None) -> None:
         headers = {"ETag": f'"{_etag(data)}"'}
+        if bool(publication):
+            headers["x-amz-meta-maraclaw-publication"] = publication
         selected = "ignored" if requested is None else _select_range(requested, len(data))
         if selected == "unsatisfiable":
             self._error(416, "InvalidRange", {"Content-Range": f"bytes */{len(data)}"})
