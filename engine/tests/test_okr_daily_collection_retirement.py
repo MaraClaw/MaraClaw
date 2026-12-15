@@ -14,6 +14,7 @@ from tests.okr_collection_postgres_fixtures import (
     add_member,
     add_provider,
     add_user,
+    claim_firing,
     collection_world,
     schema_db,
     seed_mixed_roster,
@@ -29,6 +30,7 @@ from app.records.trigger import AgentTriggerRecord
 from app.records.user import UserRecord
 from app.services import okr_daily_collection as collection
 from app.services.agent_tool_exec import channel_providers
+from app.services.trigger_runtime.okr import run_okr_firing
 
 __all__ = ["collection_world", "schema_db", "statements"]
 
@@ -263,3 +265,22 @@ async def test_manual_collection_counts_what_was_acknowledged_and_records_no_del
     )
     assert result["report_date"] == "2026-12-14"
     assert await world.db.fetchval("SELECT count(*) FROM okr_collection_deliveries") == 0
+
+
+async def test_a_scheduled_collection_uses_its_stored_day_and_never_asks_for_a_timezone(
+    collection_world: CollectionWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a claimed firing of 14 December and an OKR agent whose timezone is already on the next day
+    world = collection_world
+    _ = await seed_mixed_roster(world)
+    firing = await claim_firing(world, date(2026, 12, 14))
+    zone = AsyncMock(return_value="Pacific/Kiritimati")
+    monkeypatch.setattr(collection, "get_agent_timezone", zone)
+    provider = ScriptedProvider()
+    provider.install(monkeypatch)
+    # When the firing runs
+    await run_okr_firing(firing.trigger, guard=lambda: None)
+    # Then every message names the stored day and no timezone was read
+    zone.assert_not_awaited()
+    assert provider.calls
+    assert all("2026-12-14" in message for _recipient, message in provider.calls)

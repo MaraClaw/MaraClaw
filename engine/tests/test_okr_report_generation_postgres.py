@@ -7,8 +7,20 @@ from uuid import UUID, uuid4
 import anyio
 import pytest
 from tests.llm_retry_fakes import health_model, install_provider_health, trip
+from tests.okr_collection_postgres_fixtures import (
+    CollectionWorld,
+    ScriptedProvider,
+    add_member,
+    add_provider,
+    collection_trigger,
+    collection_world,
+    deliveries,
+    schema_db,
+    seed_mixed_roster,
+)
 from tests.test_openclaw_update_postgres import agent, db, member, tenant
 
+from app.core.json_types import uuid_from_row
 from app.dao.okr_dao import company_report_dao, member_daily_report_dao
 from app.dao.trigger_dao import agent_trigger_dao
 from app.db.connection import DbConnection
@@ -19,8 +31,16 @@ from app.services import okr_report_generation as generation, okr_reporting as r
 from app.services.trigger_runtime import dispatch, executions, invoker
 from app.services.trigger_runtime.evaluator import evaluate_trigger
 
-__all__ = ["db"]
+__all__ = ["collection_world", "db", "schema_db"]
 DAY = date(2026, 11, 2)
+
+
+async def claim_and_invoke() -> int:
+    """Claim ready executions like a worker's tick and run their invocations; returns how many were claimed."""
+    grouped, _forced = await dispatch.claim_ready_trigger_invocations(datetime.now(UTC), max_agents=5)
+    for agent_id, triggers in grouped.items():
+        await invoker.invoke_agent_for_triggers(agent_id, triggers)
+    return sum(len(triggers) for triggers in grouped.values())
 
 
 @pytest.fixture
@@ -279,11 +299,7 @@ class OkrFiring:
         )
 
     async def claim_and_invoke(self) -> int:
-        """Claim ready executions like a worker's tick and run their invocations; returns how many were claimed."""
-        grouped, _forced = await dispatch.claim_ready_trigger_invocations(datetime.now(UTC), max_agents=5)
-        for agent_id, triggers in grouped.items():
-            await invoker.invoke_agent_for_triggers(agent_id, triggers)
-        return sum(len(triggers) for triggers in grouped.values())
+        return await claim_and_invoke()
 
     async def reports(self) -> list[CompanyReportRecord]:
         return list(await company_report_dao.list_for_tenant(self.tenant_id))
@@ -384,3 +400,76 @@ async def test_tenant_without_okr_completes_the_execution_without_generating(okr
     [row] = await okr_firing.rows()
     assert row["status"] == "completed"
     assert okr_firing.attempts == 0
+
+
+async def test_a_collection_resumed_after_midnight_keeps_its_day_and_sends_only_what_is_left(
+    collection_world: CollectionWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a roster of platform, Slack, Feishu and agent recipients and one member with no destination, and a provider
+    # that refuses Eve once, refuses Zed every time and drops the connection after Olu's request was written
+    world = collection_world
+    roster = await seed_mixed_roster(world)
+    blank, eve, olu, pia = (roster.members[name] for name in ("Blank", "Eve", "Olu", "Pia"))
+    worker = roster.tracked_agent_id
+    zed = await add_member(world, "Zed", provider_id=await add_provider(world, "slack"), external_id="UZED")
+    refusal = "❌ Slack send failed: rate limited"
+    provider = ScriptedProvider()
+    provider.answer("Eve", refusal, "✅ sent")
+    provider.answer("Zed", refusal)
+    provider.answer("Olu", ConnectionResetError("closed after the request was written"))
+    provider.install(monkeypatch)
+    trigger = await collection_trigger(world)
+    # When the 14 December firing is queued just before midnight and its first attempt runs
+    await dispatch.enqueue_due_trigger(trigger, datetime(2026, 12, 14, 23, 58, tzinfo=UTC), "UTC")
+    assert await claim_and_invoke() == 1
+    # Then two recipients wait for a safe retry, one outcome is unknown and the execution is queued for its retry
+    row = await world.db.fetchone(
+        "SELECT id, status, idempotency_key, payload, last_error FROM trigger_executions WHERE trigger_id = %(id)s",
+        {"id": trigger.id},
+    )
+    assert row is not None
+    execution_id = uuid_from_row(row["id"])
+    assert (row["status"], row["idempotency_key"], row["payload"]) == (
+        "pending",
+        f"okr:{trigger.id}:2026-12-14",
+        {"okr_period": "2026-12-14"},
+    )
+    assert "2 pending" in str(row["last_error"])
+    assert await deliveries(world, execution_id) == [
+        (blank, "ineligible", 0),
+        (eve, "pending", 1),
+        (olu, "uncertain", 1),
+        (pia, "sent", 1),
+        (zed, "pending", 1),
+        (worker, "sent", 1),
+    ]
+    # When Zed leaves the network, a newcomer joins and the retry comes due, with no scheduler tick for that day
+    await world.db.execute("DELETE FROM agent_relationships WHERE member_id = %(member)s", {"member": zed})
+    newt = await add_member(world, "Newt", provider_id=await add_provider(world, "slack"), external_id="UNEWT")
+    await world.db.execute(
+        "UPDATE trigger_executions SET scheduled_at = %(at)s WHERE id = %(id)s",
+        {"at": datetime(2026, 12, 14, 23, 59, tzinfo=UTC), "id": execution_id},
+    )
+    assert await claim_and_invoke() == 1
+    # Then only Eve was tried again, on the same execution and with the day it was queued for
+    assert provider.recipients == ["Eve", "Olu", "Pia Platform", "Zed", "Worker", "Eve"]
+    assert all("2026-12-14" in message for _recipient, message in provider.calls)
+    rows = await deliveries(world, execution_id)
+    assert rows == [
+        (blank, "ineligible", 0),
+        (eve, "sent", 2),
+        (olu, "uncertain", 1),
+        (pia, "sent", 1),
+        (zed, "ineligible", 1),
+        (worker, "sent", 1),
+    ]
+    assert newt not in {target for target, _status, _attempts in rows}
+    # And the send whose outcome is unknown keeps the execution from reading as a success or being repeated
+    final = await world.db.fetchone(
+        "SELECT status, last_error FROM trigger_executions WHERE id = %(id)s", {"id": execution_id}
+    )
+    assert final is not None
+    assert final["status"] == "failed"
+    assert "1 uncertain" in str(final["last_error"])
+    assert await world.db.fetchval("SELECT count(*) FROM trigger_executions") == 1
+    assert await claim_and_invoke() == 0
