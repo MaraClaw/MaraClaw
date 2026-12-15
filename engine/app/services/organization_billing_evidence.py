@@ -1,5 +1,6 @@
 """Attempt-keyed immutable evidence. Release locks during storage I/O and re-authorize before publishing."""
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -7,7 +8,7 @@ from anyio import CancelScope
 from fastapi import HTTPException
 
 from app.core.acl_locks import lock_tenants
-from app.core.json_types import str_from_row
+from app.core.json_types import int_from_row, str_from_row, uuid_from_row
 from app.core.notification_kinds import NotificationKind
 from app.dao import organization_billing_queries as query, organization_billing_writes as writes
 from app.db.connection import DbConnection
@@ -131,24 +132,72 @@ async def submit_evidence(
                 await discard_evidence(storage, stored)
 
 
+@dataclass(frozen=True, slots=True)
+class _ReceiptObject:
+    storage_key: str
+    sha256: str
+    filename: str
+    content_type: str
+    size_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ReceiptAuthority:
+    identity_id: UUID
+    auth_generation: int
+    membership_generation: int
+
+
 async def read_evidence(user_id: UUID, key: InvoiceKey, attempt_id: UUID, *, review: bool = False) -> EvidenceFile:
-    """Hold the fresh authorization through the bounded download; the caller cannot supply a storage key."""
-    async with connection_ctx() as db:
+    """Read the bounded object off-connection, then revalidate under fresh locks before returning bytes."""
+
+    async def lookup(db: DbConnection) -> tuple[_ReceiptObject, _ReceiptAuthority]:
         await lock_tenants(db, (key.tenant_id,), shared=True)
         await query.authorize(db, user_id, key.tenant_id, review=review)
         row = await db.fetchone(
-            """SELECT storage_key,filename,content_type,sha256 FROM organization_billing_attempts
-            WHERE tenant_id=%(tenant)s AND invoice_id=%(invoice)s AND id=%(attempt)s""",
-            {"tenant": key.tenant_id, "invoice": key.invoice_id, "attempt": attempt_id},
+            """SELECT e.storage_key,e.sha256,e.filename,e.content_type,e.size_bytes,
+                      u.identity_id,a.auth_generation,u.membership_generation
+            FROM organization_billing_attempts e
+            JOIN users u ON u.id=%(actor)s
+            JOIN identities a ON a.id=u.identity_id
+            WHERE e.tenant_id=%(tenant)s AND e.invoice_id=%(invoice)s AND e.id=%(attempt)s
+            FOR SHARE OF e""",
+            {"tenant": key.tenant_id, "invoice": key.invoice_id, "attempt": attempt_id, "actor": user_id},
         )
         if row is None:
             raise BillingError(BillingCode.NOT_FOUND)
-        try:
-            data = await get_storage_backend().read_bytes_bounded(str_from_row(row["storage_key"]), MAX_EVIDENCE_BYTES)
-        except FileNotFoundError:
-            raise BillingError(BillingCode.NOT_FOUND) from None
-        except (StorageReadLimitExceededError, OSError) as exc:
-            raise BillingError(BillingCode.UNAVAILABLE) from exc
-        if sha256_hex(data) != row["sha256"]:
+        return (
+            _ReceiptObject(
+                str_from_row(row["storage_key"]),
+                str_from_row(row["sha256"]),
+                str_from_row(row["filename"]),
+                str_from_row(row["content_type"]),
+                int_from_row(row["size_bytes"]),
+            ),
+            _ReceiptAuthority(
+                uuid_from_row(row["identity_id"]),
+                int_from_row(row["auth_generation"]),
+                int_from_row(row["membership_generation"]),
+            ),
+        )
+
+    async with connection_ctx() as db:
+        receipt, authority = await lookup(db)
+
+    try:
+        data = await get_storage_backend().read_bytes_bounded(receipt.storage_key, MAX_EVIDENCE_BYTES)
+    except FileNotFoundError:
+        raise BillingError(BillingCode.NOT_FOUND) from None
+    except (StorageReadLimitExceededError, OSError) as exc:
+        raise BillingError(BillingCode.UNAVAILABLE) from exc
+    if sha256_hex(data) != receipt.sha256:
+        raise BillingError(BillingCode.UNAVAILABLE)
+
+    async with connection_ctx() as db:
+        current, current_authority = await lookup(db)
+        # Reactivation can restore eligibility, but never the session that was revoked.
+        if current_authority != authority:
+            raise HTTPException(401, detail="Invalid or revoked token")
+        if current != receipt:
             raise BillingError(BillingCode.UNAVAILABLE)
-        return EvidenceFile(data, str_from_row(row["content_type"]), str_from_row(row["filename"]))
+        return EvidenceFile(data, current.content_type, current.filename)
