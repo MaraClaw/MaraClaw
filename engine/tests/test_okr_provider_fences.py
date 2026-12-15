@@ -11,7 +11,7 @@ from tests.channel_wire_fixtures import LeaseLostError, Wire, configure_offline_
 from app.api import teams
 from app.records.channel_config import ChannelConfigRecord
 from app.records.org import OrgMemberRecord
-from app.services import feishu_service
+from app.services import feishu_service, wechat_channel
 from app.services.agent_tool_exec import channel_provider_chat as chat, channel_provider_im as im
 from app.services.agent_tool_exec.feishu_message import _send_feishu_message
 from app.services.channels import google_chat
@@ -152,6 +152,21 @@ async def test_a_reminder_cannot_use_another_members_google_chat_space(
         result = await chat._send_google_chat_message(config.agent_id, "Alex", "hello", member)
     post.assert_not_awaited()
     assert result.startswith("❌")
+
+
+async def test_wechat_does_not_post_the_rest_after_losing_the_lease(monkeypatch: pytest.MonkeyPatch):
+    wire = Wire(monkeypatch, {})
+
+    def send(_request: httpx.Request) -> httpx.Response:
+        wire.lose_lease()
+        return httpx.Response(200, json={"ret": 0})
+
+    wire.routes["sendmessage"] = send
+    with wire.fenced(uuid4()), pytest.raises(LeaseLostError):
+        await wechat_channel.send_wechat_text_message(
+            token="test", base_url="https://example.test", to_user_id="a", context_token="c", text="a" * 2001
+        )
+    assert wire.events == ["lease", "sendmessage", "lease"]
 
 
 @pytest.mark.parametrize("response", [{}, {"errcode": 0, "invaliduser": "alex"}])
