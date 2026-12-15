@@ -82,6 +82,19 @@ def _refusal_code(status: int | None, *, conditional: bool) -> str | None:
             return "InternalError"
 
 
+def _destination_pin(copy: S3CopyArguments) -> dict[str, str]:
+    """The `ifGenerationMatch` a copy's destination condition stands for: `IfNoneMatch="*"` is absence, generation 0."""
+    match copy.get("IfMatch"), copy.get("IfNoneMatch"):
+        case None, None:
+            return {}
+        case None, "*":
+            return {"ifGenerationMatch": "0"}
+        case str() as etag, None:
+            return {"ifGenerationMatch": generation(etag.strip('"'))}
+        case _:
+            raise ValueError("A copy pins its destination to one generation or to absence, never both or another match")
+
+
 class GCSClient(GCSReads):
     """The write half of the `S3Client` protocol on the native GCS API, plus the generation-conditional calls."""
 
@@ -173,11 +186,16 @@ class GCSClient(GCSReads):
         """A server-side rewrite of the source generation the caller listed, followed by token until it is done.
 
         The source is pinned by `ifSourceGenerationMatch` and never selected by an older generation, so a changed source
-        is a 412 and a missing one a 404. A rewrite that names no continuation, repeats a token or never finishes is an
-        error, never a loop.
+        is a 412 and a missing one a 404. A destination condition is pinned by `ifGenerationMatch` the same way, so a
+        destination another writer created, edited or removed is a 412 or a 404 as well. Both pins ride every round,
+        the continuation token only resumes the slice, and both are checked before the first request. A refusal is
+        a definite answer; a failure of any other kind leaves the rewrite's outcome unknown. A rewrite that names no
+        continuation, repeats a token or never finishes is an error, never a loop.
         """
         source = kwargs["CopySource"]
-        params = {"ifSourceGenerationMatch": generation(kwargs["CopySourceIfMatch"].strip('"'))}
+        params = {"ifSourceGenerationMatch": generation(kwargs["CopySourceIfMatch"].strip('"'))} | _destination_pin(
+            kwargs
+        )
         path = (
             f"{object_path(source['Bucket'], source['Key'])}"
             f"/rewriteTo/b/{quote(kwargs['Bucket'], safe='')}/o/{quote(kwargs['Key'], safe='')}"

@@ -57,6 +57,8 @@ class S3CopySource(TypedDict):
 class S3CopyArguments(S3ObjectArguments):
     CopySource: S3CopySource
     CopySourceIfMatch: str
+    IfMatch: NotRequired[str]
+    IfNoneMatch: NotRequired[str]
 
 
 class S3PresignArguments(TypedDict):

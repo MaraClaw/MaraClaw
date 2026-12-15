@@ -11,7 +11,7 @@ from botocore.exceptions import ClientError, ConnectTimeoutError, EndpointConnec
 from app.services.storage_runtime.gcs_auth import GCSAuth
 from app.services.storage_runtime.gcs_client import GCSClient
 from app.services.storage_runtime.gcs_transport import GCSTransport, object_path
-from app.services.storage_runtime.s3_connection import S3Client, S3ObjectIdentity
+from app.services.storage_runtime.s3_connection import S3Client, S3CopyArguments, S3ObjectIdentity
 from app.services.storage_runtime.upload_source import UploadSource, open_upload_source
 
 BUCKET = "bkt"
@@ -369,6 +369,65 @@ def test_copy_follows_the_rewrite_token_until_the_provider_is_done() -> None:
     ]
     assert {call.path for call in transport.calls} == {REWRITE_PATH}
     assert response == {"CopyObjectResult": {"ETag": OTHER}}
+
+
+def _copy_over(
+    client: GCSClient, *, if_match: str | None = None, if_none_match: str | None = None
+) -> Mapping[str, object]:
+    arguments: S3CopyArguments = {
+        "Bucket": BUCKET,
+        "Key": "dst/b.txt",
+        "CopySource": {"Bucket": "srcbkt", "Key": "src/a b.txt"},
+        "CopySourceIfMatch": f'"{GEN}"',
+    }
+    if if_match is not None:
+        arguments["IfMatch"] = if_match
+    if if_none_match is not None:
+        arguments["IfNoneMatch"] = if_none_match
+    return as_s3(client).copy_object(**arguments)
+
+
+@pytest.mark.parametrize(
+    ("if_match", "if_none_match", "pinned"),
+    [(None, "*", "0"), (f'"{OTHER}"', None, OTHER)],
+    ids=["absence-is-generation-zero", "version"],
+)
+def test_copy_pins_the_destination_generation_on_every_rewrite_round(
+    if_match: str | None, if_none_match: str | None, pinned: str
+) -> None:
+    client, transport = _client(_rewrite(done=False, token="t1"), _rewrite(done=False, token="t2"), _rewrite(done=True))
+
+    response = _copy_over(client, if_match=if_match, if_none_match=if_none_match)
+
+    both = {"ifSourceGenerationMatch": GEN, "ifGenerationMatch": pinned}
+    assert [call.params for call in transport.calls] == [
+        both,
+        both | {"rewriteToken": "t1"},
+        both | {"rewriteToken": "t2"},
+    ]
+    assert response == {"CopyObjectResult": {"ETag": OTHER}}
+
+
+@pytest.mark.parametrize(
+    ("if_match", "if_none_match", "error"),
+    [
+        (f'"{OTHER}"', "*", ValueError),
+        (None, f'"{OTHER}"', ValueError),
+        ("", None, OSError),
+        ('"0"', None, OSError),
+        ("abc", None, OSError),
+    ],
+    ids=["both-conditions", "none-match-that-is-not-a-star", "empty", "zero", "not-a-generation"],
+)
+def test_copy_refuses_a_destination_condition_it_cannot_pin_before_sending(
+    if_match: str | None, if_none_match: str | None, error: type[Exception]
+) -> None:
+    client, transport = _client(_rewrite(done=True))
+
+    with pytest.raises(error):
+        _ = _copy_over(client, if_match=if_match, if_none_match=if_none_match)
+
+    assert transport.calls == []
 
 
 @pytest.mark.parametrize(
