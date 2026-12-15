@@ -6,12 +6,31 @@ export type { CompanyReportOut as CompanyReport, KeyResultOut as OkrKeyResult, M
 const objectiveSchema = ObjectiveOutSchema.extend({ key_results: z.array(KeyResultOutSchema).default([]) })
 export type OkrObjective = z.infer<typeof objectiveSchema>
 
-export type MemberWithoutOkr = {
-  id: string
-  type: string
-  display_name: string
-  source_label?: string | null
-}
+const memberWithoutOkrSchema = z.object({
+  id: z.string(),
+  type: z.string(),
+  display_name: z.string(),
+  source_label: z.string().nullish(),
+})
+export type MemberWithoutOkr = z.infer<typeof memberWithoutOkrSchema>
+
+/** The latest recorded failure of a nudge, kept by the engine until the failure is resolved. */
+const outreachFailureSchema = z.object({ message: z.string(), timestamp: z.string(), is_read: z.boolean() })
+const membersWithoutOkrSchema = z.object({
+  okr_agent_id: z.string().nullish(),
+  company_okr_exists: z.boolean().optional(),
+  members_without_okr: z.array(memberWithoutOkrSchema),
+  total: z.number().int().nonnegative(),
+  last_outreach_error: outreachFailureSchema.nullish(),
+})
+
+/** `accepted` carries the number the engine will contact; `no_action` means nobody was left to contact. */
+const outreachFields = { message: z.string(), okr_agent_id: z.string() }
+const outreachSchema = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('no_action'), ...outreachFields }),
+  z.object({ status: z.literal('accepted'), ...outreachFields, members_count: z.number().int().nonnegative() }),
+])
+export type OutreachResponse = z.infer<typeof outreachSchema>
 
 export async function getOkrSettings() {
   return apiRequest('/api/okr/settings', { schema: OKRSettingsOutSchema })
@@ -124,15 +143,10 @@ export async function regenerateCompanyReport(body: CompanyReportRegenerate) {
   return apiRequest('/api/okr/company-reports/regenerate', { schema: CompanyReportOutSchema, method: 'POST', body })
 }
 
-export async function membersWithoutOkr(): Promise<{
-  okr_agent_id?: string | null
-  company_okr_exists?: boolean
-  members_without_okr: MemberWithoutOkr[]
-  total: number
-}> {
-  return apiRequest('/api/okr/members-without-okr')
+export async function membersWithoutOkr() {
+  return apiRequest('/api/okr/members-without-okr', { schema: membersWithoutOkrSchema })
 }
 
-export async function triggerOkrOutreach(): Promise<{ status: string }> {
-  return apiRequest('/api/okr/trigger-member-outreach', { method: 'POST' })
+export async function triggerOkrOutreach() {
+  return apiRequest('/api/okr/trigger-member-outreach', { schema: outreachSchema, method: 'POST' })
 }
