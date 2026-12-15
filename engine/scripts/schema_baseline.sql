@@ -2708,7 +2708,10 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_broadcas
 
 -- Off-request OCR of scanned PDFs: the worker role claims one job under a lease, OCRs the stored original and writes
 -- the markdown sidecar beside it. storage_key and sidecar_keys are storage keys, never bytes; the enqueuer orders the
--- candidate sidecar keys. An agent job carries agent_id only and an enterprise job tenant_id only.
+-- candidate sidecar keys. An agent job carries agent_id only and an enterprise job tenant_id only. A job that settled
+-- done records what it published: 'published' with the candidate key it wrote or verified byte for byte and the SHA-256
+-- and size of those bytes (never the text), or 'occupied' when every candidate name held somebody else's file. A done
+-- job with no publication predates this record: nothing proves where its text went, and a reader queues it again.
 CREATE TABLE IF NOT EXISTS document_ocr_jobs (
     id UUID PRIMARY KEY,
     scope TEXT NOT NULL CHECK (scope IN ('agent', 'enterprise')),
@@ -2729,12 +2732,47 @@ CREATE TABLE IF NOT EXISTS document_ocr_jobs (
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
     settled_at TIMESTAMP WITH TIME ZONE,
+    publication TEXT CHECK (publication IN ('published', 'occupied')),
+    output_key TEXT,
+    output_sha256 TEXT CHECK (output_sha256 ~ '^[0-9a-f]{64}$'),
+    output_size_bytes BIGINT CHECK (output_size_bytes > 0),
     CHECK ((scope = 'agent') = (agent_id IS NOT NULL)),
     CHECK ((scope = 'enterprise') = (tenant_id IS NOT NULL)),
     CHECK ((claim_token IS NULL) = (lease_expires_at IS NULL)),
     CHECK ((state = 'running') = (claim_token IS NOT NULL)),
-    CHECK ((state IN ('pending', 'running')) = (settled_at IS NULL))
+    CHECK ((state IN ('pending', 'running')) = (settled_at IS NULL)),
+    CONSTRAINT ck_document_ocr_jobs_publication CHECK (
+        (publication IS NULL OR state = 'done')
+        AND ((publication IS NOT DISTINCT FROM 'published') = (output_key IS NOT NULL))
+        AND ((output_key IS NULL) = (output_sha256 IS NULL))
+        AND ((output_key IS NULL) = (output_size_bytes IS NULL))
+        AND (output_key IS NULL OR output_key = ANY (sidecar_keys))
+    )
 );
+
+-- Explicit legacy upgrade: jobs created before publications lack their four columns. One statement adds them with the
+-- checks (matching the inline fresh definition, which also places them last) so every row is kept as it is, a done job
+-- stays unpublished and so unverified, and reruns skip.
+DO $$ BEGIN
+	IF NOT EXISTS (
+		SELECT 1 FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'document_ocr_jobs' AND column_name = 'publication'
+	) THEN
+		ALTER TABLE document_ocr_jobs
+			ADD COLUMN publication TEXT CHECK (publication IN ('published', 'occupied')),
+			ADD COLUMN output_key TEXT,
+			ADD COLUMN output_sha256 TEXT CHECK (output_sha256 ~ '^[0-9a-f]{64}$'),
+			ADD COLUMN output_size_bytes BIGINT CHECK (output_size_bytes > 0),
+			ADD CONSTRAINT ck_document_ocr_jobs_publication CHECK (
+				(publication IS NULL OR state = 'done')
+				AND ((publication IS NOT DISTINCT FROM 'published') = (output_key IS NOT NULL))
+				AND ((output_key IS NULL) = (output_sha256 IS NULL))
+				AND ((output_key IS NULL) = (output_size_bytes IS NULL))
+				AND (output_key IS NULL OR output_key = ANY (sidecar_keys))
+			);
+	END IF;
+END $$;
+
 -- One active job per original: an enqueue of the same bytes under the same key is a no-op while it is pending or running.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_document_ocr_jobs_active
     ON document_ocr_jobs (storage_key, content_sha256) WHERE state IN ('pending', 'running')$ddl$);
