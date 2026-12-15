@@ -516,6 +516,7 @@ async def test_catalog_defaults_use_one_channel_query(raw: _FakeRawConnection, m
 def _pool_settings(**overrides: object) -> Any:
     values: dict[str, object] = {
         "DATABASE_URL": "postgresql://u:p@localhost/db",
+        "PROCESS_ROLE": "api",
         "DATABASE_POOL_MIN_SIZE": 1,
         "DATABASE_POOL_MAX_SIZE": 2,
         "DATABASE_POOL_TIMEOUT": 5.0,

@@ -1,4 +1,4 @@
-"""Durable pool admission: the settings, the pools built from them and the live queue.
+"""Durable pool admission and per-role connection names: the settings, the pools built from them and the live queue.
 
 The offline cases load the real ``Settings`` from an isolated environment and record how each pool is built; the live
 ones open both pools on ``MARACLAW_TEST_POSTGRES_DSN`` and are skipped without it.
@@ -13,14 +13,17 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 import anyio
 import anyio.lowlevel
 import pytest
+from psycopg.conninfo import make_conninfo
 from psycopg_pool import PoolTimeout, TooManyRequests
 from pydantic import ValidationError
 
 from app.config import Settings
 from app.db import pool as pool_module
+from app.db.connection import DbConnection
 from app.db.errors import PoolCheckoutTimeoutError, PoolQueueFullError, overload_error
 from app.db.pool import EnginePool
 from app.db.session import durable_transaction
+from app.process_roles import InvalidProcessRoleError
 from app.services.storage_runtime.quota_errors import StorageAccountingUnavailableError
 from app.services.storage_runtime.quota_ledger import ledger_tx
 
@@ -33,6 +36,7 @@ _ENV_NAMES = (
     "DATABASE_DURABLE_POOL_MAX_SIZE",
     "DATABASE_DURABLE_POOL_MAX_WAITING",
     "DATABASE_DURABLE_POOL_TIMEOUT",
+    "PROCESS_ROLE",
 )
 _OTHER = "postgresql://u:p@other.example/db"
 
@@ -174,6 +178,69 @@ async def test_init_pool_still_refuses_impossible_sizes(
     assert built == []
 
 
+@pytest.mark.parametrize(
+    ("role", "roles"),
+    [
+        pytest.param(None, "all", id="unset"),
+        pytest.param("", "all", id="blank"),
+        pytest.param("api", "api", id="single"),
+        pytest.param(" Worker , API,api ", "api,worker", id="messy-and-repeated"),
+        pytest.param("worker,all", "all", id="all-absorbs"),
+        pytest.param("connector,worker,bootstrap,api", "api,bootstrap,connector,worker", id="every-role"),
+    ],
+)
+async def test_each_pool_names_its_connections_for_the_normalized_roles(
+    deploy: Deploy, built: list[EnginePool], role: str | None, roles: str
+) -> None:
+    deploy({} if role is None else {"PROCESS_ROLE": role})
+
+    await pool_module.init_pool()
+    await pool_module.durable_pool()
+
+    main, durable = built
+    assert (main.name, durable.name) == ("maraclaw", "maraclaw-durable")
+    assert isinstance(main.kwargs, dict)
+    assert isinstance(durable.kwargs, dict)
+    assert main.kwargs["application_name"] == f"maraclaw:{roles}:main"
+    assert durable.kwargs["application_name"] == f"maraclaw:{roles}:durable"
+    # PostgreSQL cuts a name at 63 bytes, which would drop the pool suffix that tells the two apart.
+    assert len(durable.kwargs["application_name"]) <= 63
+
+
+@pytest.mark.parametrize(
+    "conninfo",
+    [
+        "postgresql://u:p@db.example/app?application_name=ops-pinned",
+        "host=db.example dbname=app application_name='ops pinned'",
+    ],
+    ids=["url", "keywords"],
+)
+async def test_an_application_name_in_the_conninfo_is_left_to_the_conninfo(
+    deploy: Deploy, built: list[EnginePool], conninfo: str
+) -> None:
+    deploy({"DATABASE_URL": conninfo})
+
+    await pool_module.init_pool()
+    await pool_module.durable_pool()
+
+    assert len(built) == 2
+    for pool in built:
+        assert pool.conninfo == conninfo
+        assert isinstance(pool.kwargs, dict)
+        assert "application_name" not in pool.kwargs
+
+
+async def test_an_unknown_process_role_is_refused_before_a_pool_is_built(
+    deploy: Deploy, built: list[EnginePool]
+) -> None:
+    deploy({"PROCESS_ROLE": "api,gateway"})
+
+    with pytest.raises(InvalidProcessRoleError):
+        await pool_module.init_pool()
+
+    assert built == []
+
+
 @pytest.fixture
 def live_dsn() -> str:
     dsn = os.environ.get("MARACLAW_TEST_POSTGRES_DSN", "")
@@ -195,6 +262,11 @@ async def open_pools(deploy: Deploy, live_dsn: str) -> AsyncGenerator[OpenPools]
     yield open_both
     await pool_module.close_pool()
     pool_module.reset_pool_for_tests()
+
+
+async def _application_name(pool: EnginePool) -> str:
+    async with pool.connection() as raw:
+        return str(await DbConnection(raw).fetchval("SHOW application_name"))
 
 
 async def _begin(transaction: AbstractAsyncContextManager[object]) -> None:
@@ -233,6 +305,35 @@ async def _holding_durable(durable: EnginePool, queued: int = 0) -> AsyncGenerat
             yield turns
         finally:
             release.set()
+
+
+@pytest.mark.parametrize(
+    ("role", "roles", "sizes"),
+    [("worker, API", "api,worker", (2, 7, 3)), ("connector", "connector", (0, 1, 1))],
+)
+async def test_live_sessions_carry_the_name_of_their_role_and_pool(
+    open_pools: OpenPools, role: str, roles: str, sizes: tuple[int, int, int]
+) -> None:
+    minimum, maximum, durable_maximum = sizes
+    main, durable = await open_pools(
+        {
+            "PROCESS_ROLE": role,
+            "DATABASE_POOL_MIN_SIZE": str(minimum),
+            "DATABASE_POOL_MAX_SIZE": str(maximum),
+            "DATABASE_DURABLE_POOL_MAX_SIZE": str(durable_maximum),
+        }
+    )
+
+    assert (main.min_size, main.max_size, durable.max_size) == sizes
+    assert durable.min_size == 0
+    assert await _application_name(main) == f"maraclaw:{roles}:main"
+    assert await _application_name(durable) == f"maraclaw:{roles}:durable"
+
+
+async def test_live_sessions_keep_an_application_name_the_conninfo_sets(open_pools: OpenPools, live_dsn: str) -> None:
+    main, durable = await open_pools({"DATABASE_URL": make_conninfo(live_dsn, application_name="ops-pinned")})
+
+    assert [await _application_name(main), await _application_name(durable)] == ["ops-pinned"] * 2
 
 
 async def test_a_full_durable_queue_refuses_the_next_commit_at_once_and_the_pool_recovers(

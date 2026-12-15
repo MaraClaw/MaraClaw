@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import Literal
 from weakref import WeakSet
 
 from psycopg import AsyncConnection
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
+from psycopg_pool.abc import AsyncConninfoParam
 
 from app.config import get_settings
 from app.core.logging import logger
@@ -16,6 +19,7 @@ from app.db.connection import DbConnection
 from app.db.errors import DbError
 from app.db.types import configure_connection
 from app.db.url import normalize_psycopg_conninfo
+from app.process_roles import parse_process_roles
 
 type EnginePool = AsyncConnectionPool[AsyncConnection[DictRow]]
 
@@ -96,6 +100,15 @@ def get_pool() -> EnginePool:
     return _pool
 
 
+def _connection_kwargs(conninfo: AsyncConninfoParam, role: str, pool: Literal["main", "durable"]) -> dict[str, object]:
+    """Tag sessions at startup without overriding an operator's explicit connection name."""
+    roles = ",".join(sorted(parse_process_roles(role)))
+    kwargs: dict[str, object] = {"autocommit": False, "row_factory": dict_row}
+    if isinstance(conninfo, str) and "application_name" not in conninfo_to_dict(conninfo):
+        kwargs["application_name"] = f"maraclaw:{roles}:{pool}"
+    return kwargs
+
+
 async def init_pool(
     *,
     conninfo: str | None = None,
@@ -137,7 +150,7 @@ async def init_pool(
         configure=_pool_configure(limits),
         check=_check_pooled_connection,
         reset=_reset_request_lock_timeout,
-        kwargs={"autocommit": False, "row_factory": dict_row},
+        kwargs=_connection_kwargs(info, settings.PROCESS_ROLE, "main"),
         name="maraclaw",
         max_idle=max_idle,
         max_lifetime=max_lifetime,
@@ -183,7 +196,7 @@ async def durable_pool() -> EnginePool:
             open=False,
             configure=_pool_configure(_session_limits()),
             check=_check_pooled_connection,
-            kwargs={"autocommit": False, "row_factory": dict_row},
+            kwargs=_connection_kwargs(source.conninfo, get_settings().PROCESS_ROLE, "durable"),
             name="maraclaw-durable",
             max_idle=source.max_idle,
             max_lifetime=source.max_lifetime,
