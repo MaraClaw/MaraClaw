@@ -205,3 +205,33 @@ async def test_wecom_does_not_credit_a_missing_or_excluded_recipient(
     assert not result.startswith("✅")
     if not response:
         assert "message error:" in result
+
+
+@pytest.mark.parametrize("channel", ["microsoft_teams", "google_chat", "wechat"])
+async def test_a_leased_send_needs_the_providers_acknowledgement(
+    monkeypatch: pytest.MonkeyPatch, config: ChannelConfigRecord, channel: str
+):
+    member = OrgMemberRecord(id=uuid4(), name="Alex", external_id="alex", user_id=uuid4())
+    monkeypatch.setattr(chat.agent_dao, "get", AsyncMock(return_value=None))
+    monkeypatch.setattr(chat, "linked_platform_user", AsyncMock(return_value=SimpleNamespace(id=member.user_id)))
+    session = SimpleNamespace(
+        id=uuid4(), source_channel=channel, external_conv_id="google_chat_spaces/R", is_group=False
+    )
+    monkeypatch.setattr(chat.chat_session_dao, "list_for_user", AsyncMock(return_value=[session]))
+    monkeypatch.setattr(chat.chat_session_dao, "update", AsyncMock())
+    monkeypatch.setattr(chat.chat_message_dao, "insert_message", AsyncMock())
+    monkeypatch.setattr(teams, "_get_teams_access_token", AsyncMock(return_value="token"))
+    monkeypatch.setattr(google_chat, "_service_account_info", lambda _: {"client_email": "test"})
+    monkeypatch.setattr(google_chat, "_service_account_access_token", AsyncMock(return_value="token"))
+    config.extra_config["bot_token"] = "token"
+    monkeypatch.setattr(wechat_channel, "get_wechat_context_entry", lambda *_a, **_kw: {"context_token": "token"})
+    wire = Wire(monkeypatch, {name: reply(200, {}) for name in ("activities", "messages", "sendmessage")})
+    send = {
+        "microsoft_teams": chat._send_teams_channel_message,
+        "google_chat": chat._send_google_chat_message,
+        "wechat": chat._send_wechat_channel_message,
+    }[channel]
+    with wire.fenced(member.id):
+        result = await send(config.agent_id, "Alex", "hello", member)
+    assert len([event for event in wire.events if event != "lease"]) == 1
+    assert "message error:" in result

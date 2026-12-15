@@ -116,6 +116,7 @@ async def _send_teams_channel_message(
             config,
             conversation_id,
             {"type": "message", "text": message_text, "conversation": {"id": conversation_id}},
+            strict=fenced,
         )
         _ = await chat_message_dao.insert_message(
             agent_id=agent_id,
@@ -204,6 +205,7 @@ async def _send_google_chat_message(
             space_name=space_name,
             text=message_text,
             thread_name=thread_name,
+            strict=fenced,
         )
         await _save_channel_message(
             None,
@@ -256,6 +258,7 @@ async def _send_wechat_channel_message(
             context_token=context_token,
             text=message_text,
             route_tag=route_tag,
+            strict=delivery_target.get() is not None,
         )
         await _save_channel_message(
             None,
