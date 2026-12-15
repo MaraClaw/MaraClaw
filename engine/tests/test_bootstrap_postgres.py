@@ -71,6 +71,24 @@ async def schema_db(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[DbConnecti
             await db.execute(f'DROP SCHEMA "{schema}" CASCADE')
 
 
+async def test_repeat_bootstrap_keeps_unresolved_chat_upload(schema_db: DbConnection) -> None:
+    await bootstrap_db.main()
+    await bootstrap_db.init_pool()
+    user_id = uuid4()
+    await schema_db.execute("INSERT INTO users (id, display_name) VALUES (%(id)s, 'Owner')", {"id": user_id})
+    owner = await agent_dao.create(obj_in={"name": "Assistant", "creator_id": user_id})
+    await schema_db.execute(
+        """INSERT INTO chat_uploads(user_id, agent_id, upload_id, filename, sha256, candidate)
+           VALUES (%(user)s, %(agent)s, gen_random_uuid(), 'scan.pdf', repeat('b', 64), 'scan_1.pdf')""",
+        {"user": user_id, "agent": owner.id},
+    )
+    await close_pool()
+    await bootstrap_db.main()
+    assert await schema_db.fetchval("SELECT candidate FROM chat_uploads") == "scan_1.pdf"
+    await schema_db.execute("DELETE FROM agents WHERE id = %(agent)s", {"agent": owner.id})
+    assert await schema_db.fetchval("SELECT count(*) FROM chat_uploads") == 0
+
+
 async def test_agent_workspace_id_is_generated_on_create_and_loaded_unchanged(schema_db: DbConnection) -> None:
     await bootstrap_db.main()
     await bootstrap_db.init_pool()

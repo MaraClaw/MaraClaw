@@ -2026,6 +2026,34 @@ $$ LANGUAGE plpgsql;
 SELECT pg_temp.baseline_ensure_trigger('channel_event_receipts', 'channel_event_receipt_immutable',
     $ddl$BEFORE UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION protect_channel_event_receipt()$ddl$);
 
+-- A candidate without a version may already have been created. Never age it
+-- out or move to a suffix just because its owner stopped responding.
+CREATE TABLE IF NOT EXISTS chat_uploads (
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    upload_id UUID NOT NULL,
+    filename TEXT NOT NULL,
+    sha256 TEXT NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+    candidate TEXT,
+    publication_id TEXT,
+    version_token TEXT,
+    claim_token UUID UNIQUE,
+    lease_until TIMESTAMPTZ,
+    extracted BYTEA,
+    completed_at TIMESTAMPTZ,
+    PRIMARY KEY (user_id, agent_id, upload_id),
+    CHECK ((claim_token IS NULL) = (lease_until IS NULL)),
+    CHECK (version_token IS NULL OR candidate IS NOT NULL),
+    CHECK (completed_at IS NULL OR (version_token IS NOT NULL AND claim_token IS NULL)),
+    CHECK (extracted IS NULL OR completed_at IS NOT NULL)
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_uploads_agent
+    ON chat_uploads (agent_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS uq_chat_uploads_writing
+    ON chat_uploads (agent_id, candidate) WHERE candidate IS NOT NULL AND version_token IS NULL$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_chat_uploads_cleanup
+    ON chat_uploads (completed_at) WHERE extracted IS NOT NULL$ddl$);
+
 CREATE TABLE IF NOT EXISTS chat_messages (
 	id UUID NOT NULL, 
 	agent_id UUID NOT NULL, 
