@@ -83,7 +83,10 @@ def _key_result_steps(effects: OutreachEffects, objective: str, lead: str) -> li
         quoted = (json.dumps(_clip(title, KEY_RESULT_CHARS), ensure_ascii=False) for title in titles)
         return [
             "  Key results still to record, with exactly these titles:",
-            *(f'    create_key_result(objective_id="{objective}", title={title}, target_value=..., unit=...)' for title in quoted),
+            *(
+                f'    create_key_result(objective_id="{objective}", title={title}, target_value=..., unit=...)'
+                for title in quoted
+            ),
         ]
     return [f'  {lead}: create_key_result(objective_id="{objective}", title=..., target_value=..., unit=...)']
 
@@ -112,7 +115,9 @@ def _agent_block(number: int, run: TargetRun, period: OkrPeriod) -> str:
         lines.append(f"  Key results already recorded: {recorded}")
         if run.retry_key_result is not None:
             lines.append(f"  Record this missing key result first: {_clip(run.retry_key_result, KEY_RESULT_CHARS)}")
-        lines += _key_result_steps(effects, str(effects.objective_id), "Still to do: any key result of the result above not listed")
+        lines += _key_result_steps(
+            effects, str(effects.objective_id), "Still to do: any key result of the result above not listed"
+        )
     return "\n".join(lines)
 
 
