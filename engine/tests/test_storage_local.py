@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import multiprocessing
 import os
+import shutil
 from collections.abc import Iterator
 from contextlib import AbstractContextManager
 from multiprocessing.connection import Connection
@@ -9,17 +10,19 @@ from multiprocessing.synchronize import Barrier
 from pathlib import Path
 from stat import S_IMODE
 from threading import Event, get_ident
+from typing import BinaryIO
 
 import anyio
 import pytest
 from fastapi import HTTPException
 
-from app.services.storage_runtime import local_contained
+from app.services.storage_runtime import local_contained, local_create
 from app.services.storage_runtime.base import (
     AtomicCreateUnsupportedError,
     ConditionalWriteResult,
     CopyRequest,
     StorageBackend,
+    StorageLinkRefusedError,
     StoragePage,
     StorageReadLimitExceededError,
     StorageVersion,
@@ -952,3 +955,160 @@ async def test_local_batch_copy_streams_unchanged_files_and_refuses_edited_ones(
     assert await backend.read_bytes("t/deep/a") == b"alpha"
     assert not await backend.exists("t/deep/b")
     assert await backend.read_bytes("s/a") == b"alpha"
+
+
+async def seeded_copy(root: Path, *, destination: bytes | None) -> tuple[LocalStorageBackend, CopyRequest]:
+    """The draft s/draft, to be copied over t/report, which is read as absent or as holding `destination`."""
+    backend = LocalStorageBackend(str(root))
+    await backend.write_bytes("s/draft", b"the draft")
+    if destination is not None:
+        await backend.write_bytes("t/report", destination)
+    draft, report = await backend.get_version("s/draft"), await backend.get_version("t/report")
+    return backend, CopyRequest(draft, "t/report", report)
+
+
+def left_in(folder: Path) -> dict[str, bytes]:
+    return {path.name: path.read_bytes() for path in folder.iterdir()}
+
+
+async def test_local_batch_copy_replaces_the_destination_version_it_was_given_and_keeps_its_mode(tmp_path: Path):
+    backend, request = await seeded_copy(tmp_path, destination=b"yesterday's report")
+    (tmp_path / "t" / "report").chmod(0o600)
+
+    result = (await backend.copy_batch_if_match([request]))["s/draft"]
+
+    assert (result.ok, result.conflict, result.destination_conflict) == (True, False, False)
+    assert left_in(tmp_path / "t") == {"report": b"the draft"}
+    assert S_IMODE((tmp_path / "t" / "report").stat().st_mode) == 0o600
+    assert (tmp_path / "s" / "draft").read_bytes() == b"the draft"
+
+
+async def test_local_batch_copy_creates_a_destination_that_was_read_as_absent(tmp_path: Path):
+    backend, request = await seeded_copy(tmp_path, destination=None)
+
+    result = (await backend.copy_batch_if_match([request]))["s/draft"]
+
+    assert (result.ok, result.destination_conflict) == (True, False)
+    assert left_in(tmp_path / "t") == {"report": b"the draft"}
+
+
+@pytest.mark.parametrize("rival", ["create", "edit", "delete"])
+async def test_local_batch_copy_leaves_a_destination_that_changed_since_it_was_read(tmp_path: Path, rival: str):
+    backend, request = await seeded_copy(tmp_path, destination=None if rival == "create" else b"yesterday's report")
+    if rival == "delete":
+        await backend.delete("t/report")
+    else:
+        await backend.write_bytes("t/report", b"their report, written while the move ran")
+
+    result = (await backend.copy_batch_if_match([request]))["s/draft"]
+
+    assert (result.ok, result.conflict, result.destination_conflict) == (False, True, True)
+    assert result.current_version is not None
+    assert result.current_version.exists == (rival != "delete")
+    theirs = {} if rival == "delete" else {"report": b"their report, written while the move ran"}
+    assert left_in(tmp_path / "t") == theirs
+    assert (tmp_path / "s" / "draft").read_bytes() == b"the draft"
+
+
+async def test_local_batch_copy_without_a_destination_version_replaces_whatever_is_there(tmp_path: Path):
+    backend, request = await seeded_copy(tmp_path, destination=b"yesterday's report")
+
+    result = (await backend.copy_batch_if_match([CopyRequest(request.source, "t/report")]))["s/draft"]
+
+    assert (result.ok, result.destination_conflict) == (True, False)
+    assert left_in(tmp_path / "t") == {"report": b"the draft"}
+
+
+async def test_local_batch_copy_that_fails_midway_leaves_the_destination_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    backend, request = await seeded_copy(tmp_path, destination=b"yesterday's report")
+
+    def fail_after_a_few_bytes(source: BinaryIO, destination: BinaryIO, length: int = 0) -> None:
+        _ = destination.write(source.read(3))
+        raise OSError("disk full")
+
+    monkeypatch.setattr(local_create.shutil, "copyfileobj", fail_after_a_few_bytes)
+
+    with pytest.raises(OSError, match="disk full"):
+        _ = await backend.copy_batch_if_match([CopyRequest(request.source, "t/report")])
+
+    assert left_in(tmp_path / "t") == {"report": b"yesterday's report"}
+
+
+async def test_local_batch_copy_leaves_the_destination_when_the_source_changes_while_it_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    backend, request = await seeded_copy(tmp_path, destination=b"yesterday's report")
+    stream_source = shutil.copyfileobj
+
+    def stream_then_edit_the_source(source: BinaryIO, destination: BinaryIO, length: int = 0) -> None:
+        stream_source(source, destination, length)
+        (tmp_path / "s" / "draft").write_bytes(b"the draft, edited while it was being copied")
+
+    monkeypatch.setattr(local_create.shutil, "copyfileobj", stream_then_edit_the_source)
+
+    result = (await backend.copy_batch_if_match([CopyRequest(request.source, "t/report")]))["s/draft"]
+
+    assert (result.ok, result.conflict, result.destination_conflict) == (False, True, False)
+    assert result.current_version is not None
+    assert result.current_version.exists
+    assert left_in(tmp_path / "t") == {"report": b"yesterday's report"}
+    assert (tmp_path / "s" / "draft").read_bytes() == b"the draft, edited while it was being copied"
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_local_batch_copy_refuses_a_link_at_the_destination_and_never_erases_a_folder(
+    tmp_path: Path, pinned: bool
+):
+    root = tmp_path / "root"
+    backend, request = await seeded_copy(root, destination=None)
+    secret = tmp_path / "secret.txt"
+    _ = secret.write_bytes(b"outside the root")
+    (root / "t").mkdir()
+    (root / "t" / "report").symlink_to(secret)
+    (root / "folder").mkdir()
+    _ = (root / "folder" / "keep.md").write_bytes(b"keep")
+    destination = request.destination_version if pinned else None
+
+    with pytest.raises(StorageLinkRefusedError):
+        _ = await backend.copy_batch_if_match([CopyRequest(request.source, "t/report", destination)])
+    with pytest.raises(IsADirectoryError):
+        _ = await backend.copy_batch_if_match([CopyRequest(request.source, "folder")])
+
+    assert secret.read_bytes() == b"outside the root"
+    assert (root / "t" / "report").is_symlink()
+    assert left_in(root / "folder") == {"keep.md": b"keep"}
+
+
+def edit_keeping_the_stamp(path: Path, data: bytes) -> None:
+    """Put other bytes of the same length in a file and its modification time back, so no stamp can tell."""
+    before = path.stat()
+    assert len(data) == before.st_size
+    _ = path.write_bytes(data)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert path.stat().st_mtime_ns == before.st_mtime_ns
+
+
+async def test_local_batch_copy_refuses_a_source_edited_in_place_with_its_stamp_restored(tmp_path: Path):
+    backend, request = await seeded_copy(tmp_path, destination=b"yesterday's report")
+    edit_keeping_the_stamp(tmp_path / "s" / "draft", b"THE DRAFT")
+
+    result = (await backend.copy_batch_if_match([request]))["s/draft"]
+
+    assert (result.ok, result.conflict, result.destination_conflict) == (False, True, False)
+    assert result.current_version is not None
+    assert result.current_version.exists
+    assert left_in(tmp_path / "t") == {"report": b"yesterday's report"}
+    assert (tmp_path / "s" / "draft").read_bytes() == b"THE DRAFT"
+
+
+async def test_local_batch_copy_refuses_a_destination_edited_in_place_with_its_stamp_restored(tmp_path: Path):
+    backend, request = await seeded_copy(tmp_path, destination=b"yesterday's report")
+    edit_keeping_the_stamp(tmp_path / "t" / "report", b"YESTERDAY'S REPORT")
+
+    result = (await backend.copy_batch_if_match([request]))["s/draft"]
+
+    assert (result.ok, result.conflict, result.destination_conflict) == (False, True, True)
+    assert left_in(tmp_path / "t") == {"report": b"YESTERDAY'S REPORT"}
+    assert (tmp_path / "s" / "draft").read_bytes() == b"the draft"
