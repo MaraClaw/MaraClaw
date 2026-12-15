@@ -58,6 +58,7 @@ class StorageVersion:
     etag: str = ""
     version_id: str = ""
     content_hash: str = ""
+    publication_id: str | None = None
     legacy_version: StorageVersion | None = None
 
     @property
