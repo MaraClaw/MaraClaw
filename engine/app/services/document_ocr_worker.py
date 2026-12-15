@@ -26,6 +26,9 @@ from app.records.document_ocr_job import (
     DocumentOcrCheckpoint,
     DocumentOcrCheckpointIdentity,
     DocumentOcrJobRecord,
+    DocumentOcrOccupied,
+    DocumentOcrOutput,
+    DocumentOcrPublication,
 )
 from app.records.organization_plan import OrganizationOcrPageLimit
 from app.runtime.tasks import capped_backoff, loop_progress
@@ -69,7 +72,7 @@ UNEXPECTED: Final = "unexpected"
 # Gate and storage refusals that clear by themselves: 409 upgrade running, 423 transfer cleanup, 503/507 storage.
 _RETRYABLE_STATUSES: Final = frozenset({409, 423, 503, 507})
 
-type Outcome = Literal[DocumentOcrState.DONE, DocumentOcrState.EMPTY, DocumentOcrState.SUPERSEDED]
+type Outcome = DocumentOcrPublication | Literal[DocumentOcrState.EMPTY, DocumentOcrState.SUPERSEDED]
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,9 +197,14 @@ async def _put_sidecar(storage: StorageBackend, claim: DocumentOcrJobRecord, key
     return False
 
 
-async def _publish(storage: StorageBackend, claim: DocumentOcrJobRecord, markdown: str) -> None:
-    """Write the sidecar inside the guest write gate, with the lease renewed for it."""
+async def _publish(storage: StorageBackend, claim: DocumentOcrJobRecord, markdown: str) -> DocumentOcrPublication:
+    """Write the sidecar inside the guest write gate, with the lease renewed for it; what the job now published.
+
+    The output is the first candidate that holds the payload, with the digest and size of the bytes it holds. Names
+    that hold anything else are left alone, and none holding the payload means the job published nothing.
+    """
     payload = markdown.encode("utf-8")
+    digest = await anyio.to_thread.run_sync(_sha256_hex, payload)
     async with _write_section(claim):
         settings = get_settings()
         if not await document_ocr_job_dao.renew_lease(
@@ -205,8 +213,9 @@ async def _publish(storage: StorageBackend, claim: DocumentOcrJobRecord, markdow
             raise _LeaseLostError
         for key in claim.sidecar_keys:
             if await _put_sidecar(storage, claim, key, payload):
-                return
+                return DocumentOcrOutput(key=key, sha256=digest, size_bytes=len(payload))
     logger.info("[DocumentOcr] Every sidecar name is taken; nothing written job_id={}", claim.id)
+    return DocumentOcrOccupied()
 
 
 async def _ocr_and_publish(claim: DocumentOcrJobRecord) -> Outcome:
@@ -231,8 +240,7 @@ async def _ocr_and_publish(claim: DocumentOcrJobRecord) -> Outcome:
         # Minutes may have passed: a sidecar of replaced bytes would occupy the name the new original's job needs.
         if await _read_original(storage, claim) is None:
             return DocumentOcrState.SUPERSEDED
-    await _publish(storage, claim, markdown)
-    return DocumentOcrState.DONE
+    return await _publish(storage, claim, markdown)
 
 
 async def _under_lease[Result](claim: DocumentOcrJobRecord, work: Callable[[], Awaitable[Result]]) -> Result:
@@ -278,8 +286,8 @@ async def _under_lease[Result](claim: DocumentOcrJobRecord, work: Callable[[], A
 async def _apply(claim: DocumentOcrJobRecord, settlement: Outcome | _Failure, *, max_attempts: int) -> bool:
     now = datetime.now(UTC)
     match settlement:
-        case DocumentOcrState.DONE:
-            return await document_ocr_job_dao.mark_done(claim, now=now)
+        case DocumentOcrOutput() | DocumentOcrOccupied():
+            return await document_ocr_job_dao.mark_done(claim, settlement, now=now)
         case DocumentOcrState.EMPTY:
             return await document_ocr_job_dao.mark_empty(claim, now=now)
         case DocumentOcrState.SUPERSEDED:
@@ -320,6 +328,17 @@ async def _settle(claim: DocumentOcrJobRecord, settlement: Outcome | _Failure) -
     logger.warning("[DocumentOcr] Settlement left to lease recovery job_id={}", claim.id)
 
 
+def _outcome_label(outcome: Outcome) -> str:
+    """The outcome for a log line: never the key it published, which names the owner's file."""
+    match outcome:
+        case DocumentOcrOutput():
+            return "published"
+        case DocumentOcrOccupied():
+            return "occupied"
+        case DocumentOcrState():
+            return outcome.value
+
+
 async def _run(claim: DocumentOcrJobRecord) -> None:
     settlement: Outcome | _Failure
     try:
@@ -340,7 +359,9 @@ async def _run(claim: DocumentOcrJobRecord) -> None:
                 settlement.retry,
             )
     else:
-        logger.info("[DocumentOcr] Finished job_id={} scope={} outcome={}", claim.id, claim.scope, settlement)
+        logger.info(
+            "[DocumentOcr] Finished job_id={} scope={} outcome={}", claim.id, claim.scope, _outcome_label(settlement)
+        )
     await _settle(claim, settlement)
 
 

@@ -179,17 +179,20 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
             )
         return row is not None
 
-    async def mark_done(self, claim: DocumentOcrJobRecord, *, now: datetime) -> bool:
-        return await self._settle(claim, DocumentOcrState.DONE, error=None, now=now)
+    async def mark_done(
+        self, claim: DocumentOcrJobRecord, publication: DocumentOcrPublication, *, now: datetime
+    ) -> bool:
+        """Settle the claimed job done with what it published; False once another worker owns it or it is settled."""
+        return await self._settle(claim, _Settlement(DocumentOcrState.DONE, publication=publication), now=now)
 
     async def mark_empty(self, claim: DocumentOcrJobRecord, *, now: datetime) -> bool:
-        return await self._settle(claim, DocumentOcrState.EMPTY, error=None, now=now)
+        return await self._settle(claim, _Settlement(DocumentOcrState.EMPTY), now=now)
 
     async def mark_superseded(self, claim: DocumentOcrJobRecord, *, now: datetime) -> bool:
-        return await self._settle(claim, DocumentOcrState.SUPERSEDED, error=None, now=now)
+        return await self._settle(claim, _Settlement(DocumentOcrState.SUPERSEDED), now=now)
 
     async def mark_failed(self, claim: DocumentOcrJobRecord, *, error: str, now: datetime) -> bool:
-        return await self._settle(claim, DocumentOcrState.FAILED, error=error, now=now)
+        return await self._settle(claim, _Settlement(DocumentOcrState.FAILED, error=error), now=now)
 
     async def retry(
         self, claim: DocumentOcrJobRecord, *, error: str, available_at: datetime, max_attempts: int, now: datetime
@@ -219,19 +222,27 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
             )
         return row is not None
 
-    async def _settle(
-        self, claim: DocumentOcrJobRecord, state: DocumentOcrState, *, error: str | None, now: datetime
-    ) -> bool:
+    async def _settle(self, claim: DocumentOcrJobRecord, settlement: _Settlement, *, now: datetime) -> bool:
+        """End the claimed job, its publication and the deletion of its checkpoint in one fenced transaction."""
         async with _job_transaction() as db:
             row = await db.fetchone(
                 f"""WITH settled AS (
                         UPDATE document_ocr_jobs SET state = %(state)s, settled_at = %(now)s, updated_at = %(now)s,
-                            claim_token = NULL, lease_expires_at = NULL, last_error = %(error)s
+                            claim_token = NULL, lease_expires_at = NULL, last_error = %(error)s,
+                            publication = %(publication)s, output_key = %(output_key)s,
+                            output_sha256 = %(output_sha256)s, output_size_bytes = %(output_size_bytes)s
                         WHERE {self._FENCE} RETURNING id
                     ), cleared AS (
                         DELETE FROM document_ocr_checkpoints USING settled WHERE job_id = settled.id
                     ) SELECT id FROM settled""",
-                {"id": claim.id, "claim_token": claim.claim_token, "state": state.value, "now": now, "error": error},
+                {
+                    "id": claim.id,
+                    "claim_token": claim.claim_token,
+                    "state": settlement.state.value,
+                    "now": now,
+                    "error": settlement.error,
+                    **publication_params(settlement.publication),
+                },
             )
         return row is not None
 

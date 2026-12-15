@@ -23,12 +23,15 @@ from app.records.document_ocr_job import (
     DocumentOcrCheckpointIdentity,
     DocumentOcrInput,
     DocumentOcrJobRecord,
+    DocumentOcrOccupied,
+    DocumentOcrOutput,
+    DocumentOcrResult,
     NewDocumentOcrJob,
 )
 from app.runtime.tasks import OwnedTasks
 from app.scripts import bootstrap_db
 from app.services import document_ocr_worker as worker
-from app.services.document_ocr_jobs import document_ocr_input_state, document_ocr_state, enqueue_document_ocr
+from app.services.document_ocr_jobs import document_ocr_result, enqueue_document_ocr
 from app.services.document_parser import (
     OCR_MODEL_OPTIONS,
     DocumentParseTimeoutError,
@@ -37,7 +40,19 @@ from app.services.document_parser import (
 )
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
 from broadcast_email_persistence_fixtures import PersistenceDB, broadcast_db
-from document_ocr_fixtures import KEY, ORIGINAL, SIDECARS, FakeOCR, FakeSection, FakeStorage, new_job, owner
+from document_ocr_fixtures import (
+    KEY,
+    ORIGINAL,
+    PUBLISHED,
+    SCANNED_TEXT,
+    SIDECARS,
+    FakeOCR,
+    FakeSection,
+    FakeStorage,
+    new_job,
+    output_at,
+    owner,
+)
 from progress_fakes import Pacer
 
 __all__ = ["broadcast_db"]
@@ -74,6 +89,22 @@ async def states(db: PersistenceDB) -> list[DocumentOcrState]:
     return [DocumentOcrState(str(row["state"])) for row in rows]
 
 
+STALE_OUTPUT = output_at(SIDECARS[1], b"# Read by the holder whose lease lapsed")
+type PublicationColumns = tuple[object, object, object, object]
+NOT_PUBLISHED: PublicationColumns = (None, None, None, None)
+OCCUPIED: PublicationColumns = ("occupied", None, None, None)
+PUBLISHED_AT_FIRST_NAME: PublicationColumns = ("published", PUBLISHED.key, PUBLISHED.sha256, PUBLISHED.size_bytes)
+
+
+async def stored_publication(db: PersistenceDB) -> PublicationColumns:
+    """The publication columns of the one job, as its row holds them."""
+    row = await db.admin.fetchone(
+        "SELECT publication, output_key, output_sha256, output_size_bytes FROM document_ocr_jobs"
+    )
+    assert row is not None
+    return row["publication"], row["output_key"], row["output_sha256"], row["output_size_bytes"]
+
+
 async def test_enqueue_is_idempotent_while_the_same_original_is_active(broadcast_db: PersistenceDB) -> None:
     # Given one queued scan.
     _, agent_id = await owner(broadcast_db)
@@ -86,7 +117,7 @@ async def test_enqueue_is_idempotent_while_the_same_original_is_active(broadcast
     assert await states(broadcast_db) == [DocumentOcrState.RUNNING]
     assert await jobs.enqueue(new_job(agent_id=agent_id, data=b"replacement"))
     # And once the first settles, the same bytes can be queued again.
-    assert await jobs.mark_done(first, now=await database_now(broadcast_db))
+    assert await jobs.mark_done(first, PUBLISHED, now=await database_now(broadcast_db))
     assert await jobs.enqueue(new_job(agent_id=agent_id))
     assert sorted(await states(broadcast_db)) == [
         DocumentOcrState.DONE,
@@ -141,6 +172,7 @@ async def test_the_service_stores_only_the_id_its_scope_uses(broadcast_db: Persi
 async def test_enqueue_joins_the_callers_transaction(broadcast_db: PersistenceDB) -> None:
     # Given a request that queues a scan and then fails.
     _, agent_id = await owner(broadcast_db)
+    scan = new_job(agent_id=agent_id)
 
     async def rolled_back_request() -> None:
         async with connection_ctx():
@@ -154,14 +186,14 @@ async def test_enqueue_joins_the_callers_transaction(broadcast_db: PersistenceDB
                 content_sha256=hashlib.sha256(ORIGINAL).hexdigest(),
                 size_bytes=len(ORIGINAL),
             )
-            assert await document_ocr_state(KEY) == DocumentOcrState.PENDING
+            assert await input_state(scan) == DocumentOcrState.PENDING
             raise RuntimeError("request rollback")
 
     # When the request rolls back.
     with pytest.raises(RuntimeError, match="request rollback"):
         await rolled_back_request()
     # Then no job was queued.
-    assert await document_ocr_state(KEY) is None
+    assert await input_state(scan) is None
     assert await states(broadcast_db) == []
 
 
@@ -210,6 +242,75 @@ async def test_the_schema_ties_state_to_the_claim_and_the_settlement(broadcast_d
     ):
         with pytest.raises(CheckViolationError):
             await broadcast_db.admin.execute(statement)
+
+
+async def done_with_an_output(db: PersistenceDB) -> None:
+    """Queue a scan under an agent and settle it as done with the output at the first sidecar name."""
+    _, agent_id = await owner(db)
+    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await make_due(db)
+    assert await jobs.mark_done(await claim_one(db), PUBLISHED, now=await database_now(db))
+
+
+_INCONSISTENT_PUBLICATIONS = {
+    "published_without_an_output": "UPDATE document_ocr_jobs SET output_key = NULL, output_sha256 = NULL, output_size_bytes = NULL",
+    "output_without_a_publication": "UPDATE document_ocr_jobs SET publication = NULL",
+    "occupied_with_an_output": "UPDATE document_ocr_jobs SET publication = 'occupied'",
+    "output_without_a_digest": "UPDATE document_ocr_jobs SET output_sha256 = NULL",
+    "output_without_a_size": "UPDATE document_ocr_jobs SET output_size_bytes = NULL",
+    "output_of_a_name_the_job_never_tried": "UPDATE document_ocr_jobs SET output_key = 'agent/inbox/other.md'",
+    "malformed_digest": "UPDATE document_ocr_jobs SET output_sha256 = 'ABC'",
+    "empty_output": "UPDATE document_ocr_jobs SET output_size_bytes = 0",
+    "unknown_publication": "UPDATE document_ocr_jobs SET publication = 'both'",
+}
+
+
+@pytest.mark.parametrize("case", sorted(_INCONSISTENT_PUBLICATIONS))
+async def test_the_schema_rejects_a_publication_that_contradicts_its_output(
+    broadcast_db: PersistenceDB, case: str
+) -> None:
+    # Given a done job that published its output at the first name.
+    await done_with_an_output(broadcast_db)
+    # When its publication and output columns are made to disagree, then a constraint refuses it.
+    with pytest.raises(CheckViolationError):
+        await broadcast_db.admin.execute(_INCONSISTENT_PUBLICATIONS[case])
+    assert await stored_publication(broadcast_db) == PUBLISHED_AT_FIRST_NAME
+
+
+@pytest.mark.parametrize("state", [DocumentOcrState.PENDING, DocumentOcrState.EMPTY])
+async def test_the_schema_refuses_a_publication_on_a_job_that_is_not_done(
+    broadcast_db: PersistenceDB, state: DocumentOcrState
+) -> None:
+    # Given a job that is pending, or settled without text.
+    _, agent_id = await owner(broadcast_db)
+    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    if state == DocumentOcrState.EMPTY:
+        await make_due(broadcast_db)
+        assert await jobs.mark_empty(await claim_one(broadcast_db), now=await database_now(broadcast_db))
+    # When it is given a publication, then a constraint refuses it.
+    with pytest.raises(CheckViolationError):
+        await broadcast_db.admin.execute("UPDATE document_ocr_jobs SET publication = 'occupied'")
+    assert await stored_publication(broadcast_db) == NOT_PUBLISHED
+
+
+async def test_the_schema_accepts_a_done_job_without_a_publication_an_occupied_one_and_either_name_as_output(
+    broadcast_db: PersistenceDB,
+) -> None:
+    # Given a pending job.
+    _, agent_id = await owner(broadcast_db)
+    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    # Then a done job may carry no publication (a historical one), a collision, or either candidate name.
+    await broadcast_db.admin.execute("UPDATE document_ocr_jobs SET state = 'done', settled_at = now()")
+    assert await stored_publication(broadcast_db) == NOT_PUBLISHED
+    await broadcast_db.admin.execute("UPDATE document_ocr_jobs SET publication = 'occupied'")
+    assert await stored_publication(broadcast_db) == OCCUPIED
+    second = output_at(SIDECARS[1], b"# Scanned text")
+    await broadcast_db.admin.execute(
+        "UPDATE document_ocr_jobs SET publication = 'published', output_key = %(key)s, output_sha256 = %(sha)s, "
+        "output_size_bytes = %(size)s",
+        {"key": second.key, "sha": second.sha256, "size": second.size_bytes},
+    )
+    assert await stored_publication(broadcast_db) == ("published", second.key, second.sha256, second.size_bytes)
 
 
 async def test_a_claim_leases_the_oldest_due_job_and_counts_the_attempt(broadcast_db: PersistenceDB) -> None:
@@ -286,9 +387,13 @@ async def test_a_running_job_is_not_claimable_until_its_lease_lapses_and_the_old
     assert (replacement.attempts, replacement.claim_token != stale.claim_token) == (2, True)
     # Then the old holder can neither renew nor settle, and the new one can.
     assert not await jobs.renew_lease(stale, lease_seconds=LEASE_SECONDS, now=lapsed)
-    assert not await jobs.mark_done(stale, now=lapsed)
+    assert not await jobs.mark_done(stale, STALE_OUTPUT, now=lapsed)
     assert not await jobs.retry(stale, error="stale", available_at=lapsed, max_attempts=MAX_ATTEMPTS, now=lapsed)
-    assert await jobs.mark_done(replacement, now=lapsed)
+    assert await jobs.mark_done(replacement, PUBLISHED, now=lapsed)
+    # And once the new holder published, the old one cannot replace what it recorded.
+    assert not await jobs.mark_done(stale, STALE_OUTPUT, now=lapsed)
+    assert not await jobs.mark_done(stale, DocumentOcrOccupied(), now=lapsed)
+    assert await stored_publication(broadcast_db) == PUBLISHED_AT_FIRST_NAME
 
 
 async def test_a_lapsed_holder_nobody_reclaimed_can_still_renew_and_settle(broadcast_db: PersistenceDB) -> None:
@@ -301,7 +406,7 @@ async def test_a_lapsed_holder_nobody_reclaimed_can_still_renew_and_settle(broad
     lapsed = now + timedelta(seconds=LEASE_SECONDS * 3)
     # When it renews, then the token alone fences it, so a whole OCR run is not thrown away.
     assert await jobs.renew_lease(claim, lease_seconds=LEASE_SECONDS, now=lapsed)
-    assert await jobs.mark_done(claim, now=lapsed)
+    assert await jobs.mark_done(claim, PUBLISHED, now=lapsed)
 
 
 async def test_renewing_moves_the_lease_expiry(broadcast_db: PersistenceDB) -> None:
@@ -360,36 +465,23 @@ async def test_a_lapsed_lease_past_the_attempt_limit_fails_the_job_instead_of_ru
     assert (row["state"], row["last_error"]) == (DocumentOcrState.FAILED, "attempt_limit")
 
 
-async def test_the_latest_state_follows_the_newest_job_for_a_key(broadcast_db: PersistenceDB) -> None:
-    # Given no job yet.
-    _, agent_id = await owner(broadcast_db)
-    assert await document_ocr_state(KEY) is None
-    # When a scan is queued, claimed and settled, then the state tracks it.
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
-    assert await document_ocr_state(KEY) == DocumentOcrState.PENDING
-    await make_due(broadcast_db)
-    claim = await claim_one(broadcast_db)
-    assert await document_ocr_state(KEY) == DocumentOcrState.RUNNING
-    assert await jobs.mark_empty(claim, now=await database_now(broadcast_db))
-    assert await document_ocr_state(KEY) == DocumentOcrState.EMPTY
-    # And a replacement upload queued later is what the key reports, whatever the older job ended as.
-    assert await jobs.enqueue(new_job(agent_id=agent_id, data=b"replacement"))
-    assert await document_ocr_state(KEY) == DocumentOcrState.PENDING
-    assert await document_ocr_state("agent/other.pdf") is None
-
-
 def input_of(job: NewDocumentOcrJob) -> DocumentOcrInput:
     return DocumentOcrInput(job.scope, job.agent_id, job.tenant_id, job.storage_key, job.content_sha256)
 
 
-async def input_state(job: NewDocumentOcrJob) -> DocumentOcrState | None:
-    return await document_ocr_input_state(
+async def result_of(job: NewDocumentOcrJob) -> DocumentOcrResult | None:
+    return await document_ocr_result(
         scope=job.scope,
         agent_id=job.agent_id,
         tenant_id=job.tenant_id,
         storage_key=job.storage_key,
         content_sha256=job.content_sha256,
     )
+
+
+async def input_state(job: NewDocumentOcrJob) -> DocumentOcrState | None:
+    result = await result_of(job)
+    return None if result is None else result.state
 
 
 async def test_the_input_lookup_finds_the_job_for_these_exact_bytes_in_every_state(broadcast_db: PersistenceDB) -> None:
@@ -410,9 +502,9 @@ async def test_the_input_lookup_finds_the_job_for_these_exact_bytes_in_every_sta
     await make_due(broadcast_db)
     claim = await claim_one(broadcast_db)
     assert await input_state(scan) == DocumentOcrState.RUNNING
-    assert await jobs.mark_done(claim, now=await database_now(broadcast_db))
-    assert await input_state(scan) == DocumentOcrState.DONE
-    # And so does every other way a job ends.
+    assert await jobs.mark_done(claim, PUBLISHED, now=await database_now(broadcast_db))
+    assert await result_of(scan) == DocumentOcrResult(DocumentOcrState.DONE, PUBLISHED, SIDECARS)
+    # And so does every other way a job ends, none of them with a publication.
     for state in (DocumentOcrState.EMPTY, DocumentOcrState.SUPERSEDED, DocumentOcrState.FAILED):
         other = new_job(agent_id=agent_id, storage_key=f"agent/inbox/{state.value}.pdf")
         assert await jobs.enqueue(other)
@@ -426,7 +518,31 @@ async def test_the_input_lookup_finds_the_job_for_these_exact_bytes_in_every_sta
                 assert await jobs.mark_superseded(claim, now=now)
             case _:
                 assert await jobs.mark_failed(claim, error="x", now=now)
-        assert await input_state(other) == state
+        assert await result_of(other) == DocumentOcrResult(state, None, SIDECARS)
+
+
+@pytest.mark.parametrize(
+    "publication",
+    [PUBLISHED, output_at(SIDECARS[1], "# Biên bản".encode()), DocumentOcrOccupied()],
+    ids=["first-name", "second-name", "occupied"],
+)
+async def test_the_result_carries_exactly_the_publication_the_settlement_recorded(
+    broadcast_db: PersistenceDB, publication: DocumentOcrOutput | DocumentOcrOccupied
+) -> None:
+    # Given a scan settled done with the publication.
+    _, agent_id = await owner(broadcast_db)
+    scan = new_job(agent_id=agent_id)
+    assert await jobs.enqueue(scan)
+    await make_due(broadcast_db)
+    assert await jobs.mark_done(await claim_one(broadcast_db), publication, now=await database_now(broadcast_db))
+    # Then the result of these bytes reads it back whole, and the row holds the key and identity, never the text.
+    assert await result_of(scan) == DocumentOcrResult(DocumentOcrState.DONE, publication, SIDECARS)
+    match publication:
+        case DocumentOcrOutput():
+            expected: PublicationColumns = ("published", publication.key, publication.sha256, publication.size_bytes)
+        case DocumentOcrOccupied():
+            expected = OCCUPIED
+    assert await stored_publication(broadcast_db) == expected
 
 
 async def test_the_input_lookup_follows_the_newest_job_for_the_same_bytes(broadcast_db: PersistenceDB) -> None:
@@ -436,7 +552,7 @@ async def test_the_input_lookup_follows_the_newest_job_for_the_same_bytes(broadc
     assert await jobs.enqueue(scan)
     await make_due(broadcast_db)
     done = await claim_one(broadcast_db)
-    assert await jobs.mark_done(done, now=await database_now(broadcast_db))
+    assert await jobs.mark_done(done, PUBLISHED, now=await database_now(broadcast_db))
     assert await input_state(scan) == DocumentOcrState.DONE
     # When the same bytes are queued again, then the newer job is what the lookup reports.
     assert await jobs.enqueue(scan)
@@ -455,8 +571,7 @@ async def test_the_input_lookup_keeps_other_bytes_under_the_same_key_apart(broad
     claim = await claim_one(broadcast_db)
     assert await jobs.mark_empty(claim, now=await database_now(broadcast_db))
     assert await jobs.enqueue(replacement)
-    # Then the key reports the newest job whatever its bytes, and each input only its own.
-    assert await document_ocr_state(KEY) == DocumentOcrState.PENDING
+    # Then each input reports only its own job, whichever was queued later.
     assert await input_state(replacement) == DocumentOcrState.PENDING
     assert await input_state(original) == DocumentOcrState.EMPTY
     # And bytes that were never queued under the key have no job.
@@ -471,7 +586,7 @@ async def test_the_input_lookup_never_crosses_scopes_or_owners(broadcast_db: Per
     assert await jobs.enqueue(agent_scan)
     await make_due(broadcast_db)
     claim = await claim_one(broadcast_db)
-    assert await jobs.mark_done(claim, now=await database_now(broadcast_db))
+    assert await jobs.mark_done(claim, PUBLISHED, now=await database_now(broadcast_db))
     company_scan = new_job(tenant_id=tenant_id)
     assert await jobs.enqueue(company_scan)
     # Then each scope finds its own job.
@@ -483,13 +598,14 @@ async def test_the_input_lookup_never_crosses_scopes_or_owners(broadcast_db: Per
 
     # And a caller that passes both ids is looked up by the id its scope uses.
     async def with_both_ids(scope: DocumentScope) -> DocumentOcrState | None:
-        return await document_ocr_input_state(
+        result = await document_ocr_result(
             scope=scope,
             agent_id=agent_id,
             tenant_id=tenant_id,
             storage_key=KEY,
             content_sha256=agent_scan.content_sha256,
         )
+        return None if result is None else result.state
 
     assert await with_both_ids(DocumentScope.AGENT) == DocumentOcrState.DONE
     assert await with_both_ids(DocumentScope.ENTERPRISE) == DocumentOcrState.PENDING
@@ -503,15 +619,15 @@ async def test_the_input_lookup_forgets_a_job_once_it_is_purged(broadcast_db: Pe
     now = await database_now(broadcast_db)
     assert await jobs.enqueue(old)
     await make_due(broadcast_db)
-    assert await jobs.mark_done(await claim_one(broadcast_db, at=now), now=now - timedelta(days=40))
+    assert await jobs.mark_done(await claim_one(broadcast_db, at=now), PUBLISHED, now=now - timedelta(days=40))
     assert await jobs.enqueue(fresh)
     await make_due(broadcast_db)
-    assert await jobs.mark_done(await claim_one(broadcast_db, at=now), now=now)
+    assert await jobs.mark_done(await claim_one(broadcast_db, at=now), PUBLISHED, now=now)
     # When the purge runs at the retention cutoff.
     assert await jobs.purge_settled(older_than=now - timedelta(days=30), limit=10) == 1
-    # Then the purged scan has no job any more, and the other keeps its own.
-    assert await input_state(old) is None
-    assert await input_state(fresh) == DocumentOcrState.DONE
+    # Then the purged scan has no job nor result any more, and the other keeps its own output.
+    assert await result_of(old) is None
+    assert await result_of(fresh) == DocumentOcrResult(DocumentOcrState.DONE, PUBLISHED, SIDECARS)
 
 
 INPUT_INDEX = (
@@ -546,7 +662,7 @@ async def test_purge_removes_only_old_settled_jobs_within_its_limit(broadcast_db
     old = await claim_one(broadcast_db, at=now)
     fresh = await claim_one(broadcast_db, at=now)
     _ = await claim_one(broadcast_db, at=now)
-    assert await jobs.mark_done(old, now=now - timedelta(days=40))
+    assert await jobs.mark_done(old, PUBLISHED, now=now - timedelta(days=40))
     assert await jobs.mark_failed(fresh, error="x", now=now)
     cutoff = now - timedelta(days=30)
     # When the purge runs with a zero limit, then with room.
@@ -560,21 +676,36 @@ async def test_purge_removes_only_old_settled_jobs_within_its_limit(broadcast_db
     ]
 
 
-async def test_deleting_an_agent_or_a_tenant_deletes_its_jobs(broadcast_db: PersistenceDB) -> None:
-    # Given an agent job, an enterprise job of the same tenant and another tenant's job.
+async def test_deleting_an_agent_or_a_tenant_deletes_its_jobs_and_the_results_they_published(
+    broadcast_db: PersistenceDB,
+) -> None:
+    # Given an agent job, an enterprise job of the same tenant and another agent's job, each done with an output.
     tenant_id, agent_id = await owner(broadcast_db)
     _, other_agent = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id, storage_key="a/agent.pdf"))
-    assert await jobs.enqueue(new_job(tenant_id=tenant_id, storage_key="enterprise/kb.pdf"))
-    assert await jobs.enqueue(new_job(agent_id=other_agent, storage_key="a/other.pdf"))
-    # When the first agent row is deleted, then only its job goes.
+    scans = [
+        new_job(agent_id=agent_id, storage_key="a/agent.pdf"),
+        new_job(tenant_id=tenant_id, storage_key="enterprise/kb.pdf"),
+        new_job(agent_id=other_agent, storage_key="a/other.pdf"),
+    ]
+    now = await database_now(broadcast_db)
+    for scan in scans:
+        assert await jobs.enqueue(scan)
+    await make_due(broadcast_db)
+    for _ in scans:
+        assert await jobs.mark_done(await claim_one(broadcast_db, at=now), PUBLISHED, now=now)
+    agent_scan, enterprise_scan, other_scan = scans
+    done = DocumentOcrResult(DocumentOcrState.DONE, PUBLISHED, SIDECARS)
+    assert [await result_of(scan) for scan in scans] == [done, done, done]
+    # When the first agent row is deleted, then only its job and result go.
     await broadcast_db.admin.execute("DELETE FROM agents WHERE id = %(id)s", {"id": agent_id})
     keys = await broadcast_db.admin.fetchall("SELECT storage_key FROM document_ocr_jobs ORDER BY storage_key")
     assert [row["storage_key"] for row in keys] == ["a/other.pdf", "enterprise/kb.pdf"]
-    # And deleting the tenant through the production cascade removes its enterprise job too.
+    assert [await result_of(scan) for scan in (agent_scan, enterprise_scan, other_scan)] == [None, done, done]
+    # And deleting the tenant through the production cascade removes its enterprise job and result too.
     await tenant_dao.delete_cascade(tenant_id)
     keys = await broadcast_db.admin.fetchall("SELECT storage_key FROM document_ocr_jobs")
     assert [row["storage_key"] for row in keys] == ["a/other.pdf"]
+    assert [await result_of(scan) for scan in (enterprise_scan, other_scan)] == [None, done]
 
 
 @pytest.fixture
@@ -604,7 +735,7 @@ async def test_the_worker_settles_a_scan_through_real_sql(
     # When the worker runs it.
     await worker._run(claim)
     # Then the sidecar exists, the job is done and unleased, with the agent fence taken for the write.
-    assert storage.files[SIDECARS[0]] == b"# Scanned text"
+    assert storage.files[SIDECARS[0]] == SCANNED_TEXT
     assert section.entered == [claim.agent_id]
     row = await broadcast_db.admin.fetchone(
         "SELECT state, claim_token, lease_expires_at, last_error, settled_at FROM document_ocr_jobs"
@@ -617,6 +748,53 @@ async def test_the_worker_settles_a_scan_through_real_sql(
         None,
     )
     assert row["settled_at"] is not None
+    # And the row names the file it wrote with the identity of exactly those bytes, and keeps no checkpoint.
+    assert await stored_publication(broadcast_db) == PUBLISHED_AT_FIRST_NAME
+    assert await checkpointed(broadcast_db) == set()
+
+
+@pytest.mark.parametrize("scope", [DocumentScope.AGENT, DocumentScope.ENTERPRISE])
+async def test_a_published_output_is_what_the_result_of_the_same_bytes_names_in_either_scope(
+    broadcast_db: PersistenceDB, seams: tuple[FakeStorage, FakeOCR, FakeSection], scope: DocumentScope
+) -> None:
+    # Given a scan whose first sidecar name already holds somebody's file.
+    storage, _, _ = seams
+    storage.files[SIDECARS[0]] = b"handwritten notes"
+    tenant_id, agent_id = await owner(broadcast_db)
+    scan = new_job(agent_id=agent_id) if scope == DocumentScope.AGENT else new_job(tenant_id=tenant_id)
+    assert await jobs.enqueue(scan)
+    await make_due(broadcast_db)
+    # When the worker runs it.
+    await worker._run(await claim_one(broadcast_db))
+    # Then the file is untouched and the result of these bytes names the file the worker wrote, with its identity.
+    written = output_at(SIDECARS[1], SCANNED_TEXT)
+    assert storage.files[SIDECARS[0]] == b"handwritten notes"
+    assert storage.files[SIDECARS[1]] == SCANNED_TEXT
+    assert await result_of(scan) == DocumentOcrResult(DocumentOcrState.DONE, written, SIDECARS)
+    assert await stored_publication(broadcast_db) == ("published", written.key, written.sha256, written.size_bytes)
+
+
+async def test_a_scan_whose_names_are_all_taken_settles_done_as_occupied_and_is_not_claimed_again(
+    broadcast_db: PersistenceDB, seams: tuple[FakeStorage, FakeOCR, FakeSection]
+) -> None:
+    # Given a scan whose two candidate names hold files that are not the job's.
+    storage, ocr, _ = seams
+    storage.files |= {SIDECARS[0]: b"one", SIDECARS[1]: b"two"}
+    claim = await queued_claim(broadcast_db)
+    # When the worker runs it.
+    await worker._run(claim)
+    # Then both files are as they were, the job is done as occupied and the model ran once.
+    assert (storage.files[SIDECARS[0]], storage.files[SIDECARS[1]]) == (b"one", b"two")
+    assert storage.writes == []
+    assert len(ocr.calls) == 1
+    assert await job_row(broadcast_db) == (DocumentOcrState.DONE, None)
+    assert await stored_publication(broadcast_db) == OCCUPIED
+    # And a later claim finds nothing to run, so no inference is started again for the same collision.
+    await make_due(broadcast_db)
+    assert (
+        await jobs.claim(lease_seconds=LEASE_SECONDS, max_attempts=MAX_ATTEMPTS, now=await database_now(broadcast_db))
+        is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -747,9 +925,11 @@ async def test_the_loop_claims_a_queued_scan_and_writes_its_sidecar(
             await pacer.parked()
             if pacer.waits[-1] == worker.get_settings().DOCUMENT_OCR_POLL_SECONDS:
                 break
-        # Then the job is done, its sidecar exists and the key reports done.
-        assert storage.files[SIDECARS[0]] == b"# Scanned text"
-        assert await document_ocr_state(KEY) == DocumentOcrState.DONE
+        # Then the job is done, its sidecar exists and the bytes' result names it.
+        assert storage.files[SIDECARS[0]] == SCANNED_TEXT
+        assert await result_of(new_job(agent_id=agent_id)) == DocumentOcrResult(
+            DocumentOcrState.DONE, PUBLISHED, SIDECARS
+        )
         assert tasks.ready()
     finally:
         await tasks.stop()
@@ -817,7 +997,7 @@ async def test_a_lapsed_holder_nobody_reclaimed_can_still_save_load_and_settle_a
     saved = checkpoint_of(claim)
     assert await jobs.save_checkpoint(claim, saved)
     assert await jobs.load_checkpoint(claim) == saved
-    assert await jobs.mark_done(claim, now=now)
+    assert await jobs.mark_done(claim, PUBLISHED, now=now)
     # Then the token alone fenced it, and the settlement cleared the checkpoint.
     assert await checkpointed(broadcast_db) == set()
 
@@ -834,7 +1014,7 @@ async def test_every_terminal_settlement_clears_the_checkpoint(broadcast_db: Per
     # When it settles.
     match settlement:
         case "done":
-            assert await jobs.mark_done(claim, now=now)
+            assert await jobs.mark_done(claim, PUBLISHED, now=now)
         case "empty":
             assert await jobs.mark_empty(claim, now=now)
         case "superseded":
@@ -860,7 +1040,7 @@ async def test_a_settlement_by_a_stale_holder_leaves_the_checkpoint_alone(broadc
     lapsed = now + timedelta(seconds=LEASE_SECONDS)
     current = await claim_one(broadcast_db, at=lapsed)
     # When the stale holder tries every way to settle.
-    assert not await jobs.mark_done(stale, now=lapsed)
+    assert not await jobs.mark_done(stale, PUBLISHED, now=lapsed)
     assert not await jobs.mark_failed(stale, error="x", now=lapsed)
     assert not await jobs.retry(stale, error="x", available_at=lapsed, max_attempts=1, now=lapsed)
     # Then the checkpoint is still the current holder's.
@@ -891,7 +1071,7 @@ async def test_the_checkpoint_is_cleared_in_the_same_transaction_as_the_state_ch
     async def change_state() -> None:
         match path:
             case "settlement":
-                _ = await jobs.mark_done(claim, now=now)
+                _ = await jobs.mark_done(claim, PUBLISHED, now=now)
             case "retry-at-the-limit":
                 _ = await jobs.retry(claim, error="timeout", available_at=now, max_attempts=1, now=now)
             case _:
@@ -901,9 +1081,11 @@ async def test_the_checkpoint_is_cleared_in_the_same_transaction_as_the_state_ch
 
     with pytest.raises(DbError):
         await change_state()
-    # Then the state change did not commit without the delete: the job is still running with its checkpoint.
+    # Then the state change did not commit without the delete: the job is still running with its checkpoint,
+    # and a publication that was part of the settlement went with it.
     assert await job_row(broadcast_db) == (DocumentOcrState.RUNNING, None)
     assert await checkpointed(broadcast_db) == {claim.id}
+    assert await stored_publication(broadcast_db) == NOT_PUBLISHED
 
 
 async def test_a_retry_keeps_the_checkpoint_until_the_attempts_are_spent(broadcast_db: PersistenceDB) -> None:

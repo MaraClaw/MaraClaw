@@ -18,6 +18,8 @@ from app.records.document_ocr_job import (
     DocumentOcrCheckpoint,
     DocumentOcrCheckpointIdentity,
     DocumentOcrJobRecord,
+    DocumentOcrOccupied,
+    DocumentOcrPublication,
 )
 from app.records.organization_plan import OrganizationPlanId
 from app.runtime.tasks import OwnedTasks
@@ -37,7 +39,18 @@ from app.services.document_parser import (
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
 from app.services.storage_runtime.base import ConditionalWriteResult
 from app.services.storage_runtime.quota_errors import StorageFileTooLargeError, StorageQuotaExceededError
-from document_ocr_fixtures import KEY, ORIGINAL, SIDECARS, FakeOCR, FakeSection, FakeStorage, sha256_hex
+from document_ocr_fixtures import (
+    KEY,
+    ORIGINAL,
+    PUBLISHED,
+    SCANNED_TEXT,
+    SIDECARS,
+    FakeOCR,
+    FakeSection,
+    FakeStorage,
+    output_at,
+    sha256_hex,
+)
 from progress_fakes import FakeClock, Pacer
 from worker_progress_fixtures import Pacing
 
@@ -89,6 +102,7 @@ class FakeJobs:
         self.renewals: list[tuple[UUID, int]] = []
         self.renewed: list[bool] = []
         self.settlements: list[tuple[str, str | None, datetime | None]] = []
+        self.published: list[DocumentOcrPublication] = []
         self.purges: list[tuple[datetime, int]] = []
         self.errors: dict[str, list[BaseException]] = {}
         self.checkpoints: dict[UUID, DocumentOcrCheckpoint] = {}
@@ -109,9 +123,12 @@ class FakeJobs:
         self._fail("renew_lease")
         return self.renewed.pop(0) if self.renewed else True
 
-    async def mark_done(self, claim: DocumentOcrJobRecord, *, now: datetime) -> bool:
+    async def mark_done(
+        self, claim: DocumentOcrJobRecord, publication: DocumentOcrPublication, *, now: datetime
+    ) -> bool:
         self._fail("mark_done")
         self.settlements.append((DocumentOcrState.DONE, None, None))
+        self.published.append(publication)
         return True
 
     async def mark_empty(self, claim: DocumentOcrJobRecord, *, now: datetime) -> bool:
@@ -208,6 +225,7 @@ async def test_an_agent_scan_is_written_under_the_guest_fence_and_the_first_name
     assert world.section.entered == [claim.agent_id]
     assert world.ocr.calls == [(ORIGINAL, "scan.pdf")]
     assert world.jobs.settlements == [(DocumentOcrState.DONE, None, None)]
+    assert world.jobs.published == [PUBLISHED]
 
 
 async def test_an_enterprise_scan_needs_no_guest_fence(world: World) -> None:
@@ -218,6 +236,7 @@ async def test_an_enterprise_scan_needs_no_guest_fence(world: World) -> None:
     # Then the sidecar is written without entering the fence.
     assert [key for key, _, _ in world.storage.writes] == [SIDECARS[0]]
     assert world.jobs.settlements == [(DocumentOcrState.DONE, None, None)]
+    assert world.jobs.published == [PUBLISHED]
 
 
 @pytest.mark.parametrize(
@@ -286,19 +305,22 @@ async def test_a_taken_first_name_falls_through_to_the_next_candidate(world: Wor
     world.storage.files[SIDECARS[0]] = b"user text"
     # When the worker runs the job.
     await worker._run(job())
-    # Then the user's file is untouched and the second candidate is written.
+    # Then the user's file is untouched, the second candidate is written and it is the output the job records.
     assert world.storage.files[SIDECARS[0]] == b"user text"
     assert [key for key, _, _ in world.storage.writes] == [SIDECARS[1]]
+    assert world.jobs.published == [output_at(SIDECARS[1], SCANNED_TEXT)]
 
 
-async def test_when_every_name_is_taken_nothing_is_overwritten_and_the_job_is_done(world: World) -> None:
-    # Given both candidate names taken.
+async def test_when_every_name_is_taken_nothing_is_overwritten_and_the_job_settles_as_occupied(world: World) -> None:
+    # Given both candidate names taken by files that are not this job's.
     world.storage.files |= {SIDECARS[0]: b"one", SIDECARS[1]: b"two"}
     # When the worker runs the job.
     await worker._run(job())
-    # Then no write happens and the job still settles done.
+    # Then no write happens, both files are as they were and the job settles done with no output.
     assert world.storage.writes == []
+    assert (world.storage.files[SIDECARS[0]], world.storage.files[SIDECARS[1]]) == (b"one", b"two")
     assert world.jobs.settlements == [(DocumentOcrState.DONE, None, None)]
+    assert world.jobs.published == [DocumentOcrOccupied()]
 
 
 async def test_replaced_bytes_supersede_the_job_before_any_ocr(world: World) -> None:
@@ -521,6 +543,41 @@ async def test_a_sidecar_written_before_a_crash_is_found_again_instead_of_writte
     assert SIDECARS[1] not in world.storage.files
     assert len(world.ocr.calls) == 1
     assert world.jobs.settlements == [DONE]
+    assert world.jobs.published == [PUBLISHED]
+
+
+async def test_a_sidecar_edited_after_a_crash_is_the_users_file_and_the_retry_writes_the_next_name(
+    world: World,
+) -> None:
+    # Given a run that wrote its sidecar but could not settle, and a user who then corrected that file by hand.
+    world.jobs.errors["mark_done"] = [DbError("down")] * worker.SETTLE_ATTEMPTS
+    first = job()
+    await worker._run(first)
+    world.storage.files[SIDECARS[0]] = b"# Scanned text, corrected by hand"
+    # When another worker claims the job and publishes it.
+    await worker._run(world.jobs.reclaim(first))
+    # Then the correction is left as it is and the job records the next name, which holds exactly its own text.
+    assert world.storage.files[SIDECARS[0]] == b"# Scanned text, corrected by hand"
+    assert world.storage.files[SIDECARS[1]] == SCANNED_TEXT
+    assert len(world.ocr.calls) == 1
+    assert world.jobs.published == [output_at(SIDECARS[1], SCANNED_TEXT)]
+
+
+async def test_an_occupied_job_whose_settlement_was_lost_settles_as_occupied_again_without_another_inference(
+    world: World,
+) -> None:
+    # Given both names taken by files that are not the job's, and a run that could not settle.
+    world.storage.files |= {SIDECARS[0]: b"one", SIDECARS[1]: b"two"}
+    world.jobs.errors["mark_done"] = [DbError("down")] * worker.SETTLE_ATTEMPTS
+    first = job()
+    await worker._run(first)
+    assert world.jobs.settlements == []
+    # When another worker claims the job.
+    await worker._run(world.jobs.reclaim(first))
+    # Then it settles the same way from the checkpoint: the model ran once and nothing was written.
+    assert len(world.ocr.calls) == 1
+    assert world.storage.writes == []
+    assert world.jobs.published == [DocumentOcrOccupied()]
 
 
 @pytest.mark.parametrize(
@@ -542,6 +599,7 @@ async def test_a_users_sidecar_is_never_taken_for_the_jobs_own_earlier_write(wor
     assert [key for key, _, _ in world.storage.writes] == [SIDECARS[1]]
     assert len(world.ocr.calls) == 1
     assert world.jobs.settlements == [DONE]
+    assert world.jobs.published == [output_at(SIDECARS[1], SCANNED_TEXT)]
 
 
 class RefusesOnceThenVanishes(FakeStorage):
@@ -572,6 +630,7 @@ async def test_a_name_that_frees_up_between_the_refusal_and_the_read_is_tried_ag
     # Then it asks for the same name again instead of filling the fallback name.
     assert [key for key, _, _ in storage.writes] == [SIDECARS[0]]
     assert world.jobs.settlements == [DONE]
+    assert world.jobs.published == [PUBLISHED]
 
 
 async def test_a_job_that_lost_its_claim_during_the_ocr_stores_no_checkpoint_and_writes_nothing(world: World) -> None:
@@ -615,6 +674,37 @@ async def test_an_output_past_the_checkpoint_bound_is_published_without_one(
     assert world.storage.writes == [(SIDECARS[0], text.encode(), SIDECAR_TYPE)]
     assert (claim.id in world.jobs.checkpoints) is stored
     assert world.jobs.settlements == [DONE]
+    assert world.jobs.published == [output_at(SIDECARS[0], text.encode())]
+
+
+async def test_an_output_past_the_checkpoint_bound_is_recognized_after_a_crash_by_reading_the_pages_again(
+    world: World,
+) -> None:
+    # Given an output one byte past the bound, written by a run that could not settle, so no checkpoint was kept.
+    text = "x" * (OCR_CHECKPOINT_MAX_BYTES + 1)
+    world.ocr.result = text
+    world.jobs.errors["mark_done"] = [DbError("down")] * worker.SETTLE_ATTEMPTS
+    first = job()
+    await worker._run(first)
+    assert first.id not in world.jobs.checkpoints
+    # When another worker claims the job, it has nothing to publish from and reads the pages again.
+    await worker._run(world.jobs.reclaim(first))
+    # Then it recognizes its earlier file byte for byte: nothing more is written and that name is recorded.
+    assert len(world.ocr.calls) == 2
+    assert [key for key, _, _ in world.storage.writes] == [SIDECARS[0]]
+    assert world.jobs.published == [output_at(SIDECARS[0], text.encode())]
+
+
+async def test_the_recorded_identity_counts_the_utf8_bytes_written_not_the_characters(world: World) -> None:
+    # Given an OCR output with characters that take more than one byte.
+    text = "# Biên bản cuộc họp"
+    world.ocr.result = text
+    # When the worker runs the job.
+    await worker._run(job())
+    # Then the recorded size and digest are those of the bytes in storage.
+    assert len(text.encode("utf-8")) > len(text)
+    assert world.storage.files[SIDECARS[0]] == text.encode("utf-8")
+    assert world.jobs.published == [output_at(SIDECARS[0], text.encode("utf-8"))]
 
 
 @pytest.mark.parametrize("result", [UnsupportedDocumentError("no text"), "  \n"], ids=["no_text", "blank_markdown"])
