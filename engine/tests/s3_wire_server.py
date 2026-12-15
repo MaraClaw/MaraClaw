@@ -1,8 +1,8 @@
 """A loopback S3 wire server for storage tests: real botocore requests, scriptable provider faults.
 
-It speaks just the path-style calls the storage backend makes (PutObject with ``If-None-Match``, HeadObject,
-GetObject, DeleteObject, DeleteObjects, ListObjectsV2) and records every call, so tests can assert both what was
-stored and whether the provider was reached at all. A ListObjectsV2 ``Delimiter`` groups the keys below each folder
+It speaks just the path-style calls the storage backend makes (PutObject with ``If-None-Match``, CopyObject with
+its source and destination preconditions, HeadObject, GetObject, DeleteObject, DeleteObjects, ListObjectsV2) and
+records every call, so tests can assert both what was stored and whether the provider was reached at all. A ListObjectsV2 ``Delimiter`` groups the keys below each folder
 into one ``CommonPrefixes`` row, as S3 does. It also keeps the bucket's ``?versioning`` status and
 ``?lifecycle`` document (``state.versioning`` and ``state.lifecycle``), recorded as ``?versioning`` / ``?lifecycle`` calls.
 
@@ -32,6 +32,7 @@ from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from email.message import Message
 from html import escape, unescape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Literal, override
@@ -95,6 +96,24 @@ class S3State:
 
 def _etag(data: bytes) -> str:
     return hashlib.md5(data, usedforsecurity=False).hexdigest()
+
+
+def _copy_refusal(source: bytes, destination: bytes | None, headers: Message) -> tuple[int, str] | None:
+    """The error S3 answers a CopyObject with while a precondition fails, or None when every one holds.
+
+    The source must still have the ETag in ``x-amz-copy-source-if-match``. The destination must be absent under
+    ``If-None-Match: *`` and must have the ETag in ``If-Match`` (404 when it is missing altogether).
+    """
+    wanted, replaces = headers.get("x-amz-copy-source-if-match", "").strip('"'), headers.get("If-Match", "").strip('"')
+    if wanted and wanted != _etag(source):
+        return 412, "PreconditionFailed"
+    if headers.get("If-None-Match") == "*" and destination is not None:
+        return 412, "PreconditionFailed"
+    if replaces and destination is None:
+        return 404, "NoSuchKey"
+    if replaces and destination is not None and replaces != _etag(destination):
+        return 412, "PreconditionFailed"
+    return None
 
 
 def _select_range(header: str, size: int) -> RangeOutcome:
@@ -276,19 +295,19 @@ class _Handler(BaseHTTPRequestHandler):
             self._reply(200, headers={"ETag": f'"{_etag(data)}"'})
 
     def _copy_object(self, key: str, source: str) -> None:
-        """CopyObject: the bytes move inside the provider; ``x-amz-copy-source-if-match`` must equal the source's ETag."""
+        """CopyObject: the bytes move inside the provider once the source and destination preconditions hold."""
         state = self._state()
-        wanted = self.headers.get("x-amz-copy-source-if-match", "").strip('"')
         with state.lock:
             state.calls.append(("COPY", key))
             fault, data = state.put_faults.get(key), state.objects.get(source)
-            if data is not None and (not wanted or wanted == _etag(data)) and fault != "reject_500":
+            refusal = None if data is None else _copy_refusal(data, state.objects.get(key), self.headers)
+            if data is not None and refusal is None and fault != "reject_500":
                 state.objects[key] = data
                 state.content_types[key] = state.content_types.get(source, "")
         if data is None:
             self._error(404, "NoSuchKey")
-        elif wanted and wanted != _etag(data):
-            self._error(412, "PreconditionFailed")
+        elif refusal is not None:
+            self._error(*refusal)
         elif fault is not None:
             self._error(500, "InternalError")
         else:
