@@ -64,7 +64,8 @@ export async function listSessionMessages(agentId: string, sessionId: string): P
   return apiRequest(`/api/agents/${agentId}/sessions/${sessionId}/messages?limit=200`)
 }
 
-export async function uploadChatFile(file: File, agentId: string): Promise<{
+/** `uploadId` names one staged attachment: every attempt to upload it carries the same id, so the engine can answer a repeat with the first result. */
+export async function uploadChatFile(file: File, agentId: string, uploadId: string): Promise<{
   filename: string
   extracted_text: string
   workspace_path: string
@@ -72,6 +73,7 @@ export async function uploadChatFile(file: File, agentId: string): Promise<{
   const form = new FormData()
   form.append('file', file)
   form.append('agent_id', agentId)
+  form.append('upload_id', uploadId)
   return apiFormRequest('/api/chat/upload', form, { timeoutMs: transferTimeoutMs(file.size) })
 }
 

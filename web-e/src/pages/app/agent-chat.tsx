@@ -52,7 +52,9 @@ const LIVE_QUIET_MS = 15_000
 const LIVE_QUIET_CHECK_MS = 1_000
 
 // A file chosen in the composer waits for Send; it belongs to one submissions ledger (owner, agent and conversation).
-type StagedAttachment = { readonly file: File; readonly scope: ChatSubmissions }
+// `uploadId` is minted when the file is staged and names every upload attempt of it, so the engine can answer a repeat after a
+// lost response with the first result; replacing or removing the file, or leaving its ledger, retires the id with the stage.
+type StagedAttachment = { readonly file: File; readonly scope: ChatSubmissions; readonly uploadId: string }
 
 function ThinkingStatus() {
   const { t: translate } = useTranslation()
@@ -144,7 +146,7 @@ export function AgentChatPage() {
     queryFn: ({ signal }) => getUploadPolicy({ signal, owner }),
     retry: false,
   })
-  const upload = useWorkspaceMutation({ mutationFn: (file: File) => uploadChatFile(file, agent.id) })
+  const upload = useWorkspaceMutation({ mutationFn: ({ file, uploadId }: StagedAttachment) => uploadChatFile(file, agent.id, uploadId) })
 
   const ownSessionQuery = useQuery({
     queryKey: ['own-session', agent.id],
@@ -185,7 +187,7 @@ export function AgentChatPage() {
       // Only the default route's own conversation resolving carries the staged file over; any other change drops it.
       const resolvedOwn = !sessionId && activeId !== undefined && previous.matches(owner, agent.id, undefined)
       previous.retire()
-      setAttachment((current) => current?.scope === previous && resolvedOwn ? { file: current.file, scope: submissions } : null)
+      setAttachment((current) => current?.scope === previous && resolvedOwn ? { ...current, scope: submissions } : null)
     }
     submissionScopeRef.current = submissions
     const queued = queuedSendRef.current
@@ -557,7 +559,7 @@ export function AgentChatPage() {
     setRetryStartedAt(null)
     let sent = false
     try {
-      const uploaded = await upload.mutateAsync(attached.file)
+      const uploaded = await upload.mutateAsync(attached)
       if (!current()) return
       const sendFn = sendRef.current
       if (!sendFn) {
@@ -591,7 +593,7 @@ export function AgentChatPage() {
       toast.error(translate("File exceeds the {limit} chat upload limit.", { limit: formatUploadLimit(limit, locale) }))
       return
     }
-    setAttachment({ file, scope: submissions })
+    setAttachment({ file, scope: submissions, uploadId: crypto.randomUUID() })
     composerRef.current?.focus()
   }
 
