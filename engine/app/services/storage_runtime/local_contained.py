@@ -152,6 +152,11 @@ def token_stamp(token: str) -> str:
     return token.rpartition(":")[0]
 
 
+def token_digest(token: str) -> str:
+    """The content hash inside a version token; a listing's token has none, so this is empty for it."""
+    return token.rpartition(":")[2]
+
+
 def _read_regular(fd: int, info: os.stat_result, relative: str, max_bytes: int | None) -> bytes:
     if not stat.S_ISREG(info.st_mode):
         raise FileNotFoundError(relative)
