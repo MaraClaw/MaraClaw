@@ -139,8 +139,10 @@ class Settings(BaseSettings):
     DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS: int = Field(default=60000, ge=0, le=2147483647)
     # Row-lock wait allowed to a request-bound connection only (milliseconds; 0 disables); workers never see it.
     DATABASE_REQUEST_LOCK_TIMEOUT_MS: int = Field(default=5000, ge=0, le=2147483647)
-    # The durable pool is sized on its own; it no longer inherits DATABASE_POOL_MAX_SIZE.
+    # Durable commits have their own capacity, bounded queue and checkout timeout (seconds).
     DATABASE_DURABLE_POOL_MAX_SIZE: int = Field(default=4, ge=1, le=1000)
+    DATABASE_DURABLE_POOL_MAX_WAITING: int = Field(default=16, ge=1, le=100000)
+    DATABASE_DURABLE_POOL_TIMEOUT: float = Field(default=5.0, gt=0, allow_inf_nan=False)
     # Days to keep chat_history_changes journal rows; 0 keeps them forever.
     CHAT_HISTORY_RETENTION_DAYS: int = Field(default=30, ge=0)
     # Largest chat submission text, in characters (Unicode code points): content, display_content and file_name. A longer
