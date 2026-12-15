@@ -1171,3 +1171,19 @@ async def test_a_path_changed_during_digest_verification_is_not_mutated(
     assert raced
     assert (result.ok, result.conflict, result.destination_conflict) == (False, True, operation == "replace")
     assert left_in(path.parent) == {"report": edited}
+
+
+async def test_a_restamped_source_edit_while_staging_cannot_publish_an_obsolete_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    backend, request = await seeded_copy(tmp_path, destination=b"old report")
+    copy = shutil.copyfileobj
+
+    def edit_after_read(source: BinaryIO, destination: BinaryIO, length: int = 0) -> None:
+        copy(source, destination, length)
+        edit_keeping_the_stamp(tmp_path / "s" / "draft", b"THE DRAFT")
+
+    monkeypatch.setattr(local_create.shutil, "copyfileobj", edit_after_read)
+    result = (await backend.copy_batch_if_match([request]))["s/draft"]
+    assert (result.ok, result.conflict, result.destination_conflict) == (False, True, False)
+    assert left_in(tmp_path / "t") == {"report": b"old report"}

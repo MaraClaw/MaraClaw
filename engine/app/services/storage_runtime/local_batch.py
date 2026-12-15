@@ -25,8 +25,9 @@ from app.services.storage_runtime.base import (
 )
 from app.services.storage_runtime.local_contained import (
     contained_parent,
+    entry_unchanged,
     local_version_stamp,
-    open_regular_file,
+    open_regular_entry,
     token_digest,
     token_stamp,
 )
@@ -81,7 +82,9 @@ def _copy_if_unchanged(root: Path, copy: CopyRequest) -> ConditionalWriteResult:
     source_stamp, source_digest = token_stamp(copy.source.version_id), token_digest(copy.source.version_id)
     with ExitStack() as stack:
         try:
-            stream = stack.enter_context(open_regular_file(root, normalize_storage_key(copy.source.key)))
+            stream, directory, name = stack.enter_context(
+                open_regular_entry(root, normalize_storage_key(copy.source.key))
+            )
         except FileNotFoundError:
             return kept_result(copy.source.key, exists=False)
         info = os.fstat(stream.fileno())
@@ -89,10 +92,8 @@ def _copy_if_unchanged(root: Path, copy: CopyRequest) -> ConditionalWriteResult:
             return kept_result(copy.source.key, exists=True)
         destination = normalize_storage_key(copy.destination_key)
         with staged_file(root, destination, UploadSource(stream, info.st_size, "")) as staged:
-            if local_version_stamp(os.fstat(stream.fileno())) != source_stamp or not staged.holds(source_digest):
-                return kept_result(
-                    copy.source.key, exists=True
-                )  # edited while it was read: the bytes are not a version
+            if not staged.holds(source_digest) or not entry_unchanged(directory, name, info, os.fstat(stream.fileno())):
+                return kept_result(copy.source.key, exists=True)
             if not _publish(staged, copy.destination_version):
                 return destination_conflict_result(copy.destination_key, exists=staged.occupied())
     return ConditionalWriteResult(
