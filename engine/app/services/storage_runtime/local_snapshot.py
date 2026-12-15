@@ -11,7 +11,7 @@ from app.services.storage_runtime.base import (
     content_hash_bytes,
 )
 from app.services.storage_runtime.bounded import read_bounded
-from app.services.storage_runtime.local_contained import open_regular_entry
+from app.services.storage_runtime.local_contained import local_publication_id, open_regular_entry
 
 
 def read_file_snapshot(root: Path, relative: str, max_bytes: int) -> StorageSnapshot:
@@ -43,6 +43,7 @@ def read_file_snapshot(root: Path, relative: str, max_bytes: int) -> StorageSnap
             modified_at=str(after.st_mtime),
             etag=digest,
             version_id=f"{after.st_mtime_ns}:{after.st_size}:{digest}",
+            publication_id=local_publication_id(after),
             content_hash=digest,
         ),
         sha256=digest,

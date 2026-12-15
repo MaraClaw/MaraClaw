@@ -147,6 +147,11 @@ def local_version_token(info: os.stat_result, file_hash: str | None) -> str:
     return f"{local_version_stamp(info)}:{file_hash or ''}"
 
 
+def local_publication_id(info: os.stat_result) -> str:
+    """Identity of the staged inode, unchanged by publishing and unlinking its temporary name."""
+    return f"local:{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}"
+
+
 def token_stamp(token: str) -> str:
     """The stamp inside a version token, so a listing's token (no hash) and ``read_version``'s (hashed) compare equal."""
     return token.rpartition(":")[0]
@@ -190,6 +195,7 @@ def read_version(root: Path, relative: str, max_bytes: int | None) -> StorageVer
         modified_at=str(info.st_mtime),
         etag=digest,
         version_id=local_version_token(info, digest),
+        publication_id=local_publication_id(info),
         content_hash=digest,
     )
 
