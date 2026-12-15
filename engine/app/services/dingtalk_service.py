@@ -1,12 +1,19 @@
 """DingTalk service for sending messages via Open API."""
 
 import json
+from collections.abc import Awaitable, Callable
+from typing import Final
 
 import httpx
 
 from app.core.json_types import JsonObject, JsonValue, json_as_int, json_as_str_or, json_object_from_response
 from app.core.logging import logger
 from app.services.im_token_cache import ImTokenKey, ImTokenRefusedError, MintedToken, get_or_mint_im_token
+
+type BeforePost = Callable[[], Awaitable[None]]
+
+# Failures that leave no request with DingTalk. After any other one it may have read, and delivered, the message.
+_NEVER_SENT: Final = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
 async def get_dingtalk_access_token(app_id: str, app_secret: str, *, strict: bool = False) -> JsonObject:
@@ -44,6 +51,18 @@ async def get_dingtalk_access_token(app_id: str, app_secret: str, *, strict: boo
     return {"access_token": token, "expires_in": 7200}
 
 
+def _acknowledged(data: JsonObject) -> bool:
+    """DingTalk accepted the message: it returned a query key and named no recipient as invalid or throttled."""
+    return (
+        isinstance(data.get("processQueryKey"), str)
+        and bool(data.get("processQueryKey"))
+        and not bool(data.get("code"))
+        and not bool(data.get("errcode"))
+        and not bool(data.get("invalidStaffIdList"))
+        and not bool(data.get("flowControlledStaffIdList"))
+    )
+
+
 async def send_dingtalk_v1_robot_oto_message(
     app_id: str,
     app_secret: str,
@@ -53,11 +72,17 @@ async def send_dingtalk_v1_robot_oto_message(
     robot_code: str | None = None,
     *,
     strict: bool = False,
+    before_post: BeforePost | None = None,
 ) -> JsonObject:
     """Send single chat messages via Robot using modern v1.0 API (RECOMMENDED).
 
     API: /v1.0/robot/oToMessages/batchSend
     Docs: https://open.dingtalk.com/document/orgapp/batch-send-single-chat-messages
+
+    A refusal (no token, or an HTTP client error) comes back as ``errcode`` and ``errmsg``. Whatever may have been
+    delivered anyway (the request failed once DingTalk could have read it, a server error, an answer that does not
+    acknowledge the message) raises, so it is never taken for a refusal and sent again. ``before_post`` runs after the
+    token is minted, right before the request goes out.
     """
     token_result = await get_dingtalk_access_token(app_id, app_secret, strict=strict)
     access_token = token_result.get("access_token")
@@ -82,27 +107,23 @@ async def send_dingtalk_v1_robot_oto_message(
         "msgParam": msg_param,
     }
 
+    if before_post is not None:
+        await before_post()
+
     async with httpx.AsyncClient(timeout=30) as client:
         try:
             resp = await client.post(url, headers=headers, json=payload)
-            if strict:
+            if strict or resp.status_code >= 500:
                 _ = resp.raise_for_status()
             data = json_object_from_response(resp)
-            if strict and (
-                not isinstance(data.get("processQueryKey"), str)
-                or not bool(data.get("processQueryKey"))
-                or bool(data.get("code"))
-                or bool(data.get("errcode"))
-                or bool(data.get("invalidStaffIdList"))
-                or bool(data.get("flowControlledStaffIdList"))
-            ):
+            if (strict or resp.status_code == 200) and not _acknowledged(data):
                 raise RuntimeError("DingTalk did not acknowledge the message")
             if resp.status_code == 200:
                 logger.info(f"[DingTalk] Robot v1.0 OTO batch message sent to {user_ids}")
                 return {"errcode": 0, "processQueryKey": data.get("processQueryKey")}
             logger.error(f"[DingTalk] Failed to send v1.0 OTO message: {data}")
             return {"errcode": resp.status_code, "errmsg": str(data)}
-        except Exception as e:
+        except _NEVER_SENT as e:
             if strict:
                 raise
             logger.error(f"[DingTalk] Network error sending v1.0 OTO message: {e}")
@@ -157,15 +178,22 @@ async def send_dingtalk_message(
     msg_type: str = "text",
     *,
     strict: bool = False,
+    before_post: BeforePost | None = None,
 ) -> JsonObject:
     """Unified message sending method.
 
-    Default behavior is sending via Robot OTO (Private Message) using v1.0 API.
+    Default behavior is sending via Robot OTO (Private Message) using v1.0 API, the only send ``before_post`` guards.
     """
     if use_robot:
         # Use v1.0 API for private chat
         return await send_dingtalk_v1_robot_oto_message(
-            app_id=app_id, app_secret=app_secret, user_ids=[user_id], message=message, msg_type=msg_type, strict=strict
+            app_id=app_id,
+            app_secret=app_secret,
+            user_ids=[user_id],
+            message=message,
+            msg_type=msg_type,
+            strict=strict,
+            before_post=before_post,
         )
     # Use Work Notification
     msg_body: JsonObject = {

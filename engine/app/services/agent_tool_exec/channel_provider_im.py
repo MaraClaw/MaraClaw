@@ -10,6 +10,7 @@ from app.records.org import OrgMemberRecord
 from app.services import agent_tools
 
 from . import channel_provider_common
+from .delivery_target import ensure_lease_held
 
 
 async def _send_dingtalk_message(
@@ -44,6 +45,7 @@ async def _send_dingtalk_message(
             user_id=user_id,
             message=message_text,
             agent_id=dingtalk_agent_id,
+            before_post=ensure_lease_held,
         )
 
         if result.get("errcode") == 0:
