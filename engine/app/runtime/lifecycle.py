@@ -186,6 +186,7 @@ class Runtime:
             )
             from app.services.heartbeat import PROGRESS_BUDGET_SECONDS as HEARTBEAT_BUDGET_SECONDS, start_heartbeat
             from app.services.invitation_email_worker import run_pass as deliver_invitations
+            from app.services.okr_outreach_worker import run_pass as recover_outreach
             from app.services.openclaw_delayed_replies import (
                 PROGRESS_BUDGET_SECONDS as OPENCLAW_DELAYED_REPLIES_BUDGET_SECONDS,
                 openclaw_delayed_reply_loop,
@@ -242,6 +243,7 @@ class Runtime:
                 ("discord_intake", partial(recover_discord, draining), restarts),
                 ("wecom_kf", recover_wecom_kf, restarts),
                 ("chat_goal", partial(recover_goals, draining), restarts),
+                ("okr_outreach", partial(recover_outreach, draining), restarts),
             ):
                 self.tasks.start_supervised(
                     name,

@@ -14,6 +14,7 @@ RECOVERY_PASSES: Final = {
     "discord_intake": "app.services.channels.discord_intake.run_pass",
     "wecom_kf": "app.services.channels.wecom_kf_worker.run_pass",
     "chat_goal": "app.services.chat_goal_worker.run_pass",
+    "okr_outreach": "app.services.okr_outreach_worker.run_pass",
 }
 
 # Required loops that opt into a progress budget, per role (`wechat-reconcile` joins the connector set
