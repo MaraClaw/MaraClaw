@@ -142,6 +142,11 @@ def test_a_scrape_reports_both_pools_and_the_log_drop_total(monkeypatch: pytest.
             "requests_queued": 40,
             "requests_wait_ms": 2500,
             "requests_errors": 3,
+            "connections_num": 48,
+            "connections_ms": 1275,
+            "connections_errors": 5,
+            "connections_lost": 2,
+            "returns_bad": 7,
         }
     )
     durable = StatsPool({"pool_min": 0, "pool_max": 4, "pool_size": 1, "pool_available": 1, "requests_waiting": 0})
@@ -162,6 +167,13 @@ def test_a_scrape_reports_both_pools_and_the_log_drop_total(monkeypatch: pytest.
         'maraclaw_db_pool_requests_queued_total{pool="main"} 40',
         'maraclaw_db_pool_request_errors_total{pool="main"} 3',
         'maraclaw_db_pool_request_wait_seconds_total{pool="main"} 2.5',
+        'maraclaw_db_pool_connection_attempts_total{pool="main"} 48',
+        'maraclaw_db_pool_connection_seconds_total{pool="main"} 1.275',
+        'maraclaw_db_pool_connection_errors_total{pool="main"} 5',
+        'maraclaw_db_pool_connections_lost_total{pool="main"} 2',
+        'maraclaw_db_pool_bad_returns_total{pool="main"} 7',
+        'maraclaw_db_pool_connection_attempts_total{pool="durable"} 0',
+        'maraclaw_db_pool_bad_returns_total{pool="durable"} 0',
         'maraclaw_db_pool_available_connections{pool="durable"} 1',
         'maraclaw_db_pool_waiting_requests{pool="durable"} 0',
         'maraclaw_db_pool_requests_total{pool="durable"} 0',

@@ -184,6 +184,41 @@ def _pool_families() -> tuple[Family, ...]:
             readings,
             lambda pool: pool.requests_wait_ms / 1000,
         ),
+        _per_pool(
+            "maraclaw_db_pool_connection_attempts_total",
+            "counter",
+            "Physical connection attempts, including initial fill, growth, retries and replacements.",
+            readings,
+            lambda pool: pool.connection_attempts,
+        ),
+        _per_pool(
+            "maraclaw_db_pool_connection_seconds_total",
+            "counter",
+            "Seconds spent in successful physical connect calls, excluding pool configuration.",
+            readings,
+            lambda pool: pool.connections_ms / 1000,
+        ),
+        _per_pool(
+            "maraclaw_db_pool_connection_errors_total",
+            "counter",
+            "Physical connect errors reported by Psycopg.",
+            readings,
+            lambda pool: pool.connections_errors,
+        ),
+        _per_pool(
+            "maraclaw_db_pool_connections_lost_total",
+            "counter",
+            "Connections found broken during pool or checkout checks.",
+            readings,
+            lambda pool: pool.connections_lost,
+        ),
+        _per_pool(
+            "maraclaw_db_pool_bad_returns_total",
+            "counter",
+            "Connections discarded as unusable on return to the pool.",
+            readings,
+            lambda pool: pool.returns_bad,
+        ),
     )
 
 

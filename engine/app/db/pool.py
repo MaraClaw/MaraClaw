@@ -246,6 +246,11 @@ class PoolStats:
     requests_queued: int
     requests_errors: int
     requests_wait_ms: int
+    connection_attempts: int = 0
+    connections_ms: int = 0
+    connections_errors: int = 0
+    connections_lost: int = 0
+    returns_bad: int = 0
 
 
 def _read_stats(name: str, pool: EnginePool) -> PoolStats:
@@ -260,6 +265,11 @@ def _read_stats(name: str, pool: EnginePool) -> PoolStats:
         requests_queued=stats.get("requests_queued", 0),
         requests_errors=stats.get("requests_errors", 0),
         requests_wait_ms=stats.get("requests_wait_ms", 0),
+        connection_attempts=stats.get("connections_num", 0),
+        connections_ms=stats.get("connections_ms", 0),
+        connections_errors=stats.get("connections_errors", 0),
+        connections_lost=stats.get("connections_lost", 0),
+        returns_bad=stats.get("returns_bad", 0),
     )
 
 
