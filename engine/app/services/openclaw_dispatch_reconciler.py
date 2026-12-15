@@ -40,7 +40,10 @@ async def _settle_delivered(
     if interruption is None:
         return 0
     notice = INTERRUPTED_NOTICE if interruption is Interruption.BEFORE_START else INTERRUPTED_RUN_NOTICE
-    report = await delivery.settle_native_report(agent, message.id, notice, binding_id=binding_id)
+    if message.sender_agent_id is not None:
+        report = await delivery.settle_native_report(agent, message.id, notice, binding_id=binding_id, answered=False)
+    else:
+        report = await delivery.settle_native_report(agent, message.id, notice, binding_id=binding_id)
     if report is None:
         return 0
     await delivery.publish_report(agent, report)
