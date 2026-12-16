@@ -1242,6 +1242,14 @@ cache retention removes the generated cache param on the next config write.
 | `OPENCLAW_BOOTSTRAP_MAX_CHARS` | `agents.defaults.bootstrapMaxChars`: positive integer, per-file cap (OpenClaw default 20000) |
 | `OPENCLAW_BOOTSTRAP_TOTAL_MAX_CHARS` | `agents.defaults.bootstrapTotalMaxChars`: positive integer, total cap (OpenClaw default 60000) |
 
+OpenClaw 2026.12.12 can bill for an idle summary even if nobody returns to the
+conversation. With prompt cache keep-warm and built-in compaction enabled,
+eligible prompts of at least 150,000 tokens get a summary after two prewarms.
+Direct chats using Knowledge skip this step. To keep prewarming but opt out of
+summaries on a 2026.12.12 guest, set `agents.defaults.compaction.idle` to `false`
+in its `openclaw.json`. The engine preserves this guest setting; it does not
+write the new key into configs shared with older images.
+
 Smaller bootstrap limits can reduce context and latency but truncate agent instructions.
 Measure quality and latency before enabling these experiments. OpenClaw 2026.11.1's
 closed Gateway `agent` request schema does not accept `fastMode`, so no fast-mode
