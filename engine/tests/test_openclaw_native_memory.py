@@ -52,20 +52,21 @@ const server = createServer((req, res) => {
     const body = JSON.parse(Buffer.concat(chunks).toString());
     const last = body.messages.at(-1);
     const user = currentTurnText(body.messages);
-    requests.push({ turn, sawRemember: JSON.stringify(body.messages).includes("remember-marker") });
     let reply;
     if (last.role === "tool") {
       toolResults.push({ turn, content: typeof last.content === "string" ? last.content : JSON.stringify(last.content) });
       reply = { content: "proof-final" };
     } else if (user.includes("remember-marker")) {
-      reply = { tool: "dispatch_action", args: { id: "knowledge_remember", args: { requestId: randomUUID(),
+      reply = { tool: "knowledge_remember", args: { requestId: randomUUID(),
         attribution: "proof user A", excerpt: "User A: we chose option zircon-B because it ships sooner.",
-        items: [{ text: "Chose option zircon-B because it ships sooner.", kind: "decision" }] } } };
+        items: [{ text: "Chose option zircon-B because it ships sooner.", kind: "decision" }] } };
     } else if (user.includes("grep-marker")) {
-      reply = { tool: "dispatch_action", args: { id: "knowledge_grep", args: { query: "zircon" } } };
+      reply = { tool: "knowledge_grep", args: { query: "zircon" } };
     } else {
       reply = { content: "proof-plain" };
     }
+    requests.push({ turn, sawRemember: JSON.stringify(body.messages).includes("remember-marker"),
+      advertised: reply.tool && body.tools?.some(tool => tool.function?.name === reply.tool) });
     const base = { id: "chatcmpl-proof", created: 1, model: body.model };
     const call = reply.tool && { id: "call_" + requests.length, type: "function",
       function: { name: reply.tool, arguments: JSON.stringify(reply.args) } };
@@ -201,6 +202,7 @@ def test_guest_knowledge_memory_is_shared_by_an_agents_users_through_the_engine_
     tool_results = {item["turn"]: str(item["content"]) for item in _objects(evidence["toolResults"])}
     assert "zircon-B" in tool_results[2], tool_results
     requests = _objects(evidence["requests"])
+    assert [item["advertised"] for item in requests if "advertised" in item] == [True, True], requests
     assert not any(item["sawRemember"] for item in requests if item["turn"] == 2), "user B saw user A's conversation"
     assert all(item["sawRemember"] for item in requests if item["turn"] == 3), "user A lost their conversation"
     stored = json_loads_object(config_path.read_bytes())
