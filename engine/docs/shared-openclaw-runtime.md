@@ -547,7 +547,9 @@ instruction and no streaming. After `hello-ok` the adapter checks that the gatew
 `sessions.create` with the message's model pinned on the session (a refusal ends the start as `session_rejected`),
 starts the goal with `chat.send` carrying the intent `{kind: "session-goal-start", version: 1}`, and waits through
 `agent.wait` for the goal's first run only. A refused `chat.send` ends as `goal_busy`, `goal_exists` or `goal_rejected`.
-The adapter never aborts a goal, because an abort pauses it.
+The adapter's deadline ends only its wait for the first run. From OpenClaw 2026.12.12, a stopped, failed or timed-out
+turn can leave the goal `active` without queuing another turn. The supervisor still applies the stall and budget
+limits below and pauses the goal explicitly with `sessions.goal.update`, not `sessions.abort`.
 
 A not-admitted start goes back to `pending` like any refused turn, so a guest whose gateway lacks the capability (an
 old image) fails closed: no goal appears, and after `TASK_GOAL_START_DEADLINE_SECONDS` the supervisor cancels the
