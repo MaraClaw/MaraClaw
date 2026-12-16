@@ -25,18 +25,17 @@ test('SDK-recovered second and third texts are forwarded by native ID after an o
   assert.deepEqual(forwarded(sdk.seen), ['FIRST', 'ASSISTANT-ACK', 'SECOND', 'THIRD']);
 });
 
-test('buffered SDK consolidation drops the correlation ID, so it cannot be a history marker', async () => {
-  // Given recovered and ordinary messages consolidated by the SDK event buffer.
+test('SDK-recovered texts keep their request ID while ordinary texts stay buffered', async () => {
   const sdk = sdkHarness();
   sdk.ev.buffer();
   await sdk.recover(selfMessage('SECOND', text('second')), 'REQUEST-2');
   sdk.live(selfMessage('FIRST', text('first')));
-  // When the buffer flushes.
+  const beforeFlush = forwarded(sdk.seen);
   sdk.ev.flush();
-  // Then the consolidated upsert has no request ID and both texts are forwarded.
-  assert.equal(sdk.seen.length, 1);
-  assert.equal(sdk.seen[0]?.requestId, undefined);
-  assert.deepEqual(forwarded(sdk.seen).toSorted(), ['FIRST', 'SECOND']);
+
+  assert.deepEqual(beforeFlush, ['SECOND']);
+  assert.deepEqual(sdk.seen.map(event => event.requestId), ['REQUEST-2', undefined]);
+  assert.deepEqual(forwarded(sdk.seen), ['SECOND', 'FIRST']);
 });
 
 test('SDK protobuf decoding leaves an ordinary recovered text with a null stub type', async () => {

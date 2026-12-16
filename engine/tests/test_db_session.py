@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import AsyncGenerator, Iterator, Sequence
+from contextlib import asynccontextmanager
 from contextvars import Context
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,6 +44,7 @@ from app.db.session import (
     long_running_statement,
     transaction,
 )
+from app.records.cache_invalidation import CacheInvalidation, CacheInvalidationKind
 from app.records.user import UserRecord
 from app.services import agent_setup_lock, okr_daily_collection, openclaw_update_exclusion as exclusion
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError, setup_workspace_lock
@@ -63,16 +65,23 @@ async def test_failed_durable_cache_capture_aborts_the_owning_commit(monkeypatch
     monkeypatch.setattr(cache_invalidation_dao, "capture", AsyncMock(side_effect=ValueError("capture rejected")))
     publication = AsyncMock()
     monkeypatch.setattr(session_module, "_flush_cache_invalidations", publication)
-    token = session_module._conn_ctx.set(None)
-    try:
-        with pytest.raises(ValueError, match="capture rejected"):
-            async with connection_ctx():
-                await redis_cache.bump_version("snapshot-version")
-        assert raw.commits == 0
-        assert raw.rollbacks == 1
-        publication.assert_not_awaited()
-    finally:
-        session_module._conn_ctx.reset(token)
+    effects: list[str] = []
+
+    def on_rollback() -> None:
+        effects.append("rolled back")
+        session_module.run_after_commit(lambda: effects.append("committed"), lambda: effects.append("also rolled back"))
+
+    async def scope() -> None:
+        async with connection_ctx():
+            await redis_cache.bump_version("snapshot-version")
+            session_module.run_after_commit(lambda: effects.append("committed"), on_rollback)
+
+    with pytest.raises(ValueError, match="capture rejected"):
+        await scope()
+    assert raw.commits == 0
+    assert raw.rollbacks == 1
+    publication.assert_not_awaited()
+    assert effects == ["rolled back", "also rolled back"]
 
 
 class _FakeCursor:
@@ -964,7 +973,7 @@ async def test_guest_write_section_checks_in_short_scopes_around_the_flock(
         effects.append(("body", guest_write_pool.raw.commits, guest_write_pool.active))
 
     # Then each callback fires only after its own scope commits, and the body holds no checkout
-    assert effects == [("before the lock", 1, 1), ("under the lock", 2, 1), ("transfer", 2, 1), ("body", 2, 0)]
+    assert effects == [("before the lock", 1, 0), ("under the lock", 2, 0), ("transfer", 2, 0), ("body", 2, 0)]
     assert (guest_write_pool.checkouts, guest_write_pool.releases) == (2, 2)
 
 
@@ -1127,3 +1136,121 @@ async def test_message_and_session_writes_commit_together_or_not_at_all(
         {"agent": world.agent_id},
     )
     assert (stored, stamped) == ((0, 0) if injected else (1, 1))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["none", "return-error", "return-cancel", "flush-cancel"])
+async def test_owner_releases_and_unbinds_before_post_commit_effects(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    pool = CountingPool()
+    cache = _install_cache(monkeypatch)
+    events: list[tuple[str, int, int, DbConnection | None]] = []
+    original_checkout = pool.connection
+
+    def observe(phase: str) -> None:
+        events.append((phase, pool.raw.commits, pool.active, get_connection()))
+
+    @asynccontextmanager
+    async def checkout() -> AsyncGenerator[AsyncConnection[DictRow]]:
+        try:
+            async with original_checkout() as raw:
+                yield raw
+                if failure == "return-cancel":
+                    task = asyncio.current_task()
+                    assert task is not None
+                    _ = task.cancel()
+                    await anyio.lowlevel.checkpoint()
+        finally:
+            observe("returned")
+        if failure == "return-error":
+            raise OSError("return failed")
+
+    async def capture(db: DbConnection, operations: Sequence[CacheInvalidation]) -> None:
+        assert db is get_connection()
+        assert pool.raw.in_transaction
+        assert list(operations) == [CacheInvalidation("version", CacheInvalidationKind.VERSION)]
+        observe("capture")
+
+    async def redis_client() -> FakeRedis:
+        observe("redis")
+        if failure == "flush-cancel":
+            raise asyncio.CancelledError
+        return cache
+
+    monkeypatch.setattr(pool, "connection", checkout)
+    monkeypatch.setattr(session_module, "get_pool", lambda: pool)
+    monkeypatch.setattr(cache_invalidation_dao, "capture", capture)
+    monkeypatch.setattr(redis_cache, "_client", redis_client)
+
+    async def owner() -> None:
+        async with connection_ctx():
+            await redis_cache.bump_version("version")
+            session_module.run_after_commit(lambda: observe("committed"), lambda: observe("rolled back"))
+
+    async with asyncio.TaskGroup() as tasks:
+        if failure == "return-cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await tasks.create_task(owner())
+        elif failure == "flush-cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await owner()
+        elif failure == "return-error":
+            with pytest.raises(OSError, match="return failed"):
+                await owner()
+        else:
+            await owner()
+
+    captured_db = events[0][3]
+    assert captured_db is not None
+    assert events == [
+        ("capture", 0, 1, captured_db),
+        ("returned", 1, 0, None),
+        ("redis", 1, 0, None),
+        ("committed", 1, 0, None),
+    ]
+    assert pool.raw.rollbacks == 0
+    assert ("version" in cache.store) is (failure != "flush-cancel")
+
+
+@pytest.mark.asyncio
+async def test_nested_durable_exit_restores_outer_connection_and_batches(monkeypatch: pytest.MonkeyPatch) -> None:
+    main_pool = CountingPool()
+    durable = CountingPool()
+    cache = _install_cache(monkeypatch)
+    effects: list[tuple[str, int, int, DbConnection | None]] = []
+
+    def observe(phase: str) -> None:
+        effects.append((phase, main_pool.active, durable.active, get_connection()))
+
+    async def redis_client() -> FakeRedis:
+        observe("redis")
+        return cache
+
+    def after_durable_commit() -> None:
+        observe("durable")
+        session_module.run_after_commit(lambda: observe("outer"))
+
+    monkeypatch.setattr(session_module, "get_pool", lambda: main_pool)
+    monkeypatch.setattr(session_module, "durable_pool", AsyncMock(return_value=durable))
+    monkeypatch.setattr(cache_invalidation_dao, "capture", AsyncMock())
+    monkeypatch.setattr(redis_cache, "_client", redis_client)
+
+    async with connection_ctx() as outer:
+        await redis_cache.bump_version("outer-version")
+        async with session_module.durable_transaction() as inner:
+            assert get_connection() is inner
+            assert inner is not outer
+            await redis_cache.bump_version("durable-version")
+            session_module.run_after_commit(after_durable_commit)
+        assert effects == [("redis", 1, 0, outer), ("durable", 1, 0, outer)]
+        assert get_connection() is outer
+        assert set(cache.store) == {"durable-version"}
+
+    assert effects == [
+        ("redis", 1, 0, outer),
+        ("durable", 1, 0, outer),
+        ("redis", 0, 0, None),
+        ("outer", 0, 0, None),
+    ]
+    assert set(cache.store) == {"durable-version", "outer-version"}

@@ -1006,7 +1006,7 @@ test("a goal's first run is waited on in slices until the gateway names its end"
   assert.deepEqual(run.aborts, []);
 });
 
-test("the total deadline ends a goal start uncertain without sessions.abort, which would pause the goal", () => {
+test("the total deadline reports an uncertain goal start without aborting its first run", () => {
   const run = goalTurn({}, {scenario:"goal_total_deadline", waits:[{delayMs:600000, payload:goalTerminal()}]});
   assert.deepEqual(run.outcome, {version:1, messageId, kind:"uncertain", admission:"accepted", runId:messageId, code:"total_timeout"});
   assert.deepEqual(Object.keys(run.timing), ["helloOk", "accepted"]);

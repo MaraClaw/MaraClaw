@@ -516,6 +516,7 @@ async def test_catalog_defaults_use_one_channel_query(raw: _FakeRawConnection, m
 def _pool_settings(**overrides: object) -> Any:
     values: dict[str, object] = {
         "DATABASE_URL": "postgresql://u:p@localhost/db",
+        "PROCESS_ROLE": "api",
         "DATABASE_POOL_MIN_SIZE": 1,
         "DATABASE_POOL_MAX_SIZE": 2,
         "DATABASE_POOL_TIMEOUT": 5.0,
@@ -525,6 +526,8 @@ def _pool_settings(**overrides: object) -> Any:
         "DATABASE_STATEMENT_TIMEOUT_MS": 30000,
         "DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS": 60000,
         "DATABASE_DURABLE_POOL_MAX_SIZE": 4,
+        "DATABASE_DURABLE_POOL_MAX_WAITING": 3,
+        "DATABASE_DURABLE_POOL_TIMEOUT": 1.5,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -628,7 +631,7 @@ async def test_both_pools_apply_session_limits_and_leave_no_open_transaction(
     main, durable = recording_pools
     assert main.kwargs["max_waiting"] == 7
     assert main.kwargs["reset"] is pool_module._reset_request_lock_timeout
-    assert "max_waiting" not in durable.kwargs
+    assert durable.kwargs["max_waiting"] == 3
     assert "reset" not in durable.kwargs
     for pool in (main, durable):
         conn = _ConfigureConnection()
@@ -657,7 +660,7 @@ async def test_durable_pool_size_is_independent_of_main_pool(
     main, durable = recording_pools
     assert main.max_size == 17
     assert durable.max_size == 3
-    assert durable.timeout == main.timeout
+    assert (main.timeout, durable.timeout) == (5.0, 1.5)
     assert durable.conninfo == main.conninfo
 
 

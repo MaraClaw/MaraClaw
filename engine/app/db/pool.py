@@ -4,20 +4,27 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
+from typing import Literal
 from weakref import WeakSet
 
 from psycopg import AsyncConnection
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import DictRow, dict_row
-from psycopg_pool import AsyncConnectionPool
+from psycopg_pool import AsyncConnectionPool as PsycopgPool
+from psycopg_pool.abc import AsyncConninfoParam
 
 from app.config import get_settings
 from app.core.logging import logger
+from app.db import transaction_pool
 from app.db.connection import DbConnection
 from app.db.errors import DbError
+from app.db.measured_pool import MeasuredPool as AsyncConnectionPool
 from app.db.types import configure_connection
 from app.db.url import normalize_psycopg_conninfo
+from app.process_roles import parse_process_roles
 
-type EnginePool = AsyncConnectionPool[AsyncConnection[DictRow]]
+type EnginePool = PsycopgPool[AsyncConnection[DictRow]]
 
 type PoolConfigure = Callable[[AsyncConnection[DictRow]], Awaitable[None]]
 
@@ -58,19 +65,19 @@ def _pool_configure(limits: SessionLimits) -> PoolConfigure:
 
 
 async def set_request_lock_timeout(db: DbConnection, timeout_ms: int) -> None:
-    """Give one checked-out connection a session-level ``lock_timeout`` for the request that holds it.
-
-    Session level on purpose: ``SET LOCAL`` would vanish at the first mid-request commit
-    (``flush_request_transaction``). Only a connection of the main pool that a request bound ever carries it, and
-    :func:`_reset_request_lock_timeout` clears it before the connection is reused, so workers, the durable pool and
-    bootstrap never see it.
-    """
+    """Survive request flushes via a direct session setting or a lazy limit per proxied transaction."""
+    if isinstance(db.raw, transaction_pool.RequestConnection):
+        db.raw.request_lock_ms = timeout_ms
+        return
     await db.execute("SELECT set_config('lock_timeout', %(ms)s, false)", {"ms": str(timeout_ms)})
     _request_lock_timeout_set.add(db.raw)
 
 
 async def _reset_request_lock_timeout(conn: AsyncConnection[DictRow]) -> None:
-    """Pool ``reset`` hook: runs on an idle connection, so autocommit makes the clear one statement with no commit."""
+    """A proxy checkout only needs its local marker cleared. RESET applies to direct sessions only."""
+    if isinstance(conn, transaction_pool.RequestConnection):
+        conn.request_lock_ms = 0
+        return
     if conn not in _request_lock_timeout_set:
         return
     _request_lock_timeout_set.discard(conn)
@@ -96,6 +103,15 @@ def get_pool() -> EnginePool:
     return _pool
 
 
+def _connection_kwargs(conninfo: AsyncConninfoParam, role: str, pool: Literal["main", "durable"]) -> dict[str, object]:
+    """Tag sessions at startup without overriding an operator's explicit connection name."""
+    roles = ",".join(sorted(parse_process_roles(role)))
+    kwargs: dict[str, object] = {"autocommit": False, "row_factory": dict_row}
+    if isinstance(conninfo, str) and "application_name" not in conninfo_to_dict(conninfo):
+        kwargs["application_name"] = f"maraclaw:{roles}:{pool}"
+    return kwargs
+
+
 async def init_pool(
     *,
     conninfo: str | None = None,
@@ -104,7 +120,7 @@ async def init_pool(
     pool_timeout: float | None = None,
 ) -> EnginePool:
     """Create and open the global async connection pool."""
-    global _pool
+    global _pool, _durable
     if _pool is not None:
         return _pool
 
@@ -124,33 +140,46 @@ async def init_pool(
     max_lifetime = float(getattr(settings, "DATABASE_POOL_MAX_LIFETIME", 1800.0) or 1800.0)
 
     limits = _session_limits()
+    proxy = getattr(settings, "DATABASE_POOL_MODE", "direct") == "transaction"
+    kwargs = _connection_kwargs(info, settings.PROCESS_ROLE, "main")
+    if proxy:
+        durable_info = transaction_pool.durable_conninfo(info, settings.DATABASE_PGBOUNCER_DURABLE_DATABASE)
+        main_pool = partial(AsyncConnectionPool, connection_class=transaction_pool.RequestConnection)
+        kwargs.update(prepare_threshold=None, connect_timeout=5, cursor_factory=transaction_pool.RequestCursor)
+    else:
+        durable_info = None
+        main_pool = AsyncConnectionPool
 
     # Do not subscript the constructor: tests replace AsyncConnectionPool with a
     # non-generic FakePool that raises TypeError on __class_getitem__.
-    pool: EnginePool = AsyncConnectionPool(
+    pool: EnginePool = main_pool(
         conninfo=info,
         min_size=pool_min,
         max_size=pool_max,
         timeout=wait_timeout,
         max_waiting=max_waiting,
         open=False,
-        configure=_pool_configure(limits),
+        configure=transaction_pool.configure_proxy if proxy else _pool_configure(limits),
         check=_check_pooled_connection,
         reset=_reset_request_lock_timeout,
-        kwargs={"autocommit": False, "row_factory": dict_row},
+        kwargs=kwargs,
         name="maraclaw",
         max_idle=max_idle,
         max_lifetime=max_lifetime,
     )
-    await pool.open()
-    typed_pool = pool
-    _pool = typed_pool
+    if durable_info is None:
+        await pool.open()
+    else:
+        durable = _build_durable_pool(pool, durable_info)
+        await transaction_pool.open_verified(pool, durable, limits)
+        _durable = (pool, durable)
+    _pool = pool
     logger.info(
         f"[db] psycopg pool opened min={pool_min} max={pool_max} timeout={wait_timeout}s max_waiting={max_waiting} "
         f"max_idle={max_idle}s max_lifetime={max_lifetime}s statement_timeout={limits.statement_timeout_ms}ms "
         f"idle_in_transaction_session_timeout={limits.idle_in_transaction_session_timeout_ms}ms"
     )
-    return typed_pool
+    return pool
 
 
 async def _check_pooled_connection(conn: AsyncConnection[DictRow]) -> None:
@@ -159,13 +188,34 @@ async def _check_pooled_connection(conn: AsyncConnection[DictRow]) -> None:
         raise OSError("psycopg connection is closed")
 
 
+def _build_durable_pool(source: EnginePool, proxy_info: str | None = None) -> EnginePool:
+    settings = get_settings()
+    info = proxy_info or source.conninfo
+    kwargs = _connection_kwargs(info, settings.PROCESS_ROLE, "durable")
+    if proxy_info is not None:
+        kwargs.update(prepare_threshold=None, connect_timeout=5)
+    return AsyncConnectionPool(
+        conninfo=info,
+        min_size=0,
+        max_size=settings.DATABASE_DURABLE_POOL_MAX_SIZE,
+        timeout=settings.DATABASE_DURABLE_POOL_TIMEOUT,
+        max_waiting=settings.DATABASE_DURABLE_POOL_MAX_WAITING,
+        open=False,
+        configure=transaction_pool.configure_proxy if proxy_info is not None else _pool_configure(_session_limits()),
+        check=_check_pooled_connection,
+        kwargs=kwargs,
+        name="maraclaw-durable",
+        max_idle=source.max_idle,
+        max_lifetime=source.max_lifetime,
+    )
+
+
 async def durable_pool() -> EnginePool:
     """Second pool on the process database for commits that must not join a request transaction.
 
     A request holding a connection of the main pool may wait here; nothing holding a connection of this pool waits
-    on the main pool, so a saturated request pool cannot starve it. It is opened on first use from the main pool's
-    own connection settings and follows that pool if it is replaced. Its size is ``DATABASE_DURABLE_POOL_MAX_SIZE``,
-    independent of the main pool's ``max_size``.
+    on the main pool, so a saturated request pool cannot starve it. Direct mode opens it on first use; transaction
+    mode opens and verifies its separate alias at startup. Size, queue and timeout are independent of the main pool's.
     """
     global _durable
     try:
@@ -174,19 +224,7 @@ async def durable_pool() -> EnginePool:
         raise DbError("database pool is not initialized", orig=exc) from exc
     held = _durable
     if held is None or held[0] is not source:
-        pool: EnginePool = AsyncConnectionPool(
-            conninfo=source.conninfo,
-            min_size=0,
-            max_size=get_settings().DATABASE_DURABLE_POOL_MAX_SIZE,
-            timeout=source.timeout,
-            open=False,
-            configure=_pool_configure(_session_limits()),
-            check=_check_pooled_connection,
-            kwargs={"autocommit": False, "row_factory": dict_row},
-            name="maraclaw-durable",
-            max_idle=source.max_idle,
-            max_lifetime=source.max_lifetime,
-        )
+        pool = _build_durable_pool(source)
         _durable = (source, pool)
         if held is not None:
             await held[1].close()
@@ -232,6 +270,11 @@ class PoolStats:
     requests_queued: int
     requests_errors: int
     requests_wait_ms: int
+    connection_attempts: int = 0
+    connections_ms: int = 0
+    connections_errors: int = 0
+    connections_lost: int = 0
+    returns_bad: int = 0
 
 
 def _read_stats(name: str, pool: EnginePool) -> PoolStats:
@@ -246,6 +289,11 @@ def _read_stats(name: str, pool: EnginePool) -> PoolStats:
         requests_queued=stats.get("requests_queued", 0),
         requests_errors=stats.get("requests_errors", 0),
         requests_wait_ms=stats.get("requests_wait_ms", 0),
+        connection_attempts=stats.get("connections_num", 0),
+        connections_ms=stats.get("connections_ms", 0),
+        connections_errors=stats.get("connections_errors", 0),
+        connections_lost=stats.get("connections_lost", 0),
+        returns_bad=stats.get("returns_bad", 0),
     )
 
 

@@ -8,8 +8,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
@@ -19,7 +19,7 @@ from psycopg.pq import TransactionStatus
 from app.config import get_settings
 from app.core.logging import logger
 from app.db.connection import DbConnection
-from app.db.pool import durable_pool, get_pool, set_request_lock_timeout
+from app.db.pool import EnginePool, durable_pool, get_pool, set_request_lock_timeout
 
 _conn_ctx: ContextVar[DbConnection | None] = ContextVar("psycopg_conn_ctx", default=None)
 
@@ -79,63 +79,98 @@ async def _flush_cache_invalidations() -> None:
             raise outcome
 
 
-async def _commit_and_flush(db: DbConnection) -> None:
+@asynccontextmanager
+async def _rollback_on_error(db: DbConnection) -> AsyncGenerator[None]:
+    try:
+        yield
+    except BaseException:
+        with CancelScope(shield=True):
+            await db.rollback()
+        raise
+
+
+async def _commit_batch(db: DbConnection, pending: _CompletionBatch) -> None:
     from app.core.access_cache import pending_acl_invalidations
     from app.core.redis_cache import pending_snapshot_invalidations
     from app.dao.cache_invalidation_dao import cache_invalidation_dao
 
     # Detach in place so later registrations stay on the scope's batch.
     batch = _completion_ctx.get()
-    pending = None
     if batch is not None:
-        pending = _CompletionBatch(batch.callbacks)
-        batch.callbacks = []
+        pending.callbacks, batch.callbacks = batch.callbacks, []
     try:
-        await cache_invalidation_dao.capture(db, (*pending_acl_invalidations(), *pending_snapshot_invalidations()))
-        await db.commit()
+        async with _rollback_on_error(db):
+            await cache_invalidation_dao.capture(db, (*pending_acl_invalidations(), *pending_snapshot_invalidations()))
+            await db.commit()
     except BaseException:
-        try:
-            with CancelScope(shield=True):
-                await db.rollback()
-        finally:
-            if pending is not None:
-                _dispatch_completion(pending)
+        _dispatch_completion(pending)
         raise
-    if pending is not None:
-        pending.committed = True
+    pending.committed = True
+
+
+async def _commit_and_flush(db: DbConnection) -> None:
+    pending = _CompletionBatch()
+    await _commit_batch(db, pending)
     try:
         await _flush_cache_invalidations()
     finally:
-        if pending is not None:
-            _dispatch_completion(pending)
+        _dispatch_completion(pending)
+
+
+@contextmanager
+def _defer_transaction_effects(batch: _CompletionBatch) -> Generator[None]:
+    from app.core.access_cache import begin_deferred_acl, end_deferred_acl
+    from app.core.redis_cache import begin_deferred_versions, end_deferred_versions
+
+    with _completion_ctx.set(batch):
+        acl_token = begin_deferred_acl()
+        ver_token = begin_deferred_versions()
+        try:
+            yield
+        finally:
+            end_deferred_acl(acl_token)
+            end_deferred_versions(ver_token)
 
 
 @asynccontextmanager
 async def _own_transaction(db: DbConnection) -> AsyncGenerator[DbConnection]:
-    from app.core.access_cache import begin_deferred_acl, end_deferred_acl
-    from app.core.redis_cache import begin_deferred_versions, end_deferred_versions
-
-    token = _conn_ctx.set(db)
-    completion_token = _completion_ctx.set(_CompletionBatch())
-    acl_token = begin_deferred_acl()
-    ver_token = begin_deferred_versions()
-    try:
-        yield db
-    except BaseException:
-        # Explicit connections have no pool checkout to roll back cancelled work for them.
-        with CancelScope(shield=True):
-            await db.rollback()
-        raise
-    else:
-        await _commit_and_flush(db)
-    finally:
-        batch = _completion_ctx.get()
-        if batch is not None:
+    batch = _CompletionBatch()
+    with _conn_ctx.set(db), _defer_transaction_effects(batch):
+        try:
+            async with _rollback_on_error(db):
+                yield db
+            await _commit_and_flush(db)
+        finally:
             _dispatch_completion(batch)
-        end_deferred_acl(acl_token)
-        end_deferred_versions(ver_token)
-        _completion_ctx.reset(completion_token)
-        _conn_ctx.reset(token)
+
+
+@asynccontextmanager
+async def _own_pooled_transaction(pool: EnginePool) -> AsyncGenerator[DbConnection]:
+    batch = _CompletionBatch()
+    pending = _CompletionBatch()
+    try:
+        with _defer_transaction_effects(batch):
+            try:
+                async with pool.connection() as raw:
+                    db = DbConnection(raw)
+                    with _conn_ctx.set(db):
+                        try:
+                            async with _rollback_on_error(db):
+                                yield db
+                            await _commit_batch(db, pending)
+                        finally:
+                            if not pending.committed:
+                                _dispatch_completion(batch)
+            finally:
+                # The SQL outcome is known before pool return, which can itself raise or be cancelled.
+                if pending.committed:
+                    await _flush_cache_invalidations()
+    finally:
+        if pending.committed:
+            try:
+                _dispatch_completion(pending)
+            finally:
+                _dispatch_completion(batch)
 
 
 def get_connection() -> DbConnection | None:
@@ -151,8 +186,7 @@ async def connection_ctx() -> AsyncGenerator[DbConnection]:
         yield existing
         return
 
-    pool = get_pool()
-    async with pool.connection() as raw, _own_transaction(DbConnection(raw)) as db:
+    async with _own_pooled_transaction(get_pool()) as db:
         yield db
 
 
@@ -194,8 +228,7 @@ async def durable_transaction() -> AsyncGenerator[DbConnection]:
     the caller's own transaction holds unrelated uncommitted work or one of the main pool's connections. DAO calls
     inside the block use this connection; the enclosing context connection is restored afterwards.
     """
-    pool = await durable_pool()
-    async with pool.connection() as raw, _own_transaction(DbConnection(raw)) as db:
+    async with _own_pooled_transaction(await durable_pool()) as db:
         yield db
 
 
@@ -229,9 +262,8 @@ async def bind_crud_connection() -> AsyncIterator[None]:
     When the process pool is unset (unit tests without ``init_pool``), this is
     a no-op so ASGI tests keep working.
 
-    The checkout carries ``DATABASE_REQUEST_LOCK_TIMEOUT_MS`` as a session-level ``lock_timeout`` (0 leaves the
-    server default), so a request cannot wait on a row lock longer than a client would wait for the response; the
-    pool's reset clears it before the connection is reused.
+    Direct pooling applies ``DATABASE_REQUEST_LOCK_TIMEOUT_MS`` as a session-level ``lock_timeout`` and resets it
+    on return. Transaction pooling applies it locally on first use of each transaction. Zero leaves the server default.
     """
     try:
         _ = get_pool()

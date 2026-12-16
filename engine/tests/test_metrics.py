@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -15,13 +16,14 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
+from psycopg_pool import PoolTimeout
 from pydantic import ValidationError
 
 from app.api import metrics as metrics_api
 from app.api.metrics import build_metrics_router
 from app.config import Settings, get_settings
 from app.core import metrics
-from app.db import pool as pool_module
+from app.db import measured_pool, pool as pool_module
 from app.records.agent import AgentRecord
 from app.runtime.readiness import Readiness
 from app.runtime.tasks import OwnedTasks, RestartPolicy
@@ -41,8 +43,10 @@ class StatsPool:
 
 
 @pytest.fixture(autouse=True)
-def _no_pools() -> None:
+def _no_pools(monkeypatch: pytest.MonkeyPatch) -> None:
     pool_module.reset_pool_for_tests()
+    for histogram in (metrics.DB_POOL_CHECKOUT_SECONDS, metrics.DB_POOL_HOLD_SECONDS):
+        monkeypatch.setattr(histogram, "_series", {})
 
 
 def test_histogram_renders_cumulative_buckets_sum_and_count_per_label_set() -> None:
@@ -142,6 +146,11 @@ def test_a_scrape_reports_both_pools_and_the_log_drop_total(monkeypatch: pytest.
             "requests_queued": 40,
             "requests_wait_ms": 2500,
             "requests_errors": 3,
+            "connections_num": 48,
+            "connections_ms": 1275,
+            "connections_errors": 5,
+            "connections_lost": 2,
+            "returns_bad": 7,
         }
     )
     durable = StatsPool({"pool_min": 0, "pool_max": 4, "pool_size": 1, "pool_available": 1, "requests_waiting": 0})
@@ -162,6 +171,13 @@ def test_a_scrape_reports_both_pools_and_the_log_drop_total(monkeypatch: pytest.
         'maraclaw_db_pool_requests_queued_total{pool="main"} 40',
         'maraclaw_db_pool_request_errors_total{pool="main"} 3',
         'maraclaw_db_pool_request_wait_seconds_total{pool="main"} 2.5',
+        'maraclaw_db_pool_connection_attempts_total{pool="main"} 48',
+        'maraclaw_db_pool_connection_seconds_total{pool="main"} 1.275',
+        'maraclaw_db_pool_connection_errors_total{pool="main"} 5',
+        'maraclaw_db_pool_connections_lost_total{pool="main"} 2',
+        'maraclaw_db_pool_bad_returns_total{pool="main"} 7',
+        'maraclaw_db_pool_connection_attempts_total{pool="durable"} 0',
+        'maraclaw_db_pool_bad_returns_total{pool="durable"} 0',
         'maraclaw_db_pool_available_connections{pool="durable"} 1',
         'maraclaw_db_pool_waiting_requests{pool="durable"} 0',
         'maraclaw_db_pool_requests_total{pool="durable"} 0',
@@ -179,6 +195,72 @@ def test_a_scrape_before_the_pool_opens_has_no_pool_series() -> None:
 
     assert "# TYPE maraclaw_db_pool_waiting_requests gauge" in text
     assert not [line for line in text.splitlines() if line.startswith("maraclaw_db_pool_") and "{" in line]
+
+
+async def test_pool_timing_includes_return_after_failure_or_cancellation_but_not_failed_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    main = pool_module.AsyncConnectionPool(name="maraclaw", open=False)
+    durable = pool_module.AsyncConnectionPool(name="maraclaw-durable", open=False)
+    monkeypatch.setattr(pool_module, "_pool", main)
+    monkeypatch.setattr(pool_module, "_durable", (main, durable))
+    now = 0.0
+    returned = 0
+    raw = nullcontext()
+    loop = asyncio.get_running_loop()
+    observe = metrics.Histogram.observe
+
+    def observe_on_loop(histogram: metrics.Histogram, value: float, *labels: str) -> None:
+        assert asyncio.get_running_loop() is loop
+        observe(histogram, value, *labels)
+
+    async def checkout(**options: float | None) -> nullcontext[None]:
+        nonlocal now
+        now += 0.125
+        if options["timeout"] == 0:
+            raise PoolTimeout
+        return raw
+
+    async def release(conn: nullcontext[None]) -> None:
+        nonlocal returned, now
+        assert conn is raw
+        now += 0.25
+        returned += 1
+
+    for pool in (main, durable):
+        monkeypatch.setattr(pool, "getconn", checkout)
+        monkeypatch.setattr(pool, "putconn", release)
+    monkeypatch.setattr(measured_pool, "perf_counter", lambda: now)
+    monkeypatch.setattr(metrics.Histogram, "observe", observe_on_loop)
+
+    with pytest.raises(PoolTimeout):
+        async with main.connection(timeout=0):
+            pytest.fail("failed checkout yielded a connection")
+    async with main.connection():
+        now += 0.5
+        live = metrics.render_metrics().splitlines()
+    with pytest.raises(ValueError, match="failed work"):
+        async with durable.connection():
+            raise ValueError("failed work")
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0), durable.connection():
+            await asyncio.Event().wait()
+
+    assert returned == 3
+    assert 'maraclaw_db_pool_checkout_seconds_count{pool="main"} 1' in live
+    assert not any(line.startswith("maraclaw_db_pool_hold_seconds_count") for line in live)
+    lines = (await _scrape(_app(), f"Bearer {TOKEN}")).text.splitlines()
+    assert {
+        "# TYPE maraclaw_db_pool_checkout_seconds histogram",
+        "# TYPE maraclaw_db_pool_hold_seconds histogram",
+        'maraclaw_db_pool_checkout_seconds_bucket{pool="main",le="+Inf"} 1',
+        'maraclaw_db_pool_checkout_seconds_sum{pool="main"} 0.125',
+        'maraclaw_db_pool_hold_seconds_count{pool="main"} 1',
+        'maraclaw_db_pool_hold_seconds_sum{pool="main"} 0.75',
+        'maraclaw_db_pool_checkout_seconds_count{pool="durable"} 2',
+        'maraclaw_db_pool_hold_seconds_bucket{pool="durable",le="+Inf"} 2',
+        'maraclaw_db_pool_hold_seconds_sum{pool="durable"} 0.5',
+    } <= set(lines)
 
 
 def _app(token: str = TOKEN) -> FastAPI:

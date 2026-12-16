@@ -1831,6 +1831,14 @@ CREATE TABLE IF NOT EXISTS channel_configs (
 	FOREIGN KEY(agent_id) REFERENCES agents (id)
 );
 
+-- Existing WeChat logins use the empty generation until their next QR confirmation.
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='channel_configs'::regclass
+                   AND attname='login_generation' AND NOT attisdropped) THEN
+        ALTER TABLE channel_configs ADD COLUMN login_generation TEXT NOT NULL DEFAULT '';
+    END IF;
+END $$;
+
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_channel_configs_agent_id ON channel_configs (agent_id)$ddl$);
 
 CREATE TABLE IF NOT EXISTS wecom_kf_cursors (

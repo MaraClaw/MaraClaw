@@ -230,6 +230,11 @@ full schema, were `args` strings missing the `}` that closes `sources`. The gues
 `knowledge-soul.md` and `tavily-soul.md` give the matching guidance. The config fingerprint prefix
 is `native-gateway-rpc-v4`; a different fingerprint rewrites the file.
 
+OpenClaw 2026.12.12 can expose up to eight priority Knowledge tools directly, depending on the
+space other plugins use. Keep the explicit exclusions above: a tool in the model's list must be
+called by name, not through `dispatch_action`. The [guest memory test](../tests/test_openclaw_native_memory.py)
+checks that the model sees both the save and search tools and can use them across separate sessions.
+
 The `hook:maraclaw` segment is an opaque, preserved transcript namespace, not a
 requirement to use the retired HTTP hook transport. Native `agent` requests pass
 this explicit `sessionKey`, `deliver: false` and the gateway message UUID as
@@ -542,7 +547,9 @@ instruction and no streaming. After `hello-ok` the adapter checks that the gatew
 `sessions.create` with the message's model pinned on the session (a refusal ends the start as `session_rejected`),
 starts the goal with `chat.send` carrying the intent `{kind: "session-goal-start", version: 1}`, and waits through
 `agent.wait` for the goal's first run only. A refused `chat.send` ends as `goal_busy`, `goal_exists` or `goal_rejected`.
-The adapter never aborts a goal, because an abort pauses it.
+The adapter's deadline ends only its wait for the first run. From OpenClaw 2026.12.12, a stopped, failed or timed-out
+turn can leave the goal `active` without queuing another turn. The supervisor still applies the stall and budget
+limits below and pauses the goal explicitly with `sessions.goal.update`, not `sessions.abort`.
 
 A not-admitted start goes back to `pending` like any refused turn, so a guest whose gateway lacks the capability (an
 old image) fails closed: no goal appears, and after `TASK_GOAL_START_DEADLINE_SECONDS` the supervisor cancels the

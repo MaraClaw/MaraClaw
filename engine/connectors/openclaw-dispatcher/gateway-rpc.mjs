@@ -221,7 +221,7 @@ const result = early ?? await new Promise((resolve) => {
       return;
     }
     const deadlineCode = code === "terminal_timeout" || code === "total_timeout";
-    // A goal is never aborted here: an abort pauses it, and only the engine's supervisor decides to stop one.
+    // The deadline ends only our wait for a goal. The supervisor pauses it explicitly via sessions.goal.update.
     if (phase === "accepted" && !aborted && !goal && deadlineCode && (reconcile === null || reconcile.step === "wait")) {
       abortRun(code);
       return;
