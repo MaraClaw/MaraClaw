@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from app.core.logging import logger
-from app.core.permissions import evaluate_agent_relationship_status
+from app.core.permissions import evaluate_agent_relationship_status, evaluate_agent_relationship_statuses
 from app.dao.agent_agent_relationship_dao import agent_agent_relationship_dao
 from app.dao.agent_dao import agent_dao
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
@@ -14,7 +14,7 @@ from app.dao.participant_dao import participant_dao
 from app.records.agent import AgentRecord
 from app.records.chat import ChatSessionRecord
 from app.records.llm import LLMModelRecord
-from app.services.agent_tool_exec.delivery_target import destination_matches
+from app.services.agent_tool_exec.delivery_target import NAME_MATCH_LIMIT, delivery_target, destination_matches
 from app.services.agent_tool_exec.registry import ToolArguments
 
 
@@ -52,7 +52,18 @@ async def _resolve_target_agent(
     agent_name: str,
     source_tenant_id: uuid.UUID | None,
 ) -> AgentRecord | None:
-    """Exact name match first, then fuzzy ILIKE-style contains match within tenant."""
+    """Exact name match first, then fuzzy ILIKE-style contains match within tenant.
+
+    A fenced send takes the one other agent of the tenant that has exactly this name and nothing else: it reads two
+    at most, and a name that nobody or several have resolves to no one.
+    """
+    if delivery_target.get() is not None:
+        if source_tenant_id is None:
+            return None
+        named = await agent_dao.list_exact_name_matches(
+            source_tenant_id, agent_name, exclude_id=from_agent_id, limit=NAME_MATCH_LIMIT
+        )
+        return named[0] if len(named) == 1 else None
     if source_tenant_id:
         exact = await agent_dao.list_by_names_for_tenant(source_tenant_id, [agent_name], exclude_stopped=False)
         for agent in exact:
@@ -111,6 +122,8 @@ async def _build_a2a_context(
             source_tenant_id=source_tenant_id,
         )
         if not target:
+            if delivery_target.get() is not None:
+                return "❌ The digital employee changed; nothing was sent"
             rels = await agent_agent_relationship_dao.list_for_agent_with_targets(from_agent_id)
             rel_names = [r.target_agent.name for r in rels if r.target_agent]
             return (
@@ -124,14 +137,16 @@ async def _build_a2a_context(
                 "Please contact the platform administrator."
             )
 
-        rels = await agent_agent_relationship_dao.list_for_agent(from_agent_id)
-        rel = next((r for r in rels if r.target_agent_id == target.id), None)
+        rel = await agent_agent_relationship_dao.get_for_agent_and_target(from_agent_id, target.id)
         if not rel:
             return (
                 f"❌ You do not have a relationship with {target.name}. Only agents in your relationship list "
                 "can be contacted. Ask your administrator to add a relationship if needed."
             )
-        status_info = await evaluate_agent_relationship_status(rel)
+        if delivery_target.get() is None:
+            status_info = await evaluate_agent_relationship_status(rel)
+        else:
+            (status_info,) = await evaluate_agent_relationship_statuses([rel])
         if status_info["access_status"] != "active":
             return (
                 f"❌ Relationship to {target.name} is not active "
