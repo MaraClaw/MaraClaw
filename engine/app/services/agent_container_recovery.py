@@ -10,6 +10,13 @@ A recorded failure is forward-only: the guest, the cleared pin and the snapshot 
 a published start drops the snapshot. Only a stop this attempt sees after it cleared the pin restores the snapshot
 and the pin. A yield or a cancellation changes nothing: the next process resumes the pending start. The original
 pin lives only in this call, so a process that dies after the clear cannot put it back.
+
+Every snapshot step (the copy, its restore and drop, and the look for a forward-failed recovery's snapshot) runs on the
+guest I/O lane (``guest_io.py``), never on a shared worker. A lane with no room, or one a shutdown closed, turns the
+step away before it started. That is temporary pressure, not a failed copy: before the pin is cleared it is recorded
+as the retried ``runtime_failed`` and leaves the pin, the state and the operation as they were, and the look for the
+snapshot answers 503 before anything begins. A restore or a drop it refuses leaves the snapshot where it is, as any
+failed rollback step does.
 """
 
 import asyncio
@@ -19,7 +26,6 @@ from pathlib import Path
 from typing import Literal, assert_never
 from uuid import UUID
 
-from anyio import Path as AsyncPath, to_thread
 from pywhales import ClientNotFoundError, DockerClient
 from pywhales.client_config import ParsingError
 from pywhales.exceptions import DockerException
@@ -29,6 +35,7 @@ from app.config import get_settings
 from app.core.incident_reporting import report_exception
 from app.core.logging import logger
 from app.core.row_memo import memo_drop
+from app.core.thread_slots import SlotsBusyError
 from app.dao.agent_runtime_loss_dao import agent_runtime_loss_dao
 from app.records.agent import AgentRecord
 from app.records.agent_start import AgentStartOperation
@@ -48,6 +55,7 @@ from app.services.guest_admission import (
 )
 from app.services.guest_identity import GuestOwnershipError, owned_guest_containers, stop_guest_containers
 from app.services.guest_image import is_local_reference
+from app.services.guest_io import GUEST_IO_LANE
 from app.services.openclaw_update_exclusion import locked_fresh_agent
 from app.services.openclaw_update_gate import OpenClawUpdateGateError
 from app.services.openclaw_update_snapshot import commit_snapshot, drop_snapshot, restore_snapshot, snapshot_path
@@ -214,7 +222,7 @@ async def _resumable(agent: AgentRecord, agent_dir: Path) -> bool:
     """No pin and a complete snapshot: what an earlier recovery that failed forward leaves next to its guest."""
     if agent.openclaw_image_id is not None:
         return False
-    return await AsyncPath(snapshot_path(agent_dir, recovery_snapshot_id(agent.id))).exists()
+    return await GUEST_IO_LANE.run(snapshot_path(agent_dir, recovery_snapshot_id(agent.id)).exists)
 
 
 async def _image_plan(client: DockerClient, agent: AgentRecord) -> str | LifecycleFailure | None:
@@ -245,8 +253,12 @@ async def _start_unpinned(operation: AgentStartOperation, agent: AgentRecord, un
         return
     try:
         # A leftover from a crashed attempt predates later workspace writes; never restore it.
-        await to_thread.run_sync(drop_snapshot, agent_dir, snapshot)
-        _ = await to_thread.run_sync(commit_snapshot, agent_dir, snapshot)
+        await GUEST_IO_LANE.run(partial(drop_snapshot, agent_dir, snapshot))
+        _ = await GUEST_IO_LANE.run(partial(commit_snapshot, agent_dir, snapshot))
+    except SlotsBusyError:
+        logger.warning("Guest recovery snapshot of agent {} deferred: the guest I/O lane has no room", agent.id)
+        await start_store.fail(operation, "runtime_failed")
+        return
     except OSError as exc:
         logger.warning("Guest recovery snapshot failed for agent {}: {}", agent.id, type(exc).__name__)
         await _drop(agent_dir, snapshot)
@@ -325,7 +337,7 @@ async def _set_pin(agent_id: UUID, image: str, *, clear: bool) -> bool:
 async def _drop(agent_dir: Path, snapshot: UUID) -> None:
     """Best effort: the next recovery drops a leftover first and a published start drops it too."""
     try:
-        await to_thread.run_sync(drop_snapshot, agent_dir, snapshot)
+        await GUEST_IO_LANE.run(partial(drop_snapshot, agent_dir, snapshot))
     except OSError as exc:
         logger.warning("Guest recovery could not drop the snapshot of {}: {}", agent_dir.name, type(exc).__name__)
 
@@ -346,7 +358,7 @@ async def _roll_back(unpin: Unpin, agent: AgentRecord, agent_dir: Path) -> None:
         logger.warning("Guest recovery could not remove the guest of agent {}: {}", agent.id, exc)
         return
     try:
-        restored = await to_thread.run_sync(restore_snapshot, agent_dir, snapshot)
+        restored = await GUEST_IO_LANE.run(partial(restore_snapshot, agent_dir, snapshot))
     except OSError as exc:
         logger.warning("Guest recovery snapshot restore failed for agent {}: {}", agent.id, type(exc).__name__)
         return
