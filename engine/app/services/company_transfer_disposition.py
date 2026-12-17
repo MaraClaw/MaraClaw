@@ -5,6 +5,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from fastapi import HTTPException
 
 from app.core.domain.agents import AgentSharingMode, AgentStatus
+from app.core.domain.users import UserRole
 from app.dao.agent_dao import agent_dao
 from app.dao.company_transfer_dao import company_transfer_dao as transfers
 from app.dao.company_transfer_disposition_sql import (
@@ -163,7 +164,7 @@ async def seal_agent(agent: AgentRecord, transfer: CompanyTransferRecord) -> Non
     async with connection_ctx() as db:
         await db.execute(
             "INSERT INTO users(id,identity_id,tenant_id,display_name,role,is_active,is_genesis) "
-            "VALUES(%(id)s,NULL,NULL,'Retained data','member',false,false) ON CONFLICT(id) DO NOTHING",
+            f"VALUES(%(id)s,NULL,NULL,'Retained data','{UserRole.MEMBER}',false,false) ON CONFLICT(id) DO NOTHING",
             {"id": holder_id},
         )
         await db.execute(

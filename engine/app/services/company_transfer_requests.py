@@ -6,6 +6,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from app.core.acl_locks import lock_tenants, lock_user
+from app.core.domain.users import UserRole
 from app.dao.company_admission_dao import company_admission_dao as admissions
 from app.dao.company_transfer_dao import company_transfer_dao as transfers
 from app.db.session import connection_ctx
@@ -46,7 +47,7 @@ async def submit_transfer(
         await lock_user(db, applicant.id, applicant.tenant_id)
         current = await fresh_user(applicant.id)
         await require_default_source(current)
-        if current.is_genesis or current.is_platform_admin or current.role == "org_admin":
+        if current.is_genesis or current.is_platform_admin or current.role == UserRole.ORG_ADMIN:
             raise HTTPException(403, "Admin membership cannot be converted")
         if current.tenant_id is None:
             raise HTTPException(409, "A default-organization membership is required for a transfer")
