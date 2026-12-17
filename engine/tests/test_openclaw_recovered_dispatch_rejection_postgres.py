@@ -99,6 +99,8 @@ async def test_unproven_or_revoked_receipt_preserves_delivered_head(
                     )
             case "inactive_user":
                 await db.first.execute("UPDATE users SET is_active = FALSE WHERE id = %(id)s", {"id": db.user.id})
+            case _:
+                raise AssertionError(corruption)
 
     assert await settle_recovered_report(db.agent, case.native) is None
     await OpenClawDispatchReconciler().scan_once()
@@ -138,6 +140,8 @@ async def test_recovery_reauthorizes_after_reading_guest_witness(
                     await db.first.execute(
                         "UPDATE gateway_messages SET delivered_at = delivered_at + interval '1 second'"
                     )
+                case _:
+                    raise AssertionError(revocation)
         return await authorize(binding)
 
     monkeypatch.setattr(module, "authorize_reply_binding", revoke_then_authorize)
