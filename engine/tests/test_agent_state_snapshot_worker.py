@@ -4,8 +4,10 @@ import asyncio
 import fcntl
 import os
 import shutil
+import sqlite3
 import tarfile
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from io import BytesIO
@@ -29,6 +31,7 @@ from app.services.agent_state_snapshot import (
     AGENT_DB,
     GUEST_STATE_DIR,
     ROLE_LABEL,
+    STATE_DB,
     agent_prefix,
     new_snapshot_name,
     parse_name,
@@ -36,8 +39,9 @@ from app.services.agent_state_snapshot import (
     work_root,
 )
 from app.services.agent_state_snapshot_archive import ASSET_PAYLOAD
-from app.services.agent_state_snapshot_backup import backup_budget
+from app.services.agent_state_snapshot_backup import BACKUP_SLACK_BYTES, backup_budget
 from app.services.agent_state_snapshot_tracker import SnapshotOutcome, SnapshotTracker
+from app.services.host_disk_headroom import Reservation, reserve_headroom
 from app.services.host_disk_ledger import HOLD_SUFFIX
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
 from app.services.storage_runtime.base import ConditionalWriteResult, WriteCondition
@@ -59,6 +63,7 @@ from state_snapshot_fakes import (
     openclaw_state,
     write_file,
 )
+from test_agent_state_snapshot_archive import inflated_database
 from worker_progress_fixtures import WorkerHTTP, worker_http
 
 __all__ = ["worker_http"]
@@ -639,3 +644,164 @@ async def test_the_cap_grows_with_what_the_archive_may_pack_and_ignores_what_it_
     assert await world.snapshot() == SnapshotOutcome.PUBLISHED
     # Then the cap rose by the logs and not by the workspace.
     assert 5 * MIB <= file_limit(world) - first < 6 * MIB
+
+
+def held_during_backup(world: World) -> list[int]:
+    """Where the room other copies have is noted, once per run, as the backup container starts."""
+    held: list[int] = []
+    backup = world.docker.act
+
+    def backing_up(mounts: dict[str, Path]) -> str:
+        held.append(room_left(world.root, world.disk.free))
+        return backup(mounts)
+
+    world.docker.act = backing_up
+    return held
+
+
+async def test_without_a_live_bookkeeping_database_the_cap_is_the_limit_and_the_byte_that_proves_it_over(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a size limit far below what the state packs, and no database for the backup to write its row into.
+    (world.agent_dir / STATE_DB).unlink()
+    monkeypatch.setattr(get_settings(), "AGENT_STATE_SNAPSHOT_MAX_BYTES", 64)
+    held = held_during_backup(world)
+    # When the worker snapshots the agent.
+    assert await world.snapshot() == SnapshotOutcome.REJECTED
+    # Then the container may write the limit plus one byte, so an archive over the limit is still told apart, and the
+    # room held is that.
+    assert file_limit(world) == 65
+    assert held == [ROOM - 65]
+
+
+async def test_a_live_bookkeeping_database_bigger_than_the_archive_limit_still_fits_the_container_that_writes_its_row(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given the smallest archive limit and a bookkeeping database three times bigger that gzips to almost nothing.
+    monkeypatch.setattr(get_settings(), "AGENT_STATE_SNAPSHOT_MAX_BYTES", MIB)
+    (world.agent_dir / STATE_DB).unlink()
+    size = inflated_database(world.agent_dir / STATE_DB, 3).stat().st_size
+    assert size > 2 * MIB
+    # And a backup that records itself in that database as one of a stopped guest does, noting what it must be able to
+    # write and the room held while it does.
+    held, database_bytes = held_during_backup(world), []
+    backup = world.docker.act
+
+    def recording(mounts: dict[str, Path]) -> str:
+        database = mounts[GUEST_STATE_DIR] / STATE_DB
+        with closing(sqlite3.connect(database)) as db:
+            _ = db.execute("INSERT INTO facts VALUES ('backup')")
+            db.commit()
+        database_bytes.append(database.stat().st_size)
+        return backup(mounts)
+
+    world.docker.act = recording
+    # When the worker snapshots the agent.
+    assert await world.snapshot() == SnapshotOutcome.PUBLISHED
+    # Then the container's file size limit is room for the whole database and its row, which the archive limit is not.
+    cap = file_limit(world)
+    assert cap >= database_bytes[0] > MIB + 1
+    assert cap == size + BACKUP_SLACK_BYTES
+    # And the room held is that cap.
+    assert held == [ROOM - cap]
+    [published] = [data for key, data in world.store.objects.items() if key.endswith(".tar.gz")]
+    assert len(published) <= MIB
+
+
+async def test_an_archive_over_the_limit_is_still_rejected_when_a_live_database_widens_the_cap(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a size limit far below what the state packs, and the fixture's live bookkeeping database.
+    monkeypatch.setattr(get_settings(), "AGENT_STATE_SNAPSHOT_MAX_BYTES", 64)
+    live = (world.agent_dir / STATE_DB).stat().st_size
+    held = held_during_backup(world)
+    # When the worker snapshots the agent.
+    assert await world.snapshot() == SnapshotOutcome.REJECTED
+    # Then the container was given the database and the margin, more than the limit and its byte, and the room held is
+    # that.
+    assert file_limit(world) == live + BACKUP_SLACK_BYTES
+    assert file_limit(world) > 65
+    assert held == [ROOM - file_limit(world)]
+    # And the archive it wrote, over the limit, was not published.
+    assert world.names() == []
+
+
+async def test_the_disk_must_have_room_for_the_whole_cap_a_live_database_widens(
+    world: World, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given the smallest archive limit and a bookkeeping database bigger than it, so the cap is far above the limit.
+    monkeypatch.setattr(get_settings(), "AGENT_STATE_SNAPSHOT_MAX_BYTES", MIB)
+    (world.agent_dir / STATE_DB).unlink()
+    _ = inflated_database(world.agent_dir / STATE_DB, 3)
+    cap = backup_cap(world)
+    assert cap > MIB + 1
+    # And a host disk a byte short of the floor and that cap.
+    world.disk.free = FLOOR + cap - 1
+    # When the worker snapshots the agent, the pass fails before any container or scratch directory.
+    assert await world.snapshot() == SnapshotOutcome.FAILED
+    assert (world.docker.runs, work_root(world.root).exists()) == ([], False)
+    # And with the one byte there, the backup after its backoff publishes.
+    world.disk.free = FLOOR + cap
+    clock.advance(2 * interval())
+    assert await world.snapshot() == SnapshotOutcome.PUBLISHED
+
+
+async def test_with_the_headroom_check_off_the_backup_is_neither_capped_nor_reserved(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a host that does not check its disk, and a note of what its backup is given.
+    disk = fake_disk(monkeypatch, free=0, floor=0)
+    # When the worker snapshots the agent.
+    assert await world.snapshot() == SnapshotOutcome.PUBLISHED
+    # Then the container has no file size limit and no room was asked of the disk or held.
+    assert world.docker.runs[0].options["ulimit"] == []
+    assert (disk.asked, list(disk.ledger.rglob("*"))) == ([], [])
+
+
+async def test_room_other_copies_hold_refuses_the_backup_before_any_scratch_and_it_goes_through_once_they_end(
+    world: World, clock: Clock
+) -> None:
+    # Given other copies holding all the room above the floor but a few bytes short of this backup's.
+    with reserve_headroom(world.root, ROOM - backup_cap(world) + 1):
+        # When the worker snapshots the agent.
+        assert await world.snapshot() == SnapshotOutcome.FAILED
+    # Then no container ran and no scratch directory was created.
+    assert (world.docker.runs, work_root(world.root).exists()) == ([], False)
+    # And once the other copies are over, the next pass after its backoff publishes.
+    clock.advance(2 * interval())
+    assert await world.snapshot() == SnapshotOutcome.PUBLISHED
+
+
+@pytest.mark.parametrize("ending", ["published", "backup crashed"])
+async def test_the_scratch_directory_is_removed_before_the_room_is_given_back(
+    world: World, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    # Given a note of each reservation's start and end and of each directory removed.
+    events: list[str] = []
+    reserve = snapshots.reserve_headroom
+
+    @contextmanager
+    def watched(path: Path, expected_bytes: int = 0) -> Generator[Reservation]:
+        with reserve(path, expected_bytes) as reservation:
+            events.append("reserved")
+            try:
+                yield reservation
+            finally:
+                events.append("released")
+
+    rmtree = shutil.rmtree
+
+    def removing(path: Path, *, ignore_errors: bool = False) -> None:
+        rmtree(path, ignore_errors=ignore_errors)
+        parts = Path(path).relative_to(world.root).parts
+        events.append(f"removed {parts[1]} at depth {len(parts)}")
+
+    monkeypatch.setattr(snapshots, "reserve_headroom", watched)
+    monkeypatch.setattr(shutil, "rmtree", removing)
+    if ending == "backup crashed":
+        world.docker.act = crashed()
+    # When the worker snapshots the agent.
+    assert await world.snapshot() == (SnapshotOutcome.PUBLISHED if ending == "published" else SnapshotOutcome.FAILED)
+    # Then the work directory the archive sat in was the last thing removed, while the room was still held.
+    assert events[0] == "reserved"
+    assert events[-2:] == ["removed create at depth 3", "released"]
