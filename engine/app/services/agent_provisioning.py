@@ -16,6 +16,7 @@ from app.core.domain.agents import (
     PermissionAccessLevel,
     PermissionGrantScope,
 )
+from app.core.domain.users import UserRole
 from app.core.security import raise_if_password_change_required
 from app.dao.agent_dao import agent_dao, agent_permission_dao
 from app.dao.org_department_dao import org_department_dao
@@ -50,7 +51,7 @@ async def agent_provisioning(user: UserRecord, tenant_id: UUID | None) -> AsyncG
         raise_if_password_change_required(actor)
         if actor.tenant_id != user.tenant_id:
             raise HTTPException(409, "User organization changed; retry")
-        if tenant_id != actor.tenant_id and actor.role not in ("platform_admin", "org_admin"):
+        if tenant_id != actor.tenant_id and actor.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
             raise HTTPException(403, "Organization access denied")
         tenant = await tenant_dao.get(tenant_id, fresh=True) if tenant_id else None
         if tenant is not None and not tenant.is_active:
