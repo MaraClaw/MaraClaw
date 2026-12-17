@@ -140,11 +140,12 @@ Notifications go only to the sender, who owns the lane.
 
 Only a proven pre-submission refusal or request rejection releases the exact claim
 using its `delivered_at` compare-and-set. An accepted or uncertain request, a lost
-connection after submission, cancellation or an unknown transport failure retains
-`delivered` in every lane. There is no delivered-age retry, upgrade replay or
+connection after submission, cancellation after the guest call was handed over or an
+unknown transport failure retains `delivered` in every lane. There is no delivered-age
+retry, upgrade replay or
 automatic reconnect/replay. A failed engine-side preparation read (turn input: stream origin and media refs,
 response guard, fresh agent, identity context) happens before any payload is staged,
-so it is `not_submitted`/`prepare_failed` and releases the claim. A Docker
+so it is `not_submitted`/`prepare_failed` and hands the claim back within its retry budget (below). A Docker
 observation timeout, output-limit breach or cancellation during execution is
 `uncertain` (`exec_timeout`, `output_limit`, `exec_cancelled`) and retains it.
 A released lane is paced by the process-local `openclaw_release_backoff`: each
@@ -159,6 +160,31 @@ An uncertain head blocks its lane until a conclusive completion or one of the ex
 restart shapes above settles it; an engine-side `agent.wait` does not (see the `bootId` paragraph below). Any operator recovery must first establish that no old guest
 execution remains; a detached Gateway run is not proven cancelled by stopping the
 local Docker CLI. This is not an exactly-once execution guarantee.
+
+A turn whose own input cannot be staged is not a guest that cannot take any turn. The staging refusals
+(`prepare_failed`, `filesystem_error`, `media_unavailable`; any other failure raised before the guest call is handed
+over becomes `prepare_failed`) spend one of the message's pre-dispatch attempts
+(`NotAdmittedOutcome.spends_attempt`). The line is `DispatchMark.handed_over`, set when the exec task is created.
+`defer_delivery` puts the row back to `pending` under the same `delivered_at` compare-and-set as a release, with
+`dispatch_attempts` one higher and `next_attempt_at` 5, 15, 45 or 135 seconds ahead on the database clock
+(`openclaw_dispatch_retry.DISPATCH_RETRY_DELAYS`). Both columns live on `gateway_messages`, so a restart or a second
+worker honours the same wait and the same budget. Until it is due, `claim_head`, `claim_ordinary_head`,
+`lane_head`, `lane_heads_page` and `pending_dispatch_page` leave the row alone, yet it still stands in front of the
+younger turns of its conversation (they are no heads), while the agent's other conversations run on. A waiting row
+uses none of a scan page's budget, so a page of them never hides a due lane. The fifth failure is final: the claim
+stays `delivered` and `settle_native_report(..., claim=claimed)` completes the row once with
+`NOT_STARTED_NOTICE` through the normal report path (assistant message, delivery intents, next lane wake), still
+fenced on the claim's `delivered_at`, and the lane's next turn runs. Nothing is enqueued or charged again. A
+refusal about the guest or the platform (`guest_unavailable`, `bootstrap_pending`, `agent_changed`, an adapter
+code, a busy guest, an upgrade or transfer-cleanup hold, an unwritable guest configuration) spends no attempt and
+keeps the release and pacing above, but only while the call is still before the hand-over: a hold raised after
+`DispatchMark.handed_over` leaves the claim `delivered`. Every settlement the claimant makes, a terminal result as
+much as the final failure, goes through `settle_native_report(..., claim=claimed)`, so the late result of an attempt
+that a newer claim has overtaken completes nothing and stores no reply. Cancellation before the call was handed over
+(`DispatchMark.cut_short`) releases the claim without spending one, and so does cancellation during the wait before
+a model-allowlist rerun: the gateway's own refusal proved it started nothing, so `refused_unseen` clears the mark
+until the rerun hands it over again. After the hand-over nothing is released, deferred or repeated, whatever the
+cause, and the checks above remain the only recovery.
 
 Restart evidence comes from lab dumps of OpenClaw 2026.11.13 and 2026.12.1 guests
 (2026-12-03); no tested image writes the old `restartRecovery*` tombstone keys. Photon
@@ -351,9 +377,11 @@ provider start, and that anchored message in `error.message`, else `summary`; ne
 `ok`, `timeout`, not-admitted or uncertain outcome) and `_run_inbox_wake` runs the turn again inside the same claim:
 three attempts in all, after waits of 2 s and 4 s (`MODEL_POLICY_RETRY_DELAYS`, a cancellable `anyio.sleep`). It is
 not a release: the row stays `delivered`, no database write happens and no counter exists outside the loop. The capacity
-slot is held across the attempts and released once after the last, every exception path and a cancellation (also
-during a wait, which keeps the claim for the reconcilers) end the wake as they do for a first attempt, and each rerun
-logs one line with the message id and the attempt number, never the refusal text. The last attempt settles as any
+slot is held across the attempts and released once after the last, every exception path and a cancellation end the
+wake as they do for a first attempt, except that a cancellation during a wait, or before the rerun is handed over,
+hands the claim back without spending an attempt: the refusal proved nothing started, so no reconciler could ever find
+evidence for it, and the next claim runs the turn again through the same loop. Each rerun logs one line with the
+message id and the attempt number, never the refusal text. The last attempt settles as any
 outcome does: the reply on success, the generic `error` notice when the refusal persists (a guest whose gateway
 cannot apply a pending provider or key change, for example).
 
