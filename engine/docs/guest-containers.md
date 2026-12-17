@@ -1867,7 +1867,8 @@ original pin lives only in the task, so a process that dies between the pin clea
 cannot put it back, and a later Stop is not a guaranteed rollback. A host disk short of its
 [headroom](agent-state-snapshots.md#host-disk-headroom) fails the snapshot before anything
 is written: after the 202 that is recorded as `configuration_failed`, the operation parks and the pin
-stays.
+stays. A guest I/O lane with no room for a snapshot step, or one a shutdown closed, is not a failed copy: the step is
+turned away before it starts and recorded as the retried `runtime_failed`, with the pin and the state as they were.
 
 **Running observation:** native dispatch clears only a `container_stopped` loss
 when the owned guest is observed running. The delete checks the reason in the
