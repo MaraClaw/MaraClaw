@@ -30,7 +30,7 @@ async def test_shared_wake_dispatches_fifo_head_and_retains_uncertain_claim(
     dispatched: list[GatewayMessageRecord] = []
 
     async def uncertain(
-        _agent: AgentRecord, message: GatewayMessageRecord, *, timing: TurnTimeline | None = None
+        _agent: AgentRecord, message: GatewayMessageRecord, *, timing: TurnTimeline | None = None, **_kwargs: object
     ) -> UncertainOutcome:
         assert get_connection() is None
         dispatched.append(message)

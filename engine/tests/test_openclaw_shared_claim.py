@@ -120,7 +120,7 @@ async def test_proven_refusal_releases_exact_claim(
     assert queue.row.status == GatewayMessageStatus.PENDING
     assert queue.row.delivered_at is None
     assert queue.releases == queue.claims
-    execute.assert_awaited_once_with(queue.agent, queue.claims[0], timing=ANY)
+    execute.assert_awaited_once_with(queue.agent, queue.claims[0], timing=ANY, dispatch=ANY)
     assert execute.await_args is not None
     assert isinstance(execute.await_args.kwargs["timing"], TurnTimeline)
 
@@ -164,7 +164,7 @@ async def test_refusal_release_cannot_overwrite_newer_state(
     code: str,
 ) -> None:
     async def execute(
-        _agent: AgentRecord, claimed: GatewayMessageRecord, *, timing: TurnTimeline | None = None
+        _agent: AgentRecord, claimed: GatewayMessageRecord, *, timing: TurnTimeline | None = None, **_kwargs: object
     ) -> rpc.NativeTurnOutcome:
         assert claimed.delivered_at is not None
         queue.row = (
@@ -201,7 +201,7 @@ async def test_terminal_outcomes_settle_truthful_safe_result(
     expected: str,
 ) -> None:
     async def execute(
-        _agent: AgentRecord, claimed: GatewayMessageRecord, *, timing: TurnTimeline | None = None
+        _agent: AgentRecord, claimed: GatewayMessageRecord, *, timing: TurnTimeline | None = None, **_kwargs: object
     ) -> rpc.NativeTurnOutcome:
         assert get_connection() is None
         return rpc.TerminalOutcome(str(claimed.id), str(claimed.id), status, text, "private-code")
@@ -212,7 +212,7 @@ async def test_terminal_outcomes_settle_truthful_safe_result(
     monkeypatch.setattr(delivery, "settle_native_report", settle)
     monkeypatch.setattr(delivery, "publish_report", publish)
     await queue.run()
-    settle.assert_awaited_once_with(queue.agent, queue.row.id, expected)
+    settle.assert_awaited_once_with(queue.agent, queue.row.id, expected, claim=queue.claims[0])
     publish.assert_awaited_once_with(queue.agent, settle.return_value)
     assert queue.releases == []
 
@@ -265,7 +265,7 @@ async def test_settled_turn_emits_one_timeline_with_every_mark(
     queue.row.created_at = datetime.now(UTC) - timedelta(seconds=2)
 
     async def execute(
-        _agent: AgentRecord, claimed: GatewayMessageRecord, *, timing: TurnTimeline | None = None
+        _agent: AgentRecord, claimed: GatewayMessageRecord, *, timing: TurnTimeline | None = None, **_kwargs: object
     ) -> rpc.NativeTurnOutcome:
         assert timing is not None
         timing.mark("exec_started")
@@ -391,7 +391,9 @@ async def test_a_refusal_that_persists_is_settled_after_three_attempts_like_any_
     assert [call.args[0] for call in sleeps.await_args_list] == [2.0, 4.0]
     assert queue.releases == []
     assert queue.row.status == GatewayMessageStatus.DELIVERED
-    settle.assert_awaited_once_with(queue.agent, queue.row.id, routing._unanswered_notice("error", refusal.gateway))
+    settle.assert_awaited_once_with(
+        queue.agent, queue.row.id, routing._unanswered_notice("error", refusal.gateway), claim=queue.claims[0]
+    )
 
 
 @pytest.mark.parametrize("variant", ["other-error", "turn-started", "timeout"])
@@ -442,7 +444,7 @@ async def test_a_refusal_before_any_request_on_a_later_attempt_releases_the_clai
     assert queue.row.status == GatewayMessageStatus.PENDING
 
 
-async def test_cancellation_while_waiting_to_run_again_keeps_the_claim_delivered(
+async def test_cancellation_while_waiting_to_run_again_hands_the_claim_back(
     queue: NativeQueue, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     waiting = asyncio.Event()
@@ -463,5 +465,5 @@ async def test_cancellation_while_waiting_to_run_again_keeps_the_claim_delivered
         await task
     execute.assert_awaited_once()
     settle.assert_not_awaited()
-    assert queue.releases == []
-    assert queue.row.status == GatewayMessageStatus.DELIVERED
+    assert queue.releases == queue.claims
+    assert queue.row.status == GatewayMessageStatus.PENDING

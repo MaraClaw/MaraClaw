@@ -147,7 +147,7 @@ async def test_flock_held_agent_stops_costing_the_native_slot_while_a_free_agent
             return pending.pop(message_id)
 
     async def execute(
-        _agent: AgentRecord, claimed: GatewayMessageRecord, *, timing: object = None
+        _agent: AgentRecord, claimed: GatewayMessageRecord, *, timing: object = None, **_kwargs: object
     ) -> rpc.UncertainOutcome:
         executed.append(claimed.id)
         return rpc.UncertainOutcome(str(claimed.id), "unknown", None, "disconnect")
