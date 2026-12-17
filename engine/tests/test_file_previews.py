@@ -91,6 +91,8 @@ async def test_preview_rejects_current_auth_failure_when_snapshot_was_valid(prev
             ctx.user.identity.is_active = False
         case "force_change":
             ctx.user.identity.must_change_password = True
+        case _:
+            raise AssertionError(state)
     # When
     response = await ctx.client.get(
         f"{ctx.url}/{endpoint}",
