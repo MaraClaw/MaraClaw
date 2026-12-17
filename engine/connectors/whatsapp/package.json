@@ -1,6 +1,6 @@
 {
   "name": "@maraclaw/whatsapp-bridge",
-  "version": "1.1.80",
+  "version": "1.1.85",
   "private": true,
   "type": "module",
   "engines": {
