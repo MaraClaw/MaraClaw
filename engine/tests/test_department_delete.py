@@ -85,6 +85,8 @@ def test_delete_rechecks_fresh_principal_before_cleanup(deletion, monkeypatch, c
             fresh.identity = IdentityRecord(id=uuid4(), must_change_password=True)
         case "missing":
             fresh = None
+        case _:
+            raise AssertionError(change)
     read = AsyncMock(return_value=fresh)
     monkeypatch.setattr(org_departments.user_dao, "get_with_identity", read)
     # When deletion is requested with the stale principal.
@@ -130,6 +132,8 @@ def test_delete_obeys_tenant_boundary_without_mutation(deletion, monkeypatch, ca
             department_id = uuid4()
         case "missing_tenant":
             monkeypatch.setattr(org_departments.tenant_dao, "get", AsyncMock(return_value=None))
+        case _:
+            raise AssertionError(case)
     query = "" if selected is None else f"?tenant_id={selected}"
     # When deletion crosses that boundary.
     response = client.delete(f"/api/departments/{department_id}{query}")
