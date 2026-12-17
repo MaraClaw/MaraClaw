@@ -11,6 +11,7 @@ clients and records the tools they dispatch and the usage they save.
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+from unittest.mock import AsyncMock
 
 import pytest
 from tests.llm_retry_fakes import (
@@ -23,11 +24,16 @@ from tests.llm_retry_fakes import (
     ScriptedHttpClient,
     ScriptedResponse,
     call_provider,
+    install_provider_health,
 )
 
-from app.services.llm.base import ToolCallbackData
+from app.dao.agent_dao import agent_dao
+from app.records.llm import LLMModelRecord
+from app.services.llm import caller
+from app.services.llm.base import LLMClient, ToolCallbackData, ToolDefinition
 from app.services.llm.failover import FailoverErrorType
-from app.services.llm.types import LLMResponse, LLMToolCall, LLMUsage
+from app.services.llm.types import LLMResponse, LLMToolCall, LLMUsage, OpenAIMessage
+from app.services.token_tracker import TokenUsage
 
 
 def data(payload: object) -> str:
@@ -901,3 +907,93 @@ REPORTED_FAILURES = (
     ),
 )
 REPORTED_FAILURE_PARAMS = [pytest.param(failure, id=failure.id) for failure in REPORTED_FAILURES]
+
+# What a primary shows its caller before dying: thinking, or a tool call taking shape.
+DELIVERING_PREFIXES = [
+    pytest.param((ANTHROPIC_TURN.events[0], ANTHROPIC_THINKING), id="thinking"),
+    pytest.param((ANTHROPIC_TURN.events[0], ANTHROPIC_TURN.events[5]), id="tool-delta"),
+]
+
+
+def anthropic_finish(content: str = "done") -> ScriptedResponse:
+    """A complete Anthropic turn whose only tool call is ``finish``."""
+    return ScriptedResponse(
+        lines=[
+            *ANTHROPIC_START,
+            *anthropic_block("start", 0, type="tool_use", id="toolu_finish", name="finish", input={}),
+            *anthropic_delta_block(0, {"type": "input_json_delta", "partial_json": json.dumps({"content": content})}),
+            *anthropic_delta("tool_use"),
+            *ANTHROPIC_STOP,
+        ]
+    )
+
+
+def chat_finish(content: str = "done") -> ScriptedResponse:
+    """A complete OpenAI chat turn whose only tool call is ``finish``."""
+    return ScriptedResponse(
+        lines=[
+            chat_tool_delta(json.dumps({"content": content}), id="call_finish", type="function", name="finish"),
+            chat({}, "tool_calls"),
+            "data: [DONE]",
+        ]
+    )
+
+
+LOOKUP_TOOL: ToolDefinition = {
+    "type": "function",
+    "function": {
+        "name": "lookup",
+        "description": "Look a city up",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+    },
+}
+
+
+@dataclass
+class Dispatch:
+    """What ``call_llm`` did with a scripted provider: the tools it dispatched and the usage it saved."""
+
+    executed: list[str] = field(default_factory=list)
+    usage: list[int] = field(default_factory=list)
+
+
+def hello() -> list[OpenAIMessage]:
+    return [{"role": "user", "content": "hello"}]
+
+
+def install_call_llm(monkeypatch: pytest.MonkeyPatch, clients: dict[str, LLMClient]) -> Dispatch:
+    """Run ``caller.call_llm`` on ``clients`` (keyed by model name) with a recording dispatcher and usage sink."""
+    dispatch = Dispatch()
+    _ = install_provider_health(monkeypatch)
+
+    async def agent_config(*_args: object, **_kwargs: object) -> tuple[int, str | None]:
+        return 3, None
+
+    async def user_name(_user_id: object) -> str:
+        return "Ray"
+
+    async def agent_context(*_args: object, **_kwargs: object) -> tuple[str, str]:
+        return "static", "dynamic"
+
+    async def agent_tools(_agent_id: object) -> list[ToolDefinition]:
+        return [LOOKUP_TOOL]
+
+    async def fresh(model: LLMModelRecord, **_kwargs: object) -> tuple[LLMModelRecord, LLMClient]:
+        return model, clients[model.model]
+
+    async def execute(name: str, *_args: object, **_kwargs: object) -> str:
+        dispatch.executed.append(name)
+        return "result"
+
+    async def record(_agent_id: object, usage: TokenUsage) -> None:
+        dispatch.usage.append(usage.total_tokens)
+
+    monkeypatch.setattr(caller, "_get_agent_config", agent_config)
+    monkeypatch.setattr(caller, "_get_user_name", user_name)
+    monkeypatch.setattr("app.services.agent_context.build_agent_context", agent_context)
+    monkeypatch.setattr(caller, "get_agent_tools_for_llm", agent_tools)
+    monkeypatch.setattr(caller, "create_fresh_llm_client_from_model", fresh)
+    monkeypatch.setattr(caller, "record_token_usage", record)
+    monkeypatch.setattr(caller, "execute_tool", execute)
+    monkeypatch.setattr(agent_dao, "consume_llm_call", AsyncMock(return_value=object()))
+    return dispatch
