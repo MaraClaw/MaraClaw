@@ -21,7 +21,7 @@ import uuid
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 
 from app.api.auth import get_current_user
 from app.core.domain.channels import ChannelType
@@ -1156,15 +1156,34 @@ async def trigger_member_outreach(user: UserRecord = Depends(get_current_user)) 
     }
 
 
-@collection_router.post("/trigger-daily-collection", response_model=None)
-async def trigger_daily_collection(user: UserRecord = Depends(get_current_user)) -> DailyCollectionResponse:
-    """Admin-triggered daily collection for tracked OKR relationships only."""
-    if getattr(user, "role", None) not in ("org_admin", "platform_admin"):
+@collection_router.post("/trigger-daily-collection", response_model=DailyCollectionResponse)
+async def trigger_daily_collection(
+    user: UserRecord = Depends(get_current_user),
+    idempotency_key: Annotated[str | None, Header(min_length=1, max_length=200)] = None,
+) -> DailyCollectionResponse:
+    """Admin-triggered daily collection for tracked OKR relationships only.
+
+    Without an ``Idempotency-Key`` every request is a new collection. With one, the company's collection that key names
+    is frozen on its first request (the local day and each target once) and any repeat, by this admin or another, resumes
+    that collection instead of starting one: it sends only what never started or was definitely refused, never repeats
+    a send whose outcome is unknown, and answers the original counts. Admin rights are checked on every call.
+    """
+    if getattr(user, "role", None) not in (UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN):
         raise HTTPException(403, "Only org admins can trigger daily collection")
+    tenant_id = _require_tenant_id(user)
+    if idempotency_key is not None:
+        if not idempotency_key.strip():
+            raise HTTPException(422, "Idempotency-Key must be nonempty")
+        from app.services.okr_manual_collection import daily_collection_response, run_manual_collection
+
+        try:
+            return daily_collection_response(await run_manual_collection(tenant_id, idempotency_key))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
     from app.services.okr_daily_collection import trigger_daily_collection_for_tenant
 
     try:
-        result = await trigger_daily_collection_for_tenant(_require_tenant_id(user))
+        result = await trigger_daily_collection_for_tenant(tenant_id)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
