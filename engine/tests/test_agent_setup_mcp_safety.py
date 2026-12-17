@@ -60,6 +60,8 @@ async def restrict(lifecycle, agent_id, gate):
                 "INSERT INTO openclaw_update_runs (id,notice_id,agent_id,state) VALUES (%(id)s,%(notice)s,%(agent)s,'pending')",
                 {"id": uuid4(), "notice": notice, "agent": agent_id},
             )
+        case _:
+            raise AssertionError(gate)
 
 
 @pytest.mark.parametrize("phase", ["before_import", "before_publication"])
