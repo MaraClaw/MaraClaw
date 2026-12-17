@@ -197,6 +197,8 @@ async def test_invalid_private_snapshot_is_rejected_before_dispatch(media_relay:
             await context.storage.delete(file.storage_key)
         case "foreign":
             file = file.model_copy(update={"storage_key": f"{uuid4()}/{file.path}"})
+        case _:
+            raise AssertionError(damage)
     with pytest.raises((channel_media.ChannelMediaError, FileNotFoundError)):
         await channel_media.read_stored_media(f.db.agent, file)
     await reject_media(context.owned, queued.command_id)
