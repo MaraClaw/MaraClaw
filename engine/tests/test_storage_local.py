@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import multiprocessing
 import os
 import shutil
@@ -17,7 +18,7 @@ import anyio
 import pytest
 from fastapi import HTTPException
 
-from app.services.storage_runtime import local_contained, local_create
+from app.services.storage_runtime import local, local_contained, local_create
 from app.services.storage_runtime.base import (
     AtomicCreateUnsupportedError,
     ConditionalWriteResult,
@@ -32,7 +33,7 @@ from app.services.storage_runtime.base import (
 )
 from app.services.storage_runtime.bounded import BoundedReader
 from app.services.storage_runtime.local import LocalStorageBackend
-from app.services.storage_runtime.upload_source import open_upload_source
+from app.services.storage_runtime.upload_source import UploadSource, open_upload_source
 from materialize_fixtures import temp_files, temp_root
 from storage_walk_fixtures import (
     EXPECTED_WALK,
@@ -367,6 +368,43 @@ async def test_local_source_create_metadata_never_rereads_content(tmp_path, monk
     else:
         assert result.current_version == await LocalStorageBackend(str(root)).get_version("report.bin")
         assert target.read_bytes() == b"new"
+
+
+async def test_local_create_drains_the_writer_before_cancellation_closes_the_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body = tmp_path / "body"
+    body.write_bytes(b"complete attachment")
+    backend = LocalStorageBackend(str(tmp_path))
+    publish = local.publish_complete_file
+    started, release = anyio.Event(), Event()
+
+    def blocked(root: Path, relative: str, data: bytes | UploadSource) -> os.stat_result | None:
+        anyio.from_thread.run_sync(started.set)
+        assert release.wait(5)
+        return publish(root, relative, data)
+
+    monkeypatch.setattr(local, "publish_complete_file", blocked)
+    source = open_upload_source(body, with_md5=False)
+
+    async def upload() -> None:
+        with source:
+            await backend.write_source_if_match("saved", source, condition=WriteCondition(require_absent=True))
+
+    task = asyncio.create_task(upload())
+    try:
+        with anyio.fail_after(5):
+            await started.wait()
+        task.cancel()
+        await anyio.lowlevel.checkpoint()
+        closed_while_writing = source.stream.closed
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not closed_while_writing
+    assert source.stream.closed
+    assert (tmp_path / "saved").read_bytes() == b"complete attachment"
 
 
 @pytest.mark.parametrize("key", ["link/secret.txt", "link"])
