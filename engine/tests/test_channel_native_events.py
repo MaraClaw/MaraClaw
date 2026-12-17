@@ -136,6 +136,8 @@ async def test_stream_revocation_precedes_even_matching_receipt_reads(
             config.id = uuid4()
         case "missing":
             event = replace(event, stream_source=None)
+        case _:
+            raise AssertionError(revocation)
     operation_fn = submissions.is_channel_event_replay if operation == "replay" else submissions.accept_channel_event
     with pytest.raises(HTTPException) as refused:
         await operation_fn(event)
