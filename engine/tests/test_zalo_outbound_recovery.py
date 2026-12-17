@@ -164,6 +164,8 @@ async def test_recovery_never_bypasses_sender_or_fresh_owner_authorization(
             store.source.status = AgentStatus.STOPPED
         case "self-peer":
             destination = destination.rsplit(":", 1)[0] + ":" + str(connection.account_id)
+        case _:
+            raise AssertionError(deny)
     with pytest.raises(PersonalSendTerminalError):
         await journal.enqueue(destination, OutboundChunk(key=uuid4(), text="private reply"))
     assert journal_store.rows == {}
