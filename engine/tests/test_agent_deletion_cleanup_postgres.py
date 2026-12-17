@@ -171,6 +171,8 @@ async def test_interrupted_archive_replays_to_the_same_target(deletion_pg: Delet
             monkeypatch.setattr(agent_deletion_archive.shutil, "rmtree", removing)
         case "completion":
             monkeypatch.setattr(agent_deletion_cleanup.cleanup, "progress", completing)
+        case _:
+            raise AssertionError(boundary)
     # When the surviving durable row is replayed after process death.
     with pytest.raises(ProcessDeath):
         await agent_deletion_cleanup.complete_deletion_cleanup(deletion_pg.agent_id)
