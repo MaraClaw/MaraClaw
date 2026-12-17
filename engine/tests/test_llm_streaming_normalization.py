@@ -28,8 +28,10 @@ from tests.llm_retry_fakes import (
 from tests.llm_stream_cutoff_fixtures import (
     FINISHED_CUTS,
     UNFINISHED_CUTS,
+    VARIANT_PARAMS,
     CallbackLog,
     Turn,
+    Variant,
     stream_logged,
 )
 
@@ -692,5 +694,22 @@ async def test_a_stream_cut_at_or_after_its_final_event_is_a_finished_answer(
     assert response.finish_reason == turn.finish_reason
     assert response.usage == (turn.usage if count >= turn.usage_at else None)
     assert log.events == turn.fired(count)
+    assert len(http.requests) == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("variant", VARIANT_PARAMS)
+async def test_a_stream_ended_the_way_its_provider_ends_other_turns_is_a_finished_answer(
+    monkeypatch: pytest.MonkeyPatch, variant: Variant, sleeps: list[float]
+) -> None:
+    # Given a stream ending on another terminal: a bare marker, a stop reason, a finish without text, odd usage.
+    http = ScriptedHttpClient(ScriptedResponse(lines=variant.lines))
+    # When it is streamed.
+    response = await call_provider(monkeypatch, variant.case, "stream", http)
+    # Then it is an answer as the provider described it, and no second request was made.
+    assert response.content == variant.content
+    assert response.tool_calls == variant.tool_calls
+    assert response.finish_reason == variant.finish_reason
+    assert response.usage == variant.usage
     assert len(http.requests) == 1
     assert sleeps == []

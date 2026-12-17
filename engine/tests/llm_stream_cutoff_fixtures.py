@@ -10,7 +10,7 @@ clients and records the tools they dispatch and the usage they save.
 
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import pytest
 from tests.llm_retry_fakes import (
@@ -417,3 +417,248 @@ STREAM_ONLY_TURN_PARAMS = [pytest.param(turn, id=turn.id) for turn in STREAM_ONL
 STREAM_ONLY_READ_PARAMS = [
     pytest.param(turn, mode, id=f"{turn.id}-{mode}") for turn in STREAM_ONLY_TURNS for mode in ("complete", "stream")
 ]
+
+
+@dataclass(frozen=True)
+class Variant:
+    """A stream that ends the way its provider ends a turn other than the recorded tool turn."""
+
+    id: str
+    case: ProviderCase
+    lines: tuple[str, ...]
+    content: str
+    finish_reason: str | None
+    usage: LLMUsage | None = None
+    tool_calls: list[LLMToolCall] = field(default_factory=list)
+
+
+VARIANTS = (
+    Variant(
+        "openai-chat-done-marker-without-a-finish-reason",
+        OPENAI_COMPATIBLE,
+        (chat({"role": "assistant", "content": "Hi"}), "data: [DONE]"),
+        "Hi",
+        None,
+    ),
+    Variant(
+        "openai-chat-finish-without-text",
+        OPENAI_COMPATIBLE,
+        (chat({}, "stop"), "data: [DONE]"),
+        "",
+        "stop",
+    ),
+    Variant(
+        "openai-chat-length-without-a-done-marker",
+        OPENAI_COMPATIBLE,
+        (chat({"content": "Cut"}, "length"),),
+        "Cut",
+        "length",
+    ),
+    Variant(
+        "openai-chat-content-filter",
+        OPENAI_COMPATIBLE,
+        (chat({}, "content_filter"), "data: [DONE]"),
+        "",
+        "content_filter",
+    ),
+    Variant(
+        "openai-chat-usage-inside-the-finishing-chunk",
+        OPENAI_COMPATIBLE,
+        (
+            data(
+                {
+                    "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": "stop"}],
+                    "usage": CHAT_USAGE,
+                }
+            ),
+        ),
+        "Hi",
+        "stop",
+        CHAT_USAGE,
+    ),
+    Variant(
+        "anthropic-finish-without-text",
+        ANTHROPIC,
+        (*ANTHROPIC_START, *anthropic_delta("end_turn", 1), *ANTHROPIC_STOP),
+        "",
+        "stop",
+        {"input_tokens": 10, "output_tokens": 1},
+    ),
+    Variant(
+        "anthropic-max-tokens",
+        ANTHROPIC,
+        (
+            *ANTHROPIC_START,
+            *anthropic_delta_block(0, {"type": "text_delta", "text": "Cut"}),
+            *anthropic_delta("max_tokens", 1),
+            *ANTHROPIC_STOP,
+        ),
+        "Cut",
+        "max_tokens",
+        {"input_tokens": 10, "output_tokens": 1},
+    ),
+    Variant(
+        "gemini-function-call-with-its-finish-reason",
+        GEMINI,
+        (gemini([GEMINI_CALL], "STOP", GEMINI_USAGE_METADATA),),
+        "",
+        "tool_calls",
+        GEMINI_USAGE,
+        GEMINI_TOOL_CALLS,
+    ),
+    Variant("gemini-finish-without-text", GEMINI, (gemini([], "STOP"),), "", "stop"),
+    Variant("gemini-max-tokens", GEMINI, (gemini([{"text": "Cut"}], "MAX_TOKENS"),), "Cut", "length"),
+    Variant("gemini-safety", GEMINI, (gemini([], "SAFETY"),), "", "content_filter"),
+    Variant(
+        "gemini-usage-in-a-trailing-chunk",
+        GEMINI,
+        (gemini([{"text": "Hi"}], "STOP"), data({"usageMetadata": GEMINI_USAGE_METADATA})),
+        "Hi",
+        "stop",
+        GEMINI_USAGE,
+    ),
+    Variant(
+        "openai-responses-finish-without-text",
+        OPENAI_RESPONSES_STREAM_ONLY,
+        RESPONSES_COMPLETED,
+        "",
+        "stop",
+        RESPONSES_USAGE,
+    ),
+    Variant(
+        "openai-responses-answer-only-in-the-final-event",
+        OPENAI_RESPONSES_STREAM_ONLY,
+        response_event(
+            "completed",
+            response={
+                "id": "resp_1",
+                "status": "completed",
+                "model": "gpt-codex",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "Hello"}]}],
+                "usage": RESPONSES_USAGE,
+            },
+        ),
+        "Hello",
+        "stop",
+        RESPONSES_USAGE,
+    ),
+    Variant(
+        "openai-chat-another-choice-is-not-the-answer",
+        OPENAI_COMPATIBLE,
+        (
+            chat_tool_delta('{"x":1}', choice=1, id="call_x", type="function", name="lookup"),
+            chat({"content": "Other"}, choice=1),
+            chat({"content": "Mine"}, "stop"),
+            data(
+                {"choices": [{"index": 1, "delta": {"content": "Late"}, "finish_reason": "stop"}], "usage": CHAT_USAGE}
+            ),
+            "data: [DONE]",
+        ),
+        "Mine",
+        "stop",
+        CHAT_USAGE,
+    ),
+    Variant(
+        "openai-chat-choices-of-one-chunk-answer-with-index-0",
+        OPENAI_COMPATIBLE,
+        (
+            data(
+                {
+                    "choices": [
+                        {"index": 1, "delta": {"content": "B"}, "finish_reason": "stop"},
+                        {"index": 0, "delta": {"content": "A"}, "finish_reason": "stop"},
+                    ]
+                }
+            ),
+        ),
+        "A",
+        "stop",
+    ),
+    Variant(
+        "openai-chat-choices-without-an-index-answer-with-the-first",
+        OPENAI_COMPATIBLE,
+        (
+            data(
+                {
+                    "choices": [
+                        {"delta": {"content": "A"}, "finish_reason": "stop"},
+                        {"delta": {"content": "B"}, "finish_reason": "stop"},
+                    ]
+                }
+            ),
+        ),
+        "A",
+        "stop",
+    ),
+    Variant(
+        "gemini-another-candidate-is-not-the-answer",
+        GEMINI,
+        (
+            gemini([{"text": "Other"}, GEMINI_CALL], index=1),
+            gemini([{"text": "Mine"}], "STOP"),
+            gemini([{"text": "Late"}], "STOP", GEMINI_USAGE_METADATA, index=1),
+        ),
+        "Mine",
+        "stop",
+        GEMINI_USAGE,
+    ),
+    Variant(
+        "gemini-candidates-of-one-event-answer-with-index-0",
+        GEMINI,
+        (
+            data(
+                {
+                    "candidates": [
+                        gemini_candidate([{"text": "B"}], "STOP", 1),
+                        gemini_candidate([{"text": "A"}], "STOP", 0),
+                    ]
+                }
+            ),
+        ),
+        "A",
+        "stop",
+    ),
+    Variant(
+        "gemini-candidates-without-an-index-answer-with-the-first",
+        GEMINI,
+        (
+            data(
+                {
+                    "candidates": [
+                        gemini_candidate([{"text": "A"}], "STOP", None),
+                        gemini_candidate([{"text": "B"}], "STOP", None),
+                    ]
+                }
+            ),
+        ),
+        "A",
+        "stop",
+    ),
+    Variant(
+        "openai-chat-another-choice-failing-is-not-the-answers-failure",
+        OPENAI_COMPATIBLE,
+        (
+            chat({"content": "Mine"}, "stop"),
+            data(
+                {
+                    "choices": [
+                        {"index": 1, "delta": {}, "finish_reason": "error", "error": {"message": "other aborted"}}
+                    ]
+                }
+            ),
+            "data: [DONE]",
+        ),
+        "Mine",
+        "stop",
+    ),
+    Variant(
+        "openai-chat-null-choice-error-is-no-error",
+        OPENAI_COMPATIBLE,
+        (data({"choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": "stop", "error": None}]}),),
+        "Hi",
+        "stop",
+    ),
+)
+VARIANT_PARAMS = [pytest.param(variant, id=variant.id) for variant in VARIANTS]
+# Turns that end on a provider's own stop reason (length, content filter, finish without text) and call no tool.
+STOP_VARIANT_PARAMS = [pytest.param(variant, id=variant.id) for variant in VARIANTS if not variant.tool_calls]
