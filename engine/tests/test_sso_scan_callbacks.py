@@ -161,6 +161,8 @@ def flow(provider_type: str, monkeypatch: pytest.MonkeyPatch) -> CallbackFlow:
                 result.provider_removed = True
             case "":
                 pass
+            case _:
+                raise AssertionError(result.provider_change)
         return ExternalUserInfo(
             provider_type=provider_type,
             provider_user_id="external" if result.identity_present else None,
@@ -448,6 +450,8 @@ def test_final_rejection_rolls_back_account_writes(client: TestClient, flow: Cal
             flow.user.identity.is_active = False
         case "inactive_tenant":
             flow.tenant_active = False
+        case _:
+            raise AssertionError(condition)
 
     _, html = callback(client, flow, flow.state())
 
