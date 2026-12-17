@@ -36,13 +36,13 @@ def _flag(user: UserRecord, name: str, default: bool = False) -> bool:
 
 async def is_genesis_platform_admin(user: UserRecord) -> bool:
     """True when ``user`` holds the persisted genesis platform-admin flag."""
-    return bool(getattr(user, "role", None) == "platform_admin" and _flag(user, "is_genesis"))
+    return bool(getattr(user, "role", None) == UserRole.PLATFORM_ADMIN and _flag(user, "is_genesis"))
 
 
 async def is_genesis_org_admin(user: UserRecord) -> bool:
     """True when ``user`` holds the persisted genesis org-admin flag for their tenant."""
     return bool(
-        getattr(user, "role", None) == "org_admin"
+        getattr(user, "role", None) == UserRole.ORG_ADMIN
         and getattr(user, "tenant_id", None) is not None
         and _flag(user, "is_genesis")
     )
@@ -171,18 +171,18 @@ def assert_join_may_rewrite_membership(user: UserRecord) -> None:
     """Refuse converting a genesis or platform-admin row into a company join."""
     if _flag(user, "is_genesis"):
         raise AdminGuardError(403, "Genesis membership cannot be converted by joining a company")
-    if getattr(user, "role", None) == "platform_admin":
+    if getattr(user, "role", None) == UserRole.PLATFORM_ADMIN:
         raise AdminGuardError(403, "Platform admin membership cannot be converted by joining a company")
 
 
 async def _assert_not_last_active_admin(target: UserRecord, *, leaving_role: UserRole) -> None:
     if not getattr(target, "is_active", True):
         return
-    if leaving_role == "platform_admin":
+    if leaving_role == UserRole.PLATFORM_ADMIN:
         count = await user_dao.count_active_by_role(UserRole.PLATFORM_ADMIN)
         if count <= 1:
             raise AdminGuardError(400, "Cannot change the only active platform administrator. Create another first.")
-    elif leaving_role == "org_admin":
+    elif leaving_role == UserRole.ORG_ADMIN:
         count = await user_dao.count_active_by_role(UserRole.ORG_ADMIN, tenant_id=target.tenant_id)
         if count <= 1:
             raise AdminGuardError(
@@ -204,11 +204,11 @@ async def apply_user_role_change(
     ip_address: str | None = None,
 ) -> UserRecord:
     """Change a user's role using the same genesis / last-active rules as mint and deactivate."""
-    if getattr(actor, "role", None) not in ("platform_admin", "org_admin"):
+    if getattr(actor, "role", None) not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         raise AdminGuardError(403, "Admin access required")
-    if new_role not in ("platform_admin", "org_admin", "member"):
+    if new_role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN, UserRole.MEMBER):
         raise AdminGuardError(400, "Invalid role. Allowed: platform_admin, org_admin, member")
-    if actor.role == "org_admin" and target.tenant_id != actor.tenant_id:
+    if actor.role == UserRole.ORG_ADMIN and target.tenant_id != actor.tenant_id:
         raise AdminGuardError(403, "Cannot modify users outside your organization")
     if target.role == new_role:
         return target
@@ -216,26 +216,26 @@ async def apply_user_role_change(
     if _flag(target, "is_genesis"):
         raise AdminGuardError(403, "Cannot change the genesis admin's role")
 
-    if new_role == "platform_admin":
+    if new_role == UserRole.PLATFORM_ADMIN:
         if not await is_genesis_platform_admin(actor):
             raise AdminGuardError(403, "Only the genesis platform admin can create platform admins")
-    elif new_role == "org_admin":
-        if actor.role != "org_admin" or not await is_genesis_org_admin(actor):
+    elif new_role == UserRole.ORG_ADMIN:
+        if actor.role != UserRole.ORG_ADMIN or not await is_genesis_org_admin(actor):
             raise AdminGuardError(403, "Only the genesis organization admin can create org admins")
         if target.tenant_id != actor.tenant_id:
             raise AdminGuardError(403, "Cannot modify users outside your organization")
 
-    if target.role == "platform_admin" and new_role != "platform_admin":
+    if target.role == UserRole.PLATFORM_ADMIN and new_role != UserRole.PLATFORM_ADMIN:
         await _assert_not_last_active_admin(target, leaving_role=UserRole.PLATFORM_ADMIN)
-    elif target.role == "org_admin" and new_role != "org_admin":
+    elif target.role == UserRole.ORG_ADMIN and new_role != UserRole.ORG_ADMIN:
         await _assert_not_last_active_admin(target, leaving_role=UserRole.ORG_ADMIN)
 
     user_updates: dict[str, object] = {"role": new_role, "is_genesis": False}
     async with connection_ctx():
-        if new_role == "platform_admin":
+        if new_role == UserRole.PLATFORM_ADMIN:
             user_updates["tenant_id"] = None
             await _sync_platform_admin_flag(target, is_platform_admin=True)
-        elif target.role == "platform_admin":
+        elif target.role == UserRole.PLATFORM_ADMIN:
             await _sync_platform_admin_flag(target, is_platform_admin=False)
         updated = await user_dao.update(db_obj=target, obj_in=user_updates) or target
 
@@ -244,7 +244,7 @@ async def apply_user_role_change(
         action="role_assign",
         target_type="user",
         target_id=target.id,
-        tenant_id=target.tenant_id if new_role != "platform_admin" else None,
+        tenant_id=target.tenant_id if new_role != UserRole.PLATFORM_ADMIN else None,
         changes={"role": field_change(target.role, new_role)},
         details={"target_email": getattr(target, "email", None)},
         ip_address=ip_address,
@@ -261,13 +261,13 @@ async def apply_user_assignment(
     ip_address: str | None = None,
 ) -> UserRecord:
     """Assign a same-company role without bypassing company admission."""
-    if role not in ("agent_admin", "member"):
+    if role not in (UserRole.AGENT_ADMIN, UserRole.MEMBER):
         raise AdminGuardError(400, "Invalid role")
     if _flag(target, "is_genesis"):
         raise AdminGuardError(403, "Cannot reassign a genesis admin")
-    if target.role == "platform_admin":
+    if target.role == UserRole.PLATFORM_ADMIN:
         await _assert_not_last_active_admin(target, leaving_role=UserRole.PLATFORM_ADMIN)
-    elif target.role == "org_admin":
+    elif target.role == UserRole.ORG_ADMIN:
         await _assert_not_last_active_admin(target, leaving_role=UserRole.ORG_ADMIN)
 
     if target.tenant_id != tenant_id:
@@ -284,7 +284,7 @@ async def apply_user_assignment(
         if current is None or current.is_genesis:
             raise AdminGuardError(403, "Cannot reassign a genesis admin")
         target = current
-        if target.role == "platform_admin":
+        if target.role == UserRole.PLATFORM_ADMIN:
             await _sync_platform_admin_flag(target, is_platform_admin=False)
         updated = (
             await user_dao.update(
@@ -322,19 +322,19 @@ async def set_peer_admin_active(
         raise AdminActivationError(400, "Cannot change your own active status")
 
     tenant_for_count: UUID | None = None
-    if actor.role == "platform_admin":
+    if actor.role == UserRole.PLATFORM_ADMIN:
         if not await is_genesis_platform_admin(actor):
             raise AdminActivationError(
                 403, "Only the genesis platform admin can activate or deactivate platform admins"
             )
-        if target.role != "platform_admin":
+        if target.role != UserRole.PLATFORM_ADMIN:
             raise AdminActivationError(400, "Target must be a platform admin")
         if await is_genesis_platform_admin(target):
             raise AdminActivationError(403, "Cannot deactivate the genesis platform admin")
-    elif actor.role == "org_admin":
+    elif actor.role == UserRole.ORG_ADMIN:
         if not await is_genesis_org_admin(actor):
             raise AdminActivationError(403, "Only the genesis organization admin can activate or deactivate org admins")
-        if target.role != "org_admin" or target.tenant_id != actor.tenant_id:
+        if target.role != UserRole.ORG_ADMIN or target.tenant_id != actor.tenant_id:
             raise AdminActivationError(403, "Can only change org admins in your own company")
         if await is_genesis_org_admin(target):
             raise AdminActivationError(403, "Cannot deactivate the genesis organization admin")
@@ -363,7 +363,7 @@ async def set_peer_admin_active(
                 raise AdminActivationError(
                     400,
                     "Cannot deactivate the only active platform admin"
-                    if target.role == "platform_admin"
+                    if target.role == UserRole.PLATFORM_ADMIN
                     else "Cannot deactivate the only active organization admin",
                 )
         else:
@@ -371,7 +371,7 @@ async def set_peer_admin_active(
         # Platform admins are typically a single null-tenant membership; flip the
         # identity so login itself is denied. Org admins can share an identity
         # across companies, so login filters inactive memberships instead.
-        if target.role == "platform_admin" and target.identity is not None:
+        if target.role == UserRole.PLATFORM_ADMIN and target.identity is not None:
             _ = await identity_dao.update(db_obj=target.identity, obj_in={"is_active": is_active})
 
     await write_admin_audit(
@@ -387,7 +387,7 @@ async def set_peer_admin_active(
     return updated
 
 
-END_USER_ROLES: frozenset[str] = frozenset({"member", "agent_admin"})
+END_USER_ROLES: frozenset[UserRole] = frozenset({UserRole.MEMBER, UserRole.AGENT_ADMIN})
 
 
 async def set_end_user_active(
@@ -400,11 +400,11 @@ async def set_end_user_active(
     """Org or platform admin activates or deactivates an end user (not an admin)."""
     if target.id == actor.id:
         raise AdminActivationError(400, "Cannot change your own active status")
-    if getattr(actor, "role", None) not in ("org_admin", "platform_admin"):
+    if getattr(actor, "role", None) not in (UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN):
         raise AdminActivationError(403, "Admin access required")
     if getattr(target, "role", None) not in END_USER_ROLES:
         raise AdminActivationError(400, "Can only activate or deactivate end users")
-    if actor.role == "org_admin" and (
+    if actor.role == UserRole.ORG_ADMIN and (
         actor.tenant_id is None or target.tenant_id is None or target.tenant_id != actor.tenant_id
     ):
         raise AdminActivationError(403, "Can only change users in your own company")
