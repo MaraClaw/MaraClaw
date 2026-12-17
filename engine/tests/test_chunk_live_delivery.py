@@ -265,10 +265,16 @@ class Pipeline:
 
     async def publish(self, *seqs: int) -> None:
         for seq in seqs:
-            delta = streaming.GatewayDelta.model_validate(
-                {"kind": "delta", "messageId": str(self.message.id), "seq": seq, "text": f"t{seq}", "replace": False}
-            )
+            delta = streaming.Published(seq=seq, text=f"t{seq}", replace=False, base_seq=None)
             self.outcomes.append(await delivery.publish_chunk(self.message, delta))
+
+    async def publish_chain(self, *seqs: int) -> None:
+        """Publish appends the way the relay chains them: the first extends the empty preview, each next the one before."""
+        base = -1
+        for seq in seqs:
+            delta = streaming.Published(seq=seq, text=f"t{seq}", replace=False, base_seq=base)
+            self.outcomes.append(await delivery.publish_chunk(self.message, delta))
+            base = seq
 
 
 async def test_slow_canonical_authorization_cannot_starve_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -334,6 +340,36 @@ async def test_a_chunk_costs_one_redis_round_trip_whatever_the_agent_has_open_on
     assert [channel for channel, _ in pipe.store.published] == ["realtime:ws:instance:remote"] * 3
     assert link.seqs() == [0, 1, 2]
     assert all(not outcome.dropped for outcome in pipe.outcomes)
+
+
+async def test_a_frame_one_viewer_misses_changes_nothing_for_the_other_and_costs_no_round_trip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given one turn watched on two sockets, the second of which misses its next frame.
+    monkeypatch.setattr(delivery, "CHUNK_SEND_TIMEOUT_SECONDS", 0.01)
+    pipe = Pipeline(monkeypatch, canonical=False)
+    steady = await pipe.connect()
+    flaky = await pipe.connect(stalls=frozenset({1}))
+
+    # When three chained frames are published.
+    await asyncio.wait_for(pipe.publish_chain(0, 1, 2), 5)
+    await asyncio.wait_for(pipe.manager.drain_evictions(), 5)
+
+    # Then the steady viewer holds the whole chain, and the other gets the same bytes for the frames it did receive.
+    def frames(link: Link) -> list[dict[str, object]]:
+        return [json.loads(str(frame["text"])) for frame in link.sends()]
+
+    assert [(frame["seq"], frame["base_seq"]) for frame in frames(steady)] == [(0, -1), (1, 0), (2, 1)]
+    assert frames(flaky) == [frames(steady)[0], frames(steady)[2]]
+    # Its last frame extends a preview it never held, which is all the browser needs to pause that viewer alone.
+    assert frames(flaky)[1]["base_seq"] != frames(flaky)[0]["seq"]
+    assert flaky.send_cancelled
+    assert not steady.send_cancelled
+    assert pipe.manager.is_live(flaky.socket)
+    assert [(outcome.failed, outcome.dropped) for outcome in pipe.outcomes] == [(0, False), (1, True), (0, False)]
+    # And nothing replays what was missed: one presence read per frame, no remote publication.
+    assert pipe.store.calls == ["pipeline ZRANGEBYSCORE"] * 3
+    assert pipe.store.published == []
 
 
 async def test_stalled_socket_is_bounded_and_does_not_block_other_recipients(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1083,13 +1119,14 @@ async def test_slow_routing_delivers_the_first_and_the_latest_chunk_without_a_ba
             await consumer
 
     assert [json.loads(str(frame["text"])) for frame in link.frames if frame["type"] == "websocket.send"] == [
-        {"type": "chunk", "content": "t0", "turn_id": str(pipe.message.id), "seq": 0, "replace": False},
+        {"type": "chunk", "content": "t0", "turn_id": str(pipe.message.id), "seq": 0, "replace": False, "base_seq": -1},
         {
             "type": "chunk",
             "content": "".join(f"t{seq}" for seq in range(1, 41)),
             "turn_id": str(pipe.message.id),
             "seq": 40,
             "replace": False,
+            "base_seq": 0,
         },
     ]
     assert relay.dropped == 0
