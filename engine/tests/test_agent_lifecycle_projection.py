@@ -166,6 +166,8 @@ async def test_projection_reloads_principal_after_authenticated_snapshot_changes
             await lifecycle_db.execute(
                 "UPDATE users SET tenant_id=%(tenant)s WHERE id=%(id)s", {"tenant": other, "id": manager}
             )
+        case _:
+            raise AssertionError(subject)
     # When a stale credential dependency reaches the fresh database-only projection service.
     response = await get_lifecycle(record.id, stale_user)
     # Then stale identity, membership and tenant authority never authorize the read.
