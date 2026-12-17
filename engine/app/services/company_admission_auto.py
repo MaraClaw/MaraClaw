@@ -4,6 +4,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from app.core.acl_locks import lock_tenants, lock_user
+from app.core.domain.users import UserRole
 from app.dao.company_admission_dao import company_admission_dao as admissions
 from app.dao.company_transfer_dao import company_transfer_dao as transfers
 from app.dao.invitation_code_dao import invitation_code_dao
@@ -62,7 +63,7 @@ async def admit_with_invitation(
         await lock_tenants(db, (applicant.tenant_id, target_id))
         await lock_user(db, applicant.id, applicant.tenant_id)
         current = await fresh_user(applicant.id)
-        if current.is_genesis or current.is_platform_admin or current.role == "org_admin":
+        if current.is_genesis or current.is_platform_admin or current.role == UserRole.ORG_ADMIN:
             raise HTTPException(403, "Admin membership cannot be converted")
         target = await admissions.tenant(target_id)
         if target is None or not target.is_active or target.is_system or target.is_default_end_user_org:

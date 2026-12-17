@@ -5,6 +5,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from app.core.acl_locks import lock_tenants, lock_user
+from app.core.domain.users import UserRole
 from app.core.json_types import uuid_from_row
 from app.core.notification_kinds import NotificationKind
 from app.dao.company_admission_dao import company_admission_dao as admissions
@@ -35,7 +36,7 @@ async def fresh_user(user_id: UUID, *, require_active: bool = True) -> UserRecor
 
 async def require_genesis(user_id: UUID, target_id: UUID | None = None) -> UserRecord:
     user = await fresh_user(user_id)
-    if not user.is_genesis or user.role != "org_admin" or user.is_platform_admin or user.tenant_id is None:
+    if not user.is_genesis or user.role != UserRole.ORG_ADMIN or user.is_platform_admin or user.tenant_id is None:
         raise HTTPException(403, "Only the company genesis administrator may review admissions")
     if target_id is not None and user.tenant_id != target_id:
         raise HTTPException(403, "Only the target company genesis administrator may review admissions")
@@ -143,7 +144,7 @@ async def submit_request(
         await lock_tenants(db, (applicant.tenant_id, target_id))
         await lock_user(db, applicant.id, applicant.tenant_id)
         current = await fresh_user(applicant.id, require_active=not newly_registered)
-        if current.is_genesis or current.is_platform_admin or current.role == "org_admin":
+        if current.is_genesis or current.is_platform_admin or current.role == UserRole.ORG_ADMIN:
             raise HTTPException(403, "Admin membership cannot be converted")
         target = await admissions.tenant(target_id)
         if target is None or not target.is_active or target.is_system or target.is_default_end_user_org:
@@ -157,8 +158,8 @@ async def submit_request(
                 raise HTTPException(409, "An admission request for another company is pending")
             return pending
         row = await db.fetchone(
-            "SELECT id FROM users WHERE tenant_id=%(id)s AND role='org_admin' AND is_genesis AND is_active",
-            {"id": target_id},
+            "SELECT id FROM users WHERE tenant_id=%(id)s AND role=%(role)s AND is_genesis AND is_active",
+            {"id": target_id, "role": UserRole.ORG_ADMIN},
         )
         if row is None:
             raise HTTPException(409, "Company has no active genesis administrator")
