@@ -29,7 +29,10 @@ from tests.llm_retry_fakes import (
     trip,
 )
 from tests.llm_stream_cutoff_fixtures import (
+    ANTHROPIC_THINKING,
+    ANTHROPIC_TURN,
     ARGUMENT_CUTS,
+    DELIVERING_PREFIXES,
     FINISHED_CUTS,
     OTHER_INDEX_FINISH_PARAMS,
     REPORTED_FAILURE_PARAMS,
@@ -39,10 +42,12 @@ from tests.llm_stream_cutoff_fixtures import (
     UNFINISHED_CUTS,
     VARIANT_PARAMS,
     CallbackLog,
+    Event,
     OtherIndexFinish,
     ReportedFailure,
     Turn,
     Variant,
+    anthropic_finish,
     gemini,
     hello,
     install_call_llm,
@@ -937,3 +942,78 @@ async def test_call_llm_treats_a_provider_stop_reason_as_a_normal_turn(
     assert dispatch.executed == []
     assert len(dispatch.usage) == 1
     assert len(http.requests) == 1
+
+
+async def fail_over(
+    monkeypatch: pytest.MonkeyPatch,
+    primary_http: ScriptedHttpClient,
+    fallback_http: ScriptedHttpClient,
+    log: CallbackLog | None,
+    seen_at_switch: list[int],
+) -> str:
+    """The real failover wrapper over an Anthropic primary and fallback, for a caller listening through ``log``."""
+    _ = install_call_llm(
+        monkeypatch,
+        {
+            "primary": scripted_client(monkeypatch, ANTHROPIC, primary_http),
+            "fallback": scripted_client(monkeypatch, ANTHROPIC, fallback_http),
+        },
+    )
+
+    async def on_failover(_message: str) -> None:
+        seen_at_switch.append(len(log.events) if log else 0)
+
+    return await caller.call_llm_with_failover(
+        health_model("primary"),
+        health_model("fallback"),
+        hello(),
+        "Agent",
+        "",
+        agent_id=uuid4(),
+        on_thinking=log.on_thinking if log else None,
+        on_tool_delta=log.on_tool_delta if log else None,
+        on_failover=on_failover,
+    )
+
+
+@pytest.mark.parametrize("prefix", DELIVERING_PREFIXES)
+async def test_failover_never_replays_a_turn_whose_thinking_or_tool_delta_reached_the_caller(
+    monkeypatch: pytest.MonkeyPatch, prefix: tuple[Event, ...], sleeps: list[float]
+) -> None:
+    # Given a primary whose stream shows thinking or a tool call taking shape and then closes, and a healthy fallback.
+    primary_http = ScriptedHttpClient(ScriptedResponse(lines=wire_lines(prefix)))
+    fallback_http = ScriptedHttpClient(anthropic_finish())
+    log = CallbackLog()
+    seen_at_switch: list[int] = []
+    # When the failover wrapper runs for a caller that listens to both.
+    result = await fail_over(monkeypatch, primary_http, fallback_http, log, seen_at_switch)
+    # Then the caller saw it once, no second model was asked, and the primary's failure is the result.
+    assert log.events == wire_fires(prefix)
+    assert len(primary_http.requests) == 1
+    assert fallback_http.requests == []
+    assert seen_at_switch == []
+    assert result.startswith("[LLM Error]")
+
+
+@pytest.mark.parametrize(
+    ("prefix", "listening"),
+    [
+        pytest.param((ANTHROPIC_TURN.events[0],), True, id="nothing-delivered"),
+        pytest.param((ANTHROPIC_TURN.events[0], ANTHROPIC_THINKING), False, id="thinking-without-a-listener"),
+    ],
+)
+async def test_failover_still_falls_back_when_nothing_reached_the_caller(
+    monkeypatch: pytest.MonkeyPatch, prefix: tuple[Event, ...], listening: bool, sleeps: list[float]
+) -> None:
+    # Given a primary that keeps closing before showing its caller anything, and a healthy fallback.
+    primary_http = ScriptedHttpClient(*[ScriptedResponse(lines=wire_lines(prefix)) for _ in range(3)])
+    fallback_http = ScriptedHttpClient(anthropic_finish())
+    log = CallbackLog()
+    seen_at_switch: list[int] = []
+    # When the failover wrapper runs.
+    result = await fail_over(monkeypatch, primary_http, fallback_http, log if listening else None, seen_at_switch)
+    # Then the primary spent its retry budget unseen, and the caller had seen nothing when told of the switch.
+    assert len(primary_http.requests) == 3
+    assert seen_at_switch == [0]
+    assert len(fallback_http.requests) == 1
+    assert result == "done"
