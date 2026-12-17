@@ -1,12 +1,18 @@
 import sys
 from datetime import timedelta
 from pathlib import Path
+from typing import Literal
 from uuid import UUID, uuid4
 
 import anyio
 import pytest
 from fastapi import HTTPException
 from tests.channel_submission_fixtures import ChannelDatabase
+from tests.personal_expiry_fixtures import (
+    ATTEMPT_LIMIT,
+    Lane,
+    lane,
+)
 from tests.personal_tick_fixtures import (
     TickStoppedError,
     between_ticks,
@@ -42,7 +48,147 @@ from app.services.channels.zalo_personal_protocol import ChildFrame, CredsSet
 from app.services.openclaw_gateway_delivery import settle_native_report
 from app.services.organization_plans import tier_for_tenant
 
-__all__ = ["channel_db", "receipt_db"]
+__all__ = ["channel_db", "lane", "receipt_db"]
+
+
+async def test_a_confirmed_send_completes_the_report_without_expiry(lane: Lane) -> None:
+    # Given a reply queued for the bridge
+    command_id = await lane.queue()
+    # When the bridge dispatches it and confirms the send
+    sent = await lane.dispatch()
+    assert sent is not None
+    assert sent.command_id == command_id
+    await lane.answer(sent, "accepted")
+    assert await lane.relay() == 1
+    # Then the report is delivered once
+    delivered = await lane.report()
+    assert (delivered.delivered_at is not None, delivered.terminal_at, delivered.next_chunk) == (True, None, 1)
+    assert await lane.journal() == {command_id: "accepted"}
+
+
+@pytest.mark.parametrize("lane", ["zalo"], indirect=True)
+async def test_successful_chunks_do_not_spend_the_next_personal_sends_retry_budget(lane: Lane) -> None:
+    # Even with no failures, each of these 16 chunks needs a claim to queue and another to confirm it.
+    async with transaction(lane.f.db.first):
+        await lane.f.db.first.execute(
+            "UPDATE gateway_messages SET result=%(reply)s WHERE id=%(id)s",
+            {"reply": "a" * 32_000, "id": lane.intent.message_id},
+        )
+    accepted: set[UUID] = set()
+    for _ in range(16):
+        assert await lane.relay() == 1
+        command = await lane.dispatch()
+        assert command is not None
+        assert command.command_id not in accepted
+        await lane.answer(command, "accepted")
+        accepted.add(command.command_id)
+        lane.clock.now += timedelta(seconds=1)
+        assert await lane.relay() == 1
+    settled = await lane.report()
+    assert (settled.next_chunk, settled.delivered_at, settled.terminal_at) == (16, lane.clock.now, None)
+    assert await lane.journal() == dict.fromkeys(accepted, "accepted")
+
+
+@pytest.mark.parametrize("limit", ["attempts", "age"])
+async def test_expiry_with_the_bridge_down_retires_the_queued_send_before_a_restart_can_send_it(
+    lane: Lane, limit: str
+) -> None:
+    # Given a reply queued while the bridge is down, and a next claim that reaches a limit
+    command_id = await lane.queue()
+    if limit == "attempts":
+        await lane.wear(attempts=ATTEMPT_LIMIT)
+    else:
+        await lane.wear(aged=True)
+    # When the relay claims it
+    assert await lane.relay() == 1
+    # Then it ends with that limit's reason and the queued send is cancelled and stamped for retention
+    expired = await lane.report()
+    assert (expired.terminal_reason, expired.delivered_at) == (f"{limit}_exhausted", None)
+    assert await lane.journal() == {command_id: "cancelled"}
+    assert await lane.finished() == {command_id}
+    # And a restarted bridge finds nothing to send, while a fresh reply still goes out
+    assert await lane.dispatch() is None
+    fresh = await lane.another_report()
+    assert await lane.relay() == 1
+    sent = await lane.dispatch()
+    assert sent is not None
+    assert sent.command_id != command_id
+    await lane.answer(sent, "accepted")
+    lane.clock.now += timedelta(seconds=1)
+    assert await lane.relay() == 1
+    assert (await lane.report(fresh)).delivered_at is not None
+    assert await lane.journal() == {command_id: "cancelled", sent.command_id: "accepted"}
+
+
+async def test_a_confirmed_chunk_is_not_repeated_when_the_next_one_expires(lane: Lane) -> None:
+    # Given a two-chunk reply whose first chunk the bridge confirmed and whose second waits in the journal
+    await lane.two_chunks()
+    first = await lane.queue()
+    sent = await lane.dispatch()
+    assert sent is not None
+    await lane.answer(sent, "accepted")
+    assert await lane.relay() == 1
+    assert await lane.relay() == 1
+    queued = await lane.journal()
+    (second,) = set(queued) - {first}
+    assert queued == {first: "accepted", second: "pending"}
+    # When the report reaches the attempt limit
+    lane.clock.now += timedelta(seconds=1)
+    await lane.wear(attempts=ATTEMPT_LIMIT)
+    assert await lane.relay() == 1
+    # Then the second chunk is cancelled, the first is neither repeated nor undone, and a restart has nothing to send
+    expired = await lane.report()
+    assert (expired.terminal_reason, expired.next_chunk) == ("attempts_exhausted", 1)
+    assert await lane.journal() == {first: "accepted", second: "cancelled"}
+    assert await lane.dispatch() is None
+
+
+@pytest.mark.parametrize(
+    ("outcome", "reason", "delivered", "state"),
+    [
+        ("queued", "attempts_exhausted", False, "cancelled"),
+        ("dispatched", "dispatch_unconfirmed", False, "dispatch_started"),
+        ("uncertain", "dispatch_unconfirmed", False, "uncertain"),
+        ("rejected", "payload_rejected", False, "rejected"),
+        ("accepted", None, True, "accepted"),
+    ],
+)
+async def test_expiry_tells_cancellation_unconfirmed_dispatch_rejection_and_acceptance_apart(
+    lane: Lane,
+    outcome: Literal["queued", "dispatched", "uncertain", "rejected", "accepted"],
+    reason: str | None,
+    delivered: bool,
+    state: str,
+) -> None:
+    # Given a queued send the bridge has left alone, dispatched, or answered, and a claim at the attempt limit
+    command_id = await lane.queue()
+    if outcome != "queued":
+        sent = await lane.dispatch()
+        assert sent is not None
+        if outcome != "dispatched":
+            await lane.answer(sent, outcome)
+    await lane.wear(attempts=ATTEMPT_LIMIT)
+    # When the relay claims it
+    assert await lane.relay() == 1
+    # Then only a send that never started is cancelled, and the other outcomes keep their own reasons
+    settled = await lane.report()
+    assert (settled.terminal_reason, settled.delivered_at is not None) == (reason, delivered)
+    assert await lane.journal() == {command_id: state}
+
+
+async def test_an_uncertain_send_ends_an_unexpired_report_as_unconfirmed_rather_than_rejected(lane: Lane) -> None:
+    # Given a dispatched send the bridge closed as uncertain, and a report still inside its limits
+    command_id = await lane.queue()
+    sent = await lane.dispatch()
+    assert sent is not None
+    await lane.answer(sent, "uncertain")
+    # When the relay claims it again
+    assert await lane.relay() == 1
+    # Then the report is unconfirmed, the send is not repeated, and a restart has nothing to send
+    settled = await lane.report()
+    assert settled.terminal_reason == "dispatch_unconfirmed"
+    assert await lane.journal() == {command_id: "uncertain"}
+    assert await lane.dispatch() is None
 
 
 async def test_pair_to_reply_relink_and_disconnect_commits_across_real_child(
