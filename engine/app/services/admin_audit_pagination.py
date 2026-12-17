@@ -18,6 +18,7 @@ from fastapi import HTTPException
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from app.config import get_settings
+from app.core.domain.users import UserRole
 from app.dao.admin_audit_dao import admin_audit_log_dao
 from app.schemas.admin_audit import AdminAuditPageItem, AdminAuditPageOut
 
@@ -41,7 +42,7 @@ def parse_admin_audit_bound(value: str | None) -> datetime | None:
 
 @dataclass(frozen=True, slots=True)
 class AdminAuditScope:
-    role: Literal["platform_admin", "org_admin"]
+    role: Literal[UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN]
     tenant_id: UUID | None = None
     actor_id: UUID | None = None
     action: str | None = None
@@ -53,7 +54,7 @@ class AdminAuditScope:
 class _CursorScope(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
 
-    role: Literal["platform_admin", "org_admin"]
+    role: Literal[UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN]
     tenant_id: UUID | None
     actor_id: UUID | None
     action_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
