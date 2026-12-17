@@ -340,9 +340,9 @@ async def test_retry_changing_only_a_discarded_attachment_conflicts_with_the_dur
         lambda **kwargs: REAL_CLIENT(transport=httpx.MockTransport(respond), follow_redirects=False),
     )
     store = AsyncMock(
-        side_effect=lambda agent_id, name, data, content_type=None: ("key", f"workspace/uploads/{name}", None)
+        side_effect=lambda agent_id, name, source, content_type=None: ("key", f"workspace/uploads/{name}", None)
     )
-    monkeypatch.setattr(discord_media, "store_agent_upload", store)
+    monkeypatch.setattr(discord_media, "store_agent_upload_source", store)
 
     def attachment(index: int) -> discord_media.DiscordAttachment:
         name = f"report{index}.docx"

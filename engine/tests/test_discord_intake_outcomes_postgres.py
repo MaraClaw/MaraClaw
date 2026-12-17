@@ -122,7 +122,9 @@ async def test_an_interaction_past_its_token_lifetime_ends_expired_without_downl
 
 async def test_a_full_workspace_ends_the_intake_with_its_reason(discord_world: DiscordWorld, monkeypatch):
     world = discord_world
-    monkeypatch.setattr(discord_media, "store_agent_upload", AsyncMock(side_effect=StorageQuotaError("quota-canary")))
+    monkeypatch.setattr(
+        discord_media, "store_agent_upload_source", AsyncMock(side_effect=StorageQuotaError("quota-canary"))
+    )
     assert (await world.post(world.interaction([world.attachment("report.docx")]))).status_code == 202
     await discord_intake.run_pass()
     row = await world.intake()
