@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import ClassVar, final
 from uuid import NIL, UUID, uuid4
 
+from app.core.domain.users import UserRole
 from app.core.json_types import int_from_row, uuid_from_row, uuid_from_row_opt
 from app.core.notification_kinds import NotificationKind
 from app.core.row_memo import memo_drop
@@ -48,7 +49,7 @@ _FANOUT = (
     "SELECT gen_random_uuid(), u.id, %(notification_kind)s, %(title)s, %(body)s, %(link)s, %(notice_id)s, "
     "%(sender)s, FALSE FROM users u "
     "JOIN identities i ON i.id = u.identity_id JOIN tenants t ON t.id = u.tenant_id "
-    "WHERE u.is_active IS TRUE AND u.role <> 'platform_admin' "
+    f"WHERE u.is_active IS TRUE AND u.role <> '{UserRole.PLATFORM_ADMIN}' "
     "AND i.is_active IS TRUE AND i.is_platform_admin IS FALSE AND t.is_active IS TRUE "
     "RETURNING 1) SELECT count(*) AS recipients FROM inserted"
 )

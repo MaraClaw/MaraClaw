@@ -6,6 +6,8 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
+from app.core.domain.agents import PermissionAccessLevel
+from app.core.domain.users import UserRole
 from app.core.permissions import check_agent_access
 from app.core.security import get_current_user, require_role
 from app.records.user import UserRecord
@@ -27,7 +29,7 @@ router = APIRouter(tags=["openclaw-updates"])
 async def publish_openclaw_update(
     body: PublishNoticeIn,
     response: Response,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> PublishNoticeOut:
     """Publish one global notice and notify every eligible member; the same ``request_id`` replays (200)."""
     notice, created = await updates.publish_notice(current_user, body)
@@ -72,7 +74,7 @@ async def request_agent_openclaw_update(
 ) -> OpenClawRunOut:
     """Queue the worker-run upgrade (202); an existing active or succeeded run replays (200)."""
     agent, level = await check_agent_access(current_user, agent_id)
-    if level != "manage":
+    if level != PermissionAccessLevel.MANAGE:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only manager can upgrade agent")
     run, created = await updates.request_upgrade(agent, body.notice_id, current_user)
     if not created:
