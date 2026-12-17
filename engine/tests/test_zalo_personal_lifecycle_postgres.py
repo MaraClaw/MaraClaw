@@ -341,6 +341,176 @@ async def test_retiring_a_send_under_another_route_identity_cancels_nothing(lane
     assert await lane.journal() == {command_id: "pending"}
 
 
+async def test_expiry_retires_the_queued_send_although_its_destination_was_deleted_after_queueing(lane: Lane) -> None:
+    # Given a reply queued for the bridge, a destination session deleted since, and a claim at the attempt limit
+    command_id = await lane.queue()
+    await lane.lose_destination()
+    await lane.wear(attempts=ATTEMPT_LIMIT)
+    # When the relay claims it
+    assert await lane.relay() == 1
+    # Then it expires on the route it was queued under, and a restarted bridge has nothing to send
+    expired = await lane.report()
+    assert (expired.terminal_reason, expired.delivered_at) == ("attempts_exhausted", None)
+    assert await lane.journal() == {command_id: "cancelled"}
+    assert await lane.dispatch() is None
+
+
+async def test_a_report_ended_by_its_deleted_destination_cancels_the_send_queued_for_it(lane: Lane) -> None:
+    # Given a reply queued for the bridge and a destination session deleted while the report is inside its limits
+    command_id = await lane.queue()
+    await lane.lose_destination()
+    # When the relay claims it
+    assert await lane.relay() == 1
+    # Then the report keeps its own reason and the bridge can no longer dispatch the send
+    ended = await lane.report()
+    assert (ended.terminal_reason, ended.delivered_at) == ("destination_session_unavailable", None)
+    assert await lane.journal() == {command_id: "cancelled"}
+    assert await lane.dispatch() is None
+
+
+async def test_a_confirmed_chunk_counts_and_ends_the_report_when_its_destination_is_gone_at_the_limit(
+    lane: Lane,
+) -> None:
+    # Given a two-chunk reply whose first chunk the bridge confirmed, a deleted destination and a claim at the limit
+    await lane.two_chunks()
+    first = await lane.queue()
+    sent = await lane.dispatch()
+    assert sent is not None
+    await lane.answer(sent, "accepted")
+    await lane.lose_destination()
+    await lane.wear(attempts=ATTEMPT_LIMIT)
+    # When the relay claims it
+    assert await lane.relay() == 1
+    # Then the confirmed chunk counts, the same write ends the report, and nothing is claimed again
+    expired = await lane.report()
+    assert (expired.terminal_reason, expired.next_chunk, expired.delivered_at) == ("attempts_exhausted", 1, None)
+    assert await lane.journal() == {first: "accepted"}
+    assert await lane.relay() == 0
+
+
+async def test_a_route_revoked_before_anything_was_queued_ends_the_report_as_a_changed_destination(lane: Lane) -> None:
+    # Given a reply whose session points at another generation of the account before its first claim
+    await lane.reroute()
+    # When the relay claims it
+    assert await lane.relay() == 1
+    # Then it ends as a changed destination, not as a rejected payload, and nothing reached the journal
+    ended = await lane.report()
+    assert (ended.terminal_reason, ended.failure_detail) == (
+        "destination_relationship_changed",
+        "personal_route_revoked",
+    )
+    assert await lane.journal() == {}
+
+
+async def test_a_route_revoked_before_the_limit_cancels_the_send_queued_on_it(lane: Lane) -> None:
+    # Given a reply queued for the bridge and a session that now points at another generation of the account
+    command_id = await lane.queue()
+    await lane.reroute()
+    # When the relay claims it again, well inside its limits
+    assert await lane.relay() == 1
+    # Then the report ends as a changed destination, not a rejected payload, and the bridge can no longer dispatch it
+    ended = await lane.report()
+    assert (ended.terminal_reason, ended.failure_detail, ended.delivered_at) == (
+        "destination_relationship_changed",
+        "personal_route_revoked",
+        None,
+    )
+    assert await lane.journal() == {command_id: "cancelled"}
+    assert await lane.dispatch() is None
+
+
+async def test_a_route_revoked_after_the_bridge_started_the_send_keeps_the_dispatch_as_evidence(lane: Lane) -> None:
+    # Given a send the bridge started and a session that now points at another generation of the account
+    command_id = await lane.queue()
+    assert await lane.dispatch() is not None
+    await lane.reroute()
+    # When the relay claims the report again
+    assert await lane.relay() == 1
+    # Then the possible delivery is reported as unconfirmed and the started send is left alone
+    ended = await lane.report()
+    assert (ended.terminal_reason, ended.failure_detail) == ("dispatch_unconfirmed", "dispatch_started")
+    assert await lane.journal() == {command_id: "dispatch_started"}
+
+
+async def test_a_route_revoked_after_the_bridge_confirmed_the_last_chunk_still_delivers_the_report(lane: Lane) -> None:
+    # Given a send the bridge confirmed and a session that now points at another generation of the account
+    command_id = await lane.queue()
+    sent = await lane.dispatch()
+    assert sent is not None
+    await lane.answer(sent, "accepted")
+    await lane.reroute()
+    # When the relay claims the report again
+    assert await lane.relay() == 1
+    # Then the acceptance counts as the delivery it was
+    delivered = await lane.report()
+    assert (delivered.delivered_at is not None, delivered.terminal_at, delivered.next_chunk) == (True, None, 1)
+    assert await lane.journal() == {command_id: "accepted"}
+
+
+async def test_a_route_revoked_after_the_bridge_confirmed_a_chunk_counts_it_and_ends_the_report(lane: Lane) -> None:
+    # Given a two-chunk reply whose first chunk the bridge confirmed and a session that now points at another generation
+    await lane.two_chunks()
+    first = await lane.queue()
+    sent = await lane.dispatch()
+    assert sent is not None
+    await lane.answer(sent, "accepted")
+    await lane.reroute()
+    # When the relay claims the report again
+    assert await lane.relay() == 1
+    # Then the confirmed chunk counts, the same write ends the report, and nothing is claimed again
+    ended = await lane.report()
+    assert (ended.terminal_reason, ended.next_chunk, ended.delivered_at) == (
+        "destination_relationship_changed",
+        1,
+        None,
+    )
+    assert await lane.journal() == {first: "accepted"}
+    assert await lane.relay() == 0
+
+
+@pytest.mark.parametrize("worn", [False, True], ids=["inside_limits", "at_attempt_limit"])
+async def test_a_send_queued_under_another_route_is_never_cancelled_by_the_report(lane: Lane, worn: bool) -> None:
+    # Given a queued command whose journal row belongs to another generation of the account
+    command_id = await lane.queue()
+    await lane.rehome_send(command_id)
+    if worn:
+        await lane.wear(attempts=ATTEMPT_LIMIT)
+    # When the relay claims the report
+    assert await lane.relay() == 1
+    # Then the report ends as a changed destination and the other route's send is left exactly as it was
+    ended = await lane.report()
+    assert (ended.terminal_reason, ended.failure_detail) == (
+        "destination_relationship_changed",
+        "personal_target_changed",
+    )
+    assert await lane.journal() == {command_id: "pending"}
+
+
+async def test_a_refused_route_that_loses_its_lease_leaves_the_queued_send_for_the_next_claim(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a queued send, a revoked route and a lease that has run out by the time the report would settle
+    command_id = await lane.queue()
+    await lane.reroute()
+    settle = gateway_report_delivery_dao.finish_terminal
+
+    async def late(delivery_id, claim_token, reason, *, now, detail=None):
+        return await settle(delivery_id, claim_token, reason, now=now + timedelta(seconds=120), detail=detail)
+
+    monkeypatch.setattr(gateway_report_delivery_dao, "finish_terminal", late)
+    # When the relay ends the claim
+    assert await lane.relay() == 1
+    # Then neither the cancellation nor the ending is kept
+    assert await lane.journal() == {command_id: "pending"}
+    assert (await lane.report()).terminal_at is None
+    # And the next claim of the expired lease ends the report and cancels the send together
+    monkeypatch.setattr(gateway_report_delivery_dao, "finish_terminal", settle)
+    lane.clock.now += timedelta(seconds=120)
+    assert await lane.relay() == 1
+    assert (await lane.report()).terminal_reason == "destination_relationship_changed"
+    assert await lane.journal() == {command_id: "cancelled"}
+
+
 async def test_pair_to_reply_relink_and_disconnect_commits_across_real_child(
     channel_db: ChannelDatabase, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
