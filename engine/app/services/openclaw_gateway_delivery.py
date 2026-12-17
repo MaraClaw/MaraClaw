@@ -51,11 +51,18 @@ def _utcnow() -> datetime:
 
 
 async def settle_native_report(
-    agent: AgentRecord, message_id: UUID, result: str, *, binding_id: UUID | None = None, answered: bool = True
+    agent: AgentRecord,
+    message_id: UUID,
+    result: str,
+    *,
+    binding_id: UUID | None = None,
+    answered: bool = True,
+    claim: GatewayMessageRecord | None = None,
 ) -> RecordedReport | None:
     """Take scope locks before the human-lane session lock and reject a stale execution owner.
 
     ``binding_id`` additionally requires the row to still carry that reply binding: revocation nulls it.
+    ``claim`` additionally requires the row to still be that delivery, which a newer claim replaces.
     """
     try:
         async with connection_ctx() as db:
@@ -72,6 +79,10 @@ async def settle_native_report(
                 return None
             if binding_id is not None and candidate.reply_binding_id != binding_id:
                 return None
+            if claim is not None:
+                return await record_report(
+                    current, message_id, result, binding_id=binding_id, answered=answered, claim=claim
+                )
             if binding_id is not None:
                 return await record_report(current, message_id, result, binding_id=binding_id, answered=answered)
             if not answered:
@@ -91,6 +102,7 @@ async def record_report(
     now: datetime | None = None,
     binding_id: UUID | None = None,
     answered: bool = True,
+    claim: GatewayMessageRecord | None = None,
 ) -> RecordedReport | None:
     """Commit the winning completion, chat, last-seen touch, and delivery intents."""
     at = now or _utcnow()
@@ -116,10 +128,16 @@ async def record_report(
             candidate = await gateway_message_dao.get_for_agent(message_id, agent.id)
             if candidate is None or candidate.status != GatewayMessageStatus.DELIVERED:
                 return None
+            if claim is not None and candidate.delivered_at != claim.delivered_at:
+                return None
             _ = await personal_burst_dispatch_dao.mark_completed(message_id)
         # Every durable and live destination reads this stored result, so concealment happens once, here.
         guard = await response_guard(agent, candidate.guest_model_ref if candidate is not None else None)
-        if binding_id is None:
+        if claim is not None:
+            won = await gateway_message_dao.complete(
+                message_id, agent.id, result=guard.redact(result), now=at, binding_id=binding_id, claim=claim
+            )
+        elif binding_id is None:
             won = await gateway_message_dao.complete(message_id, agent.id, result=guard.redact(result), now=at)
         else:
             won = await gateway_message_dao.complete(

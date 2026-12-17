@@ -43,17 +43,62 @@ class GatewayMessageDeliveryDAO(BaseDAO[GatewayMessageRecord]):
             )
             return GatewayMessageRecord.from_row(row) if row is not None else None
 
-    async def complete(
-        self, message_id: UUID, agent_id: UUID, *, result: str, now: datetime, binding_id: UUID | None = None
+    async def defer_delivery(
+        self, claimed: GatewayMessageRecord, *, delay_seconds: float
     ) -> GatewayMessageRecord | None:
-        """Record the first report for a row; ``None`` when it is unknown or already completed."""
+        """Hand a claim back for one more attempt: pending again, one attempt spent, held back for ``delay_seconds``.
+
+        The wait runs on the database clock and is fenced like ``release_delivery``: a newer claim or a report has
+        moved the row, so ``None`` and nothing changes.
+        """
+        async with self.session() as db:
+            row = await db.fetchone(
+                "UPDATE gateway_messages SET status = 'pending', delivered_at = NULL, "
+                "dispatch_attempts = dispatch_attempts + 1, "
+                "next_attempt_at = clock_timestamp() + make_interval(secs => %(delay)s) "
+                "WHERE id = %(id)s AND agent_id = %(agent_id)s AND status = 'delivered' "
+                "AND delivered_at = %(delivered_at)s "
+                f"RETURNING {self._select_list()}",
+                {
+                    "id": claimed.id,
+                    "agent_id": claimed.agent_id,
+                    "delivered_at": claimed.delivered_at,
+                    "delay": delay_seconds,
+                },
+            )
+            return GatewayMessageRecord.from_row(row) if row is not None else None
+
+    async def complete(
+        self,
+        message_id: UUID,
+        agent_id: UUID,
+        *,
+        result: str,
+        now: datetime,
+        binding_id: UUID | None = None,
+        claim: GatewayMessageRecord | None = None,
+    ) -> GatewayMessageRecord | None:
+        """Record the first report for a row; ``None`` when it is unknown or already completed.
+
+        ``claim`` additionally requires the row to still be that delivery, so the report of an earlier attempt
+        never completes the row a newer claim holds.
+        """
         async with self.session() as db:
             row = await db.fetchone(
                 "UPDATE gateway_messages SET status = 'completed', result = %(result)s, completed_at = %(now)s "
                 "WHERE id = %(id)s AND agent_id = %(agent_id)s AND status IN ('pending', 'delivered') "
                 "AND (%(binding_id)s::uuid IS NULL OR reply_binding_id = %(binding_id)s) "
+                "AND (NOT %(fenced)s OR delivered_at = %(delivered_at)s) "
                 f"RETURNING {self._select_list()}",
-                {"id": message_id, "agent_id": agent_id, "result": result, "now": now, "binding_id": binding_id},
+                {
+                    "id": message_id,
+                    "agent_id": agent_id,
+                    "result": result,
+                    "now": now,
+                    "binding_id": binding_id,
+                    "fenced": claim is not None,
+                    "delivered_at": claim.delivered_at if claim is not None else None,
+                },
             )
             return GatewayMessageRecord.from_row(row) if row is not None else None
 
