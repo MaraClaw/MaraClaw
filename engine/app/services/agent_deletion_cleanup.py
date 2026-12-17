@@ -1,5 +1,6 @@
 import shutil
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Final
 from uuid import UUID
 
@@ -9,6 +10,7 @@ from pywhales.exceptions import DockerException, NoSuchContainer
 
 from app.config import get_settings
 from app.core.logging import logger
+from app.core.thread_slots import SlotsBusyError
 from app.dao.agent_deletion_cleanup_dao import agent_deletion_cleanup_dao as cleanup
 from app.db.errors import DbError
 from app.services.agent_deletion_archive import expire_deletion_archive, publish_deletion_archive
@@ -23,6 +25,7 @@ from app.services.guest_identity import (
     guest_resolutions,
     require_guest_owner,
 )
+from app.services.guest_io import GUEST_IO_LANE
 
 # Archives one expiry pass removes at most; each removal is a whole directory tree, so a backlog drains over passes.
 ARCHIVE_EXPIRY_BATCH: Final = 20
@@ -108,7 +111,7 @@ async def expire_deletion_archives() -> None:
     for agent_id, workspace, archive in expired:
         try:
             async with setup_workspace_lock(workspace, timeout_seconds=0):
-                if not await to_thread.run_sync(expire_deletion_archive, agent_id, archive):
+                if not await GUEST_IO_LANE.run(partial(expire_deletion_archive, agent_id, archive)):
                     logger.warning(
                         "Deleted-agent archive expiry left a directory it does not own agent_id={} path={}",
                         agent_id,
@@ -117,5 +120,8 @@ async def expire_deletion_archives() -> None:
                 await cleanup.forget(agent_id)
         except WorkspaceLockTimeoutError:
             logger.info("Deleted-agent archive expiry skipped, the workspace lock is busy agent_id={}", agent_id)
+        except SlotsBusyError:
+            logger.info("Deleted-agent archive expiry paused, the guest I/O lane is busy agent_id={}", agent_id)
+            return
         except (DbError, RuntimeError, OSError) as exc:
             logger.opt(exception=exc).warning("Deleted-agent archive expiry failed agent_id={}", agent_id)
