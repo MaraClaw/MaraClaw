@@ -31,6 +31,7 @@ type TerminalReason = Literal[
     "provider_permanent_error",
     "attempts_exhausted",
     "age_exhausted",
+    "dispatch_unconfirmed",
 ]
 _destination_kind = TypeAdapter(DestinationKind)
 _terminal_reason = TypeAdapter(TerminalReason)

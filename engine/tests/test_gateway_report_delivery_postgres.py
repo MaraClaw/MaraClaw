@@ -297,6 +297,25 @@ async def test_failed_delivery_keeps_its_reason_and_only_a_finished_one_is_purge
         assert await dao.purge_finished_before(finished_before=horizon, limit=10) == 1
 
 
+async def test_an_unconfirmed_dispatch_has_its_own_durable_reason_apart_from_rejection_and_expiry(delivery_db):
+    db, row = delivery_db
+    async with transaction(db.first):
+        current = await claim(db)
+        assert current.claim_token is not None
+        assert await dao.finish_terminal(
+            current.id, current.claim_token, "dispatch_unconfirmed", now=datetime.now(UTC), detail="dispatch_started"
+        )
+    async with transaction(db.second):
+        stored = await dao.get(row.id)
+        assert stored is not None
+        assert (stored.terminal_reason, stored.failure_detail) == ("dispatch_unconfirmed", "dispatch_started")
+        assert stored.terminal_at is not None
+        assert stored.delivered_at is None
+        assert stored.claim_token is stored.lease_expires_at is None
+        later = datetime.now(UTC) + timedelta(hours=1)
+        assert await dao.claim_batch(limit=20, lease_seconds=60, now=later) == []
+
+
 @pytest.mark.parametrize(
     "statement",
     [

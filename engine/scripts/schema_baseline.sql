@@ -2494,7 +2494,7 @@ CREATE TABLE IF NOT EXISTS gateway_report_deliveries (
         'destination_agent_unavailable', 'destination_tenant_changed',
         'destination_relationship_changed', 'destination_session_unavailable', 'payload_rejected',
         'whatsapp_window_unavailable', 'whatsapp_window_expired',
-        'provider_permanent_error', 'attempts_exhausted', 'age_exhausted'
+        'provider_permanent_error', 'attempts_exhausted', 'age_exhausted', 'dispatch_unconfirmed'
     )),
     terminal_at TIMESTAMP WITH TIME ZONE,
     failure_detail TEXT CHECK (char_length(failure_detail) <= 200),
@@ -2548,7 +2548,33 @@ BEGIN
                 'destination_agent_unavailable', 'destination_tenant_changed',
                 'destination_relationship_changed', 'destination_session_unavailable', 'payload_rejected',
                 'whatsapp_window_unavailable', 'whatsapp_window_expired',
-                'provider_permanent_error', 'attempts_exhausted', 'age_exhausted'
+                'provider_permanent_error', 'attempts_exhausted', 'age_exhausted', 'dispatch_unconfirmed'
+            ));
+    END IF;
+END $$;
+
+-- Explicit legacy upgrade: replace only the catalog-proven twelve-reason check, regardless of its name, so a delivery
+-- left unconfirmed by an expired dispatch can keep its own reason. Rows and other checks stay untouched; reruns skip.
+DO $$
+DECLARE
+    legacy_constraints TEXT[];
+    legacy_constraint TEXT;
+BEGIN
+    SELECT array_agg(conname::text) INTO legacy_constraints
+    FROM pg_constraint
+    WHERE conrelid = 'gateway_report_deliveries'::regclass AND contype = 'c'
+        AND pg_get_constraintdef(oid) = $legacy$CHECK ((terminal_reason = ANY (ARRAY['source_agent_unavailable'::text, 'source_tenant_changed'::text, 'destination_agent_unavailable'::text, 'destination_tenant_changed'::text, 'destination_relationship_changed'::text, 'destination_session_unavailable'::text, 'payload_rejected'::text, 'whatsapp_window_unavailable'::text, 'whatsapp_window_expired'::text, 'provider_permanent_error'::text, 'attempts_exhausted'::text, 'age_exhausted'::text])))$legacy$;
+    IF legacy_constraints IS NOT NULL THEN
+        FOREACH legacy_constraint IN ARRAY legacy_constraints LOOP
+            EXECUTE format('ALTER TABLE gateway_report_deliveries DROP CONSTRAINT %I', legacy_constraint);
+        END LOOP;
+        ALTER TABLE gateway_report_deliveries
+            ADD CONSTRAINT gateway_report_deliveries_terminal_reason_check CHECK (terminal_reason IN (
+                'source_agent_unavailable', 'source_tenant_changed',
+                'destination_agent_unavailable', 'destination_tenant_changed',
+                'destination_relationship_changed', 'destination_session_unavailable', 'payload_rejected',
+                'whatsapp_window_unavailable', 'whatsapp_window_expired',
+                'provider_permanent_error', 'attempts_exhausted', 'age_exhausted', 'dispatch_unconfirmed'
             ));
     END IF;
 END $$;
