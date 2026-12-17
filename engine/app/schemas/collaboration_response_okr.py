@@ -56,10 +56,21 @@ type MemberOutreachResponse = OutreachNoActionResponse | OutreachAcceptedRespons
 
 
 class DailyCollectionResponse(TypedDict):
+    """``member_count`` is every target of the collection. A request with an Idempotency-Key also reports the frozen day
+    and puts each target in exactly one count: ``sent_count`` were acknowledged, ``uncertain_count`` have an unknown
+    outcome and are never sent again, ``pending_count`` are not sent yet or await a retry, ``failed_count`` were
+    refused on every attempt and ``skipped_count`` can no longer be reached."""
+
     status: Literal["no_action", "accepted"]
     message: str
     okr_agent_id: str
     member_count: int
+    report_date: NotRequired[str]
+    sent_count: NotRequired[int]
+    uncertain_count: NotRequired[int]
+    pending_count: NotRequired[int]
+    failed_count: NotRequired[int]
+    skipped_count: NotRequired[int]
 
 
 class OkrSyncResponse(TypedDict):
