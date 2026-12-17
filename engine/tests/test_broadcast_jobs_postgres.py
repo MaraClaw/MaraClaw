@@ -171,6 +171,8 @@ async def test_captured_ineligible_targets_skip_without_losing_cursor_positions(
                 "UPDATE agents SET tenant_id = %(tenant)s WHERE id = %(id)s",
                 {"id": captured_agent, "tenant": destination},
             )
+        case _:
+            raise AssertionError(mutation)
     for _ in range(4):
         assert await process_broadcast_batch(limit=1)
     status = await api.broadcast_job_status(receipt["broadcast_id"], sender)
