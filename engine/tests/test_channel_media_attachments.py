@@ -10,15 +10,33 @@ from app.api import dingtalk
 from app.records.chat_attachment import ChatAttachment
 from app.services import dingtalk_stream
 from app.services.channels import feishu_submissions, slack_submissions, submissions
-from app.services.channels.media_limits import skipped_attachments_note, too_large_note
+from app.services.channels.media_limits import EVENT_MAX_BYTES, skipped_attachments_note, too_large_note
 from app.services.channels.submissions import ChannelEventConflictError
-from app.services.document_parser import MAX_INPUT_BYTES
-from channel_media_fixtures import serve, set_attachment_limit
+from app.services.document_parser import IMAGE_UPLOAD_MAX_BYTES, MAX_INPUT_BYTES
+from channel_media_fixtures import serve, set_attachment_limit, spool_files
+from channel_source_fixtures import (
+    Chunked,
+    ExactStream,
+    bounded_body_reads,
+    channel,
+    fingerprint,
+    make_channel,
+    x_fingerprint,
+)
 from test_channel_shared_processors import context, deliver_dingtalk_file, pipeline
 from test_feishu_inbound import feishu_acceptance, feishu_event, serve_resource
 from test_slack_webhook import slack_acceptance, slack_body
 
-__all__ = ["context", "feishu_acceptance", "pipeline", "slack_acceptance"]
+__all__ = [
+    "bounded_body_reads",
+    "channel",
+    "context",
+    "feishu_acceptance",
+    "make_channel",
+    "pipeline",
+    "slack_acceptance",
+    "spool_files",
+]
 
 
 @pytest.mark.parametrize(
@@ -366,3 +384,85 @@ async def test_dingtalk_rich_text_limits_downloads_but_keeps_text_after_the_cuto
     assert lookups == ["code-1", "code-2"]
     assert downloads == ["/code-1", "/code-2"]
     persist.assert_awaited_once()
+
+
+LIMITS = [("photo.png", IMAGE_UPLOAD_MAX_BYTES), ("report.docx", MAX_INPUT_BYTES)]
+
+
+async def test_a_body_with_a_misstated_length_is_published_whole_from_its_spool(
+    channel, bounded_body_reads, spool_files
+):
+    # Given: a body in three chunks whose Content-Length states six bytes
+    body = [b"a" * 60_000, b"b" * 60_000, b"c" * 5]
+    channel.serve(lambda _: httpx.Response(200, headers={"content-length": "6"}, stream=Chunked(body)))
+    # When
+    await channel.deliver("report.docx")
+    # Then: it is stored byte for byte as one source create, which only ever read the spool back in bounded blocks
+    assert channel.stored() == {"report.docx": fingerprint(b"".join(body))}
+    assert channel.storage.events == ["source store"]
+    assert bounded_body_reads
+    assert channel.text() == f"caption\n{channel.reference('report.docx')}"
+    # And: the spool it travelled in was removed
+    assert len(spool_files) == 1
+    assert spool_files[0].closed
+
+
+@pytest.mark.parametrize(("name", "limit"), LIMITS)
+async def test_a_body_of_exactly_the_limit_is_published(channel, name, limit):
+    # Given: a body of exactly the file's ceiling that never states its length
+    channel.serve(lambda _: httpx.Response(200, stream=ExactStream(limit)))
+    # When
+    await channel.deliver(name)
+    # Then
+    assert channel.stored() == {name: x_fingerprint(limit)}
+    assert channel.storage.events == ["source store"]
+    assert channel.text() == f"caption\n{channel.reference(name)}"
+
+
+@pytest.mark.parametrize(("name", "limit"), LIMITS)
+async def test_a_body_one_byte_past_the_limit_is_refused_with_its_note(channel, spool_files, name, limit):
+    # Given: a body one byte past the ceiling that never states its length
+    stream = ExactStream(limit + 1)
+    channel.serve(lambda _: httpx.Response(200, stream=stream))
+    # When
+    await channel.deliver(name)
+    # Then: the read stopped at that byte, nothing was published and the message still arrived with the note
+    assert stream.consumed == limit + 1
+    assert (channel.stored(), channel.storage.events) == ({}, [])
+    assert channel.accepted().attachments == ()
+    assert channel.text() == f"caption\n{too_large_note(name, limit)}"
+    assert len(spool_files) == 1
+    assert spool_files[0].closed
+
+
+@pytest.mark.parametrize(("name", "limit"), LIMITS)
+async def test_a_declared_oversize_is_refused_before_a_byte_is_read(channel, name, limit):
+    # Given: a response that declares more than the ceiling
+    stream = ExactStream(limit + 1)
+    channel.serve(lambda _: httpx.Response(200, headers={"content-length": str(limit + 1)}, stream=stream))
+    # When
+    await channel.deliver(name)
+    # Then
+    assert stream.consumed == 0
+    assert (channel.stored(), channel.storage.events) == ({}, [])
+    assert channel.text() == f"caption\n{too_large_note(name, limit)}"
+
+
+async def test_an_aborted_read_is_charged_to_the_shared_event_budget(channel):
+    # Given: five images, the first one byte past its ceiling and abandoned, then four that fit exactly
+    sizes = [IMAGE_UPLOAD_MAX_BYTES + 1, *[IMAGE_UPLOAD_MAX_BYTES] * 4]
+    names = [f"photo{position}.png" for position in range(5)]
+    channel.serve(lambda position: httpx.Response(200, stream=ExactStream(sizes[position])))
+    # When
+    await channel.deliver(*names)
+    # Then: the abandoned read was charged, so the last image finds one byte less than its ceiling left
+    left = EVENT_MAX_BYTES - 4 * IMAGE_UPLOAD_MAX_BYTES - 1
+    assert channel.stored() == {name: x_fingerprint(IMAGE_UPLOAD_MAX_BYTES) for name in names[1:4]}
+    assert channel.text() == "\n".join(
+        [
+            "caption",
+            too_large_note(names[0], IMAGE_UPLOAD_MAX_BYTES),
+            *map(channel.reference, names[1:4]),
+            too_large_note(names[4], left),
+        ]
+    )
