@@ -11,10 +11,11 @@ import os
 import re
 import shutil
 import sqlite3
-from collections.abc import Iterable, Mapping, Sequence
-from contextlib import closing
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Final
 from uuid import UUID
@@ -24,7 +25,7 @@ from pywhales import DockerClient
 from app.core.json_types import is_str_dict, json_loads_value
 from app.core.logging import logger
 from app.services.agent_state_snapshot import AGENT_DB, CONTAINER_TMP, run_one_off
-from app.services.host_disk_headroom import require_headroom
+from app.services.host_disk_headroom import Reservation, reserve_headroom
 from app.services.openclaw_update_floor import STATE_DB
 from app.services.openclaw_update_snapshot import preflight_path, snapshot_path
 from app.services.storage_runtime.channel_files import open_guest_file
@@ -105,26 +106,41 @@ def stage(agent_dir: Path, run_id: UUID) -> Staged | None:
 
     A database the snapshot lacks has nothing to migrate and is skipped. `OSError` (`ENOSPC` when the host disk lacks
     room for the copies) or `sqlite3.Error` when one cannot be consolidated, after one retry; the directory is gone
-    then. The caller removes the directory of a `Staged` with `discard`, and `drop_snapshot` removes what a crash left.
+    then, whichever step of making it failed. The copies and the results are held against the host disk's headroom while
+    they are made, each database's copy and result until it lands, and what has landed is no longer held: the disk shows
+    it used. A file that is larger than it was measured, or was not there then, is held room for before it is copied,
+    and a result is held at the size of its copy. The caller removes the directory of a `Staged` with `discard`, and
+    `drop_snapshot` removes what a crash left.
     """
     snapshot, root = snapshot_path(agent_dir, run_id), preflight_path(agent_dir, run_id)
+    sizes = {name: _bytes(snapshot, database) for name, database in _DATABASES.items()}
     # Each database is copied once and consolidated once, so the copies and the results can both be on disk.
-    require_headroom(root, 2 * _bytes(snapshot))
-    root.mkdir(mode=0o700, parents=True)
-    consolidated = root / _CONSOLIDATED
-    consolidated.mkdir(mode=0o700)
-    databases: list[str] = []
-    try:
-        for name, database in _DATABASES.items():
-            if _consolidate(snapshot, database, root / _COPIES / name, consolidated):
-                databases.append(name)
-    except OSError, sqlite3.Error:
-        shutil.rmtree(root, ignore_errors=True)
-        raise
-    shutil.rmtree(root / _COPIES, ignore_errors=True)
-    if not databases:
-        shutil.rmtree(root, ignore_errors=True)
-        return None
+    pending = 2 * sum(sizes.values())
+    with reserve_headroom(root, pending) as reservation:
+        root.mkdir(mode=0o700, parents=True)
+        consolidated = root / _CONSOLIDATED
+        databases: list[str] = []
+        try:
+            consolidated.mkdir(mode=0o700)
+            for name, database in _DATABASES.items():
+                # What the databases after this one still need; this one needs its copy, then its result.
+                pending -= 2 * sizes[name]
+                cover = partial(_cover, reservation, pending, sizes[name])
+                copied = _copy(snapshot, database, root / _COPIES / name, cover)
+                if copied is not None:
+                    copy, taken = copied
+                    # A result is never larger than the copy it is made from, whatever the measure said.
+                    reservation.resize(pending + taken)
+                    _consolidate(copy, consolidated / database.file)
+                    databases.append(name)
+                reservation.resize(pending)
+        except OSError, sqlite3.Error:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+        shutil.rmtree(root / _COPIES, ignore_errors=True)
+        if not databases:
+            shutil.rmtree(root, ignore_errors=True)
+            return None
     return Staged(consolidated, tuple(databases))
 
 
@@ -133,46 +149,70 @@ def discard(staged: Staged) -> None:
     shutil.rmtree(staged.directory.parent, ignore_errors=True)
 
 
-def _bytes(snapshot: Path) -> int:
-    return sum(
-        path.stat().st_size
-        for database in _DATABASES.values()
-        for suffix in ("", *_SIDECARS)
-        if (path := snapshot / f"{database.source}{suffix}").is_file()
-    )
+def _bytes(snapshot: Path, database: _Database) -> int:
+    """The size of the snapshot's database and its sidecars, opened as `_copy` opens them; 0 when it holds none.
+
+    A link, or anything but a regular file, is refused as it is there, never measured by what it points at.
+    """
+    total = 0
+    for suffix in ("", *_SIDECARS):
+        with (
+            suppress(FileNotFoundError),
+            open_guest_file(snapshot, f"{database.source}{suffix}") as (_descriptor, stamp),
+        ):
+            total += stamp.size
+    return total
 
 
-def _consolidate(snapshot: Path, database: _Database, copies: Path, consolidated: Path) -> bool:
-    """Write the snapshot's database as `database.file` in `consolidated`; False when the snapshot has none."""
+def _cover(reservation: Reservation, others: int, estimate: int, taken: int) -> None:
+    """Hold the room for a database whose files come to `taken` bytes, once that passes its `estimate`.
+
+    Its copy and its result are both held, beside the `others` that the databases after it hold; a refusal is `ENOSPC`.
+    """
+    if taken > estimate:
+        reservation.resize(others + 2 * taken)
+
+
+def _copy(snapshot: Path, database: _Database, copies: Path, cover: Callable[[int], None]) -> tuple[Path, int] | None:
+    """Copy the snapshot's database, sidecars included, into `copies`; its path and size there, None when it has none.
+
+    `cover` is told the bytes copied so far, the file about to be written included, before that file's first byte.
+    """
     name = PurePosixPath(database.source).name
     copies.mkdir(mode=0o700, parents=True)
+    taken = 0
     # The copy keeps the sidecars beside it: SQLite replays the WAL from them, and it may rewrite all of them.
     for suffix in ("", *_SIDECARS):
         try:
             with (
-                open_guest_file(snapshot, f"{database.source}{suffix}") as (descriptor, _stamp),
+                open_guest_file(snapshot, f"{database.source}{suffix}") as (descriptor, stamp),
                 os.fdopen(os.dup(descriptor), "rb") as stream,
                 (copies / f"{name}{suffix}").open("xb") as copy,
             ):
+                taken += stamp.size
+                cover(taken)
                 shutil.copyfileobj(stream, copy)
         except FileNotFoundError:
             if not suffix:
-                return False
-    target = consolidated / database.file
+                return None
+    return copies / name, taken
+
+
+def _consolidate(copy: Path, target: Path) -> None:
+    """Write the copied database as `target`, retrying a failed backup once, and remove the directory of the copies."""
     for attempt in (1, 2):
         target.unlink(missing_ok=True)
         try:
-            _backup(copies / name, target)
+            _backup(copy, target)
         except sqlite3.Error as exc:
             if attempt == 2:
                 raise
             logger.warning(
-                "[OpenClawUpdate] consolidating the {} database failed, retrying: {}", name, type(exc).__name__
+                "[OpenClawUpdate] consolidating the {} database failed, retrying: {}", copy.name, type(exc).__name__
             )
         else:
             break
-    shutil.rmtree(copies)
-    return True
+    shutil.rmtree(copy.parent)
 
 
 def _backup(copy: Path, target: Path) -> None:
