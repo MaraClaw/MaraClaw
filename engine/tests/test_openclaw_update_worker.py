@@ -8,6 +8,7 @@ import anyio
 import pytest
 
 from app.core.domain.agents import AgentStatus
+from app.core.thread_slots import SlotsBusyError
 from app.records.agent import AgentRecord
 from app.records.openclaw_update import OpenClawUpdateRunRecord, RunJournal
 from app.runtime.tasks import LoopProgress, OwnedTasks
@@ -329,10 +330,11 @@ async def test_time_inside_executor_process_is_exempt_and_never_cancelled(
     await harness.tasks.stop()
 
 
-async def test_a_run_the_docker_lane_refuses_resumes_next_pass_without_a_crash_log(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("refusal", [DockerBusyError, SlotsBusyError])
+async def test_a_run_a_lane_refuses_resumes_next_pass_without_a_crash_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: type[Exception]
 ) -> None:
-    # Given two pending runs, the first of which the lane refuses past its retries.
+    # Given two pending runs, the first of which the Docker lane or the guest I/O lane refuses past its retries.
     first = OpenClawUpdateRunRecord(id=uuid4(), notice_id=uuid4(), agent_id=uuid4(), state="pending")
     second = OpenClawUpdateRunRecord(id=uuid4(), notice_id=uuid4(), agent_id=uuid4(), state="pending")
     store = FakeStore({}, {first.id: first, second.id: second})
@@ -344,7 +346,7 @@ async def test_a_run_the_docker_lane_refuses_resumes_next_pass_without_a_crash_l
 
     async def process(run_id: UUID) -> None:
         if run_id == first.id:
-            raise DockerBusyError
+            raise refusal
         processed.append(run_id)
 
     monkeypatch.setattr(executor, "process", process)

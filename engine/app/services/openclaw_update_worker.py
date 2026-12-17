@@ -10,6 +10,7 @@ from pywhales import DockerClient
 
 from app.core.logging import logger, new_trace_id
 from app.core.row_memo import clear_row_memo
+from app.core.thread_slots import SlotsBusyError
 from app.db.errors import DbError
 from app.runtime.tasks import LoopProgress, capped_backoff, loop_progress
 from app.services.agent_manager import agent_manager
@@ -35,9 +36,11 @@ async def drive_active_runs(store: UpgradeStore, executor: UpgradeExecutor, prog
             # A cutover has its own contract and is never wrapped in a deadline or cancelled for staleness.
             with progress.exempt():
                 await executor.process(run.id)
-        except DockerBusyError:
+        except DockerBusyError, SlotsBusyError:
             logger.info(
-                "[OpenClawUpdate] Docker lane busy; run resumes next pass run={} agent={}", run.id, run.agent_id
+                "[OpenClawUpdate] Docker or guest I/O lane busy; run resumes next pass run={} agent={}",
+                run.id,
+                run.agent_id,
             )
         except Exception:
             logger.exception("[OpenClawUpdate] run crashed run={} agent={}", run.id, run.agent_id)
