@@ -1,7 +1,7 @@
 import asyncio
 import itertools
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
@@ -316,6 +316,11 @@ async def test_dao_due_page_is_keyset_ordered_by_due_time_then_id(monkeypatch: p
     due_filter = "t.is_enabled IS TRUE AND t.next_due_at IS NOT NULL AND t.next_due_at <= %(now)s"
     assert due_filter in first[0]
     assert due_filter in second[0]
+    # And both skip the triggers whose last look found nothing, by the journal and without any new parameter
+    for statement in (first[0], second[0]):
+        assert "t.scan_snapshot IS NULL" in statement
+        assert "FROM trigger_scan_floors f" in statement
+        assert "pg_visible_in_snapshot(c.txid, t.scan_snapshot)" in statement
     assert first[0].endswith("ORDER BY t.next_due_at, t.id LIMIT %(limit)s")
     assert "(t.next_due_at, t.id) > (%(after_due)s, %(after_id)s)" not in first[0]
     assert second[0].endswith(
@@ -395,3 +400,94 @@ async def test_failed_tick_does_not_beat(monkeypatch: pytest.MonkeyPatch) -> Non
     # Then the failure was not mistaken for progress
     assert not tasks.ready()
     await tasks.stop()
+
+
+def message_trigger(name: str) -> AgentTriggerRecord:
+    return AgentTriggerRecord(
+        id=uuid.UUID(int=next(_ids)), agent_id=uuid.uuid4(), name=name, type="on_message", config={}, is_enabled=True
+    )
+
+
+class Disables:
+    """The trigger writes the daemon makes to stop a trigger, recorded in place of the database."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, trigger: AgentTriggerRecord) -> None:
+        self.updates: list[tuple[uuid.UUID, dict[str, object]]] = []
+        self.trigger: AgentTriggerRecord = trigger
+        monkeypatch.setattr(agent_trigger_dao, "get", self.get)
+        monkeypatch.setattr(agent_trigger_dao, "update", self.update)
+
+    async def get(self, _trigger_id: uuid.UUID) -> AgentTriggerRecord:
+        return self.trigger
+
+    async def update(self, *, db_obj: AgentTriggerRecord, obj_in: Mapping[str, object]) -> AgentTriggerRecord:
+        self.updates.append((db_obj.id, dict(obj_in)))
+        return db_obj
+
+
+async def test_the_hourly_limit_disables_only_the_trigger_that_hit_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.dao.message_trigger_dao import FireLimitExceededError
+
+    # Given a due on_message trigger whose agent used its hour, as the enqueue transaction found out
+    trigger = message_trigger("chatty")
+    disables = Disables(monkeypatch, trigger)
+
+    async def evaluate(_trigger: AgentTriggerRecord) -> bool:
+        return True
+
+    async def enqueue(_trigger: AgentTriggerRecord, _now: datetime, _zone: str | None) -> bool:
+        raise FireLimitExceededError
+
+    patch_evaluate(monkeypatch, evaluate)
+    monkeypatch.setattr(trigger_daemon, "enqueue_due_trigger", enqueue)
+    # When the daemon processes it
+    await trigger_daemon._process_trigger(trigger, DUE_AT, None)
+    # Then it is disabled, through the update that settles its pending executions
+    assert disables.updates == [(trigger.id, {"is_enabled": False})]
+
+
+async def test_any_other_enqueue_failure_leaves_the_trigger_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a due on_message trigger whose enqueue fails for another reason
+    trigger = message_trigger("unlucky")
+    disables = Disables(monkeypatch, trigger)
+
+    async def evaluate(_trigger: AgentTriggerRecord) -> bool:
+        return True
+
+    async def enqueue(_trigger: AgentTriggerRecord, _now: datetime, _zone: str | None) -> bool:
+        raise OSError("connection lost")
+
+    patch_evaluate(monkeypatch, evaluate)
+    monkeypatch.setattr(trigger_daemon, "enqueue_due_trigger", enqueue)
+    # When the daemon processes it
+    with pytest.raises(OSError, match="connection lost"):
+        await trigger_daemon._process_trigger(trigger, DUE_AT, None)
+    # Then nothing was disabled: the scanner logs the failure and the trigger is tried again
+    assert disables.updates == []
+
+
+async def test_the_scan_journal_is_pruned_every_fourth_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a loop whose ticks do nothing and a journal prune that notes how many ticks came before it
+    ticks = 0
+    pruned = asyncio.Event()
+    ticks_before_prune: list[int] = []
+
+    async def tick() -> None:
+        nonlocal ticks
+        ticks += 1
+
+    async def prune() -> int:
+        ticks_before_prune.append(ticks)
+        pruned.set()
+        return 0
+
+    monkeypatch.setattr(trigger_daemon, "_tick", tick)
+    monkeypatch.setattr(trigger_daemon, "prune_changes", prune)
+    monkeypatch.setattr(trigger_daemon, "TICK_INTERVAL", 0)
+    # When the loop runs
+    loop = asyncio.create_task(trigger_daemon.start_trigger_daemon())
+    await asyncio.wait_for(pruned.wait(), 1)
+    loop.cancel()
+    _ = await asyncio.gather(loop, return_exceptions=True)
+    # Then the journal was pruned after the fourth tick
+    assert ticks_before_prune == [4]

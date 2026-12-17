@@ -9,13 +9,14 @@ import asyncio
 import contextvars
 import uuid
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from functools import partial
 
 from app.config import get_settings
 from app.core.json_types import json_loads_value, mapping_from_row
 from app.core.logging import logger, new_trace_id
 from app.dao.agent_dao import agent_dao
+from app.dao.message_trigger_dao import FireLimitExceededError, prune_changes
 from app.dao.trigger_dao import agent_trigger_dao
 from app.records.trigger import AgentTriggerRecord, DueTrigger
 from app.runtime.tasks import AdmissionClosedError, TaskAdmission, loop_progress
@@ -23,6 +24,7 @@ from app.services.trigger_runtime import (
     claim_ready_trigger_invocations,
     enqueue_due_trigger,
 )
+from app.services.trigger_runtime.dispatch import ON_MESSAGE_FIRE_LIMIT
 from app.services.trigger_runtime.evaluator import (
     evaluate_trigger as evaluate_trigger_runtime,
     mark_trigger_skipped as mark_trigger_skipped_runtime,
@@ -40,11 +42,6 @@ EVALUATION_SETTLE_SECONDS = 5.0  # how long a tick waits for evaluations before 
 EVALUATION_DEADLINE_SECONDS = 60.0
 # Readiness fails when no tick finished this long; a tick is TICK_INTERVAL plus the settle window and the claim phase.
 PROGRESS_BUDGET_SECONDS = 300.0
-
-# Safety: per-agent on_message fire rate limiter
-_ON_MSG_RATE_WINDOW = 3600  # 1 hour window
-_ON_MSG_RATE_LIMIT = 30  # max on_message fires per agent per hour
-_on_msg_fire_log: dict[uuid.UUID, list[datetime]] = {}  # agent_id -> list of fire timestamps
 
 _last_invoke: dict[uuid.UUID, datetime] = {}
 
@@ -167,15 +164,13 @@ def _cleanup_stale_invoke_cache():
     stale = [k for k, v in _last_invoke.items() if (now - v).total_seconds() > DEDUP_WINDOW * 2]
     for k in stale:
         del _last_invoke[k]
-    # Clean up old on_message rate limiter entries
-    cutoff = now - timedelta(seconds=_ON_MSG_RATE_WINDOW)
-    stale_agents: list[uuid.UUID] = []
-    for aid, timestamps in _on_msg_fire_log.items():
-        _on_msg_fire_log[aid] = [t for t in timestamps if t > cutoff]
-        if not _on_msg_fire_log[aid]:
-            stale_agents.append(aid)
-    for aid in stale_agents:
-        del _on_msg_fire_log[aid]
+
+
+async def _prune_scan_journal() -> None:
+    try:
+        _ = await prune_changes()
+    except Exception as e:
+        logger.warning(f"Trigger scan journal prune failed: {e}")
 
 
 async def _should_skip_non_workday(trigger: AgentTriggerRecord, local_now: datetime) -> bool:
@@ -223,24 +218,17 @@ async def _process_trigger(trigger: AgentTriggerRecord, now: datetime, agent_tim
 
     if not await _evaluate_within_deadline(trigger, now, agent_timezone):
         return
-    # Fix 3: Rate limit on_message triggers per agent
-    if trigger.type == "on_message":
-        agent_fires = _on_msg_fire_log.get(trigger.agent_id, [])
-        cutoff = now - timedelta(seconds=_ON_MSG_RATE_WINDOW)
-        recent = [t for t in agent_fires if t > cutoff]
-        if len(recent) >= _ON_MSG_RATE_LIMIT:
-            logger.warning(
-                f"[A2A Safety] Agent {trigger.agent_id} hit "
-                f"on_message rate limit ({_ON_MSG_RATE_LIMIT}/hr). "
-                f"Auto-disabling trigger '{trigger.name}'."
-            )
-            t_obj = await agent_trigger_dao.get(trigger.id)
-            if t_obj:
-                _ = await agent_trigger_dao.update(db_obj=t_obj, obj_in={"is_enabled": False})
-            return
-        recent.append(now)
-        _on_msg_fire_log[trigger.agent_id] = recent
-    await enqueue_due_trigger(trigger, now, agent_timezone)
+    try:
+        _ = await enqueue_due_trigger(trigger, now, agent_timezone)
+    except FireLimitExceededError:
+        logger.warning(
+            f"[A2A Safety] Agent {trigger.agent_id} hit "
+            f"on_message rate limit ({ON_MESSAGE_FIRE_LIMIT.max_fires}/hr). "
+            f"Auto-disabling trigger '{trigger.name}'."
+        )
+        t_obj = await agent_trigger_dao.get(trigger.id)
+        if t_obj:
+            _ = await agent_trigger_dao.update(db_obj=t_obj, obj_in={"is_enabled": False})
 
 
 async def _tick():
@@ -459,11 +447,12 @@ async def start_trigger_daemon():
             else:
                 progress.beat()
 
-            # Prune the dedup and rate-limit caches every 4th tick (~60 seconds)
+            # Prune the dedup cache and fold the finished part of the scan journal every 4th tick (~60 seconds)
             _cleanup_counter += 1
             if _cleanup_counter >= 4:
                 _cleanup_counter = 0
                 _cleanup_stale_invoke_cache()
+                await _prune_scan_journal()
 
             await asyncio.sleep(TICK_INTERVAL)
     finally:
