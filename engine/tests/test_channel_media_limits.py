@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import random
 import tempfile
 import tracemalloc
 import zlib
@@ -47,6 +48,7 @@ from channel_media_fixtures import (
     set_ack_budget,
     set_attachment_limit,
 )
+from channel_source_fixtures import Chunked, slices
 
 __all__ = ["ack_clock"]
 
@@ -661,3 +663,83 @@ async def test_webhook_attachments_are_stored_from_the_spool_once_the_response_i
     assert source.stream.closed
     with (tmp_path / key).open("rb") as stored:
         assert hashlib.file_digest(stored, "sha256").hexdigest() == hashlib.sha256(b"x" * BODY_BYTES).hexdigest()
+
+
+def encoded(encoding: str, payload: bytes) -> bytes:
+    """``payload`` as an HTTP body in the given coding: gzip, zlib-wrapped deflate or the raw deflate some servers send."""
+    wire = gzip.compress(payload) if encoding == "gzip" else zlib.compress(payload)
+    return wire[2:-4] if encoding == "raw-deflate" else wire
+
+
+def coding(encoding: str) -> dict[str, str]:
+    return {"content-encoding": "deflate" if encoding == "raw-deflate" else encoding}
+
+
+def decoded_prefix(encoding: str, arrived: bytes) -> bytes:
+    """Everything a zlib decoder can produce from the wire bytes that arrived."""
+    wbits = {"gzip": zlib.MAX_WBITS | 16, "deflate": zlib.MAX_WBITS, "raw-deflate": -zlib.MAX_WBITS}[encoding]
+    return zlib.decompressobj(wbits).decompress(arrived)
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", "raw-deflate"])
+@pytest.mark.parametrize("cut", ["header", "middle", "last_byte"])
+async def test_a_compressed_body_cut_short_is_refused_with_what_it_pulled_still_measured(encoding, cut):
+    # Given: a compressed stream whose wire stops before its end marker, though the part that arrived still decodes
+    wire = encoded(encoding, random.Random(7).randbytes(40_000))
+    arrived = wire[: {"header": 2, "middle": len(wire) // 2, "last_byte": len(wire) - 1}[cut]]
+    prefix = decoded_prefix(encoding, arrived)
+    # When: it is read into a spool
+    with media_spool() as spool:
+        body = Chunked(slices(arrived, 1000))
+        async with streamed(lambda _: httpx.Response(200, headers=coding(encoding), stream=body)) as response:
+            with pytest.raises(httpx.DecodingError, match="Truncated"):
+                await spool_capped(response, spool, LIMIT)
+        # Then: the abort held nothing back and dropped nothing, so a caller that carries on can charge what was pulled
+        assert (spool.size, spool.sha256) == (len(prefix), hashlib.sha256(prefix).hexdigest())
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", "raw-deflate"])
+async def test_read_capped_refuses_a_compressed_body_cut_short(encoding):
+    # Given: the same stream missing only its last byte
+    wire = encoded(encoding, random.Random(7).randbytes(40_000))[:-1]
+    # When / Then: the bytes adapter never hands back the shorter body
+    with pytest.raises(httpx.DecodingError, match="Truncated"):
+        await read(lambda _: httpx.Response(200, headers=coding(encoding), stream=Chunked(slices(wire, 1000))))
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", "raw-deflate"])
+async def test_a_cut_short_body_already_past_the_limit_is_still_oversize_and_charged(encoding):
+    # Given: more than the limit decodes before the wire stops
+    limit = READ_CHUNK_BYTES
+    wire = encoded(encoding, random.Random(8).randbytes(4 * limit))[:-1]
+    budget = MediaBudget()
+    # When
+    body = Chunked(slices(wire, 4096))
+    async with streamed(lambda _: httpx.Response(200, headers=coding(encoding), stream=body)) as response:
+        with media_spool() as spool, pytest.raises(MediaTooLargeError) as raised:
+            await spool_capped(response, spool, limit, budget)
+    # Then: it is oversize as before, and the aborted read is charged to the event
+    assert limit < raised.value.read <= limit + READ_CHUNK_BYTES
+    assert spool.size <= limit
+    budget.spend(raised.value.read)
+    assert budget.remaining == EVENT_MAX_BYTES - raised.value.read
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate"])
+async def test_an_empty_body_labelled_compressed_stays_an_empty_body(encoding):
+    # Given / When / Then: no wire bytes at all is not a prefix of anything, as before
+    assert await read(lambda _: httpx.Response(200, headers=coding(encoding), stream=Chunked([]))) == b""
+
+
+@pytest.mark.parametrize(("encoding", "tail"), [("gzip", 8), ("deflate", 4), ("raw-deflate", 1)])
+async def test_a_complete_compressed_body_whose_last_bytes_arrive_alone_is_accepted(encoding, tail):
+    # Given: a complete stream whose trailer comes in a chunk of its own
+    payload = random.Random(9).randbytes(30_000)
+    wire = encoded(encoding, payload)
+    # When / Then
+    assert (
+        await read(
+            lambda _: httpx.Response(200, headers=coding(encoding), stream=Chunked([wire[:-tail], wire[-tail:]]))
+        )
+        == payload
+    )

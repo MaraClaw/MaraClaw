@@ -155,6 +155,8 @@ async def read_capped(response: httpx.Response, limit: int, budget: MediaBudget 
     a consumer cannot prevent an upstream transport from allocating an oversized yield before this check sees it.
     Attachment HTTP policy accepts identity, gzip and deflate only; other/stacked encodings fail closed with DecodingError
     before reading. In particular, Brotli's output-buffer limit is not an exact bound. Never fall back to HTTPX decoding.
+    A compressed body whose wire ends before its stream does fails the same way, so it is never read as a shorter body;
+    a body with no wire bytes at all stays an empty one.
     """
     content = _admitted_content(response, limit)
     if content is not None:
@@ -209,6 +211,7 @@ async def _bounded_chunks(response: httpx.Response, chunk_size: int) -> AsyncGen
     wire_chunks = response.aiter_raw()
     if not _is_closable_wire(wire_chunks):
         raise httpx.StreamError("Attachment raw iterator must support explicit generator cleanup")
+    received = False
     async with aclosing(wire_chunks) as wire:
         async for raw in wire:
             if len(raw) > wire_limit:
@@ -216,6 +219,7 @@ async def _bounded_chunks(response: httpx.Response, chunk_size: int) -> AsyncGen
             if not compressed:
                 yield memoryview(raw)
                 continue
+            received = received or bool(raw)
             if decoder.eof:
                 raise httpx.DecodingError("Trailing attachment compressed data", request=response.request)
             pending = raw
@@ -238,6 +242,9 @@ async def _bounded_chunks(response: httpx.Response, chunk_size: int) -> AsyncGen
                 del chunk
                 if decoder.eof or (not pending and not output_full):
                     break
+        if received and not decoder.eof:
+            # Everything decodable was already yielded and measured; the bytes it holds are an unfinished prefix.
+            raise httpx.DecodingError("Truncated attachment compressed data", request=response.request)
 
 
 def limit_attachments[Descriptor](descriptors: Sequence[Descriptor]) -> tuple[tuple[Descriptor, ...], int]:
