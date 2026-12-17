@@ -107,6 +107,8 @@ async def test_api_commits_acceptance_before_response_body(
                     "SELECT (SELECT count(*) FROM notifications) AS notifications, "
                     "(SELECT count(*) FROM broadcast_emails) AS emails"
                 ) == {"notifications": count, "emails": count}
+            case _:
+                pass
 
     scope: Scope = {
         "type": "http",
