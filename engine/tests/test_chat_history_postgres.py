@@ -137,6 +137,8 @@ async def test_committed_mutations_invalidate_already_cached_older_pages(history
                 await chat_message_dao.reassign_conversation_id(
                     old_conversation_id=str(h.session.id), new_conversation_id=str(destination.id)
                 )
+            case _:
+                raise AssertionError(mutation)
     async with transaction(h.db.first):
         fresh = await get_history_page(h.session, page_limit, boundary, agent_id=h.db.agent.id)
         destination_page = await get_history_page(destination, 2, None, agent_id=h.db.agent.id)
@@ -151,6 +153,8 @@ async def test_committed_mutations_invalidate_already_cached_older_pages(history
         case "reassign":
             assert (fresh["items"], fresh["next_cursor"], fresh["has_more"]) == ([], None, False)
             assert [item["message_id"] for item in destination_page["items"]] == [str(UUID(int=4)), str(UUID(int=5))]
+        case _:
+            raise AssertionError(mutation)
 
 
 @pytest.mark.parametrize(("elapsed", "expected_name"), [(29, "Original"), (30, "Renamed")])
