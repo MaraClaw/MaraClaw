@@ -5,7 +5,7 @@ extension fields from streaming/tool producers; their event tags are still close
 """
 
 from enum import StrEnum
-from typing import Annotated, ClassVar, Literal, TypeGuard
+from typing import Annotated, ClassVar, Literal, Self, TypeGuard
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Discriminator, Field, JsonValue, Tag, TypeAdapter, model_validator
@@ -170,12 +170,28 @@ class TextProgressEvent(_ProgressEvent[Literal[ChatEventType.THINKING, ChatEvent
 class ChunkEvent(_ProgressEvent[Literal[ChatEventType.CHUNK]]):
     """Streamed reply text. ``turn_id`` is the gateway message id the matching ``done`` repeats.
 
-    ``seq`` increases within one turn; ``replace`` means ``content`` is the whole live text so far.
+    ``seq`` increases within one turn and is the newest update the frame covers; coalescing makes it skip numbers.
+    ``replace`` means ``content`` is the whole live text so far and carries no ``base_seq``. An append carries
+    ``base_seq``, the ``seq`` of the earlier preview it extends (``-1`` for the empty one), so a client holding another
+    preview knows not to append it. A frame without it comes from an engine that predates it.
     """
 
     turn_id: UUID | None = None
     seq: int | None = Field(default=None, ge=0)
     replace: bool | None = None
+    base_seq: int | None = Field(default=None, ge=-1)
+
+    @model_validator(mode="after")
+    def base_names_an_earlier_preview_of_the_turn(self) -> Self:
+        if self.base_seq is None:
+            return self
+        if self.turn_id is None or self.seq is None:
+            raise ValueError("base_seq needs the turn_id and seq it orders")
+        if self.replace is True:
+            raise ValueError("a replacement stands alone")
+        if self.base_seq >= self.seq:
+            raise ValueError("base_seq must precede seq")
+        return self
 
 
 class ToolCallEvent(_ProgressEvent[Literal[ChatEventType.TOOL_CALL]]):

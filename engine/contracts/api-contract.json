@@ -5512,8 +5512,21 @@
       },
       "ChunkEvent": {
         "additionalProperties": true,
-        "description": "Streamed reply text. ``turn_id`` is the gateway message id the matching ``done`` repeats.\n\n``seq`` increases within one turn; ``replace`` means ``content`` is the whole live text so far.",
+        "description": "Streamed reply text. ``turn_id`` is the gateway message id the matching ``done`` repeats.\n\n``seq`` increases within one turn and is the newest update the frame covers; coalescing makes it skip numbers.\n``replace`` means ``content`` is the whole live text so far and carries no ``base_seq``. An append carries\n``base_seq``, the ``seq`` of the earlier preview it extends (``-1`` for the empty one), so a client holding another\npreview knows not to append it. A frame without it comes from an engine that predates it.",
         "properties": {
+          "base_seq": {
+            "anyOf": [
+              {
+                "minimum": -1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Base Seq"
+          },
           "content": {
             "anyOf": [
               {
