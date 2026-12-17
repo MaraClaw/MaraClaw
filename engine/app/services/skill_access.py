@@ -1,5 +1,6 @@
 from fastapi import HTTPException
 
+from app.core.domain.users import UserRole
 from app.core.security import raise_if_password_change_required
 from app.dao.tenant_dao import tenant_dao
 from app.dao.user_dao import user_dao
@@ -8,7 +9,7 @@ from app.records.user import UserRecord
 
 
 def ensure_skill_write_access(skill: SkillRecord, current_user: UserRecord) -> None:
-    if current_user.role == "platform_admin":
+    if current_user.role == UserRole.PLATFORM_ADMIN:
         return
     if current_user.tenant_id is None:
         raise HTTPException(403, "Cannot modify skills without a tenant")

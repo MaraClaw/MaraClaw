@@ -7,6 +7,7 @@ from typing import Annotated, TypedDict
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 
+from app.core.domain.users import UserRole
 from app.core.json_types import JsonObject, json_as_str, mapping_from_row
 from app.core.logging import logger
 from app.core.security import get_current_admin, get_current_user, require_role
@@ -621,7 +622,7 @@ def _mask_token(token: str) -> str:
 
 @router.get("/settings/token", response_model=dict[str, object])
 async def get_skill_token_status(
-    current_user: UserRecord = Depends(require_role("org_admin", "platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN)),
 ) -> SkillTokenStatus:
     """Check if GitHub token and ClawHub key are configured for this tenant."""
     tenant_id = str(current_user.tenant_id) if current_user.tenant_id else None
@@ -639,7 +640,7 @@ async def get_skill_token_status(
 @router.put("/settings/token", response_model=None)
 async def set_skill_token(
     body: SkillSettingsIn,
-    current_user: UserRecord = Depends(require_role("org_admin", "platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN)),
 ) -> OkAcknowledgement:
     """Save GitHub token and/or ClawHub key for this tenant.
 
@@ -673,7 +674,7 @@ async def browse_list(path: str = "", current_user: UserRecord = Depends(get_cur
     skill = await skill_dao.get_by_folder_for_tenant_scope(
         folder,
         tenant_id=current_user.tenant_id,
-        role=current_user.role if current_user.role == "platform_admin" else "org_admin",
+        role=current_user.role if current_user.role == UserRole.PLATFORM_ADMIN else UserRole.ORG_ADMIN,
         with_files=True,
     )
     if not skill:
@@ -714,7 +715,7 @@ async def browse_read(path: str, current_user: UserRecord = Depends(get_current_
     skill = await skill_dao.get_by_folder_for_tenant_scope(
         folder,
         tenant_id=current_user.tenant_id,
-        role=current_user.role if current_user.role == "platform_admin" else "org_admin",
+        role=current_user.role if current_user.role == UserRole.PLATFORM_ADMIN else UserRole.ORG_ADMIN,
         with_files=True,
     )
     if not skill:

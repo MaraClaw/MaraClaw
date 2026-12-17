@@ -5,6 +5,7 @@ import anyio
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.domain.users import UserRole
 from app.dao.skill_dao import skill_dao
 from app.db.session import connection_ctx, get_connection
 from app.records.skill import SkillSource
@@ -65,7 +66,7 @@ async def refresh_skill(
                 skill_id, tenant_id=current_user.tenant_id, role=current_user.role, with_files=True, for_update=True
             )
             actor = await fresh_import_actor(current_user)
-            if actor.role not in ("platform_admin", "org_admin"):
+            if actor.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
                 raise HTTPException(403, "Admin role required")
             if locked is None:
                 raise HTTPException(404, "Skill not found")
