@@ -13,6 +13,7 @@ from app.config import get_settings
 from app.core.acl_locks import lock_agent, lock_tenants, lock_user
 from app.core.domain.agents import AgentAccessDecision, AgentSharingMode, PermissionAccessLevel, PermissionGrantScope
 from app.core.domain.approvals import ApprovalAction, ApprovalStatus
+from app.core.domain.users import UserRole
 from app.core.json_types import int_from_row, json_as_int, object_mapping_from, uuid_from_row
 from app.core.logging import logger
 from app.core.permissions import (
@@ -38,6 +39,7 @@ from app.schemas.agent_directory import AgentDirectoryOut, AgentPageOut
 from app.schemas.agent_runtime_loss import runtime_loss_out
 from app.schemas.collaboration_response_agents import (
     AgentApiKeyResponse,
+    AgentApprovalPageResponse,
     AgentApprovalResolvedResponse,
     AgentApprovalResponse,
     AgentClampedField,
@@ -76,6 +78,7 @@ from app.services.agent_runtime_loss import get_runtime_loss
 from app.services.agent_setup import persist_agent_setup
 from app.services.agent_stops import schedule_agent_teardown, snapshot_agent_teardown
 from app.services.agent_workspace import read_default_soul
+from app.services.approval_pages import agent_approval_item, agent_approval_window
 from app.services.company_transfer_retention import assert_agent_deletion_allowed
 from app.services.enterprise_llm import (
     assert_distinct_model_slots,
@@ -309,7 +312,7 @@ async def create_agent(
     # Preserve FastAPI injection; provisioning schedules work only after commit.
     del background_tasks
     target_tenant_id = current_user.tenant_id
-    if current_user.role in ("platform_admin", "org_admin") and data.tenant_id:
+    if current_user.role in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN) and data.tenant_id:
         target_tenant_id = data.tenant_id
 
     if data.permission_scope_type not in ("company", "user", "custom"):
@@ -369,14 +372,16 @@ async def get_agent_permissions(
     """Get agent permission scope."""
     agent, access_level = await check_agent_access(current_user, agent_id)
     perms = list(await agent_permission_dao.list_for_agent(agent_id))
-    can_manage = access_level == "manage"
+    can_manage = access_level == PermissionAccessLevel.MANAGE
     is_owner = is_agent_creator(current_user, agent)
     access_mode = agent.access_mode
 
     department_ids = {p.scope_id for p in perms if p.scope_type == "department" and p.scope_id}
     departments = await org_department_dao.get_many(list(department_ids)) if department_ids else []
     department_access: list[DepartmentAccess] = [
-        {"id": str(d.id), "name": d.name, "access_level": "use"} for d in departments if d.tenant_id == agent.tenant_id
+        {"id": str(d.id), "name": d.name, "access_level": PermissionAccessLevel.USE}
+        for d in departments
+        if d.tenant_id == agent.tenant_id
     ]
     department_fields: PermissionDepartmentFields = {
         "department_ids": [item["id"] for item in department_access],
@@ -424,7 +429,7 @@ async def get_agent_permissions(
             if not u:
                 continue
             is_creator = agent.creator_id == u.id
-            is_admin = u.role in ("platform_admin", "org_admin")
+            is_admin = u.role in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN)
             is_required = access_mode == "custom" and (is_creator or is_admin)
             item: PermissionUserAccess = {
                 "id": sid,
@@ -481,7 +486,7 @@ async def _update_agent_permissions_locked(
 ) -> CollaborationAcknowledgement:
     """Update agent permission scope (owner or platform_admin only)."""
     agent, access_level = await check_agent_access(current_user, agent_id, fresh=True)
-    if access_level != "manage":
+    if access_level != PermissionAccessLevel.MANAGE:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only manager can change permissions")
 
     scope_type = data.scope_type
@@ -609,7 +614,7 @@ async def get_agent_permission_departments(
     agent_id: uuid.UUID, current_user: UserRecord = Depends(get_current_user)
 ) -> PermissionDepartmentsResponse:
     agent, level = await check_agent_access(current_user, agent_id)
-    if level != "manage":
+    if level != PermissionAccessLevel.MANAGE:
         raise HTTPException(403, "Only manager can list sharing departments")
     departments = await org_department_dao.list_for_tenant(agent.tenant_id) if agent.tenant_id else []
     return {"departments": [{"id": str(d.id), "name": d.name} for d in departments]}
@@ -623,7 +628,7 @@ async def get_agent_permission_candidates(
     from app.services.channel_user_service import ChannelUserResolutionError, linked_platform_user
 
     agent, access_level = await check_agent_access(current_user, agent_id)
-    if access_level != "manage":
+    if access_level != PermissionAccessLevel.MANAGE:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only manager can change permissions")
 
     if agent.tenant_id is None:
@@ -679,7 +684,7 @@ async def update_agent(
     """Update agent settings (creator or admin)."""
     agent, _access = await check_agent_access(current_user, agent_id)
 
-    is_admin = current_user.role in ("platform_admin", "org_admin")
+    is_admin = current_user.role in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN)
 
     if not is_agent_creator(current_user, agent) and not is_admin:
         raise HTTPException(
@@ -780,7 +785,7 @@ async def update_agent(
 @router.delete("/{agent_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
 async def delete_agent(agent_id: uuid.UUID, current_user: UserRecord = Depends(get_current_user)) -> None:
     """Delete a digital employee directly (platform admin only); everyone else files a deletion request."""
-    if current_user.role != "platform_admin":
+    if current_user.role != UserRole.PLATFORM_ADMIN:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
@@ -807,7 +812,7 @@ async def delete_agent(agent_id: uuid.UUID, current_user: UserRecord = Depends(g
 async def start_agent(agent_id: uuid.UUID, current_user: UserRecord = Depends(get_current_user)) -> AgentOut:
     """Accept an agent start; the guest starts in the background and the lifecycle start state reports it."""
     agent, access_level = await check_agent_access(current_user, agent_id)
-    if access_level != "manage":
+    if access_level != PermissionAccessLevel.MANAGE:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only manager can start agent")
     if agent.setup_pending:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Agent setup is incomplete")
@@ -828,7 +833,7 @@ async def start_new_agent_container_route(
 ) -> AgentOut:
     """Accept a new guest container for an agent whose guest or pinned image is gone; it starts in the background."""
     agent, access_level = await check_agent_access(current_user, agent_id)
-    if access_level != "manage":
+    if access_level != PermissionAccessLevel.MANAGE:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only manager can start agent")
     if agent.setup_pending:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Agent setup is incomplete")
@@ -847,7 +852,7 @@ async def start_new_agent_container_route(
 async def stop_agent(agent_id: uuid.UUID, current_user: UserRecord = Depends(get_current_user)) -> AgentOut:
     """Stop an agent's container."""
     _, access_level = await check_agent_access(current_user, agent_id)
-    if access_level != "manage":
+    if access_level != PermissionAccessLevel.MANAGE:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only manager can stop agent")
 
     outcome = await stop_agent_guest(agent_id, _persist_agent_runtime)
@@ -860,36 +865,47 @@ async def stop_agent(agent_id: uuid.UUID, current_user: UserRecord = Depends(get
             assert_never(outcome)
 
 
-@router.get("/{agent_id}/approvals", response_model=None)
+async def _check_approval_viewer(agent_id: uuid.UUID, current_user: UserRecord = Depends(get_current_user)) -> None:
+    agent, _access = await check_agent_access(current_user, agent_id)
+    if not is_agent_creator(current_user, agent) and current_user.role not in (
+        UserRole.PLATFORM_ADMIN,
+        UserRole.ORG_ADMIN,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Only agent creator or admin can view approvals"
+        )
+
+
+@router.get("/{agent_id}/approvals", response_model=list[AgentApprovalResponse])
 async def list_agent_approvals(
     agent_id: uuid.UUID,
     status_filter: ApprovalStatus | None = None,
     current_user: UserRecord = Depends(get_current_user),
 ) -> list[AgentApprovalResponse]:
     """List approval requests for a specific agent. Only creator or admin can view."""
-    agent, _access = await check_agent_access(current_user, agent_id)
-    if not is_agent_creator(current_user, agent) and current_user.role not in ("platform_admin", "org_admin"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="Only agent creator or admin can view approvals"
-        )
+    await _check_approval_viewer(agent_id, current_user)
 
     approvals = await approval_request_dao.list_for_agent(agent_id, status=status_filter)
-    return [
-        {
-            "id": str(a.id),
-            "agent_id": str(a.agent_id),
-            "action_type": a.action_type,
-            "details": a.details,
-            "status": a.status,
-            "created_at": a.created_at.isoformat() if a.created_at else None,
-            "resolved_at": a.resolved_at.isoformat() if a.resolved_at else None,
-            "resolved_by": str(a.resolved_by) if a.resolved_by else None,
-        }
-        for a in approvals
-    ]
+    return [agent_approval_item(approval) for approval in approvals]
 
 
-@router.post("/{agent_id}/approvals/{approval_id}/resolve", response_model=None)
+@router.get(
+    "/{agent_id}/approvals/page",
+    response_model=AgentApprovalPageResponse,
+    dependencies=[Depends(_check_approval_viewer)],
+)
+async def list_agent_approvals_page(
+    agent_id: uuid.UUID,
+    status_filter: ApprovalStatus | None = None,
+    limit: int = Query(25, ge=1, le=100),
+    cursor: str | None = Query(None, max_length=2048),
+) -> AgentApprovalPageResponse:
+    """One bounded window of an agent's approvals, newest first; ``cursor`` is the previous ``next_cursor``."""
+    window = await agent_approval_window(agent_id, status=status_filter, cursor=cursor, limit=limit)
+    return {"items": [agent_approval_item(approval) for approval in window.items], "next_cursor": window.next_cursor}
+
+
+@router.post("/{agent_id}/approvals/{approval_id}/resolve", response_model=AgentApprovalResolvedResponse)
 async def resolve_agent_approval(
     agent_id: uuid.UUID,
     approval_id: uuid.UUID,
@@ -899,10 +915,12 @@ async def resolve_agent_approval(
     """Approve or reject a pending approval for a specific agent."""
     _ = await check_agent_access(current_user, agent_id)
 
-    from app.services.autonomy_service import autonomy_service
+    from app.services.autonomy_service import ApprovalOfAnotherAgentError, autonomy_service
 
     try:
-        approval = await autonomy_service.resolve_approval(approval_id, current_user, data.action)
+        approval = await autonomy_service.resolve_approval(approval_id, current_user, data.action, agent_id=agent_id)
+    except ApprovalOfAnotherAgentError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -910,6 +928,7 @@ async def resolve_agent_approval(
         "id": str(approval.id),
         "status": approval.status,
         "resolved_at": approval.resolved_at.isoformat() if approval.resolved_at else None,
+        "execution_outcome": approval.execution_outcome,
     }
 
 
@@ -919,7 +938,10 @@ async def generate_or_reset_api_key(
 ) -> AgentApiKeyResponse:
     """Generate or regenerate API key for an OpenClaw agent."""
     agent, _access = await check_agent_access(current_user, agent_id)
-    if not is_agent_creator(current_user, agent) and current_user.role not in ("platform_admin", "org_admin"):
+    if not is_agent_creator(current_user, agent) and current_user.role not in (
+        UserRole.PLATFORM_ADMIN,
+        UserRole.ORG_ADMIN,
+    ):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only creator or admin can manage API keys")
     if agent.setup_pending:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Agent setup is incomplete")

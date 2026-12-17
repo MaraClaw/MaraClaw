@@ -270,7 +270,7 @@ class RegistrationService:
 
         existing_users = await user_dao.get_by_identity_id(identity.id, include_identity=True)
         for candidate in existing_users:
-            if getattr(candidate, "role", None) == "platform_admin":
+            if getattr(candidate, "role", None) == UserRole.PLATFORM_ADMIN:
                 continue
             return candidate, False
 

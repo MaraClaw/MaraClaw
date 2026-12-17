@@ -215,6 +215,8 @@ async def test_real_schema_rejects_invalid_plan_cursor_states(delivery_db, chang
             cursor = 3
         case "invalid_version":
             plan["version"] = 3
+        case _:
+            raise AssertionError(change)
 
     with pytest.raises(CheckViolationError):
         async with transaction(db.first):

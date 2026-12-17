@@ -8,6 +8,8 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
+from app.core.domain.agents import PermissionAccessLevel
+from app.core.domain.users import UserRole
 from app.core.permissions import check_agent_access
 from app.core.security import get_current_user
 from app.dao.published_page_dao import published_page_dao
@@ -85,8 +87,11 @@ def _page_payload(page: PublishedPageRecord) -> PublishedPageResponse:
     }
 
 
-def _require_manage(current_user: UserRecord, access_level: str) -> None:
-    if access_level == "manage" or current_user.role in ("platform_admin", "org_admin"):
+def _require_manage(current_user: UserRecord, access_level: PermissionAccessLevel) -> None:
+    if access_level == PermissionAccessLevel.MANAGE or current_user.role in (
+        UserRole.PLATFORM_ADMIN,
+        UserRole.ORG_ADMIN,
+    ):
         return
     raise HTTPException(status_code=403, detail="Manage access required")
 

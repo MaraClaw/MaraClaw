@@ -19,6 +19,7 @@ from app.db.connection import DbConnection, Params, Row
 from app.records.trigger import AgentTriggerRecord, TriggerExecutionRecord
 from app.services import trigger_daemon
 from app.services.trigger_runtime import dispatch, executions
+from message_trigger_fixtures import seed_fires
 from test_openclaw_update_postgres import agent, db, member, tenant
 
 __all__ = ["db"]
@@ -329,10 +330,11 @@ async def test_bulk_disables_settle_pending_executions_of_the_disabled_triggers(
 async def test_the_on_message_limiter_and_expiry_settle_pending_executions(
     db: DbConnection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Given an on_message trigger at its hourly limit and an expired interval trigger, each with pending work
+    # Given an on_message trigger whose agent queued its hour of executions elsewhere, and an expired interval
+    # trigger, each with pending work
     a, b = await agents(db, 2)
     limited = await agent_trigger_dao.create(
-        obj_in={"agent_id": a, "name": "limited", "type": "on_message", "config": {}}
+        obj_in={"agent_id": a, "name": "limited", "type": "on_message", "config": {"_matched_message_id": "m-31"}}
     )
     expired = await agent_trigger_dao.create(
         obj_in={
@@ -346,7 +348,7 @@ async def test_the_on_message_limiter_and_expiry_settle_pending_executions(
     limited_rows = await seed_queue(db, limited.id, a)
     expired_rows = await seed_queue(db, expired.id, b)
     now = datetime.now(UTC)
-    monkeypatch.setattr(trigger_daemon, "_on_msg_fire_log", {a: [now] * trigger_daemon._ON_MSG_RATE_LIMIT})
+    await seed_fires(db, limited.id, a, dispatch.ON_MESSAGE_FIRE_LIMIT.max_fires)
 
     async def due(_trigger: AgentTriggerRecord, _now: datetime, _zone: str | None = None) -> bool:
         return True
@@ -358,6 +360,8 @@ async def test_the_on_message_limiter_and_expiry_settle_pending_executions(
     # Then each auto-disabled trigger's pending executions are settled and its live lease is left alone
     for pending, later, running in (limited_rows, expired_rows):
         await assert_settled(db, (pending, later), {running: ("processing", "live-worker")})
+    # And the refused 31st execution of the hour left no row
+    assert await db.fetchval("SELECT count(*) FROM trigger_executions WHERE source = 'on_message'") == 30
     assert (await agent_trigger_dao.get(limited.id)) is not None
     assert not (await agent_trigger_dao.get(limited.id) or limited).is_enabled
     assert not (await agent_trigger_dao.get(expired.id) or expired).is_enabled

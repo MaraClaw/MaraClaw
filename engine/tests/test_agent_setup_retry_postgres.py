@@ -172,6 +172,8 @@ async def test_retry_rejects_ineligible_work_without_mutation(setup_db, setup_ht
     db, actor = setup_db
     agent_id = await create_pending(actor) if ineligible == "pending" else await failed_setup(actor)
     match ineligible:
+        case "pending":
+            pass
         case "completed_agent":
             await db.execute("UPDATE agents SET setup_pending = false WHERE id = %(id)s", {"id": agent_id})
         case "missing_credentials":
@@ -179,6 +181,8 @@ async def test_retry_rejects_ineligible_work_without_mutation(setup_db, setup_ht
                 'UPDATE agent_setups SET inputs = \'{"gateway_key_encrypted":""}\' WHERE agent_id = %(id)s',
                 {"id": agent_id},
             )
+        case _:
+            raise AssertionError(ineligible)
     # When a manager explicitly retries it.
     response = await setup_http.post(f"/api/agents/{agent_id}/setup/retry")
     # Then no new pending attempt is accepted.

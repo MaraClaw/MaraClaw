@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 from fastapi import HTTPException
 
+from app.core.domain.agents import PermissionAccessLevel
+from app.core.domain.users import UserRole
 from app.core.json_types import JsonObject, json_object_from
 from app.core.permissions import check_agent_access
 from app.dao.tool_config_dao import lock_agent_config, lock_tool_config, patch_config_layer
@@ -26,7 +28,7 @@ NETWORK_PROXY_FIELDS = frozenset({"allow_network", "http_proxy", "https_proxy", 
 
 def authorize_config_operations(user: UserRecord, operations: ConfigOperations) -> None:
     if (operations.set.keys() | set(operations.unset)) & NETWORK_PROXY_FIELDS and (
-        not user.is_platform_admin and user.role != "org_admin"
+        not user.is_platform_admin and user.role != UserRole.ORG_ADMIN
     ):
         raise HTTPException(403, "Only platform admin or organization admin can modify network or proxy settings")
 
@@ -41,7 +43,7 @@ async def scoped_tool(reference: SavedToolReference, actor: UserRecord) -> ToolR
             raise HTTPException(403, "Cannot configure shared or another tenant's tools")
     else:
         agent, access = await check_agent_access(actor, reference.agent_id, fresh=True)
-        if access != "manage":
+        if access != PermissionAccessLevel.MANAGE:
             raise HTTPException(403, "Manage access required")
         assignment = await agent_tool_dao.get_assignment(agent.id, tool.id)
         visible = (

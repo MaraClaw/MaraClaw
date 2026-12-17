@@ -108,6 +108,10 @@ async def test_merge_serializes_with_department_and_permission_writers(merge_sto
                     expected = 422
                 case "destination_delete":
                     expected = 204
+                case "destination_rename":
+                    pass
+                case _:
+                    raise AssertionError(mutation)
         elif mutation in {"delete", "destination_delete", "reverse_merge"}:
             expected = 404
         elif mutation in {"rename", "destination_rename", "assign", "create", "membership_swap", "grant_swap"}:

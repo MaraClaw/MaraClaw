@@ -53,6 +53,8 @@ async def test_exclusion_rechecked_after_waiting_for_lock(mcp: MCPHarness, clien
                     mcp.update_active = True
                 case "transfer":
                     mcp.transfer_pending = True
+                case _:
+                    raise AssertionError(gate)
     assert [response.status_code for response in responses] == [409 if gate == "update" else 423]
     assert mcp.path.read_bytes() == before
 
@@ -77,6 +79,8 @@ async def test_inventory_keeps_update_and_transfer_gates(mcp: MCPHarness, client
             mcp.update_active = True
         case "transfer":
             mcp.transfer_pending = True
+        case _:
+            raise AssertionError(gate)
     assert (await client.get(mcp.url)).status_code == (409 if gate == "update" else 423)
 
 

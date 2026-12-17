@@ -19,9 +19,11 @@ from app import main
 from app.api import advanced, agents, okr, relationships
 from app.core import permissions
 from app.core.domain.agents import AgentAccessReason, AgentSharingMode, PermissionAccessLevel, PermissionGrantScope
+from app.core.domain.approvals import ApprovalExecutionOutcome, ApprovalStatus
 from app.core.domain.users import UserRole
 from app.core.json_types import JsonObject
 from app.core.notification_kinds import NotificationKind
+from app.dao.approval_page import ApprovalPage, ApprovalPosition
 from app.db.session import bind_crud_connection
 from app.records.agent import AgentPermissionRecord, AgentRecord
 from app.records.agent_agent_relationship import AgentAgentRelationshipRecord
@@ -533,6 +535,62 @@ async def test_approval_and_gateway_wrappers_keep_nulls_and_open_details(
     ):
         hints = dict[str, TypeForm[object]](get_type_hints(handler))
         TypeAdapter[object](hints["return"]).validate_json(response.content)
+
+
+async def test_approval_wrappers_carry_the_execution_outcome_and_a_bounded_page(
+    client: AsyncClient, agent: AgentRecord, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    when = datetime(2026, 12, 1, tzinfo=UTC)
+    confirmed = ApprovalRequestRecord(
+        uuid4(),
+        agent.id,
+        "custom",
+        status=ApprovalStatus.APPROVED,
+        created_at=when,
+        execution_outcome=ApprovalExecutionOutcome.FAILED,
+    )
+    historical = ApprovalRequestRecord(uuid4(), agent.id, "custom", status=ApprovalStatus.APPROVED, created_at=when)
+    rejected = ApprovalRequestRecord(uuid4(), agent.id, "custom", status=ApprovalStatus.REJECTED, created_at=when)
+    pending = ApprovalRequestRecord(
+        uuid4(),
+        agent.id,
+        "custom",
+        details={"tool": "write_file", "args": "private-sentinel", "future": [None, {"level": 3}]},
+        created_at=when,
+    )
+    records = [confirmed, historical, rejected, pending]
+    position = ApprovalPosition(created_at=when, id=rejected.id)
+    monkeypatch.setattr(agents.approval_request_dao, "list_for_agent", AsyncMock(return_value=records))
+    monkeypatch.setattr(
+        agents.approval_request_dao, "page_for_agent", AsyncMock(return_value=ApprovalPage(records[:3], position))
+    )
+    monkeypatch.setattr(autonomy_service, "resolve_approval", AsyncMock(return_value=confirmed))
+
+    listed = await client.get(f"/api/agents/{agent.id}/approvals")
+    page = await client.get(f"/api/agents/{agent.id}/approvals/page", params={"limit": 3})
+    resolved = await client.post(f"/api/agents/{agent.id}/approvals/{confirmed.id}/resolve", json={"action": "approve"})
+
+    assert listed.status_code == page.status_code == resolved.status_code == 200
+    # Each view reports the stored outcome; an approval without evidence is unknown, never a success.
+    assert [item["execution_outcome"] for item in listed.json()] == ["failed", "unknown", None, None]
+    assert resolved.json()["execution_outcome"] == "failed"
+    # A private argument summary never leaves, while the open fields beside it do.
+    assert "private-sentinel" not in listed.text + page.text
+    assert listed.json()[3]["details"] == {"tool": "write_file", "future": [None, {"level": 3}]}
+    # The bounded page keeps the legacy item shape and adds only a cursor.
+    assert page.json()["items"] == listed.json()[:3]
+    assert set(page.json()) == {"items", "next_cursor"}
+    assert page.json()["next_cursor"]
+    for handler, response in (
+        (agents.list_agent_approvals, listed),
+        (agents.list_agent_approvals_page, page),
+        (agents.resolve_agent_approval, resolved),
+    ):
+        hints = dict[str, TypeForm[object]](get_type_hints(handler))
+        TypeAdapter[object](hints["return"]).validate_json(response.content)
+    page_hints = dict[str, TypeForm[object]](get_type_hints(agents.list_agent_approvals_page))
+    with pytest.raises(ValidationError):
+        _ = TypeAdapter[object](page_hints["return"]).validate_python({"items": [], "next_cursor": ""})
 
 
 async def test_collaboration_and_handover_reuse_service_shapes(

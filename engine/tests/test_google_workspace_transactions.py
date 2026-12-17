@@ -187,6 +187,8 @@ async def test_sso_reloads_scan_and_provider(google_flow: GoogleFlow, change: st
                 google_flow.scan.expires_at = datetime.now(UTC) - timedelta(seconds=1)
             case "provider":
                 google_flow.provider.is_active = False
+            case _:
+                raise AssertionError(change)
         google_flow.resume.set()
         response = await asyncio.wait_for(task, timeout=2)
     finally:

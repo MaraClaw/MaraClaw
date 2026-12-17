@@ -6,7 +6,9 @@ from collections.abc import Mapping, Sequence
 from typing import ClassVar, final
 from uuid import UUID
 
+from app.core.json_types import str_from_row, uuid_from_row
 from app.dao.base import BaseDAO
+from app.dao.projection_contracts import RosterNameProjection
 from app.records.agent import AgentRecord
 from app.records.agent_agent_relationship import AgentAgentRelationshipRecord
 
@@ -21,6 +23,10 @@ _COLUMNS = (
     "created_at",
     "updated_at",
 )
+
+# The agents a collection can still reach: not system agents, not stopped or failed ones.
+_TRACKED_TARGET_SQL = "r.agent_id = %(agent_id)s AND a.is_system IS FALSE AND NOT (a.status = ANY(%(excluded)s))"
+_UNREACHABLE_STATUSES = ["stopped", "error"]
 
 
 @final
@@ -84,6 +90,45 @@ class AgentAgentRelationshipDAO(BaseDAO[AgentAgentRelationshipRecord]):
                 params,
             )
             return [AgentRecord.from_row(row) for row in rows]
+
+    async def list_tracked_target_page(
+        self, agent_id: UUID, after: UUID | None, limit: int
+    ) -> list[RosterNameProjection]:
+        """The next ``limit`` reachable agents the agent tracks after agent ``after``, each once, in agent id order."""
+        boundary = " AND r.target_agent_id > %(after)s" if after is not None else ""
+        async with self.session() as db:
+            rows = await db.fetchall(
+                "SELECT DISTINCT ON (r.target_agent_id) a.id, a.name FROM agent_agent_relationships r "
+                "JOIN agents a ON a.id = r.target_agent_id "
+                f"WHERE {_TRACKED_TARGET_SQL}{boundary} ORDER BY r.target_agent_id LIMIT %(limit)s",
+                {"agent_id": agent_id, "excluded": _UNREACHABLE_STATUSES, "after": after, "limit": limit},
+            )
+            return [{"id": uuid_from_row(row["id"]), "name": str_from_row(row["name"])} for row in rows]
+
+    async def get_tracked_target(self, agent_id: UUID, target_agent_id: UUID) -> AgentAgentRelationshipRecord | None:
+        """The relationship with one reachable agent the agent tracks, with that agent attached."""
+        from app.dao.agent_dao import agent_dao
+
+        agent_cols = ", ".join(f"a.{col} AS a_{col}" for col in agent_dao.columns)
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"SELECT {self._select_list('r')}, {agent_cols} FROM agent_agent_relationships r "
+                "JOIN agents a ON a.id = r.target_agent_id "
+                f"WHERE {_TRACKED_TARGET_SQL} AND r.target_agent_id = %(target)s ORDER BY r.id LIMIT 1",
+                {"agent_id": agent_id, "excluded": _UNREACHABLE_STATUSES, "target": target_agent_id},
+            )
+            return _relationship_with_target(row, agent_dao.columns) if row is not None else None
+
+    async def get_for_agent_and_target(
+        self, agent_id: UUID, target_agent_id: UUID
+    ) -> AgentAgentRelationshipRecord | None:
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"SELECT {self._select_list()} FROM agent_agent_relationships "
+                "WHERE agent_id = %(agent_id)s AND target_agent_id = %(target)s ORDER BY id LIMIT 1",
+                {"agent_id": agent_id, "target": target_agent_id},
+            )
+            return AgentAgentRelationshipRecord.from_row(row) if row is not None else None
 
     async def list_for_agent(self, agent_id: UUID) -> Sequence[AgentAgentRelationshipRecord]:
         async with self.session() as db:

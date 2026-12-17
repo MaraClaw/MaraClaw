@@ -138,13 +138,14 @@ async def domain_admission_fixture(monkeypatch: pytest.MonkeyPatch) -> AsyncIter
         assert params is not None
         if "FROM tenants" in sql:
             return {"id": params["id"]}
-        if "role='org_admin'" in sql:
+        if "role=%(role)s AND is_genesis AND is_active" in sql:
+            assert params["role"] == UserRole.ORG_ADMIN
             reviewer = next(
                 (
                     user
                     for user in fixture.users.values()
                     if user.tenant_id == params["id"]
-                    and user.role == "org_admin"
+                    and user.role == params["role"]
                     and user.is_genesis
                     and user.is_active
                 ),

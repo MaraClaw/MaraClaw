@@ -83,6 +83,8 @@ def test_apply_rejects_reviewed_identity_or_selection_change_before_effects(merg
             directory[1].tenant_id = tenant
             rows[source.id] = replace(source, tenant_id=tenant)
             rows[destination.id] = replace(destination, tenant_id=tenant)
+        case _:
+            raise AssertionError(change)
     events.clear()
     response = client.post(
         f"/api/departments/{source_id}/merge",

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import UUID
 
@@ -13,10 +13,14 @@ from app.core.json_types import datetime_from_row, int_from_row, str_from_row, s
 
 @dataclass(frozen=True, slots=True)
 class PlannedTarget:
-    """A recipient chosen when an execution first ran, named by kind and id."""
+    """A recipient chosen when an execution first ran, named by kind and id.
+
+    ``sort_key`` is the folded name that places the recipient in the plan; it is not part of who the recipient is.
+    """
 
     kind: CollectionTargetKind
     target_id: UUID
+    sort_key: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True, slots=True)

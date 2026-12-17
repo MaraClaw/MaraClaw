@@ -192,6 +192,8 @@ async def test_live_connection_revocation_blocks_text_media_welcome_and_error_re
                 config.id = uuid4()
             case "during_processing":
                 monkeypatch.setattr(wecom_stream, "_process_wecom_stream_message", revoke_while_processing)
+            case _:
+                raise AssertionError(mutation)
         for name in ("message.text", "message.image", "message.file", "event.enter_chat"):
             frame = client._message_handler.parse_frame(
                 {

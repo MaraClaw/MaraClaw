@@ -68,6 +68,8 @@ async def test_legacy_file_does_not_create_focus_rows(
             await focus_service.upsert_focus_item(agent_id, key="current", description="DB focus")
         case "complete":
             assert await focus_service.complete_focus_item(agent_id, key="historical") is None
+        case _:
+            raise AssertionError(operation)
 
     # Then: only an explicitly requested canonical item can be created.
     assert [row.key for row in dao.rows] == (["current"] if operation == "upsert" else [])

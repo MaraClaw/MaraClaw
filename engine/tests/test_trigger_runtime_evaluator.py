@@ -15,7 +15,7 @@ from app.core.trigger_schedule import POLL_CHECKPOINT_KEY, next_due_at, poll_che
 from app.dao.trigger_dao import agent_trigger_dao
 from app.db import session as session_module
 from app.db.connection import DbConnection
-from app.records.trigger import AgentTriggerRecord
+from app.records.trigger import AgentTriggerRecord, EnqueueConditions, FireLimit, MessageScan
 from app.services.trigger_runtime import dispatch, evaluator
 from app.services.trigger_runtime.dispatch import enqueue_due_trigger, runtime_execution_payload
 from app.services.trigger_runtime.evaluator import PollObservation, evaluate_trigger
@@ -24,6 +24,7 @@ from app.services.trigger_runtime.keys import (
     build_okr_execution_key,
     build_scheduled_execution_key,
 )
+from app.services.trigger_runtime.message_watch import MessageCheckFailed, MessageMatch, MessageMiss
 from app.services.trigger_runtime.okr import OKR_PERIOD_KEY, due_period, report_period
 
 NOW = datetime(2026, 11, 5, 12, tzinfo=UTC)
@@ -547,3 +548,98 @@ def test_a_trigger_that_can_never_be_due_has_no_schedule(trigger: AgentTriggerRe
 def test_expiry_makes_a_trigger_due_so_the_daemon_disables_it() -> None:
     trigger = _scheduled("interval", {"minutes": 600}, last_fired_at=NOW, expires_at=NOW + timedelta(minutes=5))
     assert next_due_at(trigger, "UTC") == NOW + timedelta(minutes=5)
+
+
+SCAN = MessageScan("100:110:104", version=4, watched=(uuid.uuid4(), uuid.uuid4()))
+
+
+def _watching() -> AgentTriggerRecord:
+    return AgentTriggerRecord(
+        id=uuid.uuid4(),
+        agent_id=uuid.uuid4(),
+        name="watch",
+        type="on_message",
+        config={"from_agent_name": "Ray"},
+        created_at=NOW - timedelta(days=1),
+        scan_version=4,
+    )
+
+
+async def test_a_completed_miss_is_recorded_against_the_version_it_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given an on_message trigger whose scan completed and found nothing
+    record = AsyncMock(return_value=True)
+    monkeypatch.setattr(evaluator, "record_miss", record)
+    monkeypatch.setattr(evaluator, "scan_messages", AsyncMock(return_value=MessageMiss(SCAN)))
+    trigger = _watching()
+    # When it is evaluated
+    due = await evaluate_trigger(trigger, NOW)
+    # Then it is not due and the miss was recorded once, with the scan that carries the version it started from
+    assert due is False
+    record.assert_awaited_once_with(trigger.id, SCAN)
+
+
+async def test_a_failed_check_is_neither_due_nor_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a scan that did not complete
+    record = AsyncMock(return_value=True)
+    monkeypatch.setattr(evaluator, "record_miss", record)
+    monkeypatch.setattr(evaluator, "scan_messages", AsyncMock(return_value=MessageCheckFailed()))
+    # When the trigger is evaluated
+    due = await evaluate_trigger(_watching(), NOW)
+    # Then nothing is remembered, so the next tick looks again
+    assert due is False
+    record.assert_not_awaited()
+
+
+async def test_a_match_is_due_and_hands_its_scan_to_the_enqueue(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a scan that found a message
+    record = AsyncMock(return_value=True)
+    monkeypatch.setattr(evaluator, "record_miss", record)
+    match = MessageMatch(message_id="m-7", content="deploy done", matched_from="Ray", scan=SCAN)
+    monkeypatch.setattr(evaluator, "scan_messages", AsyncMock(return_value=match))
+    trigger = _watching()
+    # When the trigger is evaluated
+    due = await evaluate_trigger(trigger, NOW)
+    # Then it is due, the message rides on the config for the execution, and the scan waits in memory for the enqueue
+    assert due is True
+    record.assert_not_awaited()
+    assert runtime_execution_payload(trigger) == {
+        "_matched_message": "deploy done",
+        "_matched_message_id": "m-7",
+        "_matched_from": "Ray",
+    }
+    assert trigger.message_scan == SCAN
+
+
+@pytest.mark.parametrize("created", [True, False])
+async def test_an_on_message_enqueue_carries_the_hourly_limit_and_the_scan_and_reports_creation(
+    monkeypatch: pytest.MonkeyPatch, created: bool
+) -> None:
+    # Given a matched trigger carrying its scan
+    trigger = _message_trigger("m-1")
+    trigger.message_scan = SCAN
+    enqueue = AsyncMock(return_value=(None, created))
+    monkeypatch.setattr(dispatch, "enqueue_trigger_execution", enqueue)
+    # When it is enqueued
+    result = await enqueue_due_trigger(trigger, NOW)
+    # Then the enqueue enforces 30 executions an hour and records the scan with the row, and the caller learns
+    # whether this call created the execution
+    assert result is created
+    assert enqueue.await_args is not None
+    assert enqueue.await_args.kwargs["conditions"] == EnqueueConditions(
+        fire_limit=FireLimit(max_fires=30, window_seconds=3600), scan=SCAN
+    )
+
+
+async def test_other_triggers_enqueue_without_conditions_and_report_creation(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given an ordinary cron trigger whose execution already exists
+    trigger = AgentTriggerRecord(
+        uuid.uuid4(), uuid.uuid4(), name="digest", type="cron", config={"expr": "0 9 * * *"}, created_at=NOW
+    )
+    enqueue = AsyncMock(return_value=(None, False))
+    monkeypatch.setattr(dispatch, "enqueue_trigger_execution", enqueue)
+    # When it is enqueued
+    result = await enqueue_due_trigger(trigger, NOW)
+    # Then it carries neither limit nor scan, and the existing row is reported as not created
+    assert result is False
+    assert enqueue.await_args is not None
+    assert enqueue.await_args.kwargs["conditions"] is None

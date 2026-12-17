@@ -122,6 +122,8 @@ async def test_delete_uses_persisted_authority_not_http_principal(
             await store.db.execute(
                 "UPDATE identities SET must_change_password = true WHERE id = %(id)s", {"id": store.identity}
             )
+        case _:
+            raise AssertionError(change)
     # When deletion attempts to use the stale role or identity state.
     response = await request(store, "delete")
     # Then no cleanup or invalidation occurs.

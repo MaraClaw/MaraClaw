@@ -949,6 +949,36 @@
         "title": "AgentActivityTimelinePage",
         "type": "object"
       },
+      "AgentApprovalPageResponse": {
+        "description": "One window of an agent's approval history; ``next_cursor`` is null on the last page and never empty.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AgentApprovalResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "AgentApprovalPageResponse",
+        "type": "object"
+      },
       "AgentApprovalResolveRequest": {
         "properties": {
           "action": {
@@ -957,6 +987,124 @@
           }
         },
         "title": "AgentApprovalResolveRequest",
+        "type": "object"
+      },
+      "AgentApprovalResolvedResponse": {
+        "properties": {
+          "execution_outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalExecutionOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "resolved_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved At"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ApprovalStatus"
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "resolved_at",
+          "execution_outcome"
+        ],
+        "title": "AgentApprovalResolvedResponse",
+        "type": "object"
+      },
+      "AgentApprovalResponse": {
+        "properties": {
+          "action_type": {
+            "title": "Action Type",
+            "type": "string"
+          },
+          "agent_id": {
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "details": {
+            "$ref": "#/components/schemas/JsonObject-Output"
+          },
+          "execution_outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalExecutionOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "resolved_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved At"
+          },
+          "resolved_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved By"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ApprovalStatus"
+          }
+        },
+        "required": [
+          "id",
+          "agent_id",
+          "action_type",
+          "details",
+          "status",
+          "created_at",
+          "resolved_at",
+          "resolved_by",
+          "execution_outcome"
+        ],
+        "title": "AgentApprovalResponse",
         "type": "object"
       },
       "AgentConversationResponse": {
@@ -3196,6 +3344,23 @@
         "title": "ApprovalDecisionRequest",
         "type": "object"
       },
+      "ApprovalExecutionOutcome": {
+        "description": "What the engine can prove about an approved tool call, kept apart from the decision.\n\n``UNKNOWN`` is the honest answer from the moment of approval until a result is confirmed, and for approvals\ndecided before this was recorded; ``NOT_DISPATCHED`` only when the call never reached the executor.",
+        "enum": [
+          "not_dispatched",
+          "unknown",
+          "succeeded",
+          "failed"
+        ],
+        "title": "ApprovalExecutionOutcome",
+        "type": "string",
+        "x-enum-varnames": [
+          "NOT_DISPATCHED",
+          "UNKNOWN",
+          "SUCCEEDED",
+          "FAILED"
+        ]
+      },
       "ApprovalRequestOut": {
         "properties": {
           "action_type": {
@@ -3219,12 +3384,29 @@
             "title": "Agent Name"
           },
           "created_at": {
-            "format": "date-time",
-            "title": "Created At",
-            "type": "string"
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
           },
           "details": {
             "$ref": "#/components/schemas/JsonObject-Output"
+          },
+          "execution_outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalExecutionOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "id": {
             "format": "uuid",
@@ -3265,9 +3447,40 @@
           "action_type",
           "details",
           "status",
-          "created_at"
+          "created_at",
+          "execution_outcome"
         ],
         "title": "ApprovalRequestOut",
+        "type": "object"
+      },
+      "ApprovalRequestPageOut": {
+        "description": "One window of company approvals; ``next_cursor`` is null on the last page and never empty.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ApprovalRequestOut"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "ApprovalRequestPageOut",
         "type": "object"
       },
       "ApprovalStatus": {
@@ -7246,6 +7459,63 @@
         ],
         "type": "string"
       },
+      "DailyCollectionResponse": {
+        "description": "``member_count`` is every target of the collection. A request with an Idempotency-Key also reports the frozen day\nand puts each target in exactly one count: ``sent_count`` were acknowledged, ``uncertain_count`` have an unknown\noutcome and are never sent again, ``pending_count`` are not sent yet or await a retry, ``failed_count`` were\nrefused on every attempt and ``skipped_count`` can no longer be reached.",
+        "properties": {
+          "failed_count": {
+            "title": "Failed Count",
+            "type": "integer"
+          },
+          "member_count": {
+            "title": "Member Count",
+            "type": "integer"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "okr_agent_id": {
+            "title": "Okr Agent Id",
+            "type": "string"
+          },
+          "pending_count": {
+            "title": "Pending Count",
+            "type": "integer"
+          },
+          "report_date": {
+            "title": "Report Date",
+            "type": "string"
+          },
+          "sent_count": {
+            "title": "Sent Count",
+            "type": "integer"
+          },
+          "skipped_count": {
+            "title": "Skipped Count",
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "no_action",
+              "accepted"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "uncertain_count": {
+            "title": "Uncertain Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "status",
+          "message",
+          "okr_agent_id",
+          "member_count"
+        ],
+        "title": "DailyCollectionResponse",
+        "type": "object"
+      },
       "DelegateRequest": {
         "properties": {
           "task_description": {
@@ -10083,8 +10353,7 @@
             "title": "Access Token"
           },
           "role": {
-            "title": "Role",
-            "type": "string"
+            "$ref": "#/components/schemas/UserRole"
           },
           "tenant": {
             "$ref": "#/components/schemas/TenantOut"
@@ -10138,8 +10407,7 @@
             "title": "Access Token"
           },
           "role": {
-            "title": "Role",
-            "type": "string"
+            "$ref": "#/components/schemas/UserRole"
           },
           "tenant": {
             "$ref": "#/components/schemas/TenantOut"
@@ -15203,8 +15471,7 @@
             "type": "boolean"
           },
           "role": {
-            "title": "Role",
-            "type": "string"
+            "$ref": "#/components/schemas/UserRole"
           }
         },
         "required": [
@@ -21822,7 +22089,7 @@
   },
   "info": {
     "title": "MaraClaw",
-    "version": "1.1.80"
+    "version": "1.1.85"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -26116,7 +26383,13 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AgentApprovalResponse"
+                  },
+                  "title": "Response List Agent Approvals Api Agents  Agent Id  Approvals Get",
+                  "type": "array"
+                }
               }
             },
             "description": "Successful Response"
@@ -26138,6 +26411,100 @@
           }
         ],
         "summary": "List Agent Approvals",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/agents/{agent_id}/approvals/page": {
+      "get": {
+        "description": "One bounded window of an agent's approvals, newest first; ``cursor`` is the previous ``next_cursor``.",
+        "operationId": "get_2f6170692f6167656e74732f7b6167656e745f69647d2f617070726f76616c732f70616765",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status_filter",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ApprovalStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status Filter"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 25,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 2048,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentApprovalPageResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Agent Approvals Page",
         "tags": [
           "agents"
         ]
@@ -26183,7 +26550,9 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/AgentApprovalResolvedResponse"
+                }
               }
             },
             "description": "Successful Response"
@@ -39340,6 +39709,107 @@
         ]
       }
     },
+    "/api/enterprise/approvals/page": {
+      "get": {
+        "description": "One bounded window of the approvals the caller may review, newest first; ``cursor`` is the previous one's.",
+        "operationId": "get_2f6170692f656e74657270726973652f617070726f76616c732f70616765",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "tenant_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tenant Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status_filter",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ApprovalStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status Filter"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 25,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 2048,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalRequestPageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Approvals Page",
+        "tags": [
+          "enterprise"
+        ]
+      }
+    },
     "/api/enterprise/approvals/{approval_id}/resolve": {
       "post": {
         "description": "Approve or reject a pending approval request.",
@@ -44487,16 +44957,48 @@
     },
     "/api/okr/trigger-daily-collection": {
       "post": {
-        "description": "Admin-triggered daily collection for tracked OKR relationships only.",
+        "description": "Admin-triggered daily collection for tracked OKR relationships only.\n\nWithout an ``Idempotency-Key`` every request is a new collection. With one, the company's collection that key names\nis frozen on its first request (the local day and each target once) and any repeat, by this admin or another, resumes\nthat collection instead of starting one: it sends only what never started or was definitely refused, never repeats\na send whose outcome is unknown, and answers the original counts. Admin rights are checked on every call.",
         "operationId": "post_2f6170692f6f6b722f747269676765722d6461696c792d636f6c6c656374696f6e",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "idempotency-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/DailyCollectionResponse"
+                }
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "security": [
@@ -51017,7 +51519,10 @@
       "AgentAccessReason",
       "AgentActivityResponse",
       "AgentActivityTimelinePage",
+      "AgentApprovalPageResponse",
       "AgentApprovalResolveRequest",
+      "AgentApprovalResolvedResponse",
+      "AgentApprovalResponse",
       "AgentConversationResponse",
       "AgentCreate",
       "AgentDailyMessagesOut",
@@ -51043,6 +51548,9 @@
       "ApplicantPage",
       "ApprovalAction",
       "ApprovalDecisionRequest",
+      "ApprovalExecutionOutcome",
+      "ApprovalRequestOut",
+      "ApprovalRequestPageOut",
       "ApprovalStatus",
       "ArchiveSelectedRequest",
       "AssignmentOut",
@@ -51105,6 +51613,7 @@
       "ConfigOperations",
       "ConversationMessageResponse",
       "CreateSessionIn",
+      "DailyCollectionResponse",
       "DelegateRequest",
       "DeletionDetail",
       "DeletionPage",
@@ -51341,7 +51850,10 @@
       "AgentActivityResponse",
       "AgentActivityTimelineItem",
       "AgentActivityTimelinePage",
+      "AgentApprovalPageResponse",
       "AgentApprovalResolveRequest",
+      "AgentApprovalResolvedResponse",
+      "AgentApprovalResponse",
       "AgentConversationResponse",
       "AgentCreate",
       "AgentDailyMessagesOut",
@@ -51376,6 +51888,9 @@
       "ApplicantPage",
       "ApprovalAction",
       "ApprovalDecisionRequest",
+      "ApprovalExecutionOutcome",
+      "ApprovalRequestOut",
+      "ApprovalRequestPageOut",
       "ApprovalStatus",
       "ArchiveSelectedRequest",
       "AssignmentOut",
@@ -51461,6 +51976,7 @@
       "CorrelatedTurnRejectedEvent",
       "CreateSessionIn",
       "CredentialEmailStatus",
+      "DailyCollectionResponse",
       "DelegateRequest",
       "DeletionAgent",
       "DeletionApproval",

@@ -191,6 +191,8 @@ async def test_cancellation_commits_before_response_and_keeps_in_app_notificatio
                     "count(*) FILTER (WHERE status = 'cancelled') AS cancelled, "
                     "count(*) FILTER (WHERE status = 'pending') AS pending FROM broadcast_emails"
                 ) == {"notifications": 1, "cancelled": 0 if commit_fails else 1, "pending": 1 if commit_fails else 0}
+            case _:
+                pass
 
     scope: Scope = {
         "type": "http",

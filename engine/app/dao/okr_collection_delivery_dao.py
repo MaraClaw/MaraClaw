@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterable, Sequence
 from dataclasses import dataclass
 from typing import ClassVar, final
 from uuid import UUID
@@ -89,12 +89,13 @@ class OkrCollectionDeliveryDAO(BaseDAO[OkrCollectionDeliveryRecord]):
                 is not None
             )
 
-    async def plan(self, fence: DeliveryFence, targets: Sequence[PlannedTarget]) -> int:
-        """Write the roster of an execution that has none yet, in order; returns how many recipients it planned.
+    async def plan(self, fence: DeliveryFence, batches: AsyncIterable[Sequence[PlannedTarget]]) -> int:
+        """Publish the roster of an execution that has none yet, read batch by batch; returns how many it planned.
 
-        The marker and roster commit together, even when there are no recipients.
+        The batches are staged in one transaction that holds the execution ``FOR SHARE``: nothing is visible until
+        the recipients are numbered (members first, then by sort key and id) and the lease is checked once more, so a
+        failed read or a lapsed lease leaves no audience, and an empty roster still leaves its marker.
         """
-        roster = list(dict.fromkeys(targets))
         async with self.session() as db:
             await self._hold(db, fence)
             if not await db.fetchval(
@@ -103,18 +104,29 @@ class OkrCollectionDeliveryDAO(BaseDAO[OkrCollectionDeliveryRecord]):
                 {"execution": fence.execution_id},
             ):
                 return 0
-            rows = await db.fetchall(
-                "INSERT INTO okr_collection_deliveries (id, execution_id, target_kind, target_id, position) "
-                "SELECT gen_random_uuid(), %(execution)s, t.kind, t.target_id, t.position "
-                "FROM unnest(%(kinds)s::text[], %(ids)s::uuid[]) WITH ORDINALITY AS t(kind, target_id, position) "
-                "RETURNING id",
-                {
-                    "execution": fence.execution_id,
-                    "kinds": [target.kind.value for target in roster],
-                    "ids": [target.target_id for target in roster],
-                },
+            async for batch in batches:
+                await db.execute(
+                    "INSERT INTO okr_collection_deliveries (id, execution_id, target_kind, target_id, position, detail) "
+                    "SELECT gen_random_uuid(), %(execution)s, t.kind, t.target_id, 0, t.sort_key "
+                    "FROM unnest(%(kinds)s::text[], %(ids)s::uuid[], %(keys)s::text[]) AS t(kind, target_id, sort_key) "
+                    "ON CONFLICT (execution_id, target_kind, target_id) DO NOTHING",
+                    {
+                        "execution": fence.execution_id,
+                        "kinds": [target.kind.value for target in batch],
+                        "ids": [target.target_id for target in batch],
+                        "keys": [target.sort_key for target in batch],
+                    },
+                )
+            planned = await db.fetchval(
+                "WITH ordered AS ("
+                "SELECT id, row_number() OVER (ORDER BY target_kind <> 'member', detail COLLATE \"C\", target_id) AS rank "
+                "FROM okr_collection_deliveries WHERE execution_id = %(execution)s), "
+                "numbered AS (UPDATE okr_collection_deliveries d SET position = ordered.rank, detail = NULL "
+                "FROM ordered WHERE d.id = ordered.id RETURNING d.id) SELECT count(*) FROM numbered",
+                {"execution": fence.execution_id},
             )
-            return len(rows)
+            await self._hold(db, fence)
+            return int_from_row(planned)
 
     async def recover_interrupted(self, fence: DeliveryFence) -> int:
         """Close, as unknown, the sends an earlier owner began and never settled; they are not repeated."""

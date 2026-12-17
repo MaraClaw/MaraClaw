@@ -167,11 +167,12 @@ async def get_cached_level(
         return None
     if data.get("user_tenant_id") != _tenant_token(user):
         return None
-    level = data.get("level")
-    if level not in {"manage", "use"}:
+    try:
+        level = PermissionAccessLevel(data.get("level"))
+    except ValueError:
         return None
     logger.debug("access_cache hit")
-    return PermissionAccessLevel(str(level))
+    return level
 
 
 async def read_acl_version(agent_id: uuid.UUID) -> str:
@@ -199,7 +200,12 @@ async def set_cached_level(
     observed_ver: str | None = None,
 ) -> None:
     """Fill the decision only under ``observed_ver``; no fill without one (the read failed or was skipped)."""
-    if observed_ver is None or _ttl_seconds() <= 0 or level not in {"manage", "use"} or has_pending_acl_writes():
+    if (
+        observed_ver is None
+        or _ttl_seconds() <= 0
+        or level not in {PermissionAccessLevel.MANAGE, PermissionAccessLevel.USE}
+        or has_pending_acl_writes()
+    ):
         return
     payload = json.dumps(
         {"level": level, "user_role": user.role, "user_tenant_id": _tenant_token(user), "ver": observed_ver}

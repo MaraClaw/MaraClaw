@@ -4,6 +4,7 @@ import uuid
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, TypedDict
 
+from app.core.domain.users import UserRole
 from app.dao.agent_dao import agent_dao
 from app.dao.user_dao import user_dao
 
@@ -61,7 +62,7 @@ async def _load_okr_request_context(
         "agent_is_system": bool(agent and agent.is_system),
         "requester": requester,
         "requester_user_id": user_id,
-        "requester_is_admin": bool(requester and requester.role in ("org_admin", "platform_admin")),
+        "requester_is_admin": bool(requester and requester.role in (UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN)),
     }
 
 

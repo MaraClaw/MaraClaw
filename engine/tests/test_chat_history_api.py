@@ -61,6 +61,8 @@ async def test_authorization_precedes_populated_cache(history_http, denial, stat
             h.session.user_id = uuid4()
         case "missing":
             h.visible = False
+        case _:
+            raise AssertionError(denial)
     # When the cached page is requested with the now-unauthorized principal.
     response = await client.get(h.url)
     # Then cache contents cannot bypass any of the three authorization gates.
@@ -75,6 +77,8 @@ async def test_invalid_or_foreign_cursors_are_rejected(history_http, invalid):
     cursor = HistoryCursor(agent_id=h.agent.id, session_id=h.session.id, created_at=h.timestamp, message_id=UUID(int=4))
     payload = cursor.model_dump(mode="json")
     match invalid:
+        case "" | "!":
+            pass
         case "wrong-agent":
             payload["agent_id"] = str(uuid4())
         case "wrong-session":
@@ -83,6 +87,8 @@ async def test_invalid_or_foreign_cursors_are_rejected(history_http, invalid):
             payload["version"] = 2
         case "naive":
             payload["created_at"] = "2026-10-24T12:00:00.123456"
+        case _:
+            raise AssertionError(invalid)
     raw = invalid if invalid in ("", "!") else base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
     # When it crosses the HTTP cursor boundary.
     response = await client.get(h.url, params={"cursor": raw})
@@ -147,6 +153,8 @@ async def test_cache_failure_does_not_break_history(history_http, failure):
         case "oversized":
             h.cache.store.clear()
             h.rows[-1].content = "x" * 70000
+        case _:
+            raise AssertionError(failure)
     # When history is requested again.
     response = await client.get(h.url)
     # Then SQL/projection serve the page and oversized values are not stored.
@@ -302,6 +310,8 @@ async def test_invalid_refresh_boundaries_are_client_errors_before_any_history_r
             ).encode()
         case "empty_revision":
             params["revision"] = ""
+        case _:
+            raise AssertionError(broken)
     # When it crosses the HTTP boundary.
     response = await client.get(h.url, params=params)
     # Then it is rejected without reading history or marking anything read.

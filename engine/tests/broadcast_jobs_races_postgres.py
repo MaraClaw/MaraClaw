@@ -47,6 +47,8 @@ async def test_membership_change_while_batch_waits_on_target_lock_is_skipped(
                     )
                 case "delete":
                     await broadcast_db.admin.execute("DELETE FROM users WHERE id = %(id)s", {"id": target})
+                case _:
+                    raise AssertionError(mutation)
             tasks.start_soon(batch)
             await locking_target.wait()
     status = await api.broadcast_job_status(receipt["broadcast_id"], sender)

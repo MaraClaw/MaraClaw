@@ -212,7 +212,7 @@ def whatsapp(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(
         channel_messaging.agent_relationship_dao,
         "list_for_agent_with_members_and_providers",
-        lambda _agent_id: _value(world.relationships),
+        lambda _agent_id, *, member_name: _value([r for r in world.relationships if r.member.name == member_name]),
     )
     monkeypatch.setattr(
         channel_messaging, "evaluate_human_relationship_status", lambda *_a, **_k: _value({"access_status": "active"})

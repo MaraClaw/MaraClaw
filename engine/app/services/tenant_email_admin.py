@@ -8,6 +8,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from app.core.acl_locks import lock_tenants, lock_user
+from app.core.domain.users import UserRole
 from app.core.json_types import json_object_from
 from app.core.outbound_policy import OutboundPolicyError, resolve_public_addresses
 from app.core.security import raise_if_password_change_required
@@ -25,7 +26,11 @@ from app.services.email_config import load_settings, resolve_with_source, stored
 
 def own_tenant(actor: UserRecord, selected: UUID | None) -> UUID:
     raise_if_password_change_required(actor)
-    if actor.role not in ("org_admin", "platform_admin") or not actor.is_genesis or actor.tenant_id is None:
+    if (
+        actor.role not in (UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN)
+        or not actor.is_genesis
+        or actor.tenant_id is None
+    ):
         raise HTTPException(403, "Organization genesis administrator required")
     if selected is not None and selected != actor.tenant_id:
         raise HTTPException(403, "SMTP configuration belongs only to your own organization")
@@ -91,7 +96,7 @@ async def put_config(actor: UserRecord, selected: UUID | None, data: TenantEmail
             before = await tenant_email_dao.get(tenant_id)
         except StoredCredentialError:
             before = await tenant_email_dao.get_metadata(tenant_id)
-        public_only = fresh.role != "platform_admin" or (
+        public_only = fresh.role != UserRole.PLATFORM_ADMIN or (
             bool(before.get("public_only", True)) and data.smtp_host == before.get("smtp_host")
         )
         value = stored_settings(data, before, public_only=public_only)
@@ -141,7 +146,7 @@ async def test_config(actor: UserRecord, selected: UUID | None) -> None:
         recipient = fresh.email
         if recipient is None or recipient == "":
             raise HTTPException(400, "Your administrator account needs an email address")
-        if fresh.role != "platform_admin":
+        if fresh.role != UserRole.PLATFORM_ADMIN:
             await validate_host(settings)
             config = replace(config, public_only=True)
         await write_admin_audit(

@@ -178,14 +178,17 @@ async def place_new_registration(
 
 
 def _is_protected_admin(user: UserRecord) -> bool:
-    return bool(getattr(user, "is_genesis", False) or getattr(user, "role", None) in {"org_admin", "platform_admin"})
+    return bool(
+        getattr(user, "is_genesis", False)
+        or getattr(user, "role", None) in {UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN}
+    )
 
 
 async def attach_user_to_org(user: UserRecord, tenant: TenantRecord, *, role: UserRole = UserRole.MEMBER) -> UserRecord:
     """Set tenant_id in place. Refuses a second organization."""
     if user.tenant_id == tenant.id:
         return user
-    if getattr(user, "is_genesis", False) or getattr(user, "role", None) == "platform_admin":
+    if getattr(user, "is_genesis", False) or getattr(user, "role", None) == UserRole.PLATFORM_ADMIN:
         raise AlreadyInOrgError("Admin membership cannot be converted this way")
     if user.tenant_id is not None and user.tenant_id != tenant.id:
         raise AlreadyInOrgError("User already belongs to an organization")

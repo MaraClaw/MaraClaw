@@ -287,6 +287,8 @@ async def test_live_sdk_frames_reject_revoked_sources_without_waiting_for_shutdo
             config.extra_config = {"connection_mode": "webhook"}
         case "recreated":
             config.id = uuid4()
+        case _:
+            raise AssertionError(mutation)
     await client._handle_message(event_frame(payload).SerializeToString())
     assert acknowledgements == [200, 500]
     accept.assert_awaited_once()

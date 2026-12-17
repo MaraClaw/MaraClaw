@@ -8,6 +8,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
+from app.core.domain.agents import PermissionAccessLevel
+from app.core.domain.users import UserRole
 from app.core.permissions import (
     check_agent_access,
     compute_agent_access_decisions,
@@ -60,8 +62,11 @@ AGENT_RELATION_LABELS = {
 }
 
 
-def _can_manage_relationships(current_user: UserRecord, access_level: str) -> bool:
-    return access_level == "manage" or current_user.role in ("platform_admin", "org_admin")
+def _can_manage_relationships(current_user: UserRecord, access_level: PermissionAccessLevel) -> bool:
+    return access_level == PermissionAccessLevel.MANAGE or current_user.role in (
+        UserRole.PLATFORM_ADMIN,
+        UserRole.ORG_ADMIN,
+    )
 
 
 def _display_provider_name(provider_name: str | None, provider_type: str | None) -> str | None:
@@ -73,7 +78,7 @@ def _display_provider_name(provider_name: str | None, provider_type: str | None)
 
 
 async def _can_manage_agent(user_id: uuid.UUID, agent: AgentRecord) -> bool:
-    return (await get_agent_access_level_for_user_id(user_id, agent)) == "manage"
+    return (await get_agent_access_level_for_user_id(user_id, agent)) == PermissionAccessLevel.MANAGE
 
 
 async def _valid_member_user_ids(members: Sequence[OrgMemberRecord], tenant_id: uuid.UUID | None) -> set[uuid.UUID]:
@@ -370,7 +375,7 @@ async def search_visible_agents(
     agents = [
         rows[candidate.id]
         for candidate in candidates
-        if (decision := decisions.get(candidate.id)) is not None and decision.level == "manage"
+        if (decision := decisions.get(candidate.id)) is not None and decision.level == PermissionAccessLevel.MANAGE
     ]
     return [
         {

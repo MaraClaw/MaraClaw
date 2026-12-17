@@ -156,6 +156,8 @@ def test_invalid_merge_pair_or_authority_cannot_mutate(merge_directory, case, st
             tenant = uuid4()
         case "platform_unselected":
             actor.role = "platform_admin"
+        case _:
+            raise AssertionError(case)
     query = "" if tenant is None else f"&tenant_id={tenant}"
     response = (
         client.post(
@@ -190,6 +192,8 @@ def test_merge_rechecks_fresh_administrator(merge_directory, monkeypatch, change
             fresh.tenant_id = uuid4()
         case "missing":
             fresh = None
+        case _:
+            raise AssertionError(change)
     read = AsyncMock(return_value=fresh)
     monkeypatch.setattr(org_departments.user_dao, "get_with_identity", read)
     response = (

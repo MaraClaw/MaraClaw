@@ -17,6 +17,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 
 from app.config import get_settings
+from app.core.domain.users import UserRole
 from app.core.internal_contracts import AccessTokenClaims, AccessTokenPayload, RoleChecker
 from app.dao import identity_dao, user_dao
 from app.dao.projection_contracts import UserGenerationsProjection
@@ -370,27 +371,27 @@ async def get_authenticated_user(
 async def get_current_admin(current_user: UserRecord = Depends(get_current_user)) -> UserRecord:
     """Dependency to require admin role (platform_admin or org_admin)."""
     identity_is_platform_admin = bool(getattr(getattr(current_user, "identity", None), "is_platform_admin", False))
-    if current_user.role not in ("platform_admin", "org_admin") and not identity_is_platform_admin:
+    if current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN) and not identity_is_platform_admin:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
     return current_user
 
 
 # Role hierarchy: higher index = more privileges
-ROLE_HIERARCHY = ["member", "agent_admin", "org_admin", "platform_admin"]
+ROLE_HIERARCHY: Final = (UserRole.MEMBER, UserRole.AGENT_ADMIN, UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN)
 
 
-def require_role(*allowed_roles: str) -> RoleChecker:
+def require_role(*allowed_roles: UserRole) -> RoleChecker:
     """Factory to create a dependency that checks if the user has one of the allowed roles.
 
     Usage:
-        @router.post("/", dependencies=[Depends(require_role("org_admin", "platform_admin"))])
+        @router.post("/", dependencies=[Depends(require_role(UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN))])
         async def my_endpoint(...):
     """
 
     async def _check(current_user: UserRecord = Depends(get_current_user)) -> UserRecord:
         identity_is_platform_admin = bool(getattr(getattr(current_user, "identity", None), "is_platform_admin", False))
         if current_user.role not in allowed_roles and not (
-            "platform_admin" in allowed_roles and identity_is_platform_admin
+            UserRole.PLATFORM_ADMIN in allowed_roles and identity_is_platform_admin
         ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

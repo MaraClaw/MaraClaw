@@ -9,7 +9,7 @@ from app.core.json_types import JsonObject
 from app.core.logging import logger
 from app.dao.trigger_dao import agent_trigger_dao
 from app.db.session import connection_ctx
-from app.records.trigger import AgentTriggerRecord
+from app.records.trigger import AgentTriggerRecord, EnqueueConditions, FireLimit
 from app.services.trigger_runtime.executions import (
     build_execution_runtime_trigger,
     claim_pending_trigger_executions,
@@ -23,6 +23,9 @@ from app.services.trigger_runtime.keys import (
 )
 from app.services.trigger_runtime.okr import OKR_PERIOD_KEY, due_period, is_okr_firing
 from app.services.trigger_runtime.queue import enqueue_trigger_execution
+
+ON_MESSAGE_FIRE_LIMIT = FireLimit(max_fires=30, window_seconds=3600)
+"""The executions one agent's on_message triggers may queue within an hour; one more disables the trigger."""
 
 
 def runtime_execution_payload(trigger: AgentTriggerRecord) -> JsonObject:
@@ -51,8 +54,8 @@ class PollBaselineLostError(Exception):
     """The conditional baseline update matched no row: another worker or a config edit advanced the sequence."""
 
 
-async def _enqueue_poll_observation(trigger: AgentTriggerRecord, now: datetime) -> None:
-    """Enqueue a poll change and advance its baseline and sequence in one transaction.
+async def _enqueue_poll_observation(trigger: AgentTriggerRecord, now: datetime) -> bool:
+    """Enqueue a poll change and advance its baseline and sequence in one transaction; whether it created the row.
 
     The conditional update runs after `try_enqueue`, which must hold no other row locks. If it matches nothing the
     execution is rolled back, and this worker's observation is dropped instead of adopted. An enqueue failure
@@ -64,7 +67,7 @@ async def _enqueue_poll_observation(trigger: AgentTriggerRecord, now: datetime) 
     expected_seq = poll_sequence(trigger.config)
     try:
         async with connection_ctx() as db, db.raw.transaction():
-            _ = await enqueue_trigger_execution(
+            _, created = await enqueue_trigger_execution(
                 trigger=trigger,
                 source=trigger.type,
                 idempotency_key=build_scheduled_execution_key(trigger, now),
@@ -76,28 +79,41 @@ async def _enqueue_poll_observation(trigger: AgentTriggerRecord, now: datetime) 
                 raise PollBaselineLostError
     except PollBaselineLostError:
         logger.info("Poll change for trigger {} dropped: baseline advanced concurrently", trigger.id)
+        return False
+    return created
 
 
-async def enqueue_due_trigger(trigger: AgentTriggerRecord, now: datetime, agent_timezone: str | None = None) -> None:
-    """Queue a due trigger; ``agent_timezone`` is the zone the caller resolved, used for an OKR report period."""
+def _message_conditions(trigger: AgentTriggerRecord) -> EnqueueConditions | None:
+    """What an on_message execution must satisfy and record in the transaction that inserts it."""
+    if trigger.type != "on_message":
+        return None
+    return EnqueueConditions(fire_limit=ON_MESSAGE_FIRE_LIMIT, scan=trigger.message_scan)
+
+
+async def enqueue_due_trigger(trigger: AgentTriggerRecord, now: datetime, agent_timezone: str | None = None) -> bool:
+    """Queue a due trigger; whether this call created the execution, not found one already queued.
+
+    ``agent_timezone`` is the zone the caller resolved, used for an OKR report period.
+    """
     if trigger.type == "poll":
-        await _enqueue_poll_observation(trigger, now)
-        return
+        return await _enqueue_poll_observation(trigger, now)
     if is_okr_firing(trigger):
         period = await due_period(trigger, now, agent_timezone)
-        _ = await enqueue_trigger_execution(
+        _, created = await enqueue_trigger_execution(
             trigger=trigger,
             source=trigger.type,
             idempotency_key=build_okr_execution_key(trigger, period),
             payload_obj={OKR_PERIOD_KEY: period.isoformat()},
         )
-        return
-    _ = await enqueue_trigger_execution(
+        return created
+    _, created = await enqueue_trigger_execution(
         trigger=trigger,
         source=trigger.type,
         idempotency_key=build_scheduled_execution_key(trigger, now),
         payload_obj=runtime_execution_payload(trigger),
+        conditions=_message_conditions(trigger),
     )
+    return created
 
 
 async def claim_ready_trigger_invocations(

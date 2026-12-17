@@ -7,6 +7,7 @@ from fastapi import HTTPException
 
 from app.core.access_cache import bump_agent_acl_version
 from app.core.acl_locks import lock_agent, lock_tenants, lock_user
+from app.core.domain.users import UserRole
 from app.core.security import raise_if_password_change_required
 from app.dao.org_department_dao import DepartmentMemberPosition, org_department_dao
 from app.dao.tenant_dao import tenant_dao
@@ -32,11 +33,11 @@ from app.services.page_cursor import decode_cursor, encode_cursor
 
 
 def admin_tenant(user: UserRecord, selected: UUID | None) -> UUID:
-    if user.role == "platform_admin":
+    if user.role == UserRole.PLATFORM_ADMIN:
         if selected is None:
             raise HTTPException(422, "Select an organization")
         return selected
-    if user.role != "org_admin" or user.tenant_id is None:
+    if user.role != UserRole.ORG_ADMIN or user.tenant_id is None:
         raise HTTPException(403, "Organization administrator required")
     if selected is not None and selected != user.tenant_id:
         raise HTTPException(403, "Organization access denied")
@@ -48,7 +49,7 @@ async def _roster_department(actor: UserRecord, department_id: UUID) -> OrgDepar
         not actor.is_active
         or actor.is_platform_admin
         or actor.tenant_id is None
-        or actor.role not in (*END_USER_ROLES, "org_admin")
+        or actor.role not in (*END_USER_ROLES, UserRole.ORG_ADMIN)
         or (actor.identity is not None and not actor.identity.is_active)
     ):
         raise HTTPException(403, "Organization membership required")

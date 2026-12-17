@@ -69,6 +69,11 @@ def local_day(now: datetime, zone: tzinfo) -> date:
     return now.astimezone(zone).date()
 
 
+async def local_today(okr_agent_id: uuid.UUID) -> date:
+    """Today's date where the OKR agent works, taken in its own timezone; the host's clock and zone never decide it."""
+    return now_in_timezone(await get_agent_timezone(okr_agent_id)).date()
+
+
 def delivered(send_result: str) -> bool:
     """Whether a send helper's result acknowledges the message; every other result is a refusal."""
     return send_result.startswith("✅")
@@ -166,7 +171,7 @@ async def _prepare_collection(tenant_id: uuid.UUID, report_day: date | None) -> 
         }
 
         if report_day is None:
-            report_day = now_in_timezone(await get_agent_timezone(okr_agent.id)).date()
+            report_day = await local_today(okr_agent.id)
     return _Preparation(okr_agent.id, rel_rows, tracked_agents, platform_names, report_day)
 
 

@@ -96,6 +96,10 @@ async def test_authorization_precedes_reads_and_cursor_parsing(client, principal
             principal.role = UserRole.ORG_ADMIN
         case "force_change":
             principal.identity.must_change_password = True
+        case "missing":
+            pass
+        case _:
+            raise AssertionError(kind)
     response = await client.get(_PATH, headers={} if kind == "missing" else _HEADERS, params={"cursor": "!"})
     assert response.status_code == (401 if kind == "missing" else 403)
     for read in inventory[1].values():

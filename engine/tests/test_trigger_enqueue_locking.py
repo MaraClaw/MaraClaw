@@ -122,6 +122,14 @@ class _Cursor:
             raw.keys.append(str(params["idempotency_key"]))
             self.row = {"lease_owner": None, "last_error": None, **params}
             return
+        if sql.startswith("SELECT pg_advisory_xact_lock("):
+            assert params == {"key": f"trigger_fires:on_message:{raw.data['agent_id']}"}
+            return
+        if sql.startswith("SELECT count(*) FROM trigger_executions WHERE agent_id = %(agent)s AND source = %(source)s"):
+            assert params["agent"] == raw.data["agent_id"]
+            assert params["source"] == "on_message"
+            self.row = {"count": len(raw.keys)}
+            return
         if sql.startswith("UPDATE agent_triggers SET config = config || jsonb_build_object('_poll_checked_at'"):
             assert set(params) == {"trigger_id", "seen", "expected_seq", "claimed_at"}
             if raw.checkpoint != params["seen"] or raw.config.get("_poll_seq", 0) != params["expected_seq"]:

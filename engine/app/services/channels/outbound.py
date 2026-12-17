@@ -149,7 +149,14 @@ async def _deliver_teams(agent: AgentRecord, external: str, content: str, *, str
         "conversation": {"id": external},
     }
     await _send_teams_message(
-        config, external, {**activity, "conversation": {**activity["conversation"]}}, strict=strict
+        config,
+        external,
+        {
+            "type": activity["type"],
+            "text": activity["text"],
+            "conversation": {**activity["conversation"]},
+        },
+        strict=strict,
     )
 
 

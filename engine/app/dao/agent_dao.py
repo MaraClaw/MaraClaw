@@ -9,7 +9,8 @@ from typing import ClassVar, final, override
 from uuid import NIL, UUID
 
 from app.core.access_cache import bump_agent_acl_version, drop_agent_acl_version
-from app.core.domain.agents import AgentStatus, AgentType
+from app.core.domain.agents import AgentStatus, AgentType, PermissionAccessLevel
+from app.core.domain.users import UserRole
 from app.core.json_types import int_from_row, str_from_row, str_from_row_opt, uuid_from_row, uuid_list_from_rows
 from app.core.row_memo import memo_drop, memo_get, memo_set
 from app.dao.agent_billing_gate import (
@@ -332,7 +333,7 @@ class AgentDAO(BaseDAO[AgentRecord]):
         *,
         user_id: UUID,
         tenant_id: UUID | None,
-        role: str,
+        role: UserRole,
         exclude_agent_id: UUID | None = None,
         search: str | None = None,
         limit: int | None = None,
@@ -377,10 +378,10 @@ class AgentDAO(BaseDAO[AgentRecord]):
             f"SELECT {self._select_list('a')} FROM agents a "
             "WHERE a.tenant_id = %(tenant_id)s AND EXISTS ("
             " SELECT 1 FROM users cu WHERE cu.id = %(user_id)s"
-            " AND cu.is_active IS TRUE AND (cu.tenant_id = a.tenant_id OR cu.role = 'platform_admin')) AND ("
+            f" AND cu.is_active IS TRUE AND (cu.tenant_id = a.tenant_id OR cu.role = '{UserRole.PLATFORM_ADMIN}')) AND ("
             " a.creator_id = %(user_id)s"
             " OR (a.access_mode <> 'private' AND EXISTS (SELECT 1 FROM users cu"
-            " WHERE cu.id = %(user_id)s AND cu.role IN ('platform_admin', 'org_admin')))"
+            f" WHERE cu.id = %(user_id)s AND cu.role IN ('{UserRole.PLATFORM_ADMIN}', '{UserRole.ORG_ADMIN}')))"
             " OR a.access_mode = 'company'"
             " OR a.id IN ("
             "   SELECT ap.agent_id FROM agent_permissions ap"
@@ -392,7 +393,7 @@ class AgentDAO(BaseDAO[AgentRecord]):
             "   JOIN local_departments d ON d.id = m.department_id AND d.tenant_id = m.tenant_id"
             "   JOIN agent_permissions ap ON ap.scope_type = 'department' AND ap.scope_id = d.id"
             "   WHERE u.id = %(user_id)s AND u.is_active IS TRUE"
-            "   AND u.tenant_id = a.tenant_id AND ap.agent_id = a.id AND ap.access_level = 'use'"
+            f"   AND u.tenant_id = a.tenant_id AND ap.agent_id = a.id AND ap.access_level = '{PermissionAccessLevel.USE}'"
             " ))"
             f"){exclude_sql}{search_sql}{continuation_sql} ORDER BY a.created_at DESC NULLS LAST, a.id DESC{limit_sql}"
         )
@@ -901,6 +902,21 @@ class AgentDAO(BaseDAO[AgentRecord]):
                 f"SELECT {self._select_list()} FROM agents "
                 f"WHERE {' AND '.join(clauses)} ORDER BY created_at ASC NULLS LAST",
                 params,
+            )
+            return [AgentRecord.from_row(row) for row in rows]
+
+    async def list_exact_name_matches(
+        self, tenant_id: UUID, name: str, *, exclude_id: UUID, limit: int
+    ) -> Sequence[AgentRecord]:
+        """At most ``limit`` agents of the tenant named exactly ``name`` other than ``exclude_id``, oldest first.
+
+        Whoever needs one agent by name reads two: a second row already proves the name is shared.
+        """
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT {self._select_list()} FROM agents WHERE tenant_id = %(tenant_id)s AND name = %(name)s "
+                "AND id <> %(exclude_id)s ORDER BY created_at ASC NULLS LAST, id ASC LIMIT %(limit)s",
+                {"tenant_id": tenant_id, "name": name, "exclude_id": exclude_id, "limit": limit},
             )
             return [AgentRecord.from_row(row) for row in rows]
 

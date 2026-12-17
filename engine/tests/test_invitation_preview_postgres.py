@@ -61,6 +61,8 @@ async def test_preview_hides_why_a_code_is_unusable(admission_scenario: Admissio
             await scenario.db.execute("UPDATE tenants SET is_active=false WHERE id=%(id)s", {"id": scenario.target_id})
         case "default_org_destination":
             await put_code(scenario, code, tenant_id=scenario.source_id)
+        case _:
+            raise AssertionError(case)
 
     # When previewed, then every reason produces the same generic rejection.
     response = await preview(scenario, code)

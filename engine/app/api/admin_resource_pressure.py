@@ -8,6 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
+from app.core.domain.users import UserRole
 from app.core.security import require_role
 from app.dao.agent_resource_pressure_episode_dao import EpisodeFilters
 from app.records.agent_resource_pressure_episode import PressureKind, PressureResource
@@ -72,7 +73,7 @@ def episode_filters(
 @router.get("/summary", response_model=list[ResourcePressureTenantSummary])
 async def get_resource_pressure_summary(
     filters: EpisodeFilters = Depends(summary_filters),
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> list[ResourcePressureTenantSummary]:
     del current_user
     return await tenant_summaries(filters)
@@ -83,7 +84,7 @@ async def list_resource_pressure_episodes(
     filters: EpisodeFilters = Depends(episode_filters),
     limit: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
     cursor: str | None = Query(default=None),
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> ResourcePressureEpisodePage:
     del current_user
     return await episode_page(filters, cursor=cursor, limit=limit)
@@ -102,7 +103,7 @@ async def list_resource_pressure_episodes(
 )
 async def export_resource_pressure_episodes(
     filters: EpisodeFilters = Depends(episode_filters),
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> StreamingResponse:
     del current_user
     return StreamingResponse(

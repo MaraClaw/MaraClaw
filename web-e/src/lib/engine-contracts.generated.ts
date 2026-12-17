@@ -56,6 +56,28 @@ export type AgentActivityTimelineItem = z.infer<typeof AgentActivityTimelineItem
 export const AgentActivityTimelinePageSchema = z.looseObject({ ["items"]: z.array(AgentActivityTimelineItemSchema), ["next_cursor"]: z.union([z.string(), z.null()]) });
 export type AgentActivityTimelinePage = z.infer<typeof AgentActivityTimelinePageSchema>;
 
+export const JsonOutputValueSchema = z.json();
+export type JsonOutputValue = z.infer<typeof JsonOutputValueSchema>;
+
+export const JsonOutputObjectSchema = z.object({  }).catchall(JsonOutputValueSchema);
+export type JsonOutputObject = z.infer<typeof JsonOutputObjectSchema>;
+
+export const ApprovalExecutionOutcomeValues = ["not_dispatched","unknown","succeeded","failed"] as const;
+export const ApprovalExecutionOutcome = { NOT_DISPATCHED: "not_dispatched", UNKNOWN: "unknown", SUCCEEDED: "succeeded", FAILED: "failed" } as const;
+export const ApprovalExecutionOutcomeSchema = z.intersection(z.union([z.literal("not_dispatched"), z.literal("unknown"), z.literal("succeeded"), z.literal("failed")]), z.string());
+export type ApprovalExecutionOutcome = z.infer<typeof ApprovalExecutionOutcomeSchema>;
+
+export const ApprovalStatusValues = ["pending","approved","rejected"] as const;
+export const ApprovalStatus = { PENDING: "pending", APPROVED: "approved", REJECTED: "rejected" } as const;
+export const ApprovalStatusSchema = z.intersection(z.union([z.literal("pending"), z.literal("approved"), z.literal("rejected")]), z.string());
+export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>;
+
+export const AgentApprovalResponseSchema = z.looseObject({ ["action_type"]: z.string(), ["agent_id"]: z.string(), ["created_at"]: z.union([z.string(), z.null()]), ["details"]: JsonOutputObjectSchema, ["execution_outcome"]: z.union([ApprovalExecutionOutcomeSchema, z.null()]), ["id"]: z.string(), ["resolved_at"]: z.union([z.string(), z.null()]), ["resolved_by"]: z.union([z.string(), z.null()]), ["status"]: ApprovalStatusSchema });
+export type AgentApprovalResponse = z.infer<typeof AgentApprovalResponseSchema>;
+
+export const AgentApprovalPageResponseSchema = z.looseObject({ ["items"]: z.array(AgentApprovalResponseSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1), z.null()]) });
+export type AgentApprovalPageResponse = z.infer<typeof AgentApprovalPageResponseSchema>;
+
 export const ApprovalActionValues = ["approve","reject"] as const;
 export const ApprovalAction = { APPROVE: "approve", REJECT: "reject" } as const;
 export const ApprovalActionSchema = z.intersection(z.union([z.literal("approve"), z.literal("reject")]), z.string());
@@ -63,6 +85,9 @@ export type ApprovalAction = z.infer<typeof ApprovalActionSchema>;
 
 export const AgentApprovalResolveRequestSchema = z.looseObject({ ["action"]: ApprovalActionSchema.optional() });
 export type AgentApprovalResolveRequest = z.infer<typeof AgentApprovalResolveRequestSchema>;
+
+export const AgentApprovalResolvedResponseSchema = z.looseObject({ ["execution_outcome"]: z.union([ApprovalExecutionOutcomeSchema, z.null()]), ["id"]: z.string(), ["resolved_at"]: z.union([z.string(), z.null()]), ["status"]: ApprovalStatusSchema });
+export type AgentApprovalResolvedResponse = z.infer<typeof AgentApprovalResolvedResponseSchema>;
 
 export const AgentConversationResponseSchema = z.looseObject({ ["conv_id"]: z.string(), ["last_at"]: z.union([z.string(), z.null()]), ["last_message"]: z.string(), ["message_count"]: z.number().refine(Number.isInteger), ["partner_id"]: z.string(), ["partner_name"]: z.string(), ["partner_type"]: z.string() });
 export type AgentConversationResponse = z.infer<typeof AgentConversationResponseSchema>;
@@ -148,12 +173,6 @@ export const AgentSharingMode = { COMPANY: "company", PRIVATE: "private", CUSTOM
 export const AgentSharingModeSchema = z.intersection(z.union([z.literal("company"), z.literal("private"), z.literal("custom")]), z.string());
 export type AgentSharingMode = z.infer<typeof AgentSharingModeSchema>;
 
-export const JsonOutputValueSchema = z.json();
-export type JsonOutputValue = z.infer<typeof JsonOutputValueSchema>;
-
-export const JsonOutputObjectSchema = z.object({  }).catchall(JsonOutputValueSchema);
-export type JsonOutputObject = z.infer<typeof JsonOutputObjectSchema>;
-
 export const CompanyAccessLevelSchema = z.union([PermissionAccessLevelSchema, z.intersection(z.literal(""), z.string())]);
 export type CompanyAccessLevel = z.infer<typeof CompanyAccessLevelSchema>;
 
@@ -219,10 +238,11 @@ export type ApplicantPage = z.infer<typeof ApplicantPageSchema>;
 export const ApprovalDecisionRequestSchema = z.looseObject({ ["action"]: ApprovalActionSchema });
 export type ApprovalDecisionRequest = z.infer<typeof ApprovalDecisionRequestSchema>;
 
-export const ApprovalStatusValues = ["pending","approved","rejected"] as const;
-export const ApprovalStatus = { PENDING: "pending", APPROVED: "approved", REJECTED: "rejected" } as const;
-export const ApprovalStatusSchema = z.intersection(z.union([z.literal("pending"), z.literal("approved"), z.literal("rejected")]), z.string());
-export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>;
+export const ApprovalRequestOutSchema = z.looseObject({ ["action_type"]: z.string(), ["agent_id"]: z.guid(), ["agent_name"]: z.union([z.string(), z.null()]).optional(), ["created_at"]: z.union([z.iso.datetime({ offset: true, local: true }), z.null()]), ["details"]: JsonOutputObjectSchema, ["execution_outcome"]: z.union([ApprovalExecutionOutcomeSchema, z.null()]), ["id"]: z.guid(), ["resolved_at"]: z.union([z.iso.datetime({ offset: true, local: true }), z.null()]).optional(), ["resolved_by"]: z.union([z.guid(), z.null()]).optional(), ["status"]: ApprovalStatusSchema });
+export type ApprovalRequestOut = z.infer<typeof ApprovalRequestOutSchema>;
+
+export const ApprovalRequestPageOutSchema = z.looseObject({ ["items"]: z.array(ApprovalRequestOutSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1), z.null()]) });
+export type ApprovalRequestPageOut = z.infer<typeof ApprovalRequestPageOutSchema>;
 
 export const ArchiveSelectedRequestSchema = z.looseObject({ ["ids"]: z.array(z.guid()).min(1).max(200) });
 export type ArchiveSelectedRequest = z.infer<typeof ArchiveSelectedRequestSchema>;
@@ -549,6 +569,9 @@ export type ConversationMessageResponse = z.infer<typeof ConversationMessageResp
 
 export const CreateSessionInSchema = z.looseObject({ ["title"]: z.union([z.string(), z.null()]).optional() });
 export type CreateSessionIn = z.infer<typeof CreateSessionInSchema>;
+
+export const DailyCollectionResponseSchema = z.looseObject({ ["failed_count"]: z.number().refine(Number.isInteger).optional(), ["member_count"]: z.number().refine(Number.isInteger), ["message"]: z.string(), ["okr_agent_id"]: z.string(), ["pending_count"]: z.number().refine(Number.isInteger).optional(), ["report_date"]: z.string().optional(), ["sent_count"]: z.number().refine(Number.isInteger).optional(), ["skipped_count"]: z.number().refine(Number.isInteger).optional(), ["status"]: z.intersection(z.union([z.literal("no_action"), z.literal("accepted")]), z.string()), ["uncertain_count"]: z.number().refine(Number.isInteger).optional() });
+export type DailyCollectionResponse = z.infer<typeof DailyCollectionResponseSchema>;
 
 export const DelegateRequestSchema = z.looseObject({ ["task_description"]: z.string().optional(), ["task_title"]: z.string(), ["to_agent_id"]: z.guid() });
 export type DelegateRequest = z.infer<typeof DelegateRequestSchema>;

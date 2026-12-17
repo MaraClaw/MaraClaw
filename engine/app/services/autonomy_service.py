@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import json
 import uuid
+from dataclasses import replace
 from typing import assert_never
 
 from app.core.domain.approvals import ApprovalAction, ApprovalStatus
 from app.core.domain.channels import ChannelType
-from app.core.json_types import JsonObject, is_json_object, json_as_str_or, mapping_from_row, object_from_literal
+from app.core.domain.users import UserRole
+from app.core.json_types import JsonObject, json_as_str_or, mapping_from_row
 from app.core.logging import logger
 from app.core.notification_kinds import NotificationKind
 from app.dao.agent_dao import agent_dao
@@ -28,8 +30,13 @@ from app.db.session import flush_request_transaction, optional_connection_ctx
 from app.records.agent import AgentRecord
 from app.records.audit import ApprovalRequestRecord
 from app.records.user import UserRecord
+from app.services.approval_execution import execute_approval
 from app.services.audit_logger import write_audit_log
 from app.services.feishu_service import feishu_service
+
+
+class ApprovalOfAnotherAgentError(ValueError):
+    """The approval exists, but not under the agent whose path it was addressed through."""
 
 
 class AutonomyService:
@@ -109,8 +116,10 @@ class AutonomyService:
         approval_id: uuid.UUID | None = None,
         user: UserRecord | None = None,
         action: ApprovalAction = ApprovalAction.REJECT,
+        *,
+        agent_id: uuid.UUID | None = None,
     ) -> ApprovalRequestRecord:
-        """Approve or reject a pending approval request."""
+        """Approve or reject a pending approval request; with ``agent_id`` it must be that agent's own."""
         if approval_id is None or user is None:
             raise ValueError("Approval not found")
 
@@ -127,11 +136,14 @@ class AutonomyService:
             if not pending:
                 raise ValueError("Approval not found")
 
+            if agent_id is not None and pending.agent_id != agent_id:
+                raise ApprovalOfAnotherAgentError("Approval not found")
+
             if pending.status != "pending":
                 raise ValueError("Approval already resolved")
 
             agent = await agent_dao.get(pending.agent_id)
-            if agent and agent.creator_id != user.id and user.role != "platform_admin":
+            if agent and agent.creator_id != user.id and user.role != UserRole.PLATFORM_ADMIN:
                 raise ValueError("Only the agent creator or platform admin can resolve approvals")
 
             approval = await approval_request_dao.resolve(
@@ -156,11 +168,11 @@ class AutonomyService:
         await flush_request_transaction()
 
         execution_result = None
-        if approval.status == "approved" and approval.details:
-            execution_result = await self._execute_approved_action(
-                approval.agent_id, approval.action_type, approval.details, approval.execution_args
-            )
-            logger.info(f"Post-approval execution for {approval.action_type}: {execution_result}")
+        if approval.status == "approved":
+            execution = await execute_approval(approval)
+            approval = replace(approval, execution_outcome=execution.outcome)
+            execution_result = execution.text
+            logger.info(f"Post-approval execution for {approval.action_type}: {execution.outcome}")
             if execution_result is not None:
                 await write_audit_log(
                     action="approval_executed",
@@ -168,6 +180,7 @@ class AutonomyService:
                         "approval_id": str(approval.id),
                         "action_type": approval.action_type,
                         "result": execution_result[:300],
+                        "outcome": execution.outcome.value,
                     },
                     agent_id=approval.agent_id,
                     user_id=user.id,
@@ -207,44 +220,6 @@ class AutonomyService:
                     pass
 
         return approval
-
-    async def _execute_approved_action(
-        self,
-        agent_id: uuid.UUID,
-        action_type: str,
-        details: JsonObject,
-        execution_args: JsonObject | None = None,
-    ) -> str | None:
-        """Execute the tool action that was approved.
-
-        Reads the tool name from the approval details and replays the complete stored ``execution_args``. Approvals
-        created before that column existed (``None``) fall back to parsing the bounded ``details["args"]`` summary.
-        Calls the tool executor directly (bypassing autonomy check).
-        """
-        _ = action_type
-        tool_name = details.get("tool")
-        args_raw = execution_args if execution_args is not None else details.get("args", "{}")
-        if not isinstance(tool_name, str) or not tool_name:
-            return None
-
-        try:
-            if isinstance(args_raw, str):
-                try:
-                    arguments = object_from_literal(args_raw)
-                except ValueError, SyntaxError, json.JSONDecodeError:
-                    return "Execution failed: approved action arguments must be a JSON object"
-            else:
-                arguments = args_raw
-
-            if not is_json_object(arguments):
-                return "Execution failed: approved action arguments must be a JSON object"
-
-            from app.services.agent_tool_exec.dispatcher import _execute_tool_direct
-
-            return await _execute_tool_direct(tool_name, arguments, agent_id)
-        except Exception as e:
-            logger.error(f"Failed to execute approved action {tool_name}: {e}")
-            return f"Execution failed: {e}"
 
     async def _notify_creator(self, agent: AgentRecord, action_type: str, details: JsonObject) -> None:
         """Send L2 notification to agent creator via Feishu + web."""

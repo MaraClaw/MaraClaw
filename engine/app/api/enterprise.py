@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from functools import partial
 
@@ -15,6 +15,7 @@ from app.api.invitation_cursor import decode_invitation_cursor, encode_invitatio
 from app.config import get_settings
 from app.core.domain.agents import AgentStatus
 from app.core.domain.approvals import ApprovalStatus
+from app.core.domain.users import UserRole
 from app.core.json_types import (
     JsonObject,
     int_from_row,
@@ -37,6 +38,7 @@ from app.dao.system_setting_dao import system_setting_dao
 from app.dao.tenant_dao import tenant_dao
 from app.dao.user_dao import user_dao
 from app.db.session import optional_connection_ctx, run_after_commit
+from app.records.audit import ApprovalRequestRecord
 from app.records.identity import IdentityProviderRecord
 from app.records.invitation import InvitationCodeRecord
 from app.records.invitation_delivery import NewInvitationDelivery
@@ -65,6 +67,7 @@ from app.schemas.organization_response_enterprise import (
 from app.schemas.schemas import (
     ApprovalDecisionRequest,
     ApprovalRequestOut,
+    ApprovalRequestPageOut,
     AuditLogOut,
     EnterpriseInfoOut,
     EnterpriseInfoUpdate,
@@ -75,6 +78,7 @@ from app.schemas.schemas import (
     UserInviteRequest,
 )
 from app.services.admin_audit import field_change, write_admin_audit
+from app.services.approval_pages import scoped_approval_window
 from app.services.autonomy_service import autonomy_service
 from app.services.capacity_payment_settings import RESERVED_SETTING_KEYS
 from app.services.chatgpt_subscription import (
@@ -172,7 +176,9 @@ def _llm_slot_changes(tenant: TenantRecord, updates: Mapping[str, uuid.UUID | No
 
 def _is_platform_admin_user(user: UserRecord) -> bool:
     """Return true for tenant-role or identity-level platform admins."""
-    return user.role == "platform_admin" or bool(getattr(getattr(user, "identity", None), "is_platform_admin", False))
+    return user.role == UserRole.PLATFORM_ADMIN or bool(
+        getattr(getattr(user, "identity", None), "is_platform_admin", False)
+    )
 
 
 # ─── Public: Check Email Exists ────────────────────────
@@ -728,20 +734,16 @@ async def list_approvals(
         return await _list_approvals(tenant_id, status_filter, current_user)
 
 
-async def _list_approvals(
-    tenant_id: str | None, status_filter: ApprovalStatus | None, current_user: UserRecord
-) -> list[ApprovalRequestOut]:
-    """List approval requests scoped to a tenant."""
-    tid = tenant_id or (str(current_user.tenant_id) if current_user.tenant_id else None)
-    tenant_uuid = uuid.UUID(tid) if tid not in (None, "") else None
-    creator_id = None if current_user.role == "platform_admin" else current_user.id
-
-    approvals = await approval_request_dao.list_scoped(
-        tenant_id=tenant_uuid,
-        creator_id=creator_id,
-        status=status_filter,
+def _approval_scope(tenant_id: uuid.UUID | None, current_user: UserRecord) -> tuple[uuid.UUID | None, uuid.UUID | None]:
+    """The tenant and creator approvals are restricted to: the own company unless named, the own agents unless root."""
+    return (
+        tenant_id or current_user.tenant_id,
+        None if current_user.role == UserRole.PLATFORM_ADMIN else current_user.id,
     )
 
+
+async def _approval_outs(approvals: Sequence[ApprovalRequestRecord]) -> list[ApprovalRequestOut]:
+    """The public rows with agent names, looked up for these approvals' agents only."""
     agent_names = await agent_dao.names_for_ids(list({a.agent_id for a in approvals}))
     out: list[ApprovalRequestOut] = []
     for a in approvals:
@@ -749,6 +751,40 @@ async def _list_approvals(
         d.agent_name = agent_names.get(a.agent_id)
         out.append(d)
     return out
+
+
+async def _list_approvals(
+    tenant_id: str | None, status_filter: ApprovalStatus | None, current_user: UserRecord
+) -> list[ApprovalRequestOut]:
+    """List approval requests scoped to a tenant."""
+    tenant_uuid, creator_id = _approval_scope(
+        uuid.UUID(tenant_id) if tenant_id not in (None, "") else None, current_user
+    )
+    approvals = await approval_request_dao.list_scoped(
+        tenant_id=tenant_uuid,
+        creator_id=creator_id,
+        status=status_filter,
+    )
+    return await _approval_outs(approvals)
+
+
+@router.get("/approvals/page", response_model=ApprovalRequestPageOut)
+async def list_approvals_page(
+    tenant_id: uuid.UUID | None = None,
+    status_filter: ApprovalStatus | None = None,
+    limit: int = Query(25, ge=1, le=100),
+    cursor: str | None = Query(None, max_length=2048),
+    current_user: UserRecord = Depends(get_current_user),
+) -> ApprovalRequestPageOut:
+    """One bounded window of the approvals the caller may review, newest first; ``cursor`` is the previous one's."""
+    if tenant_id is not None and tenant_id != current_user.tenant_id and current_user.role != UserRole.PLATFORM_ADMIN:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access other tenant's approvals")
+    tenant_uuid, creator_id = _approval_scope(tenant_id, current_user)
+    async with optional_connection_ctx():
+        window = await scoped_approval_window(
+            tenant_id=tenant_uuid, creator_id=creator_id, status=status_filter, cursor=cursor, limit=limit
+        )
+        return ApprovalRequestPageOut(items=await _approval_outs(window.items), next_cursor=window.next_cursor)
 
 
 @router.post("/approvals/{approval_id}/resolve", response_model=ApprovalRequestOut)
@@ -803,12 +839,12 @@ async def _get_enterprise_stats(tenant_id: str | None, current_user: UserRecord)
     """Get enterprise dashboard statistics, optionally scoped to a tenant."""
     if (
         tenant_id not in (None, "")
-        and current_user.role != "platform_admin"
+        and current_user.role != UserRole.PLATFORM_ADMIN
         and str(current_user.tenant_id) != tenant_id
     ):
         raise HTTPException(status_code=403, detail="Cannot access other tenant's stats")
 
-    if current_user.role != "platform_admin":
+    if current_user.role != UserRole.PLATFORM_ADMIN:
         if current_user.tenant_id is None:
             raise HTTPException(status_code=403, detail="Organization admin must belong to a company")
         tid: uuid.UUID | None = current_user.tenant_id
@@ -1510,7 +1546,7 @@ class InvitationCodeCreate(BaseModel):
 
 def _require_tenant_admin(current_user: UserRecord) -> uuid.UUID:
     """Check that the user is org_admin or platform_admin with a tenant."""
-    if current_user.role not in ("platform_admin", "org_admin"):
+    if current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         raise HTTPException(status_code=403, detail="Requires admin privileges")
     if current_user.tenant_id is None:
         raise HTTPException(status_code=400, detail="No company assigned")

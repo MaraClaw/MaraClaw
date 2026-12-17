@@ -4,6 +4,7 @@ from uuid import UUID
 
 from psycopg import Error as PsycopgError
 
+from app.core.domain.agents import PermissionAccessLevel
 from app.core.logging import logger
 from app.core.permissions import compute_agent_access_level
 from app.core.row_memo import memo_drop
@@ -40,7 +41,7 @@ class PostgresStartStore:
             if agent is None or agent.tenant_id != tenant_id:
                 return None
             if manager is not None:
-                if await compute_agent_access_level(manager, agent) != "manage":
+                if await compute_agent_access_level(manager, agent) != PermissionAccessLevel.MANAGE:
                     return None
                 removed = await db.fetchval(
                     """DELETE FROM agent_billing_suspensions s USING organization_billing_invoices i

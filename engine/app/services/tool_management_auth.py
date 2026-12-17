@@ -7,6 +7,7 @@ from uuid import UUID
 from fastapi import Depends, Header, HTTPException
 
 from app.core.acl_locks import lock_tenants, lock_user
+from app.core.domain.users import UserRole
 from app.core.security import check_token_generation, decode_access_token, get_current_user, load_user_principal
 from app.db.session import get_connection
 from app.records.user import UserRecord
@@ -26,7 +27,7 @@ def get_tool_actor(
 
 
 def catalog_tenant(user: UserRecord, target: UUID | None) -> UUID:
-    if not user.is_platform_admin and user.role != "org_admin":
+    if not user.is_platform_admin and user.role != UserRole.ORG_ADMIN:
         raise HTTPException(403, "Admin access required")
     tenant_id = target if target is not None else user.tenant_id
     if tenant_id is None:

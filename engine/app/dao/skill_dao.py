@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import ClassVar, final
 from uuid import UUID
 
+from app.core.domain.users import UserRole
 from app.core.json_types import object_attr, uuid_from_row
 from app.dao.base import BaseDAO
 from app.db.connection import DbConnection
@@ -150,13 +151,13 @@ class SkillDAO(BaseDAO[SkillRecord]):
         skill_id: UUID | str,
         *,
         tenant_id: UUID | None,
-        role: str | None = None,
+        role: UserRole | None = None,
         with_files: bool = False,
         for_update: bool = False,
     ) -> SkillRecord | None:
         params: dict[str, object] = {"skill_id": skill_id}
         scope_sql = ""
-        if role != "platform_admin" and tenant_id is not None:
+        if role != UserRole.PLATFORM_ADMIN and tenant_id is not None:
             scope_sql = " AND (tenant_id IS NULL OR tenant_id = %(tenant_id)s)"
             params["tenant_id"] = tenant_id
         async with self.session() as db:
@@ -175,13 +176,13 @@ class SkillDAO(BaseDAO[SkillRecord]):
         folder_name: str,
         *,
         tenant_id: UUID | None,
-        role: str | None = None,
+        role: UserRole | None = None,
         with_files: bool = False,
         for_update: bool = False,
     ) -> SkillRecord | None:
         params: dict[str, object] = {"folder_name": folder_name}
         scope_sql = ""
-        if role != "platform_admin" and tenant_id is not None:
+        if role != UserRole.PLATFORM_ADMIN and tenant_id is not None:
             scope_sql = " AND (tenant_id IS NULL OR tenant_id = %(tenant_id)s)"
             params["tenant_id"] = tenant_id
         async with self.session() as db:

@@ -17,11 +17,12 @@ from app.core.domain.agents import (
     CompanyAccessLevel,
     PermissionAccessLevel,
 )
-from app.core.domain.approvals import ApprovalAction as ApprovalDecision, ApprovalStatus
+from app.core.domain.approvals import ApprovalAction as ApprovalDecision, ApprovalExecutionOutcome, ApprovalStatus
 from app.core.domain.channels import ChannelType
 from app.core.domain.tasks import TaskPriority, TaskStatus, TaskType
 from app.core.domain.users import UserRole
 from app.core.json_types import JsonObject
+from app.records.audit import public_details
 from app.schemas.agent_runtime_loss import AgentRuntimeLossOut
 from app.schemas.company_admission import RequestSummary
 from app.services.oauth_state import MAX_REDIRECT_URI_LENGTH, MAX_STATE_LENGTH
@@ -594,11 +595,24 @@ class ApprovalRequestOut(BaseModel):
     action_type: str
     details: JsonObject
     status: ApprovalStatus
-    created_at: datetime
+    created_at: datetime | None
     resolved_at: datetime | None = None
     resolved_by: uuid.UUID | None = None
+    execution_outcome: ApprovalExecutionOutcome | None
 
     model_config: ClassVar[ConfigDict] = ConfigDict(from_attributes=True)
+
+    @field_validator("details")
+    @classmethod
+    def _without_private_details(cls, details: JsonObject) -> JsonObject:
+        return public_details(details)
+
+
+class ApprovalRequestPageOut(BaseModel):
+    """One window of company approvals; ``next_cursor`` is null on the last page and never empty."""
+
+    items: list[ApprovalRequestOut]
+    next_cursor: Annotated[str, Field(min_length=1)] | None
 
 
 class ApprovalDecisionRequest(BaseModel):

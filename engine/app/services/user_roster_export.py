@@ -7,6 +7,7 @@ from tempfile import TemporaryFile
 from typing import Final, TextIO
 from uuid import UUID
 
+from app.core.domain.users import UserRole
 from app.dao.agent_dao import agent_dao
 from app.dao.user_dao import UserPagePosition, user_dao
 from app.db.connection import DbConnection
@@ -59,7 +60,9 @@ async def export_user_roster(tenant_id: UUID, search: str, actor: UserRecord) ->
                 if len(rows) <= _PAGE_SIZE:
                     break
                 last = page[-1]
-                after = UserPagePosition(int(last.role in ("member", "agent_admin")), last.created_at, last.id)
+                after = UserPagePosition(
+                    int(last.role in (UserRole.MEMBER, UserRole.AGENT_ADMIN)), last.created_at, last.id
+                )
         output.flush()
         output.seek(0)
         await write_admin_audit(

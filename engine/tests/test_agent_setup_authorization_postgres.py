@@ -60,6 +60,8 @@ async def test_retry_reloads_current_identity_and_tenant_gates(setup_db, setup_h
             await db.execute(
                 "UPDATE agents SET tenant_id = %(tenant)s WHERE id = %(id)s", {"id": agent_id, "tenant": tenant_id}
             )
+        case _:
+            raise AssertionError(gate)
     # When explicit retry is requested.
     response = await setup_http.post(f"/api/agents/{agent_id}/setup/retry")
     # Then fresh security state rejects it without altering the failure.

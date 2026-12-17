@@ -261,6 +261,8 @@ async def test_access_revoked_between_mint_and_redeem(context, monkeypatch, chan
             user.tenant_id = uuid.uuid4()
         case "access_revoked":
             monkeypatch.setattr(tickets, "check_agent_access", AsyncMock(side_effect=HTTPException(403, "denied")))
+        case _:
+            raise AssertionError(change)
     with pytest.raises(HTTPException) as exc:
         await tickets.authorize_binding(binding, agent_id=binding.agent_id, path=binding.path, inline=False)
     assert exc.value.status_code == code

@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import ClassVar, final
 from uuid import UUID
 
+from app.core.domain.users import UserRole
 from app.core.json_types import datetime_from_row, int_from_row, json_as_bool, str_from_row, uuid_from_row
 from app.dao.base import BaseDAO
 from app.db.connection import DbConnection
@@ -11,7 +12,7 @@ from app.records.agent_deletion_request import AgentDeletionRequestRecord, Cance
 
 # A reviewer counts only while a fresh row proves an active, password-cleared org admin of the request company.
 _ELIGIBLE_SQL = (
-    "u.tenant_id = {tenant} AND u.role = 'org_admin' AND u.is_active IS TRUE "
+    f"u.tenant_id = {{tenant}} AND u.role = '{UserRole.ORG_ADMIN}' AND u.is_active IS TRUE "
     "AND i.is_active IS TRUE AND i.must_change_password IS FALSE AND i.is_platform_admin IS FALSE "
     "AND t.is_active IS TRUE"
 )
@@ -202,7 +203,7 @@ class AgentDeletionRequestDAO(BaseDAO[AgentDeletionRequestRecord]):
     async def approvals(self, request: AgentDeletionRequestRecord) -> list[ApprovalRow]:
         async with self.session() as db:
             rows = await db.fetchall(
-                "SELECT a.reviewer_id, a.approved_at, u.display_name, (u.is_genesis AND u.role = 'org_admin') "
+                f"SELECT a.reviewer_id, a.approved_at, u.display_name, (u.is_genesis AND u.role = '{UserRole.ORG_ADMIN}') "
                 f"AS is_genesis, COALESCE(({_ELIGIBLE_PARAM}), FALSE) AS counted "
                 "FROM agent_deletion_request_approvals a "
                 + _REVIEWER_JOIN.format(reviewer="a.reviewer_id")

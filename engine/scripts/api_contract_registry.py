@@ -5,7 +5,7 @@ from enum import IntEnum, StrEnum
 from pydantic import JsonValue, TypeAdapter
 
 from app.api.admin import list_company_picker_options, toggle_company
-from app.api.enterprise import list_invitation_codes_page
+from app.api.enterprise import list_approvals, list_approvals_page, list_invitation_codes_page, resolve_approval
 from app.api.files import list_files_page, list_installed_skills, read_file
 from app.api.pages import list_pages_page
 from app.api.skills import install_from_clawhub, refresh_registry_skill
@@ -20,7 +20,7 @@ from app.core.domain.agents import (
     PermissionAccessLevel,
     PermissionGrantScope,
 )
-from app.core.domain.approvals import ApprovalAction, ApprovalStatus
+from app.core.domain.approvals import ApprovalAction, ApprovalExecutionOutcome, ApprovalStatus
 from app.core.domain.channels import ChannelType
 from app.core.domain.focus import FocusKind, FocusStatus
 from app.core.domain.notifications import BroadcastJobStatus
@@ -129,6 +129,7 @@ ENUM_TYPES: tuple[type[StrEnum | IntEnum], ...] = (
     PermissionAccessLevel,
     PermissionGrantScope,
     ApprovalAction,
+    ApprovalExecutionOutcome,
     ApprovalStatus,
     BillingCode,
     BroadcastJobStatus,
@@ -191,6 +192,9 @@ AUDITED_HTTP_ENDPOINTS = frozenset(
         refresh_registry_skill,
         list_company_picker_options,
         toggle_company,
+        list_approvals,
+        list_approvals_page,
+        resolve_approval,
         list_invitation_codes_page,
         list_pages_page,
         list_installed_skills,

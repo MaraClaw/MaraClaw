@@ -4,7 +4,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 
 from app.core.logging import logger
-from app.core.permissions import evaluate_human_relationship_status
+from app.core.permissions import evaluate_human_relationship_status, evaluate_human_relationship_statuses
 from app.dao.agent_relationship_dao import agent_relationship_dao
 from app.dao.user_dao import user_dao
 from app.records.org import OrgMemberRecord
@@ -12,7 +12,7 @@ from app.services import agent_tools
 from app.services.channels.types import outbound_provider_key
 
 from . import channel_provider_whatsapp, channel_providers
-from .delivery_target import delivery_target, destination_matches
+from .delivery_target import NAME_MATCH_LIMIT, delivery_target, destination_matches
 from .registry import ToolArguments
 
 ChannelSender = Callable[[uuid.UUID, str, str, OrgMemberRecord], Awaitable[str]]
@@ -56,13 +56,24 @@ async def _send_channel_message(agent_id: uuid.UUID, args: ToolArguments) -> str
         return "❌ Please provide message content"
 
     try:
-        relationships = await agent_relationship_dao.list_for_agent_with_members_and_providers(agent_id)
+        fenced = delivery_target.get() is not None
+        if fenced:
+            relationships = await agent_relationship_dao.list_tracked_namesakes(agent_id, member_name, NAME_MATCH_LIMIT)
+            if len(relationships) > 1:
+                return f"❌ More than one member is named {member_name}; nothing was sent"
+        else:
+            relationships = await agent_relationship_dao.list_for_agent_with_members_and_providers(
+                agent_id, member_name=member_name
+            )
         rows: list[tuple[object, OrgMemberRecord, str | None]] = []
         for relationship in relationships:
             member = relationship.member
-            if not member or member.name != member_name or member.status != "active":
+            if not member or member.status != "active":
                 continue
-            status_info = await evaluate_human_relationship_status(relationship)
+            if fenced:
+                (status_info,) = await evaluate_human_relationship_statuses([relationship])
+            else:
+                status_info = await evaluate_human_relationship_status(relationship)
             if status_info["access_status"] == "active":
                 rows.append((relationship, member, _normalize_provider_type(relationship.provider_type)))
 
@@ -91,10 +102,13 @@ async def _send_channel_message(agent_id: uuid.UUID, args: ToolArguments) -> str
                 )
             _relationship, target_member, provider_type = rows[0]
 
-        if delivery_target.get() is not None and not await destination_matches("member", target_member.id):
+        if fenced and not await destination_matches("member", target_member.id):
             return "❌ The channel recipient changed; nothing was sent"
         if provider_type in (None, ""):
             if target_member.user_id:
+                # A planned channel delivery cannot switch to a platform user or rebuild their relationships.
+                if fenced:
+                    return "❌ The channel recipient changed; nothing was sent"
                 platform_user = await user_dao.get_with_identity(target_member.user_id)
                 if platform_user:
                     platform_identifier = platform_user.email or platform_user.display_name or member_name

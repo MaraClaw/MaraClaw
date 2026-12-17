@@ -8,6 +8,11 @@ class AgentNameAvatarProjection(TypedDict):
     avatar_url: str | None
 
 
+class RosterNameProjection(TypedDict):
+    id: UUID
+    name: str
+
+
 class UserNameAvatarProjection(TypedDict):
     id: UUID
     display_name: str

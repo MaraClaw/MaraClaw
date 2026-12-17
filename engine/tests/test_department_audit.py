@@ -207,6 +207,8 @@ def test_fresh_authority_rejection_emits_no_audit(directory, monkeypatch, audit_
             fresh.identity = IdentityRecord(id=uuid4(), must_change_password=True)
         case "tenant":
             fresh.tenant_id = uuid4()
+        case _:
+            raise AssertionError(authority)
     read = AsyncMock(return_value=fresh)
     monkeypatch.setattr(org_departments.user_dao, "get_with_identity", read)
     # When a write is requested using the stale actor.

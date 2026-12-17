@@ -66,7 +66,7 @@ async def _execute_tool_direct(
                 session_id=None,
             )
         if tool_name in ("execute_code", "execute_code_e2b"):
-            logger.info(f"[DirectTool] Executing code ({tool_name}) with arguments: {arguments}")
+            logger.info(f"[DirectTool] Executing code ({tool_name})")
             return await agent_tools._run_with_temp_workspace(
                 agent_id,
                 agent_tenant_id,
@@ -88,7 +88,7 @@ async def _execute_tool_direct(
             return await agent_tools._send_file_to_agent(agent_id, arguments)
         return f"Tool {tool_name} does not support post-approval execution"
     except Exception as error:
-        logger.exception(f"[DirectTool] Error executing {tool_name}: {error}")
+        logger.error(f"[DirectTool] Error executing {tool_name}: {type(error).__name__}")
         return f"Error executing {tool_name}: {error}"
 
 

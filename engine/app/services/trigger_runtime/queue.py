@@ -9,7 +9,7 @@ from uuid import uuid4
 from app.core.domain.triggers import TriggerExecutionStatus
 from app.core.json_types import JsonObject
 from app.dao.trigger_dao import trigger_execution_dao
-from app.records.trigger import AgentTriggerRecord, TriggerExecutionRecord
+from app.records.trigger import AgentTriggerRecord, EnqueueConditions, TriggerExecutionRecord
 
 
 async def enqueue_trigger_execution(
@@ -19,9 +19,11 @@ async def enqueue_trigger_execution(
     idempotency_key: str,
     payload_text: str = "",
     payload_obj: JsonObject | None = None,
+    conditions: EnqueueConditions | None = None,
 ) -> tuple[TriggerExecutionRecord | None, bool]:
     """Insert a generic trigger execution record.
-    ``trigger`` may be an ORM model or record; only ``id`` and ``agent_id`` are read.
+    ``trigger`` may be an ORM model or record; only ``id`` and ``agent_id`` are read. ``conditions`` are enforced and
+    recorded in the same transaction as the insert (see ``TriggerExecutionDAO.try_enqueue``).
     """
     return await trigger_execution_dao.try_enqueue(
         obj_in={
@@ -34,7 +36,8 @@ async def enqueue_trigger_execution(
             "payload": payload_obj if isinstance(payload_obj, dict) else {},
             "payload_text": payload_text[:8000],
             "scheduled_at": datetime.now(UTC),
-        }
+        },
+        conditions=conditions,
     )
 
 

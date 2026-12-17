@@ -243,7 +243,7 @@ class FakeExecutions:
         self.seen: set[tuple[uuid.UUID, str]] = set()
         self.keys: list[str] = []
 
-    async def try_enqueue(self, *, obj_in):
+    async def try_enqueue(self, *, obj_in, conditions=None):
         pair = (obj_in["trigger_id"], obj_in["idempotency_key"])
         if pair in self.seen:
             return None, False

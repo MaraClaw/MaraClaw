@@ -276,6 +276,8 @@ async def test_refusal_precedence_when_every_fact_trips(
                         facts.owner = replace(facts.owner or UserRecord(id=agent.creator_id), is_active=True)
                     case "tenant":
                         facts.tenant = replace(facts.tenant, is_active=True) if facts.tenant is not None else None
+                    case _:
+                        raise AssertionError(name)
 
         return apply
 

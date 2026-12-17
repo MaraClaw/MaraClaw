@@ -36,6 +36,8 @@ async def test_other_failures_keep_provider_backoff(monkeypatch: pytest.MonkeyPa
             monkeypatch.setattr(relay, "_lock_identity", identity.lock_identity)
         case "provider_55p03":
             store.send_error = map_psycopg_error(LockNotAvailable("synthetic provider failure"))
+        case _:
+            raise AssertionError(boundary)
     # When the relay receives a deadlock at acquisition or a lock error from a provider.
     await relay.relay_batch(store.clock)
     # Then it preserves cumulative provider backoff and never checkpoints a failed delivery.

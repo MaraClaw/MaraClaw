@@ -63,17 +63,19 @@ async def publish_notice(actor: UserRecord, request: PublishNoticeIn) -> tuple[O
 
 
 def _update_out(
-    notice: OpenClawUpdateNoticeRecord | None, run: OpenClawUpdateRunRecord | None, access_level: str | None
+    notice: OpenClawUpdateNoticeRecord | None,
+    run: OpenClawUpdateRunRecord | None,
+    access_level: PermissionAccessLevel | None,
 ) -> AgentUpdateOut:
     return AgentUpdateOut(
         notice=notice_out(notice) if notice is not None else None,
         run=run_out(run) if run is not None else None,
         required=notice is not None and notice.mandatory,
-        can_upgrade=access_level == "manage",
+        can_upgrade=access_level == PermissionAccessLevel.MANAGE,
     )
 
 
-async def agent_update(agent: AgentRecord, access_level: str | None) -> AgentUpdateOut:
+async def agent_update(agent: AgentRecord, access_level: PermissionAccessLevel | None) -> AgentUpdateOut:
     """Default gate view: newest outstanding mandatory notice, else the latest optional one."""
     notice = await openclaw_update_notice_dao.selected_for_agent(agent.id)
     run = await openclaw_update_run_dao.active_for_agent(agent.id)
@@ -94,7 +96,7 @@ async def notice_detail(user: UserRecord, notice_id: UUID) -> NoticeDetailOut:
     agents: list[NoticeAgentOut] = []
     for agent in await list_visible_agents(user):
         level = await compute_agent_access_level(user, agent)
-        if level in ("manage", "use"):
+        if level in (PermissionAccessLevel.MANAGE, PermissionAccessLevel.USE):
             agents.append(
                 NoticeAgentOut(
                     agent_id=agent.id, name=agent.name, status=agent.status, update=await agent_update(agent, level)

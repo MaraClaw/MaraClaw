@@ -2,8 +2,10 @@
 
 from copy import deepcopy
 from datetime import datetime
-from typing import Literal, NotRequired, TypedDict
+from typing import Annotated, Literal, NotRequired, TypedDict
 from uuid import UUID
+
+from pydantic import Field
 
 from app.core.domain.agents import (
     AgentAccessReason,
@@ -13,7 +15,7 @@ from app.core.domain.agents import (
     CompanyAccessLevel,
     PermissionAccessLevel,
 )
-from app.core.domain.approvals import ApprovalStatus
+from app.core.domain.approvals import ApprovalExecutionOutcome, ApprovalStatus
 from app.core.domain.gateway import GatewayMessageStatus
 from app.core.domain.users import UserRole
 from app.core.json_types import JsonObject
@@ -176,7 +178,7 @@ class PermissionScopeName(TypedDict):
 
 
 class DepartmentAccess(PermissionScopeName):
-    access_level: Literal["use"]
+    access_level: Literal[PermissionAccessLevel.USE]
 
 
 class PermissionDepartmentFields(TypedDict):
@@ -234,12 +236,21 @@ class AgentApprovalResponse(TypedDict):
     created_at: str | None
     resolved_at: str | None
     resolved_by: str | None
+    execution_outcome: ApprovalExecutionOutcome | None
+
+
+class AgentApprovalPageResponse(TypedDict):
+    """One window of an agent's approval history; ``next_cursor`` is null on the last page and never empty."""
+
+    items: list[AgentApprovalResponse]
+    next_cursor: Annotated[str, Field(min_length=1)] | None
 
 
 class AgentApprovalResolvedResponse(TypedDict):
     id: str
     status: ApprovalStatus
     resolved_at: str | None
+    execution_outcome: ApprovalExecutionOutcome | None
 
 
 class AgentApiKeyResponse(TypedDict):

@@ -118,7 +118,7 @@ class PlatformAdminOut(BaseModel):
     id: uuid.UUID
     email: str | None = None
     display_name: str | None = None
-    role: str
+    role: UserRole
     is_active: bool
     is_genesis: bool = False
     created_at: datetime | None = None
@@ -157,7 +157,7 @@ class PlatformSettingsUpdate(BaseModel):
 @router.get("/companies", response_model=list[CompanyStats])
 async def list_companies(
     q: str | None = None,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> list[CompanyStats]:
     """List companies with stats. ``q`` is prefix full-text search on name and slug."""
     _ = current_user
@@ -169,7 +169,7 @@ async def list_companies_page(
     q: str | None = None,
     limit: int = DEFAULT_PAGE_SIZE,
     cursor: str | None = None,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> CompanyPageOut:
     """Keyset page (``created_at DESC, id DESC``) with stats; ``q`` returns a ranked top 50 and no cursor."""
     _ = current_user
@@ -181,7 +181,7 @@ async def list_company_picker_options(
     q: str | None = None,
     limit: int = DEFAULT_PAGE_SIZE,
     cursor: str | None = None,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> CompanyOptionPageOut:
     """Stats-free picker page with the ``/companies/page`` keyset, search and limit clamp."""
     _ = current_user
@@ -191,7 +191,7 @@ async def list_company_picker_options(
 @router.get("/companies/{company_id}/stats", response_model=CompanyStats)
 async def get_company_stats_route(
     company_id: uuid.UUID,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> CompanyStats:
     """Stats for one company."""
     _ = current_user
@@ -204,7 +204,7 @@ async def get_company_stats_route(
 @router.post("/companies", response_model=CompanyCreateResponse, status_code=201)
 async def create_company(
     data: CompanyCreateRequest,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
     client_ip: str | None = Depends(get_client_ip),
 ):
     """Create a company of the chosen tier and its genesis org admin (platform admin only).
@@ -266,7 +266,7 @@ async def create_company(
 @router.post("/platform-admins", response_model=PlatformAdminCreateResponse, status_code=201)
 async def create_platform_admin(
     data: PlatformAdminCreateRequest,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
     client_ip: str | None = Depends(get_client_ip),
 ):
     """Create another platform admin. Only the genesis platform admin may call this."""
@@ -288,7 +288,7 @@ async def create_platform_admin(
         target_type="user",
         target_id=provisioned.user.id,
         changes={
-            "role": field_change(None, "platform_admin"),
+            "role": field_change(None, UserRole.PLATFORM_ADMIN),
             "admin_email": field_change(None, provisioned.admin_email),
         },
         details={"must_change_password": True},
@@ -302,7 +302,7 @@ async def create_platform_admin(
 
 
 @router.get("/platform-admins", response_model=list[PlatformAdminOut])
-async def list_platform_admins(current_user: UserRecord = Depends(require_role("platform_admin"))):
+async def list_platform_admins(current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN))):
     """List platform admins. Any platform admin may read; genesis is marked."""
     _ = current_user
     users = await user_dao.list_by_role(UserRole.PLATFORM_ADMIN)
@@ -324,7 +324,7 @@ async def list_platform_admins(current_user: UserRecord = Depends(require_role("
 async def set_platform_admin_active(
     user_id: uuid.UUID,
     data: AdminActiveUpdate,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
     client_ip: str | None = Depends(get_client_ip),
 ):
     """Activate or deactivate another platform admin. Genesis platform admin only."""
@@ -362,13 +362,13 @@ async def list_admin_audit_logs_page(
     cursor: str | None = None,
     start_at: str | None = None,
     end_at: str | None = None,
-    current_user: UserRecord = Depends(require_admin_audit_role("platform_admin")),
+    current_user: UserRecord = Depends(require_admin_audit_role(UserRole.PLATFORM_ADMIN)),
 ) -> AdminAuditPageOut:
     """Seek older events; refresh without a cursor to include newly committed events."""
     _ = current_user
     return await list_admin_audit_page(
         AdminAuditScope(
-            role="platform_admin",
+            role=UserRole.PLATFORM_ADMIN,
             tenant_id=tenant_id,
             actor_id=actor_id,
             action=action,
@@ -388,7 +388,7 @@ async def list_admin_audit_logs(
     action: str | None = None,
     target_type: str | None = None,
     limit: int = 100,
-    current_user: UserRecord = Depends(require_admin_audit_role("platform_admin")),
+    current_user: UserRecord = Depends(require_admin_audit_role(UserRole.PLATFORM_ADMIN)),
 ):
     """List admin action logs (who / what / when / field changes)."""
     _ = current_user
@@ -406,7 +406,7 @@ async def list_admin_audit_logs(
 async def toggle_company(
     company_id: uuid.UUID,
     data: CompanyActivationRequest,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
     client_ip: str | None = Depends(get_client_ip),
 ) -> CompanyActivationOut:
     """Enable or disable a company."""
@@ -439,7 +439,7 @@ async def toggle_company(
 @router.get("/companies/{company_id}/agent-sections", response_model=CompanyAgentSections)
 async def get_company_agent_sections_route(
     company_id: uuid.UUID,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> CompanyAgentSections:
     """Canonical agent page sections and the ones hidden from the company's members."""
     _ = current_user
@@ -453,7 +453,7 @@ async def get_company_agent_sections_route(
 async def update_company_agent_sections_route(
     company_id: uuid.UUID,
     data: CompanyAgentSectionsUpdate,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
     client_ip: str | None = Depends(get_client_ip),
 ) -> CompanyAgentSections:
     """Replace the hidden agent sections (422 for unknown ids or when every section would be hidden)."""
@@ -478,7 +478,7 @@ async def update_company_agent_sections_route(
 
 @router.get("/metrics/timeseries", response_model=list[AdminTimeseriesPoint])
 async def get_platform_timeseries(
-    start_date: datetime, end_date: datetime, current_user: UserRecord = Depends(require_role("platform_admin"))
+    start_date: datetime, end_date: datetime, current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN))
 ) -> list[AdminTimeseriesPoint]:
     """Get daily platform metrics within a date range.
 
@@ -550,7 +550,7 @@ async def get_platform_timeseries(
 
 @router.get("/metrics/leaderboards", response_model=AdminLeaderboardsResponse)
 async def get_platform_leaderboards(
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> AdminLeaderboardsResponse:
     """Get Top 20 token consuming companies and agents."""
     _ = current_user
@@ -590,7 +590,7 @@ async def get_platform_leaderboards(
 
 @router.get("/metrics/enhanced", response_model=AdminEnhancedMetricsResponse)
 async def get_enhanced_metrics(
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> AdminEnhancedMetricsResponse:
     """Enhanced platform metrics: retention, avg tokens/session,
     channel distribution, tool categories, and churn warnings.
@@ -642,7 +642,7 @@ async def get_enhanced_metrics(
 
 
 @router.get("/platform-settings", response_model=PlatformSettingsOut)
-async def get_platform_settings(current_user: UserRecord = Depends(require_role("platform_admin"))):
+async def get_platform_settings(current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN))):
     """Get platform-level settings."""
     _ = current_user
     settings: dict[str, bool] = {}
@@ -659,7 +659,7 @@ async def get_platform_settings(current_user: UserRecord = Depends(require_role(
 @router.put("/platform-settings", response_model=PlatformSettingsOut)
 async def update_platform_settings(
     data: PlatformSettingsUpdate,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
     client_ip: str | None = Depends(get_client_ip),
 ):
     """Update platform-level settings."""

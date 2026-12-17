@@ -8,6 +8,7 @@ import { toast } from 'sonner'
 import { RequestErrorToast } from '@/components/request-error-toast'
 import { userFacingRequestError } from '@/lib/http'
 import { showRequestError } from '@/lib/request-error-toast'
+import { AgentApprovals } from '@/components/agent-approvals'
 import { AgentDepartmentAccess } from '@/components/agent-department-access'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -19,9 +20,7 @@ import type { AgentSharingMode } from '@/lib/engine-contracts.generated'
 import {
   getAgentPermissions,
   handoverAgent,
-  listAgentApprovals,
   listPermissionCandidates,
-  resolveAgentApproval,
   updateAgentPermissions,
   type AgentOut,
 } from '@/lib/workspace-api'
@@ -33,7 +32,7 @@ type AccessDraft = {
 }
 
 export function AgentPermissionsPage() {
-  const { t: translate, owned } = useTranslation()
+  const { t: translate } = useTranslation()
   const session = useWorkspaceSession()
   const { agent } = useOutletContext<{ agent: AgentOut }>()
   const { user } = useAuth()
@@ -58,11 +57,6 @@ export function AgentPermissionsPage() {
     queryKey: ['perm-candidates', agent.id],
     queryFn: () => listPermissionCandidates(agent.id),
     enabled: canManage,
-  })
-  const approvals = useQuery({
-    queryKey: ['approvals', agent.id],
-    queryFn: () => listAgentApprovals(agent.id),
-    enabled: isCreator,
   })
 
   const save = useMutation({
@@ -195,49 +189,7 @@ export function AgentPermissionsPage() {
         </div>
       ) : null}
 
-      {isCreator ? (
-        <div className="space-y-2">
-          <h3 className="text-sm font-semibold">{translate("Approvals")}</h3>
-          {approvals.isError ? <RequestErrorToast error={approvals.error} message="Unable to load approval requests. Try again." /> : null}
-          {!approvals.isError && (approvals.data ?? []).length === 0 ? (
-            <p className="text-sm text-muted-foreground">{translate("No approval requests.")}</p>
-          ) : (
-            <ul className="space-y-2">
-              {(approvals.data ?? []).map((item) => (
-                <li key={item.id} className="rounded-xl border border-border px-3 py-2 text-sm">
-                  <div className="flex items-center justify-between gap-2">
-                    <span>{item.action_type ?? translate("action")}</span>
-                <Badge variant="soft">{item.status ? owned(item.status) : null}</Badge>
-                  </div>
-                  {item.status === 'pending' ? (
-                    <div className="mt-2 flex gap-2">
-                      <Button
-                        size="sm"
-                        onClick={() =>
-                          session.isCurrent() && void resolveAgentApproval(agent.id, item.id, 'approve').then(session.effect(() =>
-                            queryClient.invalidateQueries({ queryKey: ['approvals', agent.id] }),
-                          )).catch(session.effect((error: unknown) => showRequestError(userFacingRequestError(error, translate("Unable to approve this request.")), error)))
-                        }
-                      >
-                        {translate("Approve")}</Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() =>
-                          session.isCurrent() && void resolveAgentApproval(agent.id, item.id, 'reject').then(session.effect(() =>
-                            queryClient.invalidateQueries({ queryKey: ['approvals', agent.id] }),
-                          )).catch(session.effect((error: unknown) => showRequestError(userFacingRequestError(error, translate("Unable to reject this request.")), error)))
-                        }
-                      >
-                        {translate("Reject")}</Button>
-                    </div>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      ) : null}
+      {isCreator ? <AgentApprovals key={agent.id} agentId={agent.id} /> : null}
     </div>
   )
 }

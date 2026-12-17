@@ -11,6 +11,7 @@ from uuid import UUID
 from fastapi import HTTPException
 from pydantic import SecretStr
 
+from app.core.domain.agents import PermissionAccessLevel
 from app.core.domain.channels import ChannelType, channel_identity_namespace
 from app.core.permissions import compute_agent_access_level
 from app.core.security import load_user_principal
@@ -109,8 +110,8 @@ async def private_reply_destination(agent: AgentRecord, config: ChannelConfigRec
             raise
         raise ProviderPermanentError(provider, "sender_access_revoked") from None
     if principal.tenant_id != agent.tenant_id or await compute_agent_access_level(principal, agent) not in {
-        "manage",
-        "use",
+        PermissionAccessLevel.MANAGE,
+        PermissionAccessLevel.USE,
     }:
         raise ProviderPermanentError(provider, "sender_access_revoked")
     return route.chat_id

@@ -81,6 +81,8 @@ async def test_owner_and_nullable_identity_contract(principal, monkeypatch, owne
             owner = replace(principal, identity_id=identity.id, identity=identity)
         case "legacy":
             pass
+        case _:
+            raise AssertionError(owner_state)
     lookup = AsyncMock(return_value=owner)
     monkeypatch.setattr(eligibility.user_dao, "get_with_identity", lookup)
     agent = AgentRecord(id=uuid4(), name="Owner", creator_id=principal.id, status=AgentStatus.STOPPED)
@@ -135,6 +137,8 @@ async def test_snapshot_policy_matches_fresh_path_for_company_and_transfer(princ
                 "tenant_inactive",
                 "transfer_pending",
             )
+        case _:
+            raise AssertionError(state)
     monkeypatch.setattr(eligibility.company_admission_dao, "tenant", AsyncMock(return_value=tenant))
     monkeypatch.setattr(
         eligibility.company_transfer_cleanup_dao, "is_pending", AsyncMock(return_value=transfer_pending)
@@ -203,6 +207,8 @@ async def test_policy_reads_committed_postgres_state_despite_cached_principal(ch
                 await fixture.db.second.execute(
                     "UPDATE agents SET expires_at=now()-interval '1 second',is_expired=FALSE"
                 )
+            case _:
+                raise AssertionError(state)
     agent = replace(fixture.db.agent, tenant_id=fixture.tenant_id)
     async with transaction(fixture.db.first):
         if state == "expired":

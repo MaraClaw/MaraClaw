@@ -59,6 +59,8 @@ async def test_model_row_substitution_fails_on_every_secret_read(db: DbConnectio
                 await models.list_for_tenant(company)
             case "get_subscription_for_tenant":
                 await models.get_subscription_for_tenant(company, auth_kind="api_key")
+            case _:
+                raise AssertionError(reader)
 
     with pytest.raises(StoredCredentialError):
         await read()
@@ -174,6 +176,8 @@ async def test_channel_field_substitution_fails_on_every_secret_read(db: DbConne
                 await channels.get_for_admission(config.id)
             case "load_stream_rows":
                 await channels.load_stream_rows([config.id], ChannelType.WECOM, lambda _authority: True)
+            case _:
+                raise AssertionError(reader)
 
     with pytest.raises(StoredCredentialError):
         await read()

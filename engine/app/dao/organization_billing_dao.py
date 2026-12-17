@@ -3,6 +3,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
+from app.core.domain.users import UserRole
 from app.core.json_types import datetime_from_row, int_from_row, str_from_row, uuid_from_row
 from app.core.notification_kinds import NotificationKind
 from app.db.session import connection_ctx
@@ -58,8 +59,8 @@ class OrganizationBillingDAO:
         """Re-evaluate under the tenant lock. A notice goes to the active genesis admin or first active deputy."""
         async with connection_ctx() as db:
             row = await db.fetchone(
-                """SELECT e.*,t.tier,(SELECT u.id FROM users u JOIN identities i ON i.id=u.identity_id
-                    WHERE u.tenant_id=e.tenant_id AND u.role='org_admin' AND u.is_active AND i.is_active
+                f"""SELECT e.*,t.tier,(SELECT u.id FROM users u JOIN identities i ON i.id=u.identity_id
+                    WHERE u.tenant_id=e.tenant_id AND u.role='{UserRole.ORG_ADMIN}' AND u.is_active AND i.is_active
                     ORDER BY u.is_genesis DESC,u.id LIMIT 1) AS admin_id """
                 + _DUE
                 + " AND e.tenant_id=%(tenant)s",

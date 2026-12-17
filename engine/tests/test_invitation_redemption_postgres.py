@@ -220,6 +220,8 @@ async def test_stale_applicant_snapshot_is_revalidated_under_locks(admission_sce
             await scenario.db.execute(
                 "UPDATE tenants SET is_default_end_user_org=false WHERE id=%(id)s", {"id": scenario.source_id}
             )
+        case _:
+            raise AssertionError(drift)
 
     # When the stale snapshot is used for redemption.
     with pytest.raises(HTTPException) as refused:

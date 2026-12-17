@@ -56,7 +56,7 @@ async def _ensure_platform_user(identity: IdentityRecord) -> UserRecord:
     """Ensure a MaraClaw platform_admin membership for the identity."""
     maraclaw = await _require_maraclaw()
     users = await user_dao.get_by_identity_id(identity.id, include_identity=True)
-    platform_user = next((u for u in users if u.role == "platform_admin"), None)
+    platform_user = next((u for u in users if u.role == UserRole.PLATFORM_ADMIN), None)
     if platform_user:
         updates: dict[str, object] = {}
         if not platform_user.is_active:

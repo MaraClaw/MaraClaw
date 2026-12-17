@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from functools import partial
 
 from app.core.domain.okr import CollectionDeliveryStatus as Status, CollectionTargetKind as Kind
 from app.core.logging import logger
+from app.dao.agent_agent_relationship_dao import agent_agent_relationship_dao
+from app.dao.agent_relationship_dao import agent_relationship_dao
 from app.dao.okr_collection_delivery_dao import DeliveryFence, okr_collection_delivery_dao as ledger
 from app.db.session import optional_connection_ctx
 from app.records.agent import AgentRecord
@@ -41,6 +43,8 @@ MAX_SEND_ATTEMPTS = 5
 """Times one recipient is sent to before a provider that keeps refusing makes the failure final."""
 CLAIM_BATCH = 25
 """Recipients read from the ledger at a time."""
+PLAN_BATCH = 25
+"""Recipients read from the roster, and handed to the ledger, at a time while a collection is planned."""
 DETAIL_LIMIT = 500
 
 
@@ -77,6 +81,22 @@ def _intended(
     ]
 
 
+async def _roster_batches(okr_agent_id: uuid.UUID) -> AsyncIterator[list[PlannedTarget]]:
+    """The audience of a collection a page at a time, members first and then digital employees.
+
+    Pages follow ids, so no page needs the names before it; each recipient carries its folded name, which is how the
+    ledger numbers the plan in the order ``_intended`` gives a complete roster.
+    """
+    after: uuid.UUID | None = None
+    while page := await agent_relationship_dao.list_tracked_member_page(okr_agent_id, after, PLAN_BATCH):
+        yield [PlannedTarget(Kind.MEMBER, member["id"], member["name"].casefold()) for member in page]
+        after = page[-1]["id"]
+    after = None
+    while page := await agent_agent_relationship_dao.list_tracked_target_page(okr_agent_id, after, PLAN_BATCH):
+        yield [PlannedTarget(Kind.AGENT, agent["id"], agent["name"].casefold()) for agent in page]
+        after = page[-1]["id"]
+
+
 async def run_collection(run: CollectionRun, *, guard: Callable[[], None]) -> DeliveryTally:
     """Send every reminder the execution has not settled yet and return where each recipient stands.
 
@@ -86,9 +106,8 @@ async def run_collection(run: CollectionRun, *, guard: Callable[[], None]) -> De
     async with optional_connection_ctx():
         okr_agent = await collection.load_okr_agent(run.tenant_id)
         planned = await ledger.planned(run.fence.execution_id)
-        roster = [] if planned else _intended(*await collection.tracked_roster(okr_agent.id))
     if not planned:
-        _ = await ledger.plan(run.fence, roster)
+        _ = await ledger.plan(run.fence, _roster_batches(okr_agent.id))
     _ = await ledger.recover_interrupted(run.fence)
     turn = _Turn(run, okr_agent, guard)
     while batch := await ledger.claim_open(run.fence, CLAIM_BATCH):
@@ -127,20 +146,39 @@ async def _resolve(turn: _Turn, delivery: OkrCollectionDeliveryRecord) -> Remind
             return await resolve_agent(turn.okr_agent, turn.run.tenant_id, delivery.target_id)
 
 
-async def _send(turn: _Turn, reminder: Reminder) -> str:
-    check_lease = partial(ledger.check_lease, turn.run.fence)
+@dataclass(frozen=True, slots=True)
+class Handoff:
+    """What one send runs under: the OKR agent it is sent as, the day it asks for and the recheck that the sender still
+    owns the collection."""
+
+    okr_agent: AgentRecord
+    report_day: date
+    check_lease: Callable[[], Awaitable[None]]
+    deduplicate_pending: bool = True
+
+
+async def send_reminder(handoff: Handoff, reminder: Reminder) -> str:
+    """Send one reminder to the recipient that was resolved: the name-addressed tool refuses a destination that changed
+    since, and rechecks the lease right before each request. Shared by every flow that settles sends one at a time."""
+    check_lease = handoff.check_lease
     match reminder:
         case MemberReminder(member=member, platform_name=platform_name):
             target = (
-                DeliveryTarget("user", member.user_id, check_lease)
+                DeliveryTarget("user", member.user_id, check_lease, tracked_member_id=member.id)
                 if platform_name is not None and member.user_id is not None
                 else DeliveryTarget("member", member.id, check_lease)
             )
             with delivery_target.set(target):
-                return await collection.remind_member(turn.okr_agent.id, member, platform_name, turn.run.report_day)
+                return await collection.remind_member(handoff.okr_agent.id, member, platform_name, handoff.report_day)
         case AgentReminder(agent=agent):
-            with delivery_target.set(DeliveryTarget("agent", agent.id, check_lease)):
-                return await collection.remind_agent(turn.okr_agent.id, agent, turn.run.report_day)
+            target = DeliveryTarget("agent", agent.id, check_lease, deduplicate_pending=handoff.deduplicate_pending)
+            with delivery_target.set(target):
+                return await collection.remind_agent(handoff.okr_agent.id, agent, handoff.report_day)
+
+
+async def _send(turn: _Turn, reminder: Reminder) -> str:
+    handoff = Handoff(turn.okr_agent, turn.run.report_day, partial(ledger.check_lease, turn.run.fence))
+    return await send_reminder(handoff, reminder)
 
 
 def _outcome(result: str, attempts: int) -> DeliveryOutcome:

@@ -27,7 +27,9 @@ from starlette.datastructures import Headers
 
 from app.api.multipart_body import MULTIPART_OVERHEAD_BYTES, MultipartBodyRoute
 from app.config import get_settings
+from app.core.domain.agents import PermissionAccessLevel
 from app.core.domain.documents import DocumentScope, DocumentType
+from app.core.domain.users import UserRole
 from app.core.logging import logger
 from app.core.permissions import check_agent_access
 from app.core.security import decode_access_token, get_current_user, load_user_from_access_token, security
@@ -144,7 +146,9 @@ async def _read_text_within_limit(storage: StorageBackend, key: str) -> str:
     return (await _read_bytes_within_limit(storage, key)).decode("utf-8", errors="replace")
 
 
-async def _fresh_agent_authority(current_user: UserRecord, agent: AgentRecord) -> tuple[UserRecord, AgentRecord, str]:
+async def _fresh_agent_authority(
+    current_user: UserRecord, agent: AgentRecord
+) -> tuple[UserRecord, AgentRecord, PermissionAccessLevel]:
     from app.api.skills import _fresh_import_actor
 
     actor = await _fresh_import_actor(current_user)
@@ -176,8 +180,8 @@ async def _persist_workspace_revision(
             actor, _, level = await _fresh_agent_authority(current_user, agent)
             if (
                 operation == "delete"
-                and level != "manage"
-                and actor.role not in ("platform_admin", "org_admin", "super_admin")
+                and level != PermissionAccessLevel.MANAGE
+                and actor.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN, "super_admin")
             ):
                 raise HTTPException(403, "Only agent managers or admins can delete files")
         if source_revision is not None:
@@ -426,7 +430,11 @@ async def _require_agent_file_delete_access(
 ) -> AgentRecord:
     """Allow destructive workspace file operations only for managers/admins."""
     _agent, access_level = await check_agent_access(current_user, agent_id)
-    if access_level == "manage" or current_user.role in ("platform_admin", "org_admin", "super_admin"):
+    if access_level == PermissionAccessLevel.MANAGE or current_user.role in (
+        UserRole.PLATFORM_ADMIN,
+        UserRole.ORG_ADMIN,
+        "super_admin",
+    ):
         return _agent
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
@@ -1064,7 +1072,7 @@ async def write_file(
         )
     require_member_visible_path(agent_id, path)
     if is_enterprise_visible_path(path):
-        if current_user.role not in ("platform_admin", "org_admin"):
+        if current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
             raise HTTPException(status_code=403, detail="Only admins can edit enterprise knowledge base")
         if path == "enterprise_info":
             raise HTTPException(status_code=400, detail="Cannot overwrite enterprise_info root")
@@ -1206,7 +1214,7 @@ async def delete_file(
             detail="Focus is stored in the system database. Use the Focus API.",
         )
     require_member_visible_path(agent_id, path)
-    if is_enterprise_visible_path(path) and current_user.role not in ("platform_admin", "org_admin"):
+    if is_enterprise_visible_path(path) and current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         raise HTTPException(status_code=403, detail="Only admins can delete enterprise knowledge base files")
     if path == "enterprise_info":
         raise HTTPException(status_code=400, detail="Cannot delete enterprise_info root")
@@ -1408,7 +1416,7 @@ async def _recheck_enterprise_admin(current_user: UserRecord, denied: str) -> No
     async with optional_connection_ctx() as conn:
         if conn is not None:
             actor = await _fresh_import_actor(current_user)
-            if actor.role not in ("platform_admin", "org_admin"):
+            if actor.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
                 raise HTTPException(status_code=403, detail=denied)
 
 
@@ -1462,7 +1470,7 @@ async def upload_enterprise_kb_file(
 ) -> FileUploadResponse:
     """Upload a file to enterprise knowledge base (tenant-scoped)."""
     # Only admin can upload to enterprise KB
-    if current_user.role not in ("platform_admin", "org_admin"):
+    if current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         raise HTTPException(status_code=403, detail="Only admins can upload to enterprise knowledge base")
     if not current_user.tenant_id:
         raise HTTPException(status_code=400, detail="No tenant associated")
@@ -1531,7 +1539,7 @@ async def write_enterprise_file(
     current_user: UserRecord = Depends(get_current_user),
 ) -> FilePathAcknowledgement:
     """Write content to an enterprise file (tenant-scoped)."""
-    if current_user.role not in ("platform_admin", "org_admin"):
+    if current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         raise HTTPException(status_code=403, detail="Only admins can edit enterprise knowledge base")
     if not current_user.tenant_id:
         raise HTTPException(status_code=400, detail="No tenant associated")
@@ -1548,7 +1556,7 @@ async def delete_enterprise_file(
     current_user: UserRecord = Depends(get_current_user),
 ) -> FilePathAcknowledgement:
     """Delete an enterprise knowledge base file (tenant-scoped)."""
-    if current_user.role not in ("platform_admin", "org_admin"):
+    if current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         raise HTTPException(status_code=403, detail="Only admins can delete enterprise knowledge base files")
     if not current_user.tenant_id:
         raise HTTPException(status_code=400, detail="No tenant associated")

@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import ClassVar, TypedDict, final, override
 from uuid import UUID
 
+from app.core.domain.users import UserRole
 from app.core.json_types import int_from_row, str_findall, str_from_row, str_from_row_opt, uuid_from_row
 from app.core.row_memo import memo_drop, memo_get, memo_set
 from app.core.single_flight import SingleFlight
@@ -52,7 +53,7 @@ class TenantUsageStats:
     org_admin_email: str | None = None
 
 
-_USAGE_STATS_SQL = """
+_USAGE_STATS_SQL = f"""
 SELECT t.id AS tenant_id,
        COALESCE(u.user_count, 0) AS user_count,
        COALESCE(u.active_user_count, 0) AS active_user_count,
@@ -74,7 +75,7 @@ LEFT JOIN (
 LEFT JOIN (
     SELECT DISTINCT ON (u.tenant_id) u.tenant_id, i.email
     FROM users u JOIN identities i ON i.id = u.identity_id
-    WHERE u.tenant_id = ANY(%(ids)s) AND u.role = 'org_admin'
+    WHERE u.tenant_id = ANY(%(ids)s) AND u.role = '{UserRole.ORG_ADMIN}'
     ORDER BY u.tenant_id, u.created_at ASC NULLS LAST, u.id
 ) o ON o.tenant_id = t.id
 """

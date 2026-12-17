@@ -84,10 +84,10 @@ def _patch_a2a_daos(
             return [target_agent]
         return []
 
-    async def list_for_agent(agent_id):
-        if agent_id == source_agent.id and rel is not None:
-            return [rel]
-        return []
+    async def get_for_agent_and_target(agent_id, target_agent_id):
+        if agent_id == source_agent.id and rel is not None and rel.target_agent_id == target_agent_id:
+            return rel
+        return None
 
     async def list_for_agent_with_targets(agent_id):
         return []
@@ -117,8 +117,8 @@ def _patch_a2a_daos(
             side_effect=list_by_names_for_tenant,
         ),
         patch(
-            "app.services.agent_tool_exec.a2a_context.agent_agent_relationship_dao.list_for_agent",
-            side_effect=list_for_agent,
+            "app.services.agent_tool_exec.a2a_context.agent_agent_relationship_dao.get_for_agent_and_target",
+            side_effect=get_for_agent_and_target,
         ),
         patch(
             "app.services.agent_tool_exec.a2a_context.agent_agent_relationship_dao.list_for_agent_with_targets",
@@ -354,9 +354,9 @@ async def test_no_relationship_returns_error():
             stack.enter_context(p)
         stack.enter_context(
             patch(
-                "app.services.agent_tool_exec.a2a_context.agent_agent_relationship_dao.list_for_agent",
+                "app.services.agent_tool_exec.a2a_context.agent_agent_relationship_dao.get_for_agent_and_target",
                 new_callable=AsyncMock,
-                return_value=[],
+                return_value=None,
             )
         )
         result = await _send_message_to_agent(
@@ -657,7 +657,7 @@ async def test_execute_tool_failure_writes_system_message(monkeypatch):
         inserted.append(kwargs)
         return SimpleNamespace(**kwargs)
 
-    async def list_rels(_agent_id):
+    async def list_rels(_agent_id, **_kwargs):
         return []
 
     monkeypatch.setattr(

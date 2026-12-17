@@ -12,7 +12,7 @@ from tests.test_enterprise_transaction_boundaries import _actor, _model, owned_p
 __all__ = ["owned_pool"]
 
 from app.api import enterprise
-from app.core.domain.approvals import ApprovalAction, ApprovalStatus
+from app.core.domain.approvals import ApprovalAction, ApprovalExecutionOutcome, ApprovalStatus
 from app.core.domain.users import UserRole
 from app.dao.audit_log_dao import audit_log_dao
 from app.dao.user_dao import user_dao
@@ -21,6 +21,7 @@ from app.records.agent import AgentRecord
 from app.records.audit import ApprovalRequestRecord
 from app.records.user import UserRecord
 from app.services import autonomy_service as autonomy_module, notification_service
+from app.services.approval_execution import ApprovalExecution
 from app.services.subscription_boundaries import fresh_subscription_actor
 
 
@@ -77,7 +78,7 @@ async def test_approval_audit_is_atomic_and_remote_work_follows_commit(monkeypat
         assert effects == ["resolved", "audited"]
         async with session.connection_ctx():
             pass
-        return "executed"
+        return ApprovalExecution(ApprovalExecutionOutcome.UNKNOWN, "executed")
 
     async def notify(**kwargs):
         assert session.get_connection() is None
@@ -91,7 +92,7 @@ async def test_approval_audit_is_atomic_and_remote_work_follows_commit(monkeypat
     monkeypatch.setattr(audit_log_dao, "create", audit)
     execution = AsyncMock(side_effect=execute)
     notification = AsyncMock(side_effect=notify)
-    monkeypatch.setattr(service, "_execute_approved_action", execution)
+    monkeypatch.setattr(autonomy_module, "execute_approval", execution)
     monkeypatch.setattr(notification_service, "send_notification", notification)
     if outcome == "commit_error":
         monkeypatch.setattr(owned_pool.raw, "commit", AsyncMock(side_effect=RuntimeError("commit failed")))

@@ -4,12 +4,15 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from hmac import digest
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException
 
+from app.config import get_settings
+from app.core.domain.users import UserRole
 from app.core.json_types import json_loads_object
 from app.dao.admin_audit_dao import admin_audit_log_dao
 from app.records.audit import AdminAuditLogRecord
@@ -17,7 +20,7 @@ from app.services.admin_audit_pagination import MAX_CURSOR_LENGTH, AdminAuditSco
 
 _NOW = datetime(2026, 10, 24, 12, 0, 0, 123456, tzinfo=UTC)
 _SCOPE = AdminAuditScope(
-    role="platform_admin", tenant_id=uuid4(), actor_id=uuid4(), action="tenant_create", target_type="tenant"
+    role=UserRole.PLATFORM_ADMIN, tenant_id=uuid4(), actor_id=uuid4(), action="tenant_create", target_type="tenant"
 )
 
 
@@ -57,6 +60,22 @@ async def test_cursor_uses_last_visible_row_and_preserves_microseconds(monkeypat
     assert query.await_args.kwargs["before"] == (_NOW, UUID(int=2))
     assert [item.id for item in older.items] == [UUID(int=1)]
     assert older.next_cursor is None
+
+
+async def test_cursor_scope_names_the_role_as_stored_and_the_signature_covers_that_text(monkeypatch, rows):
+    # Given a cursor issued for the platform-admin scope.
+    monkeypatch.setattr(admin_audit_log_dao, "list_page", AsyncMock(return_value=rows))
+    page = await list_admin_audit_page(_SCOPE, limit=2)
+    assert page.next_cursor is not None
+    # When its public JSON is read.
+    payload = json_loads_object(b64decode(page.next_cursor + "=" * (-len(page.next_cursor) % 4), altchars=b"-_"))
+    scope = payload["scope"]
+    assert isinstance(scope, dict)
+    # Then the role is the stored name, and the signature is the HMAC of exactly that compact scope text,
+    # so a cursor issued before roles were an enum verifies the same way.
+    assert scope["role"] == "platform_admin"
+    signed = f"admin-audit-v3:{json.dumps(scope, separators=(',', ':'))}:{_NOW.isoformat()}:{UUID(int=2)}"
+    assert payload["signature"] == digest(get_settings().JWT_SECRET_KEY.encode(), signed.encode(), "sha256").hex()
 
 
 @pytest.mark.parametrize("count", [0, 1, 2])
@@ -99,7 +118,7 @@ async def test_malformed_cursor_fails_before_query(monkeypatch, cursor):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"role": "org_admin"},
+        {"role": UserRole.ORG_ADMIN},
         {"tenant_id": uuid4()},
         {"tenant_id": None},
         {"actor_id": uuid4()},

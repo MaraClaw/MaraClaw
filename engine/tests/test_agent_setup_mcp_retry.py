@@ -31,6 +31,8 @@ async def test_exact_retry_refuses_nonretryable_or_changed_ownership(lifecycle, 
     db, _actor, _tenant, foreign, _identity = lifecycle
     agent = await warning(lifecycle, "unsupported_remote_transport" if gate == "unsupported" else "connection_failed")
     match gate:
+        case "unsupported":
+            pass
         case "expired":
             await db.execute("UPDATE agents SET expires_at=clock_timestamp() WHERE id=%(id)s", {"id": agent.id})
         case "owner_changed":
@@ -42,6 +44,8 @@ async def test_exact_retry_refuses_nonretryable_or_changed_ownership(lifecycle, 
                 "UPDATE agents SET tenant_id=%(tenant)s WHERE id=%(id)s", {"tenant": foreign, "id": agent.id}
             )
             await db.execute("UPDATE users SET tenant_id=%(tenant)s WHERE id=%(id)s", {"tenant": foreign, "id": _actor})
+        case _:
+            raise AssertionError(gate)
     response = await mcp_http.post(f"/api/agents/{agent.id}/setup/mcp-retry", json={"server_id": "vendor/qa"})
     assert response.status_code == 409
     expected = "agent_setup_mcp_not_retryable" if gate == "unsupported" else "agent_setup_mcp_ineligible"
@@ -78,6 +82,8 @@ async def test_retry_rechecks_authorization_and_upgrade_after_flock(lifecycle, m
                 monkeypatch.setattr(
                     agent_setup_mcp, "assert_no_active_run", AsyncMock(side_effect=OpenClawUpdateInProgressError())
                 )
+            case _:
+                raise AssertionError(gate)
     if gate == "upgrade":
         with pytest.raises(OpenClawUpdateInProgressError):
             await asyncio.wait_for(retry, 5)

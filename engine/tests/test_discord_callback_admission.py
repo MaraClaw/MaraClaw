@@ -166,6 +166,8 @@ async def test_connected_gateway_revokes_typing_and_error_replies_before_new_eff
                 config.id = uuid4()
             case "during_processing":
                 pass
+            case _:
+                raise AssertionError(mutation)
         message = SimpleNamespace(
             id=1,
             author=SimpleNamespace(id=1, name="sender"),

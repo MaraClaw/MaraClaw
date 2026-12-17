@@ -72,6 +72,8 @@ async def test_enterprise_transport_sends_one_exact_chunk_and_requires_ack(
             assert body["msg"]["item_list"][0]["text_item"]["text"] == chunk.text
             assert body["msg"]["context_token"] == "live-context"
             assert messages[0].headers["Authorization"] == "Bearer live-secret"
+        case _:
+            raise AssertionError(provider)
 
 
 @pytest.fixture

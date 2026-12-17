@@ -56,6 +56,8 @@ async def test_bytes_conflict_when_file_changes_during_read(preview_context, mon
                 case "directory":
                     path.unlink()
                     path.mkdir()
+                case _:
+                    raise AssertionError(mutation)
         return data
 
     monkeypatch.setattr(ctx.storage, "read_bytes_bounded", raced_read)

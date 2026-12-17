@@ -2,6 +2,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
+from app.core.domain.users import UserRole
 from app.dao.company_admission_dao import company_admission_dao as admissions
 from app.dao.invitation_code_dao import invitation_code_dao
 from app.db.connection import DbConnection
@@ -24,7 +25,7 @@ async def apply_approved_admission(
     current = await fresh_user(request.applicant_user_id)
     if current.tenant_id != request.source_tenant_id:
         raise HTTPException(409, "Applicant organization changed since the request")
-    if current.is_genesis or current.role in {"org_admin", "platform_admin"} or current.is_platform_admin:
+    if current.is_genesis or current.role in {UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN} or current.is_platform_admin:
         raise HTTPException(403, "Admin membership cannot be transferred")
     target = await admissions.tenant(request.target_tenant_id)
     if target is None or not target.is_active:

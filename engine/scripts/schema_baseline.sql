@@ -1731,8 +1731,12 @@ CREATE TABLE IF NOT EXISTS agent_triggers (
 	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
 	expires_at TIMESTAMP WITH TIME ZONE, 
 	next_due_at TIMESTAMP WITH TIME ZONE, 
+	scan_snapshot pg_snapshot,
+	scan_scopes UUID[],
+	scan_version BIGINT NOT NULL DEFAULT 0,
 	PRIMARY KEY (id), 
 	CONSTRAINT uq_agent_trigger_name UNIQUE (agent_id, name), 
+	CONSTRAINT ck_agent_triggers_message_scan CHECK ((scan_snapshot IS NULL) = (scan_scopes IS NULL)),
 	FOREIGN KEY(agent_id) REFERENCES agents (id) ON DELETE CASCADE
 );
 
@@ -1747,6 +1751,21 @@ DO $$ BEGIN
         END IF;
         ALTER TABLE agent_triggers ADD COLUMN next_due_at TIMESTAMP WITH TIME ZONE;
         PERFORM set_config('maraclaw.trigger_due_upgrade', 'added', true);
+    END IF;
+END $$;
+
+-- Explicit legacy upgrade: triggers written before the message scan lack its columns. They are nullable or carry a
+-- constant default, so PostgreSQL adds them without rewriting the table; a rerun finds them and does nothing.
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'agent_triggers'::regclass AND attname = 'scan_version' AND attnum > 0 AND NOT attisdropped
+    ) THEN
+        ALTER TABLE agent_triggers
+            ADD COLUMN scan_snapshot pg_snapshot,
+            ADD COLUMN scan_scopes UUID[],
+            ADD COLUMN scan_version BIGINT NOT NULL DEFAULT 0,
+            ADD CONSTRAINT ck_agent_triggers_message_scan CHECK ((scan_snapshot IS NULL) = (scan_scopes IS NULL));
     END IF;
 END $$;
 
@@ -1781,10 +1800,13 @@ CREATE TABLE IF NOT EXISTS approval_requests (
 	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
 	resolved_at TIMESTAMP WITH TIME ZONE, 
 	resolved_by UUID, 
+	execution_outcome VARCHAR(16),
 	execution_args JSONB, 
 	PRIMARY KEY (id), 
 	FOREIGN KEY(agent_id) REFERENCES agents (id), 
-	FOREIGN KEY(resolved_by) REFERENCES users (id)
+	FOREIGN KEY(resolved_by) REFERENCES users (id),
+	CONSTRAINT ck_approval_requests_execution_outcome CHECK (execution_outcome IN ('not_dispatched', 'unknown', 'succeeded', 'failed')),
+	CONSTRAINT ck_approval_requests_execution_decided CHECK (execution_outcome IS NULL OR status = 'approved')
 );
 
 -- Explicit legacy upgrade: approvals created before exact replay lack the private full-argument column. One
@@ -1800,8 +1822,33 @@ DO $$ BEGIN
 	END IF;
 END $$;
 
+-- Explicit legacy upgrade: approvals decided before their execution was recorded lack the outcome column. One ALTER
+-- adds it nullable with the two named checks (the fresh definition places it before execution_args), so rows are
+-- kept, a NULL reads as an approval without evidence, never as a success, and reruns skip.
+DO $$ BEGIN
+	IF NOT EXISTS (
+		SELECT 1 FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'approval_requests'
+			AND column_name = 'execution_outcome'
+	) THEN
+		ALTER TABLE approval_requests
+			ADD COLUMN execution_outcome VARCHAR(16),
+			ADD CONSTRAINT ck_approval_requests_execution_outcome
+				CHECK (execution_outcome IN ('not_dispatched', 'unknown', 'succeeded', 'failed')),
+			ADD CONSTRAINT ck_approval_requests_execution_decided
+				CHECK (execution_outcome IS NULL OR status = 'approved');
+	END IF;
+END $$;
+
 -- Serves agent and tenant deletion, which delete approvals by agent_id.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_approval_requests_agent_id ON approval_requests (agent_id)$ddl$);
+
+-- Serve the bounded approval history pages: newest first by (created_at, id), a NULL created_at last. The COALESCE
+-- makes that one seekable key. The pending index keeps a review queue short whatever resolved history sits behind
+-- it; the unscoped index serves the company and creator scoped pages.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_approval_requests_agent_page ON approval_requests (agent_id, (COALESCE(created_at, '-infinity'::timestamptz)) DESC, id DESC)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_approval_requests_agent_pending_page ON approval_requests (agent_id, (COALESCE(created_at, '-infinity'::timestamptz)) DESC, id DESC) WHERE status = 'pending'$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_approval_requests_page ON approval_requests ((COALESCE(created_at, '-infinity'::timestamptz)) DESC, id DESC)$ddl$);
 
 CREATE TABLE IF NOT EXISTS audit_logs (
 	id UUID NOT NULL, 
@@ -2345,6 +2392,190 @@ BEGIN
     END IF;
 END;
 $$;
+
+-- Message trigger scans (app/dao/message_trigger_dao.py). An on_message trigger that read the chat history and found
+-- nothing keeps a snapshot taken before that read and the scopes whose changes could alter the answer. Every write that
+-- could alter it leaves a row here, in the writer's own transaction, tagged with that transaction's id. A row whose
+-- transaction the stored snapshot cannot see committed after the read began, whatever created_at the message carries,
+-- so a late commit is never missed and traffic the trigger does not watch never wakes it. Nothing expires with time:
+-- the trigger daemon removes the rows of transactions that have finished and keeps the newest of each scope in
+-- trigger_scan_floors, which an observation whose snapshot may not have seen it counts as a change.
+CREATE TABLE IF NOT EXISTS trigger_scan_changes (
+    scope UUID NOT NULL,
+    txid XID8 NOT NULL DEFAULT pg_current_xact_id(),
+    PRIMARY KEY (scope, txid)
+);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_scan_changes_txid ON trigger_scan_changes (txid)$ddl$);
+
+CREATE TABLE IF NOT EXISTS trigger_scan_floors (
+    scope UUID PRIMARY KEY,
+    txid XID8 NOT NULL
+);
+
+-- The scope of an agent or user without a tenant, which looks across every tenant.
+CREATE OR REPLACE FUNCTION trigger_scan_tenant_scope(tenant UUID) RETURNS UUID LANGUAGE sql IMMUTABLE AS $$
+    SELECT COALESCE(tenant, '00000000-0000-0000-0000-000000000000'::uuid)
+$$;
+
+-- The messages an agent received have a scope of their own, so a trigger watching another agent is not woken by them.
+CREATE OR REPLACE FUNCTION trigger_scan_inbox_scope(agent UUID) RETURNS UUID LANGUAGE sql IMMUTABLE AS $$
+    SELECT md5('trigger-scan-inbox:' || agent::text)::uuid
+$$;
+
+CREATE OR REPLACE FUNCTION trigger_scan_touch(scopes UUID[]) RETURNS VOID LANGUAGE sql AS $$
+    INSERT INTO trigger_scan_changes (scope)
+    SELECT DISTINCT scope FROM unnest(scopes) AS scope WHERE scope IS NOT NULL
+    ON CONFLICT DO NOTHING
+$$;
+
+-- The scopes one message version can change the answer of: its poster, and for a user message the agent that received
+-- it. Messages that never match (system and tool notes, trigger conversations) change nothing.
+CREATE OR REPLACE FUNCTION trigger_scan_message_scopes(
+    message_role chat_role_enum, conversation TEXT, participant UUID, message_agent UUID
+)
+RETURNS UUID[] LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    session_agent UUID;
+    session_channel TEXT;
+BEGIN
+    IF message_role NOT IN ('user', 'assistant') THEN
+        RETURN ARRAY[]::uuid[];
+    END IF;
+    -- conversation_id also holds non-UUID values (feishu_ ids), so the typed comparison only runs behind this guard.
+    IF conversation ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' THEN
+        SELECT agent_id, source_channel INTO session_agent, session_channel
+        FROM chat_sessions WHERE id = conversation::uuid;
+        -- A concurrent session insert may commit before this message but after this lookup. A scan between the
+        -- commits already sees the session's change, so the message must mark the receiving inbox independently.
+        session_agent := COALESCE(session_agent, message_agent);
+    END IF;
+    IF session_channel = 'trigger' THEN
+        RETURN ARRAY[]::uuid[];
+    END IF;
+    RETURN ARRAY[participant, CASE WHEN message_role = 'user' THEN trigger_scan_inbox_scope(session_agent) END];
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION trigger_scan_message_changed() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        PERFORM trigger_scan_touch(trigger_scan_message_scopes(OLD.role, OLD.conversation_id, OLD.participant_id, OLD.agent_id));
+    END IF;
+    PERFORM trigger_scan_touch(trigger_scan_message_scopes(NEW.role, NEW.conversation_id, NEW.participant_id, NEW.agent_id));
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+-- A conversation that appears, changes channel, title, agent or user decides which of its messages match.
+CREATE OR REPLACE FUNCTION trigger_scan_session_changed() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        IF ROW(OLD.title, OLD.source_channel, OLD.agent_id, OLD.user_id)
+            IS NOT DISTINCT FROM ROW(NEW.title, NEW.source_channel, NEW.agent_id, NEW.user_id) THEN
+            RETURN NULL;
+        END IF;
+        PERFORM trigger_scan_touch(ARRAY[trigger_scan_inbox_scope(OLD.agent_id)]);
+    END IF;
+    PERFORM trigger_scan_touch(ARRAY[trigger_scan_inbox_scope(NEW.agent_id)]);
+    IF TG_OP = 'INSERT' OR OLD.source_channel IS DISTINCT FROM NEW.source_channel THEN
+        PERFORM trigger_scan_touch(ARRAY(
+            SELECT DISTINCT participant_id FROM chat_messages
+            WHERE conversation_id = NEW.id::text AND role IN ('user', 'assistant') AND participant_id IS NOT NULL
+        ));
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+-- A named agent is looked up by name in the tenant of the trigger's agent; a renamed or moved one resolves differently.
+CREATE OR REPLACE FUNCTION trigger_scan_agent_changed() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND ROW(OLD.name, OLD.tenant_id) IS NOT DISTINCT FROM ROW(NEW.name, NEW.tenant_id) THEN
+        RETURN NULL;
+    END IF;
+    IF TG_OP <> 'INSERT' THEN
+        PERFORM trigger_scan_touch(ARRAY[OLD.id, trigger_scan_tenant_scope(OLD.tenant_id)]);
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        PERFORM trigger_scan_touch(ARRAY[NEW.id, trigger_scan_tenant_scope(NEW.tenant_id)]);
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+-- A watched agent speaks as its participant. Removing one never creates a match, so only new ones are recorded.
+CREATE OR REPLACE FUNCTION trigger_scan_participant_changed() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND OLD.type = 'agent' THEN
+        PERFORM trigger_scan_touch(ARRAY[OLD.ref_id]);
+    END IF;
+    IF NEW.type = 'agent' THEN
+        PERFORM trigger_scan_touch(ARRAY[NEW.ref_id]);
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+-- A person is looked up by name in the tenant of the trigger's agent, or across every tenant when it has none.
+CREATE OR REPLACE FUNCTION trigger_scan_user_changed() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND ROW(OLD.display_name, OLD.tenant_id, OLD.identity_id)
+        IS NOT DISTINCT FROM ROW(NEW.display_name, NEW.tenant_id, NEW.identity_id) THEN
+        RETURN NULL;
+    END IF;
+    IF TG_OP <> 'INSERT' THEN
+        PERFORM trigger_scan_touch(ARRAY[trigger_scan_tenant_scope(OLD.tenant_id)]);
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        PERFORM trigger_scan_touch(ARRAY[trigger_scan_tenant_scope(NEW.tenant_id)]);
+    END IF;
+    PERFORM trigger_scan_touch(ARRAY[trigger_scan_tenant_scope(NULL)]);
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION trigger_scan_identity_changed() RETURNS trigger AS $$
+BEGIN
+    IF OLD.email IS NOT DISTINCT FROM NEW.email THEN
+        RETURN NULL;
+    END IF;
+    PERFORM trigger_scan_touch(ARRAY(SELECT DISTINCT trigger_scan_tenant_scope(tenant_id) FROM users WHERE identity_id = NEW.id));
+    PERFORM trigger_scan_touch(ARRAY[trigger_scan_tenant_scope(NULL)]);
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Editing what a watch means (its config, when it counts from, whether it is enabled) forgets what it saw, and moves
+-- scan_version so an observation taken from the old row can no longer be recorded.
+CREATE OR REPLACE FUNCTION trigger_scan_forget_observation() RETURNS trigger AS $$
+BEGIN
+    IF ROW(NEW.agent_id, NEW.type, NEW.config, NEW.is_enabled, NEW.created_at, NEW.last_fired_at, NEW.fire_count,
+           NEW.max_fires, NEW.cooldown_seconds, NEW.expires_at)
+        IS DISTINCT FROM ROW(OLD.agent_id, OLD.type, OLD.config, OLD.is_enabled, OLD.created_at, OLD.last_fired_at,
+           OLD.fire_count, OLD.max_fires, OLD.cooldown_seconds, OLD.expires_at) THEN
+        NEW.scan_snapshot := NULL;
+        NEW.scan_scopes := NULL;
+        NEW.scan_version := OLD.scan_version + 1;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+SELECT pg_temp.baseline_ensure_trigger('chat_messages', 'trigger_scan_chat_message_changed',
+    $ddl$AFTER INSERT OR UPDATE OF role, content, conversation_id, participant_id, created_at ON %s FOR EACH ROW EXECUTE FUNCTION trigger_scan_message_changed()$ddl$);
+SELECT pg_temp.baseline_ensure_trigger('chat_sessions', 'trigger_scan_chat_session_changed',
+    $ddl$AFTER INSERT OR UPDATE OF title, source_channel, agent_id, user_id ON %s FOR EACH ROW EXECUTE FUNCTION trigger_scan_session_changed()$ddl$);
+SELECT pg_temp.baseline_ensure_trigger('agents', 'trigger_scan_agent_changed',
+    $ddl$AFTER INSERT OR DELETE OR UPDATE OF name, tenant_id ON %s FOR EACH ROW EXECUTE FUNCTION trigger_scan_agent_changed()$ddl$);
+SELECT pg_temp.baseline_ensure_trigger('participants', 'trigger_scan_participant_changed',
+    $ddl$AFTER INSERT OR UPDATE OF type, ref_id ON %s FOR EACH ROW EXECUTE FUNCTION trigger_scan_participant_changed()$ddl$);
+SELECT pg_temp.baseline_ensure_trigger('users', 'trigger_scan_user_changed',
+    $ddl$AFTER INSERT OR DELETE OR UPDATE OF display_name, tenant_id, identity_id ON %s FOR EACH ROW EXECUTE FUNCTION trigger_scan_user_changed()$ddl$);
+SELECT pg_temp.baseline_ensure_trigger('identities', 'trigger_scan_identity_changed',
+    $ddl$AFTER UPDATE OF email ON %s FOR EACH ROW EXECUTE FUNCTION trigger_scan_identity_changed()$ddl$);
+SELECT pg_temp.baseline_ensure_trigger('agent_triggers', 'trigger_scan_forget_on_edit',
+    $ddl$BEFORE UPDATE OF agent_id, type, config, is_enabled, created_at, last_fired_at, fire_count, max_fires, cooldown_seconds, expires_at ON %s FOR EACH ROW WHEN ((((old.type)::text = 'on_message'::text) OR ((new.type)::text = 'on_message'::text))) EXECUTE FUNCTION trigger_scan_forget_observation()$ddl$);
 
 CREATE TABLE IF NOT EXISTS daily_token_usage (
 	id UUID NOT NULL, 
@@ -3385,6 +3616,10 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_executions_trigger_id ON trigger_executions (trigger_id)$ddl$);
 
+-- Serves the hourly limit on an agent's on_message executions (trigger_execution_dao.try_enqueue): its recent ones by
+-- creation time.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_executions_on_message_recent ON trigger_executions (agent_id, created_at) WHERE source = 'on_message'$ddl$);
+
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_executions_finished_at ON trigger_executions (finished_at) WHERE status IN ('completed', 'failed')$ddl$);
 
 -- A plan with zero recipients is still a snapshot, not permission to plan a different audience after a crash.
@@ -3414,6 +3649,51 @@ CREATE TABLE IF NOT EXISTS okr_collection_deliveries (
 	),
 	CONSTRAINT ck_okr_collection_delivery_attempts CHECK (attempts >= 0),
 	FOREIGN KEY(execution_id) REFERENCES okr_collection_plans (execution_id) ON DELETE CASCADE
+);
+
+-- A manual daily collection that carries an Idempotency-Key. Its identity is the company and the key the admin sent, so
+-- a repeat of the request finds it and a new key (or none) is a new collection; its day and its audience are frozen
+-- when it is created, even when nobody is on it, and a retry never changes either. Its owner is a lease of its own
+-- that the engine hands back or lets lapse, never the lease of a trigger execution: nothing here refers to one, so a
+-- scheduled firing can neither authorize a manual send nor be touched by it. Each recipient is one delivery, named by
+-- kind and id, never by display name; a claim token marks a delivery that was ever tried, and everything leaves with
+-- the company or the OKR agent.
+CREATE TABLE IF NOT EXISTS okr_manual_collections (
+	id UUID PRIMARY KEY,
+	tenant_id UUID NOT NULL REFERENCES tenants (id) ON DELETE CASCADE,
+	idempotency_key VARCHAR(200) NOT NULL,
+	okr_agent_id UUID NOT NULL REFERENCES agents (id) ON DELETE CASCADE,
+	report_date DATE NOT NULL,
+	lease_token VARCHAR(128),
+	lease_expires_at TIMESTAMP WITH TIME ZONE,
+	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+	CONSTRAINT uq_okr_manual_collection_key UNIQUE (tenant_id, idempotency_key),
+	CONSTRAINT ck_okr_manual_collection_key CHECK (btrim(idempotency_key) <> ''),
+	CONSTRAINT ck_okr_manual_collection_lease CHECK ((lease_token IS NULL) = (lease_expires_at IS NULL))
+);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_manual_collections_agent ON okr_manual_collections (okr_agent_id)$ddl$);
+
+CREATE TABLE IF NOT EXISTS okr_manual_collection_deliveries (
+	id UUID PRIMARY KEY,
+	collection_id UUID NOT NULL REFERENCES okr_manual_collections (id) ON DELETE CASCADE,
+	target_kind VARCHAR(16) NOT NULL,
+	target_id UUID NOT NULL,
+	position INTEGER NOT NULL,
+	status VARCHAR(16) NOT NULL DEFAULT 'pending',
+	attempts INTEGER NOT NULL DEFAULT 0,
+	claim_token VARCHAR(128),
+	detail TEXT,
+	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+	updated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+	CONSTRAINT uq_okr_manual_delivery_target UNIQUE (collection_id, target_kind, target_id),
+	CONSTRAINT uq_okr_manual_delivery_position UNIQUE (collection_id, position),
+	CONSTRAINT ck_okr_manual_delivery_kind CHECK (target_kind IN ('member', 'agent')),
+	CONSTRAINT ck_okr_manual_delivery_status CHECK (
+		status IN ('pending', 'sending', 'sent', 'ineligible', 'failed', 'uncertain')
+	),
+	CONSTRAINT ck_okr_manual_delivery_attempts CHECK (attempts >= 0),
+	CONSTRAINT ck_okr_manual_delivery_claim CHECK ((claim_token IS NULL) = (attempts = 0))
 );
 
 CREATE TABLE IF NOT EXISTS tavily_api_keys (

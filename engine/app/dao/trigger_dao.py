@@ -19,8 +19,9 @@ from app.dao.agent_billing_gate import (
     work_allowed,
 )
 from app.dao.base import BaseDAO
+from app.dao.message_trigger_dao import ELIGIBLE_SQL, enforce_fire_limit, hold_fire_slot, record_scan
 from app.db.errors import LockNotAvailableError, UniqueViolationError
-from app.records.trigger import AgentTriggerRecord, DueTrigger, TriggerExecutionRecord
+from app.records.trigger import AgentTriggerRecord, DueTrigger, EnqueueConditions, TriggerExecutionRecord
 from app.records.trigger_execution_history import TriggerExecutionHistoryRecord
 
 ENQUEUE_LOCK_ATTEMPTS = 3
@@ -43,6 +44,7 @@ _TRIGGER_COLUMNS = (
     "created_at",
     "expires_at",
     "next_due_at",
+    "scan_version",
 )
 
 _SCHEDULE_COLUMNS = frozenset(
@@ -337,7 +339,10 @@ class AgentTriggerDAO(BaseDAO[AgentTriggerRecord]):
         """Keyset page, by (``next_due_at``, id), of the enabled triggers due at ``now``, each with its agent's zone.
 
         Reads through the partial index ``ix_agent_triggers_due``, so the cost follows the rows that are due, not the
-        rows configured. ``after`` is the position of the last row of the previous page (the start when ``None``).
+        rows configured. An on_message trigger whose last look found nothing, or whose match is queued, is skipped
+        until something it watches changes (``message_trigger_dao.ELIGIBLE_SQL``), so it never holds an evaluation
+        slot while it is idle. ``after`` is the position of the last row of the previous page (the start when
+        ``None``).
         """
         params: dict[str, object] = {"now": now, "limit": limit}
         keyset_sql = ""
@@ -349,7 +354,7 @@ class AgentTriggerDAO(BaseDAO[AgentTriggerRecord]):
                 f"SELECT {self._select_list('t')}, {_AGENT_ZONE_SQL} AS agent_timezone FROM agent_triggers t "
                 "JOIN agents a ON a.id = t.agent_id LEFT JOIN tenants x ON x.id = a.tenant_id "
                 "WHERE t.is_enabled IS TRUE AND t.next_due_at IS NOT NULL AND t.next_due_at <= %(now)s"
-                f" AND {agent_work_sql('t.agent_id')}"
+                f" AND {ELIGIBLE_SQL} AND {agent_work_sql('t.agent_id')}"
                 f"{keyset_sql} ORDER BY t.next_due_at, t.id LIMIT %(limit)s",
                 params,
             )
@@ -610,12 +615,19 @@ class TriggerExecutionDAO(BaseDAO[TriggerExecutionRecord]):
             )
             return bool(rows)
 
-    async def try_enqueue(self, *, obj_in: Mapping[str, object]) -> tuple[TriggerExecutionRecord | None, bool]:
+    async def try_enqueue(
+        self, *, obj_in: Mapping[str, object], conditions: EnqueueConditions | None = None
+    ) -> tuple[TriggerExecutionRecord | None, bool]:
         """Insert an execution row; return (None, False) on idempotency conflict.
 
         Precondition: the caller's transaction holds no other row locks.
         Each attempt uses a savepoint so a lock or unique violation does not
         abort an outer request transaction.
+
+        ``conditions`` ride in the same transaction. A fire limit queues the agent's inserts of that source behind
+        one another and refuses (``FireLimitExceededError``, nothing inserted) the one that exceeds it, so only a new
+        row is ever charged and the last slot goes to one writer. A message scan is recorded on the trigger row
+        with the insert, and also when the row already exists, since that match is queued either way.
         """
         from uuid import uuid4 as _uuid4
 
@@ -637,14 +649,19 @@ class TriggerExecutionDAO(BaseDAO[TriggerExecutionRecord]):
         val_sql = ", ".join(f"%({c})s" for c in cols)
         sql = f"INSERT INTO {self.table} ({col_sql}) VALUES ({val_sql}) RETURNING {self._select_list()}"
 
+        guard = conditions or EnqueueConditions()
         async with self.session() as db:
             agent_id = uuid_from_row(params["agent_id"])
+            trigger_id = uuid_from_row(params["trigger_id"])
+            source = str(params["source"])
             tenant_id = await lock_work_tenant(db, agent_id)
             if not await work_allowed(db, agent_id, tenant_id):
                 raise billing_refusal()
             for attempt in range(ENQUEUE_LOCK_ATTEMPTS):
                 try:
                     async with db.raw.transaction():
+                        if guard.fire_limit is not None:
+                            await hold_fire_slot(db, agent_id, source)
                         await db.fetchone(
                             "SELECT 1 FROM agent_triggers WHERE id = %(trigger_id)s FOR KEY SHARE",
                             {"trigger_id": params.get("trigger_id")},
@@ -657,8 +674,14 @@ class TriggerExecutionDAO(BaseDAO[TriggerExecutionRecord]):
                         row = await db.fetchone(sql, params)
                         if row is None:
                             raise RuntimeError(f"INSERT into {self.table} returned no row")
+                        if guard.fire_limit is not None:
+                            await enforce_fire_limit(db, agent_id, source, guard.fire_limit)
+                        if guard.scan is not None:
+                            _ = await record_scan(db, trigger_id, guard.scan)
                         return TriggerExecutionRecord.from_row(row), True
                 except UniqueViolationError:
+                    if guard.scan is not None:
+                        _ = await record_scan(db, trigger_id, guard.scan)
                     return None, False
                 except LockNotAvailableError:
                     if attempt == ENQUEUE_LOCK_ATTEMPTS - 1:

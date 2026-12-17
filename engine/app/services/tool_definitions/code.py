@@ -1,5 +1,6 @@
 """Seed rows extracted from builtin.py. Data only."""
 
+from app.core.domain.users import UserRole
 from app.services.tool_definition_types import BuiltinToolDefinition, builtin_tool_config_fields
 
 CODE_TOOLS: list[BuiltinToolDefinition] = [
@@ -52,7 +53,7 @@ CODE_TOOLS: list[BuiltinToolDefinition] = [
                     "label": "Allow Network Access",
                     "type": "checkbox",
                     "default": True,
-                    "read_only_for_roles": ["agent_admin", "member"],
+                    "read_only_for_roles": [UserRole.AGENT_ADMIN, UserRole.MEMBER],
                 },
                 {
                     "key": "default_timeout",

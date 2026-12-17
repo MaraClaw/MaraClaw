@@ -8,6 +8,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from app.api.auth import get_current_user
+from app.core.domain.agents import PermissionAccessLevel
+from app.core.domain.users import UserRole
 from app.core.json_types import JsonObject, json_as_str, json_object_from, object_mapping_from
 from app.core.permissions import check_agent_access
 from app.dao.trigger_dao import agent_trigger_dao, trigger_execution_dao
@@ -48,8 +50,8 @@ class TriggerUpdate(BaseModel):
     expires_at: str | None = None
 
 
-def _can_manage(user: UserRecord, access_level: str) -> bool:
-    return access_level == "manage" or user.role in ("platform_admin", "org_admin")
+def _can_manage(user: UserRecord, access_level: PermissionAccessLevel) -> bool:
+    return access_level == PermissionAccessLevel.MANAGE or user.role in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN)
 
 
 @router.get("/{agent_id}/triggers", response_model=list[TriggerResponse])

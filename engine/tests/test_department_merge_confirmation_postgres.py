@@ -64,6 +64,8 @@ async def test_reviewed_merge_rejects_equal_count_replacement_or_rename(merge_st
             assert edited.status_code == 200, edited.text
             assert edited.json()["description"] == selected.description + " "
             assert store.invalidated == []
+        case _:
+            raise AssertionError(change)
     before = await merge_state(store)
     current = await merge_request(store, "preview")
     assert {key: value for key, value in json_object_from_response(current).items() if key.endswith("_count")} == {
@@ -101,6 +103,8 @@ async def test_confirmation_tracks_canonical_state_not_row_identity_or_history(m
             await store.db.execute(
                 "UPDATE local_departments SET name = 'Selected' WHERE id = %(id)s", {"id": store.selected}
             )
+        case _:
+            raise AssertionError(change)
     response = await merge_request(
         store,
         "merge",

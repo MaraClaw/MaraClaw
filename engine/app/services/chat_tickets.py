@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, ValidationError
 from redis.exceptions import RedisError
 
 from app.config import get_settings
+from app.core.domain.agents import PermissionAccessLevel
 from app.core.events import get_redis
 from app.core.permissions import check_agent_access, is_agent_expired
 from app.core.security import check_generations, load_user_principal_with_generations, require_identity
@@ -55,13 +56,13 @@ def is_expired(binding: ChatTicketBinding) -> bool:
     return time.time() >= binding.auth_deadline
 
 
-async def authorize(binding: ChatTicketBinding) -> tuple[UserRecord, AgentRecord, str]:
+async def authorize(binding: ChatTicketBinding) -> tuple[UserRecord, AgentRecord, PermissionAccessLevel]:
     if is_expired(binding):
         raise HTTPException(401, "Authentication expired")
     return await authorize_identity(binding)
 
 
-async def authorize_identity(binding: ChatTicketBinding) -> tuple[UserRecord, AgentRecord, str]:
+async def authorize_identity(binding: ChatTicketBinding) -> tuple[UserRecord, AgentRecord, PermissionAccessLevel]:
     """Everything ``authorize`` checks except the deadline, which belongs to each socket rather than to its identity.
 
     Human-transcript delivery runs this once for every socket bound to the same identity and checks each socket's own
@@ -77,14 +78,16 @@ async def authorize_identity(binding: ChatTicketBinding) -> tuple[UserRecord, Ag
 
 async def authorize_principal(
     user: UserRecord, agent_id: uuid.UUID, *, tenant_id: uuid.UUID, auth_generation: int, membership_generation: int
-) -> tuple[AgentRecord, str]:
+) -> tuple[AgentRecord, PermissionAccessLevel]:
     """Authorize a principal the caller has already loaded: both generations, its tenant, then access to the agent."""
     identity = require_identity(user)
     await check_generations(user.id, identity.id, auth=auth_generation, membership=membership_generation)
     return await _authorize_agent(user, agent_id, tenant_id=tenant_id)
 
 
-async def _authorize_agent(user: UserRecord, agent_id: uuid.UUID, *, tenant_id: uuid.UUID) -> tuple[AgentRecord, str]:
+async def _authorize_agent(
+    user: UserRecord, agent_id: uuid.UUID, *, tenant_id: uuid.UUID
+) -> tuple[AgentRecord, PermissionAccessLevel]:
     """What both authorizations end with: the membership's tenant, then fresh access to the agent and its expiry."""
     if user.tenant_id != tenant_id:
         raise HTTPException(403, "Membership changed")
@@ -104,7 +107,7 @@ async def authorized_session(binding: ChatTicketBinding, user: UserRecord, agent
     return session
 
 
-async def authorize_message(binding: ChatTicketBinding) -> tuple[UserRecord, AgentRecord, str]:
+async def authorize_message(binding: ChatTicketBinding) -> tuple[UserRecord, AgentRecord, PermissionAccessLevel]:
     """Authorize one socket message and confirm its session still opens, every read on one pooled checkout."""
     async with optional_connection_ctx():
         user, agent, level = await authorize(binding)
