@@ -93,6 +93,8 @@ class MediaCase:
                     config,
                     tuple(google_chat_media.GoogleChatAttachment.model_validate(item) for item in attachments),
                 )
+            case _:
+                raise AssertionError(f"Unknown provider test case: {self.name}")
 
     def distinct(self, count: int) -> list[dict[str, object]]:
         """``count`` attachments that differ in native ID, resource and file name, in provider order."""
@@ -185,7 +187,8 @@ class MediaCase:
                 }
                 async with webhook_client(google_chat.router) as client:
                     return await client.post(f"/api/channel/google-chat/{AGENT_ID}/webhook", json=body)
-        raise AssertionError(f"Unknown provider test case: {self.name}")
+            case _:
+                raise AssertionError(f"Unknown provider test case: {self.name}")
 
     async def deliver_interaction(
         self, monkeypatch: pytest.MonkeyPatch, caption: str, items: Sequence[dict[str, object]]
