@@ -26,6 +26,19 @@ async def has_pending(current: ZaloConnection) -> bool:
         )
 
 
+async def has_unsettled(connection: ZaloConnection) -> bool:
+    """Whether this claim still holds a text or file send the bridge never reported on, so its fate is unknown."""
+    async with connection_ctx() as db:
+        return bool(
+            await db.fetchval(
+                "SELECT TRUE FROM (SELECT config_id,claim_token,state FROM zalo_personal_sends UNION ALL "
+                "SELECT config_id,claim_token,state FROM zalo_personal_media_sends) sends "
+                "WHERE config_id=%(config)s AND claim_token=%(claim)s AND state='dispatch_started' LIMIT 1",
+                {"config": connection.config_id, "claim": connection.claim_token},
+            )
+        )
+
+
 async def settle_uncertain(current: ZaloConnection, dispatched: frozenset[UUID]) -> frozenset[UUID]:
     """Close dispatched sends the bridge left unanswered for 25 seconds as `uncertain`; return those still in flight.
 
