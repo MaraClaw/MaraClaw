@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
-from typing import NoReturn
+from typing import Literal, NoReturn, assert_never
 from uuid import UUID, uuid4
 
 import anyio
@@ -785,3 +785,147 @@ async def test_a_route_still_recovering_stops_waiting_at_a_limit(
     # Then it expires with its limit's reason and the cause it was waiting on
     settled = store.rows[row.id]
     assert (settled.terminal_reason, settled.failure_detail) == (reason, "personal_send_pending")
+
+
+type Change = Literal["agent", "tenant", "session"]
+type Queued = Literal["pending", "dispatch_started", "accepted", "uncertain", "rejected"]
+CHANGES = pytest.mark.parametrize("change", ["agent", "tenant", "session"])
+
+
+def change_destination(store: RelayStore, change: Change) -> None:
+    match change:
+        case "agent":
+            store.session.agent_id = uuid4()
+        case "tenant":
+            store.source.tenant_id = uuid4()
+        case "session":
+            store.session.id = uuid4()
+        case unreachable:
+            assert_never(unreachable)
+
+
+@CHANGES
+async def test_an_expired_reply_retires_its_queued_send_whatever_became_of_its_destination(
+    queued_reply: RelayStore, change: Change
+) -> None:
+    # Given a send queued for a bridge that never dispatched it, a destination that changed since, and a last claim
+    store = queued_reply
+    row = store.intent("im")
+    command_id = await queue_first_chunk(store, row)
+    store.rows[row.id].attempts = ATTEMPT_LIMIT - 1
+    change_destination(store, change)
+    # When the report is claimed
+    await relay.relay_batch(store.clock)
+    # Then it expires on the route it was queued under and the bridge can no longer dispatch the send
+    settled = store.rows[row.id]
+    assert (settled.terminal_reason, settled.delivered_at) == ("attempts_exhausted", None)
+    assert store.bridge_journal == {command_id: "cancelled"}
+
+
+@pytest.mark.parametrize("change", [None, "agent"])
+async def test_a_confirmed_chunk_is_counted_and_the_unsent_rest_expires_with_it(
+    queued_reply: RelayStore, change: Change | None
+) -> None:
+    # Given a two-chunk reply whose first chunk the bridge confirmed, and a last claim
+    store = queued_reply
+    store.message.result = "a" * 4097
+    row = store.intent("im")
+    first = await queue_first_chunk(store, row)
+    store.bridge_journal[first] = "accepted"
+    store.rows[row.id].attempts = ATTEMPT_LIMIT - 1
+    if change is not None:
+        change_destination(store, change)
+    # When the report is claimed
+    await relay.relay_batch(store.clock)
+    # Then the confirmed chunk counts and the same write ends the report: no further claim is scheduled
+    settled = store.rows[row.id]
+    assert (settled.terminal_reason, settled.next_chunk, settled.delivered_at) == ("attempts_exhausted", 1, None)
+    assert store.bridge_journal == {first: "accepted"}
+    assert await relay.relay_batch(store.clock) == 0
+
+
+async def test_a_confirmed_last_chunk_delivers_the_report_although_its_destination_changed(
+    queued_reply: RelayStore,
+) -> None:
+    # Given a send the bridge confirmed, a destination that changed since, and a last claim
+    store = queued_reply
+    row = store.intent("im")
+    command_id = await queue_first_chunk(store, row)
+    store.bridge_journal[command_id] = "accepted"
+    store.rows[row.id].attempts = ATTEMPT_LIMIT - 1
+    store.session.agent_id = uuid4()
+    # When the report is claimed
+    await relay.relay_batch(store.clock)
+    # Then the acceptance counts as the delivery it was
+    settled = store.rows[row.id]
+    assert (settled.delivered_at, settled.terminal_at, settled.next_chunk) == (store.now, None, 1)
+
+
+async def test_a_dispatched_send_keeps_its_evidence_when_the_expired_report_also_lost_its_destination(
+    queued_reply: RelayStore,
+) -> None:
+    # Given a send the bridge started, a destination that changed since, and a last claim
+    store = queued_reply
+    row = store.intent("im")
+    command_id = await queue_first_chunk(store, row)
+    store.bridge_journal[command_id] = "dispatch_started"
+    store.rows[row.id].attempts = ATTEMPT_LIMIT - 1
+    store.session.agent_id = uuid4()
+    # When the report is claimed
+    await relay.relay_batch(store.clock)
+    # Then the possible delivery is reported as unconfirmed and the started send is left alone
+    settled = store.rows[row.id]
+    assert (settled.terminal_reason, settled.failure_detail) == ("dispatch_unconfirmed", "dispatch_started")
+    assert store.bridge_journal == {command_id: "dispatch_started"}
+
+
+@pytest.mark.parametrize("state", ["pending", "dispatch_started", "accepted", "uncertain", "rejected"])
+async def test_a_report_ended_by_its_destination_cancels_only_a_send_the_bridge_has_not_started(
+    queued_reply: RelayStore, state: Queued
+) -> None:
+    # Given a queued send in some state and a destination that changed while the report was inside its limits
+    store = queued_reply
+    row = store.intent("im")
+    command_id = await queue_first_chunk(store, row)
+    store.bridge_journal[command_id] = state
+    store.session.agent_id = uuid4()
+    # When the report is claimed
+    await relay.relay_batch(store.clock)
+    # Then the report keeps its own reason and a send nobody started can no longer be dispatched
+    assert store.rows[row.id].terminal_reason == "destination_relationship_changed"
+    assert store.bridge_journal == {command_id: "cancelled" if state == "pending" else state}
+
+
+async def test_an_ending_that_loses_its_lease_leaves_the_queued_send_queued(queued_reply: RelayStore) -> None:
+    # Given a queued send, a destination that changed, and a lease that runs out while the send is cancelled
+    store = queued_reply
+    row = store.intent("im")
+    command_id = await queue_first_chunk(store, row)
+    store.session.agent_id = uuid4()
+    store.on_retire = lambda: setattr(store, "now", store.now + timedelta(seconds=120))
+    # When the report is claimed
+    await relay.relay_batch(store.clock)
+    # Then neither the cancellation nor the ending is kept
+    assert store.bridge_journal == {command_id: "pending"}
+    assert store.rows[row.id].terminal_at is None
+    # And the next claim ends the report and cancels the send together
+    store.on_retire = lambda: None
+    await relay.relay_batch(store.clock)
+    assert store.rows[row.id].terminal_reason == "destination_relationship_changed"
+    assert store.bridge_journal == {command_id: "cancelled"}
+
+
+async def test_a_report_whose_age_runs_out_while_its_send_waits_to_be_queued_queues_nothing(
+    queued_reply: RelayStore,
+) -> None:
+    # Given a claim that is inside its age limit when it starts and 10 seconds past it when it reaches the journal
+    store = queued_reply
+    row = store.intent("im")
+    row.created_at = store.now - AGE_LIMIT + timedelta(seconds=5)
+    store.before_enqueue = lambda: setattr(store, "now", store.now + timedelta(seconds=10))
+    # When the send is handed to the bridge's journal
+    await relay.relay_batch(store.clock)
+    # Then the journal check inside the enqueue stops it and the report expires
+    settled = store.rows[row.id]
+    assert (settled.terminal_reason, settled.terminal_at) == ("age_exhausted", store.now)
+    assert store.bridge_journal == {}
