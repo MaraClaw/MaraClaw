@@ -117,6 +117,8 @@ async def test_competing_mutation_finishes_before_refresh_rechecks(db, registry,
                 case "refresh":
                     monkeypatch.setattr(skill_archive, "fetch_clawhub_skill_archive", archive)
                     await skill_refresh.refresh_skill(before.id, refresh_request(before), actor)
+                case _:
+                    raise AssertionError(mutation)
             release.set()
     assert failures == [404 if mutation == "delete" else 409]
     after = await skill_dao.get_for_tenant_scope(before.id, tenant_id=None, with_files=True)
@@ -163,6 +165,8 @@ async def test_registry_mutations_wait_for_refresh_parent_lock(registry, monkeyp
                 await skills.browse_delete("refresh-qa/SKILL.md", actor)
             case "delete":
                 await skills.delete_skill(str(before.id), actor)
+            case _:
+                raise AssertionError(mutation)
 
     async def blocked_mutation():
         async with connection_ctx() as connection:

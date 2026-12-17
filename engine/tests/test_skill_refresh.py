@@ -175,6 +175,8 @@ async def test_refresh_failures_preserve_original(refresh, monkeypatch, failure)
             monkeypatch.setattr(anyio.lowlevel, "checkpoint", cancelled)
         case "cancel_download":
             monkeypatch.setattr(skill_archive, "fetch_clawhub_skill_archive", cancelled)
+        case _:
+            raise AssertionError(failure)
     with pytest.raises((RuntimeError, HTTPException, anyio.get_cancelled_exc_class())):
         await skill_refresh.refresh_skill(refresh.original.id, request(refresh), refresh.actor)
     assert refresh.persisted is refresh.original
