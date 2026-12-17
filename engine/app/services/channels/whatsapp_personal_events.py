@@ -100,10 +100,12 @@ async def handle_frame(connection: PersonalConnection, frame: ChildFrame) -> Jso
                     },
                 )
         case Closed():
-            if frame.reason == "transport_failed" and await interrupted(connection):
+            if frame.reason in {"transport_failed", "auth_read_unavailable"} and await interrupted(connection):
                 return None
-            if frame.reason in {"logged_out", "replaced", "forbidden", "auth_store_failed", "transport_failed"}:
-                await revoke_current_claim(connection, frame.reason)
+            # A read outage the account is not proven to survive fails exactly as an auth store failure always did.
+            reason = "auth_store_failed" if frame.reason == "auth_read_unavailable" else frame.reason
+            if reason in {"logged_out", "replaced", "forbidden", "auth_store_failed", "transport_failed"}:
+                await revoke_current_claim(connection, reason)
         case Ready():
             pass
         case _:

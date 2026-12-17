@@ -35,6 +35,7 @@ from app.services.channels.whatsapp_personal_journal import authorize_dispatch, 
 from app.services.channels.whatsapp_personal_media_reader import AuthStoreFailedError, IntakeQueues, read_frames
 from app.services.channels.whatsapp_personal_media_transport import MediaTransferError, MediaTransport
 from app.services.channels.whatsapp_personal_protocol import Closed, Message
+from app.services.channels.whatsapp_personal_read_outage import AuthReadUnavailableError, read_outage
 
 
 async def spawn_child(command: Sequence[str]) -> Process:
@@ -57,6 +58,8 @@ class PersonalChild:
         self.clock = clock
         self.healthy_since: float | None = None
         self.closed: Closed | None = None
+        self.charged = False
+        self.outage: AuthReadUnavailableError | None = None
         self.dispatched: frozenset[UUID] = frozenset()
 
     def observe_link(self, *, up: bool) -> None:
@@ -98,9 +101,25 @@ class PersonalChild:
             tasks.start_soon(messages, media_receive)
             try:
                 self.closed = await read_frames(self, IntakeQueues(text_send, media_send, text_drained))
+            except AuthReadUnavailableError as outage:
+                await self.settle_outage(outage)
+                raise
             finally:
                 self.media.close()
                 tasks.cancel_scope.cancel()
+
+    async def settle_outage(self, outage: AuthReadUnavailableError) -> None:
+        """Charge a proven read outage to the durable retry budget while the claim is still held, so no other connector
+        can claim the row before its backoff; a connection that cannot be retried fails as a store failure."""
+        try:
+            self.charged = await interrupted(self.connection)
+        except Exception as error:
+            # A database still too busy to charge it leaves the retry to `run_child`, once the claim is released.
+            if read_outage(error, outage.operation) is None:
+                raise
+            return
+        if not self.charged:
+            raise AuthStoreFailedError from outage
 
     async def tick(self) -> None:
         while True:
@@ -165,7 +184,13 @@ class PersonalChild:
     async def run(self, command: Sequence[str]) -> None:
         try:
             lifecycle(self.connection, self.run_id, "parent_initial_read", "start")
-            creds = await read_auth(self.connection, "creds", ["main"])
+            try:
+                creds = await read_auth(self.connection, "creds", ["main"])
+            except Exception as error:
+                if (outage := read_outage(error, "auth_get")) is None:
+                    raise
+                await self.settle_outage(outage)
+                raise outage from error
             lifecycle(self.connection, self.run_id, "parent_start", "start")
             with anyio.CancelScope(shield=True):
                 self.process = await spawn_child(command)
@@ -188,6 +213,12 @@ class PersonalChild:
                                 if await process.wait() == 0:
                                     return
                         raise
+                    except DbError as error:
+                        # The overload behind a read outage the bridge proved is that outage, not a failed store.
+                        outage = None if self.outage is None else read_outage(error, self.outage.operation)
+                        if outage is None:
+                            raise
+                        raise outage from error
                     tasks.cancel_scope.cancel()
 
                 tasks.start_soon(owned_read)
@@ -219,7 +250,7 @@ class PersonalChild:
 
 async def run_child(connection: PersonalConnection, command: Sequence[str]) -> None:
     child = PersonalChild(connection)
-    transient = False
+    transient = unavailable = False
     try:
         await child.run(command)
         transient = child.process is not None and child.process.returncode != 0
@@ -232,14 +263,20 @@ async def run_child(connection: PersonalConnection, command: Sequence[str]) -> N
     except* HTTPException:
         # Lost owner authorization: classified by its cause, never retried, although it shares the code.
         await fail_connection(connection, "transport_failed")
+    except* AuthReadUnavailableError:
+        # A busy pool or a timed-out statement says nothing about the keys: retried only while the account is proven.
+        unavailable = True
     except* OSError, ValueError, ValidationError, anyio.BrokenResourceError:
         # Child death, broken pipes and malformed frames keep the credentials; the durable budget decides.
         logger.warning("[WhatsAppPersonal] child_failed")
         transient = True
-    # A bridge-reported transport close was already settled while the claim was held; never charge it twice.
-    settled = child.closed is not None and child.closed.reason == "transport_failed"
-    if transient and not settled and not await interrupted(connection):
-        await fail_connection(connection, "transport_failed")
+    # A bridge-reported close that keeps the pairing, or an outage `settle_outage` charged, was already settled while the
+    # claim was held; never charge it twice.
+    settled = child.charged or (
+        child.closed is not None and child.closed.reason in {"transport_failed", "auth_read_unavailable"}
+    )
+    if (transient or unavailable) and not settled and not await interrupted(connection):
+        await fail_connection(connection, "auth_store_failed" if unavailable else "transport_failed")
 
 
 async def fail_connection(connection: PersonalConnection, code: str) -> None:
