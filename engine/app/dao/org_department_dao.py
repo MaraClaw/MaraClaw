@@ -9,6 +9,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.domain.agents import PermissionAccessLevel
+from app.core.domain.users import UserRole
 from app.core.json_types import uuid_from_row
 from app.dao.base import BaseDAO
 from app.records.org_department import OrgDepartmentRecord
@@ -104,7 +106,7 @@ class OrgDepartmentDAO(BaseDAO[OrgDepartmentRecord]):
                 "JOIN local_departments d ON d.id = m.department_id AND d.tenant_id = m.tenant_id "
                 "LEFT JOIN identities i ON i.id = u.identity_id "
                 "WHERE d.id = %(department)s AND d.tenant_id = %(tenant)s "
-                "AND u.is_active IS TRUE AND u.role IN ('member', 'agent_admin') "
+                f"AND u.is_active IS TRUE AND u.role IN ('{UserRole.MEMBER}', '{UserRole.AGENT_ADMIN}') "
                 "AND (i.id IS NULL OR (i.is_active IS TRUE AND i.is_platform_admin IS FALSE)) "
                 "ORDER BY u.display_name, u.id",
                 {"tenant": tenant_id, "department": department_id},
@@ -132,7 +134,7 @@ class OrgDepartmentDAO(BaseDAO[OrgDepartmentRecord]):
                 "JOIN local_department_memberships m ON m.user_id = u.id AND m.tenant_id = u.tenant_id "
                 "LEFT JOIN identities i ON i.id = u.identity_id "
                 "WHERE m.department_id = d.id AND m.tenant_id = d.tenant_id "
-                "AND u.is_active IS TRUE AND u.role IN ('member', 'agent_admin') "
+                f"AND u.is_active IS TRUE AND u.role IN ('{UserRole.MEMBER}', '{UserRole.AGENT_ADMIN}') "
                 f"AND (i.id IS NULL OR (i.is_active IS TRUE AND i.is_platform_admin IS FALSE)) {seek_sql}"
                 "ORDER BY u.display_name, u.id LIMIT %(lookahead)s) page ON TRUE "
                 "WHERE d.id = %(department)s AND d.tenant_id = %(tenant)s "
@@ -239,7 +241,7 @@ class OrgDepartmentDAO(BaseDAO[OrgDepartmentRecord]):
                 "grants AS (SELECT a.id, bool_or(p.scope_id = %(source)s) AS source, "
                 "bool_or(p.scope_id = %(destination)s) AS destination FROM agent_permissions p "
                 "JOIN agents a ON a.id = p.agent_id WHERE a.tenant_id = %(tenant)s AND a.access_mode = 'custom' "
-                "AND p.scope_type = 'department' AND p.access_level = 'use' "
+                f"AND p.scope_type = 'department' AND p.access_level = '{PermissionAccessLevel.USE}' "
                 "AND p.scope_id IN (%(source)s, %(destination)s) GROUP BY a.id) "
                 "SELECT user_id AS id, source, destination, true AS membership FROM members "
                 "UNION ALL SELECT id, source, destination, false AS membership FROM grants",
@@ -274,9 +276,9 @@ class OrgDepartmentDAO(BaseDAO[OrgDepartmentRecord]):
             )
             await db.execute(
                 "INSERT INTO agent_permissions (id, agent_id, scope_type, scope_id, access_level) "
-                "SELECT gen_random_uuid(), a.id, 'department', %(destination)s, 'use' FROM agent_permissions p "
+                f"SELECT gen_random_uuid(), a.id, 'department', %(destination)s, '{PermissionAccessLevel.USE}' FROM agent_permissions p "
                 "JOIN agents a ON a.id = p.agent_id WHERE a.tenant_id = %(tenant)s AND a.access_mode = 'custom' "
-                "AND p.scope_type = 'department' AND p.scope_id = %(source)s AND p.access_level = 'use' "
+                f"AND p.scope_type = 'department' AND p.scope_id = %(source)s AND p.access_level = '{PermissionAccessLevel.USE}' "
                 "ON CONFLICT (agent_id, scope_id) WHERE scope_type = 'department' DO NOTHING",
                 params,
             )
@@ -290,7 +292,7 @@ class OrgDepartmentDAO(BaseDAO[OrgDepartmentRecord]):
                     "ON m.user_id = u.id AND m.tenant_id = u.tenant_id "
                     "JOIN local_departments d ON d.id = m.department_id AND d.tenant_id = m.tenant_id "
                     "JOIN agent_permissions p ON p.scope_type = 'department' AND p.scope_id = d.id "
-                    "AND p.access_level = 'use' JOIN agents a ON a.id = p.agent_id AND a.tenant_id = u.tenant_id "
+                    f"AND p.access_level = '{PermissionAccessLevel.USE}' JOIN agents a ON a.id = p.agent_id AND a.tenant_id = u.tenant_id "
                     "WHERE u.id = %(user)s AND u.is_active IS TRUE AND a.id = %(agent)s "
                     "AND a.access_mode = 'custom' LIMIT 1",
                     {"user": user_id, "agent": agent_id},
@@ -314,7 +316,7 @@ class OrgDepartmentDAO(BaseDAO[OrgDepartmentRecord]):
                 "ON m.user_id = u.id AND m.tenant_id = u.tenant_id "
                 "JOIN local_departments d ON d.id = m.department_id AND d.tenant_id = m.tenant_id "
                 "JOIN agent_permissions p ON p.scope_type = 'department' AND p.scope_id = d.id "
-                "AND p.access_level = 'use' JOIN agents a ON a.id = p.agent_id AND a.tenant_id = u.tenant_id "
+                f"AND p.access_level = '{PermissionAccessLevel.USE}' JOIN agents a ON a.id = p.agent_id AND a.tenant_id = u.tenant_id "
                 "WHERE u.id = ANY(%(users)s) AND u.is_active IS TRUE AND a.id = ANY(%(ids)s) "
                 "AND a.access_mode = 'custom'",
                 {"users": list(user_ids), "ids": list(agent_ids)},
@@ -328,7 +330,7 @@ class OrgDepartmentDAO(BaseDAO[OrgDepartmentRecord]):
                 "ON m.user_id = u.id AND m.tenant_id = u.tenant_id "
                 "JOIN local_departments d ON d.id = m.department_id AND d.tenant_id = m.tenant_id "
                 "JOIN agent_permissions p ON p.scope_type = 'department' AND p.scope_id = d.id "
-                "AND p.access_level = 'use' JOIN agents a ON a.id = p.agent_id AND a.tenant_id = u.tenant_id "
+                f"AND p.access_level = '{PermissionAccessLevel.USE}' JOIN agents a ON a.id = p.agent_id AND a.tenant_id = u.tenant_id "
                 "WHERE a.id = %(agent)s AND a.access_mode = 'custom' AND u.is_active IS TRUE",
                 {"agent": agent_id},
             )
