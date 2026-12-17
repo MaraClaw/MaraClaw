@@ -37,6 +37,8 @@ async def test_job_acceptance_is_committed_before_http_body(broadcast_db: Persis
                     "(SELECT count(*) FROM broadcast_job_recipients) AS recipients, "
                     "(SELECT count(*) FROM notifications) AS notifications"
                 ) == {"jobs": 0 if commit_fails else 1, "recipients": 0 if commit_fails else 2, "notifications": 0}
+            case _:
+                pass
 
     scope: Scope = {
         "type": "http",
