@@ -1065,7 +1065,7 @@ async def test_security_encrypt_roundtrip_and_empty(monkeypatch):
 async def test_require_role_and_get_current_admin():
     from app.core import security as sec
 
-    checker = sec.require_role("platform_admin")
+    checker = sec.require_role(UserRole.PLATFORM_ADMIN)
     ok = await checker(_user(role="platform_admin"))
     assert ok.role == "platform_admin"
     with pytest.raises(HTTPException):
@@ -1074,6 +1074,20 @@ async def test_require_role_and_get_current_admin():
         await sec.get_current_admin(_user(role="member"))
     admin = await sec.get_current_admin(_user(role="org_admin"))
     assert admin.role == "org_admin"
+
+
+@pytest.mark.asyncio
+async def test_identity_platform_admin_flag_passes_the_platform_admin_guards_only():
+    from app.core import security as sec
+
+    member = _user(role="member")
+    flagged = replace(member, identity=IdentityRecord(id=member.id, email="a@b.com", is_platform_admin=True))
+    assert await sec.require_role(UserRole.PLATFORM_ADMIN)(flagged) is flagged
+    assert await sec.get_current_admin(flagged) is flagged
+    with pytest.raises(HTTPException) as refused:
+        await sec.require_role(UserRole.ORG_ADMIN)(flagged)
+    assert refused.value.status_code == 403
+    assert refused.value.detail == "One of the following roles is required: org_admin"
 
 
 @pytest.mark.asyncio
