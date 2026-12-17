@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from app.api.organization_cursor import decode_cursor, encode_cursor
+from app.core.domain.users import UserRole
 from app.core.json_types import json_as_str, object_mapping_from
 from app.core.security import get_current_admin, get_current_user
 from app.dao.identity_dao import identity_dao
@@ -23,14 +24,14 @@ router = APIRouter(prefix="/org", tags=["organization"])
 
 def _resolve_tenant(tenant_id: uuid.UUID | None, current_user: UserRecord) -> uuid.UUID | None:
     if (
-        current_user.role == "org_admin"
+        current_user.role == UserRole.ORG_ADMIN
         and not current_user.is_platform_admin
         and tenant_id is not None
         and tenant_id != current_user.tenant_id
     ):
         raise HTTPException(status_code=403, detail="Cannot access other tenant's users")
     target_tenant_id = current_user.tenant_id
-    if current_user.role in ("platform_admin", "org_admin") and tenant_id:
+    if current_user.role in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN) and tenant_id:
         target_tenant_id = tenant_id
     return target_tenant_id
 
