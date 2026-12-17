@@ -1,17 +1,20 @@
 """Restoring an agent's state snapshot onto a host without OpenClaw state, before its guest starts."""
 
+import asyncio
 import errno
 import fcntl
 import random
 import shutil
 import stat
 import tarfile
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from typing import Any, cast
 from uuid import uuid4
 
@@ -22,6 +25,7 @@ from pywhales.exceptions import DockerException
 
 from app.config import get_settings
 from app.records.agent import AgentRecord
+from app.runtime import thread_workers
 from app.services import (
     agent_manager as manager_module,
     agent_materialize,
@@ -45,21 +49,24 @@ from app.services.host_disk_headroom import Reservation
 from app.services.host_disk_ledger import HOLD_SUFFIX
 from app.services.storage_runtime.s3 import S3StorageBackend
 from app.services.workspace_mirror_scope import WalkLimitError
-from guest_config_fakes import Saturation
-from guest_io_fixtures import fill_guest_lane
+from guest_config_fakes import Saturation, saturate
+from guest_io_fixtures import GUEST_LANE, fill_guest_lane
 from host_disk_fakes import FLOOR, FakeDisk, fake_disk, full_disk, measured_disk, room_left
+from im_token_cache_fakes import captured_app_log
 from s3_wire_server import S3Server
 from state_snapshot_fakes import (
     IMAGE_VERSION,
     STATE_ASSET,
     MemoryStore,
     ScriptedDocker,
+    flock_free,
     openclaw_state,
     restore_by,
     write_archive,
     write_file,
 )
 from test_agent_state_snapshot_archive import inflated_database
+from thread_lane_fixtures import ParkedThread, lane_gauge, turns
 
 GUEST_IMAGE = "openclaw:guest"
 MIB = 1024 * 1024
@@ -788,3 +795,198 @@ async def test_the_staging_is_removed_before_the_room_is_given_back(
     # Then the agent's staging directory was the last thing removed, while the room was still held.
     assert (events.count("reserved"), events.count("released")) == (1, 1)
     assert events[-2:] == ["removed restore at depth 3", "released"]
+
+
+async def test_cancelling_a_restore_during_placement_waits_for_the_thread_then_takes_back_what_it_linked(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a placement parked on its third link inside the guest lane.
+    _ = host.publish(1)
+    placing = ParkedThread()
+    linked: list[str] = []
+    link = restore.link_guest_file
+
+    def parking(source: Path, root: Path, relative: str) -> bool:
+        placed = link(source, root, relative)
+        linked.append(relative)
+        if len(linked) == 3:
+            placing.run()
+        return placed
+
+    monkeypatch.setattr(restore, "link_guest_file", parking)
+    lock = host.root / "_setup_locks" / f"{host.agent.id}.snapshot.lock"
+    task = asyncio.create_task(host.restore())
+    try:
+        await asyncio.wait_for(placing.entered.wait(), 10)
+        # When the start is cancelled.
+        _ = task.cancel()
+        await turns()
+        # Then it still waits for the thread: the slot, the snapshot flock and the staging it links from stay taken.
+        assert not task.done()
+        assert lane_gauge(GUEST_LANE, "running") == 1
+        assert not flock_free(lock)
+        assert len(host.files()) == 3
+        assert host.leftovers() != []
+        # When the thread returns and finishes the placement.
+        placing.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+    finally:
+        placing.release.set()
+    # Then what it placed was taken back, so the next start restores again instead of finding half of a restore.
+    assert (host.files(), host.held(), host.leftovers(), holds(host)) == ([], [], [], [])
+    assert (flock_free(lock), lane_gauge(GUEST_LANE, "running")) == (True, 0)
+    monkeypatch.setattr(restore, "link_guest_file", link)
+    assert await host.restore() == STATE_FILES
+
+
+async def test_a_restore_cancelled_as_the_guest_lane_closes_still_takes_back_everything_it_linked(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a placement parked on its third link inside the guest lane.
+    _ = host.publish(1)
+    placing = ParkedThread()
+    linked: list[str] = []
+    link = restore.link_guest_file
+
+    def parking(source: Path, root: Path, relative: str) -> bool:
+        placed = link(source, root, relative)
+        linked.append(relative)
+        if len(linked) == 3:
+            placing.run()
+        return placed
+
+    monkeypatch.setattr(restore, "link_guest_file", parking)
+    lock = host.root / "_setup_locks" / f"{host.agent.id}.snapshot.lock"
+    task = asyncio.create_task(host.restore())
+    try:
+        await asyncio.wait_for(placing.entered.wait(), 10)
+        # When the start is cancelled and the runtime closes its thread lanes before the thread has returned.
+        _ = task.cancel()
+        await turns()
+        await thread_workers.close_thread_lanes()
+        placing.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+    finally:
+        placing.release.set()
+        thread_workers.reopen_thread_workers()
+    # Then the placement the thread finished was taken back although no lane could do it, nothing is held, and the
+    # snapshot flock is free: no start finds a restore it never asked for.
+    assert (host.files(), host.held(), holds(host)) == ([], [], [])
+    assert (flock_free(lock), lane_gauge(GUEST_LANE, "running")) == (True, 0)
+    # And the next start restores the same snapshot.
+    monkeypatch.setattr(restore, "link_guest_file", link)
+    assert await host.restore() == STATE_FILES
+
+
+@pytest.mark.parametrize("lane", ["open", "closed"])
+async def test_a_cancel_that_lands_after_the_placement_committed_leaves_all_of_it_or_none(
+    host: Host, monkeypatch: pytest.MonkeyPatch, lane: str
+) -> None:
+    # Given a placement that has committed and whose thread is still held on its way out of the guest lane.
+    _ = host.publish(1)
+    committed = ParkedThread()
+    place = restore.place_restored_state
+
+    def committing(
+        payload: Path, agent_dir: Path, placed: list[str] | None = None, _abandoned: object = None
+    ) -> frozenset[str]:
+        result = place(payload, agent_dir, placed)
+        committed.run()
+        return result
+
+    monkeypatch.setattr(restore, "place_restored_state", committing)
+    task = asyncio.create_task(host.restore())
+    try:
+        with captured_app_log() as lines:
+            await asyncio.wait_for(committed.entered.wait(), 10)
+            # When the start is cancelled, with the lane open or closed by shutdown.
+            _ = task.cancel()
+            await turns()
+            if lane == "closed":
+                await thread_workers.close_thread_lanes()
+            committed.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 10)
+    finally:
+        committed.release.set()
+        thread_workers.reopen_thread_workers()
+    # Then the files are all taken back, or, when no lane could take them back, all of them stay and the log says so:
+    # never a part of the state, and nothing is held.
+    if lane == "open":
+        assert host.files() == []
+    else:
+        assert host.files() == sorted(STATE_FILES)
+        assert any("the restored files stay in place" in line for line in lines)
+    assert (host.held(), holds(host), flock_free(host.root / "_setup_locks" / f"{host.agent.id}.snapshot.lock")) == (
+        [],
+        [],
+        True,
+    )
+
+
+async def test_cancelling_a_placement_still_waiting_for_a_slot_leaves_the_queue_at_once(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a restore whose placement finds every thread of the guest lane taken, so that it waits in the queue.
+    _ = host.publish(1)
+    place = restore.place_restored_state
+    started: list[str] = []
+
+    def spying(
+        payload: Path, agent_dir: Path, placed: list[str] | None = None, abandoned: Event | None = None
+    ) -> frozenset[str]:
+        started.append("placement")
+        return place(payload, agent_dir, placed, abandoned)
+
+    real = restore.GUEST_IO_LANE
+    stalled: list[Saturation] = []
+    queued, left = asyncio.Event(), asyncio.Event()
+
+    class Lane:
+        async def run[T](self, work: Callable[[], T], *, abandon_on_cancel: bool = False) -> T:
+            if not (isinstance(work, partial) and work.func is spying):
+                return await real.run(work, abandon_on_cancel=abandon_on_cancel)
+            stalled.append(saturate(real, real.size))
+            queued.set()
+            try:
+                return await real.run(work, abandon_on_cancel=abandon_on_cancel)
+            except asyncio.CancelledError:
+                left.set()
+                raise
+
+    monkeypatch.setattr(restore, "place_restored_state", spying)
+    monkeypatch.setattr(restore, "GUEST_IO_LANE", Lane())
+    task = asyncio.create_task(host.restore())
+    try:
+        await asyncio.wait_for(queued.wait(), 10)
+        # When the start is cancelled.
+        _ = task.cancel()
+        # Then the placement leaves the queue at once, while every thread is still taken: no thread is waited for to
+        # begin work that would only be given up.
+        await asyncio.wait_for(left.wait(), 2)
+    finally:
+        await stalled[0].release()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 10)
+    # And nothing was ever placed or held, and the agent's directory was not created.
+    assert (started, host.files(), host.agent_dir.exists(), host.held(), holds(host)) == ([], [], False, [], [])
+
+
+async def test_a_killed_restores_leftovers_count_as_used_room_until_removed_and_nothing_stays_reserved(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a snapshot, and the 11 MiB a killed restore of this agent left in its staging directory on a small volume.
+    name = host.publish(1, inflated=1)
+    archive_bytes = len(host.store.objects[name.key(host.agent.id)])
+    capacity = FLOOR + 12 * MIB
+    stale = work_root(host.root) / "restore" / str(host.agent.id) / "killed" / "in"
+    _ = write_file(stale / "snapshot.tar.gz", bytes(capacity - FLOOR - archive_bytes // 2))
+    disk = measured_disk(monkeypatch, root=host.root, capacity=capacity)
+    assert disk.free < FLOOR + archive_bytes
+    # When the start restores.
+    assert await host.restore() == STATE_FILES | {"knowledge/big.sqlite"}
+    # Then the leftover was removed first, so its bytes did not refuse the restore, and no room stays reserved for it.
+    assert (stale.exists(), host.leftovers()) == (False, [])
+    assert [path.name for path in (disk.ledger / str(host.root.stat().st_dev)).iterdir()] == ["admission.lock"]
