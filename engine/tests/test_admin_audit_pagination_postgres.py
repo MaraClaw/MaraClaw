@@ -185,6 +185,8 @@ async def test_postgres_cursor_rejects_scope_changes(admission_scenario, audit_c
             await user_dao.update(db_obj=user, obj_in={"tenant_id": scenario.source_id})
         case "start_at" | "end_at":
             params[field] = _NOW.isoformat()
+        case _:
+            raise AssertionError(field)
     # When role, filters or the current principal's tenant no longer match.
     response = await audit_client.get(path, params=params, headers=scenario.headers(user))
     # Then neither a cursor nor a query parameter can supply authority.
@@ -217,6 +219,8 @@ async def test_postgres_session_changes_gate_continuations_before_decode(
             await identity_dao.update(db_obj=user.identity, obj_in={"must_change_password": True})
         case "wrong_role":
             await user_dao.update(db_obj=user, obj_in={"role": "member"})
+        case _:
+            raise AssertionError(state)
     # When either the issued cursor or a malformed one is replayed after that change.
     responses = [
         await audit_client.get(path, params={"cursor": value}, headers=scenario.headers(user))

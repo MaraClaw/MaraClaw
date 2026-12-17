@@ -66,6 +66,10 @@ async def test_app_auth_and_force_change_precede_cursor_decoding(
             principal.identity.must_change_password = True
         case "wrong_role":
             principal.role = "member"
+        case "missing" | "valid":
+            pass
+        case _:
+            raise AssertionError(state)
     query = AsyncMock()
     monkeypatch.setattr(admin_audit_log_dao, "list_page", query)
     headers = {} if state == "missing" else {"Authorization": "Bearer fixture-token"}
