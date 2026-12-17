@@ -17,6 +17,7 @@ from pydantic import TypeAdapter, ValidationError
 from redis.exceptions import RedisError
 
 from app.config import get_settings
+from app.core.domain.agents import PermissionAccessLevel
 from app.core.incident_reporting import report_exception
 from app.core.json_types import is_str_dict, json_as_str, json_loads_value
 from app.core.logging import logger, set_trace_id
@@ -585,7 +586,7 @@ class WebSocketChatHandler:
     user: UserRecord
     agent: AgentRecord
     conv_id: str
-    access_level: str
+    access_level: PermissionAccessLevel
 
     def __init__(
         self,
