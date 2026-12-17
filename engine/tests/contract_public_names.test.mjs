@@ -98,6 +98,13 @@ test("the real artifact exposes distinct domain contracts and recursive JSON val
   assert.equal(exports.ApprovalDecisionRequestSchema.safeParse({}).success, false);
   assert.deepEqual(exports.ApprovalAction, { APPROVE: "approve", REJECT: "reject" });
   assert.equal(exports.ApprovalActionSchema.safeParse("approve").success, true);
+  const approval = { id: user.id, agent_id: user.id, action_type: "send_message", details: {},
+    status: "approved", execution_outcome: "unknown", created_at: user.created_at,
+    resolved_by: user.id, resolved_at: user.created_at };
+  for (const page of [exports.AgentApprovalPageResponseSchema, exports.ApprovalRequestPageOutSchema]) {
+    assert.equal(page.safeParse({ items: [approval], next_cursor: null }).success, true);
+    assert.equal(page.safeParse({ items: [{ ...approval, execution_outcome: "approved" }], next_cursor: null }).success, false);
+  }
   for (const name of ["JsonValue", "JsonInputValue", "JsonOutputValue", "ToolCallValue"]) {
     assert.deepEqual(exports[`${name}Schema`].parse({ nested: [1, null, true, { value: "ok" }] }),
       { nested: [1, null, true, { value: "ok" }] });
