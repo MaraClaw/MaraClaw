@@ -19,9 +19,43 @@ from app.core.json_types import (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class MessageScan:
+    """One completed look at what an ``on_message`` trigger watches, kept so an unchanged watch is not read again.
+
+    ``snapshot`` was taken before the first read and ``version`` is the trigger row's ``scan_version`` the look began
+    from. ``watched`` holds the ids the look resolved on the way (the named agent and its participant) and ``inbox``
+    says it read the messages the trigger's own agent received.
+    """
+
+    snapshot: str
+    version: int
+    watched: tuple[UUID, ...] = ()
+    inbox: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FireLimit:
+    """At most ``max_fires`` executions of one source per agent within ``window_seconds``."""
+
+    max_fires: int
+    window_seconds: int
+
+
+@dataclass(frozen=True, slots=True)
+class EnqueueConditions:
+    """What the enqueue transaction enforces and records together with the insert."""
+
+    fire_limit: FireLimit | None = None
+    scan: MessageScan | None = None
+
+
 @dataclass(slots=True)
 class AgentTriggerRecord:
-    """Agent-owned trigger definition."""
+    """Agent-owned trigger definition.
+
+    ``message_scan`` is the scan an evaluated on_message match hands to the enqueue: it lives in memory only.
+    """
 
     id: UUID
     agent_id: UUID
@@ -40,6 +74,8 @@ class AgentTriggerRecord:
     created_at: datetime | None = None
     expires_at: datetime | None = None
     next_due_at: datetime | None = None
+    scan_version: int = 0
+    message_scan: MessageScan | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, object]) -> AgentTriggerRecord:
@@ -62,6 +98,7 @@ class AgentTriggerRecord:
             created_at=datetime_from_row(row.get("created_at")),
             expires_at=datetime_from_row(row.get("expires_at")),
             next_due_at=datetime_from_row(row.get("next_due_at")),
+            scan_version=int_from_row(row.get("scan_version")),
         )
 
 
