@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from fastapi import HTTPException, status
 
 from app.core.acl_locks import lock_tenants
+from app.core.domain.users import UserRole
 from app.core.logging import logger
 from app.dao.agent_dao import agent_dao
 from app.dao.llm_dao import llm_model_dao
@@ -24,12 +25,12 @@ from app.services.llm import get_model_api_key
 
 def is_platform_admin(user: UserRecord) -> bool:
     """True for tenant-role or identity-level platform admins."""
-    return user.role == "platform_admin" or (user.identity is not None and user.identity.is_platform_admin)
+    return user.role == UserRole.PLATFORM_ADMIN or (user.identity is not None and user.identity.is_platform_admin)
 
 
 def is_llm_pool_admin(user: UserRecord) -> bool:
     """Org admins and platform admins may configure the company LLM pool."""
-    return is_platform_admin(user) or user.role == "org_admin"
+    return is_platform_admin(user) or user.role == UserRole.ORG_ADMIN
 
 
 def assert_llm_pool_admin(user: UserRecord) -> None:

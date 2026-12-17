@@ -15,6 +15,7 @@ from app.api.invitation_cursor import decode_invitation_cursor, encode_invitatio
 from app.config import get_settings
 from app.core.domain.agents import AgentStatus
 from app.core.domain.approvals import ApprovalStatus
+from app.core.domain.users import UserRole
 from app.core.json_types import (
     JsonObject,
     int_from_row,
@@ -172,7 +173,9 @@ def _llm_slot_changes(tenant: TenantRecord, updates: Mapping[str, uuid.UUID | No
 
 def _is_platform_admin_user(user: UserRecord) -> bool:
     """Return true for tenant-role or identity-level platform admins."""
-    return user.role == "platform_admin" or bool(getattr(getattr(user, "identity", None), "is_platform_admin", False))
+    return user.role == UserRole.PLATFORM_ADMIN or bool(
+        getattr(getattr(user, "identity", None), "is_platform_admin", False)
+    )
 
 
 # ─── Public: Check Email Exists ────────────────────────
@@ -803,12 +806,12 @@ async def _get_enterprise_stats(tenant_id: str | None, current_user: UserRecord)
     """Get enterprise dashboard statistics, optionally scoped to a tenant."""
     if (
         tenant_id not in (None, "")
-        and current_user.role != "platform_admin"
+        and current_user.role != UserRole.PLATFORM_ADMIN
         and str(current_user.tenant_id) != tenant_id
     ):
         raise HTTPException(status_code=403, detail="Cannot access other tenant's stats")
 
-    if current_user.role != "platform_admin":
+    if current_user.role != UserRole.PLATFORM_ADMIN:
         if current_user.tenant_id is None:
             raise HTTPException(status_code=403, detail="Organization admin must belong to a company")
         tid: uuid.UUID | None = current_user.tenant_id
@@ -1510,7 +1513,7 @@ class InvitationCodeCreate(BaseModel):
 
 def _require_tenant_admin(current_user: UserRecord) -> uuid.UUID:
     """Check that the user is org_admin or platform_admin with a tenant."""
-    if current_user.role not in ("platform_admin", "org_admin"):
+    if current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         raise HTTPException(status_code=403, detail="Requires admin privileges")
     if current_user.tenant_id is None:
         raise HTTPException(status_code=400, detail="No company assigned")
