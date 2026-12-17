@@ -1731,8 +1731,12 @@ CREATE TABLE IF NOT EXISTS agent_triggers (
 	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
 	expires_at TIMESTAMP WITH TIME ZONE, 
 	next_due_at TIMESTAMP WITH TIME ZONE, 
+	scan_snapshot pg_snapshot,
+	scan_scopes UUID[],
+	scan_version BIGINT NOT NULL DEFAULT 0,
 	PRIMARY KEY (id), 
 	CONSTRAINT uq_agent_trigger_name UNIQUE (agent_id, name), 
+	CONSTRAINT ck_agent_triggers_message_scan CHECK ((scan_snapshot IS NULL) = (scan_scopes IS NULL)),
 	FOREIGN KEY(agent_id) REFERENCES agents (id) ON DELETE CASCADE
 );
 
@@ -1747,6 +1751,21 @@ DO $$ BEGIN
         END IF;
         ALTER TABLE agent_triggers ADD COLUMN next_due_at TIMESTAMP WITH TIME ZONE;
         PERFORM set_config('maraclaw.trigger_due_upgrade', 'added', true);
+    END IF;
+END $$;
+
+-- Explicit legacy upgrade: triggers written before the message scan lack its columns. They are nullable or carry a
+-- constant default, so PostgreSQL adds them without rewriting the table; a rerun finds them and does nothing.
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'agent_triggers'::regclass AND attname = 'scan_version' AND attnum > 0 AND NOT attisdropped
+    ) THEN
+        ALTER TABLE agent_triggers
+            ADD COLUMN scan_snapshot pg_snapshot,
+            ADD COLUMN scan_scopes UUID[],
+            ADD COLUMN scan_version BIGINT NOT NULL DEFAULT 0,
+            ADD CONSTRAINT ck_agent_triggers_message_scan CHECK ((scan_snapshot IS NULL) = (scan_scopes IS NULL));
     END IF;
 END $$;
 
@@ -2373,6 +2392,190 @@ BEGIN
     END IF;
 END;
 $$;
+
+-- Message trigger scans (app/dao/message_trigger_dao.py). An on_message trigger that read the chat history and found
+-- nothing keeps a snapshot taken before that read and the scopes whose changes could alter the answer. Every write that
+-- could alter it leaves a row here, in the writer's own transaction, tagged with that transaction's id. A row whose
+-- transaction the stored snapshot cannot see committed after the read began, whatever created_at the message carries,
+-- so a late commit is never missed and traffic the trigger does not watch never wakes it. Nothing expires with time:
+-- the trigger daemon removes the rows of transactions that have finished and keeps the newest of each scope in
+-- trigger_scan_floors, which an observation whose snapshot may not have seen it counts as a change.
+CREATE TABLE IF NOT EXISTS trigger_scan_changes (
+    scope UUID NOT NULL,
+    txid XID8 NOT NULL DEFAULT pg_current_xact_id(),
+    PRIMARY KEY (scope, txid)
+);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_scan_changes_txid ON trigger_scan_changes (txid)$ddl$);
+
+CREATE TABLE IF NOT EXISTS trigger_scan_floors (
+    scope UUID PRIMARY KEY,
+    txid XID8 NOT NULL
+);
+
+-- The scope of an agent or user without a tenant, which looks across every tenant.
+CREATE OR REPLACE FUNCTION trigger_scan_tenant_scope(tenant UUID) RETURNS UUID LANGUAGE sql IMMUTABLE AS $$
+    SELECT COALESCE(tenant, '00000000-0000-0000-0000-000000000000'::uuid)
+$$;
+
+-- The messages an agent received have a scope of their own, so a trigger watching another agent is not woken by them.
+CREATE OR REPLACE FUNCTION trigger_scan_inbox_scope(agent UUID) RETURNS UUID LANGUAGE sql IMMUTABLE AS $$
+    SELECT md5('trigger-scan-inbox:' || agent::text)::uuid
+$$;
+
+CREATE OR REPLACE FUNCTION trigger_scan_touch(scopes UUID[]) RETURNS VOID LANGUAGE sql AS $$
+    INSERT INTO trigger_scan_changes (scope)
+    SELECT DISTINCT scope FROM unnest(scopes) AS scope WHERE scope IS NOT NULL
+    ON CONFLICT DO NOTHING
+$$;
+
+-- The scopes one message version can change the answer of: its poster, and for a user message the agent that received
+-- it. Messages that never match (system and tool notes, trigger conversations) change nothing.
+CREATE OR REPLACE FUNCTION trigger_scan_message_scopes(
+    message_role chat_role_enum, conversation TEXT, participant UUID, message_agent UUID
+)
+RETURNS UUID[] LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    session_agent UUID;
+    session_channel TEXT;
+BEGIN
+    IF message_role NOT IN ('user', 'assistant') THEN
+        RETURN ARRAY[]::uuid[];
+    END IF;
+    -- conversation_id also holds non-UUID values (feishu_ ids), so the typed comparison only runs behind this guard.
+    IF conversation ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' THEN
+        SELECT agent_id, source_channel INTO session_agent, session_channel
+        FROM chat_sessions WHERE id = conversation::uuid;
+        -- A concurrent session insert may commit before this message but after this lookup. A scan between the
+        -- commits already sees the session's change, so the message must mark the receiving inbox independently.
+        session_agent := COALESCE(session_agent, message_agent);
+    END IF;
+    IF session_channel = 'trigger' THEN
+        RETURN ARRAY[]::uuid[];
+    END IF;
+    RETURN ARRAY[participant, CASE WHEN message_role = 'user' THEN trigger_scan_inbox_scope(session_agent) END];
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION trigger_scan_message_changed() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        PERFORM trigger_scan_touch(trigger_scan_message_scopes(OLD.role, OLD.conversation_id, OLD.participant_id, OLD.agent_id));
+    END IF;
+    PERFORM trigger_scan_touch(trigger_scan_message_scopes(NEW.role, NEW.conversation_id, NEW.participant_id, NEW.agent_id));
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+-- A conversation that appears, changes channel, title, agent or user decides which of its messages match.
+CREATE OR REPLACE FUNCTION trigger_scan_session_changed() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        IF ROW(OLD.title, OLD.source_channel, OLD.agent_id, OLD.user_id)
+            IS NOT DISTINCT FROM ROW(NEW.title, NEW.source_channel, NEW.agent_id, NEW.user_id) THEN
+            RETURN NULL;
+        END IF;
+        PERFORM trigger_scan_touch(ARRAY[trigger_scan_inbox_scope(OLD.agent_id)]);
+    END IF;
+    PERFORM trigger_scan_touch(ARRAY[trigger_scan_inbox_scope(NEW.agent_id)]);
+    IF TG_OP = 'INSERT' OR OLD.source_channel IS DISTINCT FROM NEW.source_channel THEN
+        PERFORM trigger_scan_touch(ARRAY(
+            SELECT DISTINCT participant_id FROM chat_messages
+            WHERE conversation_id = NEW.id::text AND role IN ('user', 'assistant') AND participant_id IS NOT NULL
+        ));
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+-- A named agent is looked up by name in the tenant of the trigger's agent; a renamed or moved one resolves differently.
+CREATE OR REPLACE FUNCTION trigger_scan_agent_changed() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND ROW(OLD.name, OLD.tenant_id) IS NOT DISTINCT FROM ROW(NEW.name, NEW.tenant_id) THEN
+        RETURN NULL;
+    END IF;
+    IF TG_OP <> 'INSERT' THEN
+        PERFORM trigger_scan_touch(ARRAY[OLD.id, trigger_scan_tenant_scope(OLD.tenant_id)]);
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        PERFORM trigger_scan_touch(ARRAY[NEW.id, trigger_scan_tenant_scope(NEW.tenant_id)]);
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+-- A watched agent speaks as its participant. Removing one never creates a match, so only new ones are recorded.
+CREATE OR REPLACE FUNCTION trigger_scan_participant_changed() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND OLD.type = 'agent' THEN
+        PERFORM trigger_scan_touch(ARRAY[OLD.ref_id]);
+    END IF;
+    IF NEW.type = 'agent' THEN
+        PERFORM trigger_scan_touch(ARRAY[NEW.ref_id]);
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+-- A person is looked up by name in the tenant of the trigger's agent, or across every tenant when it has none.
+CREATE OR REPLACE FUNCTION trigger_scan_user_changed() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND ROW(OLD.display_name, OLD.tenant_id, OLD.identity_id)
+        IS NOT DISTINCT FROM ROW(NEW.display_name, NEW.tenant_id, NEW.identity_id) THEN
+        RETURN NULL;
+    END IF;
+    IF TG_OP <> 'INSERT' THEN
+        PERFORM trigger_scan_touch(ARRAY[trigger_scan_tenant_scope(OLD.tenant_id)]);
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        PERFORM trigger_scan_touch(ARRAY[trigger_scan_tenant_scope(NEW.tenant_id)]);
+    END IF;
+    PERFORM trigger_scan_touch(ARRAY[trigger_scan_tenant_scope(NULL)]);
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION trigger_scan_identity_changed() RETURNS trigger AS $$
+BEGIN
+    IF OLD.email IS NOT DISTINCT FROM NEW.email THEN
+        RETURN NULL;
+    END IF;
+    PERFORM trigger_scan_touch(ARRAY(SELECT DISTINCT trigger_scan_tenant_scope(tenant_id) FROM users WHERE identity_id = NEW.id));
+    PERFORM trigger_scan_touch(ARRAY[trigger_scan_tenant_scope(NULL)]);
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Editing what a watch means (its config, when it counts from, whether it is enabled) forgets what it saw, and moves
+-- scan_version so an observation taken from the old row can no longer be recorded.
+CREATE OR REPLACE FUNCTION trigger_scan_forget_observation() RETURNS trigger AS $$
+BEGIN
+    IF ROW(NEW.agent_id, NEW.type, NEW.config, NEW.is_enabled, NEW.created_at, NEW.last_fired_at, NEW.fire_count,
+           NEW.max_fires, NEW.cooldown_seconds, NEW.expires_at)
+        IS DISTINCT FROM ROW(OLD.agent_id, OLD.type, OLD.config, OLD.is_enabled, OLD.created_at, OLD.last_fired_at,
+           OLD.fire_count, OLD.max_fires, OLD.cooldown_seconds, OLD.expires_at) THEN
+        NEW.scan_snapshot := NULL;
+        NEW.scan_scopes := NULL;
+        NEW.scan_version := OLD.scan_version + 1;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+SELECT pg_temp.baseline_ensure_trigger('chat_messages', 'trigger_scan_chat_message_changed',
+    $ddl$AFTER INSERT OR UPDATE OF role, content, conversation_id, participant_id, created_at ON %s FOR EACH ROW EXECUTE FUNCTION trigger_scan_message_changed()$ddl$);
+SELECT pg_temp.baseline_ensure_trigger('chat_sessions', 'trigger_scan_chat_session_changed',
+    $ddl$AFTER INSERT OR UPDATE OF title, source_channel, agent_id, user_id ON %s FOR EACH ROW EXECUTE FUNCTION trigger_scan_session_changed()$ddl$);
+SELECT pg_temp.baseline_ensure_trigger('agents', 'trigger_scan_agent_changed',
+    $ddl$AFTER INSERT OR DELETE OR UPDATE OF name, tenant_id ON %s FOR EACH ROW EXECUTE FUNCTION trigger_scan_agent_changed()$ddl$);
+SELECT pg_temp.baseline_ensure_trigger('participants', 'trigger_scan_participant_changed',
+    $ddl$AFTER INSERT OR UPDATE OF type, ref_id ON %s FOR EACH ROW EXECUTE FUNCTION trigger_scan_participant_changed()$ddl$);
+SELECT pg_temp.baseline_ensure_trigger('users', 'trigger_scan_user_changed',
+    $ddl$AFTER INSERT OR DELETE OR UPDATE OF display_name, tenant_id, identity_id ON %s FOR EACH ROW EXECUTE FUNCTION trigger_scan_user_changed()$ddl$);
+SELECT pg_temp.baseline_ensure_trigger('identities', 'trigger_scan_identity_changed',
+    $ddl$AFTER UPDATE OF email ON %s FOR EACH ROW EXECUTE FUNCTION trigger_scan_identity_changed()$ddl$);
+SELECT pg_temp.baseline_ensure_trigger('agent_triggers', 'trigger_scan_forget_on_edit',
+    $ddl$BEFORE UPDATE OF agent_id, type, config, is_enabled, created_at, last_fired_at, fire_count, max_fires, cooldown_seconds, expires_at ON %s FOR EACH ROW WHEN ((((old.type)::text = 'on_message'::text) OR ((new.type)::text = 'on_message'::text))) EXECUTE FUNCTION trigger_scan_forget_observation()$ddl$);
 
 CREATE TABLE IF NOT EXISTS daily_token_usage (
 	id UUID NOT NULL, 
@@ -3412,6 +3615,10 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_executions_agent_id ON trigger_executions (agent_id)$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_executions_trigger_id ON trigger_executions (trigger_id)$ddl$);
+
+-- Serves the hourly limit on an agent's on_message executions (trigger_execution_dao.try_enqueue): its recent ones by
+-- creation time.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_executions_on_message_recent ON trigger_executions (agent_id, created_at) WHERE source = 'on_message'$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_trigger_executions_finished_at ON trigger_executions (finished_at) WHERE status IN ('completed', 'failed')$ddl$);
 

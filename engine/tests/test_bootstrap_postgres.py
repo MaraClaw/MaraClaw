@@ -1128,6 +1128,141 @@ _PREBUILD_JOURNAL = (
 )
 
 
+_SCAN_COLUMNS = (
+    "SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns "
+    "WHERE table_schema = current_schema() AND table_name = 'agent_triggers' AND column_name LIKE 'scan\\_%' "
+    "ORDER BY column_name"
+)
+_SCAN_CHECK = (
+    "SELECT conname, pg_get_constraintdef(oid) AS definition FROM pg_constraint "
+    "WHERE conrelid = 'agent_triggers'::regclass AND conname = 'ck_agent_triggers_message_scan'"
+)
+_SCAN_TRIGGERS = (
+    "SELECT tgrelid::regclass::text AS on_table, tgname, tgenabled, pg_get_triggerdef(oid) AS definition "
+    "FROM pg_trigger WHERE NOT tgisinternal AND tgname LIKE 'trigger\\_scan\\_%' ORDER BY tgname"
+)
+_SCAN_FUNCTIONS = (
+    "SELECT oid::regprocedure::text AS signature, pg_get_functiondef(oid) AS definition FROM pg_proc "
+    "WHERE pronamespace = current_schema()::regnamespace AND proname LIKE 'trigger\\_scan\\_%' ORDER BY 1"
+)
+_SCAN_INDEXES = (
+    "SELECT indexrelid::regclass::text AS name, pg_get_indexdef(indexrelid) AS definition FROM pg_index "
+    "WHERE indrelid IN ('trigger_scan_changes'::regclass, 'trigger_executions'::regclass) "
+    "AND indexrelid::regclass::text IN ('ix_trigger_scan_changes_txid', 'ix_trigger_executions_on_message_recent') "
+    "ORDER BY 1"
+)
+_LEGACY_TRIGGER_ROWS = (
+    "SELECT id, agent_id, name, type, config, reason, is_enabled, fire_count, cooldown_seconds, next_due_at "
+    "FROM agent_triggers ORDER BY name"
+)
+
+
+async def _legacy_trigger_world(schema_db: DbConnection) -> tuple[UUID, UUID]:
+    """An agent with an on_message and a cron trigger and one pending on_message execution, written before the scan."""
+    tenant_id = await insert_tenant(schema_db)
+    agent_id = await insert_agent(schema_db, tenant_id, await member(schema_db, tenant_id))
+    insert = (
+        "INSERT INTO agent_triggers (id, agent_id, name, type, config, reason, fire_count, cooldown_seconds, "
+        "next_due_at) VALUES (%(id)s, %(agent)s, %(name)s, %(type)s, %(config)s::jsonb, 'legacy', 0, 60, now())"
+    )
+    watching = uuid4()
+    for trigger_id, name, kind, config in (
+        (watching, "watching", "on_message", '{"from_agent_name": "Ray"}'),
+        (uuid4(), "daily", "cron", '{"expr": "0 9 * * *"}'),
+    ):
+        await schema_db.execute(
+            insert, {"id": trigger_id, "agent": agent_id, "name": name, "type": kind, "config": config}
+        )
+    await schema_db.execute(
+        "INSERT INTO trigger_executions (id, trigger_id, agent_id, source, status, idempotency_key, payload, "
+        "payload_text, scheduled_at) VALUES (gen_random_uuid(), %(trigger)s, %(agent)s, 'on_message', 'pending', "
+        "'legacy-key', '{}'::jsonb, '', now())",
+        {"trigger": watching, "agent": agent_id},
+    )
+    return watching, agent_id
+
+
+async def _drop_the_scan(schema_db: DbConnection) -> None:
+    """Return a bootstrapped schema to the shape a database had before the message scan existed."""
+    for row in await schema_db.fetchall(_SCAN_TRIGGERS):
+        await schema_db.execute(f"DROP TRIGGER {row['tgname']} ON {row['on_table']}")
+    await schema_db.execute("DROP TABLE trigger_scan_changes, trigger_scan_floors")
+    await schema_db.execute("DROP INDEX ix_trigger_executions_on_message_recent")
+    await schema_db.execute("ALTER TABLE agent_triggers DROP CONSTRAINT ck_agent_triggers_message_scan")
+    await schema_db.execute(
+        "ALTER TABLE agent_triggers DROP COLUMN scan_snapshot, DROP COLUMN scan_scopes, DROP COLUMN scan_version"
+    )
+    for row in await schema_db.fetchall(_SCAN_FUNCTIONS):
+        await schema_db.execute(f"DROP FUNCTION {row['signature']}")
+
+
+async def test_legacy_triggers_gain_the_message_scan_in_place_and_a_rerun_keeps_what_it_recorded(
+    schema_db: DbConnection,
+) -> None:
+    # Given a fresh schema recorded as the contract
+    await bootstrap_db.main()
+    fresh = [
+        await schema_db.fetchall(query)
+        for query in (_SCAN_COLUMNS, _SCAN_CHECK, _SCAN_TRIGGERS, _SCAN_FUNCTIONS, _SCAN_INDEXES)
+    ]
+    assert [row["column_name"] for row in fresh[0]] == ["scan_scopes", "scan_snapshot", "scan_version"]
+    assert {row["on_table"] for row in fresh[2]} >= {"agent_triggers", "chat_messages", "chat_sessions"}
+    # And a legacy database: trigger rows and a pending execution, without the scan columns, journal or triggers
+    watching, agent_id = await _legacy_trigger_world(schema_db)
+    await _drop_the_scan(schema_db)
+    rows = await schema_db.fetchall(_LEGACY_TRIGGER_ROWS)
+    node = await schema_db.fetchval("SELECT pg_relation_filenode('agent_triggers')::bigint")
+    # When bootstrap upgrades it
+    await bootstrap_db.main()
+    # Then every object equals the fresh one, the rows are kept untouched and unobserved, and the table was not rewritten
+    upgraded = [
+        await schema_db.fetchall(query)
+        for query in (_SCAN_COLUMNS, _SCAN_CHECK, _SCAN_TRIGGERS, _SCAN_FUNCTIONS, _SCAN_INDEXES)
+    ]
+    assert upgraded == fresh
+    assert await schema_db.fetchall(_LEGACY_TRIGGER_ROWS) == rows
+    assert await schema_db.fetchval("SELECT pg_relation_filenode('agent_triggers')::bigint") == node
+    assert (
+        await schema_db.fetchall("SELECT scan_snapshot, scan_version FROM agent_triggers")
+        == [{"scan_snapshot": None, "scan_version": 0}] * 2
+    )
+    # And the upgraded schema enforces the same rules: a half-written observation is refused, an edit forgets one
+    with pytest.raises(CheckViolationError):
+        await schema_db.execute(
+            "UPDATE agent_triggers SET scan_snapshot = pg_current_snapshot() WHERE id = %(id)s", {"id": watching}
+        )
+    observe = (
+        "UPDATE agent_triggers SET scan_snapshot = pg_current_snapshot(), scan_scopes = ARRAY[agent_id] "
+        "WHERE id = %(id)s"
+    )
+    await schema_db.execute(observe, {"id": watching})
+    await schema_db.execute("INSERT INTO trigger_scan_changes (scope) VALUES (%(agent)s)", {"agent": agent_id})
+    await schema_db.execute(
+        "INSERT INTO trigger_scan_floors (scope, txid) VALUES (%(agent)s, pg_current_xact_id())", {"agent": agent_id}
+    )
+    observed = await schema_db.fetchall("SELECT id, scan_snapshot::text, scan_scopes, scan_version FROM agent_triggers")
+    journal = await schema_db.fetchall("SELECT scope, txid::text FROM trigger_scan_changes")
+    floors = await schema_db.fetchall("SELECT scope, txid::text FROM trigger_scan_floors")
+    pending = await schema_db.fetchall("SELECT id, status FROM trigger_executions")
+    # When bootstrap runs again
+    await bootstrap_db.main()
+    # Then what the scan recorded and what was waiting to run are still there
+    assert (
+        await schema_db.fetchall("SELECT id, scan_snapshot::text, scan_scopes, scan_version FROM agent_triggers")
+        == observed
+    )
+    assert await schema_db.fetchall("SELECT scope, txid::text FROM trigger_scan_changes") == journal
+    assert await schema_db.fetchall("SELECT scope, txid::text FROM trigger_scan_floors") == floors
+    assert await schema_db.fetchall("SELECT id, status FROM trigger_executions") == pending
+    # And editing the watch still forgets the observation and moves its version
+    await schema_db.execute(
+        'UPDATE agent_triggers SET config = \'{"from_agent_name": "Sam"}\'::jsonb WHERE id = %(id)s', {"id": watching}
+    )
+    assert await schema_db.fetchone(
+        "SELECT scan_snapshot, scan_scopes, scan_version FROM agent_triggers WHERE id = %(id)s", {"id": watching}
+    ) == {"scan_snapshot": None, "scan_scopes": None, "scan_version": 1}
+
+
 @pytest.mark.parametrize("prebuilt", [False, True], ids=["bootstrap", "operator-prebuilt"])
 async def test_legacy_chat_history_journal_gains_write_time_without_rewrite(
     schema_db: DbConnection, prebuilt: bool
