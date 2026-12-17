@@ -314,3 +314,76 @@ async def test_due_query_reads_the_partial_index_not_the_idle_triggers(
     assert scans, json.dumps(plan)[:2000]
     assert all(cast("int", scan["Actual Rows"]) <= 8 for scan in scans)
     assert not _seq_scans(plan)
+
+
+def _relations(plan: object) -> list[Mapping[str, object]]:
+    found: list[Mapping[str, object]] = []
+    if isinstance(plan, dict):
+        node = cast("Mapping[str, object]", plan)
+        if "Relation Name" in node:
+            found.append(node)
+        found.extend(scan for child in node.values() for scan in _relations(child))
+    elif isinstance(plan, list):
+        found.extend(scan for child in cast("list[object]", plan) for scan in _relations(child))
+    return found
+
+
+async def test_idle_message_triggers_are_skipped_through_the_journal_index_not_the_message_tables(
+    db: DbConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given thousands of on_message triggers whose last look found nothing, a busy journal and three never looked at
+    _, agent_id = await setup(db)
+    await db.execute(
+        "INSERT INTO agent_triggers (id, agent_id, name, type, config, reason, fire_count, cooldown_seconds, "
+        "created_at, next_due_at, scan_snapshot, scan_scopes) "
+        "SELECT gen_random_uuid(), %(agent)s, 'idle-' || n, 'on_message', '{\"from_agent_name\": \"x\"}'::jsonb, '', "
+        "0, 60, now() - interval '3 days', now() - interval '2 days' + n * interval '1 second', "
+        "pg_current_snapshot(), ARRAY[%(agent)s::uuid, gen_random_uuid()] FROM generate_series(1, 3000) AS n",
+        {"agent": agent_id},
+    )
+    await db.execute(
+        "INSERT INTO agent_triggers (id, agent_id, name, type, config, reason, fire_count, cooldown_seconds, "
+        "created_at, next_due_at) SELECT gen_random_uuid(), %(agent)s, 'new-' || n, 'on_message', "
+        "'{\"from_agent_name\": \"x\"}'::jsonb, '', 0, 60, now() - interval '3 days', "
+        "now() - interval '1 day' + n * interval '1 second' FROM generate_series(1, 3) AS n",
+        {"agent": agent_id},
+    )
+    await db.execute("INSERT INTO trigger_scan_changes (scope) SELECT gen_random_uuid() FROM generate_series(1, 20000)")
+    await db.execute(
+        "INSERT INTO trigger_scan_floors (scope, txid) SELECT gen_random_uuid(), pg_current_xact_id() "
+        "FROM generate_series(1, 5000)"
+    )
+    for table in ("agent_triggers", "trigger_scan_changes", "trigger_scan_floors"):
+        await db.execute(f"ANALYZE {table}")
+    executed: list[tuple[str, Mapping[str, object]]] = []
+    original = DbConnection.fetchall
+
+    async def recording(self: DbConnection, query: str, params: Mapping[str, object] | None = None):
+        executed.append((query, params or {}))
+        return await original(self, query, params)
+
+    monkeypatch.setattr(DbConnection, "fetchall", recording)
+    # When the daemon's due page is read
+    page = await agent_trigger_dao.list_due_page(now=datetime.now(UTC), after=None, limit=8)
+    monkeypatch.undo()
+    # Then only the unobserved triggers come back, past all the idle ones
+    assert [due.trigger.name for due in page] == ["new-1", "new-2", "new-3"]
+    query, params = next((q, p) for q, p in executed if "next_due_at <=" in q)
+    row = await db.fetchone("EXPLAIN (ANALYZE, FORMAT JSON) " + query, params)
+    assert row is not None
+    plan = json.loads(json.dumps(next(iter(row.values()))))
+    # And the plan never reads a message, session, participant or user, and reaches the journal and the floors of
+    # forgotten changes only by their indexes
+    relations = _relations(plan)
+    assert not {node["Relation Name"] for node in relations} & {
+        "chat_messages",
+        "chat_sessions",
+        "participants",
+        "users",
+    }
+    for table in ("trigger_scan_changes", "trigger_scan_floors"):
+        reached = [node for node in relations if node["Relation Name"] == table]
+        assert reached, json.dumps(plan)[:2000]
+        assert {node["Index Name"] for node in reached} == {f"{table}_pkey"}
+    assert _index_scans(plan)
+    assert not _seq_scans(plan)

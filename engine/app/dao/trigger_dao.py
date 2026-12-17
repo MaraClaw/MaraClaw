@@ -19,6 +19,7 @@ from app.dao.agent_billing_gate import (
     work_allowed,
 )
 from app.dao.base import BaseDAO
+from app.dao.message_trigger_dao import ELIGIBLE_SQL
 from app.db.errors import LockNotAvailableError, UniqueViolationError
 from app.records.trigger import AgentTriggerRecord, DueTrigger, TriggerExecutionRecord
 from app.records.trigger_execution_history import TriggerExecutionHistoryRecord
@@ -43,6 +44,7 @@ _TRIGGER_COLUMNS = (
     "created_at",
     "expires_at",
     "next_due_at",
+    "scan_version",
 )
 
 _SCHEDULE_COLUMNS = frozenset(
@@ -337,7 +339,10 @@ class AgentTriggerDAO(BaseDAO[AgentTriggerRecord]):
         """Keyset page, by (``next_due_at``, id), of the enabled triggers due at ``now``, each with its agent's zone.
 
         Reads through the partial index ``ix_agent_triggers_due``, so the cost follows the rows that are due, not the
-        rows configured. ``after`` is the position of the last row of the previous page (the start when ``None``).
+        rows configured. An on_message trigger whose last look found nothing, or whose match is queued, is skipped
+        until something it watches changes (``message_trigger_dao.ELIGIBLE_SQL``), so it never holds an evaluation
+        slot while it is idle. ``after`` is the position of the last row of the previous page (the start when
+        ``None``).
         """
         params: dict[str, object] = {"now": now, "limit": limit}
         keyset_sql = ""
@@ -349,7 +354,7 @@ class AgentTriggerDAO(BaseDAO[AgentTriggerRecord]):
                 f"SELECT {self._select_list('t')}, {_AGENT_ZONE_SQL} AS agent_timezone FROM agent_triggers t "
                 "JOIN agents a ON a.id = t.agent_id LEFT JOIN tenants x ON x.id = a.tenant_id "
                 "WHERE t.is_enabled IS TRUE AND t.next_due_at IS NOT NULL AND t.next_due_at <= %(now)s"
-                f" AND {agent_work_sql('t.agent_id')}"
+                f" AND {ELIGIBLE_SQL} AND {agent_work_sql('t.agent_id')}"
                 f"{keyset_sql} ORDER BY t.next_due_at, t.id LIMIT %(limit)s",
                 params,
             )
