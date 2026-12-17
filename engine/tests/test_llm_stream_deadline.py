@@ -6,6 +6,7 @@ from typing import override
 
 import pytest
 
+from app.services.llm import retry_policy
 from app.services.llm.base import LLMError
 from app.services.llm.caller import is_retryable_error
 from app.services.llm.failover import FailoverErrorType, classify_error
@@ -127,5 +128,14 @@ def test_the_error_is_an_llm_error_failover_reads_as_a_provider_timeout() -> Non
     error = StreamDeadlineError(STREAM_DEADLINE_SECONDS)
 
     assert isinstance(error, LLMError)
+    assert classify_error(error) is FailoverErrorType.RETRYABLE
+    assert is_retryable_error(f"[LLM Error] {error}")
+
+
+def test_a_stream_that_ends_early_is_a_provider_failure_failover_reads_like_a_drop_not_a_deadline() -> None:
+    error = retry_policy.StreamIncompleteError("anthropic", "message_stop")
+
+    assert isinstance(error, LLMError)
+    assert not isinstance(error, StreamDeadlineError)
     assert classify_error(error) is FailoverErrorType.RETRYABLE
     assert is_retryable_error(f"[LLM Error] {error}")
