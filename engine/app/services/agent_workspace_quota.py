@@ -2,9 +2,11 @@
 
 A worker measures each agent's host workspace directory plus its guest container's writable layer. An agent whose last
 measurement is over its tier's allowance refuses new human work until a later measurement is back under it; it can
-still start, relay reports, run work already accepted and delete files. Measurements run off the event loop and never
-inside a database connection. A directory walk that passes its deadline stops and is recorded on the usage row as
-a failed walk: the stored sizes and block stand, and the worker measures that agent first in its next pass.
+still start, relay reports, run work already accepted and delete files. Measurements run on the guest I/O lane
+(`guest_io.py`), never on the event loop or a shared worker, and never inside a database connection. A directory walk
+that passes its deadline stops and is recorded on the usage row as a failed walk: the stored sizes and block stand, and
+the worker measures that agent first in its next pass. A lane with no room refuses the walk before it starts and
+changes nothing either.
 """
 
 import asyncio
@@ -16,14 +18,15 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import ClassVar, Final
 
-from anyio import to_thread
 from pywhales import ClientNotFoundError, DockerClient
 
 from app.core.logging import logger
 from app.core.notification_kinds import NotificationKind
+from app.core.thread_slots import SlotsBusyError
 from app.dao.agent_workspace_usage_dao import agent_workspace_usage_dao
 from app.db.session import connection_ctx
 from app.records.agent import AgentRecord
@@ -31,6 +34,7 @@ from app.records.agent_workspace_usage import AgentWorkspaceUsageRecord
 from app.services.agent_manager import agent_manager
 from app.services.agent_resource_pressure import record_workspace_disk_pressure
 from app.services.docker_capacity import DockerBusyError, DockerPriority, run_docker
+from app.services.guest_io import GUEST_IO_LANE
 from app.services.notification_service import send_notification
 from app.services.organization_plans import plan_for, tier_for_tenant
 from app.services.quota_guard import QuotaExceededError
@@ -216,6 +220,11 @@ async def measure_agent(agent: AgentRecord, layers: LayerReads | None = None) ->
 
     A measurement is ordered by when it started. If one that started later is already stored (a delete's re-measure
     overtook this one), nothing is written, fed to the episodes or alerted: the stored row decides.
+
+    The walk runs on ``GUEST_IO_LANE``. A caller cancelled meanwhile leaves at once and the thread walks on to its
+    deadline inside its slot. A lane with no room raises ``SlotsBusyError`` before the walk starts, which leaves the
+    stored row as it was, with no size, sample or alert: the worker's next pass measures the agent again, and a request
+    hands it to the worker (``_remeasure_within_request``).
     """
     layers = LayerReads() if layers is None else layers
     if agent.is_system or agent.tenant_id is None:
@@ -225,8 +234,8 @@ async def measure_agent(agent: AgentRecord, layers: LayerReads | None = None) ->
     limit_bytes = plan_for(tier).workspace_disk_bytes.value
     started = datetime.now(UTC)
     try:
-        dir_bytes = await to_thread.run_sync(
-            measure_directory_bytes, agent_manager._agent_dir(agent.id), abandon_on_cancel=True
+        dir_bytes = await GUEST_IO_LANE.run(
+            partial(measure_directory_bytes, agent_manager._agent_dir(agent.id)), abandon_on_cancel=True
         )
     except WorkspaceMeasurementTimeoutError:
         logger.warning(
@@ -332,9 +341,10 @@ async def _remeasure_within_request(agent: AgentRecord, usage: AgentWorkspaceUsa
     """Measure ``agent`` for a request that waits at most ``REQUEST_WAIT_SECONDS``; the worker takes over after that.
 
     The caller may run inside a request's connection scope. The measurement runs in an empty context, so its directory
-    walk and Docker inspect hold no connection or transaction of that request. A measurement that is not done in time
-    is cancelled and the agent is marked for priority re-measurement: the worker's next pass measures it before any
-    other agent, and a block lifts as soon as that measurement finds the workspace under its allowance.
+    walk and Docker inspect hold no connection or transaction of that request. A measurement that is not done in time,
+    or that a full guest I/O lane turns away, is cancelled and the agent is marked for priority re-measurement: the
+    worker's next pass measures it before any other agent, and a block lifts as soon as that measurement finds the
+    workspace under its allowance.
 
     ``usage`` is the agent's stored row. A cancelled walk thread runs on until its own deadline, so while an earlier
     request's hand-off is younger than ``WALK_DEADLINE_SECONDS`` a new request only renews the mark instead of starting
@@ -348,7 +358,7 @@ async def _remeasure_within_request(agent: AgentRecord, usage: AgentWorkspaceUsa
     try:
         async with asyncio.timeout(REQUEST_WAIT_SECONDS):
             await measurement
-    except TimeoutError:
+    except TimeoutError, SlotsBusyError:
         await _hand_to_worker(agent)
 
 

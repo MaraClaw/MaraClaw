@@ -789,7 +789,7 @@ async def test_workspace_measurement_that_started_before_tier_change_cannot_reop
         )
         return 4 * GIB
 
-    monkeypatch.setattr(quota, "to_thread", SimpleNamespace(run_sync=measure))
+    monkeypatch.setattr(quota, "GUEST_IO_LANE", SimpleNamespace(run=measure))
     monkeypatch.setattr(quota, "send_notification", AsyncMock())
 
     await quota.measure_agent(agent)
