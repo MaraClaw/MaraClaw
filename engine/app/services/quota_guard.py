@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from fastapi import HTTPException
 
 from app.core.acl_locks import lock_agent, lock_tenants, lock_user
+from app.core.domain.users import UserRole
 from app.core.json_types import uuid_from_row_opt
 from app.dao.agent_dao import agent_dao
 from app.dao.tenant_dao import tenant_dao
@@ -50,7 +51,7 @@ async def charge_conversation_quota(user: UserRecord) -> None:
     A user in an organization is limited only by its per-agent daily cap (``charge_agent_daily_message``), so the
     stored per-user allowance is applied only to a member with no organization, just like the stored agent count.
     """
-    if user.role in ("platform_admin", "org_admin"):
+    if user.role in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         return
     if await tier_for_tenant(user.tenant_id) is not None:
         return
@@ -137,7 +138,7 @@ def agent_limit_for_tier(user: UserRecord, tier: OrganizationPlanId | None) -> A
     A user with no organization keeps the stored allowance, with admins exempt."""
     if tier is not None:
         return AgentLimit(plan_for(tier).max_agents_per_account.value, tiered=True)
-    if user.role in ("platform_admin", "org_admin"):
+    if user.role in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         return AgentLimit(None, tiered=False)
     return AgentLimit(user.quota_max_agents, tiered=False)
 
