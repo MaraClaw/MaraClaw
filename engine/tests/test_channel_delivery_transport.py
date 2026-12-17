@@ -120,6 +120,8 @@ async def test_transport_sends_exact_chunk_with_only_supported_stable_keys(
                 "type": "text",
                 "text": {"preview_url": False, "body": chunk.text},
             }
+        case _:
+            raise AssertionError(provider)
 
 
 @pytest.mark.parametrize(
