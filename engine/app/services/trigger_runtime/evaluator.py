@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
-from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TypeIs
+from typing import TypeIs, assert_never
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
@@ -17,8 +16,6 @@ from app.core.json_types import (
     is_any_list,
     is_json_object,
     json_value_from_response,
-    str_from_row,
-    uuid_from_row,
 )
 from app.core.logging import logger
 from app.core.outbound_policy import OutboundPolicyError, validate_public_url
@@ -33,12 +30,13 @@ from app.core.trigger_schedule import (
     zone_info,
 )
 from app.dao.agent_dao import agent_dao
-from app.dao.participant_dao import participant_dao
+from app.dao.message_trigger_dao import record_miss
 from app.dao.tenant_dao import tenant_dao
 from app.dao.trigger_dao import agent_trigger_dao
 from app.db.session import connection_ctx
 from app.records.trigger import AgentTriggerRecord
 from app.services.trigger_runtime.keys import POLL_OBSERVED_KEY, poll_sequence
+from app.services.trigger_runtime.message_watch import MessageCheckFailed, MessageMatch, MessageMiss, scan_messages
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,7 +244,7 @@ async def evaluate_trigger(trigger: AgentTriggerRecord, now: datetime, *, agent_
         return True
 
     if t == "on_message":
-        return await check_new_agent_messages(trigger) is not None
+        return await _evaluate_message_trigger(trigger)
 
     if t == "webhook":
         return False
@@ -312,172 +310,21 @@ def extract_json_path(data: object, path: str) -> object:
     return current
 
 
-async def check_new_agent_messages(trigger: AgentTriggerRecord) -> str | None:
-    """Return the id of the newest matching chat message, or None; the match is recorded on the trigger config."""
-    cfg = _json_config(trigger.config)
-    from_agent_name = cfg.get("from_agent_name")
-    from_user_name = cfg.get("from_user_name")
-    if (from_agent_name is None or not from_agent_name) and (from_user_name is None or not from_user_name):
-        return None
-
-    since = trigger.last_fired_at or trigger.created_at
-    if trigger.fire_count == 0 and not trigger.last_fired_at:
-        since_ts_str = cfg.get("_since_ts")
-        if isinstance(since_ts_str, str) and since_ts_str:
-            try:
-                since = datetime.fromisoformat(since_ts_str)
-            except Exception:
-                since = trigger.created_at
-
-    try:
-        if from_agent_name is not None and from_agent_name:
-            if isinstance(from_agent_name, list):
-                from_agent_name = from_agent_name[0] if from_agent_name else ""
-            if not isinstance(from_agent_name, str):
-                return None
-            safe_agent_name = from_agent_name.replace("%", "").replace("_", r"\_")
-            async with connection_ctx() as db:
-                # Only agents in the trigger agent's own tenant can be named; a tenantless trigger agent matches none.
-                source_agent = await db.fetchone(
-                    """
-                    SELECT a.id
-                    FROM agents a
-                    JOIN agents ta ON ta.id = %(trigger_agent_id)s
-                    WHERE a.name ILIKE %(pattern)s
-                      AND a.tenant_id = ta.tenant_id
-                    LIMIT 1
-                    """,
-                    {"pattern": f"%{safe_agent_name}%", "trigger_agent_id": trigger.agent_id},
-                )
-            if source_agent is None:
-                return None
-
-            from_participant = await participant_dao.get_by_type_ref("agent", uuid_from_row(source_agent["id"]))
-            if not from_participant:
-                return None
-
-            async with connection_ctx() as db:
-                msg = await db.fetchone(
-                    """
-                    SELECT cm.id, cm.content
-                    FROM chat_messages cm
-                    JOIN chat_sessions cs ON cm.conversation_id = cs.id::text
-                    WHERE cm.participant_id = %(participant_id)s
-                      AND cm.created_at > %(since)s
-                      AND cm.role = ANY(%(roles)s)
-                      AND cs.source_channel <> 'trigger'
-                    ORDER BY cm.created_at DESC
-                    LIMIT 1
-                    """,
-                    {
-                        "participant_id": from_participant.id,
-                        "since": since,
-                        "roles": ["assistant", "user"],
-                    },
-                )
-            if msg is None:
-                return None
-            return _record_matched_message(cfg, msg, from_agent_name)
-
-        if from_user_name is not None and from_user_name:
-            agent = await agent_dao.get(trigger.agent_id)
-            if isinstance(from_user_name, list):
-                from_user_name = from_user_name[0] if from_user_name else ""
-            if not isinstance(from_user_name, str):
-                return None
-            safe_user_name = from_user_name.replace("%", "").replace("_", r"\_")
-            pattern = f"%{safe_user_name}%"
-
-            async with connection_ctx() as db:
-                if agent and agent.tenant_id:
-                    target_user = await db.fetchone(
-                        """
-                        SELECT u.id
-                        FROM users u
-                        JOIN identities i ON i.id = u.identity_id
-                        WHERE (
-                            u.display_name ILIKE %(pattern)s
-                            OR i.email ILIKE %(pattern)s
-                        )
-                          AND u.tenant_id = %(tenant_id)s
-                        LIMIT 1
-                        """,
-                        {"pattern": pattern, "tenant_id": agent.tenant_id},
-                    )
-                else:
-                    target_user = await db.fetchone(
-                        """
-                        SELECT u.id
-                        FROM users u
-                        JOIN identities i ON i.id = u.identity_id
-                        WHERE (
-                            u.display_name ILIKE %(pattern)s
-                            OR i.email ILIKE %(pattern)s
-                        )
-                        LIMIT 1
-                        """,
-                        {"pattern": pattern},
-                    )
-
-                if target_user is not None:
-                    msg = await db.fetchone(
-                        """
-                        SELECT cm.id, cm.content
-                        FROM chat_messages cm
-                        JOIN chat_sessions cs ON cm.conversation_id = cs.id::text
-                        WHERE cs.agent_id = %(agent_id)s
-                          AND cs.user_id = %(user_id)s
-                          AND cs.source_channel = ANY(%(channels)s)
-                          AND cm.role = 'user'
-                          AND cm.created_at > %(since)s
-                        ORDER BY cm.created_at DESC
-                        LIMIT 1
-                        """,
-                        {
-                            "agent_id": trigger.agent_id,
-                            "user_id": target_user["id"],
-                            "channels": ["feishu", "slack", "discord", "web"],
-                            "since": since,
-                        },
-                    )
-                else:
-                    msg = await db.fetchone(
-                        """
-                        SELECT cm.id, cm.content
-                        FROM chat_messages cm
-                        JOIN chat_sessions cs ON cm.conversation_id = cs.id::text
-                        WHERE cs.agent_id = %(agent_id)s
-                          AND cs.source_channel = ANY(%(channels)s)
-                          AND cm.role = 'user'
-                          AND cm.created_at > %(since)s
-                          AND (
-                            cs.title ILIKE %(pattern)s
-                            OR cm.content ILIKE %(pattern)s
-                          )
-                        ORDER BY cm.created_at DESC
-                        LIMIT 1
-                        """,
-                        {
-                            "agent_id": trigger.agent_id,
-                            "channels": ["feishu", "slack", "discord", "web"],
-                            "since": since,
-                            "pattern": pattern,
-                        },
-                    )
-
-            if msg is None:
-                return None
-            return _record_matched_message(cfg, msg, from_user_name)
-    except Exception as e:
-        logger.warning(f"on_message check failed for trigger {trigger.name}: {e}")
-        return None
-
-    return None
-
-
-def _record_matched_message(cfg: JsonObject, msg: Mapping[str, object], matched_from: str) -> str:
-    message_id = str_from_row(msg.get("id"))
-    cfg["_matched_message"] = str_from_row(msg.get("content"))[:2000]
-    cfg["_matched_message_id"] = message_id
-    cfg["_matched_from"] = matched_from
-    return message_id
+async def _evaluate_message_trigger(trigger: AgentTriggerRecord) -> bool:
+    """Whether a watched message arrived. A completed miss is remembered, so the next ticks skip the trigger."""
+    outcome = await scan_messages(trigger)
+    match outcome:
+        case MessageMatch():
+            trigger.config["_matched_message"] = outcome.content
+            trigger.config["_matched_message_id"] = outcome.message_id
+            trigger.config["_matched_from"] = outcome.matched_from
+            # Handed to `enqueue_due_trigger`, which records it in the transaction that queues the execution.
+            trigger.message_scan = outcome.scan
+            return True
+        case MessageMiss():
+            _ = await record_miss(trigger.id, outcome.scan)
+            return False
+        case MessageCheckFailed():
+            return False
+        case _:
+            assert_never(outcome)
