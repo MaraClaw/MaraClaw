@@ -26,6 +26,7 @@ from tests.llm_retry_fakes import (
 )
 
 from app.services.llm.base import ToolCallbackData
+from app.services.llm.failover import FailoverErrorType
 from app.services.llm.types import LLMResponse, LLMToolCall, LLMUsage
 
 
@@ -662,3 +663,241 @@ VARIANTS = (
 VARIANT_PARAMS = [pytest.param(variant, id=variant.id) for variant in VARIANTS]
 # Turns that end on a provider's own stop reason (length, content filter, finish without text) and call no tool.
 STOP_VARIANT_PARAMS = [pytest.param(variant, id=variant.id) for variant in VARIANTS if not variant.tool_calls]
+
+
+@dataclass(frozen=True)
+class OtherIndexFinish:
+    """A stream whose answer, the candidate or choice at index 0, is cut while another index reaches its finish.
+
+    Each opens with the answer's visible text, so its caller has seen it and cannot be given a second answer.
+    """
+
+    id: str
+    case: ProviderCase
+    events: tuple[Event, ...]
+
+    def response(self) -> ScriptedResponse:
+        """A response that sends every event and then closes cleanly."""
+        return ScriptedResponse(lines=wire_lines(self.events))
+
+
+CHAT_OTHER_CHOICE_FINISH = Event("other-choice-finish", (chat({"content": "Other"}, "stop", choice=1),))
+GEMINI_OTHER_CANDIDATE_FINISH = Event(
+    "other-candidate-finish", (gemini([{"text": "Other"}], "STOP", GEMINI_USAGE_METADATA, index=1),)
+)
+OTHER_INDEX_FINISHES = (
+    OtherIndexFinish(
+        "openai-chat-tool-call-while-another-choice-finishes",
+        OPENAI_COMPATIBLE,
+        (*CHAT_TURN.events[:4], CHAT_OTHER_CHOICE_FINISH),
+    ),
+    OtherIndexFinish(
+        "openai-chat-text-while-another-choice-finishes",
+        OPENAI_COMPATIBLE,
+        (CHAT_TURN.events[0], CHAT_OTHER_CHOICE_FINISH),
+    ),
+    OtherIndexFinish(
+        "openai-chat-both-choices-in-one-chunk",
+        OPENAI_COMPATIBLE,
+        (
+            CHAT_TURN.events[0],
+            Event(
+                "both-choices",
+                (
+                    data(
+                        {
+                            "choices": [
+                                {"index": 0, "delta": {"content": " more"}, "finish_reason": None},
+                                {"index": 1, "delta": {}, "finish_reason": "stop"},
+                            ]
+                        }
+                    ),
+                ),
+                ("text: more",),
+            ),
+        ),
+    ),
+    OtherIndexFinish(
+        "gemini-tool-call-while-another-candidate-finishes",
+        GEMINI,
+        (*GEMINI_TURN.events[:2], GEMINI_OTHER_CANDIDATE_FINISH),
+    ),
+    OtherIndexFinish(
+        "gemini-text-while-another-candidate-finishes",
+        GEMINI,
+        (GEMINI_TURN.events[0], GEMINI_OTHER_CANDIDATE_FINISH),
+    ),
+    OtherIndexFinish(
+        "gemini-both-candidates-in-one-event",
+        GEMINI,
+        (
+            GEMINI_TURN.events[0],
+            Event(
+                "both-candidates",
+                (
+                    data(
+                        {
+                            "candidates": [
+                                gemini_candidate([GEMINI_CALL]),
+                                gemini_candidate([{"text": "Other"}], "STOP", 1),
+                            ]
+                        }
+                    ),
+                ),
+            ),
+        ),
+    ),
+)
+OTHER_INDEX_FINISH_PARAMS = [pytest.param(cut, id=cut.id) for cut in OTHER_INDEX_FINISHES]
+
+
+@dataclass(frozen=True)
+class ReportedFailure:
+    """A stream in which the provider reports its own failure: after a visible delta, unless ``fires`` is empty."""
+
+    id: str
+    case: ProviderCase
+    lines: tuple[str, ...]
+    fires: tuple[str, ...]
+    classified: FailoverErrorType | None = None
+
+
+def _failed_response(**body: object) -> tuple[str, ...]:
+    return response_event("failed", response={"id": "resp_1", "model": "gpt-codex", **body})
+
+
+# What the answer choice of a chat stream has shown its caller before it reports a failure of its own.
+CHAT_SHOWN = (chat({"content": "ok"}), chat_tool_delta("{}", id="call_1", type="function", name="lookup"))
+CHAT_SHOWN_FIRES = ("text:ok", "tool:lookup:{}")
+
+
+def chat_answer_failure(**choice: object) -> str:
+    """The last chunk of a chat stream, in which the answer choice (index 0) reports ``choice``."""
+    return data({"choices": [{"index": 0, "delta": {}, **choice}]})
+
+
+REPORTED_FAILURES = (
+    ReportedFailure(
+        "openai-chat-error-object",
+        OPENAI_COMPATIBLE,
+        (
+            chat({"content": "Hi"}),
+            data({"error": {"message": "Overloaded", "type": "overloaded_error"}}),
+        ),
+        ("text:Hi",),
+    ),
+    ReportedFailure(
+        "anthropic-error-event",
+        ANTHROPIC,
+        (
+            *ANTHROPIC_START,
+            *anthropic_delta_block(0, {"type": "text_delta", "text": "Hi"}),
+            *named("error", {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
+        ),
+        ("text:Hi",),
+    ),
+    ReportedFailure(
+        "gemini-error-object",
+        GEMINI,
+        (
+            gemini([{"text": "Hi"}]),
+            data({"error": {"code": 503, "message": "The model is overloaded", "status": "UNAVAILABLE"}}),
+        ),
+        ("text:Hi",),
+    ),
+    ReportedFailure(
+        "gemini-blocked-prompt",
+        GEMINI,
+        (
+            data(
+                {
+                    "promptFeedback": {"blockReason": "SAFETY", "safetyRatings": []},
+                    "usageMetadata": GEMINI_PROMPT_METADATA,
+                }
+            ),
+        ),
+        (),
+        FailoverErrorType.NON_RETRYABLE,
+    ),
+    ReportedFailure(
+        "openai-responses-error-event",
+        OPENAI_RESPONSES_STREAM_ONLY,
+        (*RESPONSES_TEXT, *named("error", {"type": "error", "code": "server_error", "message": "boom"})),
+        ("text:Hi",),
+    ),
+    ReportedFailure(
+        "openai-responses-failed",
+        OPENAI_RESPONSES_STREAM_ONLY,
+        (*RESPONSES_TEXT, *_failed_response(status="failed", error={"code": "server_error", "message": "boom"})),
+        ("text:Hi",),
+    ),
+    ReportedFailure(
+        "openai-responses-failed-without-a-status",
+        OPENAI_RESPONSES_STREAM_ONLY,
+        (*RESPONSES_TEXT, *_failed_response()),
+        ("text:Hi",),
+    ),
+    ReportedFailure(
+        "openai-responses-incomplete",
+        OPENAI_RESPONSES_STREAM_ONLY,
+        (
+            *RESPONSES_TEXT,
+            *response_event(
+                "incomplete",
+                response={
+                    "id": "resp_1",
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                    "output": [],
+                },
+            ),
+        ),
+        ("text:Hi",),
+    ),
+    ReportedFailure(
+        "openai-responses-incomplete-without-a-status",
+        OPENAI_RESPONSES_STREAM_ONLY,
+        (*RESPONSES_TEXT, *response_event("incomplete", response={"id": "resp_1", "output": []})),
+        ("text:Hi",),
+    ),
+    ReportedFailure(
+        "openai-chat-error-after-the-answers-finish",
+        OPENAI_COMPATIBLE,
+        (chat({"content": "Hi"}, "stop"), data({"error": {"message": "Overloaded", "type": "overloaded_error"}})),
+        ("text:Hi",),
+    ),
+    ReportedFailure(
+        "gemini-error-after-the-answers-finish",
+        GEMINI,
+        (
+            gemini([{"text": "Hi"}], "STOP"),
+            data({"error": {"code": 503, "message": "The model is overloaded", "status": "UNAVAILABLE"}}),
+        ),
+        ("text:Hi",),
+    ),
+    ReportedFailure(
+        "openai-chat-answer-choice-error-after-a-tool-delta",
+        OPENAI_COMPATIBLE,
+        (*CHAT_SHOWN, chat_answer_failure(finish_reason="error", error={"message": "aborted generation"})),
+        CHAT_SHOWN_FIRES,
+    ),
+    ReportedFailure(
+        "openai-chat-answer-choice-error-without-a-finish-reason",
+        OPENAI_COMPATIBLE,
+        (*CHAT_SHOWN, chat_answer_failure(finish_reason=None, error={"message": "aborted generation"})),
+        CHAT_SHOWN_FIRES,
+    ),
+    ReportedFailure(
+        "openai-chat-error-finish-without-a-detail",
+        OPENAI_COMPATIBLE,
+        (*CHAT_SHOWN, chat_answer_failure(finish_reason="error")),
+        CHAT_SHOWN_FIRES,
+    ),
+    ReportedFailure(
+        "openai-chat-error-finish-before-any-output",
+        OPENAI_COMPATIBLE,
+        (chat_answer_failure(finish_reason="error"),),
+        (),
+    ),
+)
+REPORTED_FAILURE_PARAMS = [pytest.param(failure, id=failure.id) for failure in REPORTED_FAILURES]

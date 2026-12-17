@@ -9,6 +9,7 @@ from tests.llm_retry_fakes import (
     ANTHROPIC,
     CASE_PARAMS,
     FAILURES,
+    GEMINI,
     STREAM_READ_PARAMS,
     STREAM_READS,
     STREAMING_CASE_PARAMS,
@@ -27,12 +28,18 @@ from tests.llm_retry_fakes import (
 )
 from tests.llm_stream_cutoff_fixtures import (
     FINISHED_CUTS,
+    OTHER_INDEX_FINISH_PARAMS,
+    REPORTED_FAILURE_PARAMS,
     UNFINISHED_CUTS,
     VARIANT_PARAMS,
     CallbackLog,
+    OtherIndexFinish,
+    ReportedFailure,
     Turn,
     Variant,
+    gemini,
     stream_logged,
+    wire_fires,
 )
 
 from app.services.llm import retry_policy
@@ -713,3 +720,54 @@ async def test_a_stream_ended_the_way_its_provider_ends_other_turns_is_a_finishe
     assert response.usage == variant.usage
     assert len(http.requests) == 1
     assert sleeps == []
+
+
+@pytest.mark.parametrize("cut", OTHER_INDEX_FINISH_PARAMS)
+async def test_another_index_finishing_never_finishes_the_answer_that_was_cut(
+    monkeypatch: pytest.MonkeyPatch, cut: OtherIndexFinish, sleeps: list[float]
+) -> None:
+    # Given a stream whose answer was cut while another candidate or choice reached its own finish.
+    http = ScriptedHttpClient(cut.response())
+    log = CallbackLog()
+    # When it is streamed with every callback supplied.
+    with pytest.raises(LLMError) as raised:
+        _ = await stream_logged(monkeypatch, cut.case, http, log)
+    # Then it is a cut stream rather than an answer: what the answer delivered reached the callbacks once, as sent.
+    assert isinstance(raised.value, retry_policy.StreamIncompleteError)
+    assert log.events == wire_fires(cut.events)
+    assert len(http.requests) == 1
+    assert sleeps == []
+
+
+async def test_a_gemini_candidate_with_an_unspecified_finish_reason_is_not_finished(
+    monkeypatch: pytest.MonkeyPatch, sleeps: list[float]
+) -> None:
+    # Given a candidate that streams text and carries the enum's "unused" finish reason, then the stream closes.
+    http = ScriptedHttpClient(ScriptedResponse(lines=[gemini([{"text": "Hi"}], "FINISH_REASON_UNSPECIFIED")]))
+    log = CallbackLog()
+    # When it is streamed with every callback supplied.
+    with pytest.raises(LLMError) as raised:
+        _ = await stream_logged(monkeypatch, GEMINI, http, log)
+    # Then it is a cut stream: the text was delivered once and was not asked for again.
+    assert isinstance(raised.value, retry_policy.StreamIncompleteError)
+    assert log.events == ["text:Hi"]
+    assert len(http.requests) == 1
+
+
+@pytest.mark.parametrize("failure", REPORTED_FAILURE_PARAMS)
+async def test_a_failure_the_provider_reports_is_raised_once_and_never_taken_for_an_answer(
+    monkeypatch: pytest.MonkeyPatch, failure: ReportedFailure, sleeps: list[float]
+) -> None:
+    # Given a stream in which the provider itself reports a failure, after a visible delta unless the case has none.
+    http = ScriptedHttpClient(ScriptedResponse(lines=failure.lines))
+    log = CallbackLog()
+    # When it is streamed with every callback supplied.
+    with pytest.raises(LLMError) as raised:
+        _ = await stream_logged(monkeypatch, failure.case, http, log)
+    # Then the error is the provider's own rather than an early end, and it was neither retried nor repeated.
+    assert type(raised.value) is LLMError
+    assert log.events == list(failure.fires)
+    assert len(http.requests) == 1
+    assert sleeps == []
+    if failure.classified is not None:
+        assert classify_error(raised.value) is failure.classified
