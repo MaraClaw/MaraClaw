@@ -5,6 +5,7 @@ from uuid import UUID
 
 from pydantic import TypeAdapter
 
+from app.core.domain.users import UserRole
 from app.core.json_types import int_from_row, uuid_from_row
 from app.db.connection import DbConnection
 from app.records.organization_billing_settlement import (
@@ -30,14 +31,14 @@ _SELECT = """
     LEFT JOIN LATERAL (SELECT id,action FROM organization_billing_attempts
         WHERE invoice_id=i.id ORDER BY number DESC LIMIT 1) p ON true
 """
-_ACTIVE_ORG_ADMIN = """
+_ACTIVE_ORG_ADMIN = f"""
     SELECT u.id FROM users u JOIN identities a ON a.id=u.identity_id JOIN tenants t ON t.id=u.tenant_id
-    WHERE u.tenant_id=%(tenant)s AND u.role='org_admin' AND u.is_active AND a.is_active
+    WHERE u.tenant_id=%(tenant)s AND u.role='{UserRole.ORG_ADMIN}' AND u.is_active AND a.is_active
       AND t.is_active AND NOT t.is_system AND NOT t.is_default_end_user_org
 """
-_GENESIS = """
+_GENESIS = f"""
     SELECT u.id FROM users u JOIN identities a ON a.id=u.identity_id
-    WHERE u.role='platform_admin' AND u.is_genesis AND u.is_active AND a.is_active AND a.is_platform_admin
+    WHERE u.role='{UserRole.PLATFORM_ADMIN}' AND u.is_genesis AND u.is_active AND a.is_active AND a.is_platform_admin
       AND (u.tenant_id IS NULL OR EXISTS (SELECT FROM tenants t WHERE t.id=u.tenant_id AND t.is_active))
 """
 
