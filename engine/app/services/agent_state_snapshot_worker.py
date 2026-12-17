@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Final
 from uuid import UUID
 
-from anyio import sleep, to_thread
+from anyio import sleep
 from fastapi import HTTPException
 from psycopg import Error as PsycopgError
 from pywhales import ClientNotFoundError, DockerClient
@@ -17,6 +17,7 @@ from pywhales.exceptions import DockerException, NoSuchContainer
 from app.config import get_settings
 from app.core.logging import logger, new_trace_id
 from app.core.row_memo import memo_drop
+from app.core.thread_slots import SlotsBusyError
 from app.dao.agent_dao import agent_dao
 from app.dao.tenant_dao import tenant_dao
 from app.db.errors import DbError
@@ -32,9 +33,12 @@ from app.services.agent_state_snapshot import (
     WALK_SECONDS,
     SnapshotBusyError,
     SnapshotName,
+    discard_tree,
     has_host_state,
     list_snapshots,
     new_snapshot_name,
+    reserved_room,
+    scratch_dir,
     snapshot_lock,
     snapshot_store,
     state_digest,
@@ -47,14 +51,14 @@ from app.services.agent_state_snapshot_archive import (
     check_backup_report,
     inspect_archive,
 )
-from app.services.agent_state_snapshot_backup import CREATE_ROLE, new_out_dir, run_backup
+from app.services.agent_state_snapshot_backup import CREATE_ROLE, backup_budget, new_out_dir, run_backup
 from app.services.agent_state_snapshot_tracker import SnapshotOutcome, SnapshotTracker
 from app.services.company_transfer_runtime_gate import assert_transfer_ready
 from app.services.docker_capacity import DockerBusyError, DockerPriority, run_docker
-from app.services.host_disk_headroom import require_headroom
+from app.services.guest_io import GUEST_IO_LANE
 from app.services.openclaw_update_gate import OpenClawUpdateGateError, assert_no_active_run
 from app.services.storage_runtime.base import StorageBackend, WriteCondition
-from app.services.storage_runtime.upload_source import open_upload_source
+from app.services.storage_runtime.upload_source import UploadSource, open_upload_source
 from app.services.workspace_mirror import agent_state_dir, agents_root
 from app.services.workspace_mirror_scope import WalkLimitError
 
@@ -132,7 +136,7 @@ async def remove_leftovers(client: DockerClient | None) -> None:
             await run_docker(_remove_backup_containers, client, priority=DockerPriority.BACKGROUND)
         except (DockerBusyError, ClientNotFoundError, DockerException) as exc:
             logger.bind(exception_type=type(exc).__name__).warning("[StateSnapshot] leftover backups were not removed")
-    await to_thread.run_sync(partial(shutil.rmtree, work_root(agents_root()) / CREATE_ROLE, ignore_errors=True))
+    await discard_tree(work_root(agents_root()) / CREATE_ROLE)
 
 
 def _remove_backup_containers(client: DockerClient) -> None:
@@ -170,46 +174,54 @@ async def _attempt(
     """Publish a new snapshot of the agent when it is due, its state changed and no turn is running.
 
     Lock order is the exclusive setup lock, taken without waiting, then the snapshot flock. The backup runs under both;
-    the checks, the upload and the prune run under the snapshot flock alone, so turns wait only for the backup. The host
-    disk is checked before the backup's scratch directory exists, so a full disk fails the pass and writes nothing.
+    the checks, the upload and the prune run under the snapshot flock alone, so turns wait only for the backup. The
+    backup's room on the host disk is reserved under both locks, before its scratch directory exists, so a full disk fails
+    the pass and writes nothing; it is the cap the backup container's files are limited to, so the backup cannot write more. Everything the pass stages is released in reverse: the scratch directory is removed, then
+    the room is given back, then the flock. A full or closed guest lane is pressure, not a failure: the pass is `BUSY`.
     """
     store = snapshot_store()
     agent_dir = agent_state_dir(agent.id)
-    if store is None or not await to_thread.run_sync(has_host_state, agent_dir):
-        return SnapshotOutcome.NO_STATE
-    tenant = tenant_token(agent.tenant_id)
-    previous = await tracker.published_snapshot(store, agent.id, tenant)
-    if previous is not None and cadence is not None and datetime.now(UTC) - previous.created_at < cadence:
-        tracker.current(agent.id)
-        return SnapshotOutcome.NOT_DUE
-    digest = await to_thread.run_sync(state_digest, agent_dir, tenant)
-    if previous is not None and digest == previous.digest:
-        tracker.current(agent.id)
-        return SnapshotOutcome.UNCHANGED
-    out: Path | None = None
     try:
+        if store is None or not await GUEST_IO_LANE.run(partial(has_host_state, agent_dir)):
+            return SnapshotOutcome.NO_STATE
+        tenant = tenant_token(agent.tenant_id)
+        previous = await tracker.published_snapshot(store, agent.id, tenant)
+        if previous is not None and cadence is not None and datetime.now(UTC) - previous.created_at < cadence:
+            tracker.current(agent.id)
+            return SnapshotOutcome.NOT_DUE
+        digest = await GUEST_IO_LANE.run(partial(state_digest, agent_dir, tenant))
+        if previous is not None and digest == previous.digest:
+            tracker.current(agent.id)
+            return SnapshotOutcome.UNCHANGED
         async with AsyncExitStack() as held:
             async with setup_workspace_lock(agent_dir, timeout_seconds=0):
                 await held.enter_async_context(snapshot_lock(agent_dir))
                 fresh = await _eligible(agent.id, tenant, agent_dir)
                 if fresh is None:
                     return SnapshotOutcome.INELIGIBLE
-                await to_thread.run_sync(require_headroom, work_root(agent_dir.parent))
-                out = await to_thread.run_sync(new_out_dir, agent_dir.parent)
-                stdout = await run_docker(run_backup, client, fresh, agent_dir, out, priority=DockerPriority.BACKGROUND)
+                # The container may write no file past this cap, and the room held is the same number.
+                budget = await GUEST_IO_LANE.run(partial(backup_budget, agent_dir))
+                room = await held.enter_async_context(
+                    reserved_room(work_root(agent_dir.parent), 0 if budget is None else budget.file_bytes)
+                )
+                work = scratch_dir(agent_dir.parent, CREATE_ROLE)
+                held.push_async_callback(discard_tree, work)
+                out = await GUEST_IO_LANE.run(partial(new_out_dir, work))
+                stdout = await run_docker(
+                    run_backup, client, fresh, agent_dir, out, budget, priority=DockerPriority.BACKGROUND
+                )
+                # What the backup wrote is on the disk now; the checks hold room for what they extract.
+                await room.resize(0)
                 # Taken after the backup so its own bookkeeping row in state/openclaw.sqlite is not a change.
-                digest = await to_thread.run_sync(state_digest, agent_dir, tenant)
+                digest = await GUEST_IO_LANE.run(partial(state_digest, agent_dir, tenant))
             return await _publish(store, agent.id, tenant, digest, stdout, out, tracker)
-    except WorkspaceLockTimeoutError, SnapshotBusyError, DockerBusyError:
+    except WorkspaceLockTimeoutError, SnapshotBusyError, DockerBusyError, SlotsBusyError:
         return SnapshotOutcome.BUSY
     except DockerException as exc:
         logger.bind(exception_type=type(exc).__name__).warning(
             "[StateSnapshot] backup container failed agent={} exit_code={}", agent.id, exc.return_code
         )
         return SnapshotOutcome.FAILED
-    finally:
-        if out is not None:
-            await to_thread.run_sync(partial(shutil.rmtree, out.parent, ignore_errors=True))
 
 
 async def _eligible(agent_id: UUID, tenant: str, agent_dir: Path) -> AgentRecord | None:
@@ -226,13 +238,29 @@ async def _eligible(agent_id: UUID, tenant: str, agent_dir: Path) -> AgentRecord
         await assert_transfer_ready(agent_id)
     except OpenClawUpdateGateError, HTTPException:
         return None
-    return fresh if await to_thread.run_sync(has_host_state, agent_dir) else None
+    return fresh if await GUEST_IO_LANE.run(partial(has_host_state, agent_dir)) else None
 
 
 def _inspect(out: Path) -> None:
+    """Check the archive in a scratch directory that this call removes, so no cleanup runs while the checks still read."""
     scratch = out.parent / "inspect"
     scratch.mkdir()
-    inspect_archive(out / ARCHIVE_NAME, scratch, get_settings().AGENT_STATE_SNAPSHOT_MAX_BYTES)
+    try:
+        inspect_archive(out / ARCHIVE_NAME, scratch, get_settings().AGENT_STATE_SNAPSHOT_MAX_BYTES)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+async def _open_source(archive: Path) -> UploadSource:
+    """Open the archive for upload on the guest lane; a caller cancelled meanwhile still closes what the thread opened."""
+    opened: list[UploadSource] = []
+    try:
+        await GUEST_IO_LANE.run(lambda: opened.append(open_upload_source(archive, with_md5=True)))
+    except BaseException:
+        for source in opened:
+            source.close()
+        raise
+    return opened[0]
 
 
 async def _publish(
@@ -246,7 +274,7 @@ async def _publish(
 ) -> SnapshotOutcome:
     try:
         check_backup_report(stdout)
-        await to_thread.run_sync(_inspect, out)
+        await GUEST_IO_LANE.run(partial(_inspect, out))
     except SnapshotRejectedError as exc:
         logger.warning("[StateSnapshot] discarded the snapshot of agent={}: {}", agent_id, exc)
         return SnapshotOutcome.REJECTED
@@ -255,7 +283,7 @@ async def _publish(
     if fresh is None or tenant_token(fresh.tenant_id) != tenant:
         return SnapshotOutcome.INELIGIBLE
     name = new_snapshot_name(digest, tenant, datetime.now(UTC))
-    source = await to_thread.run_sync(partial(open_upload_source, out / ARCHIVE_NAME, with_md5=True))
+    source = await _open_source(out / ARCHIVE_NAME)
     try:
         result = await store.write_source_if_match(
             name.key(agent_id), source, condition=WriteCondition(require_absent=True), content_type="application/gzip"

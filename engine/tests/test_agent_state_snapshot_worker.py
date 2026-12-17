@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -36,11 +36,15 @@ from app.services.agent_state_snapshot import (
     work_root,
 )
 from app.services.agent_state_snapshot_archive import ASSET_PAYLOAD
+from app.services.agent_state_snapshot_backup import backup_budget
 from app.services.agent_state_snapshot_tracker import SnapshotOutcome, SnapshotTracker
+from app.services.host_disk_ledger import HOLD_SUFFIX
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
 from app.services.storage_runtime.base import ConditionalWriteResult, WriteCondition
 from app.services.storage_runtime.upload_source import UploadSource
-from host_disk_fakes import FLOOR, full_disk
+from guest_config_fakes import Saturation
+from guest_io_fixtures import fill_guest_lane
+from host_disk_fakes import FLOOR, FakeDisk, fake_disk, full_disk, room_left
 from im_token_cache_fakes import captured_app_log
 from state_snapshot_fakes import (
     ARCHIVE_ROOT,
@@ -58,6 +62,17 @@ from state_snapshot_fakes import (
 from worker_progress_fixtures import WorkerHTTP, worker_http
 
 __all__ = ["worker_http"]
+
+MIB = 1024 * 1024
+ROOM = 256 * MIB
+COVERED_FILES = (
+    AGENT_DB,
+    "state/openclaw.sqlite",
+    "knowledge/registry.sqlite",
+    "knowledge/stores/0b6b3c1e/state.sqlite",
+    ".openclaw-gateway-token",
+    "agents/main/agent/auth-profiles.json",
+)
 
 
 class Agents:
@@ -87,6 +102,7 @@ class World:
     agents: Agents
     docker: ScriptedDocker
     tracker: SnapshotTracker
+    disk: FakeDisk
 
     @property
     def agent_dir(self) -> Path:
@@ -105,7 +121,10 @@ class World:
 
 @pytest.fixture
 def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
-    """One idle agent with OpenClaw state under an agents root, an empty S3 store and a backup that succeeds."""
+    """One idle agent with OpenClaw state under an agents root, an empty S3 store and a backup that succeeds.
+
+    The host volume has room for the floor and 256 MiB, with a reservation ledger of the test's own.
+    """
     root = tmp_path / "agents"
     agent = AgentRecord(
         id=uuid4(), name="Snapshot", creator_id=uuid4(), tenant_id=uuid4(), openclaw_image_id="openclaw:pinned"
@@ -122,7 +141,8 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(worker, "agent_dao", agents)
     monkeypatch.setattr(worker, "assert_no_active_run", allowed)
     monkeypatch.setattr(worker, "assert_transfer_ready", allowed)
-    return World(root, agent, store, agents, ScriptedDocker(backup_of()), SnapshotTracker())
+    disk = fake_disk(monkeypatch, free=FLOOR + ROOM)
+    return World(root, agent, store, agents, ScriptedDocker(backup_of()), SnapshotTracker(), disk)
 
 
 @pytest.fixture
@@ -448,8 +468,8 @@ async def test_a_short_host_disk_fails_the_pass_before_any_scratch_directory_and
     # Then no container ran and no scratch directory was created, and the previous snapshot stays current.
     assert (len(world.docker.runs), world.names(), work_root(world.root).exists()) == (runs, previous, False)
     assert disk.asked == [world.root]
-    # And the agent backs off; once the disk has room again its next pass publishes.
-    disk.free = FLOOR
+    # And the agent backs off; once the disk has room for the floor and the archive the backup may write, it publishes.
+    disk.free = FLOOR + backup_cap(world)
     clock.advance(2 * interval())
     assert await world.snapshot() == SnapshotOutcome.PUBLISHED
     assert world.names() != previous
@@ -509,3 +529,113 @@ async def test_the_loop_clears_its_own_leftovers_then_snapshots_every_agent_and_
     worker_http.pacing.now += worker.progress_budget_seconds() - 1
     await worker_http.ready(expected=True)
     assert not task.done()
+
+
+def covered_bytes(world: World) -> int:
+    """What the archive of the fixture's agent packs before compression: its covered files, not the mirror's."""
+    return sum((world.agent_dir / rel).stat().st_size for rel in COVERED_FILES)
+
+
+def backup_cap(world: World) -> int:
+    """The most bytes the fixture agent's backup may write: its container's file size limit and the room held for it."""
+    budget = backup_budget(world.agent_dir)
+    assert budget is not None
+    return budget.file_bytes
+
+
+def holds(world: World) -> list[Path]:
+    """The reservations running copies hold on the test volume's ledger right now."""
+    return list((world.disk.ledger / str(world.root.stat().st_dev)).glob(f"*{HOLD_SUFFIX}"))
+
+
+async def test_a_full_guest_lane_leaves_the_agent_busy_with_nothing_written_and_no_backoff(world: World) -> None:
+    # Given every place of the guest lane taken by work stuck on a stalled volume.
+    stalled = fill_guest_lane()
+    try:
+        # When the worker reaches the agent.
+        outcome = await world.snapshot()
+    finally:
+        await stalled.release()
+    # Then it is skipped as busy, with no container, no scratch directory and no upload, and no backoff.
+    assert (outcome, world.docker.runs, world.store.writes) == (SnapshotOutcome.BUSY, [], [])
+    assert (work_root(world.root).exists(), world.tracker.backing_off(world.agent.id)) == (False, False)
+    # And the very next pass, with the lane free, publishes.
+    assert await world.snapshot() == SnapshotOutcome.PUBLISHED
+
+
+async def test_a_lane_that_fills_during_the_pass_ends_it_busy_and_still_gets_the_scratch_directory_removed(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a backup after which every place of the guest lane is taken, and a stall that ends at the first cleanup wait.
+    stalled: list[Saturation] = []
+    waits: list[float] = []
+    run = worker.run_docker
+
+    async def backing_up_then_stalling(*args: Any, **kwargs: Any) -> str:
+        stdout = await run(*args, **kwargs)
+        assert isinstance(stdout, str)
+        stalled.append(fill_guest_lane())
+        return stdout
+
+    async def waiting(seconds: float) -> None:
+        waits.append(seconds)
+        await stalled[0].release()
+
+    monkeypatch.setattr(worker, "run_docker", backing_up_then_stalling)
+    monkeypatch.setattr(snapshots, "sleep", waiting)
+    # When the worker snapshots the agent.
+    assert await world.snapshot() == SnapshotOutcome.BUSY
+    # Then it waited for the lane rather than leave the archive's secrets behind, and nothing was published or held.
+    assert waits != []
+    assert (list((work_root(world.root) / "create").iterdir()), world.store.writes) == ([], [])
+    assert room_left(world.root, world.disk.free) == ROOM
+    assert not world.tracker.backing_off(world.agent.id)
+
+
+def file_limit(world: World, run: int = -1) -> int:
+    """The soft file size limit the backup container `run` was started with, which must equal its hard limit."""
+    [limit] = world.docker.runs[run].options["ulimit"]
+    soft, _, hard = limit.removeprefix("fsize=").partition(":")
+    assert soft == hard
+    return int(soft)
+
+
+async def test_the_backup_container_cannot_write_a_file_past_its_cap_and_the_room_held_is_that_cap(
+    world: World,
+) -> None:
+    # Given a backup that looks at the room other copies have while its container runs.
+    held: list[int] = []
+    backup = world.docker.act
+
+    def backing_up(mounts: dict[str, Path]) -> str:
+        held.append(room_left(world.root, world.disk.free))
+        return backup(mounts)
+
+    world.docker.act = backing_up
+    # When the worker snapshots the agent.
+    assert await world.snapshot() == SnapshotOutcome.PUBLISHED
+    # Then the container's file size limit and the room held for it are the same cap, which lets the archive through.
+    cap = file_limit(world)
+    assert cap == backup_cap(world)
+    assert held == [ROOM - cap]
+    [published] = [data for key, data in world.store.objects.items() if key.endswith(".tar.gz")]
+    assert len(published) <= cap
+    # And the cap is the state the archive packs plus a margin, no cheque for gigabytes.
+    assert covered_bytes(world) <= cap <= covered_bytes(world) + 32 * MIB
+    # And none is held afterwards.
+    assert room_left(world.root, world.disk.free) == ROOM
+
+
+async def test_the_cap_grows_with_what_the_archive_may_pack_and_ignores_what_it_leaves_out(
+    world: World, clock: Clock
+) -> None:
+    # Given a first backup, then 5 MiB of log data the archive packs beside 5 MiB of workspace file it never does.
+    assert await world.snapshot() == SnapshotOutcome.PUBLISHED
+    first = file_limit(world)
+    _ = write_file(world.agent_dir / "logs" / "trace.bin", bytes(5 * MIB))
+    _ = write_file(world.agent_dir / "workspace" / "dataset.bin", bytes(5 * MIB))
+    _ = write_file(world.agent_dir / ".openclaw-gateway-token", b"rotated", mode=0o600)
+    # When the worker backs the changed agent up again.
+    assert await world.snapshot() == SnapshotOutcome.PUBLISHED
+    # Then the cap rose by the logs and not by the workspace.
+    assert 5 * MIB <= file_limit(world) - first < 6 * MIB
