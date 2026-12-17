@@ -181,11 +181,15 @@ class GatewayReportDeliveryDAO(BaseDAO[GatewayReportDeliveryRecord]):
         return OutboundPlan.model_validate(row["im_plan"])
 
     async def checkpoint_chunk(self, claim: GatewayReportDeliveryRecord, *, now: datetime) -> bool:
-        """Advance exactly one ordinal; final progress and delivery acknowledgement are one write."""
+        """Advance one ordinal. Personal sends need separate enqueue and acknowledgement claims; a confirmed
+        non-final chunk starts the next chunk's retry budget, without changing the report's age."""
         async with self.session() as db:
             row = await db.fetchone(
                 f"""UPDATE {self.table}
                     SET next_chunk = next_chunk + 1,
+                        attempts = CASE WHEN im_plan->'target'->>'mode' = 'personal_qr'
+                                             AND next_chunk + 1 < jsonb_array_length(im_plan->'chunks')
+                                        THEN 0 ELSE attempts END,
                         delivered_at = CASE WHEN next_chunk + 1 = jsonb_array_length(im_plan->'chunks')
                                             THEN %(now)s ELSE NULL END,
                         available_at = %(now)s, claim_token = NULL, lease_expires_at = NULL
@@ -193,6 +197,38 @@ class GatewayReportDeliveryDAO(BaseDAO[GatewayReportDeliveryRecord]):
                       AND im_plan IS NOT NULL AND next_chunk < jsonb_array_length(im_plan->'chunks')
                     RETURNING id""",
                 {"id": claim.id, "claim_token": claim.claim_token, "ordinal": claim.next_chunk, "now": now},
+            )
+        return row is not None
+
+    async def checkpoint_terminal(
+        self,
+        claim: GatewayReportDeliveryRecord,
+        reason: TerminalReason,
+        *,
+        now: datetime,
+        detail: str | None = None,
+    ) -> bool:
+        """Count the confirmed current chunk and end the report as ``reason`` in one write, while chunks remain unsent.
+
+        An expiry that finds the provider accepted a chunk uses this instead of ``checkpoint_chunk``, which would
+        schedule one more claim only to expire again. The last chunk never ends here: its acceptance is a delivery.
+        """
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"""UPDATE {self.table}
+                    SET next_chunk = next_chunk + 1, terminal_reason = %(reason)s, terminal_at = %(now)s,
+                        failure_detail = %(detail)s, claim_token = NULL, lease_expires_at = NULL
+                    WHERE {_FENCE} AND next_chunk = %(ordinal)s
+                      AND im_plan IS NOT NULL AND next_chunk + 1 < jsonb_array_length(im_plan->'chunks')
+                    RETURNING id""",
+                {
+                    "id": claim.id,
+                    "claim_token": claim.claim_token,
+                    "ordinal": claim.next_chunk,
+                    "reason": reason,
+                    "now": now,
+                    "detail": detail[:_DETAIL_LIMIT] if detail is not None else None,
+                },
             )
         return row is not None
 

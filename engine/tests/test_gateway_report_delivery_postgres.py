@@ -117,6 +117,7 @@ async def test_real_stale_token_cannot_initialize_checkpoint_retry_or_finish(del
     async with transaction(db.first):
         assert not await dao.initialize_plan(old, plan, now=now)
         assert not await dao.checkpoint_chunk(old, now=now)
+        assert not await dao.checkpoint_terminal(old, "attempts_exhausted", now=now)
         assert not await dao.acknowledge(old, now=now)
         assert not await dao.retry(old, available_at=now, now=now)
         assert old.claim_token is not None
@@ -163,6 +164,41 @@ async def test_real_final_checkpoint_rolls_back_cursor_and_ack_together(delivery
     assert stored.next_chunk == 0
     assert stored.delivered_at is None
     assert stored.claim_token == current.claim_token
+
+
+async def test_real_expiry_checkpoint_counts_the_confirmed_chunk_and_ends_the_report_in_one_write(delivery_db):
+    db, row = delivery_db
+    async with transaction(db.first):
+        current = await claim(db)
+        assert await dao.initialize_plan(current, plan_for(row), now=datetime.now(UTC))
+        assert await dao.checkpoint_terminal(current, "attempts_exhausted", now=datetime.now(UTC), detail="x" * 300)
+
+    async with transaction(db.second):
+        stored = await dao.get(row.id)
+        more = await dao.claim_batch(limit=20, lease_seconds=60, now=datetime.now(UTC))
+    assert stored is not None
+    assert (stored.next_chunk, stored.terminal_reason, stored.delivered_at) == (1, "attempts_exhausted", None)
+    assert stored.terminal_at is not None
+    assert (stored.claim_token, stored.lease_expires_at, stored.failure_detail) == (None, None, "x" * 200)
+    assert more == []
+
+
+async def test_real_expiry_checkpoint_refuses_the_last_chunk_a_wrong_ordinal_and_a_missing_plan(delivery_db):
+    db, row = delivery_db
+    now = datetime.now(UTC)
+    async with transaction(db.first):
+        current = await claim(db)
+        assert not await dao.checkpoint_terminal(current, "age_exhausted", now=now)
+        assert await dao.initialize_plan(current, plan_for(row), now=now)
+        assert not await dao.checkpoint_terminal(replace(current, next_chunk=1), "age_exhausted", now=now)
+        assert await dao.checkpoint_chunk(current, now=now)
+    async with transaction(db.second):
+        last = await claim(db)
+        assert last.next_chunk == 1
+        assert not await dao.checkpoint_terminal(last, "age_exhausted", now=now)
+        stored = await dao.get(row.id)
+    assert stored is not None
+    assert (stored.next_chunk, stored.terminal_at, stored.claim_token) == (1, None, last.claim_token)
 
 
 @pytest.mark.parametrize("change", ["null_plan_cursor", "negative_cursor", "past_end", "invalid_version"])
