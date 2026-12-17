@@ -360,7 +360,11 @@ agent. Transient failures keep the encrypted credentials of a paired account and
 reply routes: a bridge `transport_failed` close after its own reconnects, a non-zero
 bridge exit, a broken pipe, or a malformed bridge frame. Malformed frames count as
 transient because they point at a bridge defect or version skew, not a revoked
-account. The connection shows `reconnecting` and restarts only after 5, 15, 30, 60 and
+account. So is a temporary database overload while the bridge reads the account's
+stored keys (a lookup or a paged listing): an exhausted pool, a canceled statement or
+a lock timeout. The bridge then closes with `auth_read_unavailable`, nothing is
+deleted or rewritten, and the owner is not asked to pair again after a pool restart.
+The connection shows `reconnecting` and restarts only after 5, 15, 30, 60 and
 120 seconds for successive failures; claims check that retry time under the row lock.
 The retry budget, kept credential-free in the channel's `extra_config.whatsapp_runtime`,
 refills only after a restarted bridge keeps its link up for 120 seconds; opening a
@@ -371,7 +375,12 @@ Pending replies survive a retry and are sent after the reconnect; pausing or
 disconnecting cancels them. A reply that reaches the bridge while it is between
 sockets is recorded as rejected and is never sent later. Unpaired attempts, logout,
 a replaced or forbidden session, account conflicts, ambiguous identity, credential
-store failures and lost owner authorization end the connection as before.
+store failures and lost owner authorization end the connection as before. Credential
+store failures include a failed or unconfirmed key write, a key that cannot be
+decrypted or decoded, and any database error that is not a temporary overload of a
+read; a read outage that meets a disconnected owner or a replaced claim ends the same
+way, and a late transient close never revives a connection that one of these already
+ended.
 
 ## Personal bridge fleet limits (WhatsApp and Zalo)
 
