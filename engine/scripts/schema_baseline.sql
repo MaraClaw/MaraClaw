@@ -3444,6 +3444,51 @@ CREATE TABLE IF NOT EXISTS okr_collection_deliveries (
 	FOREIGN KEY(execution_id) REFERENCES okr_collection_plans (execution_id) ON DELETE CASCADE
 );
 
+-- A manual daily collection that carries an Idempotency-Key. Its identity is the company and the key the admin sent, so
+-- a repeat of the request finds it and a new key (or none) is a new collection; its day and its audience are frozen
+-- when it is created, even when nobody is on it, and a retry never changes either. Its owner is a lease of its own
+-- that the engine hands back or lets lapse, never the lease of a trigger execution: nothing here refers to one, so a
+-- scheduled firing can neither authorize a manual send nor be touched by it. Each recipient is one delivery, named by
+-- kind and id, never by display name; a claim token marks a delivery that was ever tried, and everything leaves with
+-- the company or the OKR agent.
+CREATE TABLE IF NOT EXISTS okr_manual_collections (
+	id UUID PRIMARY KEY,
+	tenant_id UUID NOT NULL REFERENCES tenants (id) ON DELETE CASCADE,
+	idempotency_key VARCHAR(200) NOT NULL,
+	okr_agent_id UUID NOT NULL REFERENCES agents (id) ON DELETE CASCADE,
+	report_date DATE NOT NULL,
+	lease_token VARCHAR(128),
+	lease_expires_at TIMESTAMP WITH TIME ZONE,
+	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+	CONSTRAINT uq_okr_manual_collection_key UNIQUE (tenant_id, idempotency_key),
+	CONSTRAINT ck_okr_manual_collection_key CHECK (btrim(idempotency_key) <> ''),
+	CONSTRAINT ck_okr_manual_collection_lease CHECK ((lease_token IS NULL) = (lease_expires_at IS NULL))
+);
+
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_okr_manual_collections_agent ON okr_manual_collections (okr_agent_id)$ddl$);
+
+CREATE TABLE IF NOT EXISTS okr_manual_collection_deliveries (
+	id UUID PRIMARY KEY,
+	collection_id UUID NOT NULL REFERENCES okr_manual_collections (id) ON DELETE CASCADE,
+	target_kind VARCHAR(16) NOT NULL,
+	target_id UUID NOT NULL,
+	position INTEGER NOT NULL,
+	status VARCHAR(16) NOT NULL DEFAULT 'pending',
+	attempts INTEGER NOT NULL DEFAULT 0,
+	claim_token VARCHAR(128),
+	detail TEXT,
+	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+	updated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+	CONSTRAINT uq_okr_manual_delivery_target UNIQUE (collection_id, target_kind, target_id),
+	CONSTRAINT uq_okr_manual_delivery_position UNIQUE (collection_id, position),
+	CONSTRAINT ck_okr_manual_delivery_kind CHECK (target_kind IN ('member', 'agent')),
+	CONSTRAINT ck_okr_manual_delivery_status CHECK (
+		status IN ('pending', 'sending', 'sent', 'ineligible', 'failed', 'uncertain')
+	),
+	CONSTRAINT ck_okr_manual_delivery_attempts CHECK (attempts >= 0),
+	CONSTRAINT ck_okr_manual_delivery_claim CHECK ((claim_token IS NULL) = (attempts = 0))
+);
+
 CREATE TABLE IF NOT EXISTS tavily_api_keys (
 	id UUID NOT NULL,
 	tenant_id UUID,
