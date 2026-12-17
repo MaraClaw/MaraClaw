@@ -20,7 +20,7 @@ from app.dao.user_dao import user_dao
 from app.dao.whatsapp_personal_auth_dao import AuthMutation, write_auth
 from app.dao.whatsapp_personal_dao import candidates, claim, get_personal, reaped
 from app.dao.whatsapp_personal_runtime_dao import RETRY_DELAYS, runtime_for
-from app.db.errors import DbError, QueryCanceledError
+from app.db.errors import DbError, PoolCheckoutTimeoutError, QueryCanceledError
 from app.db.pool import close_pool, init_pool
 from app.db.session import transaction
 from app.records.outbound_plan import OutboundChunk
@@ -982,3 +982,137 @@ async def test_a_failed_write_or_a_malformed_value_is_a_store_failure_never_a_tr
     await _drive(f, owner, _bridge(frame))
     # Then the run ends as a store failure: purged, with nothing charged to the retry budget.
     _store_failure(await _after(f, owner))
+
+
+async def test_an_initial_read_outage_is_charged_before_the_claim_is_released(channel_db, monkeypatch):
+    # Given a paired connection whose very first credential read fails on a busy pool.
+    f = channel_db
+    owner = await _paired(f)
+    monkeypatch.setattr(child_module, "read_auth", _failing(PoolTimeout("pool busy")))
+    claimed = _claim_after_reap(monkeypatch, f, owner)
+    # When the child runs.
+    await _drive(f, owner, _bridge())
+    # Then the retry was charged while the claim was held, so nobody claimed it unthrottled.
+    assert claimed == [None]
+    _retried(await _after(f, owner), owner)
+
+
+async def test_an_outage_whose_retry_cannot_be_charged_yet_is_charged_once_the_claim_is_released(
+    channel_db, monkeypatch
+):
+    # Given a paired connection whose first credential read fails on a busy pool, and a first charge that meets it too.
+    f = channel_db
+    owner = await _paired(f)
+    charge, busy = child_module.interrupted, [PoolCheckoutTimeoutError()]
+
+    async def interrupted(connection):
+        if busy:
+            raise busy.pop()
+        return await charge(connection)
+
+    monkeypatch.setattr(child_module, "read_auth", _failing(PoolTimeout("pool busy")))
+    monkeypatch.setattr(child_module, "interrupted", interrupted)
+    # When the child runs.
+    await _drive(f, owner, _bridge())
+    # Then the busy pool never fails the pairing: the retry is charged once, after the claim is released.
+    _retried(await _after(f, owner), owner)
+
+
+@pytest.mark.parametrize(
+    ("sent", "then", "retried"),
+    [
+        ((_GET,), (_READ_OUTAGE_CLOSE,), True),
+        ((_GET,), (_READ_OUTAGE_CLOSE, _SET), True),
+        ((_GET, _SET), (_READ_OUTAGE_CLOSE,), False),
+    ],
+    ids=["proven_close", "write_behind_the_close", "write_behind_the_read"],
+)
+async def test_a_proven_read_close_whose_backoff_meets_an_overload_is_still_an_outage(
+    channel_db, monkeypatch, sent, then, retried
+):
+    # Given a paired connection whose key lookup fails on a busy pool, and a backoff charge that meets the overload too.
+    f = channel_db
+    owner = await _paired(f)
+    write = AsyncMock()
+    monkeypatch.setattr(events, "read_auth", _failing(PoolTimeout("pool busy")))
+    monkeypatch.setattr(events, "write_auth_batch", write)
+    monkeypatch.setattr(events, "interrupted", _flaky(events.interrupted, QueryCanceledError()))
+    # When the bridge's own close for that read is handled, whatever it sent beside it.
+    await _drive(f, owner, _bridge(*sent, then=then))
+    # Then no write ever starts; the outage is kept and charged once, unless a write queued behind the read outranks it.
+    write.assert_not_awaited()
+    after = await _after(f, owner)
+    if retried:
+        _retried(after, owner)
+    else:
+        _store_failure(after)
+
+
+async def test_a_failed_backoff_never_revives_a_session_the_owner_disconnected(channel_db, monkeypatch):
+    # Given a paired connection whose owner disconnects while the charge for a proven read outage fails on an overload.
+    f = channel_db
+    owner = await _paired(f)
+
+    async def disconnect_meanwhile():
+        async with transaction(f.db.second):
+            await disconnect(owner.agent_id, owner.owner_id, owner.generation)
+
+    monkeypatch.setattr(events, "read_auth", _failing(PoolTimeout("pool busy")))
+    monkeypatch.setattr(events, "interrupted", _flaky(events.interrupted, QueryCanceledError(), disconnect_meanwhile))
+    # When the child settles the outage.
+    await _drive(f, owner, _bridge(_GET, then=[_READ_OUTAGE_CLOSE]))
+    # Then the revocation stands: nothing is retried or charged.
+    _revoked(await _after(f, owner), owner)
+
+
+@pytest.mark.parametrize(
+    ("sent", "then", "patched", "error"),
+    [
+        ((_GET,), (_READ_OUTAGE_CLOSE,), "interrupted", DbError("bad data")),
+        ((_TRANSPORT_CLOSE,), (), "interrupted", QueryCanceledError()),
+        ((_WRITE_CLOSE,), (), "revoke_current_claim", QueryCanceledError()),
+    ],
+    ids=["bad_data_on_a_proven_read_close", "transport_close", "write_close"],
+)
+async def test_only_a_temporary_overload_on_a_proven_read_close_is_ever_recovered(
+    channel_db, monkeypatch, sent, then, patched, error
+):
+    # Given a paired connection whose handling of a bridge close fails on a database error.
+    f = channel_db
+    owner = await _paired(f)
+    monkeypatch.setattr(events, patched, _failing(error))
+    # When the bridge's close is handled.
+    await _drive(f, owner, _bridge(*sent, then=then))
+    # Then it stays a store failure as it always was: purged, with nothing charged to the retry budget.
+    _store_failure(await _after(f, owner))
+
+
+@pytest.mark.parametrize("proven", [True, False], ids=["racing_a_proven_outage", "alone"])
+async def test_a_tick_overload_is_the_outage_only_while_a_proven_one_is_being_charged(channel_db, monkeypatch, proven):
+    # Given a lifecycle tick that meets an overload once the proven outage's own charge is stuck, or with no outage.
+    f = channel_db
+    owner = await _paired(f)
+    stuck = anyio.Event()
+
+    async def charge(_connection):
+        stuck.set()
+        await anyio.sleep_forever()
+
+    async def tick(_child):
+        await stuck.wait()
+        raise QueryCanceledError
+
+    if proven:
+        monkeypatch.setattr(events, "read_auth", _failing(PoolTimeout("pool busy")))
+        monkeypatch.setattr(events, "interrupted", charge)
+    else:
+        stuck.set()
+    monkeypatch.setattr(child_module.PersonalChild, "tick", tick)
+    # When the child runs.
+    await _drive(f, owner, _bridge(_GET, then=[_READ_OUTAGE_CLOSE]) if proven else _bridge())
+    # Then the proven outage is retried once, while an overload alone fails the store as it always did.
+    after = await _after(f, owner)
+    if proven:
+        _retried(after, owner)
+    else:
+        _store_failure(after)
