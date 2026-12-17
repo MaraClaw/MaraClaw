@@ -39,7 +39,7 @@ One-off modules. Run from `engine/`: `uv run python -m app.scripts.bootstrap_db`
 
 - The workspace usage upgrade keeps measurements, makes `measured_at` nullable, and adds nullable `walk_failed_at` and `remeasure_requested_at`. Stored measurements do not enter the priority queue until a new measurement request or failed walk is recorded.
 - The trigger upgrade adds nullable `agent_triggers.next_due_at` and its due index, then computes exact due times for enabled rows in batches using `AgentTriggerDAO.reschedule`, all in the same transaction. Raw SQL refuses this legacy shape and points to the Python runner. Reruns do not backfill; overdue triggers can become eligible on the next worker tick.
-- The gateway delivery upgrade adds `failure_detail` and its checks, uses the upgrade time as `created_at` for old rows so pending jobs get a full retry window, and replaces only the catalog-matched historic terminal-reason check to accept the current failure reasons.
+- The gateway delivery upgrade adds `failure_detail` and its checks, uses the upgrade time as `created_at` for old rows so pending jobs get a full retry window, and replaces only the catalog-matched historic terminal-reason checks (the original nine reasons, and the twelve before `dispatch_unconfirmed`) to accept the current failure reasons.
 - The workspace file revision upgrade adds `content_omitted` with a constant false default. Existing revision content is kept.
 - The primary workspace ID upgrade adds `agents.primary_workspace_id` with a per-row abbreviated UUID default and a unique index. Existing agent data is kept; reruns do not reassign IDs or lock `agents` against writers. The first upgrade rewrites `agents`; schedule it in a maintenance window for large installations.
 
