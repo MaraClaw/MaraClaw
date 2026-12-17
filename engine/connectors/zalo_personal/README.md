@@ -104,6 +104,7 @@ exit bound of 1 further second. A parent should still bound its own process wait
 { id, token, type: "creds_set", creds: string }
 { id, token, type: "identity", account_id: string }
 { id, token, type: "ready" }
+{ id, token, type: "drain" }
 { id, token, type: "heartbeat", ok: boolean }
 { id, token, type: "message", message_id: string, sender_id: string,
   thread_id: string, from_me: boolean, timestamp: number, text: string,
@@ -113,7 +114,7 @@ exit bound of 1 further second. A parent should still bound its own process wait
 { id, token, type: "closed", reason:
   "shutdown" | "lease_expired" | "protocol_error" | "login_failed" |
   "auth_store_failed" | "transport_failed" | "qr_expired" | "qr_declined" |
-  "session_replaced" }
+  "session_replaced" | "drained" }
 ```
 
 `qr.value` is canonical base64 PNG (maximum 768000 code units), with the PNG signature
@@ -196,15 +197,26 @@ string without accepting an unsafe JS integer; SDK big-integer JSON values prese
 their decimal representation. Attachment acknowledgments do not count. Missing message
 acknowledgment, an exception after dispatch, a 15-second send deadline or disconnect
 produces `uncertain`, with `message_id: ""`. `rejected` means no SDK send was dispatched
-(not ready, credential commit pending or 32 SDK calls still in flight), also with an empty message ID. Timed-out
+(not ready, credential commit pending, 32 SDK calls still in flight or the 10000-command ledger full), also with an empty message ID. Timed-out
 SDK calls retain their in-flight slots until their promises actually settle. Accepted means
 SDK acceptance, not proof the recipient read the message.
 
 Identical command-ID replays do not dispatch again: pending replays await the original
 result; completed replays repeat that result. Reusing a command ID with different text
 or thread closes with `protocol_error`; pending sends become uncertain. The ledger
-holds at most 10000 commands per run and then closes rather than evicting deduplication
-history. It is intentionally not durable across runs. Malformed send frames fail schema
+holds at most 10000 commands per run and never evicts deduplication history. When it
+holds 9744 (10000 minus a reserve of 256 for commands the parent already has in transit)
+the bridge sends one `drain` frame and keeps answering replays and accepting fresh
+commands within the reserve. The parent then sends no new command, lets the ones in
+flight finish, keeps renewing the lease and sends `shutdown` once nothing is in flight.
+A retiring bridge closes with `drained` only if every command it received already has a
+result; otherwise it resolves the rest `uncertain` and closes with `transport_failed`.
+The parent counts `drained` as an orderly handoff only if it asked for it, the process
+exits by itself with status 0 within 3 seconds and no command it dispatched is left
+unanswered; anything else, a bridge it has to kill included, is a transport failure.
+A parent that ignores `drain` still reaches 10000: from then on every fresh command is
+answered `rejected`, never dispatched or stored, replays are still answered, no command ID
+is evicted and the connection stays open. The ledger is intentionally not durable across runs. Malformed send frames fail schema
 validation and close with `protocol_error`; they never reach the SDK. The bridge never
 retries an uncertain send. If a worker dies or must be forcibly terminated, the parent
 must classify all commands without a terminal result as uncertain, even if only `closed`

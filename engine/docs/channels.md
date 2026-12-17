@@ -537,7 +537,14 @@ and query caches. The member linking path is `/api/agents/{agent_id}/channel-lin
 The connector stores the completed login credentials encrypted on the server and
 restores them after restart. Transient transport failures preserve the encrypted session
 and retry after 5, 15, 30, 60 and 120 seconds, releasing the claim only after the old
-child is reaped. A successful heartbeat resets the retry budget. Exhausted retries or
+child is reaped. A successful heartbeat resets the retry budget. A bridge that fills its
+10000-command ledger asks to drain instead of failing: the connector stops handing it replies,
+lets the ones in flight finish (a file for up to 270 seconds), asks it to close and
+starts a successor under the usual fleet and lease checks. That rotation keeps the session
+and the owner's intent and costs no retry; a bridge that dies, cannot finish draining, or does
+not exit with status 0 within 3 seconds after it closed is a normal transport failure, and a
+reply that was mid-send stays uncertain and is never sent again. A command that still reaches
+a full ledger is refused as rejected without closing the connection. Exhausted retries or
 a replaced Zalo Web session pause recovery; the creator can reconnect with the stored
 session or explicitly relink with a new QR code. Invalid stored credentials require
 relinking. Disconnect revokes the session and its reply routes; old pending replies
