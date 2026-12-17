@@ -743,3 +743,55 @@ async def test_a_complete_compressed_body_whose_last_bytes_arrive_alone_is_accep
         )
         == payload
     )
+
+
+async def test_spool_capped_refuses_a_declared_size_the_spool_has_no_room_for():
+    # Given: a spool already holding three quarters of the limit, as when one body arrives in ranges
+    stream = CountingStream(total=LIMIT)
+    # When: the next response declares half the limit
+    with media_spool() as spool:
+        spool.write(b"a" * (3 * LIMIT // 4))
+        async with streamed(
+            lambda _: httpx.Response(200, headers={"content-length": str(LIMIT // 2)}, stream=stream)
+        ) as response:
+            with pytest.raises(MediaTooLargeError) as raised:
+                await spool_capped(response, spool, LIMIT)
+    # Then: it is refused before a byte is read, and what the spool held counts as read
+    assert (raised.value.limit, raised.value.read, stream.consumed) == (LIMIT, 3 * LIMIT // 4, 0)
+
+
+async def test_spool_capped_bounds_the_total_not_each_response():
+    # Given: the same spool, and a next response that never states its length
+    stream = CountingStream(total=LIMIT)
+    with media_spool() as spool:
+        spool.write(b"a" * (3 * LIMIT // 4))
+        # When
+        async with streamed(lambda _: httpx.Response(200, stream=stream)) as response:
+            with pytest.raises(MediaTooLargeError) as raised:
+                await spool_capped(response, spool, LIMIT)
+        # Then: it stopped one chunk past the total, and the spool never held more than the limit
+        assert spool.size <= LIMIT
+    assert LIMIT < raised.value.read <= LIMIT + READ_CHUNK_BYTES
+
+
+async def test_spool_capped_refuses_a_body_already_in_memory_that_overflows_the_spool():
+    # Given: a spool at three quarters of the limit and a response HTTPX already decoded, half the limit long
+    with media_spool() as spool:
+        spool.write(b"a" * (3 * LIMIT // 4))
+        async with streamed(lambda _: httpx.Response(200, content=b"b" * (LIMIT // 2))) as response:
+            # When / Then
+            with pytest.raises(MediaTooLargeError) as raised:
+                await spool_capped(response, spool, LIMIT)
+        assert spool.size == 3 * LIMIT // 4
+    assert raised.value.limit == LIMIT
+
+
+async def test_spool_capped_accepts_responses_that_fill_the_spool_exactly():
+    # Given: a spool at three quarters of the limit
+    with media_spool() as spool:
+        spool.write(b"a" * (3 * LIMIT // 4))
+        # When: the next response is exactly the quarter that is left
+        async with streamed(lambda _: httpx.Response(200, stream=CountingStream(total=LIMIT // 4))) as response:
+            await spool_capped(response, spool, LIMIT)
+        # Then
+        assert spool.size == LIMIT

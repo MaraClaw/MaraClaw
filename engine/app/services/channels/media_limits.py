@@ -32,7 +32,7 @@ import httpx
 
 from app.config import get_settings
 from app.core.json_types import http_header
-from app.services.channels.media_spool import MediaSpool, media_spool
+from app.services.channels.media_spool import ChunkSink, media_spool
 from app.services.document_parser import IMAGE_EXTENSIONS, IMAGE_UPLOAD_MAX_BYTES, MAX_INPUT_BYTES
 
 # One event may carry many files. Charge successful and aborted reads against the largest web upload allowance.
@@ -126,18 +126,28 @@ class MediaBudget:
 
 
 async def spool_capped(
-    response: httpx.Response, spool: MediaSpool, limit: int, budget: MediaBudget | None = None
+    response: httpx.Response,
+    sink: ChunkSink,
+    limit: int,
+    budget: MediaBudget | None = None,
 ) -> None:
-    """Write an open streaming response into ``spool`` under the rules of ``read_capped``, which raises the same way.
+    """Write an open streaming response into ``sink`` under the rules of ``read_capped``, which raises the same way.
 
-    The caller owns the spool (``media_spool``), closes the response, and only then checks the budget and stores
-    ``spool.source()``. ``MediaTooLargeError.read`` still counts the decoded bytes pulled before the abort, kept or not.
+    ``limit`` bounds what the sink holds, not this response alone, so one body may arrive as several responses (WeCom's
+    ranges): a declared or decoded size that does not fit in what is left is refused as the total passing the limit, and
+    ``MediaTooLargeError.read`` counts what the sink already held. The caller owns the sink (a ``media_spool``), closes the
+    response, and only then checks the budget and stores ``spool.source()``. ``read`` still counts the decoded bytes pulled
+    before the abort, kept or not. A read that fails any other way leaves what it pulled in the sink, never trimmed: a
+    caller that carries on charges ``sink.size``, one that gives up drops the spool unpublished.
     """
-    content = _admitted_content(response, limit)
+    try:
+        content = _admitted_content(response, limit - sink.size)
+    except MediaTooLargeError as error:
+        raise MediaTooLargeError(limit, sink.size + error.read) from error
     if content is not None:
-        spool.write(content)
+        sink.write(content)
         return
-    await _spool_stream(response, spool, limit, budget)
+    await _spool_stream(response, sink, limit, budget)
 
 
 async def read_capped(response: httpx.Response, limit: int, budget: MediaBudget | None = None) -> bytes:
@@ -182,16 +192,16 @@ def _admitted_content(response: httpx.Response, limit: int) -> bytes | None:
     return content
 
 
-async def _spool_stream(response: httpx.Response, spool: MediaSpool, limit: int, budget: MediaBudget | None) -> None:
+async def _spool_stream(response: httpx.Response, sink: ChunkSink, limit: int, budget: MediaBudget | None) -> None:
     chunk_size = min(READ_CHUNK_BYTES, (limit + READ_CHUNK_BYTES) // 4)
     async with aclosing(_bounded_chunks(response, chunk_size)) as chunks:
         async for chunk in chunks:
             if budget is not None:
                 budget.check()
-            total = spool.size + len(chunk)
+            total = sink.size + len(chunk)
             if total > limit:
                 raise MediaTooLargeError(limit, read=total)
-            spool.write(chunk)
+            sink.write(chunk)
             del chunk
 
 
