@@ -36,6 +36,10 @@ async def test_sso_checks_fresh_account_after_real_resolution(
                 current_user.identity.is_active = False
             case "tenant":
                 current_user.tenant_id = uuid4()
+            case "active" | "missing":
+                pass  # "missing" is applied by get_user, which answers the fresh read with None
+            case _:
+                raise AssertionError(change)
         return ExternalUserInfo(
             provider_type="google_workspace", provider_user_id="external", raw_data={"open_id": "external"}
         )
