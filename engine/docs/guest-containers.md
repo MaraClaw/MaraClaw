@@ -623,7 +623,7 @@ The required worker loop `agent_workspace_quota`
 [measurement](../app/services/agent_workspace_quota.py)) reads non-system agents that
 belong to an organization in id-ordered pages of 50, measures up to
 `AGENT_WORKSPACE_QUOTA_CONCURRENCY` of a page at once (default `4`, range `1` to `32`; each
-in-flight agent holds one directory-walk thread and may run one Docker layer read), then
+in-flight agent holds one directory-walk thread of the [guest I/O lane](../app/services/guest_io.py) and may run one Docker layer read), then
 sleeps `AGENT_WORKSPACE_QUOTA_INTERVAL_SECONDS` (default `600`, range `30` to `86400`). A pass
 takes about the fleet size divided by the concurrency in directory walks. One agent's
 failure is logged and the pass continues. Agents whose usage row asks to be measured first
@@ -655,6 +655,9 @@ and not measured again in that pass.
   pass cannot undo the re-measure that follows a file delete. The same holds for the
   worker's concurrent lanes: the later start is what stays stored, the alert is claimed
   once per overage, and each stored measurement feeds the resource-pressure episodes once.
+- A guest I/O lane with no room turns the walk away before it starts (a shutdown closes the lane the same way): nothing is
+  stored, sampled or alerted and the stored row stands, the worker logs that agent and measures it in its next pass, and
+  a request's re-measure hands the agent to the worker as for a slower one.
 - A directory walk that passes its 120-second deadline stops and is recorded on the
   agent's row (`walk_failed_at`), so it is visible and the next pass measures that agent
   first. The platform-admin runtime inventory (`GET /api/admin/companies/{id}/runtime`)
@@ -688,7 +691,7 @@ again.
 
 `DELETE /api/agents/{id}/files/content` re-measures an agent that is currently blocked and
 waits at most 5 seconds for it, so deleting enough files lifts the block at once when the
-workspace can be walked in that time. A slower re-measure is stopped and the agent's row is
+workspace can be walked in that time. A slower re-measure, or one the guest I/O lane has no room for, is stopped and the agent's row is
 marked for priority re-measurement (`remeasure_requested_at`): the worker measures it first
 in its next pass, and the block lifts as soon as that measurement finds the workspace under
 its allowance. While an earlier hand-off is younger than the walk deadline, a further delete
