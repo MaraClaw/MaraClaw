@@ -66,7 +66,7 @@ _IDENTITY_COLUMNS = (
     "updated_at",
 )
 
-_USER_PAGE_ROLE_RANK = "CASE WHEN u.role IN ('member', 'agent_admin') THEN 1 ELSE 0 END"
+_USER_PAGE_ROLE_RANK = f"CASE WHEN u.role IN ('{UserRole.MEMBER}', '{UserRole.AGENT_ADMIN}') THEN 1 ELSE 0 END"
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,7 +359,7 @@ class UserDAO(BaseDAO[UserRecord]):
                         "DELETE FROM tenant_suspended_memberships WHERE user_id = %(id)s", {"id": db_obj.id}
                     )
                 if target_tenant != db_obj.tenant_id or (
-                    "role" in obj_in and obj_in["role"] not in ("member", "agent_admin")
+                    "role" in obj_in and obj_in["role"] not in (UserRole.MEMBER, UserRole.AGENT_ADMIN)
                 ):
                     await db.execute(
                         "DELETE FROM local_department_memberships WHERE user_id = %(id)s", {"id": db_obj.id}
@@ -422,7 +422,7 @@ class UserDAO(BaseDAO[UserRecord]):
             count = await db.fetchval(
                 "SELECT COUNT(*) FROM tenant_suspended_memberships s JOIN users u ON u.id = s.user_id "
                 "WHERE s.tenant_id = %(tenant_id)s AND u.tenant_id = s.tenant_id "
-                "AND u.is_active IS FALSE AND u.role <> 'platform_admin'",
+                f"AND u.is_active IS FALSE AND u.role <> '{UserRole.PLATFORM_ADMIN}'",
                 {"tenant_id": tenant_id},
             )
             return int_from_row(count)
@@ -437,7 +437,7 @@ class UserDAO(BaseDAO[UserRecord]):
                 "UPDATE users SET is_active = FALSE, membership_generation = membership_generation + 1, "
                 "updated_at = now() WHERE tenant_id = %(tenant_id)s AND is_active IS TRUE "
                 "AND role <> %(platform_admin)s RETURNING id",
-                {"tenant_id": tenant_id, "platform_admin": "platform_admin"},
+                {"tenant_id": tenant_id, "platform_admin": UserRole.PLATFORM_ADMIN},
             )
             await db.execute(
                 "INSERT INTO tenant_suspended_memberships (tenant_id, user_id) "
@@ -465,9 +465,9 @@ class UserDAO(BaseDAO[UserRecord]):
                 "AND role <> %(platform_admin)s "
                 "AND EXISTS (SELECT 1 FROM tenant_suspended_memberships s "
                 "WHERE s.tenant_id = %(tenant_id)s AND s.user_id = users.id) "
-                "ORDER BY (role = 'org_admin') DESC, is_genesis DESC, updated_at DESC, created_at ASC, id "
+                f"ORDER BY (role = '{UserRole.ORG_ADMIN}') DESC, is_genesis DESC, updated_at DESC, created_at ASC, id "
                 "LIMIT %(limit)s FOR UPDATE) RETURNING id",
-                {"tenant_id": tenant_id, "platform_admin": "platform_admin", "limit": limit},
+                {"tenant_id": tenant_id, "platform_admin": UserRole.PLATFORM_ADMIN, "limit": limit},
             )
             await db.execute(
                 "DELETE FROM tenant_suspended_memberships WHERE tenant_id = %(tenant_id)s", {"tenant_id": tenant_id}
@@ -579,7 +579,7 @@ class UserDAO(BaseDAO[UserRecord]):
         async with self.session() as db:
             row = await db.fetchone(
                 f"SELECT {self._select_list()} FROM users "
-                "WHERE tenant_id = %(tenant_id)s AND role = 'org_admin' "
+                f"WHERE tenant_id = %(tenant_id)s AND role = '{UserRole.ORG_ADMIN}' "
                 "ORDER BY created_at ASC NULLS LAST LIMIT 1",
                 {"tenant_id": tenant_id},
             )
@@ -616,7 +616,7 @@ class UserDAO(BaseDAO[UserRecord]):
                 "FROM users u JOIN identities i ON i.id = u.identity_id "
                 "WHERE u.role = %(role)s AND u.is_active IS TRUE AND i.is_active IS TRUE "
                 "ORDER BY u.created_at ASC NULLS LAST, u.id ASC",
-                {"role": "platform_admin"},
+                {"role": UserRole.PLATFORM_ADMIN},
             )
             return [_user_from_joined_row(row) for row in rows]
 
@@ -628,14 +628,14 @@ class UserDAO(BaseDAO[UserRecord]):
                 rows = await db.fetchall(
                     f"SELECT {self._select_list('u')}, {self._identity_select()} "
                     "FROM users u LEFT JOIN identities i ON i.id = u.identity_id "
-                    "WHERE u.tenant_id = %(tenant_id)s AND u.role = 'org_admin' "
+                    f"WHERE u.tenant_id = %(tenant_id)s AND u.role = '{UserRole.ORG_ADMIN}' "
                     "ORDER BY u.created_at ASC NULLS LAST",
                     {"tenant_id": tenant_id},
                 )
                 return [_user_from_joined_row(row) for row in rows]
             rows = await db.fetchall(
                 f"SELECT {self._select_list()} FROM users "
-                "WHERE tenant_id = %(tenant_id)s AND role = 'org_admin' "
+                f"WHERE tenant_id = %(tenant_id)s AND role = '{UserRole.ORG_ADMIN}' "
                 "ORDER BY created_at ASC NULLS LAST",
                 {"tenant_id": tenant_id},
             )
@@ -696,7 +696,7 @@ class UserDAO(BaseDAO[UserRecord]):
     async def genesis_platform_admin(self) -> UserRecord | None:
         async with self.session() as db:
             row = await db.fetchone(
-                f"SELECT {self._select_list()} FROM users WHERE role = 'platform_admin' AND is_genesis IS TRUE LIMIT 1",
+                f"SELECT {self._select_list()} FROM users WHERE role = '{UserRole.PLATFORM_ADMIN}' AND is_genesis IS TRUE LIMIT 1",
             )
             return UserRecord.from_row(row) if row is not None else None
 
@@ -704,7 +704,7 @@ class UserDAO(BaseDAO[UserRecord]):
         async with self.session() as db:
             row = await db.fetchone(
                 f"SELECT {self._select_list()} FROM users "
-                "WHERE tenant_id = %(tenant_id)s AND role = 'org_admin' AND is_genesis IS TRUE LIMIT 1",
+                f"WHERE tenant_id = %(tenant_id)s AND role = '{UserRole.ORG_ADMIN}' AND is_genesis IS TRUE LIMIT 1",
                 {"tenant_id": tenant_id},
             )
             return UserRecord.from_row(row) if row is not None else None
@@ -763,7 +763,7 @@ class UserDAO(BaseDAO[UserRecord]):
         async with self.session() as db:
             value = await db.fetchval(
                 "SELECT COUNT(*) FROM users WHERE tenant_id = %(tenant_id)s AND role = ANY(%(roles)s)",
-                {"tenant_id": tenant_id, "roles": ["org_admin", "platform_admin"]},
+                {"tenant_id": tenant_id, "roles": [UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN]},
             )
             return int_from_row(value)
 
@@ -894,7 +894,7 @@ class UserDAO(BaseDAO[UserRecord]):
         async with self.session() as db:
             rows = await db.fetchall(
                 "SELECT id FROM users WHERE tenant_id = %(tenant_id)s AND is_active IS TRUE "
-                "AND role IN ('platform_admin', 'org_admin')",
+                f"AND role IN ('{UserRole.PLATFORM_ADMIN}', '{UserRole.ORG_ADMIN}')",
                 {"tenant_id": tenant_id},
             )
             return uuid_list_from_rows(rows)
@@ -906,7 +906,7 @@ class UserDAO(BaseDAO[UserRecord]):
                 f"SELECT {self._select_list('u')}, {self._identity_select()} "
                 "FROM users u LEFT JOIN identities i ON i.id = u.identity_id "
                 "WHERE u.tenant_id = %(tenant_id)s AND u.is_active IS TRUE "
-                "AND u.role IN ('platform_admin', 'org_admin')",
+                f"AND u.role IN ('{UserRole.PLATFORM_ADMIN}', '{UserRole.ORG_ADMIN}')",
                 {"tenant_id": tenant_id},
             )
             return [_user_from_joined_row(row) for row in rows]
@@ -954,7 +954,7 @@ class UserDAO(BaseDAO[UserRecord]):
             return str_from_row_opt(
                 await db.fetchval(
                     "SELECT i.email FROM users u JOIN identities i ON i.id = u.identity_id "
-                    "WHERE u.tenant_id = %(tenant_id)s AND u.role = 'org_admin' "
+                    f"WHERE u.tenant_id = %(tenant_id)s AND u.role = '{UserRole.ORG_ADMIN}' "
                     "ORDER BY u.created_at ASC NULLS LAST LIMIT 1",
                     {"tenant_id": tenant_id},
                 )
