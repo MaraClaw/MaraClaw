@@ -1,8 +1,9 @@
 import asyncio
+import threading
 
 import pytest
 
-from app.core.thread_slots import SlotsBusyError, ThreadSlots
+from app.core.thread_slots import SlotsBusyError, SlotsClosedError, ThreadSlots
 
 
 def test_sync_acquire_reports_a_full_gate_without_blocking():
@@ -144,3 +145,57 @@ def test_the_limit_bounds_only_waiting_tasks_not_thread_acquires():
 def test_a_negative_waiter_limit_is_an_error():
     with pytest.raises(ValueError, match="cannot be negative"):
         ThreadSlots(1, max_waiters=-1)
+
+
+async def test_closing_refuses_the_waiting_tasks_and_every_later_caller_and_reports_the_slots_still_held():
+    slots = ThreadSlots(1)
+    assert slots.acquire(blocking=False)
+    (waiter,) = await _queue(slots, 1)
+    assert slots.close() == 1
+    with pytest.raises(SlotsClosedError):
+        await asyncio.wait_for(waiter, 10)
+    with pytest.raises(SlotsClosedError):
+        await slots.acquire_async()
+    with pytest.raises(SlotsClosedError):
+        _ = slots.acquire(blocking=False)
+
+
+async def test_a_holder_from_before_a_close_keeps_its_slot_through_a_reopen_until_it_releases():
+    slots = ThreadSlots(1)
+    assert slots.acquire(blocking=False)
+    assert slots.close() == 1
+    slots.reopen()
+    assert not slots.acquire(blocking=False)
+    slots.release()
+    assert slots.acquire(blocking=False)
+
+
+async def test_a_task_that_waited_through_a_close_and_a_reopen_is_refused_not_served_the_returned_slot():
+    slots = ThreadSlots(1)
+    assert slots.acquire(blocking=False)
+    (waiter,) = await _queue(slots, 1)
+    _ = slots.close()
+    slots.reopen()
+    slots.release()
+    with pytest.raises(SlotsClosedError):
+        await asyncio.wait_for(waiter, 10)
+    assert slots.acquire(blocking=False)
+
+
+async def test_a_thread_waiting_for_a_slot_is_refused_when_the_gate_closes():
+    slots = ThreadSlots(1)
+    assert slots.acquire(blocking=False)
+    asking = threading.Event()
+
+    def ask() -> str:
+        asking.set()
+        try:
+            _ = slots.acquire(timeout=10)
+        except SlotsClosedError:
+            return "closed"
+        return "served"
+
+    waiting = asyncio.create_task(asyncio.to_thread(ask))
+    assert await asyncio.to_thread(asking.wait, 10)
+    _ = slots.close()
+    assert await asyncio.wait_for(waiting, 10) == "closed"
