@@ -1,5 +1,5 @@
 from collections import Counter
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -17,11 +17,12 @@ from app.records.channel_config import ChannelConfigRecord
 from app.records.chat import ChatSessionRecord
 from app.records.gateway_message import GatewayMessageRecord
 from app.records.gateway_report_delivery import GatewayReportDeliveryRecord, TerminalReason
-from app.records.outbound_plan import OutboundChunk, OutboundPlan, OutboundTarget
-from app.services import gateway_report_relay as relay
+from app.records.outbound_plan import OutboundChunk, OutboundFileChunk, OutboundPlan, OutboundTarget
+from app.services import gateway_report_relay as relay, gateway_report_relay_expiry as expiry
 from app.services.channels.outbound_identity import OutboundPreflight
 from app.services.channels.outbound_plan import ConfiguredOutbound
 from app.services.channels.types import im_provider_key
+from app.services.channels.whatsapp_personal_journal import PersonalSendTerminalError, observe
 from app.services.openclaw_routing import PreparedOpenClawMessage
 
 
@@ -69,6 +70,11 @@ class RelayStore:
         self.peak = Counter[str]()
         self.sent_by = Counter[str]()
         self.jitter = 1.0
+        self.personal_qr = False
+        self.bridge_journal: dict[UUID, str] = {}
+        self.before_enqueue: Callable[[], None] = lambda: None
+        self.on_retire: Callable[[], None] = lambda: None
+        self.other_route_sends = set[UUID]()
 
     def clock(self) -> datetime:
         return self.now
@@ -178,6 +184,12 @@ class RelayStore:
         row.im_plan = plan
         return True
 
+    async def stored_plan(self, claim: GatewayReportDeliveryRecord) -> OutboundPlan | None:
+        row = self.rows.get(claim.id)
+        if row is None or row.claim_token != claim.claim_token or row.next_chunk != claim.next_chunk:
+            return None
+        return row.im_plan
+
     async def checkpoint_chunk(self, claim: GatewayReportDeliveryRecord, *, now: datetime) -> bool:
         row = self.rows[claim.id]
         if self.fail_ack or not await self.lock_claim(claim, now=now):
@@ -187,7 +199,22 @@ class RelayStore:
         row.next_chunk += 1
         if row.next_chunk == len(row.im_plan.chunks):
             row.delivered_at = now
+        elif row.im_plan.target.mode == "personal_qr":
+            row.attempts = 0
         row.available_at, row.claim_token, row.lease_expires_at = now, None, None
+        return True
+
+    async def checkpoint_terminal(
+        self, claim: GatewayReportDeliveryRecord, reason: TerminalReason, *, now: datetime, detail: str | None = None
+    ) -> bool:
+        row = self.rows[claim.id]
+        if not await self.lock_claim(claim, now=now):
+            return False
+        if row.im_plan is None or row.next_chunk != claim.next_chunk or row.next_chunk + 1 >= len(row.im_plan.chunks):
+            return False
+        row.next_chunk += 1
+        row.terminal_reason, row.terminal_at, row.failure_detail = reason, now, detail
+        row.claim_token, row.lease_expires_at = None, None
         return True
 
     async def finish_terminal(
@@ -209,11 +236,15 @@ class RelayStore:
     async def connection(self) -> AsyncGenerator[None]:
         assert not self.transaction.get()
         token = self.transaction.set(True)
-        inbox, rows = self.inbox.copy(), {k: replace(v) for k, v in self.rows.items()}
+        inbox, rows, journal = (
+            self.inbox.copy(),
+            {k: replace(v) for k, v in self.rows.items()},
+            self.bridge_journal.copy(),
+        )
         try:
             yield
         except BaseException:
-            self.inbox, self.rows = inbox, rows
+            self.inbox, self.rows, self.bridge_journal = inbox, rows, journal
             raise
         else:
             self.wakes.extend(row.content for row in self.inbox[len(inbox) :])
@@ -275,6 +306,7 @@ class RelayStore:
         target = OutboundTarget.model_validate(
             {
                 "provider": im_provider_key(session.source_channel),
+                "mode": "personal_qr" if self.personal_qr else "cloud",
                 "config_id": self.config.id,
                 "account": [self.config.app_id or ""],
                 "destination": session.external_conv_id,
@@ -287,7 +319,12 @@ class RelayStore:
         return OutboundPreflight(deepcopy(outbound), outbound.target)
 
     async def send_chunk(
-        self, outbound: ConfiguredOutbound, chunk: OutboundChunk, *, clock: Callable[[], datetime] | None = None
+        self,
+        outbound: ConfiguredOutbound,
+        chunk: OutboundChunk,
+        *,
+        clock: Callable[[], datetime] | None = None,
+        guard: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         provider = outbound.target.provider.value
         self.active[provider] += 1
@@ -295,14 +332,43 @@ class RelayStore:
         try:
             if provider in self.stalled:
                 await self.unstall.wait()
+            if outbound.target.mode == "personal_qr":
+                self.before_enqueue()
+                if guard is not None:
+                    await guard()
+                if chunk.key in self.other_route_sends:
+                    raise PersonalSendTerminalError("personal_target_changed")
+                state = self.bridge_journal.setdefault(chunk.key, "pending")
+                match state:
+                    case "pending" | "dispatch_started" | "accepted" | "rejected" | "uncertain" | "cancelled":
+                        observe(state)
+                    case _:
+                        raise AssertionError(state)
+                self.sent_by[provider] += 1
+                return
             await self.send(agent=self.source, session=self.session, content=chunk.text, strict=True)
             self.sent_by[provider] += 1
         finally:
             self.active[provider] -= 1
 
+    async def retire_chunk(self, target: OutboundTarget, chunk: OutboundChunk | OutboundFileChunk) -> str | None:
+        assert self.transaction.get()
+        if target.mode != "personal_qr":
+            return None
+        if chunk.key in self.other_route_sends:
+            raise PersonalSendTerminalError("personal_target_changed")
+        state = self.bridge_journal.get(chunk.key, "cancelled")
+        if state == "pending":
+            state = self.bridge_journal[chunk.key] = "cancelled"
+        self.on_retire()
+        return state
+
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(relay, "agent_work_blocking_codes", AsyncMock(return_value=()))
         monkeypatch.setattr(relay, "gateway_report_delivery_dao", self)
+        monkeypatch.setattr(expiry, "gateway_report_delivery_dao", self)
+        monkeypatch.setattr(expiry, "connection_ctx", self.connection)
+        monkeypatch.setattr(expiry, "retire_chunk", self.retire_chunk)
         monkeypatch.setattr(relay.gateway_message_dao, "get", self.get_message)
         monkeypatch.setattr(relay.agent_dao, "get", self.get_agent)
         monkeypatch.setattr(relay.agent_dao, "get_many", self.get_agents)
