@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections.abc import Iterator
 from types import SimpleNamespace
@@ -785,6 +786,15 @@ async def test_cached_decision_is_validated_against_the_loaded_user(monkeypatch:
         is None
     )
     assert await access_cache.get_cached_level(_user(id=user.id, role="member"), agent_id, snapshot) is None
+
+
+@pytest.mark.parametrize("level", ["admin", "", "MANAGE", None, 7, True, ["manage"], {"level": "manage"}])
+@pytest.mark.asyncio
+async def test_cached_decision_with_a_level_that_is_neither_manage_nor_use_is_a_miss(level: object) -> None:
+    user = _user()
+    payload = json.dumps({"level": level, "user_role": user.role, "user_tenant_id": str(user.tenant_id), "ver": "0"})
+
+    assert await access_cache.get_cached_level(user, uuid.uuid4(), access_cache.AclSnapshot("0", payload)) is None
 
 
 @pytest.mark.asyncio
