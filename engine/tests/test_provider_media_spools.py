@@ -10,11 +10,14 @@ import httpx
 import pytest
 from fastapi import HTTPException
 
-from app.services.channels import discord_media
+from app.core.json_types import json_object_from
+from app.services.channels import discord_media, teams_media
 from app.services.channels.media_limits import EVENT_MAX_BYTES, MediaBudget, too_large_note
 from app.services.document_parser import IMAGE_UPLOAD_MAX_BYTES
+from app.services.storage_runtime.agent_files import guess_content_type
 from channel_media_fixtures import spool_files
 from channel_source_fixtures import (
+    SERVICE_URL,
     Chunked,
     ExactStream,
     bounded_body_reads,
@@ -114,3 +117,48 @@ async def test_discord_charges_the_prefix_of_a_compressed_body_cut_short(make_ch
         await discord_media.retrieve_discord_attachment(discord.event, cdn_attachment(0, "report.docx"), budget)
     assert budget.remaining == EVENT_MAX_BYTES - len(prefix)
     assert discord.storage.events == []
+
+
+async def test_teams_publishes_a_file_card_under_its_own_name_with_the_name_guessed_type(make_channel):
+    # Given: a file download card
+    teams = make_channel("teams")
+    teams.serve(lambda _: httpx.Response(200, stream=Chunked([b"docx bytes"])))
+    # When
+    await teams.deliver("report.docx")
+    # Then: it is stored under that name, without the bot credential, typed as its name says
+    assert teams.stored() == {"report.docx": fingerprint(b"docx bytes")}
+    assert "authorization" not in teams.requests[0].headers
+    assert [write.content_type for write in teams.storage.writes] == [guess_content_type("report.docx")]
+
+
+async def test_teams_inline_images_keep_their_declared_type_and_are_fetched_with_the_bot_credential(make_channel):
+    # Given: a nameless inline image on the authenticated service URL
+    teams = make_channel("teams")
+    activity = {
+        "serviceUrl": SERVICE_URL,
+        "attachments": [
+            {"contentType": "image/png", "contentUrl": f"{SERVICE_URL}v3/attachments/a1/views/original", "name": ""}
+        ],
+    }
+    teams.handler = lambda _: httpx.Response(200, stream=Chunked([b"png bytes"]))
+    # When
+    await teams_media.accept_teams_media(
+        teams.event, teams_media.parse_teams_media(json_object_from(activity)), teams.token
+    )
+    # Then
+    assert teams.requests[0].headers["authorization"] == "Bearer bot-canary"
+    assert teams.stored() == {"image.png": fingerprint(b"png bytes")}
+    assert [write.content_type for write in teams.storage.writes] == ["image/png"]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_teams_access_denied_stores_nothing_and_asks_for_the_file_again(make_channel, spool_files, status):
+    # Given: a download the sender's link no longer authorizes, with a body that must never be stored
+    teams = make_channel("teams")
+    teams.serve(lambda _: httpx.Response(status, stream=Chunked([b"denied body"])))
+    # When / Then
+    with pytest.raises(HTTPException) as raised:
+        await teams.deliver("report.docx")
+    assert raised.value.status_code == 422
+    assert (teams.stored(), teams.storage.events) == ({}, [])
+    assert all(spool.closed for spool in spool_files)
