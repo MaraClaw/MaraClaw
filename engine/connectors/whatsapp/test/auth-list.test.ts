@@ -4,11 +4,16 @@ import { getMessageSecretKeyId, MessageSecretStore } from 'baileys';
 import type { SignalDataTypeMap } from 'baileys';
 import { ParentAuth } from '../src/auth.js';
 import { AUTH_LIST_ID_MAX_BYTES, AUTH_LIST_PAGE_LIMIT, BridgeFault, Frames, MAX_FRAME_BYTES } from '../src/protocol.js';
-import { byteOrder, ParentStore, settle, token } from './support.js';
+import { byteOrder, faultOf, ParentStore, settle, token } from './support.js';
 import type { Frame } from './support.js';
 
 const poisoned = (error: unknown): boolean => error instanceof BridgeFault && error.code === 'auth_store_failed';
 const listRequests = (store: ParentStore): Frame[] => store.businessFrames.filter(frame => frame.type === 'auth_list_ids');
+const unavailable = (store: ParentStore) => (error: unknown): boolean => {
+  const fault = faultOf(error);
+  return fault.code === 'auth_read_unavailable' && fault.request?.operation === 'auth_list_ids'
+    && fault.request.request_id === listRequests(store).at(-1)?.id;
+};
 const seed = (store: ParentStore, category: string, ids: readonly string[]): void => {
   store.values.set(category, Object.fromEntries(ids.map(id => [id, '1@lid'])));
 };
@@ -162,14 +167,14 @@ test('a parent rejection poisons the store', async () => {
     await assert.rejects(auth.barrier());
   } finally { auth.close(); store.peer.close(); }
 });
-test('a page that never answers times out after 15 seconds and poisons the store', async t => {
+test('a page that never answers times out after 15 seconds as a read outage and poisons the store', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const store = new ParentStore();
   store.automatic = false;
   let failures = 0;
   const auth = new ParentAuth(store.peer, null, () => { failures++; });
   try {
-    const listed = assert.rejects(collect(auth, 'session'), poisoned);
+    const listed = assert.rejects(collect(auth, 'session'), unavailable(store));
     await settle();
     t.mock.timers.tick(15000);
     await listed;
@@ -246,4 +251,47 @@ test('forgetChat reaches message secrets persisted before a restart, and only th
     await forget(group);
     assert.deepEqual(stored(), expected(other));
   } finally { store.peer.close(); }
+});
+
+for (const answered of [0, 1] as const) {
+  test(`a page the parent reports unavailable is a read outage ${answered === 0 ? 'on the first page' : 'after a full page'}`, async () => {
+    const store = new ParentStore();
+    store.automatic = false;
+    const reported: unknown[] = [];
+    const auth = new ParentAuth(store.peer, null, fault => { reported.push(fault); });
+    try {
+      const iterator = listing(auth, 'session')[Symbol.asyncIterator]();
+      let pending = iterator.next();
+      await settle();
+      if (answered === 1) {
+        respond(store, listRequests(store)[0], full);
+        for (let index = 0; index < full.length; index++) {
+          assert.equal((await pending).done, false);
+          pending = iterator.next();
+        }
+        await settle();
+      }
+      const frame = listRequests(store)[answered];
+      assert.ok(frame);
+      assert.equal(frame['after'], answered === 0 ? null : full[AUTH_LIST_PAGE_LIMIT - 1]);
+      store.reply({ type: 'result', id: frame.id, token, ok: false, value: null, error: 'auth_read_unavailable' });
+      await assert.rejects(pending, unavailable(store));
+      assert.deepEqual(reported.map(fault => faultOf(fault).code), ['auth_read_unavailable']);
+      await assert.rejects(auth.barrier());
+      assert.equal(listRequests(store).length, answered + 1);
+    } finally { auth.close(); store.peer.close(); }
+  });
+}
+test('a parent rejection of a page names its request and stays a store failure', async () => {
+  const store = new ParentStore();
+  store.accept = false;
+  const auth = new ParentAuth(store.peer, null, () => undefined);
+  try {
+    await assert.rejects(collect(auth, 'session'), error => {
+      const fault = faultOf(error);
+      assert.equal(fault.code, 'auth_store_failed');
+      assert.deepEqual(fault.request, { operation: 'auth_list_ids', request_id: listRequests(store)[0]?.id });
+      return true;
+    });
+  } finally { auth.close(); store.peer.close(); }
 });

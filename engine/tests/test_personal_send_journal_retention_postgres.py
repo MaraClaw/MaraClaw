@@ -7,11 +7,15 @@ the settings accept, and replays the command: it must find its row, send nothing
 an echo. A send older than the window is purged by the same pass, which shows the pass ran and what the window guards.
 """
 
+from datetime import timedelta
+from typing import Literal
 from uuid import UUID, uuid4
 
+import anyio
 import pytest
 from fastapi import HTTPException
 from tests.channel_submission_fixtures import ChannelDatabase, channel_db, receipt_db
+from tests.personal_expiry_fixtures import ATTEMPT_LIMIT, Lane, lane
 from tests.test_whatsapp_personal_integration import (
     connected as whatsapp_connected,
     message_for as whatsapp_message_for,
@@ -25,7 +29,7 @@ from app.dao.whatsapp_personal_dao import reaped as whatsapp_reaped, revoke as w
 from app.db.session import transaction
 from app.records.outbound_plan import OutboundChunk, OutboundFileChunk
 from app.records.zalo_personal import ZaloConnection, ZaloSource
-from app.services import operational_log_retention_worker as worker
+from app.services import gateway_report_relay as relay, operational_log_retention_worker as worker
 from app.services.channels.whatsapp_personal_events import handle_frame
 from app.services.channels.whatsapp_personal_intake import accept_message
 from app.services.channels.whatsapp_personal_journal import (
@@ -42,7 +46,7 @@ from app.services.channels.zalo_personal_journal import (
 from app.services.channels.zalo_personal_media_journal import authorize_media_dispatch, pending_media
 from app.services.channels.zalo_personal_source import authorize_zalo_source
 
-__all__ = ["channel_db", "receipt_db"]
+__all__ = ["channel_db", "lane", "receipt_db"]
 
 # Hours before now at which the replayed send finished: one hour inside the gateway report lifetime.
 INSIDE_LIFETIME_HOURS = get_settings().GATEWAY_REPORT_MAX_AGE_HOURS - 1
@@ -237,3 +241,83 @@ async def test_whatsapp_revoke_and_reap_stamp_finished_at_so_their_sends_can_be_
             await age(f, "whatsapp_personal_sends", command_id, OUTSIDE_WINDOW_HOURS)
         await retention_pass(monkeypatch)
         assert await commands(f, "whatsapp_personal_sends") == set()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "reason", "delivered", "state"),
+    [
+        ("queued", "attempts_exhausted", False, "cancelled"),
+        ("uncertain", "dispatch_unconfirmed", False, "uncertain"),
+        ("accepted", None, True, "accepted"),
+    ],
+)
+async def test_the_report_keeps_its_outcome_after_the_purge_of_its_journal_rows(
+    lane: Lane,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: Literal["queued", "uncertain", "accepted"],
+    reason: str | None,
+    delivered: bool,
+    state: str,
+) -> None:
+    # Given a report at its attempt limit whose queued send the bridge left alone, lost track of, or confirmed
+    command_id = await lane.queue()
+    if outcome != "queued":
+        sent = await lane.dispatch()
+        assert sent is not None
+        await lane.answer(sent, outcome)
+    await lane.wear(attempts=ATTEMPT_LIMIT)
+    assert await lane.relay() == 1
+    assert await lane.journal() == {command_id: state}
+    assert await lane.finished() == {command_id}
+    # When a retention pass purges the finished send past its window
+    await lane.age_journal(OUTSIDE_WINDOW_HOURS)
+    await retention_pass(monkeypatch)
+    assert await lane.journal() == {}
+    # Then the report still tells cancellation, unconfirmed dispatch and acceptance apart, and a restart repeats nothing
+    settled = await lane.report()
+    assert (settled.terminal_reason, settled.delivered_at is not None) == (reason, delivered)
+    assert await lane.relay() == 0
+    assert await lane.dispatch() is None
+    assert await lane.journal() == {}
+
+
+async def test_a_stale_enqueue_cannot_revive_an_expired_send_even_after_its_row_was_purged(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a worker that leased the report and stopped just before it enqueues the chunk
+    real_send = relay.send_chunk
+    entered, resume, enqueued = anyio.Event(), anyio.Event(), list[UUID]()
+
+    async def pausing_send(outbound, chunk, **kwargs):
+        enqueued.append(chunk.key)
+        if len(enqueued) == 1:
+            entered.set()
+            await resume.wait()
+        return await real_send(outbound, chunk, **kwargs)
+
+    monkeypatch.setattr(relay, "send_chunk", pausing_send)
+    with anyio.fail_after(60):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(lane.relay)
+            await entered.wait()
+            # When its lease runs out, a second worker queues the chunk, the report expires and the send is purged
+            lane.clock.now += timedelta(seconds=120)
+            assert await lane.relay() == 1
+            assert list((await lane.journal()).values()) == ["pending"]
+            due = (await lane.report()).available_at
+            assert due is not None
+            assert due > lane.clock.now
+            assert await lane.relay() == 0
+            lane.clock.now = due
+            await lane.wear(attempts=ATTEMPT_LIMIT)
+            assert await lane.relay() == 1
+            assert (await lane.report()).terminal_reason == "attempts_exhausted"
+            await lane.age_journal(OUTSIDE_WINDOW_HOURS)
+            await retention_pass(monkeypatch)
+            assert await lane.journal() == {}
+            # And the stale worker resumes its enqueue
+            resume.set()
+    # Then the enqueue is refused: nothing is queued, so no reconnect can send the retired reply
+    assert await lane.journal() == {}
+    assert await lane.dispatch() is None
+    assert (await lane.report()).terminal_reason == "attempts_exhausted"

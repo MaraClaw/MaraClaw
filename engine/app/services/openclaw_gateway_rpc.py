@@ -14,7 +14,7 @@ from functools import partial
 from pathlib import Path
 from threading import Event
 from time import monotonic
-from typing import Annotated, ClassVar, Literal, assert_never, cast
+from typing import Annotated, ClassVar, Final, Literal, assert_never, cast
 from uuid import UUID, uuid4
 
 import anyio
@@ -44,6 +44,7 @@ from app.services.guest_bootstrap import BOOTSTRAP_PENDING_EXIT, BOOTSTRAP_PENDI
 from app.services.guest_identity import GuestOwnershipError, guest_resolutions, resolve_guest
 from app.services.onboarding_greeting import build_identity_context
 from app.services.openclaw_channel_media import channel_input
+from app.services.openclaw_dispatch_retry import DispatchMark
 from app.services.openclaw_gateway_stream import EXEC_POLICY, DeltaRelay, streams_to_web
 from app.services.openclaw_native_capacity import native_capacity
 from app.services.openclaw_turns import is_task_goal_message, runtime_session_key, task_goal_session_key
@@ -94,6 +95,12 @@ class TerminalOutcome:
     admission: Literal["accepted"] = field(default="accepted", init=False)
 
 
+# The refusals that come from staging this turn's own input. They recur on every attempt until their cause is
+# repaired, so each spends one of the message's attempts. A refusal about the guest or the platform (a stopped guest,
+# a pending bootstrap, a changed agent, a gateway or adapter code) holds every turn alike and never does.
+STAGING_REFUSALS: Final = frozenset({"prepare_failed", "filesystem_error", "media_unavailable"})
+
+
 @dataclass(frozen=True, slots=True)
 class NotAdmittedOutcome:
     message_id: str
@@ -101,6 +108,11 @@ class NotAdmittedOutcome:
     code: str
     timing: AdapterTiming | None = None
     kind: Literal["not_admitted"] = field(default="not_admitted", init=False)
+
+    @property
+    def spends_attempt(self) -> bool:
+        """Handing the claim back for this refusal counts against the message's pre-dispatch retry budget."""
+        return self.admission == "not_submitted" and self.code in STAGING_REFUSALS
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,6 +390,7 @@ class _TurnContext:
     timing: TurnTimeline | None
     stream_reply: bool
     guard: ResponseGuard | None
+    dispatch: DispatchMark
 
 
 type _BuildPayload = Callable[[AgentRecord, Path], Awaitable[dict[str, object] | _Refused]]
@@ -479,10 +492,12 @@ async def _call_guest(
             payload_name = f".maraclaw-rpc-{uuid4()}.json"
             payload_path = Path(agent_dir) / payload_name
             fd = os.open(payload_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except OSError:
-            return _Refused("not_submitted", "filesystem_error")
         except ChannelMediaError:
             return _Refused("not_submitted", "media_unavailable")
+        except OSError as exc:
+            if guest_busy(exc):
+                raise
+            return _Refused("not_submitted", "filesystem_error")
         try:
             try:
                 try:
@@ -503,6 +518,8 @@ async def _call_guest(
             consumer = asyncio.create_task(relay.publish()) if relay is not None else None
             run = _execute if exec_seconds is None else partial(_execute, seconds=exec_seconds)
             execute: Callable[[str, str, Event], str] = relay.execute if relay is not None else run
+            if turn is not None:
+                turn.dispatch.handed_over = True
             task = asyncio.create_task(native_capacity().run(execute, guest.id, payload_name, cancel))
             try:
                 output = await asyncio.shield(task)
@@ -546,12 +563,18 @@ async def _call_guest(
 
 
 async def execute_gateway_turn(
-    agent: AgentRecord, message: GatewayMessageRecord, *, timing: TurnTimeline | None = None, attempt: int = 1
+    agent: AgentRecord,
+    message: GatewayMessageRecord,
+    *,
+    timing: TurnTimeline | None = None,
+    attempt: int = 1,
+    dispatch: DispatchMark | None = None,
 ) -> NativeTurnOutcome:
     """Execute one claimed turn without settling or replaying the durable message.
 
     ``attempt`` above 1 is a rerun of a turn the gateway refused unseen: the adapter submits it under its own
-    idempotency key because the gateway replays the cached refusal of a duplicate one.
+    idempotency key because the gateway replays the cached refusal of a duplicate one. ``dispatch`` records how far
+    the turn got: when the guest call was handed over, or that cancellation cut the turn short before that.
 
     A task goal message (``is_task_goal_message``) starts a goal instead: the request carries ``goal`` and no
     ``extraSystemPrompt``, which the gateway refuses for a goal start, so there is no identity context, media
@@ -560,6 +583,7 @@ async def execute_gateway_turn(
     from app.services.agent_manager import agent_manager
 
     message_id = str(message.id)
+    mark = DispatchMark() if dispatch is None else dispatch
     client = agent_manager.docker_client
     if client is None:
         return NotAdmittedOutcome(message_id, "not_submitted", "guest_unavailable")
@@ -569,6 +593,9 @@ async def execute_gateway_turn(
         turn_input = None if goal else await openclaw_turn_input_dao.load(message)
         stream_reply = turn_input is not None and streams_to_web(turn_input)
         guard = await response_guard(agent, message.guest_model_ref) if stream_reply else None
+    except asyncio.CancelledError:
+        mark.cancelled()
+        raise
     except Exception as exc:
         return _prepare_failed(agent, exc).outcome(message_id)
 
@@ -605,7 +632,17 @@ async def execute_gateway_turn(
             payload["attempt"] = attempt
         return payload
 
-    output = await _call_guest(client, agent, build, turn=_TurnContext(message, timing, stream_reply, guard))
+    try:
+        output = await _call_guest(client, agent, build, turn=_TurnContext(message, timing, stream_reply, guard, mark))
+    except asyncio.CancelledError:
+        mark.cancelled()
+        raise
+    except Exception as exc:
+        # Raised before the guest call was handed over, it sent nothing: a busy guest is the dispatcher's to hold,
+        # anything else refuses this turn. Raised after, the turn may be running and the caller keeps its claim.
+        if mark.handed_over or guest_busy(exc):
+            raise
+        return _prepare_failed(agent, exc).outcome(message_id)
     if isinstance(output, _Refused):
         return output.outcome(message_id)
     return _parse_outcome(output, message_id)

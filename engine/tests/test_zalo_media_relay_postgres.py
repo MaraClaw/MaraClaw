@@ -307,7 +307,7 @@ async def test_uncertain_attachment_finishes_relay_without_resend(media_relay: M
     assert await relay.relay_batch() == 1
     terminal = await dao.get(context.intent.id)
     assert terminal is not None
-    assert terminal.terminal_reason == "payload_rejected"
+    assert terminal.terminal_reason == "dispatch_unconfirmed"
     assert await pending_media(context.owned) is None
     assert await authorize_media_dispatch(context.owned, queued.command_id) is None
     assert await relay.relay_batch() == 0

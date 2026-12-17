@@ -142,7 +142,14 @@ class Diagnostic(Frame):
     outcome: Literal["accepted", "rejected", "uncertain"] | None = None
     close_reason: (
         Literal[
-            "logged_out", "replaced", "forbidden", "transport_failed", "auth_store_failed", "lease_expired", "shutdown"
+            "logged_out",
+            "replaced",
+            "forbidden",
+            "transport_failed",
+            "auth_store_failed",
+            "auth_read_unavailable",
+            "lease_expired",
+            "shutdown",
         ]
         | None
     ) = None

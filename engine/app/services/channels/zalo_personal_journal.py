@@ -5,11 +5,17 @@ from uuid import UUID
 from fastapi import HTTPException
 from psycopg.types.json import Jsonb
 
+from app.dao.personal_send_retirement_dao import RetiredState, retire_send
 from app.dao.zalo_personal_dao import fenced, get_personal
 from app.db.session import connection_ctx
 from app.records.outbound_plan import OutboundChunk, OutboundFileChunk
 from app.records.zalo_personal import ZaloConnection, ZaloMediaSend, ZaloRoute, ZaloSend
-from app.services.channels.whatsapp_personal_journal import PersonalSendPendingError, PersonalSendTerminalError
+from app.services.channels.whatsapp_personal_journal import (
+    PersonalSendPendingError,
+    PersonalSendTerminalError,
+    SendGuard,
+    observe,
+)
 from app.services.channels.zalo_personal_access import require_running, zalo_owner
 
 
@@ -49,7 +55,7 @@ def route_state(
 
 
 async def _queue(
-    route: ZaloRoute, chunk: OutboundChunk | OutboundFileChunk, *, notice: bool
+    route: ZaloRoute, chunk: OutboundChunk | OutboundFileChunk, *, notice: bool, guard: SendGuard | None = None
 ) -> ZaloSend | ZaloMediaSend:
     from app.services.channels.sender_links import is_bound
 
@@ -105,6 +111,8 @@ async def _queue(
             else:
                 if not route_matches(current, route) or current.purge_requested:
                     raise PersonalSendTerminalError("zalo_route_revoked")
+        if guard is not None:
+            await guard()
         # A command id belongs to exactly one payload kind, even across configurations.
         await db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%(key)s,0))", {"key": str(chunk.key)})
         if await db.fetchval(conflict, {"id": chunk.key}):
@@ -165,19 +173,28 @@ async def _queue(
         return row
 
 
-async def enqueue(destination: str, chunk: OutboundChunk | OutboundFileChunk) -> None:
+async def enqueue(
+    destination: str, chunk: OutboundChunk | OutboundFileChunk, *, guard: SendGuard | None = None
+) -> None:
     try:
         route = ZaloRoute.from_external_id(destination)
-        row = await _queue(route, chunk, notice=False)
+        row = await _queue(route, chunk, notice=False, guard=guard)
     except ValueError, HTTPException:
         raise PersonalSendTerminalError("zalo_route_invalid") from None
-    match row.state:
-        case "accepted":
-            return
-        case "rejected" | "uncertain" | "cancelled":
-            raise PersonalSendTerminalError("personal_send_" + row.state)
-        case "pending" | "dispatch_started":
-            raise PersonalSendPendingError
+    observe(row.state)
+
+
+async def retire(destination: str, chunk: OutboundChunk | OutboundFileChunk) -> RetiredState:
+    """Cancel the chunk's text or media command unless the bridge already dispatched it, under its original route."""
+    try:
+        route = ZaloRoute.from_external_id(destination)
+    except ValueError:
+        raise PersonalSendTerminalError("zalo_route_invalid") from None
+    journal = "zalo_personal_media_sends" if isinstance(chunk, OutboundFileChunk) else "zalo_personal_sends"
+    state = await retire_send(journal, chunk.key, route)
+    if state is None:
+        raise PersonalSendTerminalError("personal_target_changed")
+    return state
 
 
 async def queue_link_notice(route: ZaloRoute, chunk: OutboundChunk) -> None:

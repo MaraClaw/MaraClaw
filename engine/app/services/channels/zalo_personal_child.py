@@ -2,7 +2,7 @@ import json
 import os
 import secrets
 import subprocess
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from typing import final
@@ -26,14 +26,15 @@ from app.records.zalo_personal import ZaloConnection
 from app.services.channels.media_spool import MediaSpool
 from app.services.channels.zalo_personal_dispatch_probe import has_pending, settle_uncertain
 from app.services.channels.zalo_personal_events import handle_frame
+from app.services.channels.zalo_personal_frames import FRAME_LIMIT, child_frames
 from app.services.channels.zalo_personal_journal import authorize_dispatch
 from app.services.channels.zalo_personal_media_jobs import consume_media, dispatch_file, send_pending_media
 from app.services.channels.zalo_personal_media_journal import has_pending_media
 from app.services.channels.zalo_personal_media_transport import MediaTransferError, MediaTransport
 from app.services.channels.zalo_personal_protocol import (
-    ChildFrame,
     Closed,
     CredsSet,
+    Drain,
     MediaAck,
     MediaChunk,
     MediaEnd,
@@ -41,11 +42,9 @@ from app.services.channels.zalo_personal_protocol import (
     MediaReady,
     Message,
     SendResult,
-    child_frame,
 )
+from app.services.channels.zalo_personal_retirement import EXIT_SECONDS, Retirement, retire, verify_handoff
 from app.services.channels.zalo_personal_typing import TypingPump
-
-FRAME_LIMIT = 1048576
 
 
 async def spawn_child(command: Sequence[str]) -> Process:
@@ -70,6 +69,7 @@ class ZaloChild:
         self.media_busy = False
         self.media_results: dict[str, anyio.Event] = {}
         self.dispatched: frozenset[UUID] = frozenset()
+        self.retirement: Retirement = Retirement()
 
     async def write(self, value: dict[str, JsonValue]) -> None:
         process = self.process
@@ -81,33 +81,17 @@ class ZaloChild:
         async with self.write_lock:
             await process.stdin.send(encoded + b"\n")
 
-    async def frames(self) -> AsyncIterator[ChildFrame]:
-        process = self.process
-        if process is None or process.stdout is None:
-            raise BrokenPipeError
-        pending = b""
-        while True:
-            try:
-                pending += await process.stdout.receive(65536)
-            except anyio.EndOfStream:
-                raise BrokenPipeError("zalo_child_eof") from None
-            while b"\n" in pending:
-                raw, pending = pending.split(b"\n", 1)
-                if len(raw) > FRAME_LIMIT:
-                    raise ValueError("zalo_frame_limit")
-                frame = child_frame.validate_json(raw)
-                if not secrets.compare_digest(frame.token.encode(), self.token.encode()):
-                    raise ValueError("zalo_frame_token")
-                yield frame
-            if len(pending) > FRAME_LIMIT:
-                raise ValueError("zalo_frame_limit")
-
     async def read(self) -> None:
         send, receive = anyio.create_memory_object_stream[Message](64)
         async with send, receive, anyio.create_task_group() as jobs:
             jobs.start_soon(consume_media, self, receive.clone())
             jobs.start_soon(consume_media, self, receive.clone())
-            async for frame in self.frames():
+            async for frame in child_frames(self.process, self.token):
+                if isinstance(frame, Drain):
+                    self.retirement.begin()
+                    logger.info("[ZaloPersonal] bridge_draining config_id={}", self.connection.config_id)
+                if isinstance(frame, Closed):
+                    frame = frame.model_copy(update={"reason": self.retirement.close(frame.reason)})
                 if isinstance(frame, (MediaAck, MediaChunk, MediaEnd, MediaError, MediaReady)):
                     await self.media.handle(frame)
                     continue
@@ -174,15 +158,16 @@ class ZaloChild:
                     return
                 if self.dispatched:
                     self.dispatched = await settle_uncertain(current, self.dispatched)
-                if current.state == "connected":
+                if current.state == "connected" and not self.retirement.active:
                     waiting = await has_pending(current)
                     media_waiting = await has_pending_media(current)
             await self.write({"type": "lease", "id": uuid4().hex, "token": self.token, "lease_ms": 30000})
             if current.state == "connected":
-                if media_waiting and self.tasks is not None and not self.media_busy:
+                draining = self.retirement.active
+                if media_waiting and not draining and self.tasks is not None and not self.media_busy:
                     self.media_busy = True
                     self.tasks.start_soon(send_pending_media, self)
-                command = await authorize_dispatch(self.connection) if waiting else None
+                command = await authorize_dispatch(self.connection) if waiting and not draining else None
                 if command is not None:
                     self.dispatched = self.dispatched | {command.command_id}
                     await self.write(
@@ -197,6 +182,8 @@ class ZaloChild:
                     )
                 for peer in await self.typing.due(current):
                     await self.write({"type": "typing", "id": uuid4().hex, "token": self.token, "thread_id": peer})
+            if self.retirement.active:
+                await retire(self)
             await anyio.sleep(1)
 
     async def run(self, command: Sequence[str]) -> None:
@@ -250,19 +237,25 @@ class ZaloChild:
     async def stop(self) -> None:
         self.media.close()
         process = self.process
+        exited_cleanly = False
         if process is not None:
             try:
-                with anyio.move_on_after(3):
-                    await self.write({"type": "shutdown", "id": uuid4().hex, "token": self.token})
+                with anyio.move_on_after(EXIT_SECONDS):
+                    if not self.retirement.requested:
+                        await self.write({"type": "shutdown", "id": uuid4().hex, "token": self.token})
                     await process.wait()
             except BrokenPipeError, anyio.BrokenResourceError, anyio.ClosedResourceError:
                 pass
+            exited_cleanly = process.returncode == 0
             if process.returncode is None:
                 with suppress(ProcessLookupError):
                     process.kill()
                 await process.wait()
             await process.aclose()
-        await reaped(self.connection)
+        try:
+            await verify_handoff(self, exited_cleanly=exited_cleanly)
+        finally:
+            await reaped(self.connection)
 
 
 async def run_child(connection: ZaloConnection, command: Sequence[str]) -> None:

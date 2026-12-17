@@ -35,7 +35,14 @@ _COLUMNS = (
     "delivered_at",
     "completed_at",
     "reply_binding_id",
+    "dispatch_attempts",
+    "next_attempt_at",
 )
+
+
+def _due(alias: str) -> str:
+    """A pending row of table alias ``alias`` that no retry wait holds back, by the database clock."""
+    return f"({alias}.next_attempt_at IS NULL OR {alias}.next_attempt_at <= clock_timestamp())"
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,22 +77,23 @@ class GatewayMessageDAO(GatewayMessageDeliveryDAO):
         return existing
 
     async def lane_head(self, member: GatewayMessageRecord) -> GatewayMessageRecord | None:
-        """Oldest pending row of ``member``'s lane by ``(created_at, id)``; no delivered-row or burst filter.
+        """Oldest pending row of ``member``'s lane by ``(created_at, id)`` once it is due; no delivered-row or burst filter.
 
+        A head waiting for a retry stays the head: the rows behind it are never returned in its place.
         A NULL or empty ``conversation_id`` is a per-message lane, so its only possible head is the row itself.
         """
         async with self.session() as db:
             if member.conversation_id not in (None, ""):
                 row = await db.fetchone(
-                    f"SELECT {self._select_list()} FROM gateway_messages "
+                    f"SELECT {self._select_list('h')} FROM (SELECT {self._select_list()} FROM gateway_messages "
                     "WHERE agent_id = %(agent)s AND conversation_id = %(conversation)s AND status = 'pending' "
-                    "ORDER BY created_at, id LIMIT 1",
+                    f"ORDER BY created_at, id LIMIT 1) h WHERE {_due('h')}",
                     {"agent": member.agent_id, "conversation": member.conversation_id},
                 )
             else:
                 row = await db.fetchone(
-                    f"SELECT {self._select_list()} FROM gateway_messages "
-                    "WHERE agent_id = %(agent)s AND id = %(id)s AND status = 'pending'",
+                    f"SELECT {self._select_list('g')} FROM gateway_messages g "
+                    f"WHERE g.agent_id = %(agent)s AND g.id = %(id)s AND g.status = 'pending' AND {_due('g')}",
                     {"agent": member.agent_id, "id": member.id},
                 )
             return self.record_factory(row) if row is not None else None
@@ -96,7 +104,8 @@ class GatewayMessageDAO(GatewayMessageDeliveryDAO):
         """Page one agent's distinct pending lane heads by ``(created_at, id)``.
 
         Same lane rule as ``lane_head``: heads are pending-only and NULL/empty conversations are per-message
-        lanes. Delivered rows and burst readiness stay with the ``claim_*`` methods.
+        lanes, and a head still waiting for a retry is left out without letting the rows behind it become heads.
+        Delivered rows and burst readiness stay with the ``claim_*`` methods.
         """
         after_time, after_id = after or _DISPATCH_START
         async with self.session() as db:
@@ -104,6 +113,7 @@ class GatewayMessageDAO(GatewayMessageDeliveryDAO):
                 f"SELECT {self._select_list('g')} FROM gateway_messages g "
                 "WHERE g.agent_id = %(agent)s AND g.status = 'pending' "
                 "AND (g.created_at, g.id) > (%(after_time)s, %(after_id)s) "
+                f"AND {_due('g')} "
                 "AND (g.conversation_id IS NULL OR g.conversation_id = '' OR "
                 "NOT EXISTS (SELECT 1 FROM gateway_messages p WHERE p.agent_id = g.agent_id "
                 "AND p.conversation_id = g.conversation_id AND p.status = 'pending' "
@@ -156,16 +166,16 @@ class GatewayMessageDAO(GatewayMessageDeliveryDAO):
     async def claim_head(self, claim: SharedClaim) -> GatewayMessageRecord | None:
         """Write the final body/routing and deliver ``claim.message_id`` iff it is still the actual lane head.
 
-        Needs the human-lane lock (the dispatch service holds it). No delivered row may exist in the lane and no
-        older pending row may precede it; otherwise nothing changes.
+        Needs the human-lane lock (the dispatch service holds it). No delivered row may exist in the lane, no
+        older pending row may precede it and no retry wait may hold it back; otherwise nothing changes.
         """
         async with self.session() as db:
             row = await db.fetchone(
-                "UPDATE gateway_messages g SET status = 'delivered', delivered_at = %(now)s, content = %(content)s, "
-                "selected_slot = %(slot)s, guest_model_ref = %(ref)s, routing_reason = %(reason)s, "
-                "reply_binding_id = bind_openclaw_reply(g.agent_id, g.conversation_id) "
+                "UPDATE gateway_messages g SET status = 'delivered', delivered_at = %(now)s, next_attempt_at = NULL, "
+                "content = %(content)s, selected_slot = %(slot)s, guest_model_ref = %(ref)s, "
+                "routing_reason = %(reason)s, reply_binding_id = bind_openclaw_reply(g.agent_id, g.conversation_id) "
                 "WHERE g.id = %(id)s AND g.agent_id = %(agent)s AND g.conversation_id = %(conversation)s "
-                "AND g.status = 'pending' AND NOT EXISTS (SELECT 1 FROM gateway_messages d "
+                f"AND g.status = 'pending' AND {_due('g')} AND NOT EXISTS (SELECT 1 FROM gateway_messages d "
                 "WHERE d.agent_id = g.agent_id AND d.conversation_id = g.conversation_id AND d.status = 'delivered') "
                 "AND NOT EXISTS (SELECT 1 FROM gateway_messages o WHERE o.agent_id = g.agent_id "
                 "AND o.conversation_id = g.conversation_id AND o.status = 'pending' "
@@ -240,12 +250,12 @@ class GatewayMessageDAO(GatewayMessageDeliveryDAO):
             return True
 
     async def claim_ordinary_head(self, message_id: UUID, agent_id: UUID) -> GatewayMessageRecord | None:
-        """Claim an ordinary lane head after the caller has locked its agent row."""
+        """Claim an ordinary lane head, once it is due, after the caller has locked its agent row."""
         async with self.session() as db:
             row = await db.fetchone(
                 "UPDATE gateway_messages g SET status = 'delivered', delivered_at = clock_timestamp(), "
-                "reply_binding_id = bind_openclaw_reply(g.agent_id, g.conversation_id) "
-                "WHERE g.id = %(id)s AND g.agent_id = %(agent)s AND g.status = 'pending' "
+                "next_attempt_at = NULL, reply_binding_id = bind_openclaw_reply(g.agent_id, g.conversation_id) "
+                f"WHERE g.id = %(id)s AND g.agent_id = %(agent)s AND g.status = 'pending' AND {_due('g')} "
                 "AND (g.conversation_id IS NULL OR g.conversation_id = '' OR ("
                 "NOT EXISTS (SELECT 1 FROM gateway_messages d WHERE d.agent_id = g.agent_id "
                 "AND d.conversation_id = g.conversation_id AND d.status = 'delivered') "
@@ -277,9 +287,10 @@ class GatewayMessageDAO(GatewayMessageDeliveryDAO):
     async def pending_dispatch_page(
         self, limit: int, *, after: tuple[datetime, UUID] | None = None
     ) -> tuple[list[GatewayMessageRecord], tuple[datetime, UUID] | None]:
-        """Page pending lane heads without replaying any delivered work.
+        """Page pending lane heads that are due, without replaying any delivered work.
 
-        A page scans at most ``limit * _PENDING_SCAN_ROWS_PER_HEAD`` pending rows after ``after``. When those rows hold
+        A row waiting for a retry neither is returned nor uses up the scan, but it still stands in front of the rows
+        behind it in its lane, so those are no heads. A page scans at most ``limit * _PENDING_SCAN_ROWS_PER_HEAD`` pending rows after ``after``. When those rows hold
         no more than ``limit`` heads, the cursor moves to the last scanned row, so a page may be empty while the walk
         goes on; the cursor is ``None`` only once the walk has reached the end of the queue. The scanned rows are a
         LIMIT rather than an upper bound: a generic plan estimates a two-sided range as tiny and may then sort it.
@@ -291,13 +302,13 @@ class GatewayMessageDAO(GatewayMessageDeliveryDAO):
             end = await db.fetchone(
                 "SELECT g.created_at, g.id FROM gateway_messages g "
                 "WHERE g.status = 'pending' AND (g.created_at, g.id) > (%(after_time)s, %(after_id)s) "
-                "ORDER BY g.created_at, g.id OFFSET %(skip)s LIMIT 1",
+                f"AND {_due('g')} ORDER BY g.created_at, g.id OFFSET %(skip)s LIMIT 1",
                 {"after_time": after_time, "after_id": after_id, "skip": scan - 1},
             )
             rows = await db.fetchall(
                 f"SELECT {self._select_list('g')} FROM (SELECT {self._select_list('s')} FROM gateway_messages s "
                 "WHERE s.status = 'pending' AND (s.created_at, s.id) > (%(after_time)s, %(after_id)s) "
-                "ORDER BY s.created_at, s.id LIMIT %(scan)s) g "
+                f"AND {_due('s')} ORDER BY s.created_at, s.id LIMIT %(scan)s) g "
                 "LEFT JOIN personal_burst_batches b ON b.gateway_id = g.id "
                 "WHERE (b.gateway_id IS NULL OR b.state != 'pending' OR b.ready_at <= clock_timestamp()) "
                 "AND (g.conversation_id IS NULL OR g.conversation_id = '' OR ("

@@ -50,3 +50,13 @@ test('heartbeat cadence and authorized-peer typing use strict bounded wire frame
   assert.equal(childFrame.safeParse({ id: 'h', token: 'capability', type: 'heartbeat', ok: 'true' }).success, false);
   assert.equal(childFrame.safeParse({ id: 'c', token: 'capability', type: 'closed', reason: 'session_replaced' }).success, true);
 });
+test('drain is a strict child-only frame and drained is a close reason', () => {
+  const drain = { id: 'd', token: 'capability', type: 'drain' };
+  assert.equal(childFrame.safeParse(drain).success, true);
+  for (const frame of [{ ...drain, extra: true }, { ...drain, reason: 'full' }, { ...drain, token: '' }, { type: 'drain', token: 'capability' }]) {
+    assert.equal(childFrame.safeParse(frame).success, false);
+  }
+  assert.equal(parentFrame.safeParse(drain).success, false);
+  assert.equal(childFrame.safeParse({ id: 'c', token: 'capability', type: 'closed', reason: 'drained' }).success, true);
+  assert.equal(childFrame.safeParse({ id: 'c', token: 'capability', type: 'closed', reason: 'rotated' }).success, false);
+});

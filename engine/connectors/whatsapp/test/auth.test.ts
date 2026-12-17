@@ -6,7 +6,7 @@ import pino from 'pino';
 import { z } from 'zod';
 import { ParentAuth } from '../src/auth.js';
 import { decodeCreds, encode, parseKey } from '../src/auth-codec.js';
-import { ParentStore, settle } from './support.js';
+import { faultOf, ParentStore, settle } from './support.js';
 
 function signalRepository(auth: ParentAuth) {
   const logger = pino({ level: 'silent' });
@@ -258,4 +258,106 @@ test('keeps SDK sender-key serialization as bytes through the parent store', asy
     senderRepo.close?.(); receiverRepo.close?.(); sender.close(); receiver.close();
     senderStore.peer.close(); receiverStore.peer.close();
   }
+});
+
+test('a key lookup the parent reports unavailable is a read outage naming the exact request, never an empty answer', async () => {
+  const store = new ParentStore();
+  store.readOutage = true;
+  const reported: unknown[] = [];
+  const auth = new ParentAuth(store.peer, null, fault => { reported.push(fault); });
+  try {
+    await assert.rejects(Promise.resolve().then(() => auth.state.keys.get('session', ['canary-key-id'])), error => {
+      const fault = faultOf(error);
+      assert.equal(fault.code, 'auth_read_unavailable');
+      assert.deepEqual(fault.request, { operation: 'auth_get', request_id: store.businessFrames[0]?.id });
+      return true;
+    });
+    assert.deepEqual(reported.map(fault => faultOf(fault).code), ['auth_read_unavailable']);
+    await assert.rejects(auth.barrier());
+    assert.equal(store.businessFrames.length, 1);
+  } finally { auth.close(); store.peer.close(); }
+});
+
+const writes = [
+  ['auth_set', (auth: ParentAuth) => Promise.resolve().then(() => auth.state.keys.set({ 'lid-mapping': { a: '1@lid' } }))],
+  ['creds_set', (auth: ParentAuth) => auth.save({ platform: 'next' })],
+] as const;
+for (const [operation, write] of writes) {
+  test(`an outage reported for ${operation} is still a store failure: only an exact read can be unavailable`, async () => {
+    const store = new ParentStore();
+    store.accept = false;
+    store.rejection = 'auth_read_unavailable';
+    const auth = new ParentAuth(store.peer, null, () => undefined);
+    try {
+      await assert.rejects(write(auth), error => {
+        const fault = faultOf(error);
+        assert.equal(fault.code, 'auth_store_failed');
+        assert.deepEqual(fault.request, { operation, request_id: store.businessFrames[0]?.id });
+        return true;
+      });
+    } finally { auth.close(); store.peer.close(); }
+  });
+}
+
+test('a malformed key the parent answered is a store failure, never a read outage', async () => {
+  const store = new ParentStore();
+  store.values.set('session', { invalid: 'not-binary' });
+  const reported: unknown[] = [];
+  const auth = new ParentAuth(store.peer, null, fault => { reported.push(fault); });
+  try {
+    await assert.rejects(Promise.resolve().then(() => auth.state.keys.get('session', ['invalid'])), error => {
+      assert.equal(faultOf(error).code, 'auth_store_failed');
+      return true;
+    });
+    assert.deepEqual(reported.map(fault => faultOf(fault).code), ['auth_store_failed']);
+  } finally { auth.close(); store.peer.close(); }
+});
+
+test('a key lookup nobody answers is a read outage after 15 seconds, naming the request', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const store = new ParentStore();
+  store.automatic = false;
+  const auth = new ParentAuth(store.peer, null, () => undefined);
+  try {
+    const read = assert.rejects(Promise.resolve().then(() => auth.state.keys.get('session', ['a'])), error => {
+      const fault = faultOf(error);
+      assert.equal(fault.code, 'auth_read_unavailable');
+      assert.deepEqual(fault.request, { operation: 'auth_get', request_id: store.businessFrames[0]?.id });
+      return true;
+    });
+    await settle();
+    t.mock.timers.tick(15000);
+    await read;
+  } finally { auth.close(); store.peer.close(); }
+});
+
+test('a write nobody answers stays a store failure after 15 seconds: its outcome is unknown', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const store = new ParentStore();
+  store.automatic = false;
+  const auth = new ParentAuth(store.peer, null, () => undefined);
+  try {
+    const write = assert.rejects(auth.save({ platform: 'next' }), error => {
+      const fault = faultOf(error);
+      assert.equal(fault.code, 'auth_store_failed');
+      assert.deepEqual(fault.request, { operation: 'creds_set', request_id: store.businessFrames[0]?.id });
+      return true;
+    });
+    await settle();
+    t.mock.timers.tick(15000);
+    await write;
+  } finally { auth.close(); store.peer.close(); }
+});
+
+test('an outage report names the request and never the key ids or values it asked for', async () => {
+  const store = new ParentStore();
+  store.readOutage = true;
+  const auth = new ParentAuth(store.peer, null, () => undefined);
+  try {
+    await assert.rejects(Promise.resolve().then(() => auth.state.keys.get('session', ['canary-key-id'])), error => {
+      assert.doesNotMatch(JSON.stringify(faultOf(error)) + (error instanceof Error ? error.message : ''), /canary-key-id/);
+      return true;
+    });
+    assert.doesNotMatch(JSON.stringify(store.frames.filter(frame => frame.type !== 'auth_get')), /canary-key-id/);
+  } finally { auth.close(); store.peer.close(); }
 });

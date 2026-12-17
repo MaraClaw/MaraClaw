@@ -424,6 +424,6 @@ async def test_turn_ended_without_reply_settles_once_with_the_notice_its_gateway
     routing._start_lane(agent, row)
     while routing._wake_tasks:
         await asyncio.wait_for(asyncio.wait(routing._wake_tasks), 1)
-    settle.assert_awaited_once_with(agent, row.id, notice)
+    settle.assert_awaited_once_with(agent, row.id, notice, claim=row)
     # A turn that never started is settled, never handed back for an automatic resend.
     release.assert_not_awaited()

@@ -160,6 +160,7 @@ def test_record_rejects_unknown_destination(row: Row) -> None:
         "destination_tenant_changed",
         "destination_relationship_changed",
         "destination_session_unavailable",
+        "dispatch_unconfirmed",
         None,
     ],
 )
@@ -393,7 +394,7 @@ def test_schema_contract_uniqueness_cascades_defaults_and_due_index() -> None:
     assert "'destination_agent_unavailable', 'destination_tenant_changed'," in table
     assert "'destination_relationship_changed', 'destination_session_unavailable', 'payload_rejected'," in table
     assert "'whatsapp_window_unavailable', 'whatsapp_window_expired'," in table
-    assert "'provider_permanent_error', 'attempts_exhausted', 'age_exhausted' ))" in table
+    assert "'provider_permanent_error', 'attempts_exhausted', 'age_exhausted', 'dispatch_unconfirmed' ))" in table
     assert "terminal_at TIMESTAMP WITH TIME ZONE," in table
     assert "failure_detail TEXT CHECK (char_length(failure_detail) <= 200)," in table
     assert "created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now()," in table

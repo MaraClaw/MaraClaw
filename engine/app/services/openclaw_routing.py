@@ -16,10 +16,11 @@ from app.records.agent import AgentRecord
 from app.records.gateway_message import GatewayMessageRecord
 from app.records.openclaw_dispatch import PreparedOpenClawMessage
 from app.services.agent_manager import guest_model_ref
-from app.services.agent_setup_lock import WorkspaceLockTimeoutError, drain_on_cancel
+from app.services.agent_setup_lock import drain_on_cancel
 from app.services.agent_work_eligibility import load_agent_for_gated_work
 from app.services.enterprise_llm import ensure_agent_company_models
 from app.services.llm.router import load_agent_model_bundle, select_turn_model
+from app.services.openclaw_dispatch_retry import NOT_STARTED_NOTICE, DispatchMark, HandBack, hand_back
 from app.services.openclaw_enqueue import insert_prepared_message as _insert_prepared_message
 from app.services.openclaw_guest_config import GuestConfigWriteError
 from app.services.openclaw_hot_cache import (
@@ -40,6 +41,7 @@ from app.services.openclaw_native_capacity import (
 )
 from app.services.openclaw_native_dispatch import NativeDispatcher
 from app.services.openclaw_release_backoff import release_backoff
+from app.services.openclaw_update_exclusion import guest_busy
 from app.services.openclaw_update_gate import OpenClawUpdateGateError
 from app.services.openclaw_wake_claim import claim_wake as _claim_wake
 from app.services.quota_guard import AgentExpired
@@ -135,6 +137,7 @@ async def _run_inbox_wake(agent: AgentRecord, _content: str, message_id: UUID | 
     claimed: GatewayMessageRecord | None = None
     timeline: TurnTimeline | None = None
     outcome_kind: TurnOutcomeKind = "failed"
+    dispatch = DispatchMark()
     try:
         from app.services.openclaw_gateway_delivery import publish_report, settle_native_report
         from app.services.openclaw_gateway_rpc import (
@@ -159,7 +162,7 @@ async def _run_inbox_wake(agent: AgentRecord, _content: str, message_id: UUID | 
         timeline = TurnTimeline.claimed(claimed)
         try:
             try:
-                outcome = await execute_gateway_turn(agent, claimed, timing=timeline)
+                outcome = await execute_gateway_turn(agent, claimed, timing=timeline, dispatch=dispatch)
                 for attempt, delay in enumerate(MODEL_POLICY_RETRY_DELAYS, start=2):
                     # A refusal the gateway gave before it started the turn: nothing ran, so the same claim runs it again.
                     if not refused_by_model_policy(outcome):
@@ -169,12 +172,17 @@ async def _run_inbox_wake(agent: AgentRecord, _content: str, message_id: UUID | 
                         claimed.id,
                         attempt - 1,
                     )
-                    await anyio.sleep(delay)
-                    outcome = await execute_gateway_turn(agent, claimed, timing=timeline, attempt=attempt)
+                    await _wait_to_rerun(dispatch, delay)
+                    outcome = await execute_gateway_turn(
+                        agent, claimed, timing=timeline, attempt=attempt, dispatch=dispatch
+                    )
             finally:
                 release_turn()
-        except WorkspaceLockTimeoutError, GuestConfigWriteError, OpenClawUpdateGateError:
-            # These adapter boundaries refuse before sending any RPC request.
+        except Exception as error:
+            # A busy guest, a gate or an unwritable configuration refuses before any RPC request is sent. Once the
+            # guest call was handed over nothing proves what the guest did, so the claim stays.
+            if dispatch.handed_over or not (isinstance(error, GuestConfigWriteError) or guest_busy(error)):
+                raise
             outcome_kind = "released"
             _ = release_backoff.released(LaneKey.of(claimed))
             _ = await drain_on_cancel(gateway_message_dao.release_delivery(claimed))
@@ -182,13 +190,16 @@ async def _run_inbox_wake(agent: AgentRecord, _content: str, message_id: UUID | 
         timeline.mark("rpc_returned")
         timeline.adapter(outcome.timing)
         outcome_kind = outcome.kind
-        if isinstance(outcome, NotAdmittedOutcome):
-            _ = release_backoff.released(LaneKey.of(claimed))
-        else:
+        if not isinstance(outcome, NotAdmittedOutcome):
             release_backoff.settled(LaneKey.of(claimed))
+        elif not outcome.spends_attempt:
+            _ = release_backoff.released(LaneKey.of(claimed))
         match outcome:
             case NotAdmittedOutcome():
-                _ = await drain_on_cancel(gateway_message_dao.release_delivery(claimed))
+                # Exhaustion leaves the row claimed until settlement; cancellation must not split the two.
+                await drain_on_cancel(
+                    _hand_back_unstarted(agent, claimed, timeline, spends_attempt=outcome.spends_attempt)
+                )
             case TerminalOutcome(status=status, text=text, gateway=gateway):
                 answered = status == "ok" and bool(text.strip())
                 match status:
@@ -206,9 +217,9 @@ async def _run_inbox_wake(agent: AgentRecord, _content: str, message_id: UUID | 
                     case _:
                         assert_never(status)
                 if claimed.sender_agent_id is not None and not answered:
-                    report = await settle_native_report(agent, claimed.id, result, answered=False)
+                    report = await settle_native_report(agent, claimed.id, result, answered=False, claim=claimed)
                 else:
-                    report = await settle_native_report(agent, claimed.id, result)
+                    report = await settle_native_report(agent, claimed.id, result, claim=claimed)
                 timeline.mark("settled")
                 if report is not None:
                     await publish_report(agent, report)
@@ -219,6 +230,8 @@ async def _run_inbox_wake(agent: AgentRecord, _content: str, message_id: UUID | 
                 assert_never(outcome)
     except asyncio.CancelledError:
         outcome_kind = "cancelled"
+        if claimed is not None and dispatch.cut_short:
+            _ = await drain_on_cancel(gateway_message_dao.release_delivery(claimed))
         raise
     except Exception:
         # Admission is unknown after an unexpected boundary failure. Retain every lane's claim.
@@ -228,6 +241,40 @@ async def _run_inbox_wake(agent: AgentRecord, _content: str, message_id: UUID | 
         release_turn()
         if timeline is not None:
             timeline.emit(outcome_kind)
+
+
+async def _wait_to_rerun(dispatch: DispatchMark, delay: float) -> None:
+    """Wait for the guest's allowlist to reload after the gateway refused the turn unseen.
+
+    The refusal proved nothing of the turn is in the guest, so a cancellation during the wait, or before the rerun is
+    handed over, may hand the claim back instead of stranding it.
+    """
+    dispatch.refused_unseen()
+    try:
+        await anyio.sleep(delay)
+    except asyncio.CancelledError:
+        dispatch.cancelled()
+        raise
+
+
+async def _hand_back_unstarted(
+    agent: AgentRecord, claimed: GatewayMessageRecord, timeline: TurnTimeline, *, spends_attempt: bool
+) -> None:
+    """The turn never reached its guest: hand its claim back, or settle its final failure once when no attempt is left.
+
+    The final failure goes through the normal report path, fenced on this very claim, so a late attempt that a newer
+    claim has overtaken records nothing, and its notice is the one report the sender and the lane's next turn wait for.
+    """
+    from app.services.openclaw_gateway_delivery import publish_report, settle_native_report
+
+    if await hand_back(claimed, spends_attempt=spends_attempt) is not HandBack.EXHAUSTED:
+        return
+    release_backoff.settled(LaneKey.of(claimed))
+    report = await settle_native_report(agent, claimed.id, NOT_STARTED_NOTICE, answered=False, claim=claimed)
+    timeline.mark("settled")
+    if report is not None:
+        await publish_report(agent, report)
+        timeline.mark("published")
 
 
 def _unanswered_notice(status: Literal["error", "timeout"], gateway: GatewayAnswer | None) -> str:

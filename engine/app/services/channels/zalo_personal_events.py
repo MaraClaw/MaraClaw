@@ -19,6 +19,7 @@ from app.services.channels.zalo_personal_protocol import (
     ChildFrame,
     Closed,
     CredsSet,
+    Drain,
     Heartbeat,
     Identity,
     MediaTransfer,
@@ -81,9 +82,11 @@ async def handle_frame(
             await observe(connection, "heartbeat", ok=frame.ok)
         case MediaTransfer():
             raise ValueError("unexpected_media_frame")
+        case Drain():
+            return
         case Closed():
             match frame.reason:
-                case "shutdown":
+                case "shutdown" | "drained":
                     return
                 case "transport_failed" | "auth_store_failed" | "lease_expired" | "session_replaced":
                     await interrupted(connection, frame.reason)

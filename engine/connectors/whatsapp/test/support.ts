@@ -11,6 +11,8 @@ export const jid = '15551234567@s.whatsapp.net';
 export const child = z.object({ type: z.string(), id: z.string(), token: z.string() }).passthrough();
 export type Frame = z.infer<typeof child>;
 export const settle = async (): Promise<void> => { await setImmediate(); };
+const faultShape = z.object({ code: z.string(), request: z.object({ operation: z.string(), request_id: z.string() }).optional() });
+export const faultOf = (error: unknown): z.infer<typeof faultShape> => faultShape.parse(error);
 export function deferred<T>(): { readonly promise: Promise<T>; readonly resolve: (value: T) => void } {
   let resolve: (value: T) => void = () => { throw new Error('uninitialized promise'); };
   const promise = new Promise<T>(done => { resolve = done; });
@@ -22,6 +24,7 @@ export class ControlledTransport implements Transport {
   readonly sends: { readonly jid: string; readonly text: string; readonly id: string }[] = [];
   ended = 0;
   sendFailure = false;
+  endFailure = false;
   ackListener: ((ack: Ack) => void) | undefined;
   private readonly emitter = new EventEmitter();
   readonly ev: BaileysEventEmitter = {
@@ -38,7 +41,10 @@ export class ControlledTransport implements Transport {
     this.ackListener = listener;
     return () => { this.ackListener = undefined; };
   }
-  async end(): Promise<void> { this.ended++; }
+  async end(): Promise<void> {
+    this.ended++;
+    if (this.endFailure) throw new Error('controlled transport end failure');
+  }
   async *download(_message: WAMessage, _signal: AbortSignal): AsyncGenerator<Uint8Array> { yield Buffer.from('controlled media'); }
 }
 
@@ -52,6 +58,8 @@ export class ParentStore {
   readonly peer = new Peer(token, line => this.write(line));
   automatic = true;
   accept = true;
+  rejection: 'auth_store_failed' | 'auth_read_unavailable' = 'auth_store_failed';
+  readOutage = false;
   reply: (frame: ParentFrame) => void = frame => {
     if (frame.type !== 'result') throw new Error('expected result');
     this.peer.result(frame);
@@ -66,9 +74,11 @@ export class ParentStore {
   }
   ack(frame: Frame): void {
     let value: Json = null;
+    const outage = this.readOutage && (frame.type === 'auth_get' || frame.type === 'auth_list_ids');
+    const accepted = this.accept && !outage;
     switch (frame.type) {
       case 'auth_set': {
-        if (this.accept) {
+        if (accepted) {
           const batches = z.array(z.strictObject({ category: z.string(), values: z.record(z.string(), z.json()) }))
             .parse(frame['batches']);
           for (const { category, values } of batches) {
@@ -101,8 +111,8 @@ export class ParentStore {
       case 'creds_set': break;
       default: throw new Error('not an RPC');
     }
-    this.reply({ type: 'result', id: frame.id, token, ok: this.accept, value,
-      error: this.accept ? null : 'store_failed' });
+    this.reply({ type: 'result', id: frame.id, token, ok: accepted, value,
+      error: accepted ? null : outage ? 'auth_read_unavailable' : this.rejection });
   }
 }
 

@@ -130,6 +130,13 @@ async def test_read_only_submission_emits_structured_error_naming_the_callers_ca
         {"type": "new_uncontracted_event"},
         {"type": "text_progress", "content": "internal discriminator is not a wire tag"},
         {"type": "heartbeat", "content": "heartbeat carries no payload"},
+        {"type": "chunk", "content": "x", "turn_id": str(uuid4()), "seq": 1, "base_seq": -2},
+        {"type": "chunk", "content": "x", "turn_id": str(uuid4()), "seq": 1, "base_seq": 1.5},
+        {"type": "chunk", "content": "x", "seq": 4, "base_seq": 3},
+        {"type": "chunk", "content": "x", "turn_id": str(uuid4()), "base_seq": 3},
+        {"type": "chunk", "content": "x", "turn_id": str(uuid4()), "seq": 4, "base_seq": 4},
+        {"type": "chunk", "content": "x", "turn_id": str(uuid4()), "seq": 4, "base_seq": 7},
+        {"type": "chunk", "content": "x", "turn_id": str(uuid4()), "seq": 4, "replace": True, "base_seq": 3},
     ],
 )
 def test_wire_rejects_payload_when_no_variant_matches(payload: JsonObject) -> None:
@@ -154,6 +161,9 @@ def test_wire_rejects_payload_when_no_variant_matches(payload: JsonObject) -> No
         {"type": "turn_rejected", "reason": "no_company_model", "content": "model"},
         {"type": "error", "content": "denied"},
         {"type": "chunk", "content": "delta", "sequence": 3},
+        {"type": "chunk", "content": "delta", "turn_id": str(uuid4()), "seq": 0, "replace": False, "base_seq": -1},
+        {"type": "chunk", "content": "delta", "turn_id": str(uuid4()), "seq": 9, "replace": False, "base_seq": 4},
+        {"type": "chunk", "content": "whole", "turn_id": str(uuid4()), "seq": 9, "replace": True},
         {"type": "thinking", "content": "delta"},
         {"type": "status", "content": "thinking"},
         {"type": "info", "content": "notice"},

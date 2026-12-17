@@ -3,7 +3,15 @@ from uuid import uuid4
 import anyio
 import pytest
 from fastapi import HTTPException
-from tests.personal_tick_fixtures import TickStoppedError, between_ticks, queries, record_frames, record_statements
+from pydantic import JsonValue
+from tests.personal_tick_fixtures import (
+    TickStoppedError,
+    between_ticks,
+    queries,
+    record_frames,
+    record_statements,
+    touching,
+)
 from tests.test_whatsapp_personal_surfaces import use_pool
 from tests.zalo_personal_fixtures import bind, channel_db, connected, receipt_db, route_for
 
@@ -17,6 +25,7 @@ from app.services.channels.whatsapp_personal_journal import PersonalSendPendingE
 from app.services.channels.zalo_personal_child import ZaloChild
 from app.services.channels.zalo_personal_control import disconnect
 from app.services.channels.zalo_personal_journal import enqueue
+from app.services.channels.zalo_personal_retirement import CLOSE_SECONDS, DRAIN_SECONDS, Retirement
 
 __all__ = ["channel_db", "receipt_db"]
 
@@ -222,3 +231,128 @@ async def test_renew_with_the_fenced_row_still_fails_closed(channel_db, change):
     # Then only its own conditional UPDATE refuses, and the lease is not extended.
     assert not renewed
     assert kept == lease
+
+
+async def test_draining_tick_hands_out_nothing_keeps_the_lease_and_asks_to_close_once_idle(channel_db, monkeypatch):
+    # Given a connected account with a reply and a file queued, whose bridge announced its drain during a file job.
+    f = channel_db
+    use_pool(f, monkeypatch)
+    async with transaction(f.db.first):
+        owned = await connected(f)
+        await bind(f, owned)
+        with pytest.raises(PersonalSendPendingError):
+            await enqueue(route_for(owned).external_id(), OutboundChunk(text="reply", key=uuid4()))
+        await f.db.first.execute(
+            _MEDIA_ROW,
+            {
+                "id": uuid4(),
+                "config": owned.config_id,
+                "epoch": owned.auth_epoch,
+                "generation": owned.generation,
+                "account": owned.account_id,
+            },
+        )
+    statements = record_statements(monkeypatch)
+    frames = record_frames(monkeypatch, ZaloChild)
+    media_jobs: list[ZaloChild] = []
+
+    async def media_job(running: ZaloChild) -> None:
+        media_jobs.append(running)
+
+    monkeypatch.setattr(child_module, "send_pending_media", media_job)
+    draining = ZaloChild(owned)
+    draining.retirement.begin()
+    draining.media_busy = True
+
+    async def file_job_ends() -> None:
+        draining.media_busy = False
+
+    async def nothing_changes() -> None:
+        return
+
+    between_ticks(monkeypatch, file_job_ends, nothing_changes)
+    # When it ticks during the file job, once the job has ended, and once more.
+    with anyio.fail_after(10):
+        await tick_with_tasks(draining)
+    # Then it authorized and started nothing, renewed every tick, and asked the bridge to close once, when idle.
+    assert not queries(statements, "FOR UPDATE")
+    assert {table for _, table in touching(statements, "zalo_personal_")} == {"zalo_personal_connections"}
+    assert media_jobs == []
+    assert [frame["type"] for frame in frames] == ["lease", "lease", "shutdown", "lease"]
+
+
+@pytest.mark.parametrize("asked", [False, True])
+async def test_a_bridge_that_never_drains_or_never_closes_ends_the_tick_as_a_transport_failure(
+    channel_db, monkeypatch, asked
+):
+    # Given a draining bridge that still has a file job, or one already asked to close, on a clock the test moves.
+    f = channel_db
+    use_pool(f, monkeypatch)
+    async with transaction(f.db.first):
+        owned = await connected(f)
+    frames = record_frames(monkeypatch, ZaloChild)
+    now = [0.0]
+    stalled = ZaloChild(owned)
+    stalled.retirement = Retirement(lambda: now[0])
+    stalled.retirement.begin()
+    stalled.media_busy = not asked
+    if asked:
+        stalled.retirement.request()
+
+    async def wait_out_the_deadline() -> None:
+        now[0] += (CLOSE_SECONDS if asked else DRAIN_SECONDS) + 1
+
+    between_ticks(monkeypatch, wait_out_the_deadline)
+    # When the deadline passes.
+    with anyio.fail_after(10), pytest.raises(BrokenPipeError, match="zalo_drain_stalled"):
+        await stalled.tick()
+    # Then the tick renewed the lease until then and never asked a bridge that was not idle to close.
+    assert [frame["type"] for frame in frames] == ["lease", "lease"]
+
+
+async def test_a_drain_seen_while_the_lease_is_written_leaves_the_queued_work_for_the_successor(
+    channel_db, monkeypatch
+):
+    # Given a connected account with a reply and a file queued, whose bridge announces its drain as the tick writes
+    # its lease.
+    f = channel_db
+    use_pool(f, monkeypatch)
+    async with transaction(f.db.first):
+        owned = await connected(f)
+        await bind(f, owned)
+        with pytest.raises(PersonalSendPendingError):
+            await enqueue(route_for(owned).external_id(), OutboundChunk(text="reply", key=uuid4()))
+        await f.db.first.execute(
+            _MEDIA_ROW,
+            {
+                "id": uuid4(),
+                "config": owned.config_id,
+                "epoch": owned.auth_epoch,
+                "generation": owned.generation,
+                "account": owned.account_id,
+            },
+        )
+    frames = record_frames(monkeypatch, ZaloChild)
+    recorded = ZaloChild.write
+
+    async def drain_as_the_lease_is_written(self: ZaloChild, value: dict[str, JsonValue]) -> None:
+        await recorded(self, value)
+        if value["type"] == "lease":
+            self.retirement.begin()
+
+    monkeypatch.setattr(ZaloChild, "write", drain_as_the_lease_is_written)
+    media_jobs: list[ZaloChild] = []
+
+    async def media_job(running: ZaloChild) -> None:
+        media_jobs.append(running)
+
+    monkeypatch.setattr(child_module, "send_pending_media", media_job)
+    between_ticks(monkeypatch)
+    # When it ticks once.
+    with anyio.fail_after(10):
+        await tick_with_tasks(ZaloChild(owned))
+    # Then it authorized and started nothing, and asked the idle bridge to close.
+    assert media_jobs == []
+    assert [frame["type"] for frame in frames] == ["lease", "shutdown"]
+    async with transaction(f.db.first):
+        assert await f.db.first.fetchval("SELECT state FROM zalo_personal_sends") == "pending"

@@ -7,15 +7,16 @@ from app.dao.zalo_personal_dao import fenced
 from app.db.session import connection_ctx
 from app.records.outbound_plan import OutboundFileChunk
 from app.records.zalo_personal import ZaloConnection, ZaloMediaSend
+from app.services.channels.whatsapp_personal_journal import SendGuard
 
 # The bridge SDK allows 120 seconds; leave 15 seconds for its result frame.
 MEDIA_DISPATCH_SECONDS: Final = 135
 
 
-async def enqueue_media(destination: str, chunk: OutboundFileChunk) -> None:
+async def enqueue_media(destination: str, chunk: OutboundFileChunk, *, guard: SendGuard | None = None) -> None:
     from app.services.channels.zalo_personal_journal import enqueue
 
-    await enqueue(destination, chunk)
+    await enqueue(destination, chunk, guard=guard)
 
 
 async def has_pending_media(current: ZaloConnection) -> bool:

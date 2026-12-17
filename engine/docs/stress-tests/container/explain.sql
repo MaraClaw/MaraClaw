@@ -38,11 +38,13 @@ ORDER BY g.created_at, g.id LIMIT 51;
 PREPARE stress_pending_scan_end (timestamptz, uuid) AS
 SELECT g.created_at, g.id FROM gateway_messages g
 WHERE g.status = 'pending' AND (g.created_at, g.id) > ($1, $2)
+AND (g.next_attempt_at IS NULL OR g.next_attempt_at <= clock_timestamp())
 ORDER BY g.created_at, g.id OFFSET 999 LIMIT 1;
 
 PREPARE stress_pending_after (timestamptz, uuid) AS
 SELECT g.* FROM (SELECT s.* FROM gateway_messages s
 WHERE s.status = 'pending' AND (s.created_at, s.id) > ($1, $2)
+AND (s.next_attempt_at IS NULL OR s.next_attempt_at <= clock_timestamp())
 ORDER BY s.created_at, s.id LIMIT 1000) g
 LEFT JOIN personal_burst_batches b ON b.gateway_id = g.id
 WHERE (b.gateway_id IS NULL OR b.state != 'pending' OR b.ready_at <= clock_timestamp())

@@ -427,7 +427,7 @@ export type TriggerNotificationEvent = z.infer<typeof TriggerNotificationEventSc
 export const HeartbeatEventSchema = z.strictObject({ ["type"]: z.intersection(z.literal("heartbeat"), z.string()) });
 export type HeartbeatEvent = z.infer<typeof HeartbeatEventSchema>;
 
-export const ChunkEventSchema = z.looseObject({ ["content"]: z.union([z.string(), z.null()]).optional(), ["replace"]: z.union([z.boolean(), z.null()]).optional(), ["seq"]: z.union([z.number().min(0).refine(Number.isInteger), z.null()]).optional(), ["turn_id"]: z.union([z.guid(), z.null()]).optional(), ["type"]: z.intersection(z.literal("chunk"), z.string()) });
+export const ChunkEventSchema = z.looseObject({ ["base_seq"]: z.union([z.number().min(-1).refine(Number.isInteger), z.null()]).optional(), ["content"]: z.union([z.string(), z.null()]).optional(), ["replace"]: z.union([z.boolean(), z.null()]).optional(), ["seq"]: z.union([z.number().min(0).refine(Number.isInteger), z.null()]).optional(), ["turn_id"]: z.union([z.guid(), z.null()]).optional(), ["type"]: z.intersection(z.literal("chunk"), z.string()) });
 export type ChunkEvent = z.infer<typeof ChunkEventSchema>;
 
 export const TextProgressEventSchema = z.looseObject({ ["content"]: z.union([z.string(), z.null()]).optional(), ["type"]: z.intersection(z.union([z.literal("thinking"), z.literal("status"), z.literal("info")]), z.string()) });

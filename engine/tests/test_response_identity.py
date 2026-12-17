@@ -81,3 +81,12 @@ def test_dropped_delta_withholds_appends_until_a_replace_snapshot_resynchronizes
     assert redactor.feed(4, f"snapshot {REF} tail ", True) == f"snapshot {BRAND} tail "
     assert redactor.feed(5, " after", False) == " after"
     assert redactor.feed(6, "nemotron", True) == ""
+
+
+def test_dropped_delta_withholds_appends_even_when_no_alias_needs_redaction():
+    redactor = ResponseGuard.build([None]).stream()
+    assert redactor.feed(0, "start ", False) == "start "
+    assert redactor.feed(2, "tail", False) is None
+    assert redactor.feed(3, "more", False) is None
+    assert redactor.feed(4, "snapshot", True) == "snapshot"
+    assert redactor.feed(5, " after", False) == " after"

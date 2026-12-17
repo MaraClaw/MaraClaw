@@ -57,3 +57,19 @@ def test_concrete_child_contract_rejects_old_frames_and_malformed_png():
     ]:
         with pytest.raises(ValidationError):
             child_frame.validate_json(json.dumps(invalid))
+
+
+def test_drain_is_a_strict_child_frame_and_drained_is_a_close_reason():
+    common = {"id": "frame", "token": "token"}
+    assert child_frame.validate_json(json.dumps({**common, "type": "drain"})).type == "drain"
+    closed = child_frame.validate_json(json.dumps({**common, "type": "closed", "reason": "drained"}))
+    assert isinstance(closed, Closed)
+    assert closed.reason == "drained"
+    for invalid in [
+        {**common, "type": "drain", "reason": "full"},
+        {"type": "drain", "token": "token"},
+        {**common, "type": "drain", "token": ""},
+        {**common, "type": "closed", "reason": "rotated"},
+    ]:
+        with pytest.raises(ValidationError):
+            child_frame.validate_json(json.dumps(invalid))

@@ -302,7 +302,7 @@ async def test_guest_agent_settings_survive_regeneration_beside_platform_model(g
         json.dumps(
             {
                 "agents": {
-                    "defaults": {**GUEST_DEFAULTS, "model": {"primary": "stale/model"}},
+                    "defaults": {**GUEST_DEFAULTS, "model": {"primary": "stale/model"}, "compaction": {"idle": False}},
                     "entries": GUEST_ENTRIES,
                 },
                 "env": {"vars": {"RETIRED_API_KEY": "stale"}},
@@ -321,6 +321,7 @@ async def test_guest_agent_settings_survive_regeneration_beside_platform_model(g
     defaults = json_object_from(agents["defaults"])
     assert agents["entries"] == GUEST_ENTRIES
     assert defaults["thinkingDefault"] == GUEST_DEFAULTS["thinkingDefault"]
+    assert defaults["compaction"] == {"idle": False}
     assert defaults["modelPolicy"] == {"mode": "strict", "allow": ["openai/gpt-6.2-sol"]}
     assert defaults["model"] == json_object_from(json_object_from(generated["agents"])["defaults"])["model"]
     assert stored["env"] == generated["env"]

@@ -3,11 +3,13 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import type { ParentAuth } from '../src/auth.js';
 import { diagnosticSchema } from '../src/diagnostics.js';
 import { notifyText, socketIdentity } from '../src/input.js';
 import { workerLimits } from '../src/limits.js';
 import { Runtime } from '../src/runtime.js';
 import { ControlledTransport, ParentStore, child, command, jid, settle, token } from './support.js';
+import type { Frame } from './support.js';
 import type { BaileysEventMap } from 'baileys';
 
 test('socket identity rejects a LID without an authoritative PN', () => {
@@ -227,4 +229,201 @@ test('a worker that outgrows its heap ceiling ends only its bridge with a failin
   assert.equal(failure['event'], 'failure');
   const { id: _id, token: _token, ...payload } = failure;
   diagnosticSchema.parse(payload);
+});
+
+async function authenticated(t: TestContext) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const store = new ParentStore();
+  const auths: ParentAuth[] = [];
+  const sockets: ControlledTransport[] = [];
+  let exited = 0;
+  const runtime = new Runtime({ factory: auth => { auths.push(auth); const socket = new ControlledTransport(); sockets.push(socket); return socket; },
+    write: line => store.write(line), exit: () => { exited++; } });
+  store.reply = frame => runtime.receive(frame);
+  runtime.receive({ type: 'init', id: 'init', token, creds: null, lease_ms: 120_000 });
+  await settle();
+  const auth = auths[0];
+  assert.ok(auth);
+  const closed = (): unknown[][] => store.businessFrames.filter(frame => frame.type === 'closed')
+    .map(frame => [frame['reason'], frame['operation'], frame['request_id']]);
+  const requests = (type: string): Frame[] => store.businessFrames.filter(frame => frame.type === type);
+  const answer = (frame: Frame | undefined, ok: boolean, error: 'auth_store_failed' | 'auth_read_unavailable' | null): void => {
+    assert.ok(frame);
+    store.reply({ type: 'result', id: frame.id, token, ok, value: ok ? {} : null, error });
+  };
+  return { store, runtime, auth, sockets, closed, requests, answer, exited: () => exited };
+}
+
+test('a read outage closes the bridge once as auth_read_unavailable naming the exact request', async t => {
+  const { store, auth, sockets, closed, requests, exited } = await authenticated(t);
+  store.readOutage = true;
+  await assert.rejects(Promise.resolve().then(() => auth.state.keys.get('session', ['canary-key-id'])));
+  await settle();
+  const request = requests('auth_get').at(-1);
+  assert.ok(request);
+  assert.deepEqual(closed(), [['auth_read_unavailable', 'auth_get', request.id]]);
+  assert.doesNotMatch(JSON.stringify(store.frames.filter(frame => frame.type !== 'auth_get')), /canary-key-id/);
+  assert.equal(store.frames.find(frame => frame['stage'] === 'stop')?.['close_reason'], 'auth_read_unavailable');
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0]?.ended, 1);
+  assert.equal(exited(), 1);
+  store.peer.close();
+});
+
+test('the first failure decides the close: a failed write beats a read still waiting, and a late outage answer changes nothing', async t => {
+  const { store, auth, closed, requests, answer, exited } = await authenticated(t);
+  store.automatic = false;
+  const read = assert.rejects(Promise.resolve().then(() => auth.state.keys.get('session', ['a'])));
+  await settle();
+  const write = assert.rejects(auth.save({ platform: 'next' }));
+  await settle();
+  const pendingRead = requests('auth_get')[0];
+  const pendingWrite = requests('creds_set').at(-1);
+  answer(pendingWrite, false, 'auth_store_failed');
+  await Promise.all([read, write]);
+  await settle();
+  answer(pendingRead, false, 'auth_read_unavailable');
+  await settle();
+  assert.deepEqual(closed(), [['auth_store_failed', 'creds_set', pendingWrite?.id]]);
+  assert.equal(exited(), 1);
+  store.peer.close();
+});
+
+test('an unresolved write beats a read outage: the one close names the write, leaks no key id, and a late answer changes nothing', async t => {
+  const { store, auth, closed, requests, answer, exited } = await authenticated(t);
+  store.automatic = false;
+  const read = assert.rejects(Promise.resolve().then(() => auth.state.keys.get('session', ['canary-key-id'])));
+  await settle();
+  const write = assert.rejects(auth.save({ platform: 'next' }));
+  await settle();
+  const pendingRead = requests('auth_get')[0];
+  const pendingWrite = requests('creds_set').at(-1);
+  assert.ok(pendingRead);
+  assert.ok(pendingWrite);
+  answer(pendingRead, false, 'auth_read_unavailable');
+  await Promise.all([read, write]);
+  await settle();
+  answer(pendingWrite, true, null);
+  await settle();
+  assert.deepEqual(closed(), [['auth_store_failed', 'creds_set', pendingWrite.id]]);
+  assert.doesNotMatch(JSON.stringify(store.frames.filter(frame => frame.type !== 'auth_get')), /canary-key-id/);
+  assert.equal(exited(), 1);
+  store.peer.close();
+});
+
+for (const first of ['read', 'write'] as const) {
+  test(`a read outage and a write failure answered in the same turn close as the write, ${first} answered first`, async t => {
+    const { store, auth, closed, requests, answer, exited } = await authenticated(t);
+    store.automatic = false;
+    const read = assert.rejects(Promise.resolve().then(() => auth.state.keys.get('session', ['a'])));
+    await settle();
+    const write = assert.rejects(auth.save({ platform: 'next' }));
+    await settle();
+    const pendingRead = requests('auth_get')[0];
+    const pendingWrite = requests('creds_set').at(-1);
+    assert.ok(pendingRead);
+    assert.ok(pendingWrite);
+    // Both results reach the peer before any promise handler runs, so the outcome cannot depend on handler order.
+    const replies = [() => answer(pendingRead, false, 'auth_read_unavailable'), () => answer(pendingWrite, false, 'auth_store_failed')];
+    for (const reply of first === 'read' ? replies : replies.toReversed()) reply();
+    await Promise.all([read, write]);
+    await settle();
+    assert.deepEqual(closed(), [['auth_store_failed', 'creds_set', pendingWrite.id]]);
+    assert.equal(exited(), 1);
+    store.peer.close();
+  });
+}
+
+const unanswered = [
+  ['auth_set', (auth: ParentAuth) => Promise.resolve().then(() => auth.state.keys.set({ 'lid-mapping': { a: '1@lid' } }))],
+  ['creds_set', (auth: ParentAuth) => auth.save({ platform: 'next' })],
+] as const;
+for (const [operation, write] of unanswered) {
+  for (const failed of [false, true]) {
+    test(`a direct transport stop with a ${operation} that is ${failed ? 'already failed' : 'still unanswered'} closes as that write, never as transport_failed`, async t => {
+      const { store, runtime, auth, closed, requests, answer, exited } = await authenticated(t);
+      store.automatic = false;
+      const pending = assert.rejects(write(auth));
+      await settle();
+      const request = requests(operation).at(-1);
+      assert.ok(request);
+      if (failed) answer(request, false, 'auth_store_failed');
+      await runtime.stop('transport_failed');
+      await pending;
+      await settle();
+      assert.deepEqual(closed(), [['auth_store_failed', operation, request.id]]);
+      assert.equal(exited(), 1);
+      store.peer.close();
+    });
+  }
+}
+
+for (const reason of ['logged_out', 'replaced', 'forbidden', 'shutdown', 'lease_expired'] as const) {
+  test(`a ${reason} stop stands over an unanswered write and names no request`, async t => {
+    const { store, runtime, auth, closed, exited } = await authenticated(t);
+    store.automatic = false;
+    const write = assert.rejects(auth.save({ platform: 'next' }));
+    await settle();
+    await runtime.stop(reason);
+    await write;
+    assert.deepEqual(closed(), [[reason, undefined, undefined]]);
+    assert.equal(exited(), 1);
+    store.peer.close();
+  });
+}
+test('a request nobody answers closes the bridge as the read outage after 15 seconds, and a delayed answer changes nothing', async t => {
+  const { store, auth, closed, requests, answer, exited } = await authenticated(t);
+  store.automatic = false;
+  const read = assert.rejects(Promise.resolve().then(() => auth.state.keys.get('session', ['a'])));
+  await settle();
+  const request = requests('auth_get')[0];
+  t.mock.timers.tick(15000);
+  await read;
+  await settle();
+  answer(request, true, null);
+  await settle();
+  assert.deepEqual(closed(), [['auth_read_unavailable', 'auth_get', request?.id]]);
+  assert.equal(exited(), 1);
+  store.peer.close();
+});
+
+for (const reason of ['shutdown', 'logged_out', 'auth_read_unavailable'] as const) {
+  test(`a socket that cannot be released does not change the ${reason} outcome`, async t => {
+    const { store, runtime, auth, sockets, closed, exited } = await authenticated(t);
+    const socket = sockets[0];
+    assert.ok(socket);
+    socket.endFailure = true;
+    switch (reason) {
+      case 'shutdown': await runtime.stop('shutdown'); break;
+      case 'logged_out': closeWith(socket, 401); break;
+      case 'auth_read_unavailable':
+        store.readOutage = true;
+        await assert.rejects(Promise.resolve().then(() => auth.state.keys.get('session', ['a'])));
+        break;
+    }
+    await settle();
+    assert.deepEqual(closed().map(frame => frame[0]), [reason]);
+    assert.equal(store.frames.find(frame => frame['stage'] === 'stop' && frame['event'] === 'finished')?.['close_reason'], reason);
+    assert.ok(store.frames.some(frame => frame['stage'] === 'stop' && frame['event'] === 'failure'));
+    assert.equal(exited(), 1);
+    store.peer.close();
+  });
+}
+
+test('a transient close racing a failed key update still ends as the store failure and never reconnects', async t => {
+  const { store, sockets, closed, requests, answer } = await authenticated(t);
+  const socket = sockets[0];
+  assert.ok(socket);
+  store.automatic = false;
+  socket.ev.emit('creds.update', { platform: 'racing' });
+  closeWith(socket, 500);
+  await settle();
+  const write = requests('creds_set').at(-1);
+  answer(write, false, 'auth_store_failed');
+  await settle();
+  t.mock.timers.tick(120_000);
+  await settle();
+  assert.equal(sockets.length, 1);
+  assert.deepEqual(closed(), [['auth_store_failed', 'creds_set', write?.id]]);
+  store.peer.close();
 });

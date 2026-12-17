@@ -3,7 +3,7 @@ import errno
 import json
 import os
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from threading import Event, current_thread
 from types import SimpleNamespace
 from typing import Literal
@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
+from botocore.exceptions import ClientError, EndpointConnectionError
+from fastapi import HTTPException
 from pywhales import ClientNotFoundError
 from pywhales.client_config import ParsingError
 from pywhales.exceptions import DockerException, ObservationCancelled, ObservationLimitError, ObservationTimeout
@@ -19,10 +21,20 @@ from app.config import get_settings
 from app.dao.openclaw_turn_input_dao import TurnInput, openclaw_turn_input_dao
 from app.dao.user_dao import user_dao
 from app.records.agent import AgentRecord
+from app.records.channel_media import StoredFile
 from app.records.gateway_message import GatewayMessageRecord
 from app.records.user import UserRecord
-from app.services import onboarding_greeting, openclaw_gateway_config, openclaw_gateway_rpc as rpc
+from app.services import (
+    onboarding_greeting,
+    openclaw_gateway_config,
+    openclaw_gateway_delivery as delivery,
+    openclaw_gateway_rpc as rpc,
+    openclaw_routing as routing,
+)
 from app.services.agent_manager import agent_manager
+from app.services.agent_setup_lock import WorkspaceLockTimeoutError
+from app.services.channels import channel_media
+from app.services.channels.channel_media import ChannelMediaError
 from app.services.guest_identity import GuestIdentity, GuestOwnershipError, GuestResolutionCache
 from app.services.openclaw_native_capacity import native_capacity, shutdown_native_capacity
 from app.services.openclaw_turns import task_goal_conversation_id, task_goal_session_key
@@ -1116,6 +1128,230 @@ async def test_preparation_read_failure_is_not_submitted(monkeypatch, tmp_path, 
     assert outcome == rpc.NotAdmittedOutcome(turn.message_id, "not_submitted", "prepare_failed", None)
     assert turn.executed == 0
     assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
+
+
+def stored_media(agent: AgentRecord) -> StoredFile:
+    path = "workspace/uploads/zalo/inbound/report.pdf"
+    return StoredFile(
+        storage_key=f"{agent.id}/{path}", path=path, name="report.pdf", size=4, sha256="a" * 64, kind="file"
+    )
+
+
+class FailingStorage:
+    """A storage backend whose read fails the way a deleted object or a brownout does."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    async def read_bytes_bounded(self, _key: str, _max_bytes: int) -> bytes:
+        raise self.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [
+        pytest.param(FileNotFoundError(), "media_unavailable", id="missing-media"),
+        pytest.param(ConnectionResetError(), "filesystem_error", id="connection-reset"),
+        pytest.param(EndpointConnectionError(endpoint_url="https://storage.test"), "prepare_failed", id="unreachable"),
+        pytest.param(
+            ClientError({"Error": {"Code": "InternalError"}}, "GetObject"), "prepare_failed", id="provider-error"
+        ),
+    ],
+)
+async def test_media_that_cannot_be_staged_is_not_submitted_and_spends_the_retry_budget(
+    monkeypatch, tmp_path, failure, code
+):
+    turn = _Turn(monkeypatch, tmp_path)
+    media = TurnInput(None, False, False, False, (stored_media(turn.agent),))
+    monkeypatch.setattr(openclaw_turn_input_dao, "load", AsyncMock(return_value=media))
+    monkeypatch.setattr(channel_media, "get_storage_backend", lambda: FailingStorage(failure))
+    outcome = await turn.run()
+    assert outcome == rpc.NotAdmittedOutcome(turn.message_id, "not_submitted", code)
+    assert isinstance(outcome, rpc.NotAdmittedOutcome)
+    assert outcome.spends_attempt
+    assert turn.executed == 0
+    assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
+
+
+@pytest.mark.parametrize(
+    ("admission", "code", "spends"),
+    [
+        ("not_submitted", "prepare_failed", True),
+        ("not_submitted", "filesystem_error", True),
+        ("not_submitted", "media_unavailable", True),
+        ("not_submitted", "guest_unavailable", False),
+        ("not_submitted", "bootstrap_pending", False),
+        ("not_submitted", "agent_changed", False),
+        ("not_submitted", "connect_failed", False),
+        ("rejected", "agent_rejected", False),
+    ],
+)
+def test_only_a_refusal_staged_from_the_turns_own_input_spends_the_retry_budget(admission, code, spends):
+    assert rpc.NotAdmittedOutcome("message", admission, code).spends_attempt is spends
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hold",
+    [
+        pytest.param(WorkspaceLockTimeoutError(), id="lifecycle-lock"),
+        pytest.param(OpenClawUpdateInProgressError(), id="upgrade-gate"),
+        pytest.param(
+            HTTPException(423, {"code": "transfer_cleanup_pending", "retryable": True}), id="transfer-cleanup"
+        ),
+    ],
+)
+async def test_a_hold_during_staging_reaches_the_dispatcher_instead_of_a_staging_refusal(monkeypatch, tmp_path, hold):
+    turn = _Turn(monkeypatch, tmp_path)
+
+    def prepare(_directory):
+        raise hold
+
+    monkeypatch.setattr(openclaw_gateway_config, "prepare_native_gateway_files", prepare)
+    with pytest.raises(type(hold)):
+        await turn.run()
+    assert turn.executed == 0
+    assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["staging", "work_gate", "exec", "exec_failure"])
+async def test_the_dispatch_mark_flips_only_when_the_exec_is_handed_to_the_guest(monkeypatch, tmp_path, phase):
+    turn = _Turn(monkeypatch, tmp_path)
+    mark = rpc.DispatchMark()
+    if phase == "staging":
+        monkeypatch.setattr(rpc, "channel_input", AsyncMock(side_effect=ChannelMediaError("stored_file_changed")))
+    elif phase == "work_gate":
+        turn.gate_error = OpenClawUpdateInProgressError()
+    elif phase == "exec_failure":
+        turn.exec_error = OSError("execute failed")
+    with suppress(OpenClawUpdateInProgressError, OSError):
+        _ = await rpc.execute_gateway_turn(turn.agent, turn.message, dispatch=mark)
+    handed_over = phase in {"exec", "exec_failure"}
+    assert mark.handed_over is handed_over
+    assert turn.executed == (1 if handed_over else 0)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_while_staging_leaves_the_dispatch_mark_clear(monkeypatch, tmp_path):
+    turn = _Turn(monkeypatch, tmp_path)
+    mark = rpc.DispatchMark()
+    staging = asyncio.Event()
+
+    async def identity(*_args):
+        staging.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(rpc, "build_identity_context", identity)
+    task = asyncio.create_task(rpc.execute_gateway_turn(turn.agent, turn.message, dispatch=mark))
+    await asyncio.wait_for(staging.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    assert (mark.handed_over, mark.cut_short) == (False, True)
+    assert turn.executed == 0
+    assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
+
+
+@pytest.mark.asyncio
+async def test_cancellation_once_the_exec_runs_leaves_the_dispatch_mark_set(monkeypatch, tmp_path):
+    turn = _Turn(monkeypatch, tmp_path)
+    mark = rpc.DispatchMark()
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+
+    def execute(_container_id, _payload_name, cancel):
+        loop.call_soon_threadsafe(started.set)
+        assert cancel.wait(5)
+        return "{}"
+
+    monkeypatch.setattr(rpc, "_execute", execute)
+    task = asyncio.create_task(rpc.execute_gateway_turn(turn.agent, turn.message, dispatch=mark))
+    await asyncio.wait_for(started.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    assert (mark.handed_over, mark.cut_short) == (True, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handed_over", [False, True], ids=["before-hand-over", "after-hand-over"])
+async def test_an_unexpected_failure_refuses_the_turn_only_while_nothing_was_handed_to_the_guest(
+    monkeypatch, tmp_path, stopped_clear, handed_over
+):
+    turn = _Turn(monkeypatch, tmp_path)
+    mark = rpc.DispatchMark()
+    if handed_over:
+        turn.exec_error = RuntimeError("exec boundary failed")
+    else:
+        stopped_clear.side_effect = RuntimeError("loss store unavailable")
+    if handed_over:
+        with pytest.raises(RuntimeError, match="exec boundary failed"):
+            await rpc.execute_gateway_turn(turn.agent, turn.message, dispatch=mark)
+    else:
+        outcome = await rpc.execute_gateway_turn(turn.agent, turn.message, dispatch=mark)
+        assert outcome == rpc.NotAdmittedOutcome(turn.message_id, "not_submitted", "prepare_failed")
+    assert mark.handed_over is handed_over
+    assert turn.executed == (1 if handed_over else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["wait", "staging", "exec"])
+async def test_a_cancelled_rerun_hands_the_claim_back_only_until_it_reaches_the_guest(monkeypatch, tmp_path, phase):
+    turn = _Turn(monkeypatch, tmp_path)
+    refusal = wire_terminal(
+        turn.message_id,
+        status="error",
+        text="",
+        gateway={"status": "error", "error": {"code": "UNAVAILABLE", "message": ALLOWLIST_REFUSAL}},
+    )
+    loop = asyncio.get_running_loop()
+    reached = asyncio.Event()
+    release = AsyncMock(return_value=turn.message)
+    settle = AsyncMock(return_value=None)
+    identity = rpc.build_identity_context
+    execs = stagings = 0
+
+    def execute(_container_id, _payload_name, cancel):
+        nonlocal execs
+        execs += 1
+        if execs == 1:
+            return refusal
+        loop.call_soon_threadsafe(reached.set)
+        assert cancel.wait(5)
+        return refusal
+
+    async def staged(*args):
+        nonlocal stagings
+        stagings += 1
+        if phase == "staging" and stagings == 2:
+            reached.set()
+            await asyncio.Event().wait()
+        return await identity(*args)
+
+    async def wait(_delay):
+        if phase == "wait":
+            reached.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(rpc, "_execute", execute)
+    monkeypatch.setattr(rpc, "build_identity_context", staged)
+    monkeypatch.setattr(routing.anyio, "sleep", wait)
+    monkeypatch.setattr(routing, "_claim_wake", AsyncMock(return_value=turn.message))
+    monkeypatch.setattr(routing.gateway_message_dao, "release_delivery", release)
+    monkeypatch.setattr(delivery, "settle_native_report", settle)
+    task = asyncio.create_task(routing._run_inbox_wake(turn.agent, "", turn.message.id))
+    await asyncio.wait_for(reached.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    assert execs == (2 if phase == "exec" else 1)
+    if phase == "exec":
+        release.assert_not_awaited()
+    else:
+        release.assert_awaited_once_with(turn.message)
+    settle.assert_not_awaited()
 
 
 @pytest.mark.asyncio

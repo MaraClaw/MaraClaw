@@ -30,6 +30,7 @@ from app.db.errors import LockNotAvailableError
 from app.db.session import get_connection, transaction
 from app.records.gateway_report_delivery import GatewayReportDeliveryRecord
 from app.records.outbound_plan import OutboundChunk
+from app.records.whatsapp_personal import PersonalRuntime
 from app.services import gateway_report_relay as relay
 from app.services.channels import (
     whatsapp_personal_child as child,
@@ -40,7 +41,7 @@ from app.services.channels import (
 from app.services.channels.whatsapp_personal_access import personal_owner
 from app.services.channels.whatsapp_personal_events import handle_frame, interrupted
 from app.services.channels.whatsapp_personal_journal import PersonalSendPendingError
-from app.services.channels.whatsapp_personal_protocol import Identity
+from app.services.channels.whatsapp_personal_protocol import Closed, Identity
 from app.services.shared_chat import ensure_canonical_session
 
 __all__ = ["channel_db", "receipt_db"]
@@ -422,3 +423,123 @@ async def test_idle_tick_runs_one_owner_check_one_renewal_and_one_lock_free_prob
     # And the probe reads the pending partial index, the lease frame is the only frame, and it carries 30000 ms.
     assert "ix_whatsapp_personal_pending" in await planned_with_index(f.db.first, statements[-1])
     assert [(frame["type"], frame["lease_ms"]) for frame in frames] == [("lease", 30000)]
+
+
+@pytest.mark.parametrize(
+    "close",
+    [
+        {"reason": "transport_failed"},
+        {"reason": "auth_read_unavailable", "operation": "auth_get", "request_id": "read-1"},
+    ],
+    ids=["transport_failed", "read_outage"],
+)
+async def test_late_transient_close_cannot_revive_a_session_a_failed_key_update_ended(channel_db, close):
+    # Given a paired connection whose child was reaped and whose failed key update then ended it for good.
+    f = channel_db
+    async with transaction(f.db.first):
+        owner = await connected(f)
+        await write_auth(owner, AuthMutation("creds", {"main": "secret"}))
+        assert await reaped(owner)
+    async with transaction(f.db.first):
+        await child.fail_connection(owner, "auth_store_failed")
+    # When a transient close of that same run is handled afterwards.
+    async with transaction(f.db.first):
+        await handle_frame(owner, Closed.model_validate({"type": "closed", "id": "closed", "token": "test", **close}))
+    # Then the session stays failed with its original cause: nothing is retried, charged or listed again.
+    async with transaction(f.db.second):
+        row = await get_personal(owner.agent_id)
+        runtime = await runtime_for(owner.config_id)
+        waiting = await candidates()
+    assert row is not None
+    assert row.state == "failed"
+    assert row.error_code == "auth_store_failed"
+    assert not row.desired
+    assert runtime.reconnect_attempts == 0
+    assert waiting == []
+
+
+async def test_read_outage_close_after_the_owner_disconnected_is_never_retried(channel_db):
+    # Given a paired, claimed connection whose owner disconnects first.
+    f = channel_db
+    async with transaction(f.db.first):
+        owner = await connected(f)
+        await write_auth(owner, AuthMutation("creds", {"main": "secret"}))
+    async with transaction(f.db.second):
+        await control.disconnect(owner.agent_id, owner.owner_id, owner.generation)
+    # When the bridge then reports that a key read got no answer.
+    async with transaction(f.db.first):
+        await handle_frame(
+            owner,
+            Closed.model_validate(
+                {
+                    "type": "closed",
+                    "id": "closed",
+                    "token": "test",
+                    "reason": "auth_read_unavailable",
+                    "operation": "auth_list_ids",
+                    "request_id": "list-1",
+                }
+            ),
+        )
+    # Then the disconnect stands: the generation moved on, so no retry is charged or scheduled.
+    async with transaction(f.db.second):
+        row = await get_personal(owner.agent_id)
+        runtime = await runtime_for(owner.config_id)
+        waiting = await candidates()
+    assert row is not None
+    assert not row.desired
+    assert row.generation != owner.generation
+    assert row.state == "disconnecting"
+    assert runtime == PersonalRuntime()
+    assert waiting == []
+
+
+async def test_read_outage_retry_is_charged_once_and_gates_a_concurrent_claim(channel_db):
+    # Given a paired connection whose dead child was reaped before its retry was charged.
+    f = channel_db
+    async with transaction(f.db.first):
+        owner = await connected(f)
+        await write_auth(owner, AuthMutation("creds", {"main": "secret"}))
+        assert await reaped(owner)
+    held, release, contended = anyio.Event(), anyio.Event(), anyio.Event()
+    results = []
+
+    async def outage():
+        async with transaction(f.db.first):
+            await handle_frame(
+                owner,
+                Closed.model_validate(
+                    {
+                        "type": "closed",
+                        "id": "closed",
+                        "token": "test",
+                        "reason": "auth_read_unavailable",
+                        "operation": "auth_get",
+                        "request_id": "read-1",
+                    }
+                ),
+            )
+            held.set()
+            await release.wait()
+
+    async def contend():
+        async with transaction(f.db.second):
+            results.append(await claim_personal(owner.config_id))
+        contended.set()
+
+    # When another connector claims while the outage's retry is being charged.
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(outage)
+            await held.wait()
+            tasks.start_soon(contend)
+            await contended.wait()
+            release.set()
+    # Then the claim is declined without waiting and the budget holds exactly one charge.
+    assert results == [None]
+    async with transaction(f.db.second):
+        runtime = await runtime_for(owner.config_id)
+        row = await get_personal(owner.agent_id)
+    assert runtime.reconnect_attempts == 1
+    assert row is not None
+    assert row.state == "reconnecting"

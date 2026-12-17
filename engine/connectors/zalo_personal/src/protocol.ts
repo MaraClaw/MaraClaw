@@ -30,7 +30,7 @@ export const parentFrame = z.discriminatedUnion('type', [
   z.strictObject({ ...envelope, type: z.literal('media_error'), ...transfer, code: mediaCode }),
 ]);
 export const closeReason = z.enum(['shutdown', 'lease_expired', 'protocol_error', 'login_failed',
-  'auth_store_failed', 'transport_failed', 'qr_expired', 'qr_declined', 'session_replaced']);
+  'auth_store_failed', 'transport_failed', 'qr_expired', 'qr_declined', 'session_replaced', 'drained']);
 export type CloseReason = z.infer<typeof closeReason>;
 const png = z.string().max(768_000).regex(/^[A-Za-z0-9+/]+={0,2}$/).refine(value => {
   const bytes = Buffer.from(value, 'base64');
@@ -38,6 +38,7 @@ const png = z.string().max(768_000).regex(/^[A-Za-z0-9+/]+={0,2}$/).refine(value
 });
 export const childFrame = z.discriminatedUnion('type', [
   z.strictObject({ ...envelope, type: z.literal('ready') }),
+  z.strictObject({ ...envelope, type: z.literal('drain') }),
   z.strictObject({ ...envelope, type: z.literal('heartbeat'), ok: z.boolean() }),
   z.strictObject({ ...envelope, type: z.literal('qr'), value: png, expires_at: z.iso.datetime() }),
   z.strictObject({ ...envelope, type: z.literal('creds_set'), creds: z.string().min(1).max(768_000) }),

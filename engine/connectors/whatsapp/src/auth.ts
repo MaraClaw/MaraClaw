@@ -22,7 +22,7 @@ export class ParentAuth {
   readonly state: AuthenticationState;
   private tail: Promise<void> = Promise.resolve();
   private closed = false;
-  constructor(private readonly pipe: Peer, encoded: string | null, private readonly failed: () => void) {
+  constructor(private readonly pipe: Peer, encoded: string | null, private readonly failed: (fault: BridgeFault) => void) {
     let creds: AuthenticationCreds;
     try { creds = decodeCreds(encoded); }
     catch (error) { diagnostic(pipe, { type: 'diagnostic', stage: 'auth_initial_decode', event: 'failure', ...failure(error) }); throw error; }
@@ -38,13 +38,21 @@ export class ParentAuth {
   }
   close(): void { this.closed = true; }
 
+  /** Poisons the store once and reports the fault that did it, so the caller and the runtime see the same outcome. */
+  private poison(error: unknown): BridgeFault {
+    const fault = error instanceof BridgeFault ? error : new BridgeFault('auth_store_failed');
+    this.closed = true;
+    this.failed(fault);
+    return fault;
+  }
+
   private enqueue(operation: () => Promise<void>): Promise<void> {
     const next = this.tail.then(async () => {
       if (this.closed) throw new BridgeFault('auth_store_failed');
       await operation();
     });
     this.tail = next;
-    void next.catch(() => { this.closed = true; this.failed(); });
+    void next.catch((error: unknown) => { this.poison(error); });
     return next;
   }
 
@@ -73,9 +81,7 @@ export class ParentAuth {
         }
       }
       return result;
-    } catch { // Parent-store boundary: malformed or failed reads revoke the socket as well.
-      this.closed = true; this.failed(); throw new BridgeFault('auth_store_failed');
-    }
+    } catch (error) { throw this.poison(error); } // Parent-store boundary: malformed or failed reads revoke the socket as well.
   }
 
   /** Baileys' optional enumeration: keyset pages through the parent, one page per RPC and never a lock held across pages. */
@@ -96,9 +102,7 @@ export class ParentAuth {
       const value = await this.pipe.request({ type: 'auth_list_ids', category, after, limit: AUTH_LIST_PAGE_LIMIT });
       try { return idPage.refine(ids => ascending(ids, after)).parse(value); }
       catch (error) { diagnostic(this.pipe, { type: 'diagnostic', stage: 'auth_read', event: 'failure', operation: 'auth_list_ids', category: safeCategory(category), count: AUTH_LIST_PAGE_LIMIT, ...failure(error, value) }); throw error; }
-    } catch { // Parent-store boundary: malformed or failed pages revoke the socket as well.
-      this.closed = true; this.failed(); throw new BridgeFault('auth_store_failed');
-    }
+    } catch (error) { throw this.poison(error); } // Parent-store boundary: malformed or failed pages revoke the socket as well.
   }
 
   private set(data: SignalDataSet): Promise<void> {

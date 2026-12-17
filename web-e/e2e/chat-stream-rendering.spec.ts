@@ -1,6 +1,6 @@
 import { expect, test, type Locator } from '@playwright/test'
 import { chatPath, firstMessage, message, navigateChat, prepareChat, secondSession } from './chat-identity-fixture'
-import { handled, holdFrames, installFrameClock, paintFrame, sendChunk, sendFrame } from './chat-stream-fixture'
+import { handled, holdFrames, installFrameClock, paintFrame, sendChunk, sendFrame, sendReplacement } from './chat-stream-fixture'
 import { originalAgent } from './session-fencing-fixture'
 import { originalMarkdown } from './chat-markdown-reference-fixture'
 
@@ -306,5 +306,209 @@ test('a reply streamed in any chunk size renders exactly like the same text from
     sendFrame(socket, { type: 'done', turn_id: id, message_id: `10000000-0000-4000-8000-${String(round + 1).padStart(12, '0')}`, content: sample })
     await expect(reply).toHaveCount(0)
   }
+  expect(errors).toEqual([])
+})
+
+test('a frame this tab misses pauses its preview until a replacement, and reconnecting leaves one copy of the reply', async ({ page }) => {
+  const errors: string[] = []
+  page.on('pageerror', (error) => errors.push(error.message))
+  const earlier = message('pause-history', 'Earlier answer')
+  const final = message(firstMessage, 'The key caveat holds today.')
+  const chat = await prepareChat(page, [earlier])
+  await page.goto(chatPath())
+  const socket = await chat.socket()
+  await expect(page.getByText('Earlier answer', { exact: true })).toBeVisible()
+  const reply = page.locator(replySelector)
+
+  // A tab that joins mid-turn is shown no suffix: its first frame extends a preview it never had.
+  sendChunk(socket, turn, 5, 'ing the answer', 4)
+  await handled(page, socket)
+  await expect(reply).toHaveCount(0)
+
+  // The next replacement is self-contained and starts the preview; appends that name it follow.
+  sendReplacement(socket, turn, 6, 'The key ')
+  await expect(reply).toContainText('The key')
+  sendChunk(socket, turn, 7, 'caveat ', 6)
+  await expect(reply).toContainText('The key caveat')
+
+  // Frame 8 never reaches this tab, so the append after it names a preview the tab never held and is held back.
+  sendChunk(socket, turn, 9, 'holds', 8)
+  sendChunk(socket, turn, 10, ' today', 9)
+  await handled(page, socket)
+  await expect(reply).toContainText('The key caveat')
+  await expect(reply).not.toContainText('holds')
+  await expect(reply).not.toContainText('today')
+
+  // A replacement resumes it, and the appends that name the replacement follow.
+  sendReplacement(socket, turn, 11, 'The key caveat holds today')
+  await expect(reply).toContainText('The key caveat holds today')
+  sendChunk(socket, turn, 12, '.', 11)
+  await expect(reply).toContainText('The key caveat holds today.')
+
+  // The network changes: history already holds the reply, and the frames sent meanwhile are gone.
+  chat.setHistory([earlier, final])
+  socket.route.close({ code: 1011 })
+  const reconnect = await chat.socket(1)
+  sendChunk(reconnect, turn, 14, ' Extra', 13)
+  await handled(page, reconnect)
+  await expect(reply).not.toContainText('Extra')
+
+  // The completion arrives and wins: one copy of the reply, no live bubble, and a late straggler cannot bring it back.
+  sendFrame(reconnect, { type: 'done', turn_id: turn, message_id: final.message_id, content: final.content })
+  await expect(reply).toHaveCount(0)
+  await expect(page.locator('article > [data-chat-content]')).toHaveText([earlier.content, final.content])
+  sendReplacement(reconnect, turn, 15, 'The key caveat holds today. Late')
+  await handled(page, reconnect)
+  await expect(reply).toHaveCount(0)
+  await expect(page.locator('article > [data-chat-content]')).toHaveText([earlier.content, final.content])
+  expect(errors).toEqual([])
+})
+
+test('refreshed history alone clears a preview paused mid-gap, and a late replacement cannot bring it back', async ({ page }) => {
+  const errors: string[] = []
+  page.on('pageerror', (error) => errors.push(error.message))
+  const earlier = message('quiet-history', 'Earlier answer')
+  const final = message(firstMessage, 'The key caveat holds today.')
+  const chat = await prepareChat(page, [earlier])
+  await installFrameClock(page)
+  await page.goto(chatPath())
+  const socket = await chat.socket()
+  await expect(page.getByText('Earlier answer', { exact: true })).toBeVisible()
+  const reply = page.locator(replySelector)
+  const transcript = page.locator('article > [data-chat-content]')
+
+  // Given: a preview paused mid-gap, because the frame after the replacement never reached this tab.
+  sendReplacement(socket, turn, 0, 'The key caveat')
+  await expect(reply).toContainText('The key caveat')
+  sendChunk(socket, turn, 2, ' holds today', 1)
+  await handled(page, socket)
+  await expect(reply).not.toContainText('holds')
+
+  // When: the connection drops and returns, the saved reply is in history, and no completion event ever arrives.
+  chat.setHistory([earlier, final])
+  socket.route.close({ code: 1011 })
+  const reconnect = await chat.socket(1)
+  await expect(page.getByText(final.content, { exact: true })).toBeVisible()
+
+  // Then: a refused frame is no sign the turn is alive, so the quiet window still runs from the last accepted chunk.
+  await page.clock.fastForward(10_000)
+  sendChunk(reconnect, turn, 4, ' Extra', 3)
+  await handled(page, reconnect)
+  await expect(reply).toContainText('The key caveat')
+  await page.clock.fastForward(6_000)
+  await expect(reply).toHaveCount(0)
+  await expect(transcript).toHaveText([earlier.content, final.content])
+
+  // And: a replacement that straggles in afterwards cannot show the old turn again.
+  sendReplacement(reconnect, turn, 5, 'The key caveat holds today. Late')
+  await handled(page, reconnect)
+  await expect(reply).toHaveCount(0)
+  await expect(transcript).toHaveText([earlier.content, final.content])
+  expect(errors).toEqual([])
+})
+
+test('a frame one recipient misses pauses only that preview, and both transcripts end with exactly the saved reply', async ({ page }) => {
+  const errors: string[] = []
+  const earlier = message('pair-history', 'Earlier answer')
+  const final = message(firstMessage, 'The key caveat holds today.')
+  const peer = await page.context().newPage()
+  for (const tab of [page, peer]) tab.on('pageerror', (error) => errors.push(error.message))
+  const chats = [await prepareChat(page, [earlier]), await prepareChat(peer, [earlier])]
+  await Promise.all([page.goto(chatPath()), peer.goto(chatPath())])
+  const [first, second] = await Promise.all(chats.map((chat) => chat.socket()))
+  if (!first || !second) throw new Error('Expected a routed chat socket for each recipient')
+  const [firstReply, secondReply] = [page.locator(replySelector), peer.locator(replySelector)]
+  await expect(page.getByText('Earlier answer', { exact: true })).toBeVisible()
+  await expect(peer.getByText('Earlier answer', { exact: true })).toBeVisible()
+
+  // Given: both recipients follow the turn from its first frame.
+  for (const socket of [first, second]) sendChunk(socket, turn, 0, 'The key ', -1)
+  await expect(firstReply).toContainText('The key')
+  await expect(secondReply).toContainText('The key')
+
+  // When: the next frame reaches only the first recipient, and the one after it reaches both.
+  sendChunk(first, turn, 1, 'caveat ', 0)
+  for (const socket of [first, second]) sendChunk(socket, turn, 2, 'holds today', 1)
+  await handled(page, first)
+  await handled(peer, second)
+
+  // Then: the first keeps moving and the second holds its last true preview, with nothing joined across the gap.
+  await expect(firstReply).toContainText('The key caveat holds today')
+  await expect(secondReply).toContainText('The key')
+  await expect(secondReply).not.toContainText('caveat')
+  await expect(secondReply).not.toContainText('holds')
+
+  // And: the completion reaches both, and each transcript is the saved reply once.
+  for (const chat of chats) chat.setHistory([earlier, final])
+  for (const socket of [first, second]) {
+    sendFrame(socket, { type: 'done', turn_id: turn, message_id: final.message_id, content: final.content })
+  }
+  for (const tab of [page, peer]) {
+    await expect(tab.locator(replySelector)).toHaveCount(0)
+    await expect(tab.locator('article > [data-chat-content]')).toHaveText([earlier.content, final.content])
+  }
+  expect(errors).toEqual([])
+  await peer.close()
+})
+
+test('refreshed history retires a turn paused before it showed a preview, and a late replacement cannot bring it back', async ({ page }) => {
+  const errors: string[] = []
+  page.on('pageerror', (error) => errors.push(error.message))
+  const earlier = message('first-gap-history', 'Earlier answer')
+  const final = message(firstMessage, 'The key caveat holds today.')
+  const chat = await prepareChat(page, [earlier])
+  await installFrameClock(page)
+  await page.goto(chatPath())
+  const socket = await chat.socket()
+  await expect(page.getByText('Earlier answer', { exact: true })).toBeVisible()
+  const reply = page.locator(replySelector)
+  const transcript = page.locator('article > [data-chat-content]')
+
+  // Given: a tab that joined mid-turn, whose first frame was refused, so the turn was never shown and no timer follows it.
+  sendChunk(socket, turn, 2, ' holds today', 1)
+  await handled(page, socket)
+  await expect(reply).toHaveCount(0)
+
+  // When: the connection returns with the saved reply in history and no completion ever arrives.
+  chat.setHistory([earlier, final])
+  socket.route.close({ code: 1011 })
+  const reconnect = await chat.socket(1)
+  await expect(page.getByText(final.content, { exact: true })).toBeVisible()
+  await page.clock.fastForward(20_000)
+
+  // Then: a replacement that straggles in afterwards cannot show the old turn again.
+  sendReplacement(reconnect, turn, 3, 'The key caveat holds today. Late')
+  await handled(page, reconnect)
+  await expect(reply).toHaveCount(0)
+  await expect(transcript).toHaveText([earlier.content, final.content])
+  expect(errors).toEqual([])
+})
+
+test('a history refresh that ends on the same saved reply does not retire a turn paused before it showed a preview', async ({ page }) => {
+  const errors: string[] = []
+  page.on('pageerror', (error) => errors.push(error.message))
+  const earlier = message('same-tail-history', 'Earlier answer')
+  const chat = await prepareChat(page, [earlier])
+  await page.goto(chatPath())
+  const socket = await chat.socket()
+  await expect(page.getByText('Earlier answer', { exact: true })).toBeVisible()
+  const reply = page.locator(replySelector)
+
+  // Given: a first frame refused before any preview, while the turn is still under way.
+  sendChunk(socket, turn, 2, ' holds today', 1)
+  await handled(page, socket)
+  await expect(reply).toHaveCount(0)
+
+  // When: the connection returns and history is read again, still ending on the earlier reply.
+  chat.setHistory([{ ...earlier }])
+  socket.route.close({ code: 1011 })
+  const reconnect = await chat.socket(1)
+  await expect(page.getByText('Earlier answer', { exact: true })).toBeVisible()
+
+  // Then: the turn is still alive, so its next replacement starts the preview and appends that name it follow.
+  sendReplacement(reconnect, turn, 3, 'The key caveat')
+  await expect(reply).toContainText('The key caveat')
+  sendChunk(reconnect, turn, 4, ' holds', 3)
+  await expect(reply).toContainText('The key caveat holds')
   expect(errors).toEqual([])
 })

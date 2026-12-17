@@ -238,6 +238,7 @@ _REASONS = (
     "'destination_tenant_changed', 'destination_relationship_changed', 'destination_session_unavailable', "
     "'payload_rejected', 'whatsapp_window_unavailable', 'whatsapp_window_expired'"
 )
+_PREVIOUS_REASONS = f"{_REASONS}, 'provider_permanent_error', 'attempts_exhausted', 'age_exhausted'"
 _REASON_CHECK = "gateway_report_deliveries_terminal_reason_check"
 _DOWNGRADES = (
     "ALTER TABLE agent_workspace_usage DROP COLUMN walk_failed_at, DROP COLUMN remeasure_requested_at",
@@ -357,6 +358,46 @@ async def test_legacy_usage_deliveries_and_revisions_keep_their_data_and_gain_de
     assert await refused("unknown", CREATED, None) == _REASON_CHECK
     assert await refused("age_exhausted", CREATED, "x" * 201) == "gateway_report_deliveries_failure_detail_check"
     assert await refused(None, None, "x") == detail_check
+    # And a rerun changes no row version, relation, constraint or index.
+    settled_state = await _snapshot(schema_db)
+    await bootstrap_db.main()
+    assert await _snapshot(schema_db) == settled_state
+
+
+async def test_the_previous_reason_check_is_replaced_in_place_and_accepts_an_unconfirmed_dispatch(
+    schema_db: DbConnection,
+) -> None:
+    # Given a current schema whose terminal-reason check is the previous twelve-reason one, holding live rows.
+    await bootstrap_db.main()
+    fresh = await _catalog(schema_db)
+    tenant_id, agent_id = await _agent(schema_db)
+    message, pending = uuid4(), uuid4()
+    await schema_db.execute(
+        "INSERT INTO gateway_messages (id, agent_id, content, status) VALUES (%(id)s, %(agent)s, 'Keep me', 'completed')",
+        {"id": message, "agent": agent_id},
+    )
+    await schema_db.execute(f"ALTER TABLE gateway_report_deliveries DROP CONSTRAINT {_REASON_CHECK}")
+    await schema_db.execute(
+        f"ALTER TABLE gateway_report_deliveries ADD CONSTRAINT {_REASON_CHECK} "
+        f"CHECK (terminal_reason IN ({_PREVIOUS_REASONS}))"
+    )
+    await schema_db.execute(
+        _DELIVERY_ROWS, {"pending": pending, "message": message, "tenant": tenant_id, "at": CREATED}
+    )
+    previous = await _rows(schema_db, ["gateway_report_deliveries"])
+    versions = await _versions(schema_db, ["gateway_report_deliveries"])
+    # When bootstrap runs again.
+    await bootstrap_db.main()
+    # Then the reason check is the fresh schema's, and every row is verbatim in the same row version.
+    assert await _catalog(schema_db) == fresh
+    assert await _rows(schema_db, ["gateway_report_deliveries"]) == previous
+    assert await _versions(schema_db, ["gateway_report_deliveries"]) == versions
+    # And the new reason is accepted on a pending job with its detail, then reset, while an unknown one is refused.
+    for settled in (("dispatch_unconfirmed", CREATED, "dispatch_started"), (None, None, None)):
+        await schema_db.execute(_SETTLE, {"reason": settled[0], "at": settled[1], "detail": settled[2], "id": pending})
+    with pytest.raises(CheckViolationError) as refused:
+        await schema_db.execute(_SETTLE, {"reason": "unknown", "at": CREATED, "detail": None, "id": pending})
+    assert refused.value.constraint == _REASON_CHECK
     # And a rerun changes no row version, relation, constraint or index.
     settled_state = await _snapshot(schema_db)
     await bootstrap_db.main()

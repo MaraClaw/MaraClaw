@@ -1,12 +1,13 @@
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import assert_never
+from typing import TYPE_CHECKING, assert_never
 
 import httpx
 
 from app.core.json_types import JsonObject, json_as_str_or, json_object_from, json_object_from_response
-from app.records.outbound_plan import OutboundChunk, OutboundFileChunk, OutboundProvider
+from app.dao.personal_send_retirement_dao import RetiredState
+from app.records.outbound_plan import OutboundChunk, OutboundFileChunk, OutboundProvider, OutboundTarget
 from app.services import im_token_cache
 from app.services.agent_tool_exec.delivery_target import ensure_lease_held
 from app.services.channels.outbound_errors import (
@@ -18,6 +19,9 @@ from app.services.channels.outbound_errors import (
 from app.services.channels.outbound_http import outbound_client
 from app.services.channels.outbound_plan import ConfiguredOutbound
 from app.services.channels.whatsapp_window import require_reply_window, utcnow
+
+if TYPE_CHECKING:
+    from app.services.channels.whatsapp_personal_journal import SendGuard
 
 
 def require_ack(response: httpx.Response, provider: OutboundProvider, acknowledged: bool, code: str) -> None:
@@ -63,10 +67,49 @@ async def _feishu_send(
     )
 
 
+async def retire_chunk(target: OutboundTarget, chunk: OutboundChunk | OutboundFileChunk) -> RetiredState | None:
+    """Retire the journaled command behind a chunk of an expired report; ``None`` when nothing was journaled for it."""
+    if target.mode != "personal_qr":
+        return None
+    provider = target.provider
+    match provider:
+        case OutboundProvider.WHATSAPP:
+            if isinstance(chunk, OutboundFileChunk):
+                return None
+            from app.services.channels.whatsapp_personal_journal import retire
+
+            return await retire(target, chunk)
+        case OutboundProvider.ZALO_PERSONAL:
+            from app.services.channels.zalo_personal_journal import retire as retire_zalo
+
+            return await retire_zalo(target.destination, chunk)
+        case (
+            OutboundProvider.FEISHU
+            | OutboundProvider.SLACK
+            | OutboundProvider.MICROSOFT_TEAMS
+            | OutboundProvider.GOOGLE_CHAT
+            | OutboundProvider.WECOM
+            | OutboundProvider.DINGTALK
+            | OutboundProvider.WECHAT
+            | OutboundProvider.DISCORD
+            | OutboundProvider.TELEGRAM
+            | OutboundProvider.ZALO_BOT
+        ):
+            return None
+        case _:
+            assert_never(provider)
+
+
 async def send_chunk(
-    outbound: ConfiguredOutbound, chunk: OutboundChunk | OutboundFileChunk, *, clock: Callable[[], datetime] = utcnow
+    outbound: ConfiguredOutbound,
+    chunk: OutboundChunk | OutboundFileChunk,
+    *,
+    clock: Callable[[], datetime] = utcnow,
+    guard: SendGuard | None = None,
 ) -> str | None:
-    """Send one chunk; return the native message id when the transport exposes one."""
+    """Send one chunk; return the native message id when the transport exposes one.
+
+    A journaled personal send runs ``guard`` inside the journal's transaction, just before it inserts the command."""
     target, config = outbound.target, outbound.config
     if isinstance(chunk, OutboundFileChunk):
         from app.services.channels.whatsapp_personal_journal import PersonalSendTerminalError
@@ -74,7 +117,7 @@ async def send_chunk(
 
         if target.provider != OutboundProvider.ZALO_PERSONAL or target.mode != "personal_qr":
             raise PersonalSendTerminalError("media_provider_forbidden")
-        await enqueue_media(target.destination, chunk)
+        await enqueue_media(target.destination, chunk, guard=guard)
         return None
     if target.mode == "personal_qr":
         provider = target.provider
@@ -82,11 +125,11 @@ async def send_chunk(
             case OutboundProvider.WHATSAPP:
                 from app.services.channels.whatsapp_personal_journal import enqueue
 
-                await enqueue(target, chunk)
+                await enqueue(target, chunk, guard=guard)
             case OutboundProvider.ZALO_PERSONAL:
                 from app.services.channels.zalo_personal_journal import enqueue as enqueue_zalo
 
-                await enqueue_zalo(target.destination, chunk)
+                await enqueue_zalo(target.destination, chunk, guard=guard)
             case (
                 OutboundProvider.FEISHU
                 | OutboundProvider.SLACK

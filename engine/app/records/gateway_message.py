@@ -9,7 +9,7 @@ from typing import Final
 from uuid import UUID
 
 from app.core.domain.gateway import GatewayMessageStatus
-from app.core.json_types import datetime_from_row, str_from_row, uuid_from_row, uuid_from_row_opt
+from app.core.json_types import datetime_from_row, int_from_row, str_from_row, uuid_from_row, uuid_from_row_opt
 
 # Marks the completed, conversation-less row that carries one chat reply (a `/goal` answer) to an IM reply session.
 CHAT_REPLY_ROUTING_REASON: Final = "chat_reply"
@@ -34,6 +34,9 @@ class GatewayMessageRecord:
     delivered_at: datetime | None = None
     completed_at: datetime | None = None
     reply_binding_id: UUID | None = None
+    # Pre-dispatch retry state: the attempts spent so far and the instant before which a pending row is not handed out.
+    dispatch_attempts: int = 0
+    next_attempt_at: datetime | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, object]) -> GatewayMessageRecord:
@@ -53,4 +56,6 @@ class GatewayMessageRecord:
             delivered_at=datetime_from_row(row.get("delivered_at")),
             completed_at=datetime_from_row(row.get("completed_at")),
             reply_binding_id=uuid_from_row_opt(row.get("reply_binding_id")),
+            dispatch_attempts=int_from_row(row.get("dispatch_attempts")),
+            next_attempt_at=datetime_from_row(row.get("next_attempt_at")),
         )

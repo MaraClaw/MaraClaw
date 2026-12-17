@@ -16,7 +16,11 @@ from app.records.zalo_personal import ZaloConnection, ZaloRoute
 from app.services.channels import outbound_identity, outbound_plan, telegram_outbound
 from app.services.channels.outbound_identity import preflight_outbound
 from app.services.channels.outbound_transport import send_chunk
-from app.services.channels.whatsapp_personal_journal import PersonalSendPendingError, PersonalSendTerminalError
+from app.services.channels.whatsapp_personal_journal import (
+    PersonalSendPendingError,
+    PersonalSendTerminalError,
+    SendGuard,
+)
 from gateway_report_relay_fakes import RelayStore
 
 TOKEN = "123456:private_bot-token"
@@ -261,9 +265,14 @@ async def test_zalo_send_chunk_uses_its_durable_journal(
     configured = await outbound_plan.configured_outbound(store.source, store.session)
     chunk = OutboundChunk(text=" \n\u754c\U0001f642 ", key=uuid4())
     journal: dict[UUID, tuple[str, str]] = {}
+    guards: list[SendGuard | None] = []
 
-    async def enqueue(destination: str, part: OutboundChunk) -> None:
+    async def hold() -> None:
+        return None
+
+    async def enqueue(destination: str, part: OutboundChunk, *, guard: SendGuard | None = None) -> None:
         journal[part.key] = (destination, part.text)
+        guards.append(guard)
         match outcome:
             case "accepted":
                 return
@@ -282,13 +291,14 @@ async def test_zalo_send_chunk_uses_its_durable_journal(
     monkeypatch.setattr(outbound_identity.httpx, "AsyncClient", unexpected_http)
     proved = await preflight_outbound(configured)
     if outcome == "accepted":
-        assert await send_chunk(proved.snapshot, chunk) is None
+        assert await send_chunk(proved.snapshot, chunk, guard=hold) is None
     else:
         error = PersonalSendPendingError if outcome == "pending" else PersonalSendTerminalError
         with pytest.raises(error):
-            await send_chunk(proved.snapshot, chunk)
+            await send_chunk(proved.snapshot, chunk, guard=hold)
     assert proved.target == configured.target
     assert journal == {chunk.key: (store.session.external_conv_id, chunk.text)}
+    assert guards == [hold]
 
 
 @pytest.mark.parametrize("provider", [OutboundProvider.ZALO_PERSONAL, OutboundProvider.TELEGRAM])

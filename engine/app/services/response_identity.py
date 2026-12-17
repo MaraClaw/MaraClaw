@@ -80,7 +80,11 @@ class ResponseGuard:
 
 @final
 class StreamRedactor:
-    """One turn's append/replace state; holds back only a tail shorter than the longest alias plus its boundary."""
+    """One turn's append/replace state.
+
+    Owns continuity, with or without an alias to redact: a gap withholds appends until a replacement. Holds back only a
+    tail shorter than the longest alias plus its boundary.
+    """
 
     def __init__(self, guard: ResponseGuard) -> None:
         self._guard = guard
@@ -91,9 +95,6 @@ class StreamRedactor:
 
     def feed(self, seq: int, text: str, replace: bool) -> str | None:
         """Safe text for one delta; ``None`` publishes nothing (all held back, or continuity was lost)."""
-        pattern = self._guard.pattern
-        if pattern is None:
-            return text
         if replace:
             self._before = self._held = ""
             self._synced = True
@@ -103,6 +104,9 @@ class StreamRedactor:
             self._next = seq + 1
             return None
         self._next = seq + 1
+        pattern = self._guard.pattern
+        if pattern is None:
+            return text
         safe = self._emit(pattern, self._held + text)
         return safe if safe or replace else None
 

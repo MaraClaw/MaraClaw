@@ -139,7 +139,58 @@ async def test_complete_is_guarded_by_open_status(raw: _FakeRawConnection) -> No
     query, params = raw.executed[0]
     assert query.startswith("UPDATE gateway_messages SET status = 'completed', result = %(result)s")
     assert "WHERE id = %(id)s AND agent_id = %(agent_id)s AND status IN ('pending', 'delivered')" in query
-    assert params == {"id": message_id, "agent_id": agent_id, "result": "done", "now": now, "binding_id": None}
+    assert params == {
+        "id": message_id,
+        "agent_id": agent_id,
+        "result": "done",
+        "now": now,
+        "binding_id": None,
+        "fenced": False,
+        "delivered_at": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_complete_for_a_claim_requires_that_delivery(raw: _FakeRawConnection) -> None:
+    claimed = GatewayMessageRecord(
+        id=uuid.uuid4(),
+        agent_id=uuid.uuid4(),
+        content="hello",
+        status=GatewayMessageStatus.DELIVERED,
+        delivered_at=datetime(2026, 10, 14, 9, 1, tzinfo=UTC),
+    )
+    now = datetime(2026, 10, 14, 10, 0, tzinfo=UTC)
+
+    completed = await gateway_message_dao.complete(claimed.id, claimed.agent_id, result="done", now=now, claim=claimed)
+    assert completed is None
+
+    query, params = raw.executed[0]
+    assert "AND (NOT %(fenced)s OR delivered_at = %(delivered_at)s)" in query
+    assert (params["fenced"], params["delivered_at"]) == (True, claimed.delivered_at)
+
+
+@pytest.mark.asyncio
+async def test_defer_delivery_requires_the_same_claim_and_waits_on_the_database_clock(raw: _FakeRawConnection) -> None:
+    claimed = GatewayMessageRecord(
+        id=uuid.uuid4(),
+        agent_id=uuid.uuid4(),
+        content="hello",
+        status=GatewayMessageStatus.DELIVERED,
+        delivered_at=datetime(2026, 10, 14, 9, 1, tzinfo=UTC),
+    )
+
+    assert await gateway_message_dao.defer_delivery(claimed, delay_seconds=15.0) is None
+
+    query, params = raw.executed[0]
+    assert "dispatch_attempts = dispatch_attempts + 1" in query
+    assert "next_attempt_at = clock_timestamp() + make_interval(secs => %(delay)s)" in query
+    assert "AND status = 'delivered' AND delivered_at = %(delivered_at)s" in query
+    assert params == {
+        "id": claimed.id,
+        "agent_id": claimed.agent_id,
+        "delivered_at": claimed.delivered_at,
+        "delay": 15.0,
+    }
 
 
 @pytest.mark.asyncio

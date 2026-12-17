@@ -99,8 +99,8 @@ free slots without waiting for the slowest delivery; each attempt times out afte
 45 seconds. Token, strictly unexpired-lease and nonterminal predicates fence locks,
 acknowledgements, retries and terminal writes. Claim validation also matches the
 persisted message, destination kind/ID and tenant, preventing an in-memory claim
-from redirecting an accepted intent. Local retry delays are deterministic
-exponential seconds, capped at 300 seconds, with no attempt ceiling. Valid provider
+from redirecting an accepted intent. Local retry delays are exponential seconds,
+capped at 300 seconds, until the attempt or age limit under Terminal outcomes ends the delivery. Valid provider
 retry deadlines can extend that delay beyond 300 seconds and are persisted in `available_at`.
 No Redis notification or process-local task is required for recovery.
 After completion commits, `gateway_report_wake` signals the local relay and
@@ -184,7 +184,8 @@ Under a valid claim and stabilized identity reads, the relay commits `terminal_a
 and one bounded `terminal_reason`: `source_agent_unavailable`,
 `source_tenant_changed`, `destination_agent_unavailable`,
 `destination_tenant_changed`, `destination_relationship_changed` (agent sender or
-IM session ownership mismatch), or `destination_session_unavailable`. A separately
+IM session ownership mismatch, or a Personal QR route that was revoked, replaced or
+made unusable, see Personal QR expiry), or `destination_session_unavailable`. A separately
 typed, conclusive rejection of the immutable message payload records `payload_rejected`.
 A provider error that says the destination is gone (Slack `channel_not_found` and
 `is_archived`, Discord `Unknown Channel`, typed `ProviderPermanentError` in
@@ -192,7 +193,8 @@ A provider error that says the destination is gone (Slack `channel_not_found` an
 Any other failure retries until `GATEWAY_REPORT_MAX_ATTEMPTS` attempts or
 `GATEWAY_REPORT_MAX_AGE_HOURS` hours since `created_at`, then records
 `attempts_exhausted` or `age_exhausted`; the limits apply only to a failing attempt,
-never to one that delivers. `failure_detail` (at most 200 characters) holds the
+never to one that delivers (a Personal QR report also spends them while it waits for the bridge, see Personal QR
+expiry). A send the bridge may have dispatched ends as `dispatch_unconfirmed`. `failure_detail` (at most 200 characters) holds the
 provider and its error code (`slack: channel_not_found`) or, for an unclassified
 failure, only the exception type name. Every terminal row, failed ones included, is
 eligible for the retention purge; a pending row never is.
@@ -214,3 +216,48 @@ result retains at-least-once recovery. Operators can inspect `attempts`, `availa
 `lease_expires_at`, `im_plan`, `next_chunk`, `delivered_at`, `terminal_reason`,
 `failure_detail` and `terminal_at` to distinguish retries, progress, active leases, acknowledged deliveries
 and terminal outcomes. Do not expose these internal payloads as public diagnostics.
+
+### Personal QR expiry
+
+WhatsApp Personal and Zalo Personal replies go through the bridge's send journal (`whatsapp_personal_sends`,
+`zalo_personal_sends`, `zalo_personal_media_sends`), not a provider call, so a claim often learns only that the bridge
+has not dispatched the chunk yet. Each claim counts toward `GATEWAY_REPORT_MAX_ATTEMPTS` for the current chunk.
+While a send waits for the bridge or a Zalo route recovers, polls back off from 0.5–1 second to at most 30 seconds.
+This gives a retiring bridge time to finish a file transfer. Identity contention still retries in 1–2 seconds.
+Confirming a non-final personal chunk before either limit resets `attempts` for the next chunk. It never resets the
+report's age. A claim that reaches either limit can count an existing acceptance but cannot start another send.
+
+`gateway_report_relay_expiry.expire` settles the report in one transaction under its live claim: it retires the send of
+the current chunk in the journal and writes the report's terminal state together, so a lease lost on the way rolls both
+back. It needs no connected bridge. A claim that already holds a stored personal plan expires before the source,
+destination or configuration is resolved, under the route the chunk was queued on, so a destination, tenant or
+configuration that changed since cannot keep the queued send alive. Any other claim reaches it from the journal
+enqueue: its guard locks the live claim and refuses one that reached a limit before it inserts the command, so a stale
+worker cannot queue a send for a report that ended, even after the retention purge removed the finished row.
+
+What the bridge did with the send decides the reason, and the report keeps it after the purge:
+
+| Send of the current chunk | Report |
+|---|---|
+| none queued, `pending` or `cancelled` | `attempts_exhausted` or `age_exhausted`; a `pending` send is cancelled and stamped `finished_at`, so no reconnect can dispatch it |
+| `dispatch_started` or `uncertain` | `dispatch_unconfirmed` with the journal state as `failure_detail`; the send is never cancelled or sent again, because the provider may have accepted it |
+| `rejected` | `payload_rejected` |
+| `accepted` | counted: the last chunk delivers the report; an earlier chunk advances `next_chunk` and ends the report with the limit's reason in the same write, so no further claim is scheduled |
+
+A send the bridge closed as `uncertain` ends the report as `dispatch_unconfirmed` (`failure_detail`
+`personal_send_uncertain`) even inside the limits, never as `payload_rejected`, which stays for a send the provider or
+the bridge rejected. A report that ends for a reason of its own (the identity reasons above) cancels a send still
+`pending` in that same transaction and leaves a started or answered one as it is. `dispatch_unconfirmed` is terminal:
+nothing retries it. The journal row says what the bridge saw until its retention purge; the report keeps its reason
+after it.
+
+A personal route that the preflight or the journal refuses is a changed destination, not a rejected payload:
+`personal_route_revoked`, `personal_route_invalid`, `personal_cloud_route_forbidden`, `personal_provider_forbidden`,
+`personal_send_cancelled` (the bridge cancelled the queued send before dispatch), `zalo_route_revoked`,
+`zalo_route_invalid`, `zalo_peer_unbound`, and `personal_target_changed` for a command whose journal row belongs to
+another route. It is settled by the same `expire`, with `destination_relationship_changed` as the reason and the code as
+`failure_detail`, so the table above applies to the send it leaves behind: a still `pending` send is cancelled with the
+report, a started or uncertain one makes the report `dispatch_unconfirmed`, a confirmed chunk counts (the last one
+delivers the report, an earlier one ends it in the same write) and a rejected one stays `payload_rejected`. A journal row
+of another route is never cancelled. `payload_rejected` is kept for what the provider or the bridge rejected and for a
+refusal of the content itself (`zalo_text_limit`, `zalo_media_source_invalid`, an unsupported file kind).
