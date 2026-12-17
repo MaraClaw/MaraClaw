@@ -11,7 +11,10 @@ from tests.channel_submission_fixtures import ChannelDatabase
 from tests.personal_expiry_fixtures import (
     ATTEMPT_LIMIT,
     Lane,
+    Sent,
+    hold_settlement,
     lane,
+    wait_until_blocked,
 )
 from tests.personal_tick_fixtures import (
     TickStoppedError,
@@ -189,6 +192,153 @@ async def test_an_uncertain_send_ends_an_unexpired_report_as_unconfirmed_rather_
     assert settled.terminal_reason == "dispatch_unconfirmed"
     assert await lane.journal() == {command_id: "uncertain"}
     assert await lane.dispatch() is None
+
+
+async def test_expiry_racing_a_dispatch_that_commits_first_keeps_the_send_and_reports_it_unconfirmed(
+    lane: Lane,
+) -> None:
+    # Given a queued send, a claim at the attempt limit and a dispatch that is in flight but not yet committed
+    command_id = await lane.queue()
+    await lane.wear(attempts=ATTEMPT_LIMIT)
+    db = lane.f.db
+    dispatched, relayed = anyio.Event(), anyio.Event()
+
+    async def bridge() -> None:
+        async with transaction(db.second):
+            assert await lane.dispatch() is not None
+            dispatched.set()
+            await wait_until_blocked(db.first, db.second, relayed)
+
+    # When the relay expires the report while that dispatch holds the send's row
+    with anyio.fail_after(30):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(bridge)
+            await dispatched.wait()
+            assert await lane.relay() == 1
+            relayed.set()
+    # Then the dispatch wins: the send stays started and the report is unconfirmed, not cancelled
+    assert await lane.journal() == {command_id: "dispatch_started"}
+    assert (await lane.report()).terminal_reason == "dispatch_unconfirmed"
+
+
+async def test_expiry_racing_a_dispatch_that_waits_for_it_cancels_the_send_for_good(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a queued send, a claim at the attempt limit and an expiry held just before it commits
+    command_id = await lane.queue()
+    await lane.wear(attempts=ATTEMPT_LIMIT)
+    settling = hold_settlement(lane, monkeypatch)
+    dispatched: list[Sent | None] = []
+
+    async def bridge() -> None:
+        await settling.wait()
+        async with transaction(lane.f.db.second):
+            dispatched.append(await lane.dispatch())
+
+    # When the bridge tries to dispatch the send while the expiry holds its cancelled row
+    with anyio.fail_after(30):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(bridge)
+            assert await lane.relay() == 1
+            settling.set()
+    # Then the dispatch finds nothing: the cancellation and the report settlement committed together
+    assert dispatched == [None]
+    assert await lane.journal() == {command_id: "cancelled"}
+    assert (await lane.report()).terminal_reason == "attempts_exhausted"
+
+
+async def test_an_acknowledgement_in_flight_when_the_report_expires_still_counts(lane: Lane) -> None:
+    # Given a dispatched send, a claim at the attempt limit and an acceptance written but not yet committed
+    command_id = await lane.queue()
+    sent = await lane.dispatch()
+    assert sent is not None
+    await lane.wear(attempts=ATTEMPT_LIMIT)
+    db = lane.f.db
+    answered, relayed = anyio.Event(), anyio.Event()
+
+    async def bridge() -> None:
+        async with transaction(db.second):
+            await lane.answer(sent, "accepted")
+            answered.set()
+            await wait_until_blocked(db.first, db.second, relayed)
+
+    # When the relay expires the report while that acceptance holds the send's row
+    with anyio.fail_after(30):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(bridge)
+            await answered.wait()
+            assert await lane.relay() == 1
+            relayed.set()
+    # Then the acceptance counts: the report is delivered, not expired
+    delivered = await lane.report()
+    assert (delivered.delivered_at is not None, delivered.terminal_at) == (True, None)
+    assert await lane.journal() == {command_id: "accepted"}
+
+
+async def test_a_result_arriving_while_expiry_settles_is_recorded_not_discarded(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a dispatched send, a claim at the attempt limit and an expiry held just before it commits
+    command_id = await lane.queue()
+    sent = await lane.dispatch()
+    assert sent is not None
+    await lane.wear(attempts=ATTEMPT_LIMIT)
+    settling = hold_settlement(lane, monkeypatch)
+
+    async def bridge() -> None:
+        await settling.wait()
+        async with transaction(lane.f.db.second):
+            await lane.answer(sent, "accepted")
+
+    # When the bridge's result arrives while the expiry holds the send's row
+    with anyio.fail_after(30):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(bridge)
+            assert await lane.relay() == 1
+            settling.set()
+    # Then the report keeps its unconfirmed outcome and the journal still learns what the provider did
+    assert (await lane.report()).terminal_reason == "dispatch_unconfirmed"
+    assert await lane.journal() == {command_id: "accepted"}
+
+
+async def test_expiry_that_loses_its_lease_leaves_the_queued_send_for_the_next_claim(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a queued send and an expiry whose lease has run out by the time the report would settle
+    command_id = await lane.queue()
+    await lane.wear(attempts=ATTEMPT_LIMIT)
+    settle = gateway_report_delivery_dao.finish_terminal
+
+    async def late(delivery_id, claim_token, reason, *, now, detail=None):
+        return await settle(delivery_id, claim_token, reason, now=now + timedelta(seconds=120), detail=detail)
+
+    monkeypatch.setattr(gateway_report_delivery_dao, "finish_terminal", late)
+    # When the relay expires the claim
+    assert await lane.relay() == 1
+    # Then neither the cancellation nor the settlement is kept
+    assert await lane.journal() == {command_id: "pending"}
+    assert (await lane.report()).terminal_at is None
+    # And the next claim of the expired lease settles both together
+    monkeypatch.setattr(gateway_report_delivery_dao, "finish_terminal", settle)
+    lane.clock.now += timedelta(seconds=120)
+    assert await lane.relay() == 1
+    assert (await lane.report()).terminal_reason == "attempts_exhausted"
+    assert await lane.journal() == {command_id: "cancelled"}
+
+
+async def test_retiring_a_send_under_another_route_identity_cancels_nothing(lane: Lane) -> None:
+    from app.services.channels.outbound_transport import retire_chunk
+
+    # Given a queued send and the stored plan's chunk addressed through the same route in another generation
+    command_id = await lane.queue()
+    plan = (await lane.report()).im_plan
+    assert plan is not None
+    foreign = plan.target.model_copy(update={"destination": lane.foreign_destination()})
+    # When the expiry retires it under that identity
+    with pytest.raises(PersonalSendTerminalError, match="personal_target_changed"):
+        await retire_chunk(foreign, plan.chunks[0])
+    # Then the send stays queued
+    assert await lane.journal() == {command_id: "pending"}
 
 
 async def test_pair_to_reply_relink_and_disconnect_commits_across_real_child(
