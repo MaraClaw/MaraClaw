@@ -27,9 +27,11 @@ from tests.llm_retry_fakes import (
     trip,
 )
 from tests.llm_stream_cutoff_fixtures import (
+    ARGUMENT_CUTS,
     FINISHED_CUTS,
     OTHER_INDEX_FINISH_PARAMS,
     REPORTED_FAILURE_PARAMS,
+    STREAM_ONLY_READ_PARAMS,
     UNFINISHED_CUTS,
     VARIANT_PARAMS,
     CallbackLog,
@@ -40,6 +42,7 @@ from tests.llm_stream_cutoff_fixtures import (
     gemini,
     stream_logged,
     wire_fires,
+    wire_lines,
 )
 
 from app.services.llm import retry_policy
@@ -771,3 +774,72 @@ async def test_a_failure_the_provider_reports_is_raised_once_and_never_taken_for
     assert sleeps == []
     if failure.classified is not None:
         assert classify_error(raised.value) is failure.classified
+
+
+@pytest.mark.parametrize(("turn", "count"), ARGUMENT_CUTS)
+async def test_cancelling_a_stream_gone_quiet_after_its_last_argument_fragment_closes_it_and_stops(
+    monkeypatch: pytest.MonkeyPatch, turn: Turn, count: int, sleeps: list[float]
+) -> None:
+    # Given a provider that sent the whole tool call and then went quiet without ending the stream.
+    idle = IdleResponse(wire_lines(turn.events[:count]))
+    http = ScriptedHttpClient(idle, turn.cut(count))
+    log = CallbackLog()
+    reading = asyncio.create_task(stream_logged(monkeypatch, turn.case, http, log))
+    await asyncio.wait_for(idle.parked.wait(), timeout=1)
+    # When the caller cancels the read.
+    _ = reading.cancel()
+    # Then the cancellation propagates, the response is closed, and nothing was asked for again.
+    with pytest.raises(asyncio.CancelledError):
+        _ = await reading
+    assert idle.closed
+    assert log.events == turn.fired(count)
+    assert len(http.requests) == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize(("turn", "count"), ARGUMENT_CUTS)
+async def test_a_stream_cut_after_a_delivered_delta_counts_as_a_provider_failure(
+    monkeypatch: pytest.MonkeyPatch, turn: Turn, count: int, sleeps: list[float]
+) -> None:
+    # Given a circuit that opens on the first failure and a stream cut once the tool call's arguments are in.
+    _tracker, _clock = install_provider_health(monkeypatch, threshold=1)
+    model = health_model()
+    http = ScriptedHttpClient(*[turn.cut(count) for _ in range(3)])
+    log = CallbackLog()
+    # When it is streamed under the model's circuit.
+    with pytest.raises(LLMError):
+        _ = await guarded(model, partial(stream_logged, monkeypatch, turn.case, http, log))
+    # Then the early end was reported as the provider's failure.
+    assert is_unavailable(model)
+
+
+@pytest.mark.parametrize(("turn", "count"), ARGUMENT_CUTS)
+async def test_a_cut_stream_nobody_listened_to_is_asked_for_again_from_a_clean_slate(
+    monkeypatch: pytest.MonkeyPatch, turn: Turn, count: int, sleeps: list[float]
+) -> None:
+    # Given a first connection that closes after the tool call's arguments, a healthy second one, and no callbacks.
+    http = ScriptedHttpClient(turn.cut(count), turn.cut(len(turn.events)))
+    # When it is streamed.
+    response = await call_provider(monkeypatch, turn.case, "stream", http)
+    # Then the second answer replaced the first: one text, one tool call, one wait.
+    assert response.content == turn.content
+    assert response.tool_calls == turn.tool_calls
+    assert len(http.requests) == 2
+    assert sleeps == [0.75]
+
+
+@pytest.mark.parametrize(("turn", "mode"), STREAM_ONLY_READ_PARAMS)
+async def test_a_stream_only_read_that_keeps_getting_cut_spends_its_budget_and_returns_no_tool_call(
+    monkeypatch: pytest.MonkeyPatch, turn: Turn, mode: Mode, sleeps: list[float]
+) -> None:
+    # Given a stream-only backend whose connection keeps closing right after the tool call's arguments.
+    responses = [turn.cut(turn.arguments_end) for _ in range(3)]
+    http = ScriptedHttpClient(*responses)
+    # When it is read by complete or stream, neither with a callback to fire.
+    with pytest.raises(LLMError) as raised:
+        _ = await call_provider(monkeypatch, turn.case, mode, http)
+    # Then all three attempts were made and closed, and the last error is the early end.
+    assert isinstance(raised.value, retry_policy.StreamIncompleteError)
+    assert len(http.requests) == 3
+    assert sleeps == [0.75, 1.5]
+    assert all(response.closed for response in responses)

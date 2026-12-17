@@ -5,6 +5,8 @@ from collections.abc import AsyncIterator
 from typing import override
 
 import pytest
+from tests.llm_retry_fakes import PacedResponse, ScriptedHttpClient, install_retry_policy
+from tests.llm_stream_cutoff_fixtures import ARGUMENT_CUTS, CallbackLog, Turn, stream_logged, wire_lines
 
 from app.services.llm import retry_policy
 from app.services.llm.base import LLMError
@@ -139,3 +141,24 @@ def test_a_stream_that_ends_early_is_a_provider_failure_failover_reads_like_a_dr
     assert not isinstance(error, StreamDeadlineError)
     assert classify_error(error) is FailoverErrorType.RETRYABLE
     assert is_retryable_error(f"[LLM Error] {error}")
+
+
+@pytest.mark.parametrize(("turn", "count"), ARGUMENT_CUTS)
+async def test_a_cut_stream_that_outlives_its_deadline_is_a_deadline_and_never_an_early_end(
+    monkeypatch: pytest.MonkeyPatch, turn: Turn, count: int
+) -> None:
+    # Given a provider whose lines trickle in until the deadline has passed, and whose connection then closes early.
+    sleeps = install_retry_policy(monkeypatch)
+    clock = freeze_loop_clock(monkeypatch)
+    lines = wire_lines(turn.events[:count])
+    slow = PacedResponse(clock, (STREAM_DEADLINE_SECONDS + 1) / len(lines), lines)
+    http = ScriptedHttpClient(slow)
+    log = CallbackLog()
+    # When it is streamed with every callback supplied.
+    with pytest.raises(StreamDeadlineError):
+        _ = await stream_logged(monkeypatch, turn.case, http, log)
+    # Then the deadline ended the read before its end was looked at: every line was read once, one request, no wait.
+    assert log.events == turn.fired(count)
+    assert len(http.requests) == 1
+    assert sleeps == []
+    assert slow.closed
