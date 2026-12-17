@@ -153,6 +153,10 @@ async def test_merge_failure_rolls_back_associations_audit_and_deferred_acl(merg
             monkeypatch.setattr(org_department_dao, "delete_department", fail_cleanup)
         case "acl":
             monkeypatch.setattr(org_departments, "bump_agent_acl_version", fail_acl)
+        case "outer":
+            pass
+        case _:
+            raise AssertionError(stage)
 
     async def abort_outer_transaction():
         async with transaction():
@@ -210,6 +214,8 @@ async def test_merge_http_rejects_stale_persisted_administrator(merge_store, cha
             await store.db.execute(
                 "UPDATE identities SET must_change_password = true WHERE id = %(id)s", {"id": store.identity}
             )
+        case _:
+            raise AssertionError(change)
     before = await merge_state(store)
     response = await merge_request(
         store,
