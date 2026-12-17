@@ -7,6 +7,8 @@ from anyio.to_thread import run_sync
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, SecretStr
 
+from app.core.domain.agents import PermissionAccessLevel
+from app.core.domain.users import UserRole
 from app.core.logging import logger
 from app.core.permissions import check_agent_access
 from app.core.security import get_current_user
@@ -26,7 +28,7 @@ from app.services.gogcli_persistence import (
 from app.services.gogcli_runtime import NOT_AUTHENTICATED_DETAIL, write_gogcli_keyring_secret
 
 router = APIRouter(prefix="/agents/{agent_id}/gogcli", tags=["gogcli"])
-GOGCLI_ADMIN_ROLES: Final = frozenset({"platform_admin", "org_admin"})
+GOGCLI_ADMIN_ROLES: Final = frozenset({UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN})
 
 
 class GogcliKeyringSecretRequest(BaseModel):
@@ -67,7 +69,7 @@ class GogcliAuthStatusResponse(BaseModel):
 async def _get_gogcli_manage_agent(current_user: UserRecord, agent_id: uuid.UUID) -> AgentRecord:
     """Return a gogcli-enabled agent after enforcing manage/admin access."""
     agent, access_level = await check_agent_access(current_user, agent_id)
-    if access_level == "manage" or current_user.role in GOGCLI_ADMIN_ROLES:
+    if access_level == PermissionAccessLevel.MANAGE or current_user.role in GOGCLI_ADMIN_ROLES:
         if agent.gogcli_enabled:
             return agent
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="gogcli is not enabled for this agent")
