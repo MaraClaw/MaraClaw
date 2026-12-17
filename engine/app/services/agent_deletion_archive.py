@@ -6,6 +6,10 @@ Contract: docs/guest-containers.md (Durable Deletion Cleanup).
 import errno
 import os
 import shutil
+import stat
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager
+from io import BufferedWriter
 from pathlib import Path
 from uuid import UUID
 
@@ -15,6 +19,7 @@ from app.services.host_disk_headroom import require_headroom, tree_bytes
 
 _MARKER = ".deletion-cleanup"
 _HISTORY = "task_history.json"
+_MARKER_LIMIT = 64
 
 
 def deletion_archive_path(agent_id: UUID) -> Path:
@@ -109,6 +114,118 @@ def _write_durably(path: Path, contents: str) -> None:
         _ = stream.write(contents)
         stream.flush()
         os.fsync(stream.fileno())
+
+
+def _present(path: Path) -> bool:
+    return path.is_symlink() or path.exists()
+
+
+def _staging_path(job: AgentDeletionCleanupRecord) -> Path:
+    return job.archive_path.with_name(f".{job.archive_path.name}.pending")
+
+
+def _claim_path(job: AgentDeletionCleanupRecord) -> Path:
+    return job.archive_path.with_name(f".{job.archive_path.name}.claim")
+
+
+def _require_claimed(job: AgentDeletionCleanupRecord, staging: Path) -> None:
+    """Refuse staging that is not a plain directory this cleanup claimed before it staged anything."""
+    if staging.is_symlink() or not staging.is_dir():
+        raise OSError("Deleted-agent staging path is not a directory")
+    if _read_marker(_claim_path(job)) != str(job.agent_id).encode():
+        raise OSError("Deleted-agent staging path was not claimed by this cleanup")
+
+
+def _claim(job: AgentDeletionCleanupRecord) -> None:
+    """Make it durable that this cleanup owns the staging path, before anything is staged there.
+
+    Nothing is staged yet, so a claim that is empty or the start of this agent's id is a write that was cut short and
+    is written again; another agent's claim, or anything but a plain file, is refused.
+    """
+    path, identity = _claim_path(job), str(job.agent_id).encode()
+    held = _read_marker(path)
+    if held is None and _present(path):
+        raise OSError("Deleted-agent claim path is not a plain file")
+    if held is not None and not identity.startswith(held):
+        raise OSError("Deleted-agent claim conflict")
+    _write_small(path, identity)
+    _fsync_directory(path.parent)
+
+
+def _release_claim(job: AgentDeletionCleanupRecord) -> None:
+    """Remove this cleanup's claim once it has nothing left to protect; another claim, or a link, is left alone."""
+    path = _claim_path(job)
+    if _read_marker(path) == str(job.agent_id).encode():
+        path.unlink()
+        _fsync_directory(path.parent)
+
+
+def _write_small(path: Path, data: bytes) -> None:
+    with _durable_file(path) as stream:
+        _ = stream.write(data)
+
+
+@contextmanager
+def _durable_file(path: Path) -> Generator[BufferedWriter]:
+    """A new regular file at `path`, fsynced when the block ends; a partial file stays if the block fails."""
+    _clear(path)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666)
+    with os.fdopen(descriptor, "wb") as stream:
+        yield stream
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _clear(path: Path) -> None:
+    """Remove what is at `path`, a link itself and never what it points at, so the name is free for the archive's file."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(mode):
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def _open_plain(path: Path) -> int | None:
+    """A read-only descriptor of the regular file at `path`; `None` for nothing, a link, a pipe or any other kind."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError, NotADirectoryError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None
+        raise
+    if stat.S_ISREG(os.fstat(descriptor).st_mode):
+        return descriptor
+    os.close(descriptor)
+    return None
+
+
+def _read_marker(path: Path) -> bytes | None:
+    descriptor = _open_plain(path)
+    if descriptor is None:
+        return None
+    try:
+        return os.read(descriptor, _MARKER_LIMIT)
+    finally:
+        os.close(descriptor)
+
+
+def _matches(path: Path, chunks: Iterable[bytes], size: int) -> bool:
+    """Whether the regular file at `path` is exactly `chunks`, read as they come and never whole."""
+    descriptor = _open_plain(path)
+    if descriptor is None:
+        return False
+    with os.fdopen(descriptor, "rb") as stream:
+        if os.fstat(stream.fileno()).st_size != size:
+            return False
+        for chunk in chunks:
+            if stream.read(len(chunk)) != chunk:
+                return False
+        return stream.read(1) == b""
 
 
 def _fsync_directory(path: Path) -> None:
