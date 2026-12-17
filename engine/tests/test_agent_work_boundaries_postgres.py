@@ -60,6 +60,8 @@ async def test_new_denial_has_no_receipt_quota_session_transcript_or_queue(chann
                 await fixture.db.second.execute("UPDATE tenants SET is_active=FALSE")
             case "expired":
                 await fixture.db.second.execute("UPDATE agents SET expires_at=now(),is_expired=FALSE")
+            case _:
+                raise AssertionError(state)
     with pytest.raises(AgentExpired if state == "expired" else HTTPException):
         async with transaction(fixture.db.first):
             await accept_channel_event(fixture.event)
@@ -135,6 +137,8 @@ async def test_accepted_queue_cannot_bypass_later_owner_disable(
                     prepared = routing.PreparedOpenClawMessage(stale_agent, "prepared", "primary", None, "test")
                     with pytest.raises(HTTPException):
                         await routing.enqueue_prepared_openclaw_message(prepared)
+            case _:
+                raise AssertionError(boundary)
     finally:
         await close_pool()
     async with transaction(fixture.db.first):
