@@ -23,8 +23,13 @@ export function sendFrame(socket: ChatSocket, event: Record<string, unknown>) {
   socket.route.send(JSON.stringify(event))
 }
 
-export function sendChunk(socket: ChatSocket, turn: string, seq: number, content: string) {
-  sendFrame(socket, { type: 'chunk', turn_id: turn, seq, content })
+// `base` names the preview an append extends, as the engine's frames do; leaving it out sends a frame from an engine that predates it.
+export function sendChunk(socket: ChatSocket, turn: string, seq: number, content: string, base?: number) {
+  sendFrame(socket, { type: 'chunk', turn_id: turn, seq, content, ...(base === undefined ? {} : { base_seq: base }) })
+}
+
+export function sendReplacement(socket: ChatSocket, turn: string, seq: number, content: string) {
+  sendFrame(socket, { type: 'chunk', turn_id: turn, seq, replace: true, content })
 }
 
 let barriers = 0
