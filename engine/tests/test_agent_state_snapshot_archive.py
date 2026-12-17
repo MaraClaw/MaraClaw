@@ -1,13 +1,22 @@
 """The checks a fresh backup must pass before it is published as the agent's snapshot."""
 
-from collections.abc import Callable, Mapping, Sequence
+import errno
+import gzip
+import io
+import sqlite3
+import tarfile
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
+from typing import IO
 
 import pytest
 
-from app.services import agent_state_snapshot as snapshots
+from app.services import agent_state_snapshot as snapshots, agent_state_snapshot_archive as archives
 from app.services.agent_state_snapshot import AGENT_DB, ARCHIVE_NAME
 from app.services.agent_state_snapshot_archive import SnapshotRejectedError, check_backup_report, inspect_archive
+from app.services.host_disk_headroom import Reservation
+from host_disk_fakes import FLOOR, FakeDisk, fake_disk, room_left
 from state_snapshot_fakes import (
     STATE_ASSET,
     agent_database,
@@ -19,6 +28,18 @@ from state_snapshot_fakes import (
 )
 
 LIMIT = 1024**3
+MIB = 1024 * 1024
+
+
+@pytest.fixture(autouse=True)
+def disk(monkeypatch: pytest.MonkeyPatch) -> FakeDisk:
+    """A host volume with room for everything these tests extract, and a reservation ledger of its own."""
+    return fake_disk(monkeypatch, free=FLOOR + 64 * MIB)
+
+
+def inflated_database(path: Path, mebibytes: int) -> Path:
+    """A valid database of about `mebibytes` whose repeated rows gzip to almost nothing."""
+    return sqlite_file(path, *["claim" * 200] * (mebibytes * 1024))
 
 
 def _inspect(tmp_path: Path, archive: Path, max_bytes: int = LIMIT) -> None:
@@ -155,3 +176,205 @@ def test_an_unreadable_archive_is_rejected(tmp_path: Path, damage: str) -> None:
     _ = archive.write_bytes(b"plain bytes" if damage == "not gzip" else data[: len(data) // 2])
     with pytest.raises(SnapshotRejectedError):
         _inspect(tmp_path, archive)
+
+
+def test_a_database_is_extracted_only_where_the_room_for_its_bytes_is_there_however_small_the_archive(
+    tmp_path: Path, disk: FakeDisk
+) -> None:
+    # Given an archive that gzips to almost nothing beside the 8 MiB database it expands into.
+    state = openclaw_state(tmp_path / "state")
+    database = inflated_database(state / "knowledge" / "big.sqlite", 8)
+    archive = write_archive(tmp_path / "out" / ARCHIVE_NAME, state)
+    assert archive.stat().st_size < database.stat().st_size // 20
+    # And a host with room for the floor and 4 MiB.
+    disk.free = FLOOR + 4 * MIB
+    # When the archive is inspected.
+    with pytest.raises(OSError, match="headroom") as short:
+        _inspect(tmp_path, archive)
+    # Then the host is short of room, which is no verdict on the archive, and the database was never written.
+    assert short.value.errno == errno.ENOSPC
+    written = [file.stat().st_size for file in (tmp_path / "inspect").iterdir()]
+    assert all(size < database.stat().st_size for size in written)
+    # And with the room, the same archive passes.
+    disk.free = FLOOR + 16 * MIB
+    _inspect(tmp_path / "again", archive)
+
+
+def test_the_room_for_a_database_is_held_while_it_is_written_and_given_back_after(
+    tmp_path: Path, disk: FakeDisk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an archive holding a 3 MiB database, and a look at the room each extraction leaves.
+    state = openclaw_state(tmp_path / "state")
+    database = inflated_database(state / "knowledge" / "big.sqlite", 3)
+    archive = write_archive(tmp_path / "out" / ARCHIVE_NAME, state)
+    seen: dict[str, int] = {}
+    extractfile = tarfile.TarFile.extractfile
+
+    def reading(self: tarfile.TarFile, member: str | tarfile.TarInfo) -> IO[bytes] | None:
+        seen[Path(member if isinstance(member, str) else member.name).name] = room_left(tmp_path, disk.free)
+        return extractfile(self, member)
+
+    monkeypatch.setattr(tarfile.TarFile, "extractfile", reading)
+    # When it is inspected.
+    _inspect(tmp_path, archive)
+    # Then each database was extracted with room held for exactly its own bytes, and none is held afterwards.
+    assert seen["big.sqlite"] == 64 * MIB - database.stat().st_size
+    assert seen["registry.sqlite"] == 64 * MIB - (state / "knowledge" / "registry.sqlite").stat().st_size
+    assert room_left(tmp_path, disk.free) == 64 * MIB
+
+
+def test_a_failed_extraction_removes_its_partial_file_before_it_gives_its_room_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an extraction that runs out of disk half way through a database, and a note of when each claim ends.
+    archive = write_archive(tmp_path / "out" / ARCHIVE_NAME, openclaw_state(tmp_path / "state"))
+    scratch = tmp_path / "inspect"
+    partial: list[Path] = []
+    events: list[str] = []
+
+    class FillsUp:
+        """A member's bytes: half a database, then the disk's refusal."""
+
+        def __init__(self) -> None:
+            self.sent: bool = False
+
+        def read(self, _size: int = -1) -> bytes:
+            if not self.sent:
+                self.sent = True
+                return b"half a database"
+            partial.extend(scratch.iterdir())
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def close(self) -> None:
+            return None
+
+    reserve = archives.reserve_headroom
+
+    @contextmanager
+    def watched(path: Path, expected_bytes: int = 0) -> Generator[Reservation]:
+        with reserve(path, expected_bytes) as reservation:
+            try:
+                yield reservation
+            finally:
+                events.append(f"released with the partial file {'there' if partial[0].exists() else 'gone'}")
+
+    monkeypatch.setattr(tarfile.TarFile, "extractfile", lambda _self, _member: FillsUp())
+    monkeypatch.setattr(archives, "reserve_headroom", watched)
+    # When the archive is inspected.
+    with pytest.raises(OSError, match="No space") as short:
+        _inspect(tmp_path, archive)
+    # Then the disk's refusal is passed on as it is, the partial file was removed first and the room is free again.
+    assert short.value.errno == errno.ENOSPC
+    assert events == ["released with the partial file gone"]
+    assert not partial[0].exists()
+
+
+def test_databases_past_the_extraction_limit_are_rejected_before_any_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given databases that add up to more than the extraction limit allows.
+    state = openclaw_state(tmp_path / "state")
+    archive = write_archive(tmp_path / "out" / ARCHIVE_NAME, state)
+    monkeypatch.setattr(archives, "SQLITE_MAX_BYTES", (state / AGENT_DB).stat().st_size)
+    # Then the archive is rejected at the database that crosses it, not for want of room.
+    with pytest.raises(SnapshotRejectedError, match="extraction limit"):
+        _inspect(tmp_path, archive)
+
+
+class _FullDisk:
+    """A connection whose every statement fails as SQLite does when the disk under it is full."""
+
+    def execute(self, *_args: object) -> object:
+        failure = sqlite3.OperationalError("database or disk is full")
+        failure.sqlite_errorcode = sqlite3.SQLITE_FULL
+        failure.sqlite_errorname = "SQLITE_FULL"
+        raise failure
+
+    def close(self) -> None:
+        return None
+
+
+def test_a_check_that_runs_out_of_disk_is_a_short_host_not_a_damaged_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = write_archive(tmp_path / "out" / ARCHIVE_NAME, openclaw_state(tmp_path / "state"))
+    monkeypatch.setattr(archives, "_connect", lambda _database, _deadline: _FullDisk())
+    with pytest.raises(OSError, match="disk is full") as short:
+        _inspect(tmp_path, archive)
+    assert short.value.errno == errno.ENOSPC
+
+
+class _Broken:
+    """A connection whose statements fail with a SQLite error that carries no error code, as one built by hand does."""
+
+    def execute(self, *_args: object) -> object:
+        raise sqlite3.OperationalError("the database is on fire")
+
+    def close(self) -> None:
+        return None
+
+
+def test_a_check_that_fails_without_an_error_code_rejects_the_archive_instead_of_crashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = write_archive(tmp_path / "out" / ARCHIVE_NAME, openclaw_state(tmp_path / "state"))
+    monkeypatch.setattr(archives, "_connect", lambda _database, _deadline: _Broken())
+    with pytest.raises(SnapshotRejectedError, match="could not be checked"):
+        _inspect(tmp_path, archive)
+
+
+def _unfinished_member(path: Path, name: str, size: int = 4096) -> Path:
+    """A gzip tar whose one member declares `size` bytes of data under `name` and ends after half of them."""
+    plain = io.BytesIO()
+    with tarfile.open(fileobj=plain, mode="w") as tar:
+        info = tarfile.TarInfo(name)
+        info.size = size
+        tar.addfile(info, io.BytesIO(bytes(size)))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _ = path.write_bytes(gzip.compress(plain.getvalue()[: tarfile.BLOCKSIZE + size // 2]))
+    return path
+
+
+@pytest.mark.parametrize("named", ["../victim.sqlite", "absolute path"])
+def test_a_member_named_outside_the_scratch_directory_is_never_touched_by_a_failed_extraction(
+    tmp_path: Path, named: str
+) -> None:
+    # Given a file beside the scratch directory, and an archive whose database member is named after it and cut short.
+    victim = write_file(tmp_path / "victim.sqlite", b"precious")
+    archive = _unfinished_member(
+        tmp_path / "out" / ARCHIVE_NAME, "../victim.sqlite" if named.startswith("..") else str(victim)
+    )
+    # When the archive is inspected.
+    with pytest.raises(SnapshotRejectedError):
+        _inspect(tmp_path, archive)
+    # Then the archive is rejected, the file survives as it was, and the scratch directory holds nothing of the member.
+    assert victim.read_bytes() == b"precious"
+    assert list((tmp_path / "inspect").rglob("*")) == []
+
+
+def test_the_expansion_of_an_archive_is_the_size_of_its_files_not_of_its_gzip(tmp_path: Path) -> None:
+    # Given an archive of 8 MiB of database that gzips to almost nothing, and one that does not shrink.
+    state = openclaw_state(tmp_path / "state")
+    _ = inflated_database(state / "knowledge" / "big.sqlite", 8)
+    archive = write_archive(tmp_path / "out" / ARCHIVE_NAME, state)
+    with tarfile.open(archive) as tar:
+        files = sum(member.size for member in tar if member.isfile())
+    # Then its expansion is what extracting every file writes.
+    assert archives.expanded_bytes(archive) == files
+    assert files > 8 * MIB > 20 * archive.stat().st_size
+
+
+@pytest.mark.parametrize("damage", ["not gzip", "truncated"])
+def test_an_unreadable_archive_has_no_expansion_to_hold_room_for(tmp_path: Path, damage: str) -> None:
+    archive = write_archive(tmp_path / "out" / ARCHIVE_NAME, openclaw_state(tmp_path / "state"))
+    data = archive.read_bytes()
+    _ = archive.write_bytes(b"plain bytes" if damage == "not gzip" else data[: len(data) // 2])
+    with pytest.raises(SnapshotRejectedError):
+        _ = archives.expanded_bytes(archive)
+
+
+def test_an_archive_that_takes_too_long_to_read_is_a_slow_disk_not_a_damaged_archive(tmp_path: Path) -> None:
+    archive = write_archive(tmp_path / "out" / ARCHIVE_NAME, openclaw_state(tmp_path / "state"))
+    with pytest.raises(TimeoutError) as slow:
+        _ = archives.expanded_bytes(archive, deadline_seconds=-1)
+    assert slow.value.errno == errno.ETIMEDOUT

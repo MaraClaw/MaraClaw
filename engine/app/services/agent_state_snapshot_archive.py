@@ -3,22 +3,31 @@
 The backup must report one verified state asset without the workspace; the archive must stay under the size limit,
 hold no unfinished SQLite journal, carry databases that pass `integrity_check`, and show no turn OpenClaw would
 resume after a restart.
+
+A check never reads a short host as a damaged archive. Copying a database out of the archive holds room for its declared
+bytes (`host_disk_headroom.reserve_headroom`), whatever the archive's compressed size, and a disk that fills under SQLite
+is `ENOSPC`, not a rejection: the snapshot is kept and the pass is retried. A database lands in a file the check names
+itself, never in one the archive names, so no member name decides which path is written or removed.
 """
 
+import errno
 import gzip
+import os
 import sqlite3
 import tarfile
 import time
 import zlib
-from contextlib import closing
+from contextlib import closing, suppress
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Final
+from typing import IO, Final, NoReturn
 
 from pydantic import TypeAdapter
 
 from app.core.json_types import is_any_list, is_str_dict, json_loads_value
 from app.services import agent_state_snapshot as snapshots
 from app.services.agent_state_snapshot import AGENT_DB, GUEST_STATE_DIR
+from app.services.host_disk_headroom import reserve_headroom
 from app.services.workspace_mirror_scope import MAX_DEPTH
 
 ASSET_PAYLOAD: Final = "payload/posix" + GUEST_STATE_DIR
@@ -26,7 +35,10 @@ _PAYLOAD_PARTS = PurePosixPath(ASSET_PAYLOAD).parts
 # Databases are extracted to be checked; this bounds the disk the extraction takes.
 SQLITE_MAX_BYTES: Final = 8 * 1024**3
 CHECK_SECONDS: Final = 120.0
+_COPY_CHUNK: Final = 1024 * 1024
 _PROGRESS_STEPS = 1000
+_UNREADABLE = (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile)
+_SQLITE_PRIMARY_CODE = 0xFF
 # OpenClaw resumes a session after a restart when its entry sets any of these keys (JavaScript truthiness, which
 # Python's matches for the values json_extract returns).
 _RESUMABLE_SQL = (
@@ -39,6 +51,14 @@ _rows = TypeAdapter(list[tuple[object, ...]])
 
 class SnapshotRejectedError(Exception):
     """The backup or its archive is not a publishable snapshot; the previous snapshot stays current."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Database:
+    """A database copied out of the archive: the file it was copied to and the name the archive gave it."""
+
+    path: Path
+    label: str
 
 
 def check_backup_report(stdout: str) -> None:
@@ -72,14 +92,16 @@ def check_backup_report(stdout: str) -> None:
 def inspect_archive(archive: Path, scratch: Path, max_bytes: int) -> None:
     """Raise `SnapshotRejectedError` unless the archive is a bounded, quiescent snapshot whose databases are intact.
 
-    Blocking. Every `*.sqlite` member is extracted below the empty private directory `scratch` to be checked.
+    Blocking. Every `*.sqlite` member is copied into the empty private directory `scratch` to be checked, each to a file
+    of the check's own name and with room held for its bytes while it is written; `OSError` (`ENOSPC`) when the host
+    cannot hold it, which is no verdict on the archive.
     """
     size = archive.stat().st_size
     if size > max_bytes:
         raise SnapshotRejectedError(f"The archive is {size} bytes, over the {max_bytes} byte limit")
     deadline = time.monotonic() + CHECK_SECONDS
-    databases: list[Path] = []
-    agent_db: Path | None = None
+    databases: list[_Database] = []
+    agent_db: _Database | None = None
     extracted = 0
     entries: set[str] = set()
     try:
@@ -98,16 +120,75 @@ def inspect_archive(archive: Path, scratch: Path, max_bytes: int) -> None:
                 extracted += member.size
                 if extracted > SQLITE_MAX_BYTES:
                     raise SnapshotRejectedError("The archive's databases exceed the extraction limit")
-                tar.extract(member, scratch, filter="data")
-                databases.append(scratch / name)
+                if ".." in PurePosixPath(name).parts:
+                    raise SnapshotRejectedError(f"The archive names a database outside its own tree: {name}")
+                database = _Database(scratch / f"{len(databases)}.sqlite", PurePosixPath(name).name)
+                _copy_database(tar, member, database.path)
+                databases.append(database)
                 if name.endswith(f"/{ASSET_PAYLOAD}/{AGENT_DB}"):
-                    agent_db = scratch / name
-    except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as exc:
+                    agent_db = database
+    except _UNREADABLE as exc:
         raise SnapshotRejectedError(f"The archive is unreadable: {type(exc).__name__}") from exc
     for database in databases:
-        _check_integrity(database, deadline)
+        _check_integrity(database.path, deadline, database.label)
     if agent_db is not None:
-        _check_quiescent(agent_db, deadline)
+        _check_quiescent(agent_db.path, deadline, agent_db.label)
+
+
+def expanded_bytes(archive: Path, deadline_seconds: float = CHECK_SECONDS) -> int:
+    """The bytes extracting every regular file of the archive writes, summed from its tar headers.
+
+    Blocking, and it reads the whole stream: the cost is the archive's expansion, whatever its size on disk, which is what
+    a restore must hold room for. `SnapshotRejectedError` when it is not a readable gzip tar; `TimeoutError` (an
+    `OSError`, `ETIMEDOUT`) past `deadline_seconds`, because a slow disk says nothing about the archive.
+    """
+    deadline = time.monotonic() + deadline_seconds
+    total = 0
+    try:
+        with tarfile.open(archive, "r:gz") as tar:
+            for member in tar:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        errno.ETIMEDOUT, f"Reading {archive.name} passed its {deadline_seconds:g} second deadline"
+                    )
+                if member.isfile():
+                    total += member.size
+    except _UNREADABLE as exc:
+        raise SnapshotRejectedError(f"The archive is unreadable: {type(exc).__name__}") from exc
+    return total
+
+
+def _copy_database(tar: tarfile.TarFile, member: tarfile.TarInfo, destination: Path) -> None:
+    """Copy one database's bytes to the new file `destination` while room for its declared bytes is held.
+
+    The file is created exclusively and never through a link, and holds at most the bytes the header declared, which are
+    the bytes the room was held for. A copy that fails removes only the file it created, before the room is given back,
+    so what it wrote is never both free and on the disk. A name the file system already has is no file of this copy's, and
+    is left alone.
+    """
+    with reserve_headroom(destination.parent, member.size):
+        source = tar.extractfile(member)
+        if source is None:
+            raise SnapshotRejectedError(f"The archive member {member.name} has no content")
+        with closing(source):
+            _write_exclusively(source, destination, member.size)
+
+
+def _write_exclusively(source: IO[bytes], destination: Path, size: int) -> None:
+    descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            remaining = size
+            while remaining:
+                chunk = source.read(min(_COPY_CHUNK, remaining))
+                if not chunk:
+                    raise EOFError(f"The archive ended {remaining} bytes short of a database")
+                _ = stream.write(chunk)
+                remaining -= len(chunk)
+    except BaseException:
+        with suppress(OSError):
+            destination.unlink()
+        raise
 
 
 def _count_payload_entry(member: tarfile.TarInfo, entries: set[str]) -> None:
@@ -136,21 +217,36 @@ def _connect(database: Path, deadline: float) -> sqlite3.Connection:
     return connection
 
 
-def _check_integrity(database: Path, deadline: float) -> None:
+def _unchecked(label: str, exc: sqlite3.Error) -> NoReturn:
+    """A check SQLite could not finish: a full disk is a short host (`ENOSPC`), anything else rejects the archive.
+
+    An error that carries no SQLite code, one built by hand, is no full disk.
+    """
+    code: object = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and code & _SQLITE_PRIMARY_CODE == sqlite3.SQLITE_FULL:
+        raise OSError(errno.ENOSPC, f"{label} could not be checked: the disk is full") from exc
+    raise SnapshotRejectedError(f"{label} could not be checked: {type(exc).__name__}") from exc
+
+
+def _check_integrity(database: Path, deadline: float, label: str | None = None) -> None:
+    """Check `database`; `label` names it in a rejection, `database`'s own name by default."""
+    label = database.name if label is None else label
     try:
         with closing(_connect(database, deadline)) as connection:
             rows = _rows.validate_python(connection.execute("PRAGMA integrity_check").fetchall())
     except sqlite3.Error as exc:
-        raise SnapshotRejectedError(f"{database.name} could not be checked: {type(exc).__name__}") from exc
+        _unchecked(label, exc)
     if rows != [("ok",)]:
-        raise SnapshotRejectedError(f"{database.name} failed its integrity check")
+        raise SnapshotRejectedError(f"{label} failed its integrity check")
 
 
-def _check_quiescent(database: Path, deadline: float) -> None:
+def _check_quiescent(database: Path, deadline: float, label: str | None = None) -> None:
     """Reject a snapshot of a session mid-run: restored, the gateway would resume it as a ghost turn.
 
     A cancelled input never runs again; OpenClaw keeps the row of a failed turn for good, so it must not block snapshots.
+    `label` names the database in an error, `database`'s own name by default.
     """
+    label = database.name if label is None else label
     try:
         with closing(_connect(database, deadline)) as connection:
             tables = {
@@ -174,7 +270,7 @@ def _check_quiescent(database: Path, deadline: float) -> None:
                 else []
             )
     except sqlite3.Error as exc:
-        raise SnapshotRejectedError(f"{database.name} could not be checked: {type(exc).__name__}") from exc
+        _unchecked(label, exc)
     if pending != [(0,)]:
         raise SnapshotRejectedError("A session input was still pending")
     if any(any(row) for row in flags):
