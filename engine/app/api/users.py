@@ -135,11 +135,11 @@ async def list_users(
     tenant_id: str | None = None, current_user: UserRecord = Depends(get_current_user)
 ) -> list[AdminUserSummary]:
     """List all users in the specified tenant (admin only)."""
-    if current_user.role not in ("platform_admin", "org_admin"):
+    if current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
 
     # Platform admins can view any tenant; org admins are locked to their company.
-    if current_user.role == "org_admin":
+    if current_user.role == UserRole.ORG_ADMIN:
         if current_user.tenant_id is None:
             raise HTTPException(status_code=403, detail="Organization admin must belong to a company")
         tid = str(current_user.tenant_id)
@@ -249,7 +249,7 @@ async def list_users_page(
             version=1,
             tenant_id=tenant_uuid,
             search_digest=search_digest,
-            role_rank=int(last.role in ("member", "agent_admin")),
+            role_rank=int(last.role in (UserRole.MEMBER, UserRole.AGENT_ADMIN)),
             created_at=last.created_at,
             user_id=last.id,
         )
@@ -266,7 +266,7 @@ async def update_user_quota(
     user_id: uuid.UUID, data: UserQuotaUpdate, current_user: UserRecord = Depends(get_current_user)
 ) -> AdminUserSummary:
     """Update a user's quota settings (admin only)."""
-    if current_user.role not in ("platform_admin", "org_admin"):
+    if current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
 
     user = await user_dao.get_with_identity(user_id)
@@ -335,9 +335,9 @@ def _daily_messages_out(value: AgentDailyMessages | None) -> AgentDailyMessagesO
 
 
 def _require_admin_user_scope(actor: UserRecord, target: UserRecord) -> None:
-    if actor.role not in ("platform_admin", "org_admin"):
+    if actor.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
-    if actor.role == "org_admin" and (actor.tenant_id is None or target.tenant_id != actor.tenant_id):
+    if actor.role == UserRole.ORG_ADMIN and (actor.tenant_id is None or target.tenant_id != actor.tenant_id):
         raise HTTPException(status_code=403, detail="Can only view users in your own company")
 
 
@@ -349,13 +349,13 @@ async def set_user_active(
     client_ip: str | None = Depends(get_client_ip),
 ) -> AdminUserSummary:
     """Activate or deactivate an end user. Org admin: own company. Platform admin: any company."""
-    if current_user.role not in ("platform_admin", "org_admin"):
+    if current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
 
     target = await user_dao.get_with_identity(user_id)
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
-    if current_user.role == "org_admin" and (
+    if current_user.role == UserRole.ORG_ADMIN and (
         current_user.tenant_id is None or target.tenant_id != current_user.tenant_id
     ):
         raise HTTPException(status_code=403, detail="Can only change users in your own company")
@@ -440,7 +440,7 @@ class AdminAuditLogOut(BaseModel):
 @router.post("/org-admins", response_model=OrgAdminCreateResponse, status_code=status.HTTP_201_CREATED)
 async def create_org_admin(
     data: OrgAdminCreateRequest,
-    current_user: UserRecord = Depends(require_role("org_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.ORG_ADMIN)),
     client_ip: str | None = Depends(get_client_ip),
 ) -> OrgAdminCreateResponse:
     """Create another org admin in the caller's company. Genesis org admin only."""
@@ -468,7 +468,10 @@ async def create_org_admin(
         target_type="user",
         target_id=provisioned.user.id,
         tenant_id=tenant_id,
-        changes={"role": field_change(None, "org_admin"), "admin_email": field_change(None, provisioned.admin_email)},
+        changes={
+            "role": field_change(None, UserRole.ORG_ADMIN),
+            "admin_email": field_change(None, provisioned.admin_email),
+        },
         details={"must_change_password": True},
         ip_address=client_ip,
     )
@@ -481,7 +484,7 @@ async def create_org_admin(
 
 
 @router.get("/org-admins", response_model=list[OrgAdminOut])
-async def list_org_admins(current_user: UserRecord = Depends(require_role("org_admin"))) -> list[OrgAdminOut]:
+async def list_org_admins(current_user: UserRecord = Depends(require_role(UserRole.ORG_ADMIN))) -> list[OrgAdminOut]:
     """List org admins in the caller's company."""
     if not current_user.tenant_id:
         raise HTTPException(status_code=403, detail="Organization admin must belong to a company")
@@ -505,7 +508,7 @@ async def list_org_admins(current_user: UserRecord = Depends(require_role("org_a
 async def set_org_admin_active(
     user_id: uuid.UUID,
     data: AdminActiveUpdate,
-    current_user: UserRecord = Depends(require_role("org_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.ORG_ADMIN)),
     client_ip: str | None = Depends(get_client_ip),
 ) -> OrgAdminOut:
     """Activate or deactivate another org admin. Genesis org admin only."""
@@ -542,14 +545,14 @@ async def list_org_admin_audit_logs_page(
     cursor: str | None = None,
     start_at: str | None = None,
     end_at: str | None = None,
-    current_user: UserRecord = Depends(require_admin_audit_role("org_admin")),
+    current_user: UserRecord = Depends(require_admin_audit_role(UserRole.ORG_ADMIN)),
 ) -> AdminAuditPageOut:
     """Seek only the current principal's company trail, never cursor-supplied scope."""
     if not current_user.tenant_id:
         raise HTTPException(status_code=403, detail="Organization admin must belong to a company")
     return await list_admin_audit_page(
         AdminAuditScope(
-            role="org_admin",
+            role=UserRole.ORG_ADMIN,
             tenant_id=current_user.tenant_id,
             action=action,
             target_type=target_type or None,
@@ -566,7 +569,7 @@ async def list_org_admin_audit_logs(
     action: str | None = None,
     target_type: str | None = None,
     limit: int = 100,
-    current_user: UserRecord = Depends(require_admin_audit_role("org_admin")),
+    current_user: UserRecord = Depends(require_admin_audit_role(UserRole.ORG_ADMIN)),
 ) -> list[AdminAuditLogOut]:
     """List admin action logs for the caller's company."""
     if not current_user.tenant_id:
@@ -586,7 +589,7 @@ async def get_user_detail(
     current_user: UserRecord = Depends(get_current_user),
 ) -> UserDetailOut:
     """Return one company user plus the agents they created."""
-    if current_user.role not in ("platform_admin", "org_admin"):
+    if current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
 
     target = await user_dao.get_with_identity(user_id)
@@ -624,7 +627,7 @@ async def reset_user_agent_daily_messages(
     client_ip: str | None = Depends(get_client_ip),
 ) -> AgentDailyMessagesOut:
     """Zero today's message count of an agent the user created (same visibility as the user detail page)."""
-    if current_user.role not in ("platform_admin", "org_admin"):
+    if current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
 
     target = await user_dao.get_with_identity(user_id)
@@ -659,7 +662,7 @@ async def update_user_role(
     - Genesis rows cannot change role.
     - The last *active* org / platform admin cannot be demoted.
     """
-    if data.role not in ("platform_admin", "org_admin", "member"):
+    if data.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN, UserRole.MEMBER):
         raise HTTPException(status_code=400, detail="Invalid role. Allowed: platform_admin, org_admin, member")
     target_user = await user_dao.get_with_identity(user_id)
     if not target_user:
