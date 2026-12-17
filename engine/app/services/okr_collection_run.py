@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from functools import partial
@@ -146,20 +146,39 @@ async def _resolve(turn: _Turn, delivery: OkrCollectionDeliveryRecord) -> Remind
             return await resolve_agent(turn.okr_agent, turn.run.tenant_id, delivery.target_id)
 
 
-async def _send(turn: _Turn, reminder: Reminder) -> str:
-    check_lease = partial(ledger.check_lease, turn.run.fence)
+@dataclass(frozen=True, slots=True)
+class Handoff:
+    """What one send runs under: the OKR agent it is sent as, the day it asks for and the recheck that the sender still
+    owns the collection."""
+
+    okr_agent: AgentRecord
+    report_day: date
+    check_lease: Callable[[], Awaitable[None]]
+    deduplicate_pending: bool = True
+
+
+async def send_reminder(handoff: Handoff, reminder: Reminder) -> str:
+    """Send one reminder to the recipient that was resolved: the name-addressed tool refuses a destination that changed
+    since, and rechecks the lease right before each request. Shared by every flow that settles sends one at a time."""
+    check_lease = handoff.check_lease
     match reminder:
         case MemberReminder(member=member, platform_name=platform_name):
             target = (
-                DeliveryTarget("user", member.user_id, check_lease)
+                DeliveryTarget("user", member.user_id, check_lease, tracked_member_id=member.id)
                 if platform_name is not None and member.user_id is not None
                 else DeliveryTarget("member", member.id, check_lease)
             )
             with delivery_target.set(target):
-                return await collection.remind_member(turn.okr_agent.id, member, platform_name, turn.run.report_day)
+                return await collection.remind_member(handoff.okr_agent.id, member, platform_name, handoff.report_day)
         case AgentReminder(agent=agent):
-            with delivery_target.set(DeliveryTarget("agent", agent.id, check_lease)):
-                return await collection.remind_agent(turn.okr_agent.id, agent, turn.run.report_day)
+            target = DeliveryTarget("agent", agent.id, check_lease, deduplicate_pending=handoff.deduplicate_pending)
+            with delivery_target.set(target):
+                return await collection.remind_agent(handoff.okr_agent.id, agent, handoff.report_day)
+
+
+async def _send(turn: _Turn, reminder: Reminder) -> str:
+    handoff = Handoff(turn.okr_agent, turn.run.report_day, partial(ledger.check_lease, turn.run.fence))
+    return await send_reminder(handoff, reminder)
 
 
 def _outcome(result: str, attempts: int) -> DeliveryOutcome:

@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, datetime
 
 from app.core.logging import logger
-from app.core.permissions import evaluate_human_relationship_status
+from app.core.permissions import evaluate_human_relationship_status, evaluate_human_relationship_statuses
 from app.dao.agent_dao import agent_dao
 from app.dao.agent_relationship_dao import agent_relationship_dao
 from app.dao.chat_dao import chat_message_dao, chat_session_dao
@@ -11,7 +11,7 @@ from app.db.session import transaction
 from app.schemas.chat_wire import ChatEventType
 from app.services.access_relationships import ensure_access_granted_platform_relationships
 
-from .delivery_target import destination_matches, ensure_lease_held
+from .delivery_target import delivery_target, destination_matches, ensure_lease_held
 from .registry import ToolArgumentMapping
 
 
@@ -27,12 +27,18 @@ async def _send_platform_message(agent_id: uuid.UUID, args: ToolArgumentMapping)
         agent = await agent_dao.get(agent_id)
         if not agent:
             return "❌ Agent not found"
-        _ = await ensure_access_granted_platform_relationships(agent, created_by_user_id=agent.creator_id)
+        target = delivery_target.get()
+        planned_member = target.tracked_member_id if target is not None else None
+        # A collection may only use its planned relationship. Reconciling all grants here could recreate a removed one.
+        if planned_member is None:
+            _ = await ensure_access_granted_platform_relationships(agent, created_by_user_id=agent.creator_id)
 
         target_user = await user_dao.find_by_email_or_display_name(
             recipient, tenant_id=agent.tenant_id, include_identity=True
         )
         if not target_user:
+            if planned_member is not None:
+                return f"❌ No unique user matching '{recipient}' found in your organization. Nothing was sent."
             names: list[str] = []
             if agent.tenant_id:
                 names = await user_dao.list_display_names_for_tenant(agent.tenant_id, limit=20)
@@ -41,10 +47,18 @@ async def _send_platform_message(agent_id: uuid.UUID, args: ToolArgumentMapping)
                 f"Available users: {', '.join(names) if names else 'none'}"
             )
 
-        rel = await agent_relationship_dao.get_for_agent_and_user(agent_id, target_user.id)
+        if planned_member is None:
+            rel = await agent_relationship_dao.get_for_agent_and_user(agent_id, target_user.id)
+        else:
+            rel = await agent_relationship_dao.get_tracked_member(agent_id, planned_member)
+            if rel is None or rel.member is None or rel.member.user_id != target_user.id:
+                return "❌ The platform recipient changed; nothing was sent"
         if not rel:
             return f"❌ {target_user.display_name or target_user.email or 'User'} is not in your active relationship network"
-        status_info = await evaluate_human_relationship_status(rel, source_agent=agent)
+        if planned_member is None:
+            status_info = await evaluate_human_relationship_status(rel, source_agent=agent)
+        else:
+            (status_info,) = await evaluate_human_relationship_statuses([rel])
         if status_info["access_status"] != "active":
             return (
                 f"❌ Relationship to {target_user.display_name or target_user.email or 'User'} "
