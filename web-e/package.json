@@ -1,7 +1,7 @@
 {
   "name": "web-e",
   "private": true,
-  "version": "1.1.75",
+  "version": "1.1.80",
   "type": "module",
   "engines": {
     "node": ">=26.15.0"
