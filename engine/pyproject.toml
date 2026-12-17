@@ -5,7 +5,7 @@ description = "Backend workspace for the MaraClaw enterprise digital employee pl
 requires-python = ">=3.15.2"
 dependencies = [
     "fastapi[standard]>=0.168.1",
-    "uvicorn[standard]>=0.57.0",
+    "uvicorn[standard]>=0.58.0",
     "asyncpg>=0.32.0",
     "redis[hiredis]>=8.2.1",
     "pydantic>=2.14.4",
