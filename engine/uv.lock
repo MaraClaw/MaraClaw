@@ -1268,7 +1268,7 @@ wheels = [
 
 [[package]]
 name = "google-cloud-storage"
-version = "3.18.1"
+version = "3.18.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "google-api-core" },
@@ -1278,9 +1278,9 @@ dependencies = [
     { name = "google-resumable-media" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4e/07/6039197de23ab773f5bb27ea3934ffa90e7a23453b41b301d4c093eb062c/google_cloud_storage-3.18.1.tar.gz", hash = "sha256:d75c8222b753427ee46e9d57277e0fea27be2934b6e6be2ebd90600c98a43401", size = 17373036, upload-time = "2026-12-10T21:11:24.387Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/23/43/32b078a4c2ff5f4583c072486e8b517eea81558f8620f71e2818b0030504/google_cloud_storage-3.18.2.tar.gz", hash = "sha256:18ca009b2b2d620a392651b66417d52e8111a6a14ecfdf5374f237d3463bca14", size = 17376960, upload-time = "2026-12-17T06:48:00.546Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8d/94/298b40f6612114dd949a907e05faf6c9815ce839feb3013003b8635bfc4a/google_cloud_storage-3.18.1-py3-none-any.whl", hash = "sha256:8183cf425375554640bfa42e5af2017f416cabf04998d79603ca892bbea31eb4", size = 349872, upload-time = "2026-12-10T21:11:22.715Z" },
+    { url = "https://files.pythonhosted.org/packages/eb/36/11ae311d08766f056e3619a6609273765bdf21c55b2683e6a5b009bc779d/google_cloud_storage-3.18.2-py3-none-any.whl", hash = "sha256:dd34504c126b0bbbd6111b2377dd61aa338a95d31347b523a644821a1b634467", size = 350742, upload-time = "2026-12-17T06:47:58.83Z" },
 ]
 
 [[package]]
@@ -1804,7 +1804,7 @@ wheels = [
 
 [[package]]
 name = "maraclaw"
-version = "1.1.75"
+version = "1.1.80"
 source = { editable = "." }
 dependencies = [
     { name = "aiofiles" },
@@ -1914,7 +1914,7 @@ requires-dist = [
     { name = "docling-slim", extras = ["format-opendocument"], specifier = ">=2.159.1" },
     { name = "fastapi", extras = ["standard"], specifier = ">=0.168.1" },
     { name = "google-auth", specifier = ">=2.63.7" },
-    { name = "google-cloud-storage", specifier = ">=3.18.1" },
+    { name = "google-cloud-storage", specifier = ">=3.18.2" },
     { name = "gunicorn", specifier = ">=27.0.1" },
     { name = "h2", specifier = ">=4.4.1" },
     { name = "hpack", specifier = ">=4.2.0" },
@@ -1947,7 +1947,7 @@ requires-dist = [
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=7.1.0" },
     { name = "python-docx", specifier = ">=1.2.0" },
     { name = "python-jose", extras = ["cryptography"], specifier = ">=3.5.0" },
-    { name = "python-multipart", specifier = ">=0.0.34" },
+    { name = "python-multipart", specifier = ">=0.0.35" },
     { name = "python-pptx", specifier = ">=1.0.2" },
     { name = "pywhales", specifier = ">=1.4.4" },
     { name = "pyyaml", specifier = ">=6.0.5" },
@@ -3041,11 +3041,11 @@ cryptography = [
 
 [[package]]
 name = "python-multipart"
-version = "0.0.34"
+version = "0.0.35"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/7e/c0/c753d487a83d873f6946cee6cbc26cea3fe59a476ad0de99a14938a2fbd8/python_multipart-0.0.34.tar.gz", hash = "sha256:b998ae90ca6e1e363261ce2e0e230281b8af53867b757970abd69ee9edcd843a", size = 52456, upload-time = "2026-11-16T10:40:38.261Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e8/c3/0ab30e9283ce5cb4f6cf45f7153d26ca0ccd3b019559abbc3ef9257aedda/python_multipart-0.0.35.tar.gz", hash = "sha256:86f89438d8d34a063fb1cc39473cbfdc10795ac9abdfc6be5f45f7c9374f8730", size = 54313, upload-time = "2026-12-17T07:36:05.893Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f5/0e/090c52b122d8ec5fa37942c1410fea9cf04ce98bca0c84dde7f0aa11594d/python_multipart-0.0.34-py3-none-any.whl", hash = "sha256:ebacd224bd686eee2f9aa1066a657affe07435a185834e05e5235e2e59173e91", size = 32585, upload-time = "2026-11-16T10:40:37.119Z" },
+    { url = "https://files.pythonhosted.org/packages/f2/fa/dfa67b3899e9d32402f0be018c28b591f45e43d533e1dbb672932616f6ee/python_multipart-0.0.35-py3-none-any.whl", hash = "sha256:1c111bf3bc0581c29af572ebc35a280f61b655d973c25e17711b2b220714c7fa", size = 32916, upload-time = "2026-12-17T07:36:04.646Z" },
 ]
 
 [[package]]

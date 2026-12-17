@@ -6,6 +6,7 @@ printed and exited with (OpenClaw 2026.12.1 and 2026.11.13, Lab-5 B2-DB; 2026.12
 the table below is the CLI's behavior, not a guess.
 """
 
+import errno
 import hashlib
 import shutil
 import sqlite3
@@ -21,6 +22,7 @@ from pywhales.exceptions import DockerException
 
 from app.services import openclaw_update_preflight as preflight
 from app.services.agent_state_snapshot import AGENT_DB
+from app.services.host_disk_headroom import reserve_headroom, tree_bytes
 from app.services.openclaw_update_floor import STATE_DB
 from app.services.openclaw_update_preflight import (
     AGENT,
@@ -35,7 +37,7 @@ from app.services.openclaw_update_preflight import (
     stage,
 )
 from app.services.openclaw_update_snapshot import drop_snapshot, preflight_path, snapshot_path
-from host_disk_fakes import fake_disk, full_disk
+from host_disk_fakes import FLOOR, fake_disk, full_disk, room_left
 from openclaw_update_fakes import SCHEMA_PROBE_1205, SCHEMA_PROBE_1206, printed
 from state_snapshot_fakes import ScriptedDocker, agent_database, sqlite_file
 
@@ -263,6 +265,196 @@ def test_a_short_host_disk_stages_nothing(tmp_path: Path, monkeypatch: pytest.Mo
     with pytest.raises(OSError, match="headroom"):
         _ = stage(agent_dir, run_id)
     assert not preflight_path(agent_dir, run_id).exists()
+
+
+def _state_size(agent_dir: Path, run_id: UUID) -> int:
+    """The size of a snapshot that holds the state database alone."""
+    return sqlite_file(_snapshot_file(agent_dir, run_id, STATE_DB), "kept").stat().st_size
+
+
+def test_staging_holds_the_copy_and_the_result_of_each_database_and_gives_back_each_as_it_lands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given both databases in the snapshot and a disk with the floor, twice their size and 1,000 bytes to spare.
+    agent_dir, run_id = _agent_dir(tmp_path), uuid4()
+    state = _state_size(agent_dir, run_id)
+    agent = agent_database(_snapshot_file(agent_dir, run_id, AGENT_DB)).stat().st_size
+    disk = fake_disk(monkeypatch, free=FLOOR + 2 * (state + agent) + 1000)
+    root = preflight_path(agent_dir, run_id)
+    rooms: list[int] = []
+    backup = preflight._backup
+
+    def watching(copy: Path, target: Path) -> None:
+        rooms.append(room_left(root, disk.free))
+        backup(copy, target)
+
+    monkeypatch.setattr(preflight, "_backup", watching)
+    # When the snapshot is staged.
+    staged = stage(agent_dir, run_id)
+    # Then while each database was consolidated its copy had landed and was no longer held: the state database's result
+    # and the agent database's copy and result were still to come, and after that only the agent database's result.
+    assert staged is not None
+    assert rooms == [1000 + state, 1000 + 2 * state + agent]
+    # And once both are consolidated nothing is held, whatever the consolidated files go on to occupy.
+    assert room_left(root, disk.free) == 1000 + 2 * (state + agent)
+
+
+def test_a_stage_refused_beside_a_running_copy_stages_nothing_and_goes_through_when_it_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given the state database, a disk with the floor, twice its size and 10 bytes, and a running copy that holds 11.
+    agent_dir, run_id = _agent_dir(tmp_path), uuid4()
+    size = _state_size(agent_dir, run_id)
+    _ = fake_disk(monkeypatch, free=FLOOR + 2 * size + 10)
+    root = preflight_path(agent_dir, run_id)
+    with reserve_headroom(root, 11):
+        # When it is staged beside that copy, then it fails as a full disk and leaves nothing.
+        with pytest.raises(OSError, match="headroom") as refused:
+            _ = stage(agent_dir, run_id)
+        assert refused.value.errno == errno.ENOSPC
+        assert not root.exists()
+    # And once the other copy is over the same staging goes through.
+    assert stage(agent_dir, run_id) is not None
+
+
+def test_a_failed_stage_removes_its_directory_before_it_gives_back_its_room(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given the state database, a disk with 1,000 bytes to spare beside the floor and twice its size, and a backup that fails.
+    agent_dir, run_id = _agent_dir(tmp_path), uuid4()
+    size = _state_size(agent_dir, run_id)
+    disk = fake_disk(monkeypatch, free=FLOOR + 2 * size + 1000)
+    root = preflight_path(agent_dir, run_id)
+    removals: list[tuple[bool, int]] = []
+    rmtree = shutil.rmtree
+
+    def failing(_copy: Path, _target: Path) -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    def observing(path: Path, *, ignore_errors: bool = False) -> None:
+        if Path(path) == root:
+            removals.append((root.exists(), room_left(root, disk.free)))
+        rmtree(path, ignore_errors=ignore_errors)
+
+    monkeypatch.setattr(preflight, "_backup", failing)
+    monkeypatch.setattr(shutil, "rmtree", observing)
+    # When it is staged.
+    with pytest.raises(sqlite3.OperationalError):
+        _ = stage(agent_dir, run_id)
+    # Then the directory still existed, with the room for its result still held, when it was removed, and nothing is held after.
+    assert removals == [(True, 1000 + size)]
+    assert not root.exists()
+    assert room_left(root, disk.free) == 1000 + 2 * size
+
+
+def test_a_floor_of_zero_stages_without_asking_the_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agent_dir, run_id = _agent_dir(tmp_path), uuid4()
+    _ = _state_size(agent_dir, run_id)
+    disk = fake_disk(monkeypatch, free=0, floor=0)
+    assert stage(agent_dir, run_id) is not None
+    assert disk.asked == []
+
+
+def test_a_stage_whose_directory_for_the_results_cannot_be_made_leaves_nothing_and_goes_through_on_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a snapshot with a state database, and a filesystem that refuses the directory of the results.
+    agent_dir, run_id = _agent_dir(tmp_path), uuid4()
+    _ = sqlite_file(_snapshot_file(agent_dir, run_id, STATE_DB), "kept")
+    root = preflight_path(agent_dir, run_id)
+    mkdir = Path.mkdir
+
+    def refusing(path: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False) -> None:
+        if path == root / preflight._CONSOLIDATED:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        mkdir(path, mode, parents, exist_ok)
+
+    # When it is staged, it fails ...
+    with monkeypatch.context() as broken:
+        broken.setattr(Path, "mkdir", refusing)
+        with pytest.raises(OSError) as refused:
+            _ = stage(agent_dir, run_id)
+    assert refused.value.errno == errno.ENOSPC
+    # ... and the directory made before the refused one goes with it ...
+    assert not root.exists()
+    # ... so that the same staging goes through once the filesystem takes the directory.
+    staged = stage(agent_dir, run_id)
+    assert staged is not None
+    assert _rows(staged.directory / "openclaw.sqlite") == ["kept"]
+
+
+def test_a_linked_database_is_refused_as_a_link_and_not_measured_by_what_it_points_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a snapshot whose state database is a link to a larger database elsewhere, and a disk with only its floor free.
+    agent_dir, run_id = _agent_dir(tmp_path), uuid4()
+    outside = sqlite_file(tmp_path / "outside.sqlite", *["secret"] * 500)
+    _snapshot_file(agent_dir, run_id, STATE_DB).symlink_to(outside)
+    _ = fake_disk(monkeypatch, free=FLOOR)
+    # When it is staged, the link is refused as one: the copy never follows it, so its target's size is nothing to hold.
+    with pytest.raises(OSError, match=r"Too many levels of symbolic links|symbolic") as refused:
+        _ = stage(agent_dir, run_id)
+    assert refused.value.errno == errno.ELOOP
+    assert not preflight_path(agent_dir, run_id).exists()
+
+
+@pytest.mark.parametrize(
+    ("change", "fits"),
+    [
+        pytest.param("a sidecar appears", False, id="a sidecar appears and does not fit"),
+        pytest.param("the database grows", False, id="the database grows and does not fit"),
+        pytest.param("the database grows", True, id="the database grows and fits"),
+    ],
+)
+def test_an_input_that_changes_after_it_was_measured_is_admitted_before_it_is_copied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, fits: bool
+) -> None:
+    # Given the state database and a disk with room for twice its size, and for twice the 4,096 bytes that are added
+    # to the snapshot after it was measured only if `fits`.
+    agent_dir, run_id = _agent_dir(tmp_path), uuid4()
+    size, added = _state_size(agent_dir, run_id), 4096
+    disk = fake_disk(monkeypatch, free=FLOOR + 2 * size + (2 * added if fits else added))
+    database = _snapshot_file(agent_dir, run_id, STATE_DB)
+    root = preflight_path(agent_dir, run_id)
+    measure, rmtree, backup = preflight._bytes, shutil.rmtree, preflight._backup
+    written: list[int] = []
+    rooms: list[int] = []
+
+    def measuring_then_changing(snapshot: Path, measured: preflight._Database) -> int:
+        bytes_now = measure(snapshot, measured)
+        if measured.file == "openclaw.sqlite" and change == "a sidecar appears":
+            _ = database.with_name(f"{database.name}-wal").write_bytes(b"w" * added)
+        elif measured.file == "openclaw.sqlite":
+            with database.open("ab") as stream:
+                _ = stream.write(b"\0" * added)
+        return bytes_now
+
+    def observing(path: Path, *, ignore_errors: bool = False) -> None:
+        if Path(path) == root:
+            written.append(tree_bytes(root))
+        rmtree(path, ignore_errors=ignore_errors)
+
+    def consolidating(copy: Path, target: Path) -> None:
+        rooms.append(room_left(root, disk.free))
+        backup(copy, target)
+
+    monkeypatch.setattr(preflight, "_bytes", measuring_then_changing)
+    monkeypatch.setattr(preflight, "_backup", consolidating)
+    monkeypatch.setattr(shutil, "rmtree", observing)
+    # When it is staged with room for the change, the stage is made from all of it.
+    if fits:
+        staged = stage(agent_dir, run_id)
+        assert staged is not None
+        assert _rows(staged.directory / "openclaw.sqlite") == ["kept"]
+        # And its result was held at the size of the copy it was made from, not of the measure.
+        assert rooms == [size + added]
+        return
+    # Otherwise the change is refused as a full disk before a byte of it was copied, and nothing is left.
+    with pytest.raises(OSError, match="headroom") as refused:
+        _ = stage(agent_dir, run_id)
+    assert refused.value.errno == errno.ENOSPC
+    assert written == [size if change == "a sidecar appears" else 0]
+    assert not root.exists()
 
 
 def test_the_copies_a_crash_leaves_go_with_the_snapshot(tmp_path: Path) -> None:

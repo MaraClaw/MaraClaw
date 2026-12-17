@@ -92,6 +92,17 @@ class LLMHTTPError(LLMError):
         self.retry_after: str | None = retry_after
 
 
+class StreamIncompleteError(LLMError):
+    """A provider's stream closed cleanly before its own final event, so what arrived is not a finished answer.
+
+    The message says "connection" so ``failover.classify_error`` reads it as a provider failure like a dropped
+    connection: the provider's circuit counts it and ``call_llm_with_failover`` may fall back.
+    """
+
+    def __init__(self, provider: str, final_event: str) -> None:
+        super().__init__(f"LLM stream ended early: the {provider} connection closed before {final_event}")
+
+
 def _retry_after_header(response: httpx.Response) -> str | None:
     return cast("Mapping[str, str]", response.headers).get("retry-after")
 
@@ -153,10 +164,11 @@ async def call_with_retry[T](
 ) -> T:
     """Run ``attempt`` until it succeeds or the attempt budget is spent.
 
-    Only ``RETRYABLE_TRANSPORT_ERRORS`` and ``LLMHTTPError`` with a ``RETRYABLE_STATUS_CODES`` status are
-    retried, and a stream never once ``delivery`` has fired. Anything else, including cancellation (also
-    while waiting), propagates at once without another attempt. An exhausted budget raises the last error:
-    ``HTTP <status>: ...`` for a status, ``Connection failed ...`` for a transport error.
+    Only ``RETRYABLE_TRANSPORT_ERRORS``, ``StreamIncompleteError`` and ``LLMHTTPError`` with a
+    ``RETRYABLE_STATUS_CODES`` status are retried, and a stream never once ``delivery`` has fired. Anything else,
+    including cancellation (also while waiting), propagates at once without another attempt. An exhausted budget
+    raises the last error: ``HTTP <status>: ...`` for a status, ``Connection failed ...`` for a transport error,
+    the early end itself for a cut stream.
     """
     active = policy or RETRY_POLICY
     number = 1
@@ -168,6 +180,10 @@ async def call_with_retry[T](
                 after = "" if number == 1 else f" after {number} attempts"
                 raise LLMError(f"Connection failed{after}: {exc}") from exc
             reason, retry_after = type(exc).__name__, None
+        except StreamIncompleteError:
+            if not _can_retry(number, active, delivery):
+                raise
+            reason, retry_after = "stream ended early", None
         except LLMHTTPError as exc:
             if exc.status_code not in RETRYABLE_STATUS_CODES or not _can_retry(number, active, delivery):
                 raise

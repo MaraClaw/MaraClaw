@@ -3,6 +3,7 @@
 import asyncio
 import os
 import subprocess
+import threading
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -19,6 +20,8 @@ from fastapi import FastAPI
 from pywhales import DockerClient
 
 from app import main
+from app.core.thread_lanes import ThreadLane
+from app.core.thread_slots import SlotsBusyError
 from app.db import session
 from app.db.connection import DbConnection
 from app.db.session import get_connection
@@ -33,6 +36,8 @@ from app.services.agent_workspace_quota import WorkspaceDiskQuotaExceeded
 from app.services.channels import personal_burst_admission
 from app.services.channels.personal_burst_original import PersonalOriginal
 from app.services.quota_guard import QuotaExceededError
+from guest_io_fixtures import fill_guest_lane
+from thread_lane_fixtures import ParkedThread, forbid_shared_threads, turns
 
 GIB = 1024**3
 PRO_LIMIT = 3_221_225_472
@@ -1034,6 +1039,107 @@ async def test_a_hand_off_that_cannot_be_stored_never_raises(world: World, monke
 
     await quota.refresh_workspace_usage_after_delete(agent)
     await quota.remeasure_after_recreation(agent)
+
+
+async def test_the_walk_runs_on_the_guest_lane_never_on_a_shared_worker(world: World, monkeypatch: pytest.MonkeyPatch):
+    # Given a walk that reports the thread it runs on
+    threads: list[tuple[str, bool]] = []
+    walk = quota.measure_directory_bytes
+
+    def traced(path: Path) -> int:
+        thread = threading.current_thread()
+        threads.append((thread.name, thread.daemon))
+        return walk(path)
+
+    monkeypatch.setattr(quota, "measure_directory_bytes", traced)
+    world.dir_bytes = GIB
+    # When an agent is measured with the event loop's default executor and AnyIO's workers forbidden
+    with forbid_shared_threads(monkeypatch):
+        await quota.measure_agent(_agent())
+    # Then the walk ran on a thread of the guest lane
+    ((name, daemon),) = threads
+    assert name.startswith("guest-io-lane")
+    assert daemon is False
+
+
+async def test_a_full_guest_lane_refuses_the_walk_and_leaves_the_stored_measurement_alone(world: World):
+    # Given a stored measurement, and a guest lane whose every thread and waiting place is taken
+    agent = _agent()
+    stored = _over(agent)
+    world.rows[agent.id] = stored
+    world.dir_bytes = GIB
+    held = fill_guest_lane()
+    # When the agent is measured
+    try:
+        with pytest.raises(SlotsBusyError):
+            await quota.measure_agent(agent)
+    finally:
+        await held.release()
+    # Then nothing was walked, read, stored, sampled or announced, and the block stands
+    assert world.rows == {agent.id: stored}
+    assert (world.walks, world.inspects, world.pressure) == ([], [], [])
+    world.notify.assert_not_awaited()
+    with pytest.raises(WorkspaceDiskQuotaExceeded):
+        await quota.ensure_workspace_within_quota(agent)
+
+
+@pytest.mark.parametrize("entry", ["delete", "recreation"])
+async def test_a_request_that_finds_the_guest_lane_full_leaves_the_agent_to_the_worker_and_never_raises(
+    world: World, monkeypatch: pytest.MonkeyPatch, entry: str
+):
+    # Given a blocked agent whose re-measure the guest lane turns away
+    monkeypatch.setattr(quota, "datetime", Clock(EARLIER, LATER))
+    agent = _agent()
+    blocked = _over(agent)
+    world.rows[agent.id] = blocked
+    world.dir_bytes = GIB
+    held = fill_guest_lane()
+    # When the delete (or the start that recreated its guest) asks for it
+    try:
+        if entry == "delete":
+            await quota.refresh_workspace_usage_after_delete(agent)
+        else:
+            await quota.remeasure_after_recreation(agent)
+    finally:
+        await held.release()
+    # Then the agent is marked for the worker's first pass and the block stands untouched
+    assert world.walks == []
+    assert world.rows[agent.id] == replace(blocked, remeasure_requested_at=LATER)
+    with pytest.raises(WorkspaceDiskQuotaExceeded):
+        await quota.ensure_workspace_within_quota(agent)
+
+
+async def test_a_cancelled_measurement_leaves_at_once_while_its_walk_keeps_the_slot_until_the_thread_returns(
+    world: World, monkeypatch: pytest.MonkeyPatch
+):
+    # Given a walk parked on the only thread of the guest lane
+    lane = ThreadLane(1, name="test-guest-io-lane")
+    parked = ParkedThread()
+
+    def walk(_path: Path) -> int:
+        parked.run()
+        return 0
+
+    monkeypatch.setattr(quota, "GUEST_IO_LANE", lane)
+    monkeypatch.setattr(quota, "measure_directory_bytes", walk)
+    measuring = asyncio.create_task(quota.measure_agent(_agent()))
+    try:
+        await asyncio.wait_for(parked.entered.wait(), 5)
+        # When the measurement is cancelled, its caller leaves at once
+        _ = measuring.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(measuring, 5)
+        # Then nothing was stored, and the walk still holds the slot: a later job waits for the thread
+        assert (world.rows, parked.finished.is_set()) == ({}, False)
+        later = asyncio.create_task(lane.run(lambda: "later"))
+        await turns()
+        assert not later.done()
+    finally:
+        parked.release.set()
+    assert await asyncio.wait_for(later, 5) == "later"
+    assert parked.finished.is_set()
+    assert world.rows == {}
+    lane.close()
 
 
 async def test_concurrent_measurements_of_one_agent_keep_the_later_start_and_alert_and_sample_once_per_store(

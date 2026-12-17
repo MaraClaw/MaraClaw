@@ -22,7 +22,13 @@ from app.core.json_types import (
 )
 from app.core.logging import logger
 from app.services.llm.base import ChunkCallback, LLMClient, LLMError, ThinkingCallback, ToolCallback, ToolDefinition
-from app.services.llm.retry_policy import StreamDelivery, call_with_retry, raise_for_status, stream_http_error
+from app.services.llm.retry_policy import (
+    StreamDelivery,
+    StreamIncompleteError,
+    call_with_retry,
+    raise_for_status,
+    stream_http_error,
+)
 from app.services.llm.stream_deadline import deadline_lines
 from app.services.llm.types import LLMContentPart, LLMMessage, LLMResponse, LLMRole, LLMToolCall, LLMUsage
 
@@ -527,10 +533,13 @@ class OpenAIResponsesClient(LLMClient):
 
         The terminal ``response.completed`` event may carry an empty ``output`` when nothing is stored, so the
         finished items are collected from ``response.output_item.done`` and the final event only supplies metadata.
+        An item or its arguments completing is not the end: a stream without a terminal event was cut, and
+        ``response.failed`` and ``response.incomplete`` are errors whatever their body says.
         """
         items: list[JsonValue] = []
         text_parts: list[str] = []
         final: JsonObject = {}
+        terminal = ""
         client = await self._get_client()
         async with client.stream("POST", url, json=payload, headers=self._get_headers()) as resp:
             if resp.status_code >= 400:
@@ -561,11 +570,16 @@ class OpenAIResponsesClient(LLMClient):
                     if item is not None:
                         items.append(item)
                 elif event_type in {"response.completed", "response.incomplete", "response.failed"}:
+                    terminal = event_type
                     final = json_object_from(event.get("response"))
                     break
                 elif event_type == "error":
                     raise LLMError(self._extract_api_error({"error": event}) or "Responses stream error")
+        if not terminal:
+            raise StreamIncompleteError("openai-responses", "response.completed")
         api_error = self._extract_api_error(final)
+        if api_error in (None, "") and terminal != "response.completed":
+            api_error = self._extract_api_error({**final, "status": terminal.removeprefix("response.")})
         if api_error not in (None, ""):
             logger.error("OpenAIResponses API error: %s | context=%s", api_error, self._build_error_log_context(final))
             raise LLMError(api_error)

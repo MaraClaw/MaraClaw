@@ -1,6 +1,7 @@
+from __future__ import annotations
+
 import errno
 import fcntl
-import json
 import os
 import shutil
 import sys
@@ -8,6 +9,7 @@ from collections.abc import Callable, Sequence
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 import pytest
@@ -16,38 +18,42 @@ from pywhales import DockerClient
 from pywhales.components.container import cli_wrapper as container_cli
 
 from app.config import MAX_RETENTION_DAYS, MIN_AGENT_DELETION_ARCHIVE_RETENTION_DAYS, Settings, get_settings
-from app.records.agent import AgentRecord
-from app.records.agent_deletion_cleanup import AgentDeletionCleanupRecord
-from app.services import agent_deletion_cleanup as cleanup_module, workspace_mirror
+from app.services import agent_deletion_cleanup as cleanup_module
 from app.services.agent_deletion_archive import expire_deletion_archive, publish_deletion_archive
 from app.services.agent_deletion_cleanup import _remove_remaining_writers
 from app.services.agent_state_snapshot import agent_prefix
 from app.services.guest_identity import AGENT_LABEL, GuestOwnershipError
-from host_disk_fakes import FLOOR, cross_device, fake_disk, full_disk
-from state_snapshot_fakes import MemoryStore
+from deletion_archive_fixtures import (
+    assert_one_full_archive,
+    cross_device_with_room,
+    fill_workspace,
+    make_job,
+    roomy_disk,
+)
+from host_disk_fakes import FLOOR, cross_device, fake_disk
+
+if TYPE_CHECKING:
+    from deletion_cleanup_fixtures import SnapshotDeletion
+
+pytest_plugins = ("deletion_cleanup_fixtures",)
 
 
-def make_job(root: Path) -> AgentDeletionCleanupRecord:
-    agent_id = uuid4()
-    source, target = root / "workspaces" / str(agent_id), root / "storage" / str(agent_id)
-    source.mkdir(parents=True)
-    (source / "SOUL.md").write_text("Workspace")
-    return AgentDeletionCleanupRecord(
-        agent_id, "Agent", uuid4(), None, None, source, target, json.dumps({"agent_id": str(agent_id), "tasks": []})
-    )
+@pytest.fixture(autouse=True)
+def roomy_host_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    _ = roomy_disk(monkeypatch)
 
 
 def test_archive_copy_publishes_with_only_a_same_directory_rename(tmp_path, monkeypatch):
     # Given archive storage on a different filesystem from the source workspace.
-    job = make_job(tmp_path)
-    cross_device(monkeypatch)
+    job, history = make_job(tmp_path)
+    cross_device_with_room(monkeypatch)
     # When publication copies data to the archive filesystem and replay runs again.
-    publish_deletion_archive(job)
-    publish_deletion_archive(job)
+    publish_deletion_archive(job, history)
+    publish_deletion_archive(job, history)
     # Then the published tree is complete and unique despite cross-device rename restrictions.
     assert not job.workspace_path.exists()
     assert (job.archive_path / "SOUL.md").read_text() == "Workspace"
-    assert (job.archive_path / "task_history.json").read_text() == job.task_history
+    assert (job.archive_path / "task_history.json").read_bytes() == history.data
     assert list(job.archive_path.parent.iterdir()) == [job.archive_path]
 
 
@@ -57,21 +63,22 @@ def test_a_short_host_disk_refuses_the_cross_device_copy_before_writing_and_keep
 ) -> None:
     # Given an archive on another filesystem and a host disk one byte short of the floor, or of the floor plus the
     # measured workspace and the frozen history the copy writes.
-    job = make_job(tmp_path)
+    job, history = make_job(tmp_path)
     cross_device(monkeypatch)
-    copy = len("Workspace") + len(job.task_history.encode())
+    copy = len("Workspace") + job.history_bytes
     disk = fake_disk(monkeypatch, free=FLOOR - 1 if short_of == "the floor" else FLOOR + copy - 1)
     # When publication tries to copy the workspace into the archive.
     with pytest.raises(OSError) as refused:
-        publish_deletion_archive(job)
-    # Then it failed as a full disk like any copy failure, wrote no staging or archive tree, and kept the source.
+        publish_deletion_archive(job, history)
+    # Then it failed as a full disk like any copy failure, left no claim, staging or archive tree, and kept the source.
     assert refused.value.errno == errno.ENOSPC
     assert list(job.archive_path.parent.iterdir()) == []
     assert (job.workspace_path / "SOUL.md").read_text() == "Workspace"
-    assert disk.asked == [job.archive_path.parent]
+    # And the disk was asked for the history first, and for the workspace as well only once the rename crossed.
+    assert disk.asked == [job.archive_path.parent] * (1 if short_of == "the floor" else 2)
     # And the replay publishes the archive once the disk has room for exactly that copy.
     disk.free = FLOOR + copy
-    publish_deletion_archive(job)
+    publish_deletion_archive(job, history)
     assert (job.archive_path / "SOUL.md").read_text() == "Workspace"
     assert not job.workspace_path.exists()
 
@@ -79,8 +86,8 @@ def test_a_short_host_disk_refuses_the_cross_device_copy_before_writing_and_keep
 def test_an_enospc_during_archive_copy_keeps_the_source_and_removes_staging(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    job = make_job(tmp_path)
-    cross_device(monkeypatch)
+    job, history = make_job(tmp_path)
+    cross_device_with_room(monkeypatch)
 
     def partial_copy(_source: Path, staging: Path, *, symlinks: bool) -> Path:
         staging.mkdir()
@@ -89,7 +96,7 @@ def test_an_enospc_during_archive_copy_keeps_the_source_and_removes_staging(
 
     monkeypatch.setattr(shutil, "copytree", partial_copy)
     with pytest.raises(OSError) as failed:
-        publish_deletion_archive(job)
+        publish_deletion_archive(job, history)
     assert failed.value.errno == errno.ENOSPC
     assert list(job.archive_path.parent.iterdir()) == []
     assert (job.workspace_path / "SOUL.md").read_text() == "Workspace"
@@ -98,21 +105,23 @@ def test_an_enospc_during_archive_copy_keeps_the_source_and_removes_staging(
 @pytest.mark.parametrize("conflict", ["identity", "history"])
 def test_archive_conflict_preserves_source_for_operator_recovery(tmp_path, conflict):
     # Given a destination that does not match this cleanup's identity or frozen history.
-    job = make_job(tmp_path)
+    job, history = make_job(tmp_path)
     job.archive_path.mkdir(parents=True)
     (job.archive_path / ".deletion-cleanup").write_text("foreign" if conflict == "identity" else str(job.agent_id))
-    (job.archive_path / "task_history.json").write_text("foreign" if conflict == "history" else job.task_history)
+    (job.archive_path / "task_history.json").write_bytes(b"foreign" if conflict == "history" else history.data)
     # When cleanup encounters that conflicting publication.
     with pytest.raises(OSError):
-        publish_deletion_archive(job)
+        publish_deletion_archive(job, history)
     # Then it never destroys the remaining source to hide an archive conflict.
     assert (job.workspace_path / "SOUL.md").read_text() == "Workspace"
 
 
-# The durable steps of one publication: in place, the workspace is renamed, never copied; across filesystems it is copied
-# and the source removed only after the archive is published.
-SAME_FILESYSTEM_STEPS = ("rename", "fsync", "fsync", "rename", "fsync")
-CROSS_DEVICE_STEPS = ("copytree", "fsync", "fsync", "rename", "fsync", "rmtree")
+# The durable steps of one publication. The claim comes first, synced with its directory entry: only after it is on disk
+# is the workspace renamed in place (never copied) or copied across filesystems, with the source removed only after the
+# archive is published. History, marker and staging are synced before staging is renamed, the parent after, and the
+# claim is removed last, with the parent synced once more.
+SAME_FILESYSTEM_STEPS = ("fsync", "fsync", "rename", "fsync", "fsync", "fsync", "rename", "fsync", "fsync")
+CROSS_DEVICE_STEPS = ("fsync", "fsync", "copytree", "fsync", "fsync", "fsync", "rename", "fsync", "fsync", "rmtree")
 
 
 class Crash(BaseException):
@@ -150,47 +159,23 @@ def record_steps(monkeypatch: pytest.MonkeyPatch, crash_after: int = 0) -> list[
     return steps
 
 
-def tree_contents(root: Path) -> dict[str, str]:
-    return {
-        str(path.relative_to(root)): f"-> {path.readlink()}" if path.is_symlink() else path.read_text()
-        for path in sorted(root.rglob("*"))
-        if path.is_symlink() or path.is_file()
-    }
-
-
-def fill_workspace(job: AgentDeletionCleanupRecord) -> dict[str, str]:
-    (job.workspace_path / "memory").mkdir()
-    (job.workspace_path / "memory" / "notes.md").write_text("Notes")
-    (job.workspace_path / "soul-link").symlink_to("SOUL.md")
-    return tree_contents(job.workspace_path)
-
-
-def assert_one_full_archive(job: AgentDeletionCleanupRecord, workspace: dict[str, str]) -> None:
-    archived = tree_contents(job.archive_path)
-    assert archived.pop("task_history.json") == job.task_history
-    assert archived.pop(".deletion-cleanup") == str(job.agent_id)
-    assert archived == workspace
-    assert list(job.archive_path.parent.iterdir()) == [job.archive_path]
-    assert not job.workspace_path.exists()
-
-
 @pytest.mark.parametrize(("cross", "expected"), [(False, SAME_FILESYSTEM_STEPS), (True, CROSS_DEVICE_STEPS)])
 def test_publication_renames_the_workspace_in_place_and_copies_only_across_filesystems(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cross: bool, expected: tuple[str, ...]
 ) -> None:
     # Given a workspace with nested files and a symlink, its archive on the same filesystem or another one.
-    job = make_job(tmp_path)
+    job, history = make_job(tmp_path)
     workspace = fill_workspace(job)
     inode = job.workspace_path.stat().st_ino
     if cross:
-        cross_device(monkeypatch)
+        cross_device_with_room(monkeypatch)
     steps = record_steps(monkeypatch)
     # When the archive is published.
-    publish_deletion_archive(job)
+    publish_deletion_archive(job, history)
     # Then in place the workspace directory itself became the archive with no copy, and across filesystems it was copied.
     assert tuple(steps) == expected
     assert (job.archive_path.stat().st_ino == inode) is not cross
-    assert_one_full_archive(job, workspace)
+    assert_one_full_archive(job, history, workspace)
 
 
 @pytest.mark.parametrize(
@@ -207,41 +192,68 @@ def test_a_crash_after_any_publication_step_resumes_to_exactly_one_full_archive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cross: bool, crash_after: int
 ) -> None:
     # Given a publication whose process dies right after one of its steps.
-    job = make_job(tmp_path)
+    job, history = make_job(tmp_path)
     workspace = fill_workspace(job)
     if cross:
-        cross_device(monkeypatch)
+        cross_device_with_room(monkeypatch)
     with monkeypatch.context() as dying:
         _ = record_steps(dying, crash_after)
         with pytest.raises(Crash):
-            publish_deletion_archive(job)
+            publish_deletion_archive(job, history)
     # When the job is replayed.
-    publish_deletion_archive(job)
+    publish_deletion_archive(job, history)
     # Then staging that held the only copy was published, not deleted, and exactly one complete archive exists.
-    assert_one_full_archive(job, workspace)
+    assert_one_full_archive(job, history, workspace)
 
 
-def test_a_partial_copy_beside_the_live_workspace_is_discarded_before_the_rename(tmp_path: Path) -> None:
-    # Given staging an interrupted copy left next to the workspace it was copying.
-    job = make_job(tmp_path)
+def test_a_partial_copy_this_cleanup_claimed_beside_the_live_workspace_is_discarded_before_the_rename(
+    tmp_path: Path,
+) -> None:
+    # Given staging an interrupted copy left next to the workspace it was copying, under the claim made before it.
+    job, history = make_job(tmp_path)
     workspace = fill_workspace(job)
     staging = job.archive_path.with_name(f".{job.archive_path.name}.pending")
     staging.mkdir(parents=True)
     (staging / "partial").write_text("unfinished")
+    job.archive_path.with_name(f".{job.archive_path.name}.claim").write_text(str(job.agent_id))
     # When the archive is published.
-    publish_deletion_archive(job)
-    # Then the archive is the workspace alone, without the partial copy.
-    assert_one_full_archive(job, workspace)
+    publish_deletion_archive(job, history)
+    # Then the archive is the workspace alone, without the partial copy, and the claim is gone.
+    assert_one_full_archive(job, history, workspace)
 
 
-def test_an_in_place_publication_needs_no_headroom(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Given a host disk short of its headroom and the archive on the workspace's filesystem.
-    job = make_job(tmp_path)
-    disk = full_disk(monkeypatch)
-    # When the archive is published, it is a rename and the disk is never asked.
-    publish_deletion_archive(job)
+def test_an_in_place_publication_holds_room_for_the_history_alone_never_for_the_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a workspace ten times the history, a host disk with room beyond its floor for the history and no more, and
+    # the archive on the workspace's filesystem.
+    job, history = make_job(tmp_path)
+    (job.workspace_path / "big.bin").write_bytes(bytes(10 * job.history_bytes))
+    disk = fake_disk(monkeypatch, free=FLOOR + job.history_bytes)
+    # When the archive is published, it is a rename and only the history is asked of the disk.
+    publish_deletion_archive(job, history)
+    assert (job.archive_path / "big.bin").stat().st_size == 10 * job.history_bytes
+    assert disk.asked == [job.archive_path.parent]
+
+
+def test_an_in_place_publication_short_of_room_for_its_history_leaves_the_workspace_and_claims_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a host disk one byte short of its floor and the frozen history, and the archive on the workspace's filesystem.
+    job, history = make_job(tmp_path)
+    disk = fake_disk(monkeypatch, free=FLOOR + job.history_bytes - 1)
+    # When the archive is published.
+    with pytest.raises(OSError) as refused:
+        publish_deletion_archive(job, history)
+    # Then it failed as a full disk before claiming, staging or moving anything.
+    assert refused.value.errno == errno.ENOSPC
+    assert list(job.archive_path.parent.iterdir()) == []
+    assert (job.workspace_path / "SOUL.md").read_text() == "Workspace"
+    # And the replay publishes the archive once the disk has room for exactly the history.
+    disk.free = FLOOR + job.history_bytes
+    publish_deletion_archive(job, history)
     assert (job.archive_path / "SOUL.md").read_text() == "Workspace"
-    assert disk.asked == []
+    assert not job.workspace_path.exists()
 
 
 def test_writer_discovery_emits_all_and_the_ownership_label_filter_with_real_sdk(monkeypatch):
@@ -317,49 +329,6 @@ def test_label_discovery_does_not_remove_a_foreign_inspected_guest(monkeypatch):
         _remove_remaining_writers(client, agent_id)
     # Then neither stop nor remove reaches a foreign guest.
     assert calls == []
-
-
-class CleanupQueue:
-    """One job's deletion cleanup row; `progressed` records each (completed, error) the cleanup reports."""
-
-    def __init__(self, job: AgentDeletionCleanupRecord) -> None:
-        self.job = job
-        self.progressed: list[tuple[bool, str | None]] = []
-
-    async def get_pending(self, _agent_id: UUID) -> AgentDeletionCleanupRecord | None:
-        return self.job
-
-    async def begin_attempt(self, _agent_id: UUID) -> None:
-        return None
-
-    async def progress(self, _agent_id: UUID, *, completed: bool = False, error: str | None = None) -> None:
-        self.progressed.append((completed, error))
-
-
-type SnapshotDeletion = tuple[AgentDeletionCleanupRecord, CleanupQueue, MemoryStore]
-
-
-@pytest.fixture
-def snapshot_deletion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SnapshotDeletion:
-    """A deletion whose guest is gone, an S3 primary holding the agent's snapshots, and both switches off."""
-    job = make_job(tmp_path)
-    queue = CleanupQueue(job)
-    store = MemoryStore({f"{agent_prefix(job.agent_id)}snapshot": b"archive", f"{agent_prefix(uuid4())}other": b"kept"})
-
-    async def removed(_agent: AgentRecord) -> bool:
-        return True
-
-    async def no_writers(*_args: object, **_options: object) -> None:
-        return None
-
-    monkeypatch.setattr(cleanup_module, "cleanup", queue)
-    monkeypatch.setattr(cleanup_module, "run_docker", no_writers)
-    monkeypatch.setattr(cleanup_module.agent_manager, "docker_client", SimpleNamespace())
-    monkeypatch.setattr(cleanup_module.agent_manager, "remove_container", removed)
-    monkeypatch.setattr(workspace_mirror, "get_storage_backend", lambda: store)
-    monkeypatch.setattr(get_settings(), "WORKSPACE_MIRROR_ENABLED", False)
-    monkeypatch.setattr(get_settings(), "AGENT_STATE_SNAPSHOT_ENABLED", False)
-    return job, queue, store
 
 
 async def test_deletion_deletes_the_agents_snapshots_with_snapshots_off_before_it_completes(
@@ -439,8 +408,8 @@ def test_expiry_finishes_an_interrupted_removal_of_the_agents_archive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Given a published archive whose removal died part way, its identity marker already gone.
-    job = make_job(tmp_path)
-    publish_deletion_archive(job)
+    job, history = make_job(tmp_path)
+    publish_deletion_archive(job, history)
 
     def dying(path: Path) -> None:
         (path / ".deletion-cleanup").unlink()

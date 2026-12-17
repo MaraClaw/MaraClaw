@@ -22,12 +22,13 @@ from app.services.channels.media_limits import (
     MediaBudget,
     MediaTooLargeError,
     limit_attachments,
-    read_capped,
     skipped_attachments_note,
+    spool_capped,
     too_large_note,
 )
+from app.services.channels.media_spool import media_spool
 from app.services.channels.teams_auth import is_bot_framework_service_url
-from app.services.storage import store_agent_upload
+from app.services.storage import store_agent_upload_source
 
 FILE_DOWNLOAD = "application/vnd.microsoft.teams.file.download.info"
 
@@ -114,32 +115,35 @@ async def accept_teams_media(
                     "send the file in personal chat with supportsFiles enabled",
                 )
             origin = f"https://{urlsplit(media.service_url).netloc}"
-        try:
-            limit = budget.limit_for(filename)
-            if item.content_type != FILE_DOWNLOAD:
-                if token is None:
-                    token = await get_token()
-                if token is None or not token:
-                    raise HTTPException(422, "Teams attachment download requires a valid Bot Framework bot credential")
-                headers["Authorization"] = f"Bearer {token}"
-            async with (
-                public_http_client(timeout=30, origin=origin) as client,
-                client.stream("GET", url, headers=headers) as response,
-            ):
-                if response.status_code in (401, 403):
-                    raise HTTPException(422, "Teams attachment access expired or was denied; attach the file again")
-                data = await read_capped(response, limit)
-            budget.spend(len(data))
-        except MediaTooLargeError as error:
-            budget.spend(error.read)
-            parts.append(too_large_note(filename, error.limit))
-            continue
-        _, path, _ = await store_agent_upload(
-            event.agent_id,
-            filename,
-            data,
-            content_type=None if item.content_type == FILE_DOWNLOAD else item.content_type,
-        )
+        with media_spool() as spool:
+            try:
+                limit = budget.limit_for(filename)
+                if item.content_type != FILE_DOWNLOAD:
+                    if token is None:
+                        token = await get_token()
+                    if token is None or not token:
+                        raise HTTPException(
+                            422, "Teams attachment download requires a valid Bot Framework bot credential"
+                        )
+                    headers["Authorization"] = f"Bearer {token}"
+                async with (
+                    public_http_client(timeout=30, origin=origin) as client,
+                    client.stream("GET", url, headers=headers) as response,
+                ):
+                    if response.status_code in (401, 403):
+                        raise HTTPException(422, "Teams attachment access expired or was denied; attach the file again")
+                    await spool_capped(response, spool, limit)
+            except MediaTooLargeError as error:
+                budget.spend(error.read)
+                parts.append(too_large_note(filename, error.limit))
+                continue
+            budget.spend(spool.size)
+            _, path, _ = await store_agent_upload_source(
+                event.agent_id,
+                filename,
+                spool.source(),
+                content_type=None if item.content_type == FILE_DOWNLOAD else item.content_type,
+            )
         refs.append(ChatAttachment(path=path, name=PurePosixPath(path).name))
         parts.append(f"[file: {path}]")
     if skipped:

@@ -1278,7 +1278,8 @@ ON company_transfer_runtime_cleanup(created_at,agent_id) WHERE state='pending'$d
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_company_transfer_cleanup_due
 ON company_transfer_runtime_cleanup(next_attempt_at,agent_id) WHERE state='pending'$ddl$);
 
--- No foreign keys: cleanup must survive agent, user and tenant deletion.
+-- No foreign keys to agents, users or tenants: cleanup must survive their deletion. The history pieces below belong to
+-- their job alone.
 CREATE TABLE IF NOT EXISTS agent_deletion_cleanup (
     agent_id UUID PRIMARY KEY,
     name TEXT NOT NULL,
@@ -1287,14 +1288,55 @@ CREATE TABLE IF NOT EXISTS agent_deletion_cleanup (
     container_id TEXT,
     workspace_path TEXT NOT NULL,
     archive_path TEXT NOT NULL UNIQUE,
-    task_history TEXT NOT NULL,
+    -- How many pieces the frozen task history has and how many bytes they add up to; the pieces are in
+    -- agent_deletion_history until the job completes.
+    history_pieces INTEGER NOT NULL DEFAULT 0 CHECK (history_pieces >= 0),
+    history_bytes BIGINT NOT NULL DEFAULT 0 CHECK (history_bytes >= 0),
     phase TEXT NOT NULL DEFAULT 'pending' CHECK (phase IN ('pending', 'removing', 'archiving', 'completed')),
     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     last_error TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     completed_at TIMESTAMPTZ,
-    CHECK ((phase = 'completed') = (completed_at IS NOT NULL))
+    CHECK ((phase = 'completed') = (completed_at IS NOT NULL)),
+    CONSTRAINT ck_agent_deletion_cleanup_history CHECK ((history_pieces = 0) = (history_bytes = 0))
 );
+
+-- The task history frozen with the job, as the bytes of task_history.json cut into pieces of at most 64 KiB: the file
+-- is the pieces' bodies joined in seq order, so the archive is written and checked a bounded page at a time. The
+-- bound is the table's own (a page of pieces is bounded by its row count only because no piece can be larger).
+CREATE TABLE IF NOT EXISTS agent_deletion_history (
+    agent_id UUID NOT NULL REFERENCES agent_deletion_cleanup(agent_id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL CHECK (seq > 0),
+    body BYTEA NOT NULL CHECK (octet_length(body) BETWEEN 1 AND 65536),
+    PRIMARY KEY (agent_id, seq)
+);
+
+-- Explicit legacy upgrade: jobs created before the history was kept as pieces hold the whole text in task_history. The
+-- text of every job still outstanding moves into pieces (the size they had when it moved), completed jobs drop theirs
+-- (their archive holds it), and the column goes. A rerun finds no such column and skips.
+DO $$ BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'agent_deletion_cleanup' AND column_name = 'task_history'
+    ) THEN
+        ALTER TABLE agent_deletion_cleanup
+            ADD COLUMN history_pieces INTEGER NOT NULL DEFAULT 0 CHECK (history_pieces >= 0),
+            ADD COLUMN history_bytes BIGINT NOT NULL DEFAULT 0 CHECK (history_bytes >= 0);
+        INSERT INTO agent_deletion_history (agent_id, seq, body)
+        SELECT c.agent_id, row_number() OVER (PARTITION BY c.agent_id ORDER BY cut),
+               substring(convert_to(c.task_history, 'UTF8') FROM cut + 1 FOR 65536)
+        FROM agent_deletion_cleanup c
+        CROSS JOIN LATERAL generate_series(0, octet_length(convert_to(c.task_history, 'UTF8')) - 1, 65536) AS cut
+        WHERE c.phase <> 'completed';
+        UPDATE agent_deletion_cleanup c SET history_pieces = h.pieces, history_bytes = h.bytes
+        FROM (SELECT agent_id, count(*) AS pieces, sum(octet_length(body)) AS bytes
+              FROM agent_deletion_history GROUP BY agent_id) h
+        WHERE h.agent_id = c.agent_id;
+        ALTER TABLE agent_deletion_cleanup
+            ADD CONSTRAINT ck_agent_deletion_cleanup_history CHECK ((history_pieces = 0) = (history_bytes = 0)),
+            DROP COLUMN task_history;
+    END IF;
+END $$;
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_deletion_cleanup_pending
 ON agent_deletion_cleanup(attempts,created_at,agent_id) WHERE phase <> 'completed'$ddl$);

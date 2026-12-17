@@ -208,6 +208,7 @@ async def _fetch_all(claim: DiscordIntakeClaim, event: submissions.ChannelEvent,
         if (known := confirmed.get(ordinal)) is not None:
             outcomes.append(known)
             continue
+        remaining = budget.remaining
         try:
             item = await _fetch(event, attachment, budget, ordinal)
         except (httpx.TransportError, httpx.HTTPStatusError, MediaDeadlineError) as error:
@@ -216,8 +217,11 @@ async def _fetch_all(claim: DiscordIntakeClaim, event: submissions.ChannelEvent,
             if not final:
                 _ = await discord_intake_dao.retry(claim, type(error).__name__)
                 return None
-            # The last attempt keeps what it has: the file is left out with a note and the turn still goes ahead.
-            item = SkippedMedia(ordinal=ordinal, read=0, note=deadline_note(attachment.filename))
+            # The last attempt keeps what it has: the file is left out with a note and the turn still goes ahead. The
+            # aborted read was charged to the budget, so later files meet what is left, and the row keeps its cost.
+            item = SkippedMedia(
+                ordinal=ordinal, read=remaining - budget.remaining, note=deadline_note(attachment.filename)
+            )
         if not await discord_intake_dao.confirm_media(claim, item):
             return None
         outcomes.append(item)

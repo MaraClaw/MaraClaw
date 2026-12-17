@@ -29,7 +29,13 @@ from app.services.llm.base import (
     ToolCallbackData,
     ToolDefinition,
 )
-from app.services.llm.retry_policy import StreamDelivery, call_with_retry, raise_for_status, stream_http_error
+from app.services.llm.retry_policy import (
+    StreamDelivery,
+    StreamIncompleteError,
+    call_with_retry,
+    raise_for_status,
+    stream_http_error,
+)
 from app.services.llm.stream_deadline import deadline_lines
 from app.services.llm.types import LLMMessage, LLMResponse, LLMToolCall, LLMUsage
 
@@ -277,7 +283,12 @@ class AnthropicClient(LLMClient):
         on_tool_delta: ToolCallback | None,
         on_thinking: ThinkingCallback | None,
     ) -> LLMResponse:
-        """One streaming attempt. Its accumulators are local, so a retry starts clean."""
+        """One streaming attempt. Its accumulators are local, so a retry starts clean.
+
+        Only ``message_stop`` finishes the message: a content block closing, ``message_delta`` carrying a stop reason
+        and a bare end of stream are not the end.
+        """
+        completed = False
         full_content = ""
         full_reasoning = ""
         full_signature: str | None = None
@@ -402,7 +413,11 @@ class AnthropicClient(LLMClient):
                     raise LLMError(f"Anthropic stream error ({error_info.get('type')}): {error_info.get('message')}")
 
                 elif current_event == "message_stop":
+                    completed = True
                     break
+
+        if not completed:
+            raise StreamIncompleteError("anthropic", "message_stop")
 
         # Normalize stop reason to OpenAI style (optional but helpful for consistency)
         if last_finish_reason == "end_turn":

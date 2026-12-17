@@ -19,6 +19,7 @@ from typing import BinaryIO, Final, override
 
 import anyio
 
+from app.services.agent_setup_lock import drain_on_cancel
 from app.services.storage_runtime.base import (
     ConditionalWriteResult,
     CopyRequest,
@@ -171,7 +172,8 @@ class LocalStorageBackend(StorageBackend):
                 info = publish_complete_file(root, relative, source)
                 return None if info is None else (info, _source_hash(source))
 
-            published = await self._in_thread(publish, key, abandon=False)
+            # Direct task cancellation can bypass AnyIO's shield. The caller closes its spool on return.
+            published = await drain_on_cancel(self._in_thread(publish, key, abandon=False))
             if published is None:
                 return ConditionalWriteResult(ok=False, conflict=True)
             if source.record_local_create is not None:

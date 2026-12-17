@@ -636,7 +636,7 @@ async def test_stream_message_without_a_sender_id_is_refused_before_any_download
     monkeypatch.setattr(wecom_media, "accept_channel_event", acceptance)
     monkeypatch.setattr(wecom_media, "is_channel_event_replay", acceptance)
     monkeypatch.setattr(wecom_media, "public_http_client", download)
-    monkeypatch.setattr(wecom_media, "store_agent_upload", store)
+    monkeypatch.setattr(wecom_media, "store_agent_upload_source", store)
     manager = WeComStreamManager()
     agent_id = uuid.uuid4()
     connection_config(monkeypatch, agent_id, "wecom")

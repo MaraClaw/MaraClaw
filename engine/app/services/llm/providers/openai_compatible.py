@@ -22,6 +22,7 @@ from app.core.json_types import (
     object_list_from_row,
 )
 from app.core.logging import logger
+from app.services.llm.answer_entry import answer_entry
 from app.services.llm.attribution import openrouter_attribution_headers
 from app.services.llm.base import (
     ChunkCallback,
@@ -32,7 +33,13 @@ from app.services.llm.base import (
     ToolCallbackData,
     ToolDefinition,
 )
-from app.services.llm.retry_policy import StreamDelivery, call_with_retry, raise_for_status, stream_http_error
+from app.services.llm.retry_policy import (
+    StreamDelivery,
+    StreamIncompleteError,
+    call_with_retry,
+    raise_for_status,
+    stream_http_error,
+)
 from app.services.llm.stream_deadline import deadline_lines
 from app.services.llm.types import LLMMessage, LLMResponse, LLMStreamChunk, LLMToolCall, LLMUsage
 
@@ -230,6 +237,8 @@ class OpenAICompatibleClient(LLMClient):
         Returns (chunk, new_in_think, new_tag_buffer, new_json_buffer).
         The json_buffer accumulates partial JSON from non-standard APIs that
         split a single JSON object across multiple data: lines.
+        A top-level ``error``, an ``error`` of the answer choice, or its ``finish_reason`` of ``error`` raises: a
+        failed answer is never a finished one (``length`` and ``content_filter`` are answers).
         """
         chunk = LLMStreamChunk()
 
@@ -274,14 +283,16 @@ class OpenAICompatibleClient(LLMClient):
         if (usage := data.get("usage")) is not None and usage:
             chunk.usage = _usage_from_json(data.get("usage"))
 
-        choices_raw = data.get("choices")
-        if not isinstance(choices_raw, list) or not choices_raw:
+        choice = answer_entry(data.get("choices"))
+        if choice is None:
             return chunk, in_think, tag_buffer, json_buffer
-
-        choice = _first_json_object(choices_raw)
+        if (choice_error := choice.get("error")) is not None and choice_error:
+            raise LLMError(f"Stream error: {choice_error}")
         delta = json_object_from(choice.get("delta"))
 
         finish_reason = json_as_str(choice.get("finish_reason"))
+        if finish_reason == "error":
+            raise LLMError("Stream error: the provider ended the answer with finish_reason 'error'")
         if finish_reason not in (None, ""):
             chunk.finish_reason = finish_reason
 
@@ -457,7 +468,12 @@ class OpenAICompatibleClient(LLMClient):
         on_tool_delta: ToolCallback | None,
         on_thinking: ThinkingCallback | None,
     ) -> LLMResponse:
-        """One streaming attempt. Its accumulators are local, so a retry starts clean."""
+        """One streaming attempt. Its accumulators are local, so a retry starts clean.
+
+        The stream is finished by the answer choice's ``finish_reason`` (``answer_entry``; another index is another
+        answer) or by the ``[DONE]`` marker, whichever arrives; a usage chunk after either is optional.
+        """
+        completed = False
         full_content = ""
         full_reasoning = ""
         tool_calls_data: list[LLMToolCall] = []
@@ -479,6 +495,7 @@ class OpenAICompatibleClient(LLMClient):
                 )
 
                 if chunk.is_finished:
+                    completed = True
                     break
 
                 if chunk.content:
@@ -528,6 +545,10 @@ class OpenAICompatibleClient(LLMClient):
 
                 if chunk.finish_reason not in (None, ""):
                     last_finish_reason = chunk.finish_reason
+                    completed = True
+
+        if not completed:
+            raise StreamIncompleteError("openai-compatible", "a finish_reason or [DONE]")
 
         # Clean up any remaining think tags
         full_content = re.sub(r"<think>[\s\S]*?</think>\s*", "", full_content).strip()

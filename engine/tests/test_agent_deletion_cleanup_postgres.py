@@ -19,10 +19,20 @@ from app.config import get_settings
 from app.core.domain.users import UserRole
 from app.db.session import connection_ctx
 from app.services import agent_deletion_archive, agent_deletion_cleanup, agent_stops, tenant_provisioning
+from app.services.agent_deletion_history import PAGE_PIECES
 from app.services.agent_manager import agent_manager
 from app.services.agent_setup_lock import setup_workspace_lock
 from app.services.guest_identity import GuestOwnershipError
 from deletion_content_pg import seed_deletion_branches, seed_deletion_content, surviving
+from deletion_history_pg import (
+    PAGED_LOGS,
+    exported_before_deletion,
+    frozen_bytes,
+    record_pages,
+    restamped,
+    seed_history,
+    walk_of,
+)
 from host_disk_fakes import cross_device
 
 if TYPE_CHECKING:
@@ -69,8 +79,12 @@ async def test_rejected_guest_removal_keeps_workspace_for_retry(deletion_pg: Del
 async def test_worker_replays_frozen_history_without_postcommit_callback(
     deletion_pg: DeletionPostgres, monkeypatch, tenant
 ):
-    # Given deletion with no surviving process-local callback.
+    # Given deletion with no surviving process-local callback, over tasks and logs whose timestamps tie, and so many
+    # logs that the frozen history spans several pages.
     await seed_deletion_content(deletion_pg)
+    _ = await seed_history(deletion_pg, tasks=3, logs=PAGED_LOGS)
+    exported = await exported_before_deletion(deletion_pg)
+    pages = record_pages(monkeypatch)
     monkeypatch.setattr(agent_stops, "schedule_background_task", drop_accelerator)
     actor = replace(deletion_pg.actor, role=UserRole.PLATFORM_ADMIN)
     # When deletion commits and a later worker reconciliation runs.
@@ -80,16 +94,21 @@ async def test_worker_replays_frozen_history_without_postcommit_callback(
         await agents_api.delete_agent(deletion_pg.agent_id, actor)
     assert deletion_pg.runtime_calls == []
     assert await deletion_pg.rows("SELECT id FROM tasks WHERE agent_id=%s", (deletion_pg.agent_id,)) == []
-    frozen = (await deletion_pg.rows("SELECT task_history FROM agent_deletion_cleanup"))[0]["task_history"]
-    assert isinstance(frozen, str)
+    frozen = await frozen_bytes(deletion_pg)
+    assert frozen == restamped(exported, frozen)
+    pieces = len(await deletion_pg.rows("SELECT seq FROM agent_deletion_history"))
+    assert pieces > PAGE_PIECES
     monkeypatch.setattr(agent_stops.agent_dao, "prepare_container_stops", AsyncMock(return_value=[]))
     monkeypatch.setattr(agent_stops, "sweep_orphan_containers", AsyncMock())
     await agent_stops.reconcile_stopped_containers(datetime.now(UTC))
     await agent_stops.reconcile_stopped_containers(datetime.now(UTC))
-    # Then one complete archive survives even after all task/log/tenant rows are gone.
+    # Then one complete archive survives even after all task/log/tenant rows are gone, the exporter's text to the byte.
     archive = deletion_pg.runtime_root / "archive" / str(deletion_pg.agent_id)
-    assert (archive / "task_history.json").read_text() == frozen
-    assert json.loads(frozen)["tasks"][0]["logs"][0]["content"] == "Completed"
+    assert (archive / "task_history.json").read_bytes() == frozen
+    # And the worker read the history page by page, each full page followed by a nonempty one, down to the empty page.
+    assert pages == walk_of(pieces)
+    assert json.loads(frozen)["tasks"][-1]["logs"][0]["content"] == "Completed"
+    assert await deletion_pg.rows("SELECT agent_id FROM agent_deletion_history") == []
     assert (archive / "SOUL.md").exists()
     assert deletion_pg.runtime_calls == [("remove", deletion_pg.agent_id), ("archive", deletion_pg.agent_id)]
     assert await deletion_pg.rows("SELECT phase, attempts FROM agent_deletion_cleanup") == [
@@ -108,7 +127,7 @@ async def test_interrupted_archive_replays_to_the_same_target(deletion_pg: Delet
     await agents_api.delete_agent(deletion_pg.agent_id, replace(deletion_pg.actor, role=UserRole.PLATFORM_ADMIN))
     archive = deletion_pg.runtime_root / "archive" / str(deletion_pg.agent_id)
     source = deletion_pg.runtime_root / str(deletion_pg.agent_id)
-    history = (await deletion_pg.rows("SELECT task_history FROM agent_deletion_cleanup"))[0]["task_history"]
+    history = await frozen_bytes(deletion_pg)
 
     class ProcessDeath(BaseException):
         pass
@@ -162,7 +181,7 @@ async def test_interrupted_archive_replays_to_the_same_target(deletion_pg: Delet
     monkeypatch.setattr(agent_deletion_cleanup.cleanup, "progress", progress)
     await agent_deletion_cleanup.reconcile_deletion_cleanup()
     # Then publication is atomic, frozen and unique, and a partial source deletion loses nothing.
-    assert (archive / "task_history.json").read_text() == history
+    assert (archive / "task_history.json").read_bytes() == history
     assert (archive / "SOUL.md").exists()
     assert not source.exists()
     assert list(archive.parent.iterdir()) == [archive]
@@ -199,8 +218,8 @@ async def test_snapshot_freezes_once_inside_the_owning_transaction(deletion_pg: 
         second = await agent_stops.snapshot_agent_teardown([agent])
         assert await agent_deletion_cleanup.cleanup.get_pending(agent.id) is None
     # Then the unique job retains its original consistent frozen history.
-    assert first[0].task_history == second[0].task_history
-    assert json.loads(first[0].task_history or "{}")["tasks"][0]["logs"][0]["content"] == "Completed"
+    assert first == second
+    assert json.loads(await frozen_bytes(deletion_pg))["tasks"][0]["logs"][0]["content"] == "Completed"
     assert len(await deletion_pg.rows("SELECT agent_id FROM agent_deletion_cleanup")) == 1
 
 
@@ -213,10 +232,10 @@ async def test_cancellation_drains_publication_under_the_workspace_lock(deletion
     loop = asyncio.get_running_loop()
     publish = agent_deletion_cleanup.publish_deletion_archive
 
-    def publishing(job):
+    def publishing(job, history):
         loop.call_soon_threadsafe(started.set)
         assert release.wait(5)
-        publish(job)
+        publish(job, history)
 
     monkeypatch.setattr(agent_deletion_cleanup, "publish_deletion_archive", publishing)
     # When shutdown cancels the consumer during publication.
@@ -262,9 +281,9 @@ async def seed_cleanup_job(deletion_pg: DeletionPostgres, *, phase: str, days_ag
         (workspace / "SOUL.md").write_text("Pending")
     async with deletion_pg.pool.connection() as raw:
         await raw.execute(
-            "INSERT INTO agent_deletion_cleanup (agent_id, name, creator_id, workspace_path, archive_path, task_history, "
+            "INSERT INTO agent_deletion_cleanup (agent_id, name, creator_id, workspace_path, archive_path, "
             "phase, attempts, created_at, completed_at) VALUES (%(id)s, 'Agent', %(creator)s, %(workspace)s, "
-            "%(archive)s, '{}', %(phase)s, 1, now() - make_interval(days => %(days)s::int), "
+            "%(archive)s, %(phase)s, 1, now() - make_interval(days => %(days)s::int), "
             "CASE WHEN %(phase)s::text = 'completed' THEN now() - make_interval(days => %(days)s::int) END)",
             {
                 "id": agent_id,

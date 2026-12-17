@@ -36,6 +36,7 @@ from .base import ChunkCallback, LLMError, ThinkingCallback, ToolCallback, ToolC
 from .failover import FailoverErrorType, classify_error
 from .finish import FINISH_PROTOCOL_REMINDER, FINISH_TOOL_DEFINITION, find_finish_call
 from .provider_health import ProviderUnavailableError, ensure_available, guarded
+from .retry_policy import StreamDelivery
 from .turn import ModelBundle, TurnContext
 from .types import LLMContentPart, LLMResponse, LLMToolCall, OpenAIMessage, ToolPayload
 from .utils import LLMMessage, create_fresh_llm_client_from_model, get_max_tokens
@@ -784,6 +785,9 @@ async def call_llm_with_failover(
         if on_tool_call:
             await on_tool_call(data)
 
+    # Thinking and tool deltas the caller has seen are output a fallback model would replay.
+    streamed = StreamDelivery(None, on_tool_delta, on_thinking)
+
     # Try primary model
     primary_result = await call_llm(
         primary_model,
@@ -795,8 +799,8 @@ async def call_llm_with_failover(
         session_id=session_id,
         on_chunk=_wrapped_on_chunk,
         on_tool_call=_wrapped_on_tool_call,
-        on_tool_delta=on_tool_delta,
-        on_thinking=on_thinking,
+        on_tool_delta=streamed.on_tool_delta,
+        on_thinking=streamed.on_thinking,
         supports_vision=supports_vision,
         skip_tools=skip_tools,
         on_code_output=on_code_output,
@@ -804,6 +808,8 @@ async def call_llm_with_failover(
         system_prompt_suffix=system_prompt_suffix,
         turn=turn,
     )
+    if streamed.delivered:
+        guard.mark_streaming_started()
 
     # Check if we need to failover
     if not is_retryable_error(primary_result):

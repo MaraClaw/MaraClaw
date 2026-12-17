@@ -107,7 +107,7 @@ async def test_provider_media_keeps_quota_failure_typed(monkeypatch, tmp_path, m
     name = "discord_gateway" if module is discord_media else "teams" if module is teams_media else "google_chat"
     case = media_case(name, monkeypatch, tmp_path)
     failure = StorageQuotaError("quota-canary")
-    monkeypatch.setattr(module, "store_agent_upload", AsyncMock(side_effect=failure))
+    monkeypatch.setattr(module, "store_agent_upload_source", AsyncMock(side_effect=failure))
     with pytest.raises(StorageQuotaError) as error:
         await case.invoke(monkeypatch, "caption")
     assert error.value is failure

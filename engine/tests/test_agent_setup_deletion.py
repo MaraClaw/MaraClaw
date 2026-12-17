@@ -13,13 +13,16 @@ from app.records.agent import AgentRecord
 from app.records.agent_deletion_cleanup import AgentDeletionCleanupRecord
 from app.services import agent_deletion_cleanup, agent_stops
 from app.services.agent_setup_lock import setup_workspace_lock
+from deletion_archive_fixtures import MemoryHistory, roomy_disk
 
 
 async def test_deletion_defers_busy_cross_process_writer_and_archives_its_late_output(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     # Given durable cleanup and a real process still writing under the workspace flock.
+    _ = roomy_disk(monkeypatch)
     agent = AgentRecord(id=uuid4(), name="Deleted", creator_id=uuid4())
+    history = MemoryHistory(data=b'{"tasks":[]}')
     job = AgentDeletionCleanupRecord(
         agent_id=agent.id,
         name=agent.name,
@@ -28,7 +31,8 @@ async def test_deletion_defers_busy_cross_process_writer_and_archives_its_late_o
         container_id=agent.container_id,
         workspace_path=tmp_path / str(agent.id),
         archive_path=tmp_path / "_archived" / f"{agent.id}_deleted",
-        task_history='{"tasks":[]}',
+        history_pieces=len(history.pieces()),
+        history_bytes=len(history.data),
     )
     pending = {agent.id: job}
 
@@ -42,6 +46,7 @@ async def test_deletion_defers_busy_cross_process_writer_and_archives_its_late_o
     remove_container = AsyncMock(return_value=True)
     monkeypatch.setattr(agent_deletion_cleanup.cleanup, "get_pending", AsyncMock(side_effect=pending.get))
     monkeypatch.setattr(agent_deletion_cleanup.cleanup, "pending", AsyncMock(side_effect=lambda: list(pending)))
+    monkeypatch.setattr(agent_deletion_cleanup.cleanup, "history_page", history.history_page)
     monkeypatch.setattr(agent_deletion_cleanup.cleanup, "begin_attempt", begin_attempt)
     monkeypatch.setattr(agent_deletion_cleanup.cleanup, "progress", report_progress)
     monkeypatch.setattr(
@@ -62,9 +67,7 @@ async def test_deletion_defers_busy_cross_process_writer_and_archives_its_late_o
         assert parent in ready, f"writer did not signal readiness: exitcode={process.exitcode}"
         assert parent.recv() == "writing"
         # When the accelerator encounters the busy lock, it returns without consuming the job.
-        await asyncio.wait_for(
-            agent_stops.teardown_deleted_agents((agent_stops.AgentTeardown(agent, job.task_history),)), 5
-        )
+        await asyncio.wait_for(agent_stops.teardown_deleted_agents((agent_stops.AgentTeardown(agent),)), 5)
         assert pending == {agent.id: job}
         begin_attempt.assert_not_awaited()
         report_progress.assert_not_awaited()
@@ -85,7 +88,7 @@ async def test_deletion_defers_busy_cross_process_writer_and_archives_its_late_o
         archived = list((tmp_path / "_archived").glob("*/late.md"))
         assert len(archived) == 1
         assert archived[0].read_bytes() == b"late thread output"
-        assert (job.archive_path / "task_history.json").read_text() == job.task_history
+        assert (job.archive_path / "task_history.json").read_bytes() == history.data
     finally:
         if process.is_alive():
             process.terminate()

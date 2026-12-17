@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import random
 import tempfile
 import tracemalloc
 import zlib
@@ -47,6 +48,7 @@ from channel_media_fixtures import (
     set_ack_budget,
     set_attachment_limit,
 )
+from channel_source_fixtures import Chunked, slices
 
 __all__ = ["ack_clock"]
 
@@ -661,3 +663,160 @@ async def test_webhook_attachments_are_stored_from_the_spool_once_the_response_i
     assert source.stream.closed
     with (tmp_path / key).open("rb") as stored:
         assert hashlib.file_digest(stored, "sha256").hexdigest() == hashlib.sha256(b"x" * BODY_BYTES).hexdigest()
+
+
+def encoded(encoding: str, payload: bytes) -> bytes:
+    """``payload`` as an HTTP body in the given coding: gzip, zlib-wrapped deflate or the raw deflate some servers send."""
+    wire = gzip.compress(payload) if encoding == "gzip" else zlib.compress(payload)
+    return wire[2:-4] if encoding == "raw-deflate" else wire
+
+
+def coding(encoding: str) -> dict[str, str]:
+    return {"content-encoding": "deflate" if encoding == "raw-deflate" else encoding}
+
+
+def decoded_prefix(encoding: str, arrived: bytes) -> bytes:
+    """Everything a zlib decoder can produce from the wire bytes that arrived."""
+    wbits = {"gzip": zlib.MAX_WBITS | 16, "deflate": zlib.MAX_WBITS, "raw-deflate": -zlib.MAX_WBITS}[encoding]
+    return zlib.decompressobj(wbits).decompress(arrived)
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", "raw-deflate"])
+@pytest.mark.parametrize("cut", ["header", "middle", "last_byte"])
+async def test_a_compressed_body_cut_short_is_refused_with_what_it_pulled_still_measured(encoding, cut):
+    # Given: a compressed stream whose wire stops before its end marker, though the part that arrived still decodes
+    wire = encoded(encoding, random.Random(7).randbytes(40_000))
+    arrived = wire[: {"header": 2, "middle": len(wire) // 2, "last_byte": len(wire) - 1}[cut]]
+    prefix = decoded_prefix(encoding, arrived)
+    # When: it is read into a spool
+    with media_spool() as spool:
+        body = Chunked(slices(arrived, 1000))
+        async with streamed(lambda _: httpx.Response(200, headers=coding(encoding), stream=body)) as response:
+            with pytest.raises(httpx.DecodingError, match="Truncated"):
+                await spool_capped(response, spool, LIMIT)
+        # Then: the abort held nothing back and dropped nothing, so a caller that carries on can charge what was pulled
+        assert (spool.size, spool.sha256) == (len(prefix), hashlib.sha256(prefix).hexdigest())
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", "raw-deflate"])
+async def test_read_capped_refuses_a_compressed_body_cut_short(encoding):
+    # Given: the same stream missing only its last byte
+    wire = encoded(encoding, random.Random(7).randbytes(40_000))[:-1]
+    # When / Then: the bytes adapter never hands back the shorter body
+    with pytest.raises(httpx.DecodingError, match="Truncated"):
+        await read(lambda _: httpx.Response(200, headers=coding(encoding), stream=Chunked(slices(wire, 1000))))
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", "raw-deflate"])
+async def test_a_cut_short_body_already_past_the_limit_is_still_oversize_and_charged(encoding):
+    # Given: more than the limit decodes before the wire stops
+    limit = READ_CHUNK_BYTES
+    wire = encoded(encoding, random.Random(8).randbytes(4 * limit))[:-1]
+    budget = MediaBudget()
+    # When
+    body = Chunked(slices(wire, 4096))
+    async with streamed(lambda _: httpx.Response(200, headers=coding(encoding), stream=body)) as response:
+        with media_spool() as spool, pytest.raises(MediaTooLargeError) as raised:
+            await spool_capped(response, spool, limit, budget)
+    # Then: it is oversize as before, and the aborted read is charged to the event
+    assert limit < raised.value.read <= limit + READ_CHUNK_BYTES
+    assert spool.size <= limit
+    budget.spend(raised.value.read)
+    assert budget.remaining == EVENT_MAX_BYTES - raised.value.read
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate"])
+async def test_an_empty_body_labelled_compressed_stays_an_empty_body(encoding):
+    # Given / When / Then: no wire bytes at all is not a prefix of anything, as before
+    assert await read(lambda _: httpx.Response(200, headers=coding(encoding), stream=Chunked([]))) == b""
+
+
+@pytest.mark.parametrize(("encoding", "tail"), [("gzip", 8), ("deflate", 4), ("raw-deflate", 1)])
+async def test_a_complete_compressed_body_whose_last_bytes_arrive_alone_is_accepted(encoding, tail):
+    # Given: a complete stream whose trailer comes in a chunk of its own
+    payload = random.Random(9).randbytes(30_000)
+    wire = encoded(encoding, payload)
+    # When / Then
+    assert (
+        await read(
+            lambda _: httpx.Response(200, headers=coding(encoding), stream=Chunked([wire[:-tail], wire[-tail:]]))
+        )
+        == payload
+    )
+
+
+async def test_spool_capped_refuses_a_declared_size_the_spool_has_no_room_for():
+    # Given: a spool already holding three quarters of the limit, as when one body arrives in ranges
+    stream = CountingStream(total=LIMIT)
+    # When: the next response declares half the limit
+    with media_spool() as spool:
+        spool.write(b"a" * (3 * LIMIT // 4))
+        async with streamed(
+            lambda _: httpx.Response(200, headers={"content-length": str(LIMIT // 2)}, stream=stream)
+        ) as response:
+            with pytest.raises(MediaTooLargeError) as raised:
+                await spool_capped(response, spool, LIMIT)
+    # Then: it is refused before a byte is read, and what the spool held counts as read
+    assert (raised.value.limit, raised.value.read, stream.consumed) == (LIMIT, 3 * LIMIT // 4, 0)
+
+
+async def test_spool_capped_bounds_the_total_not_each_response():
+    # Given: the same spool, and a next response that never states its length
+    stream = CountingStream(total=LIMIT)
+    with media_spool() as spool:
+        spool.write(b"a" * (3 * LIMIT // 4))
+        # When
+        async with streamed(lambda _: httpx.Response(200, stream=stream)) as response:
+            with pytest.raises(MediaTooLargeError) as raised:
+                await spool_capped(response, spool, LIMIT)
+        # Then: it stopped one chunk past the total, and the spool never held more than the limit
+        assert spool.size <= LIMIT
+    assert LIMIT < raised.value.read <= LIMIT + READ_CHUNK_BYTES
+
+
+async def test_spool_capped_refuses_a_body_already_in_memory_that_overflows_the_spool():
+    # Given: a spool at three quarters of the limit and a response HTTPX already decoded, half the limit long
+    with media_spool() as spool:
+        spool.write(b"a" * (3 * LIMIT // 4))
+        async with streamed(lambda _: httpx.Response(200, content=b"b" * (LIMIT // 2))) as response:
+            # When / Then
+            with pytest.raises(MediaTooLargeError) as raised:
+                await spool_capped(response, spool, LIMIT)
+        assert spool.size == 3 * LIMIT // 4
+    assert raised.value.limit == LIMIT
+
+
+async def test_spool_capped_accepts_responses_that_fill_the_spool_exactly():
+    # Given: a spool at three quarters of the limit
+    with media_spool() as spool:
+        spool.write(b"a" * (3 * LIMIT // 4))
+        # When: the next response is exactly the quarter that is left
+        async with streamed(lambda _: httpx.Response(200, stream=CountingStream(total=LIMIT // 4))) as response:
+            await spool_capped(response, spool, LIMIT)
+        # Then
+        assert spool.size == LIMIT
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"Content-Range": "bytes 0-9/10"}, {"Content-Range": "bytes 4-9/10"}, {"Content-Range": "not a range"}],
+    ids=["bare", "from the start", "from the middle", "malformed"],
+)
+async def test_a_partial_answer_is_refused_unread_unless_the_caller_asked_for_a_range(headers):
+    # Given: a 206 on a request that carried no Range
+    unasked = Chunked([b"0123456789"])
+    # When / Then: spool_capped refuses it before a byte is read, and so does the bytes adapter
+    with media_spool() as spool:
+        async with streamed(lambda _: httpx.Response(206, headers=headers, stream=unasked)) as response:
+            with pytest.raises(httpx.HTTPStatusError) as raised:
+                await spool_capped(response, spool, LIMIT)
+        assert (raised.value.response.status_code, spool.size, unasked.consumed) == (206, 0, 0)
+    with pytest.raises(httpx.HTTPStatusError):
+        _ = await read(lambda _: httpx.Response(206, headers=headers, stream=Chunked([b"0123456789"])))
+    # And: a caller that sent a Range opts in, and the answer is spooled as it came
+    with media_spool() as spool:
+        async with streamed(
+            lambda _: httpx.Response(206, headers=headers, stream=Chunked([b"0123456789"]))
+        ) as response:
+            await spool_capped(response, spool, LIMIT, allow_partial=True)
+        assert spool.size == len(b"0123456789")

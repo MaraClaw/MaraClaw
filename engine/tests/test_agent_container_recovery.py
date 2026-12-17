@@ -1,8 +1,10 @@
 import asyncio
 import errno
+import threading
 from collections.abc import Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -22,6 +24,7 @@ from app.db.connection import DbConnection
 from app.main import app as main_app
 from app.records.agent_start import AgentStartOperation
 from app.records.agent_start_retry import AgentStartRetryMetadata
+from app.runtime import thread_workers
 from app.services import (
     agent_container_recovery as recovery,
     agent_lifecycle as lifecycle,
@@ -34,7 +37,10 @@ from app.services.agent_start_store import PostgresStartStore
 from app.services.docker_capacity import DockerBusyError, DockerPriority, docker_priority
 from app.services.guest_admission import GuestStartStoppedError, GuestStartYieldedError
 from app.services.guest_identity import GuestOwnershipError
+from app.services.guest_io import GUEST_IO_LANE
 from app.services.openclaw_update_snapshot import snapshot_path
+from guest_config_fakes import saturate
+from guest_io_fixtures import BusyFiles
 from host_disk_fakes import full_disk
 from test_agent_start_retry import retry_metadata
 from test_openclaw_update_postgres import agent as insert_agent, member, tenant
@@ -52,7 +58,15 @@ ROLLED_BACK = [*CLEARED, "remove", "restore", "repin", "drop"]
 
 def new_state(**fields):
     return SimpleNamespace(
-        guests=[], present={CONFIGURED}, pins=[], removed=[], events=[], priorities=[], removal_fails=False, **fields
+        guests=[],
+        present={CONFIGURED},
+        pins=[],
+        removed=[],
+        events=[],
+        priorities=[],
+        threads=[],
+        removal_fails=False,
+        **fields,
     )
 
 
@@ -68,8 +82,10 @@ def fake_docker(monkeypatch, state):
     def traced(name):
         real = getattr(recovery, name)
 
+        @wraps(real)
         def call(agent_dir, run_id):
             state.events.append(name.removesuffix("_snapshot"))
+            state.threads.append(threading.current_thread().name)
             return real(agent_dir, run_id)
 
         return call
@@ -372,6 +388,94 @@ async def test_a_snapshot_failure_after_the_answer_parks_the_start_and_leaves_th
         assert disk.asked == [agent_dir.parent]
 
 
+@pytest.mark.parametrize("ending", ["published", "rolled back"])
+async def test_every_snapshot_step_of_a_recovery_runs_on_the_guest_lane_and_none_on_a_shared_worker(
+    recovering, monkeypatch, ending
+):
+    # Given a vanished pin and a recovery that publishes, or that a stop rolls back, on the guest lane.
+    app, agent, _agent_dir, state = recovering
+    files = BusyFiles(monkeypatch, recovery)
+    published = ending == "published"
+    if published:
+        monkeypatch.setattr(lifecycle.agent_manager, "start_container", start_fresh)
+    else:
+        forbid_start(monkeypatch)
+        monkeypatch.setattr(reconciler, "cleanup_cancelled_start", AsyncMock())
+        monkeypatch.setattr(lifecycle.start_store, "halted", AsyncMock(side_effect=[None, None, "cancelled"]))
+    # When a new container is requested.
+    response = await recover(app, agent)
+    # Then every snapshot step went through the guest lane, in order, and ran on one of its threads.
+    assert response.status_code == 202
+    assert files.admitted == (
+        ["drop_snapshot", "commit_snapshot"]
+        if published
+        else ["drop_snapshot", "commit_snapshot", "restore_snapshot", "drop_snapshot"]
+    )
+    assert state.events == (CLEARED if published else ROLLED_BACK)
+    assert [name.startswith("guest-io-lane") for name in state.threads] == [True] * len(files.admitted)
+
+
+@pytest.mark.parametrize("step", ["drop_snapshot", "commit_snapshot"])
+async def test_a_snapshot_the_guest_lane_turns_away_after_the_answer_is_a_retried_failure_that_leaves_the_pin(
+    recovering, monkeypatch, step
+):
+    # Given the pinned image vanished and the guest lane has no room for one snapshot step.
+    app, agent, agent_dir, state = recovering
+    forbid_start(monkeypatch)
+    fail = AsyncMock()
+    monkeypatch.setattr(lifecycle.start_store, "fail", fail)
+    files = BusyFiles(monkeypatch, recovery)
+    files.refusing = lambda name: name == step
+    # When a new container is requested.
+    response = await recover(app, agent)
+    # Then it was accepted, the failure is retried rather than parked, and the pin, the state and the disk are as they were.
+    assert response.status_code == 202
+    assert files.refused == [step]
+    assert fail.await_args is not None
+    assert fail.await_args.args[1] == "runtime_failed"
+    assert state.pins == []
+    assert state.runtime.committed.openclaw_image_id == PINNED
+    assert (agent_dir / "state.txt").read_text() == "before"
+    assert leftovers(agent.id, agent_dir) == []
+
+
+async def test_a_recovery_waiting_for_a_guest_lane_slot_when_the_runtime_shuts_down_is_a_retried_failure(
+    recovering, monkeypatch
+):
+    # Given every thread of the guest lane taken, so the recovery's first snapshot step waits for a slot.
+    app, agent, agent_dir, state = recovering
+    forbid_start(monkeypatch)
+    fail = AsyncMock()
+    monkeypatch.setattr(lifecycle.start_store, "fail", fail)
+    real = recovery.GUEST_IO_LANE
+    arrived = asyncio.Event()
+
+    class Arriving:
+        async def run(self, work, *, abandon_on_cancel=False):
+            arrived.set()
+            return await real.run(work, abandon_on_cancel=abandon_on_cancel)
+
+    monkeypatch.setattr(recovery, "GUEST_IO_LANE", Arriving())
+    held = saturate(GUEST_IO_LANE, GUEST_IO_LANE.size)
+    try:
+        response = await post(app, agent)
+        await asyncio.wait_for(arrived.wait(), 5)
+        # When the runtime shuts down its thread lanes.
+        await thread_workers.close_thread_lanes()
+        await lifecycle_http.settle()
+    finally:
+        thread_workers.reopen_thread_workers()
+        await held.release()
+    # Then the waiting step was refused, nothing was copied or re-pinned, and the failure is recorded for a retry.
+    assert response.status_code == 202
+    assert fail.await_args is not None
+    assert fail.await_args.args[1] == "runtime_failed"
+    assert state.events == []
+    assert state.runtime.committed.openclaw_image_id == PINNED
+    assert (agent_dir / "state.txt").read_text() == "before"
+    assert leftovers(agent.id, agent_dir) == []
+
+
 async def test_failed_start_stays_forward_with_the_guest_the_snapshot_and_the_cleared_pin(recovering, monkeypatch):
     # Given the new guest fails to start after writing state.
     app, agent, agent_dir, state = recovering
@@ -478,6 +582,29 @@ async def test_a_stop_after_the_pin_clear_rolls_back_in_order(recovering, monkey
     fail.assert_not_awaited()
 
 
+async def test_a_restore_the_guest_lane_turns_away_keeps_the_snapshot_and_the_cleared_pin(recovering, monkeypatch):
+    # Given a stop after the pin clear while the guest lane has no room for the restore.
+    app, agent, agent_dir, state = recovering
+    monkeypatch.setattr(reconciler, "cleanup_cancelled_start", AsyncMock())
+    files = BusyFiles(monkeypatch, recovery)
+    files.refusing = lambda name: name == "restore_snapshot"
+
+    async def start(_record):
+        (agent_dir / "state.txt").write_text("migrated")
+        raise GuestStartStoppedError("cancelled")
+
+    monkeypatch.setattr(lifecycle.agent_manager, "start_container", start)
+    # When a new container is requested.
+    response = await recover(app, agent)
+    # Then the rollback stops at the restore: the snapshot is kept, nothing is dropped and the pin stays cleared.
+    assert response.status_code == 202
+    assert files.refused == ["restore_snapshot"]
+    assert state.events == [*CLEARED, "remove"]
+    assert state.runtime.committed.openclaw_image_id is None
+    assert (agent_dir / "state.txt").read_text() == "migrated"
+    assert (snapshot_of(agent.id, agent_dir) / "state.txt").read_text() == "before"
+
+
 async def test_a_failed_writer_removal_keeps_the_snapshot_and_the_cleared_pin(recovering, monkeypatch):
     # Given a stop after the pin clear while the writer cannot be removed.
     app, agent, agent_dir, state = recovering
@@ -548,6 +675,25 @@ async def test_a_forward_failed_recovery_is_retried_as_a_plain_start(recovering,
     assert state.removed == []
     assert state.runtime.committed.container_id == "fresh"
     assert not snapshot.exists()
+
+
+async def test_a_snapshot_check_the_guest_lane_turns_away_answers_503_before_anything_begins(recovering, monkeypatch):
+    # Given a guest that is present with no pin, so the recovery looks for the snapshot a failed one leaves, and a full lane.
+    app, agent, _agent_dir, state = recovering
+    app.exception_handlers.update(main_app.exception_handlers)
+    state.runtime.committed = replace(state.runtime.committed, openclaw_image_id=None)
+    state.guests = [SimpleNamespace(id="still-here")]
+    forbid_start(monkeypatch)
+    begun = spy_begin(monkeypatch)
+    files = BusyFiles(monkeypatch, recovery)
+    files.refusing = lambda name: name == "exists"
+    # When a new container is requested.
+    response = await post(app, agent)
+    # Then the route answers 503 with a retry hint, and nothing was begun or changed.
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "storage_busy"
+    assert response.headers["Retry-After"] == "5"
+    assert (files.refused, begun, state.events, state.removed) == (["exists"], [], [], [])
 
 
 @pytest.mark.parametrize(("pin", "snapshot"), [(None, False), (PINNED, True)], ids=["no-snapshot", "pinned"])
@@ -905,6 +1051,26 @@ async def test_a_short_disk_after_the_answer_parks_the_operation_and_leaves_the_
     assert not real.snapshot.parent.exists()
     assert real.state.starts == []
     assert disk.asked == [real.agent_dir.parent]
+
+
+async def test_a_guest_lane_with_no_room_after_the_answer_schedules_a_retry_and_leaves_the_pin(real, monkeypatch):
+    # Given the pinned image vanished and the guest lane has no room for the snapshot copy.
+    files = BusyFiles(monkeypatch, recovery)
+    files.refusing = lambda name: name == "commit_snapshot"
+    # When the owner asks for a new container.
+    response = await real.click()
+    # Then the operation is pending with a retry scheduled as runtime_failed, and the pin and state are as they were.
+    operation = await real.operation()
+    metadata = await real.retry(operation)
+    assert response.status_code == 202
+    assert operation.state == "pending"
+    assert metadata.last_failure_code == "runtime_failed"
+    assert metadata.next_retry_at is not None
+    assert await real.pin() == PINNED
+    assert (real.agent_dir / "state.txt").read_text() == "before"
+    assert not real.snapshot.parent.exists()
+    assert real.state.starts == []
+    assert files.refused == ["commit_snapshot"]
 
 
 async def test_a_pin_changed_meanwhile_drops_the_snapshot_and_leaves_the_operation_pending(real, monkeypatch):

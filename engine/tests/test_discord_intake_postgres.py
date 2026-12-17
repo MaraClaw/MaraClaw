@@ -4,15 +4,22 @@ import anyio
 import httpx
 import pytest
 from tests.channel_media_fixtures import GatedStream, set_attachment_limit
+from tests.channel_source_fixtures import Chunked, ExactStream, bounded_body_reads, slices
 from tests.channel_submission_fixtures import channel_db, receipt_db
-from tests.discord_intake_fixtures import LAPSE, Crash, DiscordWorld, accepted, discord_world
+from tests.discord_intake_fixtures import DUE, LAPSE, Crash, DiscordWorld, accepted, discord_world
 
-__all__ = ["channel_db", "discord_world", "receipt_db"]
+__all__ = ["bounded_body_reads", "channel_db", "discord_world", "receipt_db"]
 
-from app.dao.discord_intake_dao import discord_intake_dao
+from app.core.json_types import json_object_from
+from app.dao.discord_intake_dao import MAX_ATTEMPTS, discord_intake_dao
 from app.db.session import transaction
 from app.services.channels import discord_intake, submissions
-from app.services.channels.media_limits import skipped_attachments_note
+from app.services.channels.media_limits import (
+    MediaBudget,
+    deadline_note,
+    skipped_attachments_note,
+    too_large_note,
+)
 
 
 async def test_a_restart_right_after_the_deferral_finishes_the_command_once(discord_world: DiscordWorld, monkeypatch):
@@ -231,3 +238,97 @@ async def test_an_application_changed_during_the_download_is_never_accepted(disc
     row = await world.intake()
     assert (row["phase"], row["reason"]) == ("failed", "channel_changed")
     assert await world.counts() == {"receipts": 0, "messages": 0, "intakes": 1}
+
+
+async def test_a_retry_resumes_after_the_confirmed_file_and_the_turn_is_accepted_once(
+    discord_world: DiscordWorld, bounded_body_reads
+):
+    # Given: a command with two files, the second of which the CDN drops on the first attempt
+    world = discord_world
+    first, second = world.attachment("report0.docx", 11), world.attachment("report1.docx", 12)
+    attempts: list[int] = []
+
+    def drops_once() -> httpx.Response:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise httpx.ReadError("connection reset")
+        return httpx.Response(200, stream=Chunked([b"second file"]))
+
+    world.host.files[world.path(first)] = lambda: httpx.Response(200, stream=Chunked([b"first file"]))
+    world.host.files[world.path(second)] = drops_once
+    assert (await world.post(world.interaction([first, second]))).status_code == 202
+    # When: the first pass stores the first file and loses the second
+    await discord_intake.run_pass()
+    # Then: only the first file's outcome is kept, and nothing was accepted
+    row = await world.intake()
+    assert (row["confirmed"], row["reason"]) == (1, "ReadError")
+    assert await world.counts() == {"receipts": 0, "messages": 0, "intakes": 1}
+    # When: the retry comes due and a worker resumes
+    await world.change(DUE)
+    await discord_intake.run_pass()
+    # Then: the first file was neither fetched nor uploaded again, and one receipt carries both
+    assert world.host.downloads() == [world.path(first), world.path(second), world.path(second)]
+    uploads = await world.storage.list_dir(f"{world.agent_id}/workspace/uploads")
+    assert sorted(entry.name for entry in uploads) == ["report0.docx", "report1.docx"]
+    assert await world.transcript() == accepted(
+        "[file: workspace/uploads/report0.docx]", "[file: workspace/uploads/report1.docx]"
+    )
+    assert await world.counts() == {"receipts": 1, "messages": 1, "intakes": 1}
+    assert bounded_body_reads
+
+
+async def test_the_final_attempt_charges_what_an_aborted_read_pulled_and_keeps_it_on_the_row(
+    discord_world: DiscordWorld, monkeypatch
+):
+    # Given: an event budget of one MiB and three files: one stored, one the CDN keeps dropping after 600 KiB, and one of 500 KiB
+    world = discord_world
+    budget, pulled = 1024 * 1024, 600 * 1024
+    monkeypatch.setattr(discord_intake, "MediaBudget", lambda **kwargs: MediaBudget(remaining=budget, **kwargs))
+    kept, dropped, later = (
+        world.attachment("kept.docx", 11),
+        world.attachment("dropped.docx", 12),
+        world.attachment("later.docx", 13),
+    )
+    reset = httpx.ReadError("connection reset")
+    world.host.files[world.path(kept)] = lambda: httpx.Response(200, stream=Chunked([b"office"]))
+    world.host.files[world.path(dropped)] = lambda: httpx.Response(
+        200, stream=Chunked(slices(b"d" * pulled, 32 * 1024), fail=reset)
+    )
+    world.host.files[world.path(later)] = lambda: httpx.Response(200, stream=ExactStream(500 * 1024))
+    assert (await world.post(world.interaction([kept, dropped, later]))).status_code == 202
+    # When: every attempt but the last loses the second file and is retried, the first file staying confirmed
+    for _ in range(MAX_ATTEMPTS - 1):
+        await discord_intake.run_pass()
+        await world.change(DUE)
+    row = await world.intake()
+    assert (row["confirmed"], row["attempts"]) == (1, MAX_ATTEMPTS - 1)
+    # And: the last attempt leaves the dropped file out, and its acceptance dies before it settles
+    original = submissions.accept_channel_event
+
+    async def accept_then_crash(*args, **kwargs):
+        _ = await original(*args, **kwargs)
+        raise Crash
+
+    monkeypatch.setattr(submissions, "accept_channel_event", accept_then_crash)
+    with pytest.raises(Crash):
+        await discord_intake.run_pass()
+    # Then: the row keeps every outcome with what it cost the event, the dropped file's actual bytes included
+    (kept_row,) = await world.committed("SELECT media FROM discord_interaction_intakes")
+    media = kept_row["media"]
+    assert isinstance(media, list)
+    outcomes = [json_object_from(item) for item in media]
+    assert [(item["ordinal"], item["outcome"], item["read"]) for item in outcomes[:2]] == [
+        (0, "stored", 6),
+        (1, "skipped", pulled),
+    ]
+    assert outcomes[1]["note"] == deadline_note("dropped.docx")
+    # And: the later file met only what the event had left, instead of a budget the dropped read never touched
+    left = budget - 6 - pulled
+    assert (outcomes[2]["outcome"], outcomes[2]["note"]) == ("skipped", too_large_note("later.docx", left))
+    read = outcomes[2]["read"]
+    assert isinstance(read, int)
+    assert read > left
+    # And: the confirmed file was never fetched or stored again
+    assert world.host.downloads().count(world.path(kept)) == 1
+    uploads = await world.storage.list_dir(f"{world.agent_id}/workspace/uploads")
+    assert [entry.name for entry in uploads] == ["kept.docx"]

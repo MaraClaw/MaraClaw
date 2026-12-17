@@ -1,37 +1,61 @@
 from datetime import datetime
 from pathlib import Path
+from typing import Final
 from uuid import UUID
 
 from app.core.json_types import str_from_row, uuid_from_row
+from app.dao.agent_deletion_history_sql import FREEZE_HISTORY_SQL
 from app.db.session import connection_ctx, get_connection
-from app.records.agent_deletion_cleanup import AgentDeletionCleanupRecord
+from app.records.agent_deletion_cleanup import AgentDeletionCleanupRecord, HistoryPiece
+
+# The most bytes one stored history piece holds, so a page of them is bounded by its row count.
+PIECE_BYTES: Final = 65536
 
 
 class AgentDeletionCleanupDAO:
     async def enqueue(self, agent_id: UUID, workspace: Path, archive: Path) -> AgentDeletionCleanupRecord:
+        """Freeze the agent's cleanup job and its task history in the transaction that deletes the agent.
+
+        The agent row is locked first, so no task can be added between the freeze and the cascade that deletes it. The
+        call that creates the job then locks the agent's task rows in id order, one statement that returns a count and
+        no row, so no log can be added to a task, and no task changed, between the freeze and the cascade either. The
+        history is frozen by the statement after those locks, which takes a fresh snapshot and so reads whatever a
+        writer holding one of the rows committed before the lock was granted. A second call for the same agent
+        returns its job unchanged and adds no piece: the pieces are written only by the call that created the job.
+        """
         db = get_connection()
         if db is None:
             raise RuntimeError("Deleted-agent cleanup must join the owning deletion transaction")
-        row = await db.fetchone(
-            """
-            INSERT INTO agent_deletion_cleanup
-                (agent_id, name, creator_id, tenant_id, container_id, workspace_path, archive_path, task_history)
-            SELECT a.id, a.name, a.creator_id, a.tenant_id, a.container_id, %(workspace)s, %(archive)s,
-                jsonb_build_object('agent_id', a.id, 'archived_at', statement_timestamp(), 'tasks',
-                    COALESCE((SELECT jsonb_agg(
-                        (to_jsonb(t) - 'agent_id') || jsonb_build_object('logs',
-                            COALESCE((SELECT jsonb_agg(to_jsonb(l) - 'task_id' ORDER BY l.created_at, l.id)
-                                      FROM task_logs l WHERE l.task_id=t.id), '[]'::jsonb))
-                        ORDER BY t.created_at, t.id) FROM tasks t WHERE t.agent_id=a.id), '[]'::jsonb))::text
-            FROM agents a WHERE a.id=%(id)s
-            ON CONFLICT (agent_id) DO UPDATE SET agent_id=EXCLUDED.agent_id
-            RETURNING *
-            """,
+        await db.execute("SELECT id FROM agents WHERE id = %(id)s FOR UPDATE", {"id": agent_id})
+        created = await db.fetchone(
+            "INSERT INTO agent_deletion_cleanup "
+            "(agent_id, name, creator_id, tenant_id, container_id, workspace_path, archive_path) "
+            "SELECT a.id, a.name, a.creator_id, a.tenant_id, a.container_id, %(workspace)s, %(archive)s "
+            "FROM agents a WHERE a.id = %(id)s ON CONFLICT (agent_id) DO NOTHING RETURNING agent_id",
             {"id": agent_id, "workspace": str(workspace), "archive": str(archive)},
         )
+        if created is not None:
+            await db.execute(
+                "SELECT count(*) FROM (SELECT id FROM tasks WHERE agent_id = %(id)s ORDER BY id FOR UPDATE) "
+                "AS locked_tasks",
+                {"id": agent_id},
+            )
+            row = await db.fetchone(FREEZE_HISTORY_SQL, {"id": agent_id, "piece": PIECE_BYTES})
+        else:
+            row = await db.fetchone("SELECT * FROM agent_deletion_cleanup WHERE agent_id = %(id)s", {"id": agent_id})
         if row is None:
             raise RuntimeError("Cannot freeze cleanup for a missing agent")
         return AgentDeletionCleanupRecord.from_row(row)
+
+    async def history_page(self, agent_id: UUID, after: int, limit: int) -> list[HistoryPiece]:
+        """Up to `limit` of the job's history pieces numbered after `after`, in order; none once the history ends."""
+        async with connection_ctx() as db:
+            rows = await db.fetchall(
+                "SELECT seq, body FROM agent_deletion_history WHERE agent_id = %(id)s AND seq > %(after)s "
+                "ORDER BY seq LIMIT %(limit)s",
+                {"id": agent_id, "after": after, "limit": limit},
+            )
+        return [HistoryPiece.from_row(row) for row in rows]
 
     async def pending(self) -> list[UUID]:
         async with connection_ctx() as db:
@@ -59,6 +83,7 @@ class AgentDeletionCleanupDAO:
             )
 
     async def progress(self, agent_id: UUID, *, completed: bool = False, error: str | None = None) -> None:
+        """Record an attempt's progress or error; completing the job also discards its history pieces, atomically."""
         async with connection_ctx() as db:
             await db.execute(
                 "UPDATE agent_deletion_cleanup SET last_error=%(error)s, "
@@ -67,6 +92,8 @@ class AgentDeletionCleanupDAO:
                 "WHERE agent_id=%(id)s AND phase <> 'completed'",
                 {"id": agent_id, "completed": completed, "error": error},
             )
+            if completed:
+                await db.execute("DELETE FROM agent_deletion_history WHERE agent_id = %(id)s", {"id": agent_id})
 
     async def expired(self, *, completed_before: datetime, limit: int) -> list[tuple[UUID, Path, Path]]:
         """Up to `limit` completed jobs whose `completed_at` is before `completed_before`, oldest first.

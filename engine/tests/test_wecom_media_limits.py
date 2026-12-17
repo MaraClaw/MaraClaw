@@ -134,13 +134,13 @@ async def test_stream_mixed_limit_keeps_every_text_and_skips_requests_and_decryp
     key = b"k" * 32
     wire.payload = AES.new(key, AES.MODE_CBC, key[:16]).encrypt(pad(b"x", 32))
     decrypted = []
-    decrypt = wecom_media.decrypt_file
+    plaintext = wecom_media.WeComPlaintext
 
-    def counting_decrypt(data, aes_key):
+    def counting_plaintext(aes_key, spool):
         decrypted.append(aes_key)
-        return decrypt(data, aes_key)
+        return plaintext(aes_key, spool)
 
-    monkeypatch.setattr(wecom_media, "decrypt_file", counting_decrypt)
+    monkeypatch.setattr(wecom_media, "WeComPlaintext", counting_plaintext)
 
     def image(index):
         url = f"{wecom_media.WECOM_STREAM_ORIGIN}/signed-{index}"

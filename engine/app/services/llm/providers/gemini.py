@@ -23,9 +23,16 @@ from app.core.json_types import (
     json_object_from_response,
     object_list_from_row,
 )
+from app.services.llm.answer_entry import answer_entry
 from app.services.llm.base import ChunkCallback, LLMClient, LLMError, ThinkingCallback, ToolCallback, ToolDefinition
 from app.services.llm.providers.openai_compatible import OpenAICompatibleClient
-from app.services.llm.retry_policy import StreamDelivery, call_with_retry, raise_for_status, stream_http_error
+from app.services.llm.retry_policy import (
+    StreamDelivery,
+    StreamIncompleteError,
+    call_with_retry,
+    raise_for_status,
+    stream_http_error,
+)
 from app.services.llm.stream_deadline import deadline_lines
 from app.services.llm.types import LLMMessage, LLMResponse, LLMToolCall, ToolPayload
 
@@ -506,12 +513,19 @@ class GeminiClient(LLMClient):
         )
 
     async def _stream_once(self, url: str, payload: dict[str, object], on_chunk: ChunkCallback | None) -> LLMResponse:
-        """One streaming attempt. Its accumulators are local, so a retry starts clean."""
+        """One streaming attempt. Its accumulators are local, so a retry starts clean.
+
+        Gemini sends no ``[DONE]`` marker: an answer is finished once its candidate (``answer_entry``; another index
+        is another answer) carries a ``finishReason``, and a prompt it blocks ends the stream with
+        ``promptFeedback.blockReason`` and no candidate. Usage chunks may follow either, so the stream is read to its
+        end.
+        """
         full_text = ""
         tool_calls: list[LLMToolCall] = []
         seen_tool_calls: set[str] = set()
         final_usage: dict[str, int] | None = None
         final_finish_reason: str | None = None
+        finished = False
 
         client = await self._get_client()
 
@@ -547,11 +561,17 @@ class GeminiClient(LLMClient):
                 if usage is not None and usage:
                     final_usage = usage
 
-                candidates = object_list_from_row(data.get("candidates"))
-                if not candidates:
+                block_reason = json_as_str(json_object_from(data.get("promptFeedback")).get("blockReason"))
+                if block_reason not in (None, ""):
+                    raise LLMError(f"Gemini blocked the prompt ({block_reason}) under its content policy")
+
+                candidate = answer_entry(data.get("candidates"))
+                if candidate is None:
                     continue
-                candidate = json_object_from(candidates[0])
-                final_finish_reason = json_as_str(candidate.get("finishReason")) or final_finish_reason
+                finish_reason = json_as_str(candidate.get("finishReason"))
+                if finish_reason not in (None, "", "FINISH_REASON_UNSPECIFIED"):
+                    final_finish_reason = finish_reason
+                    finished = True
                 content_obj = json_object_from(candidate.get("content"))
                 for part_raw in object_list_from_row(content_obj.get("parts")):
                     part = json_object_from(part_raw)
@@ -590,6 +610,9 @@ class GeminiClient(LLMClient):
                                 "_gemini_extra": extra,
                             }
                         )
+
+        if not finished:
+            raise StreamIncompleteError("gemini", "a candidate finishReason")
 
         return LLMResponse(
             content=full_text,

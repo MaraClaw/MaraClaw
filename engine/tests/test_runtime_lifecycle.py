@@ -139,6 +139,7 @@ async def test_shutdown_closes_thread_workers_before_the_database_and_reopens_fo
 ) -> None:
     from app.services.document_conversion.conversion_lane import CONVERSION_LANE
     from app.services.email_service import AGENT_EMAIL_LANE
+    from app.services.guest_io import GUEST_IO_LANE
     from app.services.system_email_service import SYSTEM_EMAIL_LANE
     from app.services.task_goal_supervisor import GOAL_READ_LANE
 
@@ -156,7 +157,7 @@ async def test_shutdown_closes_thread_workers_before_the_database_and_reopens_fo
         # The facade didn't need an S3 client before shutdown; late initialization must not open a lane.
         storage = facade.get_storage_backend()
         assert isinstance(storage, ManagedS3StorageBackend)
-        for lane in (CONVERSION_LANE, AGENT_EMAIL_LANE, SYSTEM_EMAIL_LANE, GOAL_READ_LANE, storage.lane):
+        for lane in (CONVERSION_LANE, AGENT_EMAIL_LANE, SYSTEM_EMAIL_LANE, GOAL_READ_LANE, GUEST_IO_LANE, storage.lane):
             with pytest.raises(SlotsClosedError):
                 await lane.run(lambda: pytest.fail("a shutdown lane ran work"))
         with pytest.raises(document_parser.DocumentParseError, match="parser is closed"):
@@ -170,6 +171,7 @@ async def test_shutdown_closes_thread_workers_before_the_database_and_reopens_fo
     lifecycle.reopen_thread_workers()
     assert await CONVERSION_LANE.run(lambda: 7) == 7
     assert await GOAL_READ_LANE.run(lambda: 7) == 7
+    assert await GUEST_IO_LANE.run(lambda: 7) == 7
     storage = facade.get_storage_backend()
     assert isinstance(storage, ManagedS3StorageBackend)
     assert await storage.lane.run(lambda: 7) == 7

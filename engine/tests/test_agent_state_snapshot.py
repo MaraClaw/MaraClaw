@@ -11,6 +11,7 @@ from botocore.exceptions import ClientError
 from pywhales import DockerClient
 
 from app.config import get_settings
+from app.runtime import thread_workers
 from app.services import agent_state_snapshot as snapshots, workspace_mirror
 from app.services.agent_state_snapshot import (
     AGENT_DB,
@@ -30,6 +31,8 @@ from app.services.agent_state_snapshot import (
 )
 from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.workspace_mirror_scope import WalkLimitError
+from guest_io_fixtures import BusyFiles
+from im_token_cache_fakes import captured_app_log
 from state_snapshot_fakes import MemoryStore, ScriptedDocker, openclaw_state, write_file
 
 TENANT = "5d0c1b8e-4f3a-4c55-9a51-1f0f4c1b2a3d"
@@ -298,3 +301,58 @@ def test_a_one_off_container_only_reads_when_it_is_confined(
     )
     assert options["mounts"] == [["type=bind", f"source={tmp_path}", "target=/work", *mount_flags]]
     assert (options["networks"], options["remove"], options["pull"]) == (["none"], True, "never")
+
+
+def test_a_one_off_container_limits_the_files_it_writes_only_when_given_limits(tmp_path: Path) -> None:
+    docker = ScriptedDocker(lambda _mounts: "")
+    for limits in ((), ("fsize=1024:1024",)):
+        _ = snapshots.run_one_off(
+            cast("DockerClient", docker),
+            "sha256:image",
+            "true",
+            name="one-off",
+            role="probe",
+            agent_id=uuid4(),
+            mounts={tmp_path: "/work"},
+            envs={},
+            ulimits=limits,
+        )
+    assert [run.options["ulimit"] for run in docker.runs] == [[], ["fsize=1024:1024"]]
+
+
+async def test_cleanup_on_a_closed_guest_lane_is_left_undone_and_says_what_stays() -> None:
+    # Given the guest lane closed by shutdown.
+    ran: list[str] = []
+    await thread_workers.close_thread_lanes()
+    try:
+        with captured_app_log() as lines:
+            # When a cleanup is asked for.
+            await snapshots.finish_on_guest_lane(lambda: ran.append("ran"), leftover="the marker stays")
+    finally:
+        thread_workers.reopen_thread_workers()
+    # Then it ran nowhere, not even on the event loop's thread, and the log says what stays.
+    assert ran == []
+    assert any("closed" in line and "the marker stays" in line for line in lines)
+
+
+@pytest.mark.parametrize(
+    ("deadline", "ran", "refused", "waits"), [(-1.0, 0, 1, 0), (30.0, 1, 5, 5)], ids=["past its deadline", "in time"]
+)
+async def test_cleanup_on_a_full_guest_lane_waits_for_a_place_only_until_its_deadline(
+    monkeypatch: pytest.MonkeyPatch, deadline: float, ran: int, refused: int, waits: int
+) -> None:
+    # Given a lane that refuses the cleanup five times.
+    done: list[str] = []
+    slept: list[float] = []
+
+    async def waiting(seconds: float) -> None:
+        slept.append(seconds)
+
+    lane = BusyFiles(monkeypatch, snapshots)
+    lane.refuse_first(5)
+    monkeypatch.setattr(snapshots, "CLEANUP_SECONDS", deadline)
+    monkeypatch.setattr(snapshots, "sleep", waiting)
+    # When the cleanup is asked for.
+    await snapshots.finish_on_guest_lane(lambda: done.append("done"), leftover="the marker stays")
+    # Then it asked again after each refusal until its deadline, and was then left undone.
+    assert (len(done), len(lane.refused), len(slept)) == (ran, refused, waits)

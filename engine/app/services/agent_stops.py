@@ -1,6 +1,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from uuid import UUID
 
 from app.api.background_tasks import schedule_background_task
 from app.core.logging import logger
@@ -24,17 +25,20 @@ from app.services.docker_capacity import DockerBusyError, background_docker
 @dataclass(frozen=True, slots=True)
 class AgentTeardown:
     agent: AgentRecord
-    task_history: str | None
 
 
 async def snapshot_agent_teardown(agents: Sequence[AgentRecord]) -> tuple[AgentTeardown, ...]:
-    snapshots: list[AgentTeardown] = []
-    for agent in agents:
+    """Freeze each agent's deletion cleanup in the caller's transaction; the teardowns come back in the order given.
+
+    Freezing locks the agent's row, so the agents are frozen in id order, the order the tenant cascade locks them in.
+    """
+    snapshots: dict[UUID, AgentTeardown] = {}
+    for agent in sorted(agents, key=lambda candidate: candidate.id):
         job = await agent_deletion_cleanup_dao.enqueue(
             agent.id, agent_manager._agent_dir(agent.id).absolute(), deletion_archive_path(agent.id)
         )
-        snapshots.append(AgentTeardown(job.runtime_agent(), job.task_history))
-    return tuple(snapshots)
+        snapshots[agent.id] = AgentTeardown(job.runtime_agent())
+    return tuple(snapshots[agent.id] for agent in agents)
 
 
 async def _teardown_deleted_agents(snapshots: Sequence[AgentTeardown]) -> None:

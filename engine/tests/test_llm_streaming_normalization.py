@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Callable, Iterable
 from functools import partial
 from types import TracebackType
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -9,6 +10,7 @@ from tests.llm_retry_fakes import (
     ANTHROPIC,
     CASE_PARAMS,
     FAILURES,
+    GEMINI,
     STREAM_READ_PARAMS,
     STREAM_READS,
     STREAMING_CASE_PARAMS,
@@ -23,10 +25,41 @@ from tests.llm_retry_fakes import (
     health_model,
     install_provider_health,
     install_retry_policy,
+    scripted_client,
     trip,
 )
+from tests.llm_stream_cutoff_fixtures import (
+    ANTHROPIC_THINKING,
+    ANTHROPIC_TURN,
+    ARGUMENT_CUTS,
+    DELIVERING_PREFIXES,
+    FINISHED_CUTS,
+    OTHER_INDEX_FINISH_PARAMS,
+    REPORTED_FAILURE_PARAMS,
+    STOP_VARIANT_PARAMS,
+    STREAM_ONLY_READ_PARAMS,
+    TURN_PARAMS,
+    UNFINISHED_CUTS,
+    VARIANT_PARAMS,
+    CallbackLog,
+    Event,
+    OtherIndexFinish,
+    ReportedFailure,
+    Turn,
+    Variant,
+    anthropic_finish,
+    gemini,
+    hello,
+    install_call_llm,
+    stream_logged,
+    wire_fires,
+    wire_lines,
+)
 
+from app.records.llm import LLMModelRecord
+from app.services.llm import caller, retry_policy
 from app.services.llm.base import LLMError
+from app.services.llm.caller import is_retryable_error
 from app.services.llm.failover import FailoverErrorType, classify_error
 from app.services.llm.provider_health import ProviderUnavailableError, guarded, is_unavailable
 from app.services.llm.providers import (
@@ -639,3 +672,348 @@ async def test_a_slow_stream_that_finishes_inside_the_deadline_is_not_cut(
     # Then it completes untouched.
     assert response.content == "".join(case.chunks)
     assert slow.keepalives == 0
+
+
+# A provider's connection can close cleanly anywhere. The recorded tool turns of tests/llm_stream_cutoff_fixtures.py are
+# cut at every event boundary: only a stream that reached its provider's own final event is a finished answer, and a
+# stream a callback already saw is never asked for again.
+
+
+@pytest.mark.parametrize(("turn", "count"), UNFINISHED_CUTS)
+async def test_a_stream_cut_before_its_final_event_is_an_error_and_what_was_delivered_is_never_replayed(
+    monkeypatch: pytest.MonkeyPatch, turn: Turn, count: int, sleeps: list[float]
+) -> None:
+    # Given a provider whose connection closes cleanly after `count` events, every time it is asked.
+    responses = [turn.cut(count) for _ in range(3)]
+    http = ScriptedHttpClient(*responses)
+    log = CallbackLog()
+    # When it is streamed with every callback supplied.
+    with pytest.raises(LLMError) as raised:
+        _ = await stream_logged(monkeypatch, turn.case, http, log)
+    # Then the cut is a retryable provider failure rather than an answer, and each callback fired once, in order.
+    assert isinstance(raised.value, retry_policy.StreamIncompleteError)
+    assert classify_error(raised.value) is FailoverErrorType.RETRYABLE
+    fired = turn.fired(count)
+    assert log.events == fired
+    # And only a stream no callback saw was asked for again, up to the usual three attempts, each one closed.
+    attempts = 1 if fired else 3
+    assert len(http.requests) == attempts
+    assert sleeps == [0.75, 1.5][: attempts - 1]
+    assert all(response.closed for response in responses[:attempts])
+
+
+@pytest.mark.parametrize(("turn", "count"), FINISHED_CUTS)
+async def test_a_stream_cut_at_or_after_its_final_event_is_a_finished_answer(
+    monkeypatch: pytest.MonkeyPatch, turn: Turn, count: int, sleeps: list[float]
+) -> None:
+    # Given a provider whose connection closes once its final event is in, with or without the events trailing it.
+    http = ScriptedHttpClient(turn.cut(count))
+    log = CallbackLog()
+    # When it is streamed with every callback supplied.
+    response = await stream_logged(monkeypatch, turn.case, http, log)
+    # Then the tool turn parses whole, usage is whatever had arrived, and nothing was asked for twice.
+    assert response.content == turn.content
+    assert response.tool_calls == turn.tool_calls
+    assert response.finish_reason == turn.finish_reason
+    assert response.usage == (turn.usage if count >= turn.usage_at else None)
+    assert log.events == turn.fired(count)
+    assert len(http.requests) == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("variant", VARIANT_PARAMS)
+async def test_a_stream_ended_the_way_its_provider_ends_other_turns_is_a_finished_answer(
+    monkeypatch: pytest.MonkeyPatch, variant: Variant, sleeps: list[float]
+) -> None:
+    # Given a stream ending on another terminal: a bare marker, a stop reason, a finish without text, odd usage.
+    http = ScriptedHttpClient(ScriptedResponse(lines=variant.lines))
+    # When it is streamed.
+    response = await call_provider(monkeypatch, variant.case, "stream", http)
+    # Then it is an answer as the provider described it, and no second request was made.
+    assert response.content == variant.content
+    assert response.tool_calls == variant.tool_calls
+    assert response.finish_reason == variant.finish_reason
+    assert response.usage == variant.usage
+    assert len(http.requests) == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("cut", OTHER_INDEX_FINISH_PARAMS)
+async def test_another_index_finishing_never_finishes_the_answer_that_was_cut(
+    monkeypatch: pytest.MonkeyPatch, cut: OtherIndexFinish, sleeps: list[float]
+) -> None:
+    # Given a stream whose answer was cut while another candidate or choice reached its own finish.
+    http = ScriptedHttpClient(cut.response())
+    log = CallbackLog()
+    # When it is streamed with every callback supplied.
+    with pytest.raises(LLMError) as raised:
+        _ = await stream_logged(monkeypatch, cut.case, http, log)
+    # Then it is a cut stream rather than an answer: what the answer delivered reached the callbacks once, as sent.
+    assert isinstance(raised.value, retry_policy.StreamIncompleteError)
+    assert log.events == wire_fires(cut.events)
+    assert len(http.requests) == 1
+    assert sleeps == []
+
+
+async def test_a_gemini_candidate_with_an_unspecified_finish_reason_is_not_finished(
+    monkeypatch: pytest.MonkeyPatch, sleeps: list[float]
+) -> None:
+    # Given a candidate that streams text and carries the enum's "unused" finish reason, then the stream closes.
+    http = ScriptedHttpClient(ScriptedResponse(lines=[gemini([{"text": "Hi"}], "FINISH_REASON_UNSPECIFIED")]))
+    log = CallbackLog()
+    # When it is streamed with every callback supplied.
+    with pytest.raises(LLMError) as raised:
+        _ = await stream_logged(monkeypatch, GEMINI, http, log)
+    # Then it is a cut stream: the text was delivered once and was not asked for again.
+    assert isinstance(raised.value, retry_policy.StreamIncompleteError)
+    assert log.events == ["text:Hi"]
+    assert len(http.requests) == 1
+
+
+@pytest.mark.parametrize("failure", REPORTED_FAILURE_PARAMS)
+async def test_a_failure_the_provider_reports_is_raised_once_and_never_taken_for_an_answer(
+    monkeypatch: pytest.MonkeyPatch, failure: ReportedFailure, sleeps: list[float]
+) -> None:
+    # Given a stream in which the provider itself reports a failure, after a visible delta unless the case has none.
+    http = ScriptedHttpClient(ScriptedResponse(lines=failure.lines))
+    log = CallbackLog()
+    # When it is streamed with every callback supplied.
+    with pytest.raises(LLMError) as raised:
+        _ = await stream_logged(monkeypatch, failure.case, http, log)
+    # Then the error is the provider's own rather than an early end, and it was neither retried nor repeated.
+    assert type(raised.value) is LLMError
+    assert log.events == list(failure.fires)
+    assert len(http.requests) == 1
+    assert sleeps == []
+    if failure.classified is not None:
+        assert classify_error(raised.value) is failure.classified
+
+
+@pytest.mark.parametrize(("turn", "count"), ARGUMENT_CUTS)
+async def test_cancelling_a_stream_gone_quiet_after_its_last_argument_fragment_closes_it_and_stops(
+    monkeypatch: pytest.MonkeyPatch, turn: Turn, count: int, sleeps: list[float]
+) -> None:
+    # Given a provider that sent the whole tool call and then went quiet without ending the stream.
+    idle = IdleResponse(wire_lines(turn.events[:count]))
+    http = ScriptedHttpClient(idle, turn.cut(count))
+    log = CallbackLog()
+    reading = asyncio.create_task(stream_logged(monkeypatch, turn.case, http, log))
+    await asyncio.wait_for(idle.parked.wait(), timeout=1)
+    # When the caller cancels the read.
+    _ = reading.cancel()
+    # Then the cancellation propagates, the response is closed, and nothing was asked for again.
+    with pytest.raises(asyncio.CancelledError):
+        _ = await reading
+    assert idle.closed
+    assert log.events == turn.fired(count)
+    assert len(http.requests) == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize(("turn", "count"), ARGUMENT_CUTS)
+async def test_a_stream_cut_after_a_delivered_delta_counts_as_a_provider_failure(
+    monkeypatch: pytest.MonkeyPatch, turn: Turn, count: int, sleeps: list[float]
+) -> None:
+    # Given a circuit that opens on the first failure and a stream cut once the tool call's arguments are in.
+    _tracker, _clock = install_provider_health(monkeypatch, threshold=1)
+    model = health_model()
+    http = ScriptedHttpClient(*[turn.cut(count) for _ in range(3)])
+    log = CallbackLog()
+    # When it is streamed under the model's circuit.
+    with pytest.raises(LLMError):
+        _ = await guarded(model, partial(stream_logged, monkeypatch, turn.case, http, log))
+    # Then the early end was reported as the provider's failure.
+    assert is_unavailable(model)
+
+
+@pytest.mark.parametrize(("turn", "count"), ARGUMENT_CUTS)
+async def test_a_cut_stream_nobody_listened_to_is_asked_for_again_from_a_clean_slate(
+    monkeypatch: pytest.MonkeyPatch, turn: Turn, count: int, sleeps: list[float]
+) -> None:
+    # Given a first connection that closes after the tool call's arguments, a healthy second one, and no callbacks.
+    http = ScriptedHttpClient(turn.cut(count), turn.cut(len(turn.events)))
+    # When it is streamed.
+    response = await call_provider(monkeypatch, turn.case, "stream", http)
+    # Then the second answer replaced the first: one text, one tool call, one wait.
+    assert response.content == turn.content
+    assert response.tool_calls == turn.tool_calls
+    assert len(http.requests) == 2
+    assert sleeps == [0.75]
+
+
+@pytest.mark.parametrize(("turn", "mode"), STREAM_ONLY_READ_PARAMS)
+async def test_a_stream_only_read_that_keeps_getting_cut_spends_its_budget_and_returns_no_tool_call(
+    monkeypatch: pytest.MonkeyPatch, turn: Turn, mode: Mode, sleeps: list[float]
+) -> None:
+    # Given a stream-only backend whose connection keeps closing right after the tool call's arguments.
+    responses = [turn.cut(turn.arguments_end) for _ in range(3)]
+    http = ScriptedHttpClient(*responses)
+    # When it is read by complete or stream, neither with a callback to fire.
+    with pytest.raises(LLMError) as raised:
+        _ = await call_provider(monkeypatch, turn.case, mode, http)
+    # Then all three attempts were made and closed, and the last error is the early end.
+    assert isinstance(raised.value, retry_policy.StreamIncompleteError)
+    assert len(http.requests) == 3
+    assert sleeps == [0.75, 1.5]
+    assert all(response.closed for response in responses)
+
+
+async def call_llm_for_one_round(model: LLMModelRecord) -> str:
+    """One round of the real chat turn, so a dispatched tool call is the last thing it does."""
+    return await caller.call_llm(model, hello(), "Agent", "", agent_id=uuid4(), max_tool_rounds_override=1)
+
+
+@pytest.mark.parametrize(("turn", "count"), ARGUMENT_CUTS)
+async def test_call_llm_never_dispatches_the_tool_call_of_a_cut_stream(
+    monkeypatch: pytest.MonkeyPatch, turn: Turn, count: int, sleeps: list[float]
+) -> None:
+    # Given a provider connection that closes right after the tool call's last argument fragment.
+    http = ScriptedHttpClient(turn.cut(count))
+    dispatch = install_call_llm(monkeypatch, {"primary": scripted_client(monkeypatch, turn.case, http)})
+    # When the model's turn runs.
+    result = await call_llm_for_one_round(health_model("primary"))
+    # Then it failed as a provider error the failover can read: no tool ran and no usage was saved as an answer.
+    assert result.startswith("[LLM Error]")
+    assert is_retryable_error(result)
+    assert dispatch.executed == []
+    assert dispatch.usage == []
+    assert len(http.requests) == 1
+
+
+@pytest.mark.parametrize("cut", OTHER_INDEX_FINISH_PARAMS)
+async def test_call_llm_runs_no_tool_when_only_another_index_finished(
+    monkeypatch: pytest.MonkeyPatch, cut: OtherIndexFinish, sleeps: list[float]
+) -> None:
+    # Given a provider whose answer was cut after its tool call while another candidate or choice finished.
+    http = ScriptedHttpClient(cut.response())
+    dispatch = install_call_llm(monkeypatch, {"primary": scripted_client(monkeypatch, cut.case, http)})
+    # When the model's turn runs.
+    result = await call_llm_for_one_round(health_model("primary"))
+    # Then it failed as a provider error the failover can read: nothing ran and no usage was saved as an answer.
+    assert result.startswith("[LLM Error]")
+    assert is_retryable_error(result)
+    assert dispatch.executed == []
+    assert dispatch.usage == []
+    assert len(http.requests) == 1
+
+
+@pytest.mark.parametrize("failure", REPORTED_FAILURE_PARAMS)
+async def test_call_llm_runs_no_tool_when_the_provider_reports_a_failure(
+    monkeypatch: pytest.MonkeyPatch, failure: ReportedFailure, sleeps: list[float]
+) -> None:
+    # Given a provider stream that reports its own failure, after visible output unless the case has none.
+    http = ScriptedHttpClient(ScriptedResponse(lines=failure.lines))
+    dispatch = install_call_llm(monkeypatch, {"primary": scripted_client(monkeypatch, failure.case, http)})
+    # When the model's turn runs.
+    result = await call_llm_for_one_round(health_model("primary"))
+    # Then it failed as a provider error: nothing ran, no usage was saved as an answer, and nothing was asked twice.
+    assert result.startswith("[LLM Error]")
+    assert dispatch.executed == []
+    assert dispatch.usage == []
+    assert len(http.requests) == 1
+
+
+@pytest.mark.parametrize("turn", TURN_PARAMS)
+async def test_call_llm_dispatches_the_tool_call_of_a_finished_stream_and_saves_its_usage(
+    monkeypatch: pytest.MonkeyPatch, turn: Turn, sleeps: list[float]
+) -> None:
+    # Given a provider that finishes its tool turn.
+    http = ScriptedHttpClient(turn.cut(len(turn.events)))
+    dispatch = install_call_llm(monkeypatch, {"primary": scripted_client(monkeypatch, turn.case, http)})
+    # When the model's turn runs for one round.
+    _ = await call_llm_for_one_round(health_model("primary"))
+    # Then the tool ran once and the turn's usage was saved once.
+    assert dispatch.executed == ["lookup"]
+    assert dispatch.usage == [25]
+    assert len(http.requests) == 1
+
+
+@pytest.mark.parametrize("variant", STOP_VARIANT_PARAMS)
+async def test_call_llm_treats_a_provider_stop_reason_as_a_normal_turn(
+    monkeypatch: pytest.MonkeyPatch, variant: Variant, sleeps: list[float]
+) -> None:
+    # Given a provider turn that ends on its own stop reason or without text, and calls no tool.
+    http = ScriptedHttpClient(ScriptedResponse(lines=variant.lines))
+    dispatch = install_call_llm(monkeypatch, {"primary": scripted_client(monkeypatch, variant.case, http)})
+    # When the model's turn runs.
+    result = await call_llm_for_one_round(health_model("primary"))
+    # Then it was a turn, not a provider error: its usage was saved and no second request was made.
+    assert not result.startswith("[LLM")
+    assert dispatch.executed == []
+    assert len(dispatch.usage) == 1
+    assert len(http.requests) == 1
+
+
+async def fail_over(
+    monkeypatch: pytest.MonkeyPatch,
+    primary_http: ScriptedHttpClient,
+    fallback_http: ScriptedHttpClient,
+    log: CallbackLog | None,
+    seen_at_switch: list[int],
+) -> str:
+    """The real failover wrapper over an Anthropic primary and fallback, for a caller listening through ``log``."""
+    _ = install_call_llm(
+        monkeypatch,
+        {
+            "primary": scripted_client(monkeypatch, ANTHROPIC, primary_http),
+            "fallback": scripted_client(monkeypatch, ANTHROPIC, fallback_http),
+        },
+    )
+
+    async def on_failover(_message: str) -> None:
+        seen_at_switch.append(len(log.events) if log else 0)
+
+    return await caller.call_llm_with_failover(
+        health_model("primary"),
+        health_model("fallback"),
+        hello(),
+        "Agent",
+        "",
+        agent_id=uuid4(),
+        on_thinking=log.on_thinking if log else None,
+        on_tool_delta=log.on_tool_delta if log else None,
+        on_failover=on_failover,
+    )
+
+
+@pytest.mark.parametrize("prefix", DELIVERING_PREFIXES)
+async def test_failover_never_replays_a_turn_whose_thinking_or_tool_delta_reached_the_caller(
+    monkeypatch: pytest.MonkeyPatch, prefix: tuple[Event, ...], sleeps: list[float]
+) -> None:
+    # Given a primary whose stream shows thinking or a tool call taking shape and then closes, and a healthy fallback.
+    primary_http = ScriptedHttpClient(ScriptedResponse(lines=wire_lines(prefix)))
+    fallback_http = ScriptedHttpClient(anthropic_finish())
+    log = CallbackLog()
+    seen_at_switch: list[int] = []
+    # When the failover wrapper runs for a caller that listens to both.
+    result = await fail_over(monkeypatch, primary_http, fallback_http, log, seen_at_switch)
+    # Then the caller saw it once, no second model was asked, and the primary's failure is the result.
+    assert log.events == wire_fires(prefix)
+    assert len(primary_http.requests) == 1
+    assert fallback_http.requests == []
+    assert seen_at_switch == []
+    assert result.startswith("[LLM Error]")
+
+
+@pytest.mark.parametrize(
+    ("prefix", "listening"),
+    [
+        pytest.param((ANTHROPIC_TURN.events[0],), True, id="nothing-delivered"),
+        pytest.param((ANTHROPIC_TURN.events[0], ANTHROPIC_THINKING), False, id="thinking-without-a-listener"),
+    ],
+)
+async def test_failover_still_falls_back_when_nothing_reached_the_caller(
+    monkeypatch: pytest.MonkeyPatch, prefix: tuple[Event, ...], listening: bool, sleeps: list[float]
+) -> None:
+    # Given a primary that keeps closing before showing its caller anything, and a healthy fallback.
+    primary_http = ScriptedHttpClient(*[ScriptedResponse(lines=wire_lines(prefix)) for _ in range(3)])
+    fallback_http = ScriptedHttpClient(anthropic_finish())
+    log = CallbackLog()
+    seen_at_switch: list[int] = []
+    # When the failover wrapper runs.
+    result = await fail_over(monkeypatch, primary_http, fallback_http, log if listening else None, seen_at_switch)
+    # Then the primary spent its retry budget unseen, and the caller had seen nothing when told of the switch.
+    assert len(primary_http.requests) == 3
+    assert seen_at_switch == [0]
+    assert len(fallback_http.requests) == 1
+    assert result == "done"

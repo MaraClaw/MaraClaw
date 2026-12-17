@@ -24,12 +24,13 @@ from app.services.channels.media_limits import (
     MediaBudget,
     MediaTooLargeError,
     limit_attachments,
-    read_capped,
     skipped_attachments_note,
+    spool_capped,
     too_large_note,
 )
+from app.services.channels.media_spool import media_spool
 from app.services.channels.stream_source import authorize_stream_source
-from app.services.storage import store_agent_upload
+from app.services.storage import store_agent_upload_source
 
 __all__ = [
     "DiscordAttachment",
@@ -129,33 +130,42 @@ async def defer_discord_media(interaction_id: str, token: str, within: float) ->
 async def retrieve_discord_attachment(
     event: submissions.ChannelEvent, attachment: DiscordAttachment, budget: MediaBudget
 ) -> RetrievedFile | SkippedFile:
-    """Fetch and store one attachment under ``budget``, or leave it out with its too-large note.
+    """Fetch one attachment into a spool under ``budget`` and publish it from there, or leave it out with its note.
 
-    HTTP errors, timeouts and a passed budget deadline (``MediaDeadlineError``) propagate for the caller to decide.
+    The CDN URL is checked before anything is requested. Whatever the read pulled is charged to ``budget`` however it
+    ends: a kept file, an abandoned oversize read (``MediaTooLargeError.read``) or a failure after some bytes, so a later
+    file meets only what the event has left. HTTP errors, timeouts and a passed budget deadline (``MediaDeadlineError``)
+    propagate for the caller to decide.
     """
     origin = discord_cdn_origin(attachment)
-    try:
-        limit = budget.limit_for(attachment.filename)
-        if attachment.size > limit:
-            raise MediaTooLargeError(limit)
+    filename = attachment.filename
+    with media_spool() as spool:
+        try:
+            limit = budget.limit_for(filename)
+            if attachment.size > limit:
+                raise MediaTooLargeError(limit)
+            if event.stream_source is not None:
+                await authorize_stream_source(event.stream_source)
+            async with (
+                budget.window(),
+                public_http_client(timeout=30, origin=origin) as client,
+                client.stream("GET", attachment.url, headers={"Accept-Encoding": "identity"}) as response,
+            ):
+                await spool_capped(response, spool, limit, budget)
+        except MediaTooLargeError as error:
+            budget.spend(error.read)
+            return SkippedFile(too_large_note(filename, error.limit), error.read)
+        except Exception:
+            budget.spend(spool.size)
+            raise
+        budget.spend(spool.size)
         if event.stream_source is not None:
             await authorize_stream_source(event.stream_source)
-        async with (
-            budget.window(),
-            public_http_client(timeout=30, origin=origin) as client,
-            client.stream("GET", attachment.url, headers={"Accept-Encoding": "identity"}) as response,
-        ):
-            data = await read_capped(response, limit, budget)
-        budget.spend(len(data))
-    except MediaTooLargeError as error:
-        budget.spend(error.read)
-        return SkippedFile(too_large_note(attachment.filename, error.limit), error.read)
-    if event.stream_source is not None:
-        await authorize_stream_source(event.stream_source)
-    _, path, _ = await store_agent_upload(
-        event.agent_id, attachment.filename, data, content_type=attachment.content_type
-    )
-    return RetrievedFile(ChatAttachment(path=path, name=PurePosixPath(path).name), len(data))
+        _, path, _ = await store_agent_upload_source(
+            event.agent_id, filename, spool.source(), content_type=attachment.content_type
+        )
+        size = spool.size
+    return RetrievedFile(ChatAttachment(path=path, name=PurePosixPath(path).name), size)
 
 
 def media_content(text: str, parts: Sequence[str], skipped: int) -> str:
