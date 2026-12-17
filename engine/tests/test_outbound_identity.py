@@ -62,6 +62,8 @@ async def test_public_principal_and_declared_anchor_changes_do_not_match(monkeyp
             principal["id"] = "bot-2"
         case "discord-declared-app":
             outbound = type(outbound)(outbound.target.model_copy(update={"account": ("other-app",)}), outbound.config)
+        case _:
+            raise AssertionError(change)
 
     changed = await preflight_outbound(outbound)
 

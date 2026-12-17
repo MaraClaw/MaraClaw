@@ -70,6 +70,8 @@ async def test_live_configuration_changes_do_not_match_persisted_target(monkeypa
             store.config.app_id = "other-account"
         case "destination":
             store.session.external_conv_id = "slack_different-channel"
+        case _:
+            raise AssertionError(change)
 
     current = await outbound_plan.configured_outbound(store.source, store.session)
 
