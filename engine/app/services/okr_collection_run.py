@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from functools import partial
 
 from app.core.domain.okr import CollectionDeliveryStatus as Status, CollectionTargetKind as Kind
 from app.core.logging import logger
+from app.dao.agent_agent_relationship_dao import agent_agent_relationship_dao
+from app.dao.agent_relationship_dao import agent_relationship_dao
 from app.dao.okr_collection_delivery_dao import DeliveryFence, okr_collection_delivery_dao as ledger
 from app.db.session import optional_connection_ctx
 from app.records.agent import AgentRecord
@@ -41,6 +43,8 @@ MAX_SEND_ATTEMPTS = 5
 """Times one recipient is sent to before a provider that keeps refusing makes the failure final."""
 CLAIM_BATCH = 25
 """Recipients read from the ledger at a time."""
+PLAN_BATCH = 25
+"""Recipients read from the roster, and handed to the ledger, at a time while a collection is planned."""
 DETAIL_LIMIT = 500
 
 
@@ -77,6 +81,22 @@ def _intended(
     ]
 
 
+async def _roster_batches(okr_agent_id: uuid.UUID) -> AsyncIterator[list[PlannedTarget]]:
+    """The audience of a collection a page at a time, members first and then digital employees.
+
+    Pages follow ids, so no page needs the names before it; each recipient carries its folded name, which is how the
+    ledger numbers the plan in the order ``_intended`` gives a complete roster.
+    """
+    after: uuid.UUID | None = None
+    while page := await agent_relationship_dao.list_tracked_member_page(okr_agent_id, after, PLAN_BATCH):
+        yield [PlannedTarget(Kind.MEMBER, member["id"], member["name"].casefold()) for member in page]
+        after = page[-1]["id"]
+    after = None
+    while page := await agent_agent_relationship_dao.list_tracked_target_page(okr_agent_id, after, PLAN_BATCH):
+        yield [PlannedTarget(Kind.AGENT, agent["id"], agent["name"].casefold()) for agent in page]
+        after = page[-1]["id"]
+
+
 async def run_collection(run: CollectionRun, *, guard: Callable[[], None]) -> DeliveryTally:
     """Send every reminder the execution has not settled yet and return where each recipient stands.
 
@@ -86,9 +106,8 @@ async def run_collection(run: CollectionRun, *, guard: Callable[[], None]) -> De
     async with optional_connection_ctx():
         okr_agent = await collection.load_okr_agent(run.tenant_id)
         planned = await ledger.planned(run.fence.execution_id)
-        roster = [] if planned else _intended(*await collection.tracked_roster(okr_agent.id))
     if not planned:
-        _ = await ledger.plan(run.fence, roster)
+        _ = await ledger.plan(run.fence, _roster_batches(okr_agent.id))
     _ = await ledger.recover_interrupted(run.fence)
     turn = _Turn(run, okr_agent, guard)
     while batch := await ledger.claim_open(run.fence, CLAIM_BATCH):
