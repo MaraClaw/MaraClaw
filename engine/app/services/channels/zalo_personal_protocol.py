@@ -66,6 +66,10 @@ class Ready(Frame):
     type: Literal["ready"]
 
 
+class Drain(Frame):
+    type: Literal["drain"]
+
+
 class Heartbeat(Frame):
     type: Literal["heartbeat"]
     ok: bool
@@ -157,19 +161,23 @@ class MediaError(MediaTransfer):
     code: MediaCode
 
 
+type CloseReason = Literal[
+    "shutdown",
+    "lease_expired",
+    "protocol_error",
+    "login_failed",
+    "auth_store_failed",
+    "transport_failed",
+    "qr_expired",
+    "qr_declined",
+    "session_replaced",
+    "drained",
+]
+
+
 class Closed(Frame):
     type: Literal["closed"]
-    reason: Literal[
-        "shutdown",
-        "lease_expired",
-        "protocol_error",
-        "login_failed",
-        "auth_store_failed",
-        "transport_failed",
-        "qr_expired",
-        "qr_declined",
-        "session_replaced",
-    ]
+    reason: CloseReason
 
 
 class SendResult(Frame):
@@ -191,5 +199,5 @@ class SendResult(Frame):
 
 Message.model_rebuild()
 type TransferFrame = MediaChunk | MediaEnd | MediaAck | MediaReady | MediaError
-type ChildFrame = CredsSet | QR | Identity | Ready | Heartbeat | Message | Closed | SendResult | TransferFrame
+type ChildFrame = CredsSet | QR | Identity | Ready | Drain | Heartbeat | Message | Closed | SendResult | TransferFrame
 child_frame = TypeAdapter(Annotated[ChildFrame, Field(discriminator="type")])
