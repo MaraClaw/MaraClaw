@@ -12,6 +12,7 @@ from psycopg_pool import PoolTimeout
 
 from app.config import get_settings
 from app.core.acl_locks import lock_agent, lock_tenants, lock_user
+from app.core.domain.agents import PermissionAccessLevel
 from app.core.logging import logger, new_trace_id
 from app.core.permissions import check_agent_access
 from app.core.row_memo import clear_row_memo
@@ -42,7 +43,7 @@ _WORKER_IO_ERRORS = (DbError, OperationalError, PoolTimeout, OSError)
 async def _setup_manager(user_id: UUID, agent_id: UUID) -> tuple[UserRecord, AgentRecord]:
     actor = await load_user_principal(user_id, fresh=True)
     agent, level = await check_agent_access(actor, agent_id, fresh=True)
-    if level != "manage":
+    if level != PermissionAccessLevel.MANAGE:
         raise HTTPException(403, detail={"code": "agent_setup_manage_required"})
     return actor, agent
 
