@@ -138,6 +138,46 @@ def test_real_application_when_exported_never_connects_or_enters_lifespan(monkey
     assert len(mapping(document["paths"])) > 300
 
 
+def test_the_approval_routes_export_both_reviewers_views() -> None:
+    # Given enterprise routes are audited individually, unlike the agents module.
+    from app.main import app
+
+    # When the public contract is exported.
+    document = export_contract(app)
+    # Then both families have a page and a decision validator, with the same outcome vocabulary.
+    roots = mapping(document["x-maraclaw-contract"])["roots"]
+    assert isinstance(roots, list)
+    for root in (
+        "ApprovalRequestOut",
+        "ApprovalRequestPageOut",
+        "AgentApprovalPageResponse",
+        "AgentApprovalResolvedResponse",
+    ):
+        assert root in roots
+    schemas = mapping(mapping(document["components"])["schemas"])
+    for name in ("ApprovalRequestOut", "AgentApprovalResponse", "AgentApprovalResolvedResponse"):
+        fields = mapping(mapping(schemas[name])["properties"])
+        outcomes = mapping(fields["execution_outcome"])["anyOf"]
+        assert isinstance(outcomes, list)
+        assert {"$ref": "#/components/schemas/ApprovalExecutionOutcome"} in outcomes
+
+
+def test_manual_collection_exports_a_validator_for_recovery_counts() -> None:
+    # Given the same document consumed by both clients.
+    from app.main import app
+
+    document = export_contract(app)
+    # When a caller retries the manual collection, its 200 response must describe the original plan and progress.
+    operation = mapping(mapping(mapping(document["paths"])["/api/okr/trigger-daily-collection"])["post"])
+    success = mapping(mapping(operation["responses"])["200"])
+    body = mapping(mapping(success["content"])["application/json"])
+    # Then the validator is reachable from the route, not just declared in the OpenAPI component inventory.
+    assert mapping(body["schema"])["$ref"] == "#/components/schemas/DailyCollectionResponse"
+    registered = mapping(document["x-maraclaw-contract"])["schemas"]
+    assert isinstance(registered, list)
+    assert "DailyCollectionResponse" in registered
+
+
 def test_real_export_names_the_admission_wire_schemas_although_the_submit_route_is_unaudited() -> None:
     # Given the multipart submit lives in an unaudited module, so only the explicit registry can export its answer.
     from app.main import app
