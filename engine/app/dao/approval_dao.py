@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 from app.core.domain.approvals import ApprovalExecutionOutcome, ApprovalStatus
 from app.core.json_types import JsonObject, int_from_row
+from app.dao.approval_page import ApprovalPage, ApprovalPosition
 from app.dao.base import BaseDAO
 from app.db.types import as_jsonb
 from app.records.audit import ApprovalRequestRecord
@@ -26,6 +27,38 @@ _COLUMNS = (
 )
 # Private replay payload: only the claiming ``resolve`` selects it, never list/get queries.
 _REPLAY_COLUMNS = (*_COLUMNS, "execution_args")
+# Newest first with an undated row last, as one key the page indexes (``ix_approval_requests_*page``) can seek.
+_SEEK_AT = "COALESCE(created_at, '-infinity'::timestamptz)"
+_AFTER = f"({_SEEK_AT}, id) < (COALESCE(%(after_at)s::timestamptz, '-infinity'::timestamptz), %(after_id)s)"
+
+
+def _scoped_agents(tenant_id: UUID | None, creator_id: UUID | None) -> tuple[str, str, dict[str, object]] | None:
+    """FROM and WHERE over agents ``a`` that select the agents whose approvals a scope covers; ``None`` is no scope."""
+    if tenant_id is None and creator_id is None:
+        return None
+    source = "agents a"
+    clauses: list[str] = []
+    params: dict[str, object] = {}
+    if creator_id is not None:
+        source = "agents a JOIN users u ON u.id = a.creator_id"
+        clauses += ["a.creator_id = %(creator_id)s", "a.tenant_id IS NOT DISTINCT FROM u.tenant_id"]
+        params["creator_id"] = creator_id
+    if tenant_id is not None:
+        clauses.append("a.tenant_id = %(tenant_id)s")
+        params["tenant_id"] = tenant_id
+    return source, " AND ".join(clauses), params
+
+
+def _row_filters(status: ApprovalStatus | None, after: ApprovalPosition | None) -> tuple[list[str], dict[str, object]]:
+    """The restrictions on the approval rows themselves: the status, as a literal so the pending index matches, and the seek."""
+    clauses: list[str] = []
+    params: dict[str, object] = {}
+    if status is not None:
+        clauses.append(f"status = '{status.value}'")
+    if after is not None:
+        clauses.append(_AFTER)
+        params |= {"after_at": after.created_at, "after_id": after.id}
+    return clauses, params
 
 
 @final
@@ -125,7 +158,7 @@ class ApprovalRequestDAO(BaseDAO[ApprovalRequestRecord]):
             rows = await db.fetchall(
                 f"SELECT {self._select_list()} FROM approval_requests "
                 f"WHERE agent_id = %(agent_id)s{status_sql} "
-                "ORDER BY created_at DESC NULLS LAST",
+                "ORDER BY created_at DESC NULLS LAST, id DESC",
                 params,
             )
             return [ApprovalRequestRecord.from_row(row) for row in rows]
@@ -138,27 +171,71 @@ class ApprovalRequestDAO(BaseDAO[ApprovalRequestRecord]):
         status: ApprovalStatus | None = None,
     ) -> Sequence[ApprovalRequestRecord]:
         """List approvals optionally scoped to tenant agents and/or creator."""
-        params: dict[str, object] = {}
         clauses: list[str] = []
-        if tenant_id is not None:
-            clauses.append("agent_id IN (SELECT id FROM agents WHERE tenant_id = %(tenant_id)s)")
-            params["tenant_id"] = tenant_id
-        if creator_id is not None:
-            clauses.append(
-                "agent_id IN (SELECT a.id FROM agents a JOIN users u ON u.id=a.creator_id "
-                "WHERE a.creator_id = %(creator_id)s AND a.tenant_id IS NOT DISTINCT FROM u.tenant_id)"
-            )
-            params["creator_id"] = creator_id
+        params: dict[str, object] = {}
+        if (agents := _scoped_agents(tenant_id, creator_id)) is not None:
+            source, where_agents, params = agents
+            clauses.append(f"agent_id IN (SELECT a.id FROM {source} WHERE {where_agents})")
         if status is not None:
             clauses.append("status = %(status)s")
             params["status"] = status.value
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         async with self.session() as db:
             rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM approval_requests {where} ORDER BY created_at DESC NULLS LAST",
+                f"SELECT {self._select_list()} FROM approval_requests {where} "
+                "ORDER BY created_at DESC NULLS LAST, id DESC",
                 params or None,
             )
             return [ApprovalRequestRecord.from_row(row) for row in rows]
+
+    async def page_for_agent(
+        self, agent_id: UUID, *, status: ApprovalStatus | None, after: ApprovalPosition | None, limit: int
+    ) -> ApprovalPage:
+        """Seek the next ``limit`` approvals of one agent after ``after``, newest first, ties by id descending."""
+        clauses, params = _row_filters(status, after)
+        where = " AND ".join(["agent_id = %(agent_id)s", *clauses])
+        query = f"SELECT {self._select_list()} FROM approval_requests WHERE {where} ORDER BY {_SEEK_AT} DESC, id DESC"
+        return await self._page(f"{query} LIMIT %(limit)s", {"agent_id": agent_id, **params}, limit)
+
+    async def page_scoped(
+        self,
+        *,
+        tenant_id: UUID | None,
+        creator_id: UUID | None,
+        status: ApprovalStatus | None,
+        after: ApprovalPosition | None,
+        limit: int,
+    ) -> ApprovalPage:
+        """Seek the next ``limit`` approvals of the tenant's agents (and one creator's) after ``after``.
+
+        Each agent in scope is sought on its own seek index and contributes at most one page and one row, so the
+        cost follows the page and the agents in scope, never the history behind the cursor.
+        """
+        clauses, params = _row_filters(status, after)
+        order = f"ORDER BY {_SEEK_AT} DESC, id DESC LIMIT %(limit)s"
+        agents = _scoped_agents(tenant_id, creator_id)
+        if agents is None:
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            query = f"SELECT {self._select_list()} FROM approval_requests {where} {order}"
+            return await self._page(query, params, limit)
+        source, where_agents, scope_params = agents
+        seek = f"SELECT {self._select_list()} FROM approval_requests WHERE {' AND '.join(['agent_id = a.id', *clauses])} {order}"
+        query = (
+            f"SELECT {self._select_list('ar')} FROM {source} CROSS JOIN LATERAL ({seek}) AS ar "
+            f"WHERE {where_agents} ORDER BY COALESCE(ar.created_at, '-infinity'::timestamptz) DESC, ar.id DESC "
+            "LIMIT %(limit)s"
+        )
+        return await self._page(query, {**scope_params, **params}, limit)
+
+    async def _page(self, query: str, params: dict[str, object], limit: int) -> ApprovalPage:
+        """Run a page query for ``limit`` + 1 rows: the extra one only tells whether more follow."""
+        async with self.session() as db:
+            rows = await db.fetchall(query, {**params, "limit": limit + 1})
+        kept = [ApprovalRequestRecord.from_row(row) for row in rows[:limit]]
+        if len(rows) <= limit:
+            return ApprovalPage(kept, None)
+        last = kept[-1]
+        return ApprovalPage(kept, ApprovalPosition(created_at=last.created_at, id=last.id))
 
     async def count_pending(self, *, tenant_id: UUID | None = None) -> int:
         params: dict[str, object] = {}
