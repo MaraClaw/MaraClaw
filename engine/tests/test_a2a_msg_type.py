@@ -657,7 +657,7 @@ async def test_execute_tool_failure_writes_system_message(monkeypatch):
         inserted.append(kwargs)
         return SimpleNamespace(**kwargs)
 
-    async def list_rels(_agent_id):
+    async def list_rels(_agent_id, **_kwargs):
         return []
 
     monkeypatch.setattr(

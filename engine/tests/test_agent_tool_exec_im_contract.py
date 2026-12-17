@@ -51,8 +51,8 @@ async def test_channel_platform_user_reroutes_once_through_the_facade(monkeypatc
     platform_user = SimpleNamespace(display_name="Alex", email="alex@example.com", identity=None)
     calls = []
 
-    async def list_rels(_agent_id):
-        return [relationship]
+    async def list_rels(_agent_id, *, member_name):
+        return [relationship] if member.name == member_name else []
 
     async def status(*_args, **_kwargs):
         return {"access_status": "active"}
