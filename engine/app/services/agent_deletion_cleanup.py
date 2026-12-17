@@ -1,4 +1,9 @@
+import asyncio
+import errno
 import shutil
+import time
+from collections.abc import Sequence
+from concurrent.futures import CancelledError as FutureCancelledError, wait
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Final
@@ -13,7 +18,9 @@ from app.core.logging import logger
 from app.core.thread_slots import SlotsBusyError
 from app.dao.agent_deletion_cleanup_dao import agent_deletion_cleanup_dao as cleanup
 from app.db.errors import DbError
+from app.records.agent_deletion_cleanup import HistoryPiece
 from app.services.agent_deletion_archive import expire_deletion_archive, publish_deletion_archive
+from app.services.agent_deletion_history import PAGE_PIECES, FetchPieces
 from app.services.agent_manager import agent_manager
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError, drain_on_cancel, setup_workspace_lock
 from app.services.agent_state_snapshot import delete_agent_snapshots
@@ -30,6 +37,11 @@ from app.services.guest_io import GUEST_IO_LANE
 # Archives one expiry pass removes at most; each removal is a whole directory tree, so a backlog drains over passes.
 ARCHIVE_EXPIRY_BATCH: Final = 20
 
+# How long the publishing thread waits for one history page before it checks that the event loop still runs.
+PAGE_WAIT_SECONDS: Final = 1.0
+# The longest one history page may take; a database that stays silent longer fails the publication, which retries.
+PAGE_DEADLINE_SECONDS: Final = 60.0
+
 
 def _remove_remaining_writers(client: DockerClient, agent_id: UUID) -> None:
     for listed in client.container.list(all=True, filters=[("label", f"{AGENT_LABEL}={agent_id}")]):
@@ -42,6 +54,41 @@ def _remove_remaining_writers(client: DockerClient, agent_id: UUID) -> None:
             type(client.container).remove(client.container, [guest.id])
         except NoSuchContainer:
             continue
+
+
+def _page_fetcher(agent_id: UUID, loop: asyncio.AbstractEventLoop) -> FetchPieces:
+    """A blocking `FetchPieces` for the guest lane thread that writes the archive: the event loop reads each page.
+
+    The thread never opens a database connection, so none is held while it writes. Each page is one short keyset read
+    run on the loop, which stays free to serve it because the cleanup awaiting the thread is only parked on the lane.
+    A loop that has stopped or closed (shutdown) can never answer, so the wait then ends with `ESHUTDOWN` instead of
+    parking a lane slot, and a page slower than `PAGE_DEADLINE_SECONDS` ends it with `TimeoutError`. Either way the
+    publication fails and the job retries on a later pass.
+    """
+
+    def fetch(after: int) -> Sequence[HistoryPiece]:
+        page = cleanup.history_page(agent_id, after, PAGE_PIECES)
+        try:
+            read = asyncio.run_coroutine_threadsafe(page, loop)
+        except RuntimeError as exc:
+            page.close()
+            raise OSError(errno.ESHUTDOWN, "The event loop is closed, so no history page can be read") from exc
+        deadline = time.monotonic() + PAGE_DEADLINE_SECONDS
+        while not wait((read,), PAGE_WAIT_SECONDS).done:
+            if not loop.is_running():
+                _ = read.cancel()
+                raise OSError(errno.ESHUTDOWN, "The event loop stopped, so no history page can be read")
+            if time.monotonic() >= deadline:
+                _ = read.cancel()
+                raise TimeoutError(
+                    f"History page after {after} of {agent_id} did not arrive in {PAGE_DEADLINE_SECONDS}s"
+                )
+        try:
+            return read.result()
+        except FutureCancelledError as exc:
+            raise OSError(errno.ESHUTDOWN, "The event loop cancelled the history page read") from exc
+
+    return fetch
 
 
 async def _complete_cleanup(agent_id: UUID) -> None:

@@ -1,49 +1,21 @@
-import json
-from datetime import UTC, datetime
-from uuid import UUID
+"""A deleted agent's frozen task history, read back as the bytes of `task_history.json`.
 
-from app.dao.task_dao import task_dao, task_log_dao
+The history is stored as numbered pieces (`agent_deletion_history`). A writer or a checker holds one page of them at a
+time: `frozen_history` pulls pages through a blocking `FetchPieces`, proves they are the history the job froze, and
+yields each piece's bytes in order. Contract: docs/guest-containers.md (Durable Deletion Cleanup).
+"""
+
+from collections.abc import Callable, Sequence
+from typing import Final
+
+from app.records.agent_deletion_cleanup import HistoryPiece
+
+# Pieces one read returns at most; with the bound on a piece (`PIECE_BYTES`) it bounds the bytes a page holds.
+PAGE_PIECES: Final = 64
+
+type FetchPieces = Callable[[int], Sequence[HistoryPiece]]
+"""Up to `PAGE_PIECES` pieces numbered after the given `seq`, in order; none once the history has ended. Blocking."""
 
 
-def _serialize_dt(value: datetime | None) -> str | None:
-    return value.isoformat() if value else None
-
-
-async def snapshot_task_history(agent_id: UUID) -> str | None:
-    tasks = await task_dao.list_for_agent(agent_id, ascending=True)
-    if not tasks:
-        return None
-    task_items: list[dict[str, object]] = []
-    for task in tasks:
-        logs = await task_log_dao.list_for_task(task.id)
-        task_items.append(
-            {
-                "id": str(task.id),
-                "title": task.title,
-                "description": task.description,
-                "type": task.type,
-                "status": task.status,
-                "priority": task.priority,
-                "assignee": task.assignee,
-                "created_by": str(task.created_by),
-                "due_date": _serialize_dt(task.due_date),
-                "supervision_target_user_id": (
-                    str(task.supervision_target_user_id) if task.supervision_target_user_id else None
-                ),
-                "supervision_target_name": task.supervision_target_name,
-                "supervision_channel": task.supervision_channel,
-                "remind_schedule": task.remind_schedule,
-                "created_at": _serialize_dt(task.created_at),
-                "updated_at": _serialize_dt(task.updated_at),
-                "completed_at": _serialize_dt(task.completed_at),
-                "logs": [
-                    {"id": str(log.id), "content": log.content, "created_at": _serialize_dt(log.created_at)}
-                    for log in logs
-                ],
-            }
-        )
-    return json.dumps(
-        {"agent_id": str(agent_id), "archived_at": datetime.now(UTC).isoformat(), "tasks": task_items},
-        ensure_ascii=False,
-        indent=2,
-    )
+class HistoryIncompleteError(OSError):
+    """The stored pieces are not the history the job froze: one is missing or repeated, or the totals differ."""
