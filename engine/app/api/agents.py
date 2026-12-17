@@ -39,6 +39,7 @@ from app.schemas.agent_directory import AgentDirectoryOut, AgentPageOut
 from app.schemas.agent_runtime_loss import runtime_loss_out
 from app.schemas.collaboration_response_agents import (
     AgentApiKeyResponse,
+    AgentApprovalPageResponse,
     AgentApprovalResolvedResponse,
     AgentApprovalResponse,
     AgentClampedField,
@@ -77,6 +78,7 @@ from app.services.agent_runtime_loss import get_runtime_loss
 from app.services.agent_setup import persist_agent_setup
 from app.services.agent_stops import schedule_agent_teardown, snapshot_agent_teardown
 from app.services.agent_workspace import read_default_soul
+from app.services.approval_pages import agent_approval_item, agent_approval_window
 from app.services.company_transfer_retention import assert_agent_deletion_allowed
 from app.services.enterprise_llm import (
     assert_distinct_model_slots,
@@ -863,36 +865,47 @@ async def stop_agent(agent_id: uuid.UUID, current_user: UserRecord = Depends(get
             assert_never(outcome)
 
 
-@router.get("/{agent_id}/approvals", response_model=None)
+async def _check_approval_viewer(agent_id: uuid.UUID, current_user: UserRecord = Depends(get_current_user)) -> None:
+    agent, _access = await check_agent_access(current_user, agent_id)
+    if not is_agent_creator(current_user, agent) and current_user.role not in (
+        UserRole.PLATFORM_ADMIN,
+        UserRole.ORG_ADMIN,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Only agent creator or admin can view approvals"
+        )
+
+
+@router.get("/{agent_id}/approvals", response_model=list[AgentApprovalResponse])
 async def list_agent_approvals(
     agent_id: uuid.UUID,
     status_filter: ApprovalStatus | None = None,
     current_user: UserRecord = Depends(get_current_user),
 ) -> list[AgentApprovalResponse]:
     """List approval requests for a specific agent. Only creator or admin can view."""
-    agent, _access = await check_agent_access(current_user, agent_id)
-    if not is_agent_creator(current_user, agent) and current_user.role not in ("platform_admin", "org_admin"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="Only agent creator or admin can view approvals"
-        )
+    await _check_approval_viewer(agent_id, current_user)
 
     approvals = await approval_request_dao.list_for_agent(agent_id, status=status_filter)
-    return [
-        {
-            "id": str(a.id),
-            "agent_id": str(a.agent_id),
-            "action_type": a.action_type,
-            "details": a.details,
-            "status": a.status,
-            "created_at": a.created_at.isoformat() if a.created_at else None,
-            "resolved_at": a.resolved_at.isoformat() if a.resolved_at else None,
-            "resolved_by": str(a.resolved_by) if a.resolved_by else None,
-        }
-        for a in approvals
-    ]
+    return [agent_approval_item(approval) for approval in approvals]
 
 
-@router.post("/{agent_id}/approvals/{approval_id}/resolve", response_model=None)
+@router.get(
+    "/{agent_id}/approvals/page",
+    response_model=AgentApprovalPageResponse,
+    dependencies=[Depends(_check_approval_viewer)],
+)
+async def list_agent_approvals_page(
+    agent_id: uuid.UUID,
+    status_filter: ApprovalStatus | None = None,
+    limit: int = Query(25, ge=1, le=100),
+    cursor: str | None = Query(None, max_length=2048),
+) -> AgentApprovalPageResponse:
+    """One bounded window of an agent's approvals, newest first; ``cursor`` is the previous ``next_cursor``."""
+    window = await agent_approval_window(agent_id, status=status_filter, cursor=cursor, limit=limit)
+    return {"items": [agent_approval_item(approval) for approval in window.items], "next_cursor": window.next_cursor}
+
+
+@router.post("/{agent_id}/approvals/{approval_id}/resolve", response_model=AgentApprovalResolvedResponse)
 async def resolve_agent_approval(
     agent_id: uuid.UUID,
     approval_id: uuid.UUID,
@@ -902,10 +915,12 @@ async def resolve_agent_approval(
     """Approve or reject a pending approval for a specific agent."""
     _ = await check_agent_access(current_user, agent_id)
 
-    from app.services.autonomy_service import autonomy_service
+    from app.services.autonomy_service import ApprovalOfAnotherAgentError, autonomy_service
 
     try:
-        approval = await autonomy_service.resolve_approval(approval_id, current_user, data.action)
+        approval = await autonomy_service.resolve_approval(approval_id, current_user, data.action, agent_id=agent_id)
+    except ApprovalOfAnotherAgentError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -913,6 +928,7 @@ async def resolve_agent_approval(
         "id": str(approval.id),
         "status": approval.status,
         "resolved_at": approval.resolved_at.isoformat() if approval.resolved_at else None,
+        "execution_outcome": approval.execution_outcome,
     }
 
 
