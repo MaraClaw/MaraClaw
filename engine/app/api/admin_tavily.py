@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.client_address import get_client_ip
+from app.core.domain.users import UserRole
 from app.core.security import require_role
 from app.records.user import UserRecord
 from app.services.admin_audit import field_change, write_admin_audit
@@ -53,7 +54,7 @@ def _to_out(view: dict[str, object]) -> TavilyKeyOut:
 
 @router.get("/tavily-keys", response_model=list[TavilyKeyOut])
 async def list_tavily_keys(
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> list[TavilyKeyOut]:
     del current_user
     return [_to_out(public_key_view(record)) for record in await list_keys()]
@@ -62,7 +63,7 @@ async def list_tavily_keys(
 @router.post("/tavily-keys", response_model=TavilyKeyOut, status_code=201)
 async def create_tavily_key(
     data: TavilyKeyCreateRequest,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
     client_ip: str | None = Depends(get_client_ip),
 ) -> TavilyKeyOut:
     try:
@@ -88,7 +89,7 @@ async def create_tavily_key(
 @router.delete("/tavily-keys/{key_id}", response_model=TavilyKeyOut)
 async def delete_tavily_key(
     key_id: UUID,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
     client_ip: str | None = Depends(get_client_ip),
 ) -> TavilyKeyOut:
     try:

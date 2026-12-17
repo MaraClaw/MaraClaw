@@ -10,6 +10,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.config import get_settings
+from app.core.domain.users import UserRole
 from app.core.security import require_role
 from app.dao.analytics_projection_contracts import (
     SearchAnalyticsExportStatusProjection,
@@ -79,7 +80,7 @@ async def get_search_analytics_dashboard(
     start: datetime | None = Query(default=None),
     end: datetime | None = Query(default=None),
     tenant_id: UUID | None = None,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> SearchAnalyticsDashboard:
     del current_user
     window_start, window_end = _window(start, end)
@@ -104,7 +105,7 @@ async def get_search_analytics_summary(
     start: datetime | None = Query(default=None),
     end: datetime | None = Query(default=None),
     tenant_id: UUID | None = None,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> SearchAnalyticsSummaryPassthrough:
     del current_user
     window_start, window_end = _window(start, end)
@@ -117,7 +118,7 @@ async def get_search_analytics_timeseries(
     start: datetime | None = Query(default=None),
     end: datetime | None = Query(default=None),
     tenant_id: UUID | None = None,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> SearchAnalyticsTimeseriesPassthrough:
     del current_user
     window_start, window_end = _window(start, end)
@@ -129,7 +130,7 @@ async def get_search_analytics_orgs(
     start: datetime | None = Query(default=None),
     end: datetime | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=100),
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> SearchAnalyticsOrgsPassthrough:
     del current_user
     window_start, window_end = _window(start, end)
@@ -143,7 +144,7 @@ async def get_search_analytics_trending(
     tenant_id: UUID | None = None,
     scope: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=100),
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> SearchAnalyticsTrendingPassthrough:
     del current_user
     del scope
@@ -159,7 +160,7 @@ async def get_search_analytics_trending(
 
 @router.get("/export-status", response_model=SearchAnalyticsExportStatus)
 async def get_search_analytics_export_status(
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
 ) -> SearchAnalyticsExportStatusPassthrough:
     del current_user
     settings = get_settings()
