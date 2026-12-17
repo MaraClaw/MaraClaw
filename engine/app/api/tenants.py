@@ -142,7 +142,7 @@ class EmailLookupResponse(BaseModel):
 
 class JoinOrgResponse(BaseModel):
     tenant: TenantOut
-    role: str
+    role: UserRole
     access_token: str | None = None
 
 
@@ -191,12 +191,12 @@ async def _get_updateable_tenant(
     tenant_id: uuid.UUID,
     current_user: UserRecord,
 ) -> TenantRecord:
-    if current_user.role == "org_admin":
+    if current_user.role == UserRole.ORG_ADMIN:
         if not current_user.tenant_id:
             raise HTTPException(status_code=403, detail="Organization admin must belong to a company")
         if current_user.tenant_id != tenant_id:
             raise HTTPException(status_code=403, detail="Can only update your own company")
-    elif current_user.role != "platform_admin":
+    elif current_user.role != UserRole.PLATFORM_ADMIN:
         raise HTTPException(status_code=403, detail="Admin access required")
 
     tenant = await tenant_dao.get(tenant_id)
@@ -211,7 +211,7 @@ async def _get_updateable_tenant(
 @router.post("/", response_model=TenantCreateResponse, status_code=status.HTTP_201_CREATED)
 async def create_tenant(
     data: TenantCreate,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
     client_ip: str | None = Depends(get_client_ip),
 ) -> TenantCreateResponse:
     """Create a company of the chosen tier and its genesis org admin (platform admin only).
@@ -220,7 +220,7 @@ async def create_tenant(
     must change the password after the first successful login.
     """
     identity_is_platform_admin = bool(getattr(getattr(current_user, "identity", None), "is_platform_admin", False))
-    if current_user.role != "platform_admin" and not identity_is_platform_admin:
+    if current_user.role != UserRole.PLATFORM_ADMIN and not identity_is_platform_admin:
         raise HTTPException(status_code=403, detail="Platform admin access required")
 
     try:
@@ -269,7 +269,7 @@ class JoinRequest(BaseModel):
 
 class JoinResponse(BaseModel):
     tenant: TenantOut
-    role: str
+    role: UserRole
     access_token: str | None = None
 
 
@@ -632,7 +632,7 @@ async def resolve_tenant_by_domain(domain: str) -> TenantResolvedResponse:
 
 
 @router.get("/", response_model=list[TenantOut])
-async def list_tenants(current_user: UserRecord = Depends(require_role("platform_admin"))) -> list[TenantOut]:
+async def list_tenants(current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN))) -> list[TenantOut]:
     """List all tenants (platform_admin only)."""
     _ = current_user
     tenants = await tenant_dao.list_ordered_by_created_at(desc=True)
@@ -681,9 +681,9 @@ async def get_my_tenant_token_usage(current_user: UserRecord = Depends(get_curre
 @router.get("/{tenant_id}", response_model=TenantOut)
 async def get_tenant(tenant_id: uuid.UUID, current_user: UserRecord = Depends(get_current_user)) -> TenantOut:
     """Get tenant details. Platform admins can view any; org_admins only their own."""
-    if current_user.role not in ("platform_admin", "org_admin"):
+    if current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         raise HTTPException(status_code=403, detail="Admin access required")
-    if current_user.role == "org_admin":
+    if current_user.role == UserRole.ORG_ADMIN:
         if not current_user.tenant_id:
             raise HTTPException(status_code=403, detail="Organization admin must belong to a company")
         if current_user.tenant_id != tenant_id:
@@ -697,7 +697,7 @@ async def get_tenant(tenant_id: uuid.UUID, current_user: UserRecord = Depends(ge
 @router.get("/{tenant_id}/email-domains", response_model=list[EmailDomainOut])
 async def list_email_domains(
     tenant_id: uuid.UUID,
-    current_user: UserRecord = Depends(require_role("org_admin", "platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN)),
 ) -> list[EmailDomainOut]:
     from app.dao.tenant_email_domain_dao import tenant_email_domain_dao
 
@@ -710,7 +710,7 @@ async def list_email_domains(
 async def create_email_domain(
     tenant_id: uuid.UUID,
     data: EmailDomainCreate,
-    current_user: UserRecord = Depends(require_role("org_admin", "platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN)),
     client_ip: str | None = Depends(get_client_ip),
 ) -> EmailDomainOut:
     from app.services.org_membership import DomainClaimedError, InvalidEmailDomainError, add_email_domain
@@ -739,7 +739,7 @@ async def patch_email_domain(
     tenant_id: uuid.UUID,
     domain_id: uuid.UUID,
     data: EmailDomainPatch,
-    current_user: UserRecord = Depends(require_role("org_admin", "platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN)),
     client_ip: str | None = Depends(get_client_ip),
 ) -> EmailDomainOut:
     from app.services.org_membership import set_default_email_domain
@@ -767,7 +767,7 @@ async def patch_email_domain(
 async def remove_email_domain(
     tenant_id: uuid.UUID,
     domain_id: uuid.UUID,
-    current_user: UserRecord = Depends(require_role("org_admin", "platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN)),
     client_ip: str | None = Depends(get_client_ip),
 ) -> None:
     from app.services.org_membership import delete_email_domain
@@ -792,11 +792,11 @@ async def remove_email_domain(
 async def update_tenant(
     tenant_id: uuid.UUID,
     data: TenantUpdate,
-    current_user: UserRecord = Depends(require_role("org_admin", "platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN)),
     client_ip: str | None = Depends(get_client_ip),
 ) -> TenantOut:
     """Update tenant settings. Platform admins can update any; org_admins only their own."""
-    if current_user.role == "org_admin":
+    if current_user.role == UserRole.ORG_ADMIN:
         if not current_user.tenant_id:
             raise HTTPException(status_code=403, detail="Organization admin must belong to a company")
         if current_user.tenant_id != tenant_id:
@@ -809,13 +809,13 @@ async def update_tenant(
 
     # SSO configuration is managed exclusively by the company's own org_admin
     # via the Enterprise Settings page. Platform admins should not override it here.
-    if current_user.role == "platform_admin":
+    if current_user.role == UserRole.PLATFORM_ADMIN:
         update_data.pop("sso_enabled", None)
         update_data.pop("sso_domain", None)
 
     audit_changes: dict[str, dict[str, object]] = {}
     if "is_active" in update_data:
-        if current_user.role != "platform_admin" and not current_user.is_platform_admin:
+        if current_user.role != UserRole.PLATFORM_ADMIN and not current_user.is_platform_admin:
             raise HTTPException(
                 status_code=403,
                 detail="Only a platform admin can disable or enable a company",
@@ -860,7 +860,7 @@ async def get_tenant_logo(tenant_id: uuid.UUID) -> Response:
 async def upload_tenant_logo(
     tenant_id: uuid.UUID,
     file: UploadFile = File(...),
-    current_user: UserRecord = Depends(require_role("org_admin", "platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN)),
 ) -> TenantOut:
     """Upload a cropped square company logo.
 
@@ -899,7 +899,7 @@ async def upload_tenant_logo(
 
 @logo_router.delete("/{tenant_id}/logo", response_model=TenantOut)
 async def delete_tenant_logo(
-    tenant_id: uuid.UUID, current_user: UserRecord = Depends(require_role("org_admin", "platform_admin"))
+    tenant_id: uuid.UUID, current_user: UserRecord = Depends(require_role(UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN))
 ) -> TenantOut:
     """Remove a custom company logo and fall back to the generated default."""
     tenant = await _get_updateable_tenant(tenant_id, current_user)
@@ -919,12 +919,12 @@ async def delete_tenant_logo(
 async def assign_user_to_tenant(
     tenant_id: uuid.UUID,
     user_id: uuid.UUID,
-    role: str = "member",
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    role: str = UserRole.MEMBER,
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
     client_ip: str | None = Depends(get_client_ip),
 ) -> TenantAssignmentResponse:
     """Assign a user to a tenant with a specific role."""
-    if role not in ("agent_admin", "member"):
+    if role not in (UserRole.AGENT_ADMIN, UserRole.MEMBER):
         raise HTTPException(status_code=400, detail="Invalid role")
 
     if not await tenant_dao.get(tenant_id):
@@ -955,7 +955,7 @@ async def assign_user_to_tenant(
 async def repair_genesis_org_admin(
     tenant_id: uuid.UUID,
     data: GenesisOrgAdminCreate,
-    current_user: UserRecord = Depends(require_role("platform_admin")),
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
     client_ip: str | None = Depends(get_client_ip),
 ) -> TenantCreateResponse:
     """Attach a genesis org admin to a tenant that does not have one."""
@@ -984,7 +984,7 @@ async def repair_genesis_org_admin(
         target_id=provisioned.org_admin.id,
         tenant_id=tenant_id,
         changes={
-            "role": field_change(None, "org_admin"),
+            "role": field_change(None, UserRole.ORG_ADMIN),
             "admin_email": field_change(None, provisioned.admin_email),
             "is_genesis": field_change(None, True),
         },
@@ -1005,7 +1005,7 @@ async def get_tenant_deletion_preview(
     tenant_id: uuid.UUID, current_user: UserRecord = Depends(get_current_user)
 ) -> TenantDeletionPreview:
     """Let platform admins preview current impact without authorizing a later delete."""
-    if current_user.role != "platform_admin":
+    if current_user.role != UserRole.PLATFORM_ADMIN:
         raise HTTPException(status_code=403, detail="Only platform admins can preview company deletion")
 
     tenant = await tenant_dao.get(tenant_id)
@@ -1040,7 +1040,7 @@ async def delete_tenant(
     agent-level data → agents → OKR/org data → users → tenant.
     """
     # ── Auth check ──────────────────────────────────────────────────────────
-    if current_user.role != "platform_admin":
+    if current_user.role != UserRole.PLATFORM_ADMIN:
         raise HTTPException(status_code=403, detail="Only platform admins can delete companies")
 
     tenant = await tenant_dao.get(tenant_id)
