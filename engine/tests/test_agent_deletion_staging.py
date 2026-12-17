@@ -67,6 +67,8 @@ def put_foreign_staging(job: AgentDeletionCleanupRecord, shape: str) -> None:
     staging = staging_of(job)
     staging.mkdir(parents=True)
     match shape:
+        case "an empty directory":
+            pass
         case "somebody else's files":
             _ = (staging / "notes.txt").write_text("not ours")
             (staging / "deep").mkdir()
@@ -81,6 +83,8 @@ def put_foreign_staging(job: AgentDeletionCleanupRecord, shape: str) -> None:
         case "a directory with a torn claim":
             _ = (staging / "SOUL.md").write_text("Workspace")
             _ = claim_of(job).write_text(str(job.agent_id)[:11])
+        case _:
+            raise AssertionError(shape)
 
 
 @pytest.mark.parametrize("workspace_alive", [True, False], ids=["workspace alive", "workspace gone"])
