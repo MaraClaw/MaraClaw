@@ -10,6 +10,24 @@ from typing import override
 import anyio
 import pytest
 
+from app.core import metrics, thread_slots
+
+
+def lane_gauge(lane: str, metric: str) -> int:
+    """The scraped `maraclaw_thread_slots_<metric>` sample of one lane: `running`, `waiting` or `refused_total`."""
+    prefix = f'maraclaw_thread_slots_{metric}{{lane="{lane}"}} '
+    return next(
+        int(line.removeprefix(prefix))
+        for line in metrics.render(thread_slots.metric_families()).splitlines()
+        if line.startswith(prefix)
+    )
+
+
+async def turns() -> None:
+    """Let the loop deliver every cancellation and wake-up already scheduled."""
+    for _ in range(3):
+        await asyncio.sleep(0)
+
 
 class ParkedThread:
     """An event-loop observable blocker for dedicated threads; always release it in a test's finally."""
