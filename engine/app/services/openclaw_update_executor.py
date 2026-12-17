@@ -6,33 +6,40 @@ found in ``cutover`` under the lock was interrupted and is rolled back, never
 rolled forward. A mutation is always journaled before it happens.
 
 Every Docker CLI call takes one slot of the Docker lane at background priority and holds it for that call only, so
-interactive guest starts keep their place during an upgrade; snapshot copies stay on anyio's threads. A full lane
-queue refuses a call before it runs, so repeating a refused call never replays a mutation. Before the run is
-journaled in ``cutover``, and in post-success cleanup, a refusal skips the pass: the run, or the leftover artifact,
-is picked up by the next one. Once journaled, a step waits the refusal out with capped backoff; when the attempts are
-spent the refusal leaves the run in ``cutover`` for the next pass to roll back, and never marks it published, failed
-or rolled back.
+interactive guest starts keep their place during an upgrade. Every step that reads or copies the guest's files (the
+state stamp, the snapshot copy and its restore and drop, the preflight's staging, the convergence cleanup) runs on the
+guest I/O lane (``guest_io.py``), never on a shared worker, and a cancelled worker waits for that thread before the
+workspace lock is released. A full lane queue, on either lane, refuses a call before it runs, so repeating a refused
+call never replays a mutation. Before the run is journaled in ``cutover``, and in post-success cleanup, a refusal skips
+the pass: the run, or the leftover artifact, is picked up by the next one. Once journaled, a step waits the refusal
+out with capped backoff. When a Docker call's attempts are spent the cutover is rolled back at once as
+``cutover_failed``. A thread lane that keeps refusing, the guest I/O lane for a file step, is pressure and no verdict:
+the refusal propagates, the run stays in ``cutover`` with its journal, this pass undoes and starts nothing more, and
+the next pass rolls it back like an interrupted run. A rollback whose own attempts are spent leaves the run in
+``cutover`` the same way, and a refusal never marks a run published or ``rollback_failed``.
 """
 
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from time import monotonic
 from typing import Protocol
 from uuid import UUID
 
 import anyio
-from anyio import CancelScope, to_thread
+from anyio import CancelScope
 from pywhales import ClientNotFoundError
 from pywhales.exceptions import DockerException
 
 from app.config import get_settings
 from app.core.logging import logger
+from app.core.thread_slots import SlotsBusyError
 from app.records.agent import AgentRecord
 from app.records.openclaw_update import OpenClawUpdateRunRecord, RunJournal
 from app.runtime.tasks import capped_backoff
@@ -46,6 +53,7 @@ from app.services.agent_setup_lock import (
 from app.services.docker_capacity import DockerBusyError, DockerPriority, background_docker, run_docker
 from app.services.guest_identity import GuestOwnershipError, require_guest_owner
 from app.services.guest_image import is_local_reference
+from app.services.guest_io import GUEST_IO_LANE
 from app.services.guest_readiness import READY_TIMEOUT_SECONDS
 from app.services.openclaw_convergence import remove_convergence_copies
 from app.services.openclaw_update_docker import ContainerInfo
@@ -146,6 +154,27 @@ def _desired_running(agent: AgentRecord) -> bool:
     return agent.status in ("running", "idle") and not agent.is_expired and not agent.setup_pending
 
 
+async def _until_admitted[R](admit: Callable[[], Awaitable[R]], refusal: type[Exception], *, journaled: bool) -> R:
+    """Await ``admit``, repeating it while ``refusal`` says its lane turned the call away before it ran.
+
+    A refused call never ran, so repeating it cannot replay a mutation. A ``journaled`` call is a step the run's journal
+    already depends on: it waits the refusal out with capped backoff and raises it only once its attempts are spent.
+    Any other call lets the refusal skip the pass.
+    """
+    refusals = 0
+    while True:
+        try:
+            return await admit()
+        except refusal:
+            refusals += 1
+            if not journaled or refusals >= BUSY_RETRY_ATTEMPTS:
+                raise
+            delay = capped_backoff(
+                refusals - 1, base_seconds=BUSY_RETRY_BASE_SECONDS, cap_seconds=BUSY_RETRY_CAP_SECONDS
+            )
+            await anyio.sleep(delay)
+
+
 class UpgradeExecutor:
     def __init__(
         self,
@@ -175,7 +204,7 @@ class UpgradeExecutor:
             self._artifact_cursor = None
 
     async def process(self, run_id: UUID) -> None:
-        """Advance one active run; a Docker lane refusal the run cannot absorb propagates to the worker's pass."""
+        """Advance one active run; a refusal of the Docker lane or the guest I/O lane the run cannot absorb propagates."""
         run = await self.store.get_run(run_id)
         if run is None or not run.active:
             return
@@ -225,7 +254,7 @@ class UpgradeExecutor:
         if old is None:
             await self.store.finish_failed(run.id, NOT_RUNNING)
             return
-        stamp = await to_thread.run_sync(newest_stamp, agent_dir)
+        stamp = await self._files(newest_stamp, agent_dir)
         if stamp is not None and target.version < stamp.version:
             logger.warning(
                 "[OpenClawUpdate] refused downgrade run={} agent={}: {} runs OpenClaw {}, {} was written by {}",
@@ -258,6 +287,10 @@ class UpgradeExecutor:
             await self._swap(started, agent, plan)
         except _CutoverError as failure:
             await self._rollback(started, agent_dir, failure.code)
+        except SlotsBusyError:
+            # A lane that stayed full is pressure, not a failed step: no verdict, and nothing more is undone or started
+            # in this pass. The run stays in ``cutover`` and the next pass rolls it back like an interrupted one.
+            raise
         except Exception:
             logger.exception("[OpenClawUpdate] cutover failed run={}", run.id)
             await self._rollback(started, agent_dir, CUTOVER_FAILED)
@@ -269,7 +302,7 @@ class UpgradeExecutor:
         await self._docker(self.docker.set_restart, plan.old_id, "no", journaled=True)
         await self._docker(self.docker.stop, plan.old_id, journaled=True)
         await self._docker(self.docker.rename, plan.old_id, plan.parked, journaled=True)
-        _ = await to_thread.run_sync(commit_snapshot, plan.agent_dir, run.id)
+        _ = await self._files(commit_snapshot, plan.agent_dir, run.id, journaled=True)
         await self._preflight(run, plan)
         replacement = replace(agent, container_id=None)
         with background_docker():
@@ -280,7 +313,7 @@ class UpgradeExecutor:
         if not await self._ready(new_id, refusal=GATEWAY_REFUSED):
             raise _CutoverError(NOT_READY)
         # The replacement starts outside start_guest, so the cleanup that follows its readiness is repeated here.
-        await to_thread.run_sync(remove_convergence_copies, plan.agent_dir)
+        await self._files(remove_convergence_copies, plan.agent_dir, journaled=True)
         keep_stopped = agent.status == "stopped"
         if keep_stopped:
             await self._docker(self.docker.stop, new_id, journaled=True)
@@ -303,14 +336,17 @@ class UpgradeExecutor:
         snapshot's databases in a confined one-off container. A database newer than the image refuses the run with
         ``SCHEMA_REFUSED``; one the preflight cannot vouch for, or a preflight that failed to run, fails it with
         ``PREFLIGHT_FAILED``. Both roll back like an unready guest, so the original comes back on its restored state.
-        An agent with neither database has nothing to ask. The copies never outlive this step; a lane refusal the step
-        cannot absorb propagates like any journaled call, and ``drop_snapshot`` removes what a crash left.
+        An agent with neither database has nothing to ask. The copies never outlive this step unless the guest I/O lane
+        turns their removal away; ``drop_snapshot`` removes what is left when the run ends, or after a crash. A lane
+        refusal the step cannot absorb, from either lane, propagates like any journaled call.
         """
         try:
-            staged = await to_thread.run_sync(stage, plan.agent_dir, run.id)
+            staged = await self._files(stage, plan.agent_dir, run.id, journaled=True)
             if staged is None:
                 return
             verdict = await self._ask_target(run, plan, staged)
+        except SlotsBusyError:
+            raise
         except (ClientNotFoundError, DockerException, OSError, sqlite3.Error) as exc:
             logger.warning("[OpenClawUpdate] preflight failed run={} agent={}: {}", run.id, run.agent_id, exc)
             raise _CutoverError(PREFLIGHT_FAILED) from exc
@@ -327,7 +363,10 @@ class UpgradeExecutor:
             output = await self._docker(self.docker.preflight, plan.target, run.agent_id, staged, journaled=True)
         finally:
             with CancelScope(shield=True):
-                await to_thread.run_sync(discard, staged)
+                try:
+                    await self._files(discard, staged)
+                except SlotsBusyError:
+                    logger.info("[OpenClawUpdate] preflight copies left for the run's cleanup run={}", run.id)
         return decide(staged.databases, read_output(output))
 
     async def _docker[*Ts, R](
@@ -335,24 +374,27 @@ class UpgradeExecutor:
     ) -> R:
         """Run one Docker CLI call in a slot of its own on the background lane.
 
-        A call the lane refuses never ran, so repeating it cannot replay a mutation. A ``journaled`` call is a step the
-        run's journal already depends on: it waits the refusal out with capped backoff and raises ``DockerBusyError``
-        only once its attempts are spent. Any other call lets the refusal skip the pass.
+        A refused call waits and repeats as ``_until_admitted`` says, and raises ``DockerBusyError`` once a journaled
+        call has spent its attempts.
         """
-        refusals = 0
-        while True:
-            try:
-                return await run_docker(
-                    function, *args, priority=DockerPriority.BACKGROUND, abandon_on_cancel=abandon_on_cancel
-                )
-            except DockerBusyError:
-                refusals += 1
-                if not journaled or refusals >= BUSY_RETRY_ATTEMPTS:
-                    raise
-                delay = capped_backoff(
-                    refusals - 1, base_seconds=BUSY_RETRY_BASE_SECONDS, cap_seconds=BUSY_RETRY_CAP_SECONDS
-                )
-                await anyio.sleep(delay)
+        return await _until_admitted(
+            lambda: run_docker(
+                function, *args, priority=DockerPriority.BACKGROUND, abandon_on_cancel=abandon_on_cancel
+            ),
+            DockerBusyError,
+            journaled=journaled,
+        )
+
+    async def _files[*Ts, R](self, function: Callable[[*Ts], R], *args: *Ts, journaled: bool = False) -> R:
+        """Run one blocking file step on the guest I/O lane, separate from Docker admission.
+
+        A worker cancelled meanwhile waits for the thread before the cancellation lands, so the workspace lock is never
+        released under a copy that is still writing. A refused step waits and repeats as ``_until_admitted`` says, and
+        raises ``SlotsBusyError`` once a journaled step has spent its attempts.
+        """
+        return await _until_admitted(
+            lambda: GUEST_IO_LANE.run(partial(function, *args)), SlotsBusyError, journaled=journaled
+        )
 
     async def _target_image(self, reference: str) -> str:
         """The immutable id of the configured image: a local reference is inspected, a registry one is pulled first.
@@ -397,7 +439,7 @@ class UpgradeExecutor:
         agent = await self.store.get_agent(run.agent_id)
         for cleanup in (
             lambda: self._remove_owned(run, agent.container_id if agent is not None else None),
-            lambda: to_thread.run_sync(drop_snapshot, agent_dir, run.id),
+            lambda: self._files(drop_snapshot, agent_dir, run.id),
         ):
             try:
                 await cleanup()
@@ -450,7 +492,7 @@ class UpgradeExecutor:
         journal = run.journal
         try:
             await self._restore_original(run, agent_dir, journal)
-        except DockerBusyError:
+        except DockerBusyError, SlotsBusyError:
             # A lane that stayed busy is not a failed step: the run stays in ``cutover`` and the next pass repeats this.
             raise
         except Exception:
@@ -475,12 +517,12 @@ class UpgradeExecutor:
         if original is not None:
             # An interrupted run may have died before the swap stopped it; stop is a no-op otherwise.
             await self._docker(self.docker.stop, old_id, journaled=True)
-        _ = await to_thread.run_sync(restore_snapshot, agent_dir, run.id)
+        _ = await self._files(restore_snapshot, agent_dir, run.id, journaled=True)
         agent = await self.store.get_agent(run.agent_id)
         if agent is None:
             if original is not None:
                 await self._docker(self.docker.remove, old_id, journaled=True)
-            await to_thread.run_sync(drop_snapshot, agent_dir, run.id)
+            await self._files(drop_snapshot, agent_dir, run.id, journaled=True)
             return
         if original is None:
             raise _CutoverError(ROLLBACK_FAILED)
@@ -494,7 +536,7 @@ class UpgradeExecutor:
         old_image = journal.get("old_image_id")
         if old_image is not None:
             await self.store.pin_image(agent.id, old_image)
-        await to_thread.run_sync(drop_snapshot, agent_dir, run.id)
+        await self._files(drop_snapshot, agent_dir, run.id, journaled=True)
 
 
 type ExecutorFactory = Callable[[], UpgradeExecutor]
