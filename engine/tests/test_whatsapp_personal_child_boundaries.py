@@ -29,6 +29,7 @@ from app.services.channels import (
     whatsapp_personal_child as child_module,
     whatsapp_personal_events as events,
     whatsapp_personal_journal as journal,
+    whatsapp_personal_media_reader as media_reader,
 )
 from app.services.channels.whatsapp_personal_child import run_child, spawn_child
 from app.services.channels.whatsapp_personal_control import disconnect, start
@@ -799,3 +800,185 @@ async def test_stale_child_read_outage_close_neither_charges_nor_cancels_a_queue
     assert row.generation == relinked.generation
     assert row.error_code is None
     assert runtime == PersonalRuntime()
+
+
+async def _paired(f):
+    async with transaction(f.db.first):
+        owner = await connected(f)
+        await write_auth(owner, AuthMutation("creds", {"main": "secret"}))
+    return owner
+
+
+async def _drive(f, owner, script):
+    await init_pool(conninfo=f.db.conninfo, min_size=1, max_size=4)
+    try:
+        with anyio.fail_after(10):
+            await run_child(owner, (sys.executable, "-u", "-c", script))
+    finally:
+        await close_pool()
+
+
+async def _after(f, owner):
+    async with transaction(f.db.second):
+        return (
+            await get_personal(owner.agent_id),
+            await runtime_for(owner.config_id),
+            await f.db.second.fetchval("SELECT count(*) FROM whatsapp_personal_auth"),
+        )
+
+
+def _store_failure(after):
+    row, runtime, stored = after
+    assert row is not None
+    assert not row.desired
+    assert row.error_code == "auth_store_failed"
+    assert stored == 0
+    assert runtime == PersonalRuntime()
+
+
+def _retried(after, owner):
+    row, runtime, stored = after
+    assert row is not None
+    assert (row.state, row.desired, row.claim_token, row.generation, row.error_code) == (
+        "reconnecting",
+        True,
+        None,
+        owner.generation,
+        None,
+    )
+    assert stored == 1
+    assert runtime.reconnect_attempts == 1
+    assert runtime.retry_at is not None
+    assert runtime.retry_at > datetime.now(UTC)
+
+
+def _claim_after_reap(monkeypatch, f, owner):
+    """What another connector gets by claiming the row the moment this child releases it."""
+    claimed = []
+    release = child_module.reaped
+
+    async def reap(connection):
+        released = await release(connection)
+        async with transaction(f.db.second):
+            claimed.append(await claim(owner.config_id))
+        return released
+
+    monkeypatch.setattr(child_module, "reaped", reap)
+    return claimed
+
+
+def _flaky(real, error, before=None):
+    """``real``, except that its first call fails with ``error`` (after ``before``), as when it meets the same overload."""
+    failed = []
+
+    async def flaky(*args):
+        if failed:
+            return await real(*args)
+        failed.append(args)
+        if before is not None:
+            await before()
+        raise error
+
+    return flaky
+
+
+def _revoked(after, owner):
+    row, runtime, _ = after
+    assert row is not None
+    assert (row.state, row.desired) == ("disconnected", False)
+    assert row.generation != owner.generation
+    assert runtime == PersonalRuntime()
+
+
+@pytest.mark.parametrize(
+    ("sent", "close"),
+    [
+        ((), {**_READ_OUTAGE_CLOSE, "request_id": "ghost"}),
+        ((_SET,), {**_READ_OUTAGE_CLOSE, "request_id": "write-1"}),
+        ((_GET,), {**_READ_OUTAGE_CLOSE, "operation": "auth_list_ids"}),
+    ],
+    ids=["unknown_request", "write_mislabelled_as_a_read", "wrong_operation"],
+)
+async def test_an_outage_close_the_child_cannot_prove_is_a_store_failure_never_a_retry(channel_db, sent, close):
+    # Given a paired connection whose bridge reports a read outage for a request it never made as a read.
+    f = channel_db
+    owner = await _paired(f)
+    # When the bridge's close is handled.
+    await _drive(f, owner, _bridge(*sent, close))
+    # Then it takes the store failure path: purged, with nothing charged to the retry budget.
+    _store_failure(await _after(f, owner))
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["answered_late", "failed_late"])
+async def test_a_read_the_bridge_timed_out_on_is_a_proven_outage_and_retries(channel_db, monkeypatch, fails):
+    # Given a paired connection whose bridge gave up on a read the parent was slow to answer.
+    f = channel_db
+    owner = await _paired(f)
+    if fails:
+        monkeypatch.setattr(events, "read_auth", _failing(PoolTimeout("pool busy")))
+    # When the parent finally answers, or fails, and the bridge's close is read.
+    await _drive(f, owner, _bridge(_GET, _READ_OUTAGE_CLOSE))
+    # Then the close names a read this child made, so it is retried once.
+    _retried(await _after(f, owner), owner)
+
+
+@pytest.mark.parametrize(
+    ("sent", "then"),
+    [((_GET, _SET), ()), ((_GET,), (_SET, _WRITE_CLOSE)), ((_GET,), (_WRITE_CLOSE,))],
+    ids=["write_queued_behind_the_read", "write_sent_after_the_refusal", "bridge_close_naming_a_write"],
+)
+async def test_a_failed_read_with_an_unsettled_write_is_never_retried_as_an_isolated_outage(
+    channel_db, monkeypatch, sent, then
+):
+    # Given a paired connection whose key lookup fails on a busy pool while the bridge has a write in flight.
+    f = channel_db
+    owner = await _paired(f)
+    write = AsyncMock()
+    monkeypatch.setattr(events, "read_auth", _failing(PoolTimeout("pool busy")))
+    monkeypatch.setattr(events, "write_auth_batch", write)
+    # When the parent handles the failure and whatever the bridge sends behind it.
+    await _drive(f, owner, _bridge(*sent, then=then))
+    # Then no write ever starts and the run ends as a store failure, however the write reached the parent.
+    write.assert_not_awaited()
+    _store_failure(await _after(f, owner))
+
+
+@pytest.mark.parametrize("ending", [{"exit_code": 0}, {}], ids=["bridge_exits", "bridge_silent"])
+async def test_a_failed_read_the_bridge_never_closes_on_is_retried_before_the_claim_is_released(
+    channel_db, monkeypatch, ending
+):
+    # Given a paired connection whose key lookup fails on a busy pool and a bridge that never says why it ends.
+    f = channel_db
+    owner = await _paired(f)
+    monkeypatch.setattr(events, "read_auth", _failing(PoolTimeout("pool busy")))
+    if not ending:
+        monkeypatch.setattr(media_reader, "_VERDICT_SECONDS", 0.2)
+    claimed = _claim_after_reap(monkeypatch, f, owner)
+    # When the parent has waited as long as it will for the bridge's close.
+    await _drive(f, owner, _bridge(_GET, **ending))
+    # Then it is an ordinary outage charged while the claim was held, so nobody claimed it unthrottled.
+    assert claimed == [None]
+    _retried(await _after(f, owner), owner)
+
+
+@pytest.mark.parametrize(
+    ("frame", "failing"),
+    [
+        (_SET, ("write_auth_batch", PoolTimeout("pool busy"))),
+        ({"type": "creds_set", "id": "write-2", "creds": "not json"}, None),
+        ({"type": "auth_get", "id": "read-2", "category": "creds", "ids": ["main"]}, None),
+    ],
+    ids=["raw_pool_timeout_on_a_write", "malformed_credentials_write", "malformed_stored_credentials_read"],
+)
+async def test_a_failed_write_or_a_malformed_value_is_a_store_failure_never_a_transport_retry(
+    channel_db, monkeypatch, frame, failing
+):
+    # Given a paired connection whose bridge sends a write that fails, or credentials that are malformed.
+    f = channel_db
+    owner = await _paired(f)
+    if failing is not None:
+        monkeypatch.setattr(events, failing[0], _failing(failing[1]))
+    # When the parent handles it.
+    await _drive(f, owner, _bridge(frame))
+    # Then the run ends as a store failure: purged, with nothing charged to the retry budget.
+    _store_failure(await _after(f, owner))
