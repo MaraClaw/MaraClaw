@@ -14,8 +14,9 @@ from datetime import UTC, datetime
 import httpx
 from fastapi import HTTPException
 
+from app.core.domain.agents import PermissionAccessLevel
 from app.core.logging import logger
-from app.core.permissions import compute_agent_access_level
+from app.core.permissions import compute_agent_access_decisions, compute_agent_access_level
 from app.core.row_memo import memo_drop
 from app.core.security import load_user_principal
 from app.dao.agent_dao import agent_dao
@@ -25,6 +26,7 @@ from app.dao.identity_provider_dao import identity_provider_dao
 from app.db.session import connection_ctx
 from app.records.chat import ChatSessionRecord
 from app.records.org import OrgMemberRecord
+from app.services.agent_tool_exec.delivery_target import delivery_target
 from app.services.channels.outbound_errors import ProviderDeliveryError
 from app.services.channels.outbound_plan import ConfiguredOutbound, build_plan, configured_outbound
 from app.services.channels.outbound_transport import send_chunk
@@ -67,7 +69,12 @@ async def _resolve_reply(agent_id: uuid.UUID, member: OrgMemberRecord) -> _Reply
     tenant = await company_admission_dao.tenant(agent.tenant_id)
     if recipient.tenant_id != agent.tenant_id or tenant is None or not tenant.is_active:
         raise _UnavailableError(f"{member.name} is not an active member of this company")
-    if await compute_agent_access_level(recipient, agent) not in {"manage", "use"}:
+    if delivery_target.get() is None:
+        level = await compute_agent_access_level(recipient, agent)
+    else:
+        decision = (await compute_agent_access_decisions(recipient, [agent]))[agent.id]
+        level = decision.level if decision else None
+    if level not in {PermissionAccessLevel.MANAGE, PermissionAccessLevel.USE}:
         raise _UnavailableError(f"{member.name} is not authorized to use this agent")
     external = f"whatsapp_{(member.external_id or '').strip()}"
     session = await chat_session_dao.get_by_external_conv(agent_id=agent.id, external_conv_id=external)
