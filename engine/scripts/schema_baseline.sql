@@ -1278,7 +1278,8 @@ ON company_transfer_runtime_cleanup(created_at,agent_id) WHERE state='pending'$d
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_company_transfer_cleanup_due
 ON company_transfer_runtime_cleanup(next_attempt_at,agent_id) WHERE state='pending'$ddl$);
 
--- No foreign keys: cleanup must survive agent, user and tenant deletion.
+-- No foreign keys to agents, users or tenants: cleanup must survive their deletion. The history pieces below belong to
+-- their job alone.
 CREATE TABLE IF NOT EXISTS agent_deletion_cleanup (
     agent_id UUID PRIMARY KEY,
     name TEXT NOT NULL,
@@ -1294,6 +1295,16 @@ CREATE TABLE IF NOT EXISTS agent_deletion_cleanup (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     completed_at TIMESTAMPTZ,
     CHECK ((phase = 'completed') = (completed_at IS NOT NULL))
+);
+
+-- The task history frozen with the job, as the bytes of task_history.json cut into pieces of at most 64 KiB: the file
+-- is the pieces' bodies joined in seq order, so the archive is written and checked a bounded page at a time. The
+-- bound is the table's own (a page of pieces is bounded by its row count only because no piece can be larger).
+CREATE TABLE IF NOT EXISTS agent_deletion_history (
+    agent_id UUID NOT NULL REFERENCES agent_deletion_cleanup(agent_id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL CHECK (seq > 0),
+    body BYTEA NOT NULL CHECK (octet_length(body) BETWEEN 1 AND 65536),
+    PRIMARY KEY (agent_id, seq)
 );
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_deletion_cleanup_pending

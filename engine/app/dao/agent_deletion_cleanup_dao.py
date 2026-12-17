@@ -1,10 +1,14 @@
 from datetime import datetime
 from pathlib import Path
+from typing import Final
 from uuid import UUID
 
 from app.core.json_types import str_from_row, uuid_from_row
 from app.db.session import connection_ctx, get_connection
-from app.records.agent_deletion_cleanup import AgentDeletionCleanupRecord
+from app.records.agent_deletion_cleanup import AgentDeletionCleanupRecord, HistoryPiece
+
+# The most bytes one stored history piece holds, so a page of them is bounded by its row count.
+PIECE_BYTES: Final = 65536
 
 
 class AgentDeletionCleanupDAO:
@@ -33,6 +37,16 @@ class AgentDeletionCleanupDAO:
             raise RuntimeError("Cannot freeze cleanup for a missing agent")
         return AgentDeletionCleanupRecord.from_row(row)
 
+    async def history_page(self, agent_id: UUID, after: int, limit: int) -> list[HistoryPiece]:
+        """Up to `limit` of the job's history pieces numbered after `after`, in order; none once the history ends."""
+        async with connection_ctx() as db:
+            rows = await db.fetchall(
+                "SELECT seq, body FROM agent_deletion_history WHERE agent_id = %(id)s AND seq > %(after)s "
+                "ORDER BY seq LIMIT %(limit)s",
+                {"id": agent_id, "after": after, "limit": limit},
+            )
+        return [HistoryPiece.from_row(row) for row in rows]
+
     async def pending(self) -> list[UUID]:
         async with connection_ctx() as db:
             rows = await db.fetchall(
@@ -59,6 +73,7 @@ class AgentDeletionCleanupDAO:
             )
 
     async def progress(self, agent_id: UUID, *, completed: bool = False, error: str | None = None) -> None:
+        """Record an attempt's progress or error; completing the job also discards its history pieces, atomically."""
         async with connection_ctx() as db:
             await db.execute(
                 "UPDATE agent_deletion_cleanup SET last_error=%(error)s, "
@@ -67,6 +82,8 @@ class AgentDeletionCleanupDAO:
                 "WHERE agent_id=%(id)s AND phase <> 'completed'",
                 {"id": agent_id, "completed": completed, "error": error},
             )
+            if completed:
+                await db.execute("DELETE FROM agent_deletion_history WHERE agent_id = %(id)s", {"id": agent_id})
 
     async def expired(self, *, completed_before: datetime, limit: int) -> list[tuple[UUID, Path, Path]]:
         """Up to `limit` completed jobs whose `completed_at` is before `completed_before`, oldest first.

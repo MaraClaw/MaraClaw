@@ -3,8 +3,27 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from app.core.json_types import str_from_row, uuid_from_row, uuid_from_row_opt
+from app.core.json_types import int_from_row, str_from_row, uuid_from_row, uuid_from_row_opt
 from app.records.agent import AgentRecord
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryPiece:
+    """One bounded piece of a frozen task history: the file is the pieces' bodies joined in `seq` order."""
+
+    seq: int
+    body: bytes
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, object]) -> HistoryPiece:
+        body = row["body"]
+        if isinstance(body, memoryview):
+            body = body.tobytes()
+        elif isinstance(body, bytearray):
+            body = bytes(body)
+        if not isinstance(body, bytes):
+            raise TypeError(f"A history piece is bytes, not {type(body).__name__}")
+        return cls(seq=int_from_row(row["seq"]), body=body)
 
 
 @dataclass(frozen=True, slots=True)
