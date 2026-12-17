@@ -14,6 +14,7 @@ from fastapi import HTTPException
 
 from app.config import get_settings
 from app.core.acl_locks import lock_tenants, lock_user
+from app.core.domain.agents import PermissionAccessLevel
 from app.core.domain.channels import ChannelType, channel_identity_namespace
 from app.core.permissions import compute_agent_access_level
 from app.core.row_memo import clear_entity_memo
@@ -96,7 +97,10 @@ async def authorize_member(agent: AgentRecord, user_id: UUID) -> UserRecord:
     tenant = await company_admission_dao.tenant(agent.tenant_id)
     if tenant is None or not tenant.is_active:
         raise HTTPException(403, "Sender's company is inactive")
-    if await compute_agent_access_level(principal, agent) not in {"manage", "use"}:
+    if await compute_agent_access_level(principal, agent) not in {
+        PermissionAccessLevel.MANAGE,
+        PermissionAccessLevel.USE,
+    }:
         raise HTTPException(403, "No access to this agent")
     return principal
 
