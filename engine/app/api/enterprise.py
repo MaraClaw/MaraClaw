@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from functools import partial
 
@@ -38,6 +38,7 @@ from app.dao.system_setting_dao import system_setting_dao
 from app.dao.tenant_dao import tenant_dao
 from app.dao.user_dao import user_dao
 from app.db.session import optional_connection_ctx, run_after_commit
+from app.records.audit import ApprovalRequestRecord
 from app.records.identity import IdentityProviderRecord
 from app.records.invitation import InvitationCodeRecord
 from app.records.invitation_delivery import NewInvitationDelivery
@@ -66,6 +67,7 @@ from app.schemas.organization_response_enterprise import (
 from app.schemas.schemas import (
     ApprovalDecisionRequest,
     ApprovalRequestOut,
+    ApprovalRequestPageOut,
     AuditLogOut,
     EnterpriseInfoOut,
     EnterpriseInfoUpdate,
@@ -76,6 +78,7 @@ from app.schemas.schemas import (
     UserInviteRequest,
 )
 from app.services.admin_audit import field_change, write_admin_audit
+from app.services.approval_pages import scoped_approval_window
 from app.services.autonomy_service import autonomy_service
 from app.services.capacity_payment_settings import RESERVED_SETTING_KEYS
 from app.services.chatgpt_subscription import (
@@ -731,20 +734,16 @@ async def list_approvals(
         return await _list_approvals(tenant_id, status_filter, current_user)
 
 
-async def _list_approvals(
-    tenant_id: str | None, status_filter: ApprovalStatus | None, current_user: UserRecord
-) -> list[ApprovalRequestOut]:
-    """List approval requests scoped to a tenant."""
-    tid = tenant_id or (str(current_user.tenant_id) if current_user.tenant_id else None)
-    tenant_uuid = uuid.UUID(tid) if tid not in (None, "") else None
-    creator_id = None if current_user.role == "platform_admin" else current_user.id
-
-    approvals = await approval_request_dao.list_scoped(
-        tenant_id=tenant_uuid,
-        creator_id=creator_id,
-        status=status_filter,
+def _approval_scope(tenant_id: uuid.UUID | None, current_user: UserRecord) -> tuple[uuid.UUID | None, uuid.UUID | None]:
+    """The tenant and creator approvals are restricted to: the own company unless named, the own agents unless root."""
+    return (
+        tenant_id or current_user.tenant_id,
+        None if current_user.role == UserRole.PLATFORM_ADMIN else current_user.id,
     )
 
+
+async def _approval_outs(approvals: Sequence[ApprovalRequestRecord]) -> list[ApprovalRequestOut]:
+    """The public rows with agent names, looked up for these approvals' agents only."""
     agent_names = await agent_dao.names_for_ids(list({a.agent_id for a in approvals}))
     out: list[ApprovalRequestOut] = []
     for a in approvals:
@@ -752,6 +751,40 @@ async def _list_approvals(
         d.agent_name = agent_names.get(a.agent_id)
         out.append(d)
     return out
+
+
+async def _list_approvals(
+    tenant_id: str | None, status_filter: ApprovalStatus | None, current_user: UserRecord
+) -> list[ApprovalRequestOut]:
+    """List approval requests scoped to a tenant."""
+    tenant_uuid, creator_id = _approval_scope(
+        uuid.UUID(tenant_id) if tenant_id not in (None, "") else None, current_user
+    )
+    approvals = await approval_request_dao.list_scoped(
+        tenant_id=tenant_uuid,
+        creator_id=creator_id,
+        status=status_filter,
+    )
+    return await _approval_outs(approvals)
+
+
+@router.get("/approvals/page", response_model=ApprovalRequestPageOut)
+async def list_approvals_page(
+    tenant_id: uuid.UUID | None = None,
+    status_filter: ApprovalStatus | None = None,
+    limit: int = Query(25, ge=1, le=100),
+    cursor: str | None = Query(None, max_length=2048),
+    current_user: UserRecord = Depends(get_current_user),
+) -> ApprovalRequestPageOut:
+    """One bounded window of the approvals the caller may review, newest first; ``cursor`` is the previous one's."""
+    if tenant_id is not None and tenant_id != current_user.tenant_id and current_user.role != UserRole.PLATFORM_ADMIN:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access other tenant's approvals")
+    tenant_uuid, creator_id = _approval_scope(tenant_id, current_user)
+    async with optional_connection_ctx():
+        window = await scoped_approval_window(
+            tenant_id=tenant_uuid, creator_id=creator_id, status=status_filter, cursor=cursor, limit=limit
+        )
+        return ApprovalRequestPageOut(items=await _approval_outs(window.items), next_cursor=window.next_cursor)
 
 
 @router.post("/approvals/{approval_id}/resolve", response_model=ApprovalRequestOut)
