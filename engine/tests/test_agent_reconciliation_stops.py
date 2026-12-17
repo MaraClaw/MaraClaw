@@ -16,6 +16,7 @@ from app.core.domain.agents import AgentStatus
 from app.records.agent import AgentRecord
 from app.records.agent_deletion_cleanup import AgentDeletionCleanupRecord
 from app.services import agent_deletion_cleanup, agent_stops, company_transfer_cleanup
+from app.services.agent_deletion_history import FetchPieces
 from app.services.agent_setup_lock import setup_workspace_lock
 from app.services.guest_identity import GuestOwnershipError
 
@@ -229,10 +230,10 @@ async def test_foreign_deleted_guest_keeps_workspace_and_continues(
 
     async def pending(agent_id: UUID) -> AgentDeletionCleanupRecord:
         return AgentDeletionCleanupRecord(
-            agent_id, "Agent", first.creator_id, None, "old", tmp_path / str(agent_id), tmp_path / "archive", "{}"
+            agent_id, "Agent", first.creator_id, None, "old", tmp_path / str(agent_id), tmp_path / "archive", 0, 0
         )
 
-    def archive(job: AgentDeletionCleanupRecord) -> None:
+    def archive(job: AgentDeletionCleanupRecord, _history: FetchPieces) -> None:
         archived.append(job.agent_id)
 
     monkeypatch.setattr(agent_stops.agent_manager, "remove_container", remove)
@@ -244,6 +245,6 @@ async def test_foreign_deleted_guest_keeps_workspace_and_continues(
     monkeypatch.setattr(agent_deletion_cleanup.cleanup, "progress", AsyncMock())
     monkeypatch.setattr(agent_deletion_cleanup, "publish_deletion_archive", archive)
     # When teardown refuses that foreign guest.
-    await agent_stops.teardown_deleted_agents([agent_stops.AgentTeardown(agent, None) for agent in (first, second)])
+    await agent_stops.teardown_deleted_agents([agent_stops.AgentTeardown(agent) for agent in (first, second)])
     # Then the foreign writer blocks its archive but not the next agent's cleanup.
     assert archived == [second.id]

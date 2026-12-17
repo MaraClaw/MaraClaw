@@ -26,7 +26,9 @@ from app.records.identity import IdentityRecord
 from app.records.user import UserRecord
 from app.services import agent_deletion_cleanup, agent_stops
 from app.services.agent_deletion_archive import publish_deletion_archive
+from app.services.agent_deletion_history import FetchPieces
 from app.services.agent_manager import agent_manager
+from deletion_archive_fixtures import roomy_disk
 
 BASELINE_SQL = (Path(__file__).resolve().parents[1] / "scripts" / "schema_baseline.sql").read_bytes()
 
@@ -89,6 +91,7 @@ async def deletion_pg(
     if not dsn:
         pytest.skip("Set MARACLAW_TEST_POSTGRES_DSN to an isolated PostgreSQL database")
     schema = "tenant_delete_" + uuid4().hex
+    _ = roomy_disk(monkeypatch)
     async with await AsyncConnection.connect(dsn, autocommit=True) as admin:
         await admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
         try:
@@ -131,9 +134,9 @@ async def deletion_pg(
                     fixture.runtime_calls.append(("remove", agent.id))
                     return True
 
-                def archive_files(job: AgentDeletionCleanupRecord) -> None:
+                def archive_files(job: AgentDeletionCleanupRecord, history: FetchPieces) -> None:
                     fixture.runtime_calls.append(("archive", job.agent_id))
-                    publish_deletion_archive(job)
+                    publish_deletion_archive(job, history)
 
                 monkeypatch.setattr(agent_manager, "remove_container", remove_container)
                 monkeypatch.setattr(

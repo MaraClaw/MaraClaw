@@ -30,7 +30,9 @@ from app.records.organization_plan import OrganizationPlanId
 from app.records.user import UserRecord
 from app.services import agent_deletion_cleanup, agent_stops
 from app.services.agent_deletion_archive import publish_deletion_archive
+from app.services.agent_deletion_history import FetchPieces
 from app.services.agent_manager import agent_manager
+from deletion_archive_fixtures import roomy_disk
 
 BASELINE = Path(__file__).resolve().parents[1] / "scripts" / "schema_baseline.sql"
 
@@ -134,6 +136,7 @@ async def deletion_scenario(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     schema = f"agent_deletion_{uuid4().hex}"
     monkeypatch.setenv("USER_SESSION_CACHE_TTL_SECONDS", "0")
     monkeypatch.setenv("TENANT_CACHE_TTL_SECONDS", "0")
+    _ = roomy_disk(monkeypatch)
     async with await AsyncConnection[DictRow].connect(dsn, autocommit=True, row_factory=dict_row) as raw:
         db = DbConnection(raw)
         await db.execute(f'CREATE SCHEMA "{schema}"')
@@ -180,9 +183,9 @@ async def deletion_scenario(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
                 runtime_calls.append(("remove", agent.id))
                 return True
 
-            def archive_files(job: AgentDeletionCleanupRecord) -> None:
+            def archive_files(job: AgentDeletionCleanupRecord, history: FetchPieces) -> None:
                 runtime_calls.append(("archive", job.agent_id))
-                publish_deletion_archive(job)
+                publish_deletion_archive(job, history)
 
             monkeypatch.setattr(agent_manager, "remove_container", remove_container)
             monkeypatch.setattr(

@@ -9,7 +9,6 @@ from functools import partial
 from typing import Final
 from uuid import UUID
 
-from anyio import to_thread
 from pywhales import ClientNotFoundError, DockerClient
 from pywhales.exceptions import DockerException, NoSuchContainer
 
@@ -18,7 +17,7 @@ from app.core.logging import logger
 from app.core.thread_slots import SlotsBusyError
 from app.dao.agent_deletion_cleanup_dao import agent_deletion_cleanup_dao as cleanup
 from app.db.errors import DbError
-from app.records.agent_deletion_cleanup import HistoryPiece
+from app.records.agent_deletion_cleanup import AgentDeletionCleanupRecord, HistoryPiece
 from app.services.agent_deletion_archive import expire_deletion_archive, publish_deletion_archive
 from app.services.agent_deletion_history import PAGE_PIECES, FetchPieces
 from app.services.agent_manager import agent_manager
@@ -91,6 +90,12 @@ def _page_fetcher(agent_id: UUID, loop: asyncio.AbstractEventLoop) -> FetchPiece
     return fetch
 
 
+async def _publish(job: AgentDeletionCleanupRecord) -> None:
+    """Write the job's archive on the guest I/O lane, reading the frozen history through `_page_fetcher`."""
+    fetch = _page_fetcher(job.agent_id, asyncio.get_running_loop())
+    await GUEST_IO_LANE.run(partial(publish_deletion_archive, job, fetch))
+
+
 async def _complete_cleanup(agent_id: UUID) -> None:
     candidate = await cleanup.get_pending(agent_id)
     if candidate is None:
@@ -109,11 +114,13 @@ async def _complete_cleanup(agent_id: UUID) -> None:
                 _remove_remaining_writers, agent_manager.docker_client, agent_id, priority=DockerPriority.BACKGROUND
             )
             await cleanup.progress(agent_id)
-            await to_thread.run_sync(publish_deletion_archive, job)
+            await _publish(job)
             await delete_agent_snapshots(job.workspace_path, agent_id)
             await cleanup.progress(agent_id, completed=True)
         except DockerBusyError:
             logger.info("Deleted-agent cleanup skipped, the Docker lane is busy agent_id={}", agent_id)
+        except SlotsBusyError:
+            logger.info("Deleted-agent cleanup skipped, the guest I/O lane is busy agent_id={}", agent_id)
         except (ClientNotFoundError, DockerException, GuestOwnershipError, RuntimeError, OSError, shutil.Error) as exc:
             await cleanup.progress(agent_id, error=f"{type(exc).__name__}: {exc}")
             logger.opt(exception=exc).warning("Deleted-agent cleanup pending agent_id={}", agent_id)

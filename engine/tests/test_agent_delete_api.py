@@ -27,6 +27,7 @@ from app.records.agent_deletion_cleanup import AgentDeletionCleanupRecord
 from app.records.user import UserRecord
 from app.services import agent_stops
 from app.services.agent_deletion_archive import publish_deletion_archive
+from deletion_archive_fixtures import MemoryHistory, roomy_disk
 from deletion_content_pg import seed_deletion_content
 
 if TYPE_CHECKING:
@@ -85,7 +86,7 @@ def delete_runtime(monkeypatch):
     monkeypatch.setattr(agents_api, "assert_agent_deletion_allowed", AsyncMock())
 
     async def snapshot(agents):
-        return tuple(agent_stops.AgentTeardown(replace(agent), None) for agent in agents)
+        return tuple(agent_stops.AgentTeardown(replace(agent)) for agent in agents)
 
     monkeypatch.setattr(agents_api, "snapshot_agent_teardown", snapshot)
     monkeypatch.setattr(agent_stops, "complete_deletion_cleanup", AsyncMock())
@@ -222,7 +223,8 @@ async def test_delete_agent_commit_survives_postcommit_cleanup_dispatch_failure(
 
 
 @pytest.mark.asyncio
-async def test_archive_agent_task_history_writes_json_snapshot(tmp_path):
+async def test_archive_agent_task_history_writes_json_snapshot(tmp_path, monkeypatch):
+    _ = roomy_disk(monkeypatch)
     agent_id = uuid.uuid4()
     task_id = uuid.uuid4()
     workspace = tmp_path / str(agent_id)
@@ -231,8 +233,11 @@ async def test_archive_agent_task_history_writes_json_snapshot(tmp_path):
     history = json.dumps(
         {"agent_id": str(agent_id), "tasks": [{"id": str(task_id), "logs": [{"content": "Completed"}]}]}
     )
-    job = AgentDeletionCleanupRecord(agent_id, "Ops Bot", uuid.uuid4(), None, None, workspace, archive_dir, history)
-    publish_deletion_archive(job)
+    frozen = MemoryHistory(data=history.encode())
+    job = AgentDeletionCleanupRecord(
+        agent_id, "Ops Bot", uuid.uuid4(), None, None, workspace, archive_dir, len(frozen.pieces()), len(frozen.data)
+    )
+    publish_deletion_archive(job, frozen)
     archive_path = archive_dir / "task_history.json"
 
     payload = json.loads(archive_path.read_text(encoding="utf-8"))

@@ -24,7 +24,6 @@ from app.services.docker_capacity import DockerBusyError, background_docker
 @dataclass(frozen=True, slots=True)
 class AgentTeardown:
     agent: AgentRecord
-    task_history: str | None
 
 
 async def snapshot_agent_teardown(agents: Sequence[AgentRecord]) -> tuple[AgentTeardown, ...]:
@@ -33,7 +32,7 @@ async def snapshot_agent_teardown(agents: Sequence[AgentRecord]) -> tuple[AgentT
         job = await agent_deletion_cleanup_dao.enqueue(
             agent.id, agent_manager._agent_dir(agent.id).absolute(), deletion_archive_path(agent.id)
         )
-        snapshots.append(AgentTeardown(job.runtime_agent(), job.task_history))
+        snapshots.append(AgentTeardown(job.runtime_agent()))
     return tuple(snapshots)
 
 
