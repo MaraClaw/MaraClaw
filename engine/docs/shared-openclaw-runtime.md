@@ -443,8 +443,14 @@ A timed-out send skips that socket and still routes to remote instances. Ingesti
 never waits for delivery: each admitted frame is redacted at once, and one sender
 publishes a single chunk at a time. Frames that arrive meanwhile merge into one
 pending snapshot, so the next chunk carries the latest complete safe text since the
-last publication with its newest `seq` (and `replace` when a snapshot arrived). A
-slow but healthy path skips obsolete intermediate updates instead of queueing them.
+last publication with its newest `seq` (and `replace` when a snapshot arrived). An
+append also carries `base_seq`, the `seq` of the publication it extends (`-1` for the
+first of a turn): the chain follows what the relay published, never what routing
+delivered, and a replacement carries none. Only the relay derives it, through a
+value the guest cannot supply (`Published`, not `GatewayDelta`), and the chat wire
+refuses a `base_seq` that has no `turn_id` and `seq`, does not precede its `seq`, or
+rides a replacement. A slow but healthy path skips obsolete intermediate updates
+instead of queueing them.
 The native path drains the in-flight chunk and that one snapshot before settlement
 for at most 2 seconds (`DRAIN_SECONDS`); anything left is superseded by the
 authoritative `done`.
@@ -456,7 +462,8 @@ forwards unchanged to the Gateway `agent` request: keep the agent's own name and
 provider, model or routing behind it. `DeltaRelay` passes every admitted delta through a per-turn `StreamRedactor`
 before it can be merged into a pending snapshot. It holds back only a tail that may still become a configured model
 id (at most the longest alias plus one character), never emits a raw prefix, restarts on a `replace` snapshot and,
-after a sequence gap from a dropped delta, withholds appends until the next snapshot or the authoritative `done`.
+after a sequence gap from a dropped delta, withholds appends, whether or not an alias needs redacting, until the next
+snapshot or the authoritative `done`.
 
 The adapter sends the user's text as `message`, with the operator scopes of the shared token. For such a caller OpenClaw
 would run `/new` and `/reset` (any case, optional trailing text) itself: no model call happens and the model context
@@ -510,7 +517,17 @@ the first attempt and passed on a second attempt in a fresh guest of the same im
 adapter's own deadline abort, the `budget_limited` and `usage_limited` goal statuses and gateway restarts.
 
 Socket `chunk` and `done` correlate through `turn_id` (the gateway message UUID).
-`chunk.seq` orders updates, and `replace` replaces the live text. `done.message_id`
+`chunk.seq` orders updates, and `replace` replaces the live text. An append's
+`base_seq` is the `seq` of the preview it extends, so a tab that missed a frame
+(joined mid-turn, reconnected, or lost a send) holds that append and every later one
+back until a replacement or the `done` arrives, and only that tab does. Once a turn
+is paused, any update at or below the newest `seq` the tab has seen is ignored too, so
+a delayed frame cannot undo the gap and a stale replacement cannot restart it, and a
+refused first frame binds no turn. Only a replacement with a `seq` newer than any seen and no `base_seq` lifts the pause; a chunk that names no turn is not appended to a paused turn, and a `done` for another turn does not lift it. A chunk without `base_seq` (an older engine) is
+followed only while its updates are consecutive from `seq` 0, and an older tab ignores
+the field. A refused chunk is no sign the turn is alive: the quiet release, which lets
+refreshed history end a live turn whose `done` was lost, keeps counting from the last
+accepted chunk. A turn paused before it showed anything has no quiet timer, so a history refresh whose last entry has moved to a new assistant reply retires it, while a refresh that ends on the same entry does not. `done.message_id`
 remains the persisted assistant message UUID. The frontend ignores stale sequence
 numbers, foreign active-turn chunks and chunks for completed turns; a foreign
 `done` updates history without clearing another active stream. Final content and
