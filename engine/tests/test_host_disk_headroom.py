@@ -14,7 +14,10 @@ import pytest
 
 from app.services.host_disk_headroom import ENTRIES_PER_DEADLINE_CHECK, require_headroom, reserve_headroom, tree_bytes
 from app.services.host_disk_ledger import ADMISSION, HOLD_SUFFIX
+from headroom_process_fixtures import HostView, Workers, hold_room, race_for_room, workers
 from host_disk_fakes import FLOOR, Ticks, fake_disk, room_left
+
+__all__ = ["workers"]
 
 
 @pytest.mark.parametrize(
@@ -231,6 +234,61 @@ def test_a_hold_whose_file_cannot_be_removed_is_still_released(tmp_path: Path, m
     assert refused.value.errno == errno.EIO
     # ... and the hold is released all the same: no later copy is charged for it.
     assert room_left(tmp_path, disk.free) == 150
+
+
+def test_a_copy_in_another_process_keeps_its_room_until_it_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: Workers
+) -> None:
+    # Given a copy in another process that holds 100 of the 150 bytes of room.
+    disk = fake_disk(monkeypatch, free=FLOOR + 150)
+    copying = workers.start(hold_room, HostView(str(disk.ledger), FLOOR, disk.free), str(tmp_path), 100)
+    assert copying.heard() == "reserved"
+    # Then this process is left the other 50 and refused more.
+    assert room_left(tmp_path, disk.free) == 50
+    assert_refused(tmp_path, 51)
+    # And what the other copy tells the ledger it has written is room for this one,
+    copying.say(("resize", 40))
+    assert copying.heard() == "resized"
+    assert room_left(tmp_path, disk.free) == 110
+    # until the other copy ends and the whole room is free again.
+    copying.finish()
+    assert room_left(tmp_path, disk.free) == 150
+
+
+def test_a_process_killed_mid_copy_gives_back_only_what_it_had_not_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: Workers
+) -> None:
+    # Given a copy in another process holding 100 bytes, which then writes 60 of them and tells the ledger so.
+    disk = fake_disk(monkeypatch, free=FLOOR + 150)
+    copying = workers.start(hold_room, HostView(str(disk.ledger), FLOOR, disk.free), str(tmp_path), 100)
+    assert copying.heard() == "reserved"
+    disk.free = FLOOR + 90
+    copying.say(("resize", 40))
+    assert copying.heard() == "resized"
+    assert room_left(tmp_path, disk.free) == 50
+    # When it is killed outright, with no chance to release anything.
+    copying.kill()
+    # Then the 40 bytes it had not written are no longer held, while the 60 it wrote still take their room.
+    assert room_left(tmp_path, disk.free) == 90
+    assert_refused(tmp_path, 91)
+    # And no record of the dead copy is left in the ledger.
+    assert [path.name for path in (disk.ledger / str(tmp_path.stat().st_dev)).iterdir()] == [ADMISSION]
+
+
+def test_processes_racing_for_room_for_one_copy_get_exactly_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: Workers
+) -> None:
+    # Given room for one copy of 100 bytes and four processes asking for it at the same moment.
+    disk = fake_disk(monkeypatch, free=FLOOR + 150)
+    start = workers.barrier(4)
+    view = HostView(str(disk.ledger), FLOOR, disk.free)
+    racers = [workers.start(race_for_room, view, str(tmp_path), 100, start) for _ in range(4)]
+    answers = [racer.heard() for racer in racers]
+    # Then one is admitted and holds its room, and the other three are refused for lack of it.
+    admitted = [racer for racer, answer in zip(racers, answers, strict=True) if answer == "reserved"]
+    assert len(admitted) == 1
+    assert answers.count(("refused", errno.ENOSPC)) == 3
+    admitted[0].finish()
 
 
 def _copied_bytes(root: Path) -> int:
