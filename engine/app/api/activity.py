@@ -7,6 +7,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+from app.core.domain.agents import PermissionAccessLevel
 from app.core.json_types import int_from_row
 from app.core.permissions import check_agent_access
 from app.core.security import get_current_user
@@ -74,7 +75,7 @@ async def get_agent_activity_page(
 ) -> AgentActivityTimelinePage:
     """Manage-only timeline without raw payloads; the cursor is bound to this agent and filter."""
     _, level = await check_agent_access(current_user, agent_id, fresh=True)
-    if level != "manage":
+    if level != PermissionAccessLevel.MANAGE:
         raise HTTPException(status_code=403, detail="Manage access required")
 
     before = None
