@@ -24,7 +24,13 @@ from app.records.agent import AgentRecord
 from app.records.channel_media import StoredFile
 from app.records.gateway_message import GatewayMessageRecord
 from app.records.user import UserRecord
-from app.services import onboarding_greeting, openclaw_gateway_config, openclaw_gateway_rpc as rpc
+from app.services import (
+    onboarding_greeting,
+    openclaw_gateway_config,
+    openclaw_gateway_delivery as delivery,
+    openclaw_gateway_rpc as rpc,
+    openclaw_routing as routing,
+)
 from app.services.agent_manager import agent_manager
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.channels import channel_media
@@ -1288,6 +1294,64 @@ async def test_an_unexpected_failure_refuses_the_turn_only_while_nothing_was_han
         assert outcome == rpc.NotAdmittedOutcome(turn.message_id, "not_submitted", "prepare_failed")
     assert mark.handed_over is handed_over
     assert turn.executed == (1 if handed_over else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["wait", "staging", "exec"])
+async def test_a_cancelled_rerun_hands_the_claim_back_only_until_it_reaches_the_guest(monkeypatch, tmp_path, phase):
+    turn = _Turn(monkeypatch, tmp_path)
+    refusal = wire_terminal(
+        turn.message_id,
+        status="error",
+        text="",
+        gateway={"status": "error", "error": {"code": "UNAVAILABLE", "message": ALLOWLIST_REFUSAL}},
+    )
+    loop = asyncio.get_running_loop()
+    reached = asyncio.Event()
+    release = AsyncMock(return_value=turn.message)
+    settle = AsyncMock(return_value=None)
+    identity = rpc.build_identity_context
+    execs = stagings = 0
+
+    def execute(_container_id, _payload_name, cancel):
+        nonlocal execs
+        execs += 1
+        if execs == 1:
+            return refusal
+        loop.call_soon_threadsafe(reached.set)
+        assert cancel.wait(5)
+        return refusal
+
+    async def staged(*args):
+        nonlocal stagings
+        stagings += 1
+        if phase == "staging" and stagings == 2:
+            reached.set()
+            await asyncio.Event().wait()
+        return await identity(*args)
+
+    async def wait(_delay):
+        if phase == "wait":
+            reached.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(rpc, "_execute", execute)
+    monkeypatch.setattr(rpc, "build_identity_context", staged)
+    monkeypatch.setattr(routing.anyio, "sleep", wait)
+    monkeypatch.setattr(routing, "_claim_wake", AsyncMock(return_value=turn.message))
+    monkeypatch.setattr(routing.gateway_message_dao, "release_delivery", release)
+    monkeypatch.setattr(delivery, "settle_native_report", settle)
+    task = asyncio.create_task(routing._run_inbox_wake(turn.agent, "", turn.message.id))
+    await asyncio.wait_for(reached.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    assert execs == (2 if phase == "exec" else 1)
+    if phase == "exec":
+        release.assert_not_awaited()
+    else:
+        release.assert_awaited_once_with(turn.message)
+    settle.assert_not_awaited()
 
 
 @pytest.mark.asyncio
