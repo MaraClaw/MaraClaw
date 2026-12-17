@@ -905,6 +905,21 @@ class AgentDAO(BaseDAO[AgentRecord]):
             )
             return [AgentRecord.from_row(row) for row in rows]
 
+    async def list_exact_name_matches(
+        self, tenant_id: UUID, name: str, *, exclude_id: UUID, limit: int
+    ) -> Sequence[AgentRecord]:
+        """At most ``limit`` agents of the tenant named exactly ``name`` other than ``exclude_id``, oldest first.
+
+        Whoever needs one agent by name reads two: a second row already proves the name is shared.
+        """
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT {self._select_list()} FROM agents WHERE tenant_id = %(tenant_id)s AND name = %(name)s "
+                "AND id <> %(exclude_id)s ORDER BY created_at ASC NULLS LAST, id ASC LIMIT %(limit)s",
+                {"tenant_id": tenant_id, "name": name, "exclude_id": exclude_id, "limit": limit},
+            )
+            return [AgentRecord.from_row(row) for row in rows]
+
     async def list_by_status(self, status: AgentStatus) -> Sequence[AgentRecord]:
         async with self.session() as db:
             rows = await db.fetchall(
