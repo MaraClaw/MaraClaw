@@ -1624,8 +1624,8 @@ not retrieve the creation key. See [agent routes](../app/api/agents.py) and
 
 ## Schema Prerequisites
 
-Provision `agent_setups`, `agent_start_operations` and `agent_deletion_cleanup`,
-plus the additive `agent_start_retry_metadata` and `agent_setup_mcp_work` tables
+Provision `agent_setups`, `agent_start_operations`, `agent_deletion_cleanup` and its
+`agent_deletion_history`, plus the additive `agent_start_retry_metadata` and `agent_setup_mcp_work` tables
 from [the schema baseline](../scripts/schema_baseline.sql), before deploying API
 and worker code that uses them. Include the associated constraints/indexes and
 `agent_start_retry_state_changed` trigger with its
@@ -1635,7 +1635,9 @@ complete prerequisite. The baseline creates missing workspace quota
 (`agent_resource_pressure_episodes`, cascading from `tenants`) tables.
 [Bootstrap](../app/scripts/AGENTS.md#supported-legacy-upgrades) also upgrades an
 existing legacy workspace quota table in place: it preserves measurements, makes
-`measured_at` nullable, and adds the walk-failure and remeasure-request timestamps.
+`measured_at` nullable, and adds the walk-failure and remeasure-request timestamps. It also
+moves a deletion cleanup that keeps its history inline into `agent_deletion_history` pieces
+(see [Durable Deletion Cleanup](#durable-deletion-cleanup)).
 Upgrade notice/run tables and `agents.openclaw_image_id`
 have [additional deployment requirements](openclaw-updates.md#existing-installations-deployment-warning).
 
