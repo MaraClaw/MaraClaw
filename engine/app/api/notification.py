@@ -8,6 +8,7 @@ from typing import Annotated, ClassVar, Literal
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.domain.users import UserRole
 from app.core.notification_kinds import NotificationKind
 from app.core.security import get_current_user
 from app.dao.agent_dao import agent_dao
@@ -258,7 +259,7 @@ class BroadcastRequest(BaseModel):
 
 
 def _broadcast_tenant(current_user: UserRecord) -> uuid.UUID:
-    if current_user.role not in ("platform_admin", "org_admin"):
+    if current_user.role not in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN):
         raise HTTPException(403, "Only org admins can send broadcasts")
     if not current_user.tenant_id:
         raise HTTPException(400, "No tenant associated with your account")
