@@ -161,6 +161,8 @@ async def test_obsolete_credentials_are_never_sent(
             await scenario.db.execute("UPDATE identities SET is_active=false")
         case "expired":
             await scenario.db.execute("UPDATE auth_email_jobs SET expires_at=now()-INTERVAL '1 second'")
+        case _:
+            raise AssertionError(obsolete)
     for claim in await emails.claim_batch():
         await worker.deliver(claim)
     assert sink.messages == []
