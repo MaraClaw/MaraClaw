@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import type { SendMessageResponse } from 'zca-js';
 import { workerLimits } from '../src/limits.js';
+import { LEDGER_LIMIT, LEDGER_RESERVE } from '../src/sends.js';
 import { credentials, Harness, launch, token } from './support.js';
 
 test('lease renewal replaces the deadline and expires without reconnect', async context => {
@@ -102,5 +104,78 @@ test('a worker that outgrows its heap ceiling ends only its bridge as a transpor
   assert.equal(closed.type, 'closed');
   if (closed.type === 'closed') assert.equal(closed.reason, 'transport_failed');
   assert.equal(closed.token, token);
+  assert.deepEqual(await p.exit, [0, null]);
+});
+function send(h: Harness, first: number, count: number): void {
+  for (let id = first; id < first + count; id++) {
+    h.runtime.receive({ type: 'send', id: 'send', token, command_id: String(id), thread_id: '123', text: 'hello' });
+  }
+}
+const drains = (h: Harness): number => h.frames.filter(frame => frame.type === 'drain').length;
+test('a bridge nearing its ledger limit announces one drain and closes drained once nothing is pending', async context => {
+  const h = new Harness();
+  context.after(() => h.runtime.stop('shutdown'));
+  await h.connect();
+  send(h, 1, LEDGER_LIMIT - LEDGER_RESERVE - 1);
+  assert.equal(drains(h), 0);
+  send(h, LEDGER_LIMIT - LEDGER_RESERVE, 100);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(drains(h), 1);
+  h.runtime.receive({ type: 'shutdown', id: 'stop', token });
+  assert.equal((await h.waitFor('closed')).reason, 'drained');
+  assert.equal(h.exits, 1);
+});
+test('a drain that cannot finish resolves its sends uncertain and closes as a transport failure', async context => {
+  const h = new Harness();
+  context.after(() => h.runtime.stop('shutdown'));
+  await h.connect();
+  const provider = Promise.withResolvers<SendMessageResponse>();
+  h.sdk.api.response = () => provider.promise;
+  send(h, 1, LEDGER_LIMIT - LEDGER_RESERVE);
+  assert.equal(drains(h), 1);
+  h.runtime.receive({ type: 'shutdown', id: 'stop', token });
+  assert.equal((await h.waitFor('closed')).reason, 'transport_failed');
+  const closing = h.frames.findIndex(frame => frame.type === 'closed');
+  const uncertain = h.frames.flatMap((frame, index) => frame.type === 'send_result' && frame.outcome === 'uncertain' ? [index] : []);
+  assert.equal(uncertain.length > 0 && uncertain.every(index => index < closing), true);
+  provider.resolve({ message: { msgId: 1 }, attachment: [] });
+});
+test('a shutdown that was never preceded by a drain keeps the plain shutdown reason', async context => {
+  const h = new Harness();
+  context.after(() => h.runtime.stop('shutdown'));
+  await h.connect();
+  send(h, 1, 5);
+  h.runtime.receive({ type: 'shutdown', id: 'stop', token });
+  assert.equal((await h.waitFor('closed')).reason, 'shutdown');
+});
+test('the real supervisor relays a drain and the drained close, then exits cleanly', { timeout: 30_000 }, async context => {
+  // Given the real supervisor over a connected worker.
+  const p = launch(context);
+  p.write({ id: 'init', token, type: 'init', lease_ms: 120_000, credentials: JSON.stringify(credentials) });
+  const creds = await p.next();
+  assert.equal(creds.type, 'creds_set');
+  p.write({ id: 'ack', token, type: 'result', request_id: creds.id, ok: true });
+  for (let frame = await p.next(); frame.type !== 'ready'; frame = await p.next());
+  // When commands arrive until the bridge asks to drain, in bursts the supervisor's queue admits.
+  let seen = 0;
+  let drained = false;
+  while (!drained) {
+    const burst = Math.min(64, LEDGER_LIMIT - LEDGER_RESERVE - seen);
+    assert.ok(burst > 0, 'the bridge never asked to drain');
+    for (let id = seen; id < seen + burst; id++) {
+      p.write({ id: 'send', token, type: 'send', command_id: String(id), thread_id: '123', text: 'hello' });
+    }
+    seen += burst;
+    for (let results = 0; results < burst;) {
+      const frame = await p.next();
+      if (frame.type === 'drain') drained = true;
+      if (frame.type === 'send_result') results++;
+    }
+  }
+  // Then shutting it down reports the orderly close and the process ends.
+  p.write({ id: 'stop', token, type: 'shutdown' });
+  const closed = await p.next();
+  assert.equal(closed.type, 'closed');
+  if (closed.type === 'closed') assert.equal(closed.reason, 'drained');
   assert.deepEqual(await p.exit, [0, null]);
 });

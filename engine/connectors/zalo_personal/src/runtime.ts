@@ -69,7 +69,7 @@ export class Runtime {
         const data = media.take(command);
         try { return await adapter.send(command, data); }
         finally { media.release(command); }
-      });
+      }, () => peer.emit({ type: 'drain' }));
       this.typing = new Typing(threadId => adapter.typing(threadId));
       this.heartbeat = new Heartbeat(interval, { ping: () => adapter.keepAlive(), refresh: () => this.refresh(adapter, peer),
         emit: ok => peer.emit({ type: 'heartbeat', ok }), stop: reason => this.stop(reason) });
@@ -110,10 +110,16 @@ export class Runtime {
       throw new BridgeFault('auth_store_failed');
     }
   }
+  /** A bridge that asked to drain ends orderly only when every command it accepted already has its result. */
+  private closing(reason: CloseReason): CloseReason {
+    if (reason !== 'shutdown' || !this.sends?.retiring) return reason;
+    return this.sends.idle ? 'drained' : 'transport_failed';
+  }
   stop(reason: CloseReason): void {
     if (this.stopped) return;
     this.stopped = true;
     this.ready = false;
+    const closing = this.closing(reason);
     clearTimeout(this.lease); clearTimeout(this.loginDeadline);
     this.heartbeat?.close(); this.typing?.close(); this.media?.close();
     try {
@@ -121,7 +127,7 @@ export class Runtime {
       this.peer?.cancel();
       this.adapter?.close();
     } finally {
-      try { this.peer?.emit({ type: 'closed', reason }); }
+      try { this.peer?.emit({ type: 'closed', reason: closing }); }
       finally { this.host.exit(); }
     }
   }
