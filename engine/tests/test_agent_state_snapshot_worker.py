@@ -47,7 +47,7 @@ from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
 from app.services.storage_runtime.base import ConditionalWriteResult, WriteCondition
 from app.services.storage_runtime.upload_source import UploadSource
 from guest_config_fakes import Saturation
-from guest_io_fixtures import fill_guest_lane
+from guest_io_fixtures import GUEST_LANE, fill_guest_lane
 from host_disk_fakes import FLOOR, FakeDisk, fake_disk, full_disk, room_left
 from im_token_cache_fakes import captured_app_log
 from state_snapshot_fakes import (
@@ -64,6 +64,7 @@ from state_snapshot_fakes import (
     write_file,
 )
 from test_agent_state_snapshot_archive import inflated_database
+from thread_lane_fixtures import ParkedThread, lane_gauge, turns
 from worker_progress_fixtures import WorkerHTTP, worker_http
 
 __all__ = ["worker_http"]
@@ -805,3 +806,71 @@ async def test_the_scratch_directory_is_removed_before_the_room_is_given_back(
     # Then the work directory the archive sat in was the last thing removed, while the room was still held.
     assert events[0] == "reserved"
     assert events[-2:] == ["removed create at depth 3", "released"]
+
+
+async def test_an_archive_that_expands_into_more_room_than_is_left_fails_the_pass_without_rejecting_it(
+    world: World, clock: Clock
+) -> None:
+    # Given a current snapshot, then a change whose 4 MiB database gzips to almost nothing.
+    assert await world.snapshot() == SnapshotOutcome.PUBLISHED
+    previous = world.names()
+    _ = inflated_database(world.agent_dir / "knowledge" / "big.sqlite", 4)
+    backup = world.docker.act
+
+    def backing_up(mounts: dict[str, Path]) -> str:
+        report = backup(mounts)
+        world.disk.free = FLOOR + MIB
+        return report
+
+    world.docker.act = backing_up
+    # When the backup leaves the host with 1 MiB beyond its floor, and the worker checks the archive.
+    assert await world.snapshot() == SnapshotOutcome.FAILED
+    # Then it failed for the room, not rejected as a damaged archive: the previous snapshot stays and nothing is left.
+    assert world.names() == previous
+    assert list((work_root(world.root) / "create").iterdir()) == []
+    assert room_left(world.root, world.disk.free) == MIB
+    # And with the room back, the same change is published after the backoff.
+    world.disk.free = FLOOR + ROOM
+    world.docker.act = backup
+    clock.advance(2 * interval())
+    assert await world.snapshot() == SnapshotOutcome.PUBLISHED
+    assert world.names() != previous
+
+
+async def test_cancelling_the_pass_while_the_archive_is_checked_waits_for_the_thread_before_cleaning_up(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an archive check stuck on a slow volume inside the guest lane.
+    reading = ParkedThread()
+    inspect = worker.inspect_archive
+
+    def stuck(archive: Path, scratch: Path, max_bytes: int) -> None:
+        inspect(archive, scratch, max_bytes)
+        reading.run()
+
+    monkeypatch.setattr(worker, "inspect_archive", stuck)
+    task = asyncio.create_task(world.snapshot())
+    try:
+        await asyncio.wait_for(reading.entered.wait(), 10)
+        # When the pass is cancelled.
+        _ = task.cancel()
+        await turns()
+        # Then it still waits for the thread: its slot, scratch directory, snapshot flock and room stay taken.
+        assert not task.done()
+        assert lane_gauge(GUEST_LANE, "running") == 1
+        assert list((work_root(world.root) / "create").iterdir()) != []
+        assert not flock_free(world.lock(".snapshot.lock"))
+        assert len(holds(world)) == 1
+        # When the thread returns.
+        reading.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+    finally:
+        reading.release.set()
+    # Then the scratch directory is gone, the flock and the slot are free and nothing was published.
+    assert list((work_root(world.root) / "create").iterdir()) == []
+    assert flock_free(world.lock(".snapshot.lock"))
+    assert (lane_gauge(GUEST_LANE, "running"), world.store.writes, holds(world)) == (0, [], [])
+    # And the next pass publishes: a cancellation is no failure to back off from.
+    monkeypatch.setattr(worker, "inspect_archive", inspect)
+    assert await world.snapshot() == SnapshotOutcome.PUBLISHED
