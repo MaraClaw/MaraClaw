@@ -259,6 +259,8 @@ async def revoke_epoch(db: ReceiptDatabase, change: str) -> None:
                     )
             case "delete_session":
                 await db.first.execute("DELETE FROM chat_sessions WHERE id = %(id)s", {"id": db.session_id})
+            case _:
+                raise AssertionError(change)
 
 
 @pytest.mark.parametrize(
