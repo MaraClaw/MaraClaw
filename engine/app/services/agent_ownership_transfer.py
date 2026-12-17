@@ -7,6 +7,7 @@ from fastapi import HTTPException
 
 from app.core.acl_locks import lock_agent, lock_tenants, lock_user
 from app.core.domain.agents import PermissionAccessLevel, PermissionGrantScope
+from app.core.domain.users import UserRole
 from app.core.notification_kinds import NotificationKind
 from app.dao.agent_dao import agent_dao, agent_permission_dao
 from app.dao.user_dao import user_dao
@@ -22,7 +23,7 @@ from app.services.company_transfer_fence import fence_agents
 from app.services.notification_service import send_notification
 from app.services.quota_guard import agent_capacity
 
-END_USER_ROLES = frozenset({"member", "agent_admin"})
+END_USER_ROLES = frozenset({UserRole.MEMBER, UserRole.AGENT_ADMIN})
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +88,7 @@ async def _move_grants(agent: AgentRecord, old_owner: UUID, new_owner: UUID) -> 
             _ = await agent_permission_dao.delete(record_id=grant.id)
         elif grant.scope_id == new_owner:
             new_grant_exists = True
-            if grant.access_level != "manage":
+            if grant.access_level != PermissionAccessLevel.MANAGE:
                 _ = await agent_permission_dao.update(
                     db_obj=grant, obj_in={"access_level": PermissionAccessLevel.MANAGE}
                 )
@@ -108,7 +109,7 @@ async def apply_ownership_change(change: OwnershipChange) -> OwnershipTransferRe
         raise _conflict("ownership_request_invalid", "Choose different users and unique agents", 422)
     async with connection_ctx() as db:
         actor = await fresh_user(change.actor.id)
-        if change.org_admin_only and actor.role != "org_admin":
+        if change.org_admin_only and actor.role != UserRole.ORG_ADMIN:
             raise HTTPException(403, {"code": "ownership_admin_required", "message": "Organization admin required"})
         tenant_id = actor.tenant_id
         _ = await _party(change.from_user_id, tenant_id)
