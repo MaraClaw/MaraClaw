@@ -1649,11 +1649,22 @@ starting the affected API or workers.
 
 ## Durable Deletion Cleanup
 
-Deletion snapshots the workspace path, archive destination and frozen task history
-into `agent_deletion_cleanup` in the same transaction that deletes agent records.
-The outbox intentionally has no agent/user/tenant foreign keys, so cleanup remains
-discoverable after those records disappear. A post-commit callback accelerates
-cleanup but is not its only owner: the existing stopped-container worker also
+Deletion freezes the workspace path, archive destination and task history into
+`agent_deletion_cleanup` in the same transaction that deletes agent records. The freeze
+locks the agent row, so no task can be added, and then the agent's task rows (one statement,
+in id order, that returns a count and no row), so no log can be added to a task and no task
+changed before the cascade deletes them; several agents are frozen in id order, like the
+tenant cascade. The history is read by the statement after those locks, so it holds
+whatever a writer that held one of the rows committed first. The freeze is idempotent:
+freezing an agent twice adds nothing and locks no task row. The history is the JSON the former
+single export statement produced (the agent's tasks and their logs, ties broken by id,
+byte for byte), but it is cut in SQL into numbered pieces of at most 65,536 bytes in
+`agent_deletion_history` (`seq` from 1, a `CHECK` on the bound, deleted with their job),
+so neither the engine nor the database client ever holds it whole; the job row keeps only
+the piece and byte totals. A transaction that aborts leaves neither job nor pieces. The
+outbox intentionally has no agent/user/tenant foreign keys, so cleanup remains
+discoverable after those records disappear. A post-commit callback accelerates cleanup
+but is not its only owner: the existing stopped-container worker also
 [replays the outbox](../app/services/agent_deletion_cleanup.py).
 
 Cleanup holds the per-agent flock and confirms removal of owned guest writers
@@ -1663,29 +1674,73 @@ persisted; database deletion success does not imply runtime cleanup is complete.
 
 The archive is published at `<STORAGE_LOCAL_ROOT or AGENT_DATA_DIR>/_archived/<id>_deleted`
 by moving the workspace, never before every owned guest is removed: a renamed directory
-keeps the inode a live guest could still write. The workspace is renamed into
-`.<id>_deleted.pending`, the frozen `task_history.json` and a deletion identity marker
-are written and fsynced inside it, staging is renamed to the archive and `_archived/`
-is fsynced, so deleting an agent needs no free space for a second copy of it. Only a
-rename that fails with `EXDEV` (the workspace and `_archived/` on different
-filesystems or mounts) copies: the workspace is measured without following symlinks,
-and a host disk without its [headroom](agent-state-snapshots.md#host-disk-headroom) on top
-of that size and the frozen history refuses the copy before anything is written; the job
-stays pending and the source workspace untouched. A copied source is removed only after
-the archive is published. Retry resumes from what it finds, without a second archive:
-staging without a source is the renamed workspace, the only copy, and is published, never
-deleted; staging beside the source can only be an interrupted copy and is discarded first;
-a published archive only has a source that still exists removed. An existing conflicting
-archive fails rather than being overwritten. The outbox completes only after cleanup succeeds. With an S3 primary,
-cleanup then deletes the agent's state snapshots; a busy snapshot flock or a storage
-error keeps the job pending
+keeps the inode a live guest could still write. The file work runs on the guest I/O lane
+(`GUEST_IO_LANE`): a full or closed lane leaves the job pending without recording an
+error, and a cancelled cleanup keeps the workspace lock until the lane thread returns. The
+history is read back from the database one page of at most 64 pieces at a time, by
+requests the lane thread makes of the event loop, so no connection or transaction is held
+across disk I/O; a stopped loop or a page that does not arrive fails the publication
+instead of parking the thread.
+
+Ownership comes first. The cleanup writes a claim file `.<id>_deleted.claim` beside the
+archive (it holds the agent id), fsyncs it and `_archived/`, and only then stages
+anything: the workspace is renamed into `.<id>_deleted.pending`, the frozen
+`task_history.json`, streamed piece by piece and fsynced, and a deletion identity marker
+are written inside it, staging is fsynced and renamed to the archive, `_archived/` is
+fsynced and the claim removed, so deleting an agent needs no free space for a second copy
+of it. A staging path that is a link, is not a directory or has no complete claim of this
+job is somebody else's: the job fails, with or without the workspace, and the path is
+neither removed nor adopted. Only a rename that fails with `EXDEV` (the workspace and
+`_archived/` on different filesystems or mounts) copies, and a copied source is removed
+only after the archive is published.
+
+Disk room is reserved once per publication with `reserve_headroom` (see
+[headroom](agent-state-snapshots.md#host-disk-headroom)): the frozen history, which every
+publication writes, whether it renames in place, resumes or copies, and on an `EXDEV`
+copy also the workspace, measured without following symlinks and added when the rename
+fails. The reservation shrinks to the history once the copy has landed and by each history
+page once it is flushed to the file, and is given back after the archive is published. A
+rename in place, reading a published archive back, the claim and marker files and archive
+expiry reserve nothing. A host disk without its headroom on top of the reservation fails
+the pass with `ENOSPC` and leaves no claim, staging or copy; the job stays pending and
+the source workspace untouched.
+
+Retry resumes from what it finds, without a second archive: staging this job claimed and
+no source is the renamed workspace, the only copy, and is published, never deleted;
+claimed staging beside the source can only be an interrupted copy and is discarded first;
+a published archive only has its leftover claim and a source that still exists removed. An
+existing conflicting archive (another identity or another history) fails rather than being
+overwritten. The outbox completes only after cleanup succeeds, and completing deletes the
+history pieces and keeps their totals. With an S3 primary, cleanup then deletes the agent's
+state snapshots; a busy snapshot flock or a storage error keeps the job pending
 ([agent-state-snapshots.md](agent-state-snapshots.md#deletion-and-company-transfer)).
+
+A release from before the claim existed leaves a `.<id>_deleted.pending` directory with no
+claim when it stops between staging and publication. This release refuses it like any other
+unclaimed staging: the job stays pending with `Deleted-agent staging path was not claimed by
+this cleanup` as its error, and the directory is neither removed nor adopted. Best let
+pending cleanups finish before upgrading: no `agent_deletion_cleanup` row outside
+`completed`, and nothing from `find <_archived> -maxdepth 1 -name '.*.pending'`. If one is
+left, check that its agent's job is not completed and that the directory is that agent's
+workspace, then write the agent id (36 characters, no newline) beside it with
+`printf '%s' <id> > .<id>_deleted.claim`. The next pass discards the directory when the
+workspace still exists (an interrupted copy) and publishes it as the renamed workspace, the
+only copy, when it does not. Never rename it to the archive path by hand: an archive without
+its job's identity marker and `task_history.json` is refused as a conflicting archive.
+
+Bootstrap upgrades the one older shape in place ([supported legacy
+upgrades](../app/scripts/AGENTS.md#supported-legacy-upgrades)): a job that kept its history
+as a `task_history` text column has it cut into pieces and the column dropped, unless the job
+is completed (its archive holds the history). Outstanding jobs lose nothing and a rerun
+changes nothing. Stop older engine processes before bootstrapping; a deletion they start
+would fail on the dropped column.
 
 Archives are kept forever unless `AGENT_DELETION_ARCHIVE_RETENTION_DAYS` is set (default 0;
 1 to 6 are rejected at settings load, because the archive is the deleted agent's only
 copy). Each deletion-cleanup pass of the stopped-container worker then takes at most 20
 completed jobs whose `completed_at` is older than the window, oldest first, and for each,
-under its agent's setup lock taken without waiting, renames the archive to
+under its agent's setup lock taken without waiting and on the guest I/O lane (a refused
+lane ends the pass and keeps archive and job), renames the archive to
 `.<id>_deleted.expiring`, removes it and deletes the job, so a removal cut short is
 finished by a later pass. Age is always the job's `completed_at`, never a modification
 time: a renamed workspace keeps the times it had. A job that is not completed, its
