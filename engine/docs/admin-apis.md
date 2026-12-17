@@ -449,9 +449,14 @@ Every company model change (create of an enabled model, whether or not it fills 
 | `GET` | `/api/enterprise/info` | auth | - | `EnterpriseInfoOut[]` |
 | `PUT` | `/api/enterprise/info/{info_type}` | admin | `{ content: object, visible_roles: string[] }` | Upsert + sync to agents |
 | `GET` | `/api/enterprise/approvals` | auth | Query: `tenant_id?`, `status_filter?` | Platform broader; others creator-scoped |
+| `GET` | `/api/enterprise/approvals/page` | auth | Same filters, `limit?`, `cursor?`; a non-platform caller naming another company gets 403 | `ApprovalRequestPageOut`; names only for the returned agents |
 | `POST` | `/api/enterprise/approvals/{approval_id}/resolve` | auth | `{ action: "approve" \| "reject" }` | `ApprovalRequestOut` |
 | `GET` | `/api/enterprise/audit-logs` | admin | Query: `agent_id?`, `tenant_id?`, `limit=50` | `AuditLogOut[]` |
 | `GET` | `/api/enterprise/stats` | admin | Query: `tenant_id?` | `{ total_agents, running_agents, total_users, pending_approvals }` |
+
+**Reviewing approvals:** `GET /api/agents/{agent_id}/approvals/page` requires access as the agent's creator or an administrator. Both page routes return `{ items, next_cursor }` in descending creation time and ID order, with undated requests last. The default limit is 25 (range 1–100). Omit `status_filter` for all decisions or use `pending`, `approved` or `rejected`. Pass the opaque `next_cursor` unchanged to the same route with the same scope and filter; `null` ends the list. The routes without `/page` still return arrays.
+
+Both lists and both `POST .../approvals/{approval_id}/resolve` routes separate the final `status` from `execution_outcome`. Pending and rejected requests have no execution outcome (`null`). For approvals, `not_dispatched` means the engine could not start the call, `succeeded` and `failed` report confirmed results, and `unknown` means there is no conclusive result (including older decisions). If the response is lost, read the list again. Check the destination before requesting another action when the outcome is unknown. Resolving an already decided request does not run the tool again.
 
 #### Tenant quotas (caller’s tenant)
 
