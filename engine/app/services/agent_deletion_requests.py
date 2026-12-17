@@ -6,6 +6,8 @@ from uuid import UUID, uuid4
 from fastapi import HTTPException
 
 from app.core.acl_locks import lock_tenants
+from app.core.domain.agents import PermissionAccessLevel
+from app.core.domain.users import UserRole
 from app.core.notification_kinds import NotificationKind
 from app.core.permissions import check_agent_access, is_agent_creator
 from app.dao.agent_deletion_request_dao import agent_deletion_request_dao as requests
@@ -28,14 +30,16 @@ def _forbidden(code: str, message: str) -> HTTPException:
 
 
 async def _authorize_submitter(actor: UserRecord, agent_id: UUID) -> AgentRecord:
-    if actor.role == "platform_admin":
+    if actor.role == UserRole.PLATFORM_ADMIN:
         raise _forbidden("agent_deletion_request_forbidden", "Platform administrators delete agents directly")
     agent, level = await check_agent_access(actor, agent_id, fresh=True)
     if agent.is_system:
         raise _forbidden("system_agent_not_deletable", "System agents cannot be deleted")
     if agent.tenant_id is None:
         raise _forbidden("agent_deletion_request_forbidden", "Agent has no company")
-    if not (is_agent_creator(actor, agent) or (actor.role == "org_admin" and level == "manage")):
+    if not (
+        is_agent_creator(actor, agent) or (actor.role == UserRole.ORG_ADMIN and level == PermissionAccessLevel.MANAGE)
+    ):
         raise _forbidden("agent_deletion_request_forbidden", "Only the owner or a company administrator may request")
     return agent
 
