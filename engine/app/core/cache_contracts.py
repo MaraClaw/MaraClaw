@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from typing import TypedDict
 from uuid import UUID
 
+from app.core.domain.users import UserRole
 from app.core.json_types import JsonObject
 
 
@@ -46,7 +47,7 @@ class SessionUserSnapshot(TypedDict):
     avatar_url: str | None
     title: str | None
     timezone: str | None
-    role: str
+    role: UserRole
     is_active: bool
     registration_source: str | None
     created_at: str | None

@@ -47,7 +47,7 @@ class UserRecord:
             avatar_url=str_from_row(row.get("avatar_url")) or None,
             title=str_from_row(row.get("title")) or None,
             timezone=str_from_row(row.get("timezone")) or None,
-            role=UserRole(str_from_row(row.get("role"), "member")),
+            role=UserRole(str_from_row(row.get("role"), UserRole.MEMBER)),
             is_active=bool(row.get("is_active", True)),
             registration_source=str_from_row(row["registration_source"]) or None,
             created_at=datetime_from_row(row.get("created_at")),
@@ -93,7 +93,7 @@ class UserRecord:
 
     @property
     def is_platform_admin(self) -> bool:
-        if self.role == "platform_admin":
+        if self.role == UserRole.PLATFORM_ADMIN:
             return True
         return bool(self.identity and self.identity.is_platform_admin)
 
