@@ -5,13 +5,31 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from tests.llm_retry_fakes import FakeClock, install_provider_health, trip
+from tests.llm_retry_fakes import (
+    FakeClock,
+    ProviderCase,
+    ScriptedHttpClient,
+    ScriptedResponse,
+    install_provider_health,
+    install_retry_policy,
+    scripted_client,
+    trip,
+)
+from tests.llm_stream_cutoff_fixtures import (
+    CHAT_STREAM_ONLY_TURN,
+    LOOKUP_TOOL,
+    STREAM_ONLY_TURN_PARAMS,
+    Turn,
+    chat,
+    chat_finish,
+)
 
 from app.dao.agent_dao import agent_dao
 from app.records.agent import AgentRecord
+from app.records.llm import LLMModelRecord
 from app.services.llm import caller
 from app.services.llm.background_guard import BackgroundCallOutcome, ScheduleLeaseLostError
-from app.services.llm.base import ToolDefinition
+from app.services.llm.base import LLMClient, ToolDefinition
 from app.services.llm.provider_health import ProviderHealth
 from app.services.llm.retry_policy import LLMHTTPError
 from app.services.llm.turn import TurnContext
@@ -336,3 +354,99 @@ async def test_background_routes_around_a_disabled_primary_like_a_chat_turn(monk
     state.turn.primary_model = replace(primary_of(state), enabled=False)
     assert (await run_background(state)).content == "done"
     assert state.created == ["fallback"]
+
+
+@pytest.fixture
+def sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    return install_retry_policy(monkeypatch)
+
+
+def stream_only_clients(
+    monkeypatch: pytest.MonkeyPatch, state: BackgroundCase, https: dict[str, tuple[ProviderCase, ScriptedHttpClient]]
+) -> None:
+    """Make the case ask real stream-only clients, one per model name, whose HTTP is scripted."""
+
+    async def tools_for_llm(*_args: object) -> list[ToolDefinition]:
+        return [LOOKUP_TOOL]
+
+    async def fresh(selected: LLMModelRecord, **_kwargs: object) -> tuple[LLMModelRecord, LLMClient]:
+        state.created.append(selected.model)
+        case, http = https[selected.model]
+        return selected, scripted_client(monkeypatch, case, http)
+
+    monkeypatch.setattr(caller, "get_agent_tools_for_llm", tools_for_llm)
+    monkeypatch.setattr(caller, "create_fresh_llm_client_from_model", fresh)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turn", STREAM_ONLY_TURN_PARAMS)
+async def test_background_never_runs_a_tool_from_a_stream_that_was_cut(monkeypatch, health, sleeps, turn: Turn):
+    # Given a stream-only primary whose connection keeps closing right after the tool call's last argument fragment.
+    state = background_case(monkeypatch, [])
+    http = ScriptedHttpClient(*[turn.cut(turn.arguments_end) for _ in range(3)])
+    stream_only_clients(monkeypatch, state, {"fake-model": (turn.case, http)})
+    # When the background loop runs.
+    result = await run_background(state)
+    # Then it failed once the retry budget was spent: no tool ran and no usage was saved as an answer.
+    assert result.status == "failure"
+    assert state.executed == []
+    assert state.usage == []
+    assert len(http.requests) == 3
+    assert sleeps == [0.75, 1.5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turn", STREAM_ONLY_TURN_PARAMS)
+async def test_background_falls_back_after_a_cut_stream_that_ran_nothing(monkeypatch, health, sleeps, turn: Turn):
+    # Given a stream-only primary that keeps closing after the tool call arguments, and a fallback that finishes.
+    state = background_case(monkeypatch, [], fallback=True)
+    primary = ScriptedHttpClient(*[turn.cut(turn.arguments_end) for _ in range(3)])
+    fallback = ScriptedHttpClient(chat_finish())
+    stream_only_clients(
+        monkeypatch, state, {"fake-model": (turn.case, primary), "fallback": (CHAT_STREAM_ONLY_TURN.case, fallback)}
+    )
+    # When the background loop runs.
+    result = await run_background(state)
+    # Then no tool ran on the primary's cut, and the fallback answered on its first request.
+    assert result == BackgroundCallOutcome("success", "done")
+    assert state.created == ["fake-model", "fallback"]
+    assert state.executed == []
+    assert len(primary.requests) == 3
+    assert len(fallback.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turn", STREAM_ONLY_TURN_PARAMS)
+async def test_background_runs_the_tool_call_of_a_finished_stream_and_saves_its_usage(
+    monkeypatch, health, sleeps, turn: Turn
+):
+    # Given a stream-only primary that finishes its tool turn.
+    state = background_case(monkeypatch, [])
+    http = ScriptedHttpClient(turn.cut(len(turn.events)))
+    stream_only_clients(monkeypatch, state, {"fake-model": (turn.case, http)})
+    # When the background loop runs for one round.
+    await caller.call_agent_llm_with_tools(
+        state.agent.id, "system", "user", max_rounds=1, turn=state.turn, guard=state.guard
+    )
+    # Then the tool ran once on the finished stream and its usage was saved once.
+    assert state.executed == ["lookup"]
+    assert state.usage == [25]
+    assert len(http.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ["length", "content_filter"])
+async def test_background_treats_a_provider_stop_reason_as_a_normal_turn(monkeypatch, health, sleeps, finish_reason):
+    # Given a stream-only primary whose first turn ends on the provider's own stop reason, and whose second finishes.
+    state = background_case(monkeypatch, [])
+    http = ScriptedHttpClient(
+        ScriptedResponse(lines=[chat({"content": "Cut"}, finish_reason), "data: [DONE]"]), chat_finish()
+    )
+    stream_only_clients(monkeypatch, state, {"fake-model": (CHAT_STREAM_ONLY_TURN.case, http)})
+    # When the background loop runs.
+    result = await run_background(state)
+    # Then the stop reason was a turn of the loop, not a failure: it went on to a second request and finished.
+    assert result == BackgroundCallOutcome("success", "done")
+    assert state.executed == []
+    assert len(http.requests) == 2
+    assert sleeps == []
