@@ -1,30 +1,42 @@
 import json
 import sys
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import anyio
 import pytest
+from cryptography.exceptions import InvalidTag
 from fastapi import HTTPException
+from psycopg_pool import PoolTimeout
 from tests.channel_submission_fixtures import channel_db, receipt_db
-from tests.test_whatsapp_personal_integration import connected
+from tests.test_whatsapp_personal_diagnostics import connection
+from tests.test_whatsapp_personal_integration import connected, target_for
 
 from app.config import get_settings
 from app.dao.user_dao import user_dao
 from app.dao.whatsapp_personal_auth_dao import AuthMutation, write_auth
 from app.dao.whatsapp_personal_dao import candidates, claim, get_personal, reaped
 from app.dao.whatsapp_personal_runtime_dao import RETRY_DELAYS, runtime_for
+from app.db.errors import DbError, QueryCanceledError
 from app.db.pool import close_pool, init_pool
 from app.db.session import transaction
+from app.records.outbound_plan import OutboundChunk
 from app.records.whatsapp_personal import PersonalConnection, PersonalRuntime
-from app.services.channels import whatsapp_personal_child as child_module
+from app.services.channels import (
+    whatsapp_personal_child as child_module,
+    whatsapp_personal_events as events,
+    whatsapp_personal_journal as journal,
+)
 from app.services.channels.whatsapp_personal_child import run_child, spawn_child
-from app.services.channels.whatsapp_personal_control import start
+from app.services.channels.whatsapp_personal_control import disconnect, start
 from app.services.channels.whatsapp_personal_events import handle_frame
+from app.services.channels.whatsapp_personal_journal import PersonalSendPendingError
 from app.services.channels.whatsapp_personal_protocol import Closed
 
-__all__ = ["channel_db", "receipt_db"]
+__all__ = ["channel_db", "connection", "receipt_db"]
 
 _LEAKS = (
     "DATABASE_URL",
@@ -374,3 +386,416 @@ async def test_child_errors_are_classified_by_cause(monkeypatch, error, paired, 
         fail_connection.assert_awaited_once_with(connection, "transport_failed")
     else:
         fail_connection.assert_not_awaited()
+
+
+def _bridge(
+    *frames: Mapping[str, object], then: Sequence[Mapping[str, object]] = (), exit_code: int | None = None
+) -> str:
+    """A scripted bridge: ``frames`` leave in one write, ``then`` once the parent has answered a request, then it ends."""
+
+    def send(batch: Sequence[Mapping[str, object]], indent: str = "") -> str:
+        code = f"sys.stdout.write(''.join(json.dumps({{**f, 'token': token}}) + chr(10) for f in {list(batch)!r}))"
+        return f"{indent}{code}\n{indent}sys.stdout.flush()\n"
+
+    script = "import json,sys\ntoken=json.loads(sys.stdin.readline())['token']\n" + (send(frames) if frames else "")
+    if then:
+        script += "for line in sys.stdin:\n    if '\"result\"' in line:\n" + send(then, "        ") + "        break\n"
+    return script + (
+        f"sys.exit({exit_code})\n"
+        if exit_code is not None
+        else "for line in sys.stdin:\n    if '\"shutdown\"' in line:\n        break\n"
+    )
+
+
+_GET = {"type": "auth_get", "id": "read-1", "category": "session", "ids": ["canary-key-id"]}
+_LIST = {"type": "auth_list_ids", "id": "list-1", "category": "message-secret", "after": None, "limit": 64}
+_SET = {"type": "auth_set", "id": "write-1", "batches": [{"category": "lid-mapping", "values": {"a": "1@lid"}}]}
+_READ_OUTAGE_CLOSE = {
+    "type": "closed",
+    "id": "closed",
+    "reason": "auth_read_unavailable",
+    "operation": "auth_get",
+    "request_id": "read-1",
+}
+_WRITE_CLOSE = {
+    "type": "closed",
+    "id": "closed",
+    "reason": "auth_store_failed",
+    "operation": "auth_set",
+    "request_id": "write-1",
+}
+_TRANSPORT_CLOSE = {"type": "closed", "id": "closed", "reason": "transport_failed"}
+
+
+def _outage_close(read: Mapping[str, object]) -> dict[str, object]:
+    """The close a real bridge sends once the parent refuses, or never answers, this read."""
+    return {**_READ_OUTAGE_CLOSE, "operation": read["type"], "request_id": read["id"]}
+
+
+def _reconnected(log: Path) -> str:
+    return (
+        "import json,sys\n"
+        "init=json.loads(sys.stdin.readline())\n"
+        f"log=open({str(log)!r},'w')\n"
+        "log.write(json.dumps({'type':'init','creds':init['creds']})+chr(10))\n"
+        "log.flush()\n"
+        "print(json.dumps({'type':'identity','id':'identity','token':init['token'],"
+        "'account_id':'15550001@s.whatsapp.net','pn_jid':'15550001@s.whatsapp.net','lid_jid':'999@lid'}),flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    frame=json.loads(line)\n"
+        "    if frame['type']=='send':\n"
+        "        log.write(json.dumps({'type':'send','command_id':frame['command_id']})+chr(10))\n"
+        "        log.flush()\n"
+        "        break\n"
+    )
+
+
+def _failing(error):
+    async def fail(*_args):
+        raise error
+
+    return fail
+
+
+async def _lapse_retry_gate(db):
+    await db.execute(
+        "UPDATE channel_configs SET extra_config=jsonb_set(extra_config::jsonb,"
+        "'{whatsapp_runtime,retry_at}',to_jsonb(now()-interval '1 second'))::json"
+    )
+
+
+@pytest.mark.parametrize(
+    ("frame", "patched"), [(_GET, "read_auth"), (_LIST, "list_auth_ids")], ids=["lookup", "enumeration"]
+)
+@pytest.mark.parametrize(
+    "error", [PoolTimeout("pool busy"), QueryCanceledError()], ids=["pool_busy", "statement_timeout"]
+)
+async def test_temporary_key_read_failure_keeps_the_pairing_and_waits_for_a_durable_retry(
+    channel_db, monkeypatch, frame, patched, error
+):
+    # Given a paired, claimed connection with stored credentials and a queued send.
+    f = channel_db
+    chunk = OutboundChunk(text="synthetic", key=uuid4())
+    async with transaction(f.db.first):
+        owner = await connected(f)
+        await write_auth(owner, AuthMutation("creds", {"main": "secret"}))
+        with pytest.raises(PersonalSendPendingError):
+            await journal.enqueue(target_for(owner), chunk)
+    monkeypatch.setattr(events, patched, _failing(error))
+    monkeypatch.setattr(child_module, "has_pending", AsyncMock(return_value=False))
+    # When the real bridge process asks for keys and the database cannot answer.
+    await init_pool(conninfo=f.db.conninfo, min_size=1, max_size=4)
+    try:
+        with anyio.fail_after(10):
+            await run_child(owner, (sys.executable, "-u", "-c", _bridge(frame, then=[_outage_close(frame)])))
+    finally:
+        await close_pool()
+    # Then the pairing, its keys and the queued send survive and the connection waits out one charged retry.
+    async with transaction(f.db.second):
+        row = await get_personal(owner.agent_id)
+        runtime = await runtime_for(owner.config_id)
+        stored = await f.db.second.fetchval("SELECT count(*) FROM whatsapp_personal_auth")
+        send = await f.db.second.fetchval(
+            "SELECT state FROM whatsapp_personal_sends WHERE command_id=%(id)s", {"id": chunk.key}
+        )
+        waiting = {candidate.config_id for candidate in await candidates()}
+        reclaimed = await claim(owner.config_id)
+    assert row is not None
+    assert row.state == "reconnecting"
+    assert row.desired
+    assert row.claim_token is None
+    assert row.generation == owner.generation
+    assert row.account_id == owner.account_id
+    assert row.error_code is None
+    assert stored == 1
+    assert send == "pending"
+    assert runtime.reconnect_attempts == 1
+    assert runtime.retry_at is not None
+    assert runtime.retry_at > datetime.now(UTC)
+    assert owner.config_id not in waiting
+    assert reclaimed is None
+
+
+async def test_reconnect_after_a_key_read_outage_hands_the_same_credentials_to_a_new_bridge_and_delivers_the_send(
+    channel_db, monkeypatch, tmp_path
+):
+    # Given a connection that was interrupted by a key lookup outage with a send still queued.
+    f = channel_db
+    chunk = OutboundChunk(text="synthetic", key=uuid4())
+    async with transaction(f.db.first):
+        owner = await connected(f)
+        await write_auth(owner, AuthMutation("creds", {"main": "secret"}))
+        with pytest.raises(PersonalSendPendingError):
+            await journal.enqueue(target_for(owner), chunk)
+    await init_pool(conninfo=f.db.conninfo, min_size=1, max_size=4)
+    try:
+        with monkeypatch.context() as outage:
+            outage.setattr(events, "read_auth", _failing(PoolTimeout("pool busy")))
+            outage.setattr(child_module, "has_pending", AsyncMock(return_value=False))
+            with anyio.fail_after(10):
+                await run_child(owner, (sys.executable, "-u", "-c", _bridge(_GET, then=[_READ_OUTAGE_CLOSE])))
+        async with transaction(f.db.second):
+            await _lapse_retry_gate(f.db.second)
+            current = await claim(owner.config_id)
+        assert current is not None
+        log = tmp_path / "bridge.jsonl"
+        # When the retry gate opens and a new bridge connects with the stored credentials.
+        with anyio.fail_after(10):
+            await run_child(current, (sys.executable, "-u", "-c", _reconnected(log)))
+    finally:
+        await close_pool()
+    # Then it receives the same credentials and the send that waited through the outage.
+    assert [json.loads(line) for line in log.read_text().splitlines()] == [
+        {"type": "init", "creds": "secret"},
+        {"type": "send", "command_id": str(chunk.key)},
+    ]
+
+
+async def test_bridge_read_outage_close_keeps_credentials_and_claim_until_reap(channel_db):
+    # Given a paired, claimed connection with stored credentials.
+    f = channel_db
+    async with transaction(f.db.first):
+        owner = await connected(f)
+        await write_auth(owner, AuthMutation("creds", {"main": "secret"}))
+    # When the bridge reports that a key read got no answer.
+    async with transaction(f.db.first):
+        await handle_frame(owner, Closed.model_validate({**_READ_OUTAGE_CLOSE, "token": "test"}))
+    # Then the generation, desire and credentials survive and the exact reap leaves one charged, gated reconnect.
+    async with transaction(f.db.second):
+        row = await get_personal(owner.agent_id)
+        stored = await f.db.second.fetchval("SELECT count(*) FROM whatsapp_personal_auth")
+        assert await reaped(owner)
+        reaped_row = await get_personal(owner.agent_id)
+        reclaimed = await claim(owner.config_id)
+        runtime = await runtime_for(owner.config_id)
+    assert row is not None
+    assert row.state == "reconnecting"
+    assert row.claim_token == owner.claim_token
+    assert row.generation == owner.generation
+    assert row.desired
+    assert not row.purge_requested
+    assert row.error_code is None
+    assert stored == 1
+    assert reaped_row is not None
+    assert reaped_row.state == "reconnecting"
+    assert reaped_row.claim_token is None
+    assert reclaimed is None
+    assert runtime.reconnect_attempts == 1
+
+
+async def test_lost_owner_authorization_read_outage_close_keeps_the_store_failure_path(channel_db):
+    # Given a paired, claimed connection whose owner is then deactivated.
+    f = channel_db
+    async with transaction(f.db.first):
+        owner = await connected(f)
+        await write_auth(owner, AuthMutation("creds", {"main": "secret"}))
+    async with transaction(f.db.second):
+        user = await user_dao.get_with_identity(owner.owner_id, fresh=True)
+        assert user is not None
+        await user_dao.update(db_obj=user, obj_in={"is_active": False})
+    # When the bridge reports a read outage for that owner.
+    async with transaction(f.db.first):
+        await handle_frame(owner, Closed.model_validate({**_READ_OUTAGE_CLOSE, "token": "test"}))
+    # Then it is never retried: revoked and purged as an auth store failure, with no retry budget charged.
+    async with transaction(f.db.second):
+        row = await get_personal(owner.agent_id)
+        runtime = await runtime_for(owner.config_id)
+    assert row is not None
+    assert not row.desired
+    assert row.generation != owner.generation
+    assert row.state == "disconnecting"
+    assert row.error_code == "auth_store_failed"
+    assert row.purge_requested
+    assert runtime == PersonalRuntime()
+
+
+async def test_unpaired_attempt_read_outage_close_keeps_the_store_failure_path(channel_db):
+    # Given a claimed attempt that never paired.
+    f = channel_db
+    async with transaction(f.db.first):
+        await start(f.config.agent_id, f.db.user.id, None)
+        owner = await claim(f.config.id)
+        assert owner is not None
+    # When the bridge reports a read outage.
+    async with transaction(f.db.first):
+        await handle_frame(owner, Closed.model_validate({**_READ_OUTAGE_CLOSE, "token": "test"}))
+    # Then there is nothing to keep: the attempt is revoked as an auth store failure and no retry is charged.
+    async with transaction(f.db.second):
+        row = await get_personal(owner.agent_id)
+        runtime = await runtime_for(owner.config_id)
+    assert row is not None
+    assert not row.desired
+    assert row.error_code == "auth_store_failed"
+    assert runtime == PersonalRuntime()
+
+
+async def test_failed_key_write_stays_terminal_even_when_the_bridge_then_dies(channel_db, monkeypatch):
+    # Given a paired, claimed connection whose key write fails while the bridge dies right after sending it.
+    f = channel_db
+    async with transaction(f.db.first):
+        owner = await connected(f)
+        await write_auth(owner, AuthMutation("creds", {"main": "secret"}))
+    monkeypatch.setattr(events, "write_auth_batch", _failing(DbError("write failed")))
+    # When the run ends with both the write failure and the dead bridge.
+    await init_pool(conninfo=f.db.conninfo, min_size=1, max_size=4)
+    try:
+        with anyio.fail_after(10):
+            await run_child(owner, (sys.executable, "-u", "-c", _bridge(_SET, exit_code=3)))
+    finally:
+        await close_pool()
+    # Then the failure stays terminal: purged as an auth store failure, never revived as a transport retry.
+    async with transaction(f.db.second):
+        row = await get_personal(owner.agent_id)
+        runtime = await runtime_for(owner.config_id)
+        stored = await f.db.second.fetchval("SELECT count(*) FROM whatsapp_personal_auth")
+        waiting = await candidates()
+    assert row is not None
+    assert row.state == "failed"
+    assert row.error_code == "auth_store_failed"
+    assert not row.desired
+    assert stored == 0
+    assert runtime == PersonalRuntime()
+    assert waiting == []
+
+
+async def test_owner_disconnect_racing_a_read_outage_is_never_revived(channel_db, monkeypatch):
+    # Given a paired, claimed connection whose owner disconnects at the moment its key lookup fails.
+    f = channel_db
+    async with transaction(f.db.first):
+        owner = await connected(f)
+        await write_auth(owner, AuthMutation("creds", {"main": "secret"}))
+
+    async def disconnect_then_fail(*_args):
+        async with transaction(f.db.second):
+            await disconnect(owner.agent_id, owner.owner_id, owner.generation)
+        raise PoolTimeout("pool busy")
+
+    monkeypatch.setattr(events, "read_auth", disconnect_then_fail)
+    # When the outage reaches the child supervisor.
+    await init_pool(conninfo=f.db.conninfo, min_size=1, max_size=4)
+    try:
+        with anyio.fail_after(10):
+            await run_child(owner, (sys.executable, "-u", "-c", _bridge(_GET, then=[_READ_OUTAGE_CLOSE])))
+    finally:
+        await close_pool()
+    # Then the revocation stands: nothing is retried, charged or left to reclaim.
+    async with transaction(f.db.second):
+        row = await get_personal(owner.agent_id)
+        runtime = await runtime_for(owner.config_id)
+        waiting = await candidates()
+    assert row is not None
+    assert not row.desired
+    assert row.generation != owner.generation
+    assert row.state == "disconnected"
+    assert runtime == PersonalRuntime()
+    assert waiting == []
+
+
+async def test_repeated_read_outages_walk_the_durable_budget_and_pause_with_the_credentials_kept(
+    channel_db, monkeypatch
+):
+    # Given a paired, claimed connection with stored credentials whose key lookups keep failing.
+    f = channel_db
+    async with transaction(f.db.first):
+        owner = await connected(f)
+        await write_auth(owner, AuthMutation("creds", {"main": "secret"}))
+    monkeypatch.setattr(events, "read_auth", _failing(PoolTimeout("pool busy")))
+    current = owner
+    await init_pool(conninfo=f.db.conninfo, min_size=1, max_size=4)
+    try:
+        for attempt, delay in enumerate(RETRY_DELAYS, start=1):
+            before = datetime.now(UTC)
+            with anyio.fail_after(10):
+                await run_child(current, (sys.executable, "-u", "-c", _bridge(_GET, then=[_READ_OUTAGE_CLOSE])))
+            async with transaction(f.db.second):
+                runtime = await runtime_for(owner.config_id)
+                assert runtime.reconnect_attempts == attempt
+                assert runtime.retry_at is not None
+                assert delay <= (runtime.retry_at - before).total_seconds() < delay + 5
+                assert await claim(owner.config_id) is None
+                await _lapse_retry_gate(f.db.second)
+                reclaimed = await claim(owner.config_id)
+            assert reclaimed is not None
+            current = reclaimed
+        # When the budget is spent and the next lookup fails the same way.
+        with anyio.fail_after(10):
+            await run_child(current, (sys.executable, "-u", "-c", _bridge(_GET, then=[_READ_OUTAGE_CLOSE])))
+    finally:
+        await close_pool()
+    # Then the connection pauses with its credentials kept for the owner's explicit restart, never purged.
+    async with transaction(f.db.second):
+        row = await get_personal(owner.agent_id)
+        stored = await f.db.second.fetchval("SELECT count(*) FROM whatsapp_personal_auth")
+        waiting = await candidates()
+    assert row is not None
+    assert not row.desired
+    assert row.state == "paused"
+    assert row.error_code == "transport_failed"
+    assert row.account_id == owner.account_id
+    assert stored == 1
+    assert waiting == []
+
+
+@pytest.mark.parametrize(
+    ("error", "paired", "consulted", "failure"),
+    [
+        (PoolTimeout("pool busy"), True, True, None),
+        (QueryCanceledError(), True, True, None),
+        # An attempt that never paired has nothing to keep, so it fails as an auth store failure always did.
+        (PoolTimeout("pool busy"), False, True, "auth_store_failed"),
+        # Anything the database does not type as a temporary overload is never downgraded to a retry.
+        (DbError("connection lost"), True, False, "auth_store_failed"),
+        (InvalidTag(), True, False, "auth_store_failed"),
+    ],
+    ids=[
+        "pool_busy_paired",
+        "statement_timeout_paired",
+        "pool_busy_unpaired",
+        "generic_database_error",
+        "corrupt_keys",
+    ],
+)
+async def test_initial_key_read_failures_are_classified_by_proof(
+    monkeypatch, connection, error, paired, consulted, failure
+):
+    # Given a claimed connection whose initial credential read fails.
+    fail_connection = AsyncMock()
+    interrupted = AsyncMock(return_value=paired)
+    monkeypatch.setattr(child_module, "fail_connection", fail_connection)
+    monkeypatch.setattr(child_module, "interrupted", interrupted)
+    monkeypatch.setattr(child_module, "reaped", AsyncMock(return_value=True))
+    monkeypatch.setattr(child_module, "read_auth", AsyncMock(side_effect=error))
+    # When run_child handles it.
+    await run_child(connection, ("unused",))
+    # Then only a proven temporary outage consults the durable retry budget, and only a refusal purges.
+    if consulted:
+        interrupted.assert_awaited_once_with(connection)
+    else:
+        interrupted.assert_not_awaited()
+    if failure is None:
+        fail_connection.assert_not_awaited()
+    else:
+        fail_connection.assert_awaited_once_with(connection, failure)
+
+
+async def test_stale_child_read_outage_close_neither_charges_nor_cancels_a_queued_relink(channel_db):
+    # Given a claimed child whose connection was relinked while it was still alive.
+    f = channel_db
+    async with transaction(f.db.first):
+        owner = await connected(f)
+        await start(owner.agent_id, f.db.user.id, owner.generation, relink=True)
+        relinked = await get_personal(owner.agent_id)
+        assert relinked is not None
+        assert relinked.generation != owner.generation
+    # When the old child reports that a key read got no answer.
+    async with transaction(f.db.first):
+        await handle_frame(owner, Closed.model_validate({**_READ_OUTAGE_CLOSE, "token": "test"}))
+    # Then the queued relink keeps its generation and desire, and no retry is charged to it.
+    async with transaction(f.db.second):
+        row = await get_personal(owner.agent_id)
+        runtime = await runtime_for(owner.config_id)
+    assert row is not None
+    assert row.desired
+    assert row.generation == relinked.generation
+    assert row.error_code is None
+    assert runtime == PersonalRuntime()
