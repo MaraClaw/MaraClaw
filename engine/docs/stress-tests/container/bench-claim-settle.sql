@@ -34,11 +34,12 @@ SELECT coalesce((SELECT g.id FROM gateway_messages g LEFT JOIN personal_burst_ba
                 '00000000-0000-0000-0000-000000000000') AS head \gset
 -- gateway_message_dao.claim_head: bind_openclaw_reply binds this canonical web session.
 WITH claimed AS (
-    UPDATE gateway_messages g SET status = 'delivered', delivered_at = clock_timestamp(), content = g.content,
-        selected_slot = g.selected_slot, guest_model_ref = g.guest_model_ref, routing_reason = g.routing_reason,
-        reply_binding_id = bind_openclaw_reply(g.agent_id, g.conversation_id)
+    UPDATE gateway_messages g SET status = 'delivered', delivered_at = clock_timestamp(), next_attempt_at = NULL,
+        content = g.content, selected_slot = g.selected_slot, guest_model_ref = g.guest_model_ref,
+        routing_reason = g.routing_reason, reply_binding_id = bind_openclaw_reply(g.agent_id, g.conversation_id)
     WHERE g.id = :head AND g.agent_id = md5('a' || :n)::uuid
       AND g.conversation_id = md5('s' || :n || '-' || :k)::uuid::text AND g.status = 'pending'
+      AND (g.next_attempt_at IS NULL OR g.next_attempt_at <= clock_timestamp())
       AND NOT EXISTS (SELECT 1 FROM gateway_messages d WHERE d.agent_id = g.agent_id
           AND d.conversation_id = g.conversation_id AND d.status = 'delivered')
       AND NOT EXISTS (SELECT 1 FROM gateway_messages o WHERE o.agent_id = g.agent_id
@@ -58,9 +59,10 @@ SELECT coalesce((SELECT id FROM gateway_messages
                    AND status = 'pending' ORDER BY created_at, id LIMIT 1),
                 '00000000-0000-0000-0000-000000000000') AS head \gset
 WITH claimed AS (
-    UPDATE gateway_messages g SET status = 'delivered', delivered_at = clock_timestamp(),
+    UPDATE gateway_messages g SET status = 'delivered', delivered_at = clock_timestamp(), next_attempt_at = NULL,
         reply_binding_id = bind_openclaw_reply(g.agent_id, g.conversation_id)
     WHERE g.id = :head AND g.agent_id = md5('a' || :n)::uuid AND g.status = 'pending'
+      AND (g.next_attempt_at IS NULL OR g.next_attempt_at <= clock_timestamp())
       AND (g.conversation_id IS NULL OR g.conversation_id = '' OR (
           NOT EXISTS (SELECT 1 FROM gateway_messages d WHERE d.agent_id = g.agent_id
               AND d.conversation_id = g.conversation_id AND d.status = 'delivered')
