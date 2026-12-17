@@ -1,9 +1,11 @@
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import ClassVar, Literal, override
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict
 
+from app.dao.personal_send_retirement_dao import RetiredState, retire_send
 from app.dao.whatsapp_personal_dao import get_personal
 from app.db.session import connection_ctx
 from app.records.outbound_plan import OutboundChunk, OutboundTarget
@@ -20,6 +22,18 @@ class PersonalSendTerminalError(Exception):
         return self.code
 
 
+@dataclass(slots=True)
+class PersonalSendUnconfirmedError(PersonalSendTerminalError):
+    """A dispatched send ended `uncertain`: the provider may have delivered it, so it is never sent again."""
+
+    code: str = "personal_send_uncertain"
+
+
+type JournalState = Literal["pending", "dispatch_started", "accepted", "rejected", "uncertain", "cancelled"]
+# Runs inside the journal's transaction just before a new send is inserted; raising refuses the enqueue.
+type SendGuard = Callable[[], Awaitable[None]]
+
+
 class PersonalSend(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
     command_id: UUID
@@ -30,7 +44,7 @@ class PersonalSend(BaseModel):
     self_jid: str
     text: str
     message_id: str
-    state: Literal["pending", "dispatch_started", "accepted", "rejected", "uncertain", "cancelled"]
+    state: JournalState
     claim_token: UUID | None = None
 
 
@@ -47,12 +61,27 @@ def route_matches(connection: PersonalConnection, route: PersonalRoute) -> bool:
     )
 
 
-async def enqueue(target: OutboundTarget, chunk: OutboundChunk) -> None:
+def observe(state: JournalState) -> None:
+    """What an enqueue reports for a command the journal already holds."""
+    match state:
+        case "accepted":
+            return
+        case "uncertain":
+            raise PersonalSendUnconfirmedError
+        case "rejected" | "cancelled":
+            raise PersonalSendTerminalError("personal_send_" + state)
+        case "pending" | "dispatch_started":
+            raise PersonalSendPendingError
+
+
+async def enqueue(target: OutboundTarget, chunk: OutboundChunk, *, guard: SendGuard | None = None) -> None:
     try:
         route = PersonalRoute.from_external_id(target.destination)
     except ValueError:
         raise PersonalSendTerminalError("personal_route_invalid") from None
     async with connection_ctx() as db:
+        if guard is not None:
+            await guard()
         # Route is immutable; a duplicate worker may only observe the original command.
         await db.execute(
             "INSERT INTO whatsapp_personal_sends(command_id,config_id,auth_epoch,generation,account_id,self_jid,"
@@ -80,13 +109,19 @@ async def enqueue(target: OutboundTarget, chunk: OutboundChunk) -> None:
             or row.text != chunk.text
         ):
             raise PersonalSendTerminalError("personal_target_changed")
-    match row.state:
-        case "accepted":
-            return
-        case "rejected" | "uncertain" | "cancelled":
-            raise PersonalSendTerminalError("personal_send_" + row.state)
-        case "pending" | "dispatch_started":
-            raise PersonalSendPendingError
+    observe(row.state)
+
+
+async def retire(target: OutboundTarget, chunk: OutboundChunk) -> RetiredState:
+    """Cancel the chunk's command unless the bridge already dispatched it, under the route it was queued with."""
+    try:
+        route = PersonalRoute.from_external_id(target.destination)
+    except ValueError:
+        raise PersonalSendTerminalError("personal_route_invalid") from None
+    state = await retire_send("whatsapp_personal_sends", chunk.key, route)
+    if state is None:
+        raise PersonalSendTerminalError("personal_target_changed")
+    return state
 
 
 @dataclass(slots=True)
