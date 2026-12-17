@@ -8,6 +8,8 @@ from typing import Literal, assert_never
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.api.auth import get_current_user
+from app.core.domain.agents import PermissionAccessLevel
+from app.core.domain.users import UserRole
 from app.core.json_types import str_list_from_row
 from app.core.logging import logger
 from app.core.notification_kinds import NotificationKind
@@ -90,14 +92,14 @@ async def _notify_mentions(
 
 def _effective_tenant_id(current_user: UserRecord, tenant_id: str | None = None) -> str | None:
     effective = str(current_user.tenant_id) if current_user.tenant_id else None
-    if tenant_id not in (None, "") and current_user.role == "platform_admin":
+    if tenant_id not in (None, "") and current_user.role == UserRole.PLATFORM_ADMIN:
         return tenant_id
     return effective
 
 
 def _org_admin_tenant(current_user: UserRecord) -> uuid.UUID:
     """Tenant of an organization admin; members, platform admins and tenantless callers are refused."""
-    if current_user.role != "org_admin" or current_user.is_platform_admin or current_user.tenant_id is None:
+    if current_user.role != UserRole.ORG_ADMIN or current_user.is_platform_admin or current_user.tenant_id is None:
         raise HTTPException(403, "Organization admin access is required")
     return current_user.tenant_id
 
@@ -110,7 +112,7 @@ async def _readable_post(post_id: uuid.UUID, current_user: UserRecord) -> Clawbo
         raise HTTPException(404, "Post not found")
     if (
         effective_tenant_id not in (None, "")
-        and current_user.role != "platform_admin"
+        and current_user.role != UserRole.PLATFORM_ADMIN
         and str(post.tenant_id) != effective_tenant_id
     ):
         raise HTTPException(404, "Post not found")
@@ -138,7 +140,7 @@ async def _resolve_author(
             ):
                 raise HTTPException(403, "Only company-wide agents can act on Clawbook")
             authorized_agent, access = await check_agent_access(current_user, author_id)
-            if access != "manage":
+            if access != PermissionAccessLevel.MANAGE:
                 raise HTTPException(403, "Manage access is required for agent authorship")
             return authorized_agent.id, authorized_agent.name
         case _:
@@ -260,11 +262,11 @@ async def delete_post(
         raise HTTPException(404, "Post not found")
     if (
         effective_tenant_id not in (None, "")
-        and current_user.role != "platform_admin"
+        and current_user.role != UserRole.PLATFORM_ADMIN
         and str(post.tenant_id) != effective_tenant_id
     ):
         raise HTTPException(403, "No access to this post")
-    is_admin = current_user.role in ("platform_admin", "org_admin")
+    is_admin = current_user.role in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN)
     is_author = post.author_id == current_user.id
     if not is_admin and not is_author:
         raise HTTPException(403, "Not allowed to delete this post")
@@ -288,7 +290,7 @@ async def create_comment(
         raise HTTPException(404, "Post not found")
     if (
         effective_tenant_id not in (None, "")
-        and current_user.role != "platform_admin"
+        and current_user.role != UserRole.PLATFORM_ADMIN
         and str(post.tenant_id) != effective_tenant_id
     ):
         raise HTTPException(403, "No access to this post")
@@ -389,7 +391,7 @@ async def like_post(
         raise HTTPException(404, "Post not found")
     if (
         effective_tenant_id not in (None, "")
-        and current_user.role != "platform_admin"
+        and current_user.role != UserRole.PLATFORM_ADMIN
         and str(post.tenant_id) != effective_tenant_id
     ):
         raise HTTPException(403, "No access to this post")
