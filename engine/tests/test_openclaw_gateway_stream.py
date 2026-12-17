@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, call
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 from pywhales import DockerClient
 
 from app.api.websocket import manager
@@ -249,10 +250,32 @@ async def test_socket_failure_cannot_fail_live_notification(monkeypatch):
 
     monkeypatch.setattr(manager, "send_to_session", disconnected)
     message = GatewayMessageRecord(uuid4(), uuid4(), "hello", conversation_id=str(uuid4()))
-    delta = streaming.GatewayDelta.model_validate(
-        {"kind": "delta", "messageId": str(message.id), "seq": 0, "text": "hello", "replace": False}
-    )
+    delta = streaming.Published(seq=0, text="hello", replace=False, base_seq=-1)
     await delivery.publish_chunk(message, delta)
+
+
+async def test_a_continuity_field_from_the_guest_is_refused_and_never_published(monkeypatch):
+    # Given a guest line that names its own base_seq ahead of a genuine delta.
+    message = GatewayMessageRecord(uuid4(), uuid4(), "hello", conversation_id=str(uuid4()))
+    events: list[dict[str, object]] = []
+
+    async def send(_agent_id, _conversation_id, event, *, user_id, send_timeout=None):
+        events.append(event)
+        return RoutingOutcome()
+
+    monkeypatch.setattr(manager, "send_to_session", send)
+    forged = json.dumps({"kind": "delta", "messageId": str(message.id), "seq": 0, "text": "forged", "base_seq": 99})
+    relay = streaming.DeltaRelay(message, None)
+    # When the relay ingests both and publishes.
+    relay.offer(forged)
+    relay.offer(delta_line(message, 0, "genuine"))
+    await asyncio.sleep(0)  # let the loop run the scheduled queue puts before completion is signalled
+    relay.finish()
+    await asyncio.wait_for(relay.publish(), 5)
+    # Then only the genuine delta is published, with the base the relay itself derived, and the guest model stays strict.
+    assert [(event["content"], event["seq"], event["base_seq"]) for event in events] == [("genuine", 0, -1)]
+    with pytest.raises(ValidationError):
+        streaming.GatewayDelta.model_validate_json(forged)
 
 
 async def test_installed_pywhales_stream_consumes_isolated_cli(monkeypatch):

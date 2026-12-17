@@ -1,6 +1,7 @@
 """Bounded thread-to-loop handoff for best-effort native reply deltas."""
 
 import asyncio
+from dataclasses import dataclass
 from threading import BoundedSemaphore, Event
 from time import monotonic
 from typing import ClassVar, Literal, final
@@ -32,6 +33,19 @@ class GatewayDelta(BaseModel):
     replace: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class Published:
+    """One chunk as the relay sends it. The guest cannot supply ``base_seq``, which is why it is not on ``GatewayDelta``.
+
+    ``base_seq`` is the ``seq`` of the publication an append extends (``-1`` for the empty preview); a replacement has none.
+    """
+
+    seq: int
+    text: str
+    replace: bool
+    base_seq: int | None
+
+
 def streams_to_web(turn: TurnInput) -> bool:
     """Whether the reply streams to the web: the session alone cannot say, because web and provider turns share it."""
     session = turn.session
@@ -56,6 +70,7 @@ class _Snapshot:
         self._parts: list[str] = []
         self._latest: GatewayDelta | None = None
         self._replace = False
+        self._published = -1
 
     @property
     def waiting(self) -> bool:
@@ -68,11 +83,22 @@ class _Snapshot:
         self._parts.append(safe)
         self._latest = delta
 
-    def take(self) -> GatewayDelta | None:
-        """The latest complete safe text with its newest ``seq``, or ``None`` when nothing is waiting."""
+    def take(self) -> Published | None:
+        """The latest complete safe text with its newest ``seq``, or ``None`` when nothing is waiting.
+
+        Coalescing makes ``seq`` skip numbers, so an append names the previous publication's ``seq`` as its
+        ``base_seq`` (``-1`` for the empty preview): the one preview it extends. The chain follows what was published,
+        never what routing delivered, so a recipient that missed a frame cannot rejoin it. A replacement names none.
+        """
         if self._latest is None:
             return None
-        taken = self._latest.model_copy(update={"text": "".join(self._parts), "replace": self._replace})
+        taken = Published(
+            seq=self._latest.seq,
+            text="".join(self._parts),
+            replace=self._replace,
+            base_seq=None if self._replace else self._published,
+        )
+        self._published = taken.seq
         self._parts.clear()
         self._latest = None
         self._replace = False
