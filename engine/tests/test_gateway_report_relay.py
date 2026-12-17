@@ -17,7 +17,7 @@ from app.records.agent import AgentRecord
 from app.records.chat import ChatSessionRecord
 from app.records.gateway_report_delivery import GatewayReportDeliveryRecord
 from app.services import gateway_report_relay as relay, gateway_report_wake as wake, turn_timing
-from app.services.channels.whatsapp_personal_journal import PersonalSendPendingError
+from app.services.channels.whatsapp_personal_journal import PersonalSendPendingError, PersonalSendTerminalError
 from app.services.channels.whatsapp_window import WhatsAppReplyWindowError
 from gateway_report_relay_fakes import RelayStore
 from worker_progress_fixtures import WorkerHTTP, worker_http
@@ -929,3 +929,200 @@ async def test_a_report_whose_age_runs_out_while_its_send_waits_to_be_queued_que
     settled = store.rows[row.id]
     assert (settled.terminal_reason, settled.terminal_at) == ("age_exhausted", store.now)
     assert store.bridge_journal == {}
+
+
+type Refusal = Literal["preflight", "enqueue"]
+REFUSALS = pytest.mark.parametrize(
+    ("where", "code"),
+    [
+        ("preflight", "personal_route_revoked"),
+        ("preflight", "personal_route_invalid"),
+        ("preflight", "personal_cloud_route_forbidden"),
+        ("enqueue", "zalo_route_revoked"),
+        ("enqueue", "zalo_route_invalid"),
+        ("enqueue", "zalo_peer_unbound"),
+        ("enqueue", "personal_route_invalid"),
+    ],
+)
+
+
+def refuse(store: RelayStore, monkeypatch: pytest.MonkeyPatch, where: Refusal, code: str) -> None:
+    async def refused_by_preflight(_agent: AgentRecord, _session: ChatSessionRecord) -> NoReturn:
+        raise PersonalSendTerminalError(code)
+
+    def refused_by_journal() -> NoReturn:
+        raise PersonalSendTerminalError(code)
+
+    match where:
+        case "preflight":
+            monkeypatch.setattr(relay, "configured_outbound", refused_by_preflight)
+        case "enqueue":
+            store.before_enqueue = refused_by_journal
+        case unreachable:
+            assert_never(unreachable)
+
+
+@REFUSALS
+async def test_a_refused_route_ends_a_report_with_nothing_queued_as_a_changed_destination(
+    queued_reply: RelayStore, monkeypatch: pytest.MonkeyPatch, where: Refusal, code: str
+) -> None:
+    # Given a reply whose first claim finds its personal route refused
+    store = queued_reply
+    row = store.intent("im")
+    refuse(store, monkeypatch, where, code)
+    # When the report is claimed
+    await relay.relay_batch(store.clock)
+    # Then it ends as a changed destination with the refusal's code, not as a rejected payload
+    settled = store.rows[row.id]
+    assert (settled.terminal_reason, settled.failure_detail, settled.delivered_at) == (
+        "destination_relationship_changed",
+        code,
+        None,
+    )
+    assert store.bridge_journal == {}
+
+
+@REFUSALS
+async def test_a_refused_route_cancels_the_send_queued_for_it(
+    queued_reply: RelayStore, monkeypatch: pytest.MonkeyPatch, where: Refusal, code: str
+) -> None:
+    # Given a send queued for a bridge that has not dispatched it, and a route the next claim finds refused
+    store = queued_reply
+    row = store.intent("im")
+    command_id = await queue_first_chunk(store, row)
+    refuse(store, monkeypatch, where, code)
+    # When the report is claimed again, well inside its limits
+    await relay.relay_batch(store.clock)
+    # Then the report ends as a changed destination and the bridge can no longer dispatch the send
+    settled = store.rows[row.id]
+    assert (settled.terminal_reason, settled.failure_detail, settled.delivered_at) == (
+        "destination_relationship_changed",
+        code,
+        None,
+    )
+    assert store.bridge_journal == {command_id: "cancelled"}
+
+
+@pytest.mark.parametrize(
+    ("state", "reason", "detail"),
+    [
+        ("pending", "destination_relationship_changed", "personal_route_revoked"),
+        ("cancelled", "destination_relationship_changed", "personal_route_revoked"),
+        ("dispatch_started", "dispatch_unconfirmed", "dispatch_started"),
+        ("uncertain", "dispatch_unconfirmed", "uncertain"),
+        ("rejected", "payload_rejected", "rejected"),
+    ],
+)
+async def test_a_refused_route_reports_what_the_bridge_did_with_the_queued_send(
+    queued_reply: RelayStore, monkeypatch: pytest.MonkeyPatch, state: str, reason: str, detail: str
+) -> None:
+    # Given a queued send in some state and a route the next claim finds revoked
+    store = queued_reply
+    row = store.intent("im")
+    command_id = await queue_first_chunk(store, row)
+    store.bridge_journal[command_id] = state
+    refuse(store, monkeypatch, "preflight", "personal_route_revoked")
+    # When the report is claimed
+    await relay.relay_batch(store.clock)
+    # Then a send the bridge may have dispatched keeps its evidence in the report and in the journal
+    settled = store.rows[row.id]
+    assert (settled.terminal_reason, settled.failure_detail, settled.delivered_at) == (reason, detail, None)
+    assert store.bridge_journal == {command_id: "cancelled" if state == "pending" else state}
+
+
+async def test_a_refused_route_still_delivers_the_report_whose_last_chunk_the_bridge_confirmed(
+    queued_reply: RelayStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a send the bridge confirmed and a route the next claim finds revoked
+    store = queued_reply
+    row = store.intent("im")
+    command_id = await queue_first_chunk(store, row)
+    store.bridge_journal[command_id] = "accepted"
+    refuse(store, monkeypatch, "preflight", "personal_route_revoked")
+    # When the report is claimed
+    await relay.relay_batch(store.clock)
+    # Then the acceptance counts as the delivery it was
+    settled = store.rows[row.id]
+    assert (settled.delivered_at, settled.terminal_at, settled.next_chunk) == (store.now, None, 1)
+    assert store.bridge_journal == {command_id: "accepted"}
+
+
+async def test_a_refused_route_counts_a_confirmed_chunk_and_ends_the_report_without_another_claim(
+    queued_reply: RelayStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a two-chunk reply whose first chunk the bridge confirmed
+    store = queued_reply
+    store.message.result = "a" * 4097
+    row = store.intent("im")
+    first = await queue_first_chunk(store, row)
+    store.bridge_journal[first] = "accepted"
+    refuse(store, monkeypatch, "preflight", "personal_route_revoked")
+    # When the next claim finds the route revoked
+    await relay.relay_batch(store.clock)
+    # Then the confirmed chunk counts, the report ends in the same write and the unsent rest is never claimed
+    settled = store.rows[row.id]
+    assert (settled.terminal_reason, settled.next_chunk, settled.delivered_at) == (
+        "destination_relationship_changed",
+        1,
+        None,
+    )
+    assert store.bridge_journal == {first: "accepted"}
+    assert await relay.relay_batch(store.clock) == 0
+
+
+async def test_a_refusal_that_loses_its_lease_leaves_the_queued_send_queued(
+    queued_reply: RelayStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a queued send, a revoked route, and a lease that runs out while the send is cancelled
+    store = queued_reply
+    row = store.intent("im")
+    command_id = await queue_first_chunk(store, row)
+    refuse(store, monkeypatch, "preflight", "personal_route_revoked")
+    store.on_retire = lambda: setattr(store, "now", store.now + timedelta(seconds=120))
+    # When the report is claimed
+    await relay.relay_batch(store.clock)
+    # Then neither the cancellation nor the ending is kept
+    assert store.bridge_journal == {command_id: "pending"}
+    assert store.rows[row.id].terminal_at is None
+    # And the next claim ends the report and cancels the send together
+    store.on_retire = lambda: None
+    await relay.relay_batch(store.clock)
+    assert store.rows[row.id].terminal_reason == "destination_relationship_changed"
+    assert store.bridge_journal == {command_id: "cancelled"}
+
+
+@pytest.mark.parametrize("worn", [False, True], ids=["inside_limits", "at_attempt_limit"])
+async def test_a_send_queued_under_another_route_is_never_cancelled(queued_reply: RelayStore, worn: bool) -> None:
+    # Given a journal row of the same command that belongs to another route
+    store = queued_reply
+    row = store.intent("im")
+    command_id = await queue_first_chunk(store, row)
+    store.other_route_sends.add(command_id)
+    if worn:
+        store.rows[row.id].attempts = ATTEMPT_LIMIT - 1
+    # When the report is claimed
+    await relay.relay_batch(store.clock)
+    # Then the report ends as a changed destination and the other route's send stays exactly as it was
+    settled = store.rows[row.id]
+    assert (settled.terminal_reason, settled.failure_detail) == (
+        "destination_relationship_changed",
+        "personal_target_changed",
+    )
+    assert store.bridge_journal == {command_id: "pending"}
+
+
+@pytest.mark.parametrize("code", ["zalo_text_limit", "media_provider_forbidden"])
+async def test_a_rejected_payload_stays_rejected_and_leaves_no_send_queued(
+    queued_reply: RelayStore, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    # Given a queued send and a journal that now refuses the content itself
+    store = queued_reply
+    row = store.intent("im")
+    command_id = await queue_first_chunk(store, row)
+    refuse(store, monkeypatch, "enqueue", code)
+    # When the report is claimed
+    await relay.relay_batch(store.clock)
+    # Then the report keeps payload_rejected for the real rejection and the bridge can no longer dispatch the send
+    settled = store.rows[row.id]
+    assert (settled.terminal_reason, settled.failure_detail) == ("payload_rejected", code)
+    assert store.bridge_journal == {command_id: "cancelled"}
