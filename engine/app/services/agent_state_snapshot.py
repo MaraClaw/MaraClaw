@@ -2,26 +2,37 @@
 
 A snapshot is one `openclaw backup create` archive of the OpenClaw state the workspace mirror does not cover, kept in
 S3 under `state-snapshots/<agent id>/`, an unmetered quota passthrough prefix. Contract: docs/agent-state-snapshots.md.
+
+The bulk file work of a backup or a restore runs on `GUEST_IO_LANE`, never on the shared workers, and the room it needs on
+the host disk is reserved for as long as its scratch directory exists (`reserved_room`): the scratch directory is removed
+first (`discard_tree`) and the room given back last.
 """
 
 import hashlib
 import re
+import shutil
 import stat
-from collections.abc import Callable, Mapping
-from contextlib import AbstractAsyncContextManager, aclosing, suppress
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, ExitStack, aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from errno import ELOOP, ENOTDIR
+from functools import partial
 from pathlib import Path
 from typing import Final
 from uuid import UUID, uuid4
 
+from anyio import current_time, sleep
 from botocore.exceptions import BotoCoreError, ClientError
 from pywhales import DockerClient
 from pywhales.exceptions import DockerException, DockerTimeout
 
 from app.config import get_settings
-from app.services.agent_setup_lock import agent_flock
+from app.core.logging import logger
+from app.core.thread_slots import SlotsBusyError, SlotsClosedError
+from app.services.agent_setup_lock import agent_flock, drain_on_cancel
+from app.services.guest_io import GUEST_IO_LANE
+from app.services.host_disk_headroom import Reservation, reserve_headroom
 from app.services.storage_runtime.base import StorageBackend, StorageVersion
 from app.services.storage_runtime.channel_files import lstat_guest_path
 from app.services.workspace_mirror import durable_store, primary_store
@@ -32,7 +43,8 @@ PREFIX: Final = "state-snapshots"
 GUEST_STATE_DIR: Final = "/home/node/custom-state"
 CONTAINER_TMP: Final = "/tmp"  # noqa: S108 - a path inside the one-off container, never the host's temp directory
 AGENT_DB: Final = "agents/main/agent/openclaw-agent.sqlite"
-STATE_DBS: Final = (AGENT_DB, "state/openclaw.sqlite")
+STATE_DB: Final = "state/openclaw.sqlite"
+STATE_DBS: Final = (AGENT_DB, STATE_DB)
 ARCHIVE_NAME: Final = "snapshot.tar.gz"
 ROLE_LABEL: Final = "maraclaw.state-snapshot"
 # Not the guest's `maraclaw.agent_id`: OOM events and guest scans read that label as the agent's guest.
@@ -44,6 +56,9 @@ ONE_OFF_PIDS: Final = 128
 ONE_OFF_TIMEOUT_SECONDS: Final = 300.0
 WALK_MAX_ENTRIES: Final = 100_000
 WALK_SECONDS: Final = 30.0
+# How long a cleanup waits for a place on a full guest lane, and between tries, before it leaves the work to the sweep.
+CLEANUP_SECONDS: Final = 30.0
+CLEANUP_RETRY_SECONDS: Final = 0.25
 STORAGE_ERRORS: Final = (BotoCoreError, ClientError, OSError, RuntimeError, ValueError)
 
 _WORK_DIR = "_state_snapshots"
@@ -63,6 +78,10 @@ _SKIPPED_ROOTS = frozenset(
         "tools",
     }
 )
+# What `openclaw backup create` leaves out of an archive of the state directory (2026.12.1): the roots above except `logs`,
+# of which only these files are left out.
+_ARCHIVE_OMITTED_ROOTS = _SKIPPED_ROOTS - {"logs"}
+_ARCHIVE_OMITTED_LOGS = (".log", ".jsonl")
 _SIDECARS = ("-wal", "-shm", "-journal")
 _STAMP = "%Y%m%dT%H%M%S%f"
 _UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -202,6 +221,22 @@ def state_digest(agent_dir: Path, tenant: str) -> str:
     return digest.hexdigest()[:16]
 
 
+def archived_files(agent_dir: Path) -> list[LocalFile]:
+    """The regular files an archive of the state can pack: all below `agent_dir` that `openclaw backup create` keeps.
+
+    That is every file but the ones below the mirror's workspace, `tmp/` and the managed roots, and the `.log` and
+    `.jsonl` files below `logs/`; the digest's own exclusions (the mirror's files, volatile files) do not apply, because
+    the archive packs those. Walked within the bound `state_digest` shares, so `WalkLimitError` past it.
+    """
+    return walk_local(
+        agent_dir,
+        deadline_seconds=WALK_SECONDS,
+        max_entries=WALK_MAX_ENTRIES,
+        descend=lambda rel: rel not in _ARCHIVE_OMITTED_ROOTS,
+        include=lambda rel: not (rel.startswith("logs/") and rel.endswith(_ARCHIVE_OMITTED_LOGS)),
+    )
+
+
 def has_host_state(agent_dir: Path) -> bool:
     """Whether either OpenClaw database is a regular file in the agent directory, reached without following a symlink."""
     for rel in STATE_DBS:
@@ -247,11 +282,81 @@ def work_root(agents_root: Path) -> Path:
     return agents_root / _WORK_DIR
 
 
-def new_work_dir(agents_root: Path, *parts: str) -> Path:
-    """A fresh private directory below the agents root, the only host tree Docker is handed for snapshot work."""
-    directory = work_root(agents_root).joinpath(*parts, uuid4().hex)
+def scratch_dir(agents_root: Path, *parts: str) -> Path:
+    """The path of a fresh work directory below `parts`, not created: its removal can be registered before it exists."""
+    return work_root(agents_root).joinpath(*parts, uuid4().hex)
+
+
+def create_scratch(directory: Path) -> Path:
     directory.mkdir(mode=0o700, parents=True)
     return directory
+
+
+def new_work_dir(agents_root: Path, *parts: str) -> Path:
+    """A fresh private directory below the agents root, the only host tree Docker is handed for snapshot work."""
+    return create_scratch(scratch_dir(agents_root, *parts))
+
+
+class Room:
+    """Room held on the guest data volume across awaits: what the operation has yet to write, as the ledger counts it."""
+
+    def __init__(self, reservation: Reservation) -> None:
+        self._reservation: Reservation = reservation
+
+    async def resize(self, remaining_bytes: int) -> None:
+        """Hold `remaining_bytes` instead of what is held: only what is not yet written (see `Reservation.resize`)."""
+        await GUEST_IO_LANE.run(partial(self._reservation.resize, remaining_bytes))
+
+
+@asynccontextmanager
+async def reserved_room(path: Path, expected_bytes: int = 0) -> AsyncGenerator[Room]:
+    """Hold `expected_bytes` of the volume holding `path` beside the floor and the copies running there, until the block ends.
+
+    `OSError` with `ENOSPC` when the room is short, and `SlotsBusyError` when the guest lane is full: both before anything
+    was written, and both temporary. Admission and `resize` wait on the ledger's lock, so they run on the guest lane. The
+    release is one unlink and one close, so it runs inline: it must happen when the lane is full or closed, and a block that
+    cleans up what it wrote ends before it. A caller cancelled during the admission waits for it, then gives the room back.
+    """
+    entered = ExitStack()
+    try:
+        reservation = await GUEST_IO_LANE.run(partial(entered.enter_context, reserve_headroom(path, expected_bytes)))
+        yield Room(reservation)
+    finally:
+        entered.close()
+
+
+async def finish_on_guest_lane(work: Callable[[], object], *, leftover: str) -> None:
+    """Run cleanup `work` on the guest lane to its end, even for a caller that is cancelled, and never raise pressure.
+
+    A full lane is waited out for `CLEANUP_SECONDS`, and no longer: a lane that stays full or is closed by shutdown leaves
+    the work undone, and the log says what stays (`leftover`), so nothing claims a sweep that does not exist.
+    """
+    await drain_on_cancel(_finish(work, leftover))
+
+
+async def _finish(work: Callable[[], object], leftover: str) -> None:
+    deadline = current_time() + CLEANUP_SECONDS
+    while True:
+        try:
+            _ = await GUEST_IO_LANE.run(work)
+        except SlotsClosedError:
+            logger.warning("[StateSnapshot] the guest I/O lane is closed; {}", leftover)
+            return
+        except SlotsBusyError:
+            if current_time() >= deadline:
+                logger.warning("[StateSnapshot] the guest I/O lane stayed full; {}", leftover)
+                return
+            await sleep(CLEANUP_RETRY_SECONDS)
+        else:
+            return
+
+
+async def discard_tree(directory: Path) -> None:
+    """Remove a scratch tree (missing is fine) on the guest lane; see `finish_on_guest_lane`."""
+    await finish_on_guest_lane(
+        partial(shutil.rmtree, directory, ignore_errors=True),
+        leftover="the scratch tree stays until a sweep (a worker clears its backup scratch at start, a restore its agent's staging)",
+    )
 
 
 def run_one_off(
@@ -265,13 +370,15 @@ def run_one_off(
     mounts: Mapping[Path, str],
     envs: Mapping[str, str],
     confined: bool = False,
+    ulimits: Sequence[str] = (),
 ) -> str:
     """Run `script` under sh in a removed, network-less one-off container of `image` and return its stdout.
 
     The image's entrypoint (its validators and the guest bootstrap) does not run. Every mount is a bind whose source
     must exist: Docker refuses a missing one instead of creating it. A `confined` container only reads: its root
     filesystem and every mount are read-only, it holds no capabilities and cannot gain privileges. A CLI timeout
-    force-removes the container, which the CLI itself leaves running.
+    force-removes the container, which the CLI itself leaves running. `ulimits` are Docker `--ulimit` specs; a `fsize` one
+    bounds every file the container writes, which no mount's free space does.
     """
     try:
         return client.run(
@@ -298,6 +405,7 @@ def run_one_off(
             remove=True,
             workdir=CONTAINER_TMP,
             timeout=ONE_OFF_TIMEOUT_SECONDS,
+            ulimit=list(ulimits),
         )
     except DockerTimeout:
         with suppress(DockerException):
