@@ -669,7 +669,11 @@ an existing database.
 | `PUT` | `/api/okr/settings` | org_admin / platform_admin | `OKRSettingsUpdate`: enable flags, daily report time/skip non-workdays, period frequency/length | Period fields lock after first enable. May auto-seed OKR agent |
 | `POST` | `/api/okr/sync-relationships` | org_admin / platform_admin | - | Rebuild OKR agent relationship graph |
 | `POST` | `/api/okr/company-reports/regenerate` | org_admin / platform_admin | report type + period | Company report regen |
-| `POST` | `/api/okr/trigger-daily-collection` | org_admin / platform_admin | - | Trigger daily collection |
+| `POST` | `/api/okr/trigger-daily-collection` | org_admin / platform_admin | Optional header `Idempotency-Key` (1–200 characters, not blank) | `DailyCollectionResponse` |
+
+Choose a fresh key **before** starting a manual collection. After a timeout, send the same key for the same company, even if a different admin retries after midnight. This resumes the original local `report_date` and recipients. A new key or no key starts a separate collection. The scheduled run is independent.
+
+`member_count` is the size of the original plan, not the number sent. An empty plan returns `no_action`; otherwise `accepted` does not guarantee delivery. Keyed calls report `sent_count` (confirmed), `pending_count` (waiting, in progress or retryable), `failed_count` (refusals exhausted), `skipped_count` (no longer eligible) and `uncertain_count` (handoff unconfirmed). A retry never resends confirmed or uncertain reminders. Check the destination before requesting another collection for an uncertain send. Bootstrap creates the two manual collection tables without backfilling earlier requests.
 
 Other OKR CRUD is broader than pure admin; some writes give admins extra scope.
 
