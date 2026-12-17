@@ -28,6 +28,7 @@ _LANE_NAMES: Final = (
     "document-ocr",
     "document-parser",
     "guest-config-lane",
+    "guest-io-lane",
     "s3-lane",
     "system-email-lane",
 )
