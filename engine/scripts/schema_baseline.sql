@@ -1781,10 +1781,13 @@ CREATE TABLE IF NOT EXISTS approval_requests (
 	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
 	resolved_at TIMESTAMP WITH TIME ZONE, 
 	resolved_by UUID, 
+	execution_outcome VARCHAR(16),
 	execution_args JSONB, 
 	PRIMARY KEY (id), 
 	FOREIGN KEY(agent_id) REFERENCES agents (id), 
-	FOREIGN KEY(resolved_by) REFERENCES users (id)
+	FOREIGN KEY(resolved_by) REFERENCES users (id),
+	CONSTRAINT ck_approval_requests_execution_outcome CHECK (execution_outcome IN ('not_dispatched', 'unknown', 'succeeded', 'failed')),
+	CONSTRAINT ck_approval_requests_execution_decided CHECK (execution_outcome IS NULL OR status = 'approved')
 );
 
 -- Explicit legacy upgrade: approvals created before exact replay lack the private full-argument column. One
@@ -1800,8 +1803,33 @@ DO $$ BEGIN
 	END IF;
 END $$;
 
+-- Explicit legacy upgrade: approvals decided before their execution was recorded lack the outcome column. One ALTER
+-- adds it nullable with the two named checks (the fresh definition places it before execution_args), so rows are
+-- kept, a NULL reads as an approval without evidence, never as a success, and reruns skip.
+DO $$ BEGIN
+	IF NOT EXISTS (
+		SELECT 1 FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'approval_requests'
+			AND column_name = 'execution_outcome'
+	) THEN
+		ALTER TABLE approval_requests
+			ADD COLUMN execution_outcome VARCHAR(16),
+			ADD CONSTRAINT ck_approval_requests_execution_outcome
+				CHECK (execution_outcome IN ('not_dispatched', 'unknown', 'succeeded', 'failed')),
+			ADD CONSTRAINT ck_approval_requests_execution_decided
+				CHECK (execution_outcome IS NULL OR status = 'approved');
+	END IF;
+END $$;
+
 -- Serves agent and tenant deletion, which delete approvals by agent_id.
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_approval_requests_agent_id ON approval_requests (agent_id)$ddl$);
+
+-- Serve the bounded approval history pages: newest first by (created_at, id), a NULL created_at last. The COALESCE
+-- makes that one seekable key. The pending index keeps a review queue short whatever resolved history sits behind
+-- it; the unscoped index serves the company and creator scoped pages.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_approval_requests_agent_page ON approval_requests (agent_id, (COALESCE(created_at, '-infinity'::timestamptz)) DESC, id DESC)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_approval_requests_agent_pending_page ON approval_requests (agent_id, (COALESCE(created_at, '-infinity'::timestamptz)) DESC, id DESC) WHERE status = 'pending'$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_approval_requests_page ON approval_requests ((COALESCE(created_at, '-infinity'::timestamptz)) DESC, id DESC)$ddl$);
 
 CREATE TABLE IF NOT EXISTS audit_logs (
 	id UUID NOT NULL, 

@@ -654,6 +654,101 @@ async def test_legacy_approvals_without_execution_args_are_upgraded_in_place(sch
     assert await schema_db.fetchall(_APPROVAL_COLUMNS) == fresh_columns
 
 
+_APPROVAL_CHECKS = (
+    "SELECT conname, pg_get_constraintdef(oid) AS definition FROM pg_constraint "
+    "WHERE conrelid = 'approval_requests'::regclass AND contype = 'c' ORDER BY conname"
+)
+_APPROVAL_INDEXES = (
+    "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'approval_requests' "
+    "ORDER BY indexname"
+)
+_APPROVAL_STATE = "SELECT id, status, execution_outcome FROM approval_requests ORDER BY id"
+_EXPECTED_APPROVAL_INDEXES = [
+    "approval_requests_pkey",
+    "ix_approval_requests_agent_id",
+    "ix_approval_requests_agent_page",
+    "ix_approval_requests_agent_pending_page",
+    "ix_approval_requests_page",
+]
+
+
+async def _approval_agent(schema_db: DbConnection) -> UUID:
+    tenant_id, user_id, agent_id = uuid4(), uuid4(), uuid4()
+    await schema_db.execute(
+        "INSERT INTO tenants (id, name, slug, tier) VALUES (%(tenant)s, 'Evidence', 'evidence', 'ultra')",
+        {"tenant": tenant_id},
+    )
+    await schema_db.execute(
+        "INSERT INTO users (id, tenant_id, display_name) VALUES (%(user)s, %(tenant)s, 'Evidence')",
+        {"user": user_id, "tenant": tenant_id},
+    )
+    await schema_db.execute(
+        "INSERT INTO agents (id, name, role_description, creator_id, tenant_id, max_triggers, min_poll_interval_min, "
+        "webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes) "
+        "VALUES (%(agent)s, 'Evidence', 'Evidence', %(user)s, %(tenant)s, 1, 1, 1, 'company', 'use', 1)",
+        {"agent": agent_id, "user": user_id, "tenant": tenant_id},
+    )
+    return agent_id
+
+
+async def test_repeat_bootstrap_keeps_pending_work_and_approval_evidence_and_keeps_enforcing_it(
+    schema_db: DbConnection,
+) -> None:
+    # Given decisions in every state the evidence column can hold.
+    await bootstrap_db.main()
+    agent_id = await _approval_agent(schema_db)
+    for status, outcome in (("pending", None), ("approved", "unknown"), ("approved", "succeeded"), ("rejected", None)):
+        await schema_db.execute(
+            "INSERT INTO approval_requests (id, agent_id, action_type, details, status, execution_outcome) "
+            "VALUES (gen_random_uuid(), %(agent)s, 'write_workspace_files', '{}'::json, %(status)s, %(outcome)s)",
+            {"agent": agent_id, "status": status, "outcome": outcome},
+        )
+    before = await schema_db.fetchall(_APPROVAL_STATE)
+    indexes = await schema_db.fetchall(_APPROVAL_INDEXES)
+    # When bootstrap runs again, after a restart of the pool, and once more.
+    await bootstrap_db.main()
+    await close_pool()
+    await bootstrap_db.main()
+    # Then outstanding work and every recorded outcome survive, the indexes are unchanged, and the ownership rules
+    # still refuse an unknown value and an outcome on a pending request.
+    assert len(before) == 4
+    assert await schema_db.fetchall(_APPROVAL_STATE) == before
+    assert await schema_db.fetchall(_APPROVAL_INDEXES) == indexes
+    assert [row["indexname"] for row in indexes] == _EXPECTED_APPROVAL_INDEXES
+    with pytest.raises(CheckViolationError):
+        await schema_db.execute("UPDATE approval_requests SET execution_outcome = 'bogus' WHERE status = 'approved'")
+    with pytest.raises(CheckViolationError):
+        await schema_db.execute("UPDATE approval_requests SET execution_outcome = 'unknown' WHERE status = 'pending'")
+
+
+async def test_legacy_approvals_without_execution_outcome_are_upgraded_in_place(schema_db: DbConnection) -> None:
+    # Given a fresh schema recorded as the contract, then reverted to the table without evidence, holding a historical
+    # approval and a pending request.
+    await bootstrap_db.main()
+    fresh_columns = sorted(await schema_db.fetchall(_APPROVAL_COLUMNS), key=lambda row: str(row["column_name"]))
+    fresh_checks = await schema_db.fetchall(_APPROVAL_CHECKS)
+    agent_id = await _approval_agent(schema_db)
+    for status in ("approved", "pending"):
+        await schema_db.execute(
+            "INSERT INTO approval_requests (id, agent_id, action_type, details, status) "
+            "VALUES (gen_random_uuid(), %(agent)s, 'write_workspace_files', '{}'::json, %(status)s)",
+            {"agent": agent_id, "status": status},
+        )
+    await schema_db.execute("ALTER TABLE approval_requests DROP COLUMN execution_outcome")
+    before = await schema_db.fetchall("SELECT id, status FROM approval_requests ORDER BY id")
+    # When bootstrap upgrades it and then reruns.
+    await bootstrap_db.main()
+    await bootstrap_db.main()
+    # Then both rows survive without invented evidence, and the table matches the fresh definition and its rules.
+    assert await schema_db.fetchall("SELECT id, status FROM approval_requests ORDER BY id") == before
+    assert await schema_db.fetchval("SELECT count(execution_outcome) FROM approval_requests") == 0
+    upgraded = sorted(await schema_db.fetchall(_APPROVAL_COLUMNS), key=lambda row: str(row["column_name"]))
+    assert upgraded == fresh_columns
+    assert await schema_db.fetchall(_APPROVAL_CHECKS) == fresh_checks
+    with pytest.raises(CheckViolationError):
+        await schema_db.execute("UPDATE approval_requests SET execution_outcome = 'bogus' WHERE status = 'approved'")
+
+
 _GATEWAY_COLUMNS = (
     "SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns "
     "WHERE table_schema = current_schema() AND table_name = 'gateway_messages' ORDER BY column_name"
