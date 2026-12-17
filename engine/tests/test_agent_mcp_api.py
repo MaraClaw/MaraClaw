@@ -153,6 +153,8 @@ async def test_manager_only_with_real_fresh_authorization(
             mcp.user = replace(mcp.user, tenant_id=uuid4())
         case "inactive":
             mcp.user = replace(mcp.user, is_active=False)
+        case _:
+            raise AssertionError(access)
     before = mcp.path.read_bytes()
     url = mcp.url + ("/target" if method in {"PATCH", "DELETE"} else "")
     body: JsonObject = (
