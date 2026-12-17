@@ -18,6 +18,12 @@ from pydantic import (
 AUTH_LIST_PAGE_LIMIT: Final = 64
 AUTH_LIST_ID_MAX_BYTES: Final = 512
 
+# How the parent fails an auth request: `auth_read_unavailable` only for a read it could not serve right now, `auth_store_failed` for
+# everything else. Mirrors `authFailure` in the bridge's protocol.ts.
+type AuthFailureCode = Literal["auth_store_failed", "auth_read_unavailable"]
+type AuthReadOperation = Literal["auth_get", "auth_list_ids"]
+type AuthOperation = AuthReadOperation | Literal["auth_set", "creds_set"]
+
 
 class Frame(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid", strict=True)
@@ -57,6 +63,9 @@ class CredsSet(Frame):
 type AuthFrame = AuthGet | AuthListIds | AuthSet | CredsSet
 # Child requests the parent answers with a `result` frame; every place that classifies auth frames uses this tuple.
 AUTH_FRAMES: Final = (AuthGet, AuthListIds, AuthSet, CredsSet)
+# The auth requests that only read: the only ones whose temporary failure is an outage a retry may follow, because a read
+# changes nothing. A write that fails, or whose outcome is unknown, never is.
+AUTH_READ_FRAMES: Final = (AuthGet, AuthListIds)
 
 
 class Ready(Frame):
@@ -161,8 +170,27 @@ type TransferFrame = MediaChunk | MediaEnd | MediaError
 class Closed(Frame):
     type: Literal["closed"]
     reason: Literal[
-        "logged_out", "replaced", "forbidden", "transport_failed", "auth_store_failed", "lease_expired", "shutdown"
+        "logged_out",
+        "replaced",
+        "forbidden",
+        "transport_failed",
+        "auth_store_failed",
+        "auth_read_unavailable",
+        "lease_expired",
+        "shutdown",
     ]
+    operation: AuthOperation | None = None
+    request_id: str | None = Field(default=None, min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def failed_request(self) -> Self:
+        """Only an auth failure names the request that decided it, and only a read can be an outage."""
+        auth_failure = self.reason in {"auth_store_failed", "auth_read_unavailable"}
+        if (self.operation is None) != (self.request_id is None) or (self.operation is not None and not auth_failure):
+            raise ValueError("personal_close_request")
+        if self.reason == "auth_read_unavailable" and self.operation not in {"auth_get", "auth_list_ids"}:
+            raise ValueError("personal_close_request")
+        return self
 
 
 class SendResult(Frame):
