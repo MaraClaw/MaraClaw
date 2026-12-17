@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Mapping
 from typing import ClassVar, cast
 
+from app.core.domain.users import UserRole
 from app.core.json_types import is_str_dict
 from app.core.logging import logger
 from app.dao import identity_dao, identity_provider_dao, org_member_dao, tenant_dao, user_dao
@@ -44,7 +45,7 @@ class SSOService:
         pending = None
         any_member = None
         for candidate in users:
-            if getattr(candidate, "role", None) == "platform_admin":
+            if getattr(candidate, "role", None) == UserRole.PLATFORM_ADMIN:
                 continue
             if tenant_id is not None and candidate.tenant_id is not None and str(candidate.tenant_id) == str(tenant_id):
                 return candidate

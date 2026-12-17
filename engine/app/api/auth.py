@@ -180,7 +180,7 @@ def _suggested_org(tenant: TenantRecord | None) -> SuggestedOrg | None:
 
 
 async def _pending_org_fields(user: UserRecord, email: str | None) -> tuple[bool, SuggestedOrg | None]:
-    if user.tenant_id is not None or getattr(user, "role", None) == "platform_admin":
+    if user.tenant_id is not None or getattr(user, "role", None) == UserRole.PLATFORM_ADMIN:
         return False, None
     from app.services.org_membership import lookup_tenant_by_email_domain
 
