@@ -803,7 +803,7 @@ def media_intake(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     accept, store = AsyncMock(), AsyncMock(return_value=("", "report.docx", ""))
     monkeypatch.setattr(submissions, "is_channel_event_replay", AsyncMock(return_value=False))
     monkeypatch.setattr(submissions, "accept_channel_event", accept)
-    monkeypatch.setattr(google_chat_media, "store_agent_upload", store)
+    monkeypatch.setattr(google_chat_media, "store_agent_upload_source", store)
     return SimpleNamespace(accept=accept, store=store)
 
 

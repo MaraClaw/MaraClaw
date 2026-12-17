@@ -5,13 +5,14 @@ from __future__ import annotations
 import gzip
 import random
 import zlib
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from fastapi import HTTPException
 
 from app.core.json_types import json_object_from
-from app.services.channels import discord_media, teams_media
+from app.services.channels import discord_media, google_chat_media, teams_media
 from app.services.channels.media_limits import EVENT_MAX_BYTES, MediaBudget, too_large_note
 from app.services.document_parser import IMAGE_UPLOAD_MAX_BYTES
 from app.services.storage_runtime.agent_files import guess_content_type
@@ -161,4 +162,58 @@ async def test_teams_access_denied_stores_nothing_and_asks_for_the_file_again(ma
         await teams.deliver("report.docx")
     assert raised.value.status_code == 422
     assert (teams.stored(), teams.storage.events) == ({}, [])
+    assert all(spool.closed for spool in spool_files)
+
+
+async def test_google_chat_retries_a_rejected_token_on_a_fresh_spool_and_stores_only_the_file(
+    make_channel, monkeypatch, spool_files
+):
+    # Given: a first answer that rejects the cached token with a body, then the file
+    chat = make_channel("google_chat")
+    renew = AsyncMock(return_value="renewed-canary")
+    monkeypatch.setattr(google_chat_media.google_chat, "renew_rejected_service_account_token", renew)
+    answers = [
+        httpx.Response(401, stream=Chunked([b'{"error": "token expired"}'])),
+        httpx.Response(200, stream=Chunked([b"office"])),
+    ]
+    chat.handler = lambda _: answers.pop(0)
+    # When
+    await chat.deliver("report.docx")
+    # Then: the rejected response left nothing behind, so the stored file is exactly the second body
+    assert chat.stored() == {"report.docx": fingerprint(b"office")}
+    assert chat.storage.events == ["source store"]
+    assert [request.headers["authorization"] for request in chat.requests] == [
+        "Bearer bot-canary",
+        "Bearer renewed-canary",
+    ]
+    renew.assert_awaited_once()
+    assert all(spool.closed for spool in spool_files)
+
+
+async def test_google_chat_never_stores_an_error_body(make_channel, spool_files):
+    # Given: a server error that carries a JSON body
+    chat = make_channel("google_chat")
+    chat.handler = lambda _: httpx.Response(500, stream=Chunked([b'{"error": "backend failure"}']))
+    # When / Then
+    with pytest.raises(httpx.HTTPStatusError):
+        await chat.deliver("report.docx")
+    assert (chat.stored(), chat.storage.events) == ({}, [])
+    assert all(spool.closed for spool in spool_files)
+
+
+@pytest.mark.parametrize("statuses", [[403], [401, 401]], ids=["forbidden", "rejected twice"])
+async def test_google_chat_denied_access_is_a_422_with_nothing_stored(make_channel, monkeypatch, spool_files, statuses):
+    # Given: a download Google denies, once for good or again after the token was renewed
+    chat = make_channel("google_chat")
+    monkeypatch.setattr(
+        google_chat_media.google_chat, "renew_rejected_service_account_token", AsyncMock(return_value="renewed-canary")
+    )
+    answers = list(statuses)
+    chat.handler = lambda _: httpx.Response(answers.pop(0), stream=Chunked([b"denied body"]))
+    # When / Then
+    with pytest.raises(HTTPException) as raised:
+        await chat.deliver("report.docx")
+    assert raised.value.status_code == 422
+    assert len(chat.requests) == len(statuses)
+    assert (chat.stored(), chat.storage.events) == ({}, [])
     assert all(spool.closed for spool in spool_files)

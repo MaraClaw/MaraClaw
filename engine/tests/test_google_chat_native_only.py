@@ -59,7 +59,7 @@ def intake(pipeline, monkeypatch):
     monkeypatch.setattr(google_chat_api.gchat, "audience_for_config", lambda _: "")
     download, store = AsyncMock(), AsyncMock()
     monkeypatch.setattr(google_chat_media, "_download", download)
-    monkeypatch.setattr(google_chat_media, "store_agent_upload", store)
+    monkeypatch.setattr(google_chat_media, "store_agent_upload_source", store)
     app = FastAPI()
     app.include_router(google_chat_api.router, prefix="/api")
 

@@ -20,11 +20,12 @@ from app.services.channels.media_limits import (
     MediaBudget,
     MediaTooLargeError,
     limit_attachments,
-    read_capped,
     skipped_attachments_note,
+    spool_capped,
     too_large_note,
 )
-from app.services.storage import store_agent_upload
+from app.services.channels.media_spool import MediaSpool, media_spool
+from app.services.storage import store_agent_upload_source
 
 
 class AttachmentDataRef(BaseModel):
@@ -50,8 +51,12 @@ class GoogleChatAttachment(BaseModel):
     source: str = ""
 
 
-async def _download(token: str, resource: str, limit: int) -> tuple[int, bytes]:
-    """Download one attachment; a denied request returns its status with no body."""
+async def _download(token: str, resource: str, limit: int, spool: MediaSpool) -> int:
+    """Download one attachment into ``spool`` and return the status.
+
+    A denied request returns its status before a byte of its body is read, so the spool is exactly as it was and a
+    retry under a renewed token starts clean; no other failing status gets that far (``spool_capped`` raises on it).
+    """
     async with (
         public_http_client(timeout=30, origin="https://chat.googleapis.com") as client,
         client.stream(
@@ -62,8 +67,9 @@ async def _download(token: str, resource: str, limit: int) -> tuple[int, bytes]:
         ) as response,
     ):
         if response.status_code in (401, 403):
-            return response.status_code, b""
-        return response.status_code, await read_capped(response, limit)
+            return response.status_code
+        await spool_capped(response, spool, limit)
+        return response.status_code
 
 
 async def accept_google_chat_media(
@@ -95,31 +101,35 @@ async def accept_google_chat_media(
     parts = [event.text] if event.text else []
     token: str | None = None
     for item in retrieved:
-        try:
-            limit = budget.limit_for(item.content_name)
-            if token is None:
-                token = await google_chat._service_account_access_token(
-                    sa_info, [google_chat.CHAT_BOT_SCOPE], pinned=True
-                )
-            resource = item.attachment_data_ref.resource_name
-            status, data = await _download(token, resource, limit)
-            if status == 401:
-                # The cached token was rejected: renew it once, then report the denial like any other.
-                token = await google_chat.renew_rejected_service_account_token(
-                    sa_info, [google_chat.CHAT_BOT_SCOPE], token, pinned=True
-                )
-                status, data = await _download(token, resource, limit)
-            if status in (401, 403):
-                raise HTTPException(
-                    422,
-                    "Google Chat denied media access; verify service_account_json, chat.bot scope and space access",
-                )
-            budget.spend(len(data))
-        except MediaTooLargeError as error:
-            budget.spend(error.read)
-            parts.append(too_large_note(item.content_name, error.limit))
-            continue
-        _, path, _ = await store_agent_upload(event.agent_id, item.content_name, data, content_type=item.content_type)
+        with media_spool() as spool:
+            try:
+                limit = budget.limit_for(item.content_name)
+                if token is None:
+                    token = await google_chat._service_account_access_token(
+                        sa_info, [google_chat.CHAT_BOT_SCOPE], pinned=True
+                    )
+                resource = item.attachment_data_ref.resource_name
+                status = await _download(token, resource, limit, spool)
+                if status == 401:
+                    # The cached token was rejected: renew it once, then report the denial like any other. The rejected
+                    # response wrote nothing, so the retry fills the same, still empty, spool.
+                    token = await google_chat.renew_rejected_service_account_token(
+                        sa_info, [google_chat.CHAT_BOT_SCOPE], token, pinned=True
+                    )
+                    status = await _download(token, resource, limit, spool)
+                if status in (401, 403):
+                    raise HTTPException(
+                        422,
+                        "Google Chat denied media access; verify service_account_json, chat.bot scope and space access",
+                    )
+            except MediaTooLargeError as error:
+                budget.spend(error.read)
+                parts.append(too_large_note(item.content_name, error.limit))
+                continue
+            budget.spend(spool.size)
+            _, path, _ = await store_agent_upload_source(
+                event.agent_id, item.content_name, spool.source(), content_type=item.content_type
+            )
         refs.append(ChatAttachment(path=path, name=PurePosixPath(path).name))
         parts.append(f"[file: {path}]")
     if skipped:
