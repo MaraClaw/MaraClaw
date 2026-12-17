@@ -44,7 +44,7 @@ class AgentPermissionRecord:
             agent_id=uuid_from_row(row["agent_id"]),
             scope_type=PermissionGrantScope(str_from_row(row["scope_type"])),
             scope_id=uuid_from_row_opt(row.get("scope_id")),
-            access_level=PermissionAccessLevel(str_from_row(row.get("access_level"), "use")),
+            access_level=PermissionAccessLevel(str_from_row(row.get("access_level"), PermissionAccessLevel.USE)),
         )
 
 
@@ -162,7 +162,7 @@ class AgentRecord:
             access_mode=AgentSharingMode(str_from_row(row.get("access_mode"), "company")),
             company_access_level=""
             if row.get("company_access_level") == ""
-            else PermissionAccessLevel(str_from_row(row.get("company_access_level"), "use")),
+            else PermissionAccessLevel(str_from_row(row.get("company_access_level"), PermissionAccessLevel.USE)),
             llm_calls_today=int_from_row(row.get("llm_calls_today")),
             max_llm_calls_per_day=int_from_row(row.get("max_llm_calls_per_day"), 1000),
             llm_calls_reset_at=datetime_from_row(row.get("llm_calls_reset_at")),

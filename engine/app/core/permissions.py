@@ -94,7 +94,7 @@ def is_company_visible_agent(agent: _AgentLike) -> bool:
 
 
 def _is_admin(user: _UserLike) -> bool:
-    return user.role in ("platform_admin", "org_admin")
+    return user.role in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN)
 
 
 def decide_agent_access(
@@ -102,7 +102,7 @@ def decide_agent_access(
     agent: _AgentLike,
     permissions: Sequence[AgentPermissionRecord] | None = None,
 ) -> PermissionAccessLevel | None:
-    """Return 'manage', 'use', or None. Does not load rows.
+    """Return the ``PermissionAccessLevel`` the user holds on the agent, or None. Does not load rows.
 
     When ``permissions`` is omitted and the decision needs permission rows,
     treat the list as empty (caller should load first).
@@ -198,7 +198,7 @@ async def get_agent_access_level_for_user_id(
     user_id: uuid.UUID | None,
     agent: _AgentLike,
 ) -> PermissionAccessLevel | None:
-    """Return 'manage', 'use', or None for a platform user and an agent."""
+    """Return the ``PermissionAccessLevel`` of a platform user on an agent, or None."""
     if not user_id:
         return None
 
@@ -227,7 +227,7 @@ async def user_can_manage_agent_id(
     user_id: uuid.UUID | None,
     agent: _AgentLike,
 ) -> bool:
-    return (await get_agent_access_level_for_user_id(user_id, agent)) == "manage"
+    return (await get_agent_access_level_for_user_id(user_id, agent)) == PermissionAccessLevel.MANAGE
 
 
 def _agent_tenant_id(agent: AgentRecord) -> uuid.UUID | None:
@@ -479,7 +479,8 @@ async def evaluate_agent_relationship_statuses(
     return [
         verdict.status(
             managed=any(
-                levels[(user_id, verdict.source.id)] == "manage" and levels[(user_id, verdict.target.id)] == "manage"
+                levels[(user_id, verdict.source.id)] == PermissionAccessLevel.MANAGE
+                and levels[(user_id, verdict.target.id)] == PermissionAccessLevel.MANAGE
                 for user_id in verdict.candidate_user_ids
             )
         )
@@ -528,7 +529,7 @@ async def check_agent_access(
 ) -> tuple[AgentRecord, PermissionAccessLevel]:
     """Check if a user has access to a specific agent.
 
-    Returns (agent, access_level) where access_level is 'manage' or 'use'. The transfer gate and every read share one
+    Returns (agent, ``PermissionAccessLevel``). The transfer gate and every read share one
     connection. An agent decided by the caller's ``user`` and the agent alone (creator, administrator, company level,
     another tenant) never touches the decision cache or reloads the user. Otherwise the ACL version is observed first,
     then the user and the agent are read again, so a cached or filled decision never rests on older inputs. A ``fresh``
@@ -619,7 +620,7 @@ def is_agent_expired(agent: _AgentLike) -> bool:
 
 def _reject_expired_use(agent: _AgentLike, level: PermissionAccessLevel) -> None:
     """Block use-level access to expired agents; manage can still extend them."""
-    if level == "use" and is_agent_expired(agent):
+    if level == PermissionAccessLevel.USE and is_agent_expired(agent):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This Agent has expired and is off duty. Please contact your admin to extend its service.",
