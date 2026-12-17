@@ -3,12 +3,16 @@
 import errno
 import fcntl
 import random
+import shutil
 import stat
-from collections.abc import Iterator, Mapping, Sequence
+import tarfile
+from collections.abc import Generator, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -37,9 +41,13 @@ from app.services.agent_state_snapshot import (
 )
 from app.services.agent_state_snapshot_restore import AgentStateRestoreError, place_restored_state
 from app.services.docker_capacity import DockerBusyError
+from app.services.host_disk_headroom import Reservation
+from app.services.host_disk_ledger import HOLD_SUFFIX
 from app.services.storage_runtime.s3 import S3StorageBackend
 from app.services.workspace_mirror_scope import WalkLimitError
-from host_disk_fakes import FLOOR, fake_disk, full_disk
+from guest_config_fakes import Saturation
+from guest_io_fixtures import fill_guest_lane
+from host_disk_fakes import FLOOR, FakeDisk, fake_disk, full_disk, measured_disk, room_left
 from s3_wire_server import S3Server
 from state_snapshot_fakes import (
     IMAGE_VERSION,
@@ -51,8 +59,11 @@ from state_snapshot_fakes import (
     write_archive,
     write_file,
 )
+from test_agent_state_snapshot_archive import inflated_database
 
 GUEST_IMAGE = "openclaw:guest"
+MIB = 1024 * 1024
+ROOM = 256 * MIB
 STATE_FILES = frozenset(
     {
         AGENT_DB,
@@ -72,6 +83,7 @@ class Host:
     agent: AgentRecord
     store: MemoryStore
     docker: ScriptedDocker
+    disk: FakeDisk
 
     @property
     def agent_dir(self) -> Path:
@@ -87,14 +99,20 @@ class Host:
         assets: Sequence[Mapping[str, object]] = (STATE_ASSET,),
         held: bool = False,
         padding: int = 0,
+        inflated: int = 0,
     ) -> SnapshotName:
-        """Store the snapshot of an idle agent whose gateway token is `token`, plus `padding` incompressible bytes."""
+        """Store the snapshot of an idle agent whose gateway token is `token`.
+
+        `padding` adds incompressible bytes and `inflated` adds that many MiB of database that gzips to almost nothing.
+        """
         tenant = tenant_token(self.agent.tenant_id) if tenant is None else tenant
         name = new_snapshot_name("0" * 16, tenant, datetime(2026, 11, day, tzinfo=UTC))
         state = openclaw_state(self.tmp / "sources" / name.file_name)
         _ = write_file(state / ".openclaw-gateway-token", token, mode=0o600)
         if padding:
             _ = write_file(state / "knowledge" / "blob.bin", random.Random(1).randbytes(padding))
+        if inflated:
+            _ = inflated_database(state / "knowledge" / "big.sqlite", inflated)
         archive = self.tmp / "archives" / name.file_name
         _ = write_archive(archive, state, runtime_version=runtime_version, assets=assets)
         self.store.objects[name.key(self.agent.id)] = archive.read_bytes()
@@ -123,13 +141,17 @@ class Host:
 
 @pytest.fixture
 def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
-    """A new host: an agents root without the agent's directory, an S3 store and the image's restore command."""
+    """A new host: an agents root without the agent's directory, an S3 store and the image's restore command.
+
+    The host volume has room for the floor and 256 MiB, with a reservation ledger of the test's own.
+    """
     root = tmp_path / "agents"
     root.mkdir()
     agent = AgentRecord(id=uuid4(), name="Restored", creator_id=uuid4(), tenant_id=uuid4())
     store = MemoryStore()
     monkeypatch.setattr(restore, "snapshot_store", lambda: store)
-    return Host(tmp_path, root, agent, store, ScriptedDocker(restore_by()))
+    disk = fake_disk(monkeypatch, free=FLOOR + ROOM)
+    return Host(tmp_path, root, agent, store, ScriptedDocker(restore_by()), disk)
 
 
 async def test_a_new_host_gets_the_newest_unheld_snapshot_of_the_agents_tenant(host: Host) -> None:
@@ -263,8 +285,8 @@ async def test_the_archive_needs_the_floor_and_its_own_size_free_before_anything
     # Then nothing was staged, run or held, and the check measured the volume the work directory would be created on.
     assert (host.docker.runs, work_root(host.root).exists(), host.held()) == ([], False, [])
     assert disk.asked == [host.root]
-    # And with the room, the next start restores the same snapshot.
-    disk.free = FLOOR + size
+    # And with the room for the files the restore stages as well, the next start restores the same snapshot.
+    disk.free = FLOOR + archive_expansion(host, name)
     assert await host.restore() == STATE_FILES
 
 
@@ -273,7 +295,7 @@ async def test_a_restore_that_leaves_the_disk_short_is_transient_where_the_same_
 ) -> None:
     # Given a restore container that exits non-zero while the disk it extracted onto is now short.
     name = host.publish(1)
-    disk = fake_disk(monkeypatch, free=FLOOR + len(host.store.objects[name.key(host.agent.id)]))
+    disk = fake_disk(monkeypatch, free=FLOOR + archive_expansion(host, name))
     rejected = restore_by(exit_code=1)
 
     def filling(mounts: dict[str, Path]) -> str:
@@ -287,7 +309,7 @@ async def test_a_restore_that_leaves_the_disk_short_is_transient_where_the_same_
     # Then the snapshot is not held, nothing is placed or left, and the start may retry.
     assert (host.files(), host.held(), host.leftovers()) == ([], [], [])
     # And the same exit with room is the documented refusal.
-    disk.free = FLOOR + len(host.store.objects[name.key(host.agent.id)])
+    disk.free = FLOOR + archive_expansion(host, name)
     host.docker.act = rejected
     assert await host.restore() == frozenset()
     assert host.held() == [name.held_key(host.agent.id)]
@@ -298,7 +320,7 @@ async def test_container_disk_full_is_transient_even_if_no_headroom_check_now_de
     host: Host, monkeypatch: pytest.MonkeyPatch, floor: int
 ) -> None:
     name = host.publish(1)
-    _ = fake_disk(monkeypatch, free=floor + len(host.store.objects[name.key(host.agent.id)]), floor=floor)
+    _ = fake_disk(monkeypatch, free=floor + archive_expansion(host, name), floor=floor)
     failed = restore_by(exit_code=1)
 
     def fail_with_full_disk(mounts: dict[str, Path]) -> str:
@@ -497,9 +519,6 @@ async def test_a_rehydrating_start_restores_with_the_guest_image_before_the_mirr
     ]
 
 
-MIB = 1024 * 1024
-
-
 @pytest.fixture
 def wire(monkeypatch: pytest.MonkeyPatch) -> Iterator[S3Server]:
     """A loopback S3 provider the restore reads its snapshots from, with the snapshot store pointed at it."""
@@ -580,3 +599,192 @@ async def test_an_archive_that_ends_short_is_a_transient_failure_with_nothing_pl
         _ = await host.restore()
 
     assert (held_on(wire), host.files(), host.leftovers()) == ([], [], [])
+
+
+def archive_expansion(host: Host, name: SnapshotName) -> int:
+    """The bytes extracting the stored archive writes: the sizes of its files, which gzip hides."""
+    with tarfile.open(fileobj=BytesIO(host.store.objects[name.key(host.agent.id)])) as tar:
+        return sum(member.size for member in tar if member.isfile())
+
+
+def holds(host: Host) -> list[Path]:
+    """The reservations running copies hold on the test volume's ledger right now."""
+    return list((host.disk.ledger / str(host.root.stat().st_dev)).glob(f"*{HOLD_SUFFIX}"))
+
+
+async def test_a_full_guest_lane_fails_the_start_with_nothing_placed_held_or_left_and_the_next_start_restores(
+    host: Host,
+) -> None:
+    # Given a snapshot, and every place of the guest lane taken by work stuck on a stalled volume.
+    _ = host.publish(1)
+    stalled = fill_guest_lane()
+    try:
+        # When the start restores.
+        with pytest.raises(AgentStateRestoreError) as raised:
+            _ = await host.restore()
+    finally:
+        await stalled.release()
+    # Then it fails as a transient preflight error: nothing placed, held, run or left behind.
+    assert isinstance(raised.value, OSError)
+    assert (host.files(), host.held(), host.leftovers(), host.docker.runs) == ([], [], [], [])
+    # And the next start restores the same snapshot.
+    assert await host.restore() == STATE_FILES
+
+
+async def test_a_lane_that_fills_mid_restore_waits_to_remove_the_staging_and_holds_nothing(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a restore container after which every guest lane place is taken, and a stall that ends at the first wait.
+    _ = host.publish(1)
+    stalled: list[Saturation] = []
+    waits: list[float] = []
+    run = restore.run_docker
+
+    async def restoring_then_stalling(*args: Any, **kwargs: Any) -> None:
+        await run(*args, **kwargs)
+        stalled.append(fill_guest_lane())
+
+    async def waiting(seconds: float) -> None:
+        waits.append(seconds)
+        await stalled[0].release()
+
+    monkeypatch.setattr(restore, "run_docker", restoring_then_stalling)
+    monkeypatch.setattr(snapshots, "sleep", waiting)
+    # When the start restores.
+    with pytest.raises(AgentStateRestoreError):
+        _ = await host.restore()
+    # Then the staging, which holds the snapshot's secrets, was removed once the lane had room, and nothing is held.
+    assert waits != []
+    assert (host.files(), host.held(), host.leftovers(), holds(host)) == ([], [], [], [])
+    # And the next start restores the same snapshot.
+    monkeypatch.setattr(restore, "run_docker", run)
+    assert await host.restore() == STATE_FILES
+
+
+async def test_the_download_and_the_staging_hold_the_room_they_will_write_and_give_it_back(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a snapshot whose database gzips to almost nothing, and a look at the room left during each step.
+    name = host.publish(1, inflated=4)
+    archive_bytes = len(host.store.objects[name.key(host.agent.id)])
+    expansion = archive_expansion(host, name)
+    assert expansion > 4 * MIB > 20 * archive_bytes
+    left: dict[str, int] = {}
+    read = host.store.read_bytes_bounded
+
+    async def reading(key: str, max_bytes: int, *, offset: int | None = None) -> bytes:
+        _ = left.setdefault("download", room_left(host.root, host.disk.free))
+        return await read(key, max_bytes, offset=offset)
+
+    def restoring(mounts: dict[str, Path]) -> str:
+        left["container"] = room_left(host.root, host.disk.free)
+        return restore_by()(mounts)
+
+    monkeypatch.setattr(host.store, "read_bytes_bounded", reading)
+    host.docker.act = restoring
+    # When the start restores.
+    assert await host.restore() == STATE_FILES | {"knowledge/big.sqlite"}
+    # Then the download held the archive's size, the container the expansion it extracts, and nothing is held after.
+    assert left == {"download": ROOM - archive_bytes, "container": ROOM - expansion}
+    assert (holds(host), room_left(host.root, host.disk.free)) == ([], ROOM)
+
+
+async def test_an_expansion_the_room_cannot_hold_fails_the_start_transiently_and_the_same_snapshot_restores_later(
+    host: Host,
+) -> None:
+    # Given a snapshot of 4 MiB of database that gzips to almost nothing, and room for its archive but not its files.
+    name = host.publish(1, inflated=4)
+    archive_bytes = len(host.store.objects[name.key(host.agent.id)])
+    host.disk.free = FLOOR + archive_bytes + MIB
+    # When the start restores.
+    with pytest.raises(AgentStateRestoreError) as short:
+        _ = await host.restore()
+    # Then it is a short disk, not a verdict on the snapshot: nothing was run, placed, held or left, nor kept reserved.
+    assert isinstance(short.value, OSError)
+    assert (host.docker.runs, host.files(), host.held(), host.leftovers(), holds(host)) == ([], [], [], [], [])
+    # And once the room is back, the next start restores the same snapshot.
+    host.disk.free = FLOOR + ROOM
+    assert await host.restore() == STATE_FILES | {"knowledge/big.sqlite"}
+    assert host.held() == []
+
+
+async def test_the_archive_already_downloaded_is_not_charged_again_while_its_expansion_is_read(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a snapshot, and a look at the room left while the downloaded archive's headers are read.
+    _ = host.publish(1)
+    seen: list[int] = []
+    expanded = restore.expanded_bytes
+
+    def reading(archive: Path) -> int:
+        seen.append(room_left(host.root, host.disk.free))
+        return expanded(archive)
+
+    monkeypatch.setattr(restore, "expanded_bytes", reading)
+    # When the start restores.
+    assert await host.restore() == STATE_FILES
+    # Then nothing was held for the download any more: its bytes are on the disk, which shows them.
+    assert seen == [ROOM]
+
+
+async def test_an_expansion_no_bigger_than_the_download_is_still_admitted_against_the_disk_that_is_left(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a snapshot, a volume that holds only what the floor and the archive's own bytes leave, and an archive whose
+    # headers sum to less than the archive itself (incompressible files).
+    name = host.publish(1)
+    archive_bytes = len(host.store.objects[name.key(host.agent.id)])
+    disk = measured_disk(monkeypatch, root=host.root, capacity=FLOOR + archive_bytes + 10)
+    monkeypatch.setattr(restore, "expanded_bytes", lambda _archive: 100)
+    # When the start restores.
+    with pytest.raises(AgentStateRestoreError) as short:
+        _ = await host.restore()
+    # Then the 100 bytes it would stage were checked against what the download left free, and refused as a short disk:
+    # nothing was run, placed, held or left.
+    assert isinstance(short.value, OSError)
+    assert (host.docker.runs, host.files(), host.held(), host.leftovers()) == ([], [], [], [])
+    assert [path.name for path in (disk.ledger / str(host.root.stat().st_dev)).iterdir()] == ["admission.lock"]
+    # And with the room for them, the next start restores the same snapshot.
+    disk.capacity = FLOOR + archive_bytes + 100 + MIB
+    assert await host.restore() == STATE_FILES
+
+
+@pytest.mark.parametrize("ending", ["restored", "container failed"])
+async def test_the_staging_is_removed_before_the_room_is_given_back(
+    host: Host, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    # Given a note of each reservation's start and end and of each directory removed.
+    _ = host.publish(1)
+    events: list[str] = []
+    reserve = snapshots.reserve_headroom
+
+    @contextmanager
+    def watched(path: Path, expected_bytes: int = 0) -> Generator[Reservation]:
+        with reserve(path, expected_bytes) as reservation:
+            events.append("reserved")
+            try:
+                yield reservation
+            finally:
+                events.append("released")
+
+    rmtree = shutil.rmtree
+
+    def removing(path: Path, *, ignore_errors: bool = False) -> None:
+        rmtree(path, ignore_errors=ignore_errors)
+        parts = Path(path).relative_to(host.root).parts
+        events.append(f"removed {parts[1]} at depth {len(parts)}")
+
+    def failed(_mounts: dict[str, Path]) -> str:
+        raise DockerBusyError
+
+    monkeypatch.setattr(snapshots, "reserve_headroom", watched)
+    monkeypatch.setattr(shutil, "rmtree", removing)
+    if ending == "container failed":
+        host.docker.act = failed
+        with pytest.raises(AgentStateRestoreError):
+            _ = await host.restore()
+    else:
+        assert await host.restore() == STATE_FILES
+    # Then the agent's staging directory was the last thing removed, while the room was still held.
+    assert (events.count("reserved"), events.count("released")) == (1, 1)
+    assert events[-2:] == ["removed restore at depth 3", "released"]
