@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import ClassVar, final
 from uuid import UUID, uuid4
 
-from app.core.domain.approvals import ApprovalStatus
+from app.core.domain.approvals import ApprovalExecutionOutcome, ApprovalStatus
 from app.core.json_types import JsonObject, int_from_row
 from app.dao.base import BaseDAO
 from app.db.types import as_jsonb
@@ -22,6 +22,7 @@ _COLUMNS = (
     "created_at",
     "resolved_at",
     "resolved_by",
+    "execution_outcome",
 )
 # Private replay payload: only the claiming ``resolve`` selects it, never list/get queries.
 _REPLAY_COLUMNS = (*_COLUMNS, "execution_args")
@@ -75,21 +76,39 @@ class ApprovalRequestDAO(BaseDAO[ApprovalRequestRecord]):
         """Claim a pending approval as approved/rejected; ``None`` when it was no longer pending.
 
         The transition is conditional on ``status = 'pending'``, so exactly one concurrent resolver gets the row
-        (with its private ``execution_args``) and every other caller gets ``None``.
+        (with its private ``execution_args``) and every other caller gets ``None``. An approval is marked
+        ``unknown`` by the same statement, so no committed approval is ever without evidence of its handoff.
         """
+        outcome = ApprovalExecutionOutcome.UNKNOWN.value if status is ApprovalStatus.APPROVED else None
         async with self.session() as db:
             row = await db.fetchone(
                 "UPDATE approval_requests SET status = %(status)s, "
-                "resolved_at = %(resolved_at)s, resolved_by = %(resolved_by)s "
+                "resolved_at = %(resolved_at)s, resolved_by = %(resolved_by)s, execution_outcome = %(outcome)s "
                 f"WHERE id = %(id)s AND status = 'pending' RETURNING {', '.join(_REPLAY_COLUMNS)}",
                 {
                     "id": approval.id,
                     "status": status.value,
                     "resolved_at": datetime.now(UTC),
                     "resolved_by": resolved_by,
+                    "outcome": outcome,
                 },
             )
             return None if row is None else ApprovalRequestRecord.from_row(row)
+
+    async def record_execution(self, approval_id: UUID, outcome: ApprovalExecutionOutcome) -> bool:
+        """Confirm what an approved call did; ``False`` when the row is not an approval still marked ``unknown``.
+
+        Only the claim's ``unknown`` marker moves, and only once: a confirmed outcome is never overwritten, a pending
+        or rejected request never gains one, and an approval decided before evidence existed (no marker) is never
+        promoted to a success.
+        """
+        async with self.session() as db:
+            row = await db.fetchone(
+                "UPDATE approval_requests SET execution_outcome = %(outcome)s "
+                "WHERE id = %(id)s AND status = 'approved' AND execution_outcome = 'unknown' RETURNING id",
+                {"id": approval_id, "outcome": outcome.value},
+            )
+            return row is not None
 
     async def list_for_agent(
         self,
