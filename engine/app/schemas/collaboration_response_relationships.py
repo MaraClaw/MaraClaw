@@ -5,6 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
+from app.core.domain.agents import PermissionAccessLevel
 from app.core.permissions import RelationshipStatus
 
 
@@ -25,7 +26,7 @@ class HumanRelationshipCandidate(TypedDict):
     provider_type: str | None
     user_id: str | None
     is_platform_user: bool
-    platform_access_level: str | None
+    platform_access_level: PermissionAccessLevel | None
 
 
 class RelationshipMemberSummary(TypedDict):

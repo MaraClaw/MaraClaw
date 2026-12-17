@@ -176,7 +176,7 @@ class PermissionScopeName(TypedDict):
 
 
 class DepartmentAccess(PermissionScopeName):
-    access_level: Literal["use"]
+    access_level: Literal[PermissionAccessLevel.USE]
 
 
 class PermissionDepartmentFields(TypedDict):
