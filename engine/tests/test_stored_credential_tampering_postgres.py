@@ -53,6 +53,8 @@ async def test_rejected_persisted_model_never_creates_a_provider_client(
             with monkeypatch.context() as changed:
                 changed.setattr(crypto, "get_settings", lambda: SimpleNamespace(SECRET_KEY="foreign-key"))
                 stored = crypto.seal_credential("provider-key", model_key_context(company, model.id))
+        case _:
+            raise AssertionError(damage)
     await db.execute(
         "UPDATE llm_models SET api_key_encrypted = %(secret)s WHERE id = %(id)s", {"secret": stored, "id": model.id}
     )
@@ -109,6 +111,8 @@ async def test_persisted_channel_context_and_nested_path_substitution_fail(db: D
             await db.execute(
                 "UPDATE channel_configs SET app_secret = 'mcred:v1:YWJj' WHERE id = %(id)s", {"id": config.id}
             )
+        case _:
+            raise AssertionError(damage)
     with pytest.raises(StoredCredentialError):
         await channels.get(config.id)
     assert await channels.delete(record_id=config.id) is not None
