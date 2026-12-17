@@ -201,16 +201,6 @@ export async function listRelationshipCandidates(
   return apiRequest(`/api/agents/${agentId}/relationships/member-candidates`)
 }
 
-export async function listAgentApprovals(agentId: string): Promise<
-  Array<{ id: string; action_type?: string; status?: string; details?: unknown; created_at?: string }>
-> {
-  return apiRequest(`/api/agents/${agentId}/approvals`)
-}
-
-export async function resolveAgentApproval(agentId: string, approvalId: string, action: 'approve' | 'reject'): Promise<void> {
-  await apiRequest(`/api/agents/${agentId}/approvals/${approvalId}/resolve`, { method: 'POST', body: { action } })
-}
-
 export async function getAgentMetrics(agentId: string): Promise<{
   tokens?: { used_today?: number; used_month?: number; limit_day?: number | null }
   tasks?: { total?: number; done?: number; pending?: number }
