@@ -24,6 +24,7 @@ from typing import ClassVar
 from uuid import UUID
 
 from app.core.acl_locks import lock_tenants
+from app.core.domain.users import UserRole
 from app.core.json_types import int_from_row
 from app.db.connection import DbConnection
 from app.records.organization_plan import OrganizationPlanId
@@ -109,7 +110,7 @@ async def company_caps(
 async def _count_accounts(conn: DbConnection, tenant_id: UUID, excluded_user_id: UUID | None = None) -> int:
     value = await conn.fetchval(
         _ACCOUNTS_SQL,
-        {"tenant_id": tenant_id, "platform_admin": "platform_admin", "excluded": excluded_user_id},
+        {"tenant_id": tenant_id, "platform_admin": UserRole.PLATFORM_ADMIN, "excluded": excluded_user_id},
     )
     return int_from_row(value)
 
