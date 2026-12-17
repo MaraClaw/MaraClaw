@@ -78,6 +78,8 @@ async def test_idle_tick_observes_revocation_on_its_next_pass(channel_db, monkey
                     await agent_dao.update(db_obj=agent, obj_in={"status": "stopped"})
                 case "unlink":
                     await control.disconnect(owner.agent_id, owner.owner_id, owner.generation)
+                case _:
+                    raise AssertionError(revocation)
 
     between_ticks(monkeypatch, revoke)
     # When it is revoked, unlinked or stopped during the idle second.

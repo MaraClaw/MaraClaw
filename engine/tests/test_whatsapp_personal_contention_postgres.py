@@ -97,6 +97,8 @@ async def test_hot_owner_guards_allow_concurrent_relay_identity(channel_db, monk
                     await child.PersonalChild(owner).tick()
             case "dispatch":
                 await journal.authorize_dispatch(owner)
+            case _:
+                raise AssertionError(path)
 
     # When relay identity validation runs on another connection before the guard is released.
     with anyio.fail_after(10):
@@ -253,6 +255,8 @@ async def test_fresh_revocation_prevents_personal_dispatch(channel_db, revocatio
                 await agent_dao.update(db_obj=agent, obj_in={"status": "stopped"})
             case "unlink":
                 await control.disconnect(owner.agent_id, owner.owner_id, owner.generation)
+            case _:
+                raise AssertionError(revocation)
     # When shared dispatch authorization reloads the fresh principal and routing fence.
     if revocation == "inactive":
         with pytest.raises(HTTPException) as denied:
