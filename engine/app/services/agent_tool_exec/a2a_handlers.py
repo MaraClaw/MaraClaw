@@ -28,7 +28,7 @@ async def _a2a_handle_openclaw(ctx: A2AContext) -> str:
                     sender_agent_id=ctx.source_agent.id,
                     sender_user_id=ctx.owner_id,
                     conversation_id=str(ctx.chat_session.id),
-                    deduplicate=target.on_enqueued is None,
+                    deduplicate=target.deduplicate_pending and target.on_enqueued is None,
                 )
                 if target.on_enqueued is not None:
                     await target.on_enqueued(message)
