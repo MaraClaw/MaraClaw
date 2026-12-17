@@ -119,3 +119,22 @@ async def test_teardown_isolates_container_and_archive_errors_per_agent(
     assert not jobs[first.id].workspace_path.exists()
     assert (jobs[first.id].archive_path / "task_history.json").read_text() == "first"
     assert (jobs[first.id].archive_path / "SOUL.md").read_text() == "Broken"
+
+
+async def test_the_cleanups_are_frozen_in_agent_id_order_and_handed_back_in_the_order_given(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given three agents listed out of id order, as a tenant's agents may be.
+    agents = [AgentRecord(id=UUID(int=number), name=f"Agent {number}", creator_id=uuid4()) for number in (3, 1, 2)]
+    frozen: list[UUID] = []
+
+    async def enqueue(agent_id: UUID, workspace: Path, archive: Path) -> AgentDeletionCleanupRecord:
+        frozen.append(agent_id)
+        return AgentDeletionCleanupRecord(agent_id, "Agent", uuid4(), None, None, workspace, archive, 0, 0)
+
+    monkeypatch.setattr(agent_stops, "agent_deletion_cleanup_dao", SimpleNamespace(enqueue=enqueue))
+    # When their cleanups are frozen.
+    teardowns = await agent_stops.snapshot_agent_teardown(agents)
+    # Then their rows were locked in id order, like the cascade that deletes them, and the teardown keeps the given order.
+    assert frozen == sorted(frozen)
+    assert [teardown.agent.id for teardown in teardowns] == [agent.id for agent in agents]
