@@ -96,6 +96,8 @@ async def test_every_company_read_requires_platform_admin(client, principal, pag
         case "force_change":
             assert principal.identity is not None
             principal.identity.must_change_password = True
+        case _:
+            raise AssertionError(state)
 
     # When the route is called.
     response = await client.get(path, params={"cursor": "!"} if path in (_PAGE, _OPTIONS) else None, headers=headers)
