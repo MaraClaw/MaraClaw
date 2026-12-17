@@ -5,7 +5,7 @@ import { notifyText, socketIdentity } from './input.js';
 import type { Identity } from './input.js';
 import { Peer } from './peer.js';
 import { assertNever } from './protocol.js';
-import type { ChildPayload, CloseReason, ParentFrame } from './protocol.js';
+import type { AuthFailure, BridgeFault, ChildPayload, CloseReason, ParentFrame } from './protocol.js';
 import { Sends } from './sends.js';
 import type { Transport, TransportFactory } from './transport.js';
 import { diagnostic } from './diagnostics.js';
@@ -22,6 +22,14 @@ export type RuntimeHost = {
   readonly exit: () => void;
   readonly jitter?: (ms: number) => number;
 };
+/** A transient close yields to a write whose outcome is unknown; revocation, shutdown and lease expiry stand. */
+function yieldsToWrite(reason: CloseReason): boolean {
+  switch (reason) {
+    case 'auth_read_unavailable': case 'transport_failed': return true;
+    case 'logged_out': case 'replaced': case 'forbidden': case 'auth_store_failed': case 'lease_expired': case 'shutdown': return false;
+    default: return assertNever(reason);
+  }
+}
 export class Runtime {
   private peer: Peer | undefined;
   private auth: ParentAuth | undefined;
@@ -74,13 +82,17 @@ export class Runtime {
 
   private async initialize(creds: string | null): Promise<void> {
     if (!this.peer) return;
-    this.auth = new ParentAuth(this.peer, creds, () => { void this.stop('auth_store_failed'); });
+    this.auth = new ParentAuth(this.peer, creds, fault => { this.authFailed(fault); });
     if (!this.auth.state.creds.registered) {
       this.pairDeadline = Date.now() + 120_000;
       this.pairTimer = setTimeout(() => { void this.stop('transport_failed'); }, 120_000);
     }
     await this.auth.save();
     if (!this.stopped) this.open();
+  }
+
+  private authFailed(fault: BridgeFault): void {
+    void this.stop(fault.code === 'auth_read_unavailable' ? 'auth_read_unavailable' : 'auth_store_failed', fault.request);
   }
 
   private renew(ms: number): void {
@@ -192,8 +204,11 @@ export class Runtime {
     try { this.peer?.emit(payload); } catch { void this.stop('transport_failed'); }
   }
 
-  async stop(reason: CloseReason): Promise<void> {
+  async stop(requested: CloseReason, failed?: AuthFailure): Promise<void> {
     if (this.stopped) return;
+    const write = yieldsToWrite(requested) ? this.peer?.unsettledWrite() : undefined;
+    const reason = write === undefined ? requested : 'auth_store_failed';
+    const request = write ?? failed;
     diagnostic(this.peer, { type: 'diagnostic', stage: 'stop', event: 'finished', close_reason: reason });
     this.stopped = true;
     this.connected = false;
@@ -201,17 +216,17 @@ export class Runtime {
     this.auth?.close();
     this.sends.close();
     this.media.close();
-    const force = setTimeout(() => this.finish(reason), 2000);
+    const force = setTimeout(() => this.finish(reason, request), 2000);
     try { if (this.socket) await this.release(this.socket); }
-    catch { this.finish('transport_failed'); }
+    catch { diagnostic(this.peer, { type: 'diagnostic', stage: 'stop', event: 'failure', close_reason: reason, error_kind: 'other' }); }
     clearTimeout(force);
-    this.finish(reason);
+    this.finish(reason, request);
   }
   private finished = false;
-  private finish(reason: CloseReason): void {
+  private finish(reason: CloseReason, request?: AuthFailure): void {
     if (this.finished) return;
     this.finished = true;
-    this.emit({ type: 'closed', reason });
+    this.emit({ type: 'closed', reason, ...request });
     this.peer?.close();
     this.host.exit();
   }
