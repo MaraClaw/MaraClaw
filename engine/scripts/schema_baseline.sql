@@ -2400,13 +2400,17 @@ CREATE TABLE IF NOT EXISTS gateway_messages (
 	guest_model_ref VARCHAR(200),
 	routing_reason VARCHAR(40),
     reply_binding_id UUID REFERENCES openclaw_reply_bindings(id) ON DELETE SET NULL,
+	dispatch_attempts INTEGER NOT NULL DEFAULT 0, -- pre-dispatch attempts spent; the engine bounds them
+	next_attempt_at TIMESTAMP WITH TIME ZONE, -- a pending row is not handed out before this instant (NULL: now)
 	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
 	delivered_at TIMESTAMP WITH TIME ZONE, 
 	completed_at TIMESTAMP WITH TIME ZONE, 
 	PRIMARY KEY (id), 
 	FOREIGN KEY(agent_id) REFERENCES agents (id), 
 	FOREIGN KEY(sender_agent_id) REFERENCES agents (id), 
-	FOREIGN KEY(sender_user_id) REFERENCES users (id)
+	FOREIGN KEY(sender_user_id) REFERENCES users (id),
+	CONSTRAINT ck_gateway_messages_dispatch_attempts CHECK (dispatch_attempts >= 0),
+	CONSTRAINT ck_gateway_messages_retry_wait CHECK (next_attempt_at IS NULL OR delivered_at IS NULL)
 );
 
 -- A manual OKR ask owns its reply instead of turning it into a new, autonomous A2A request.
@@ -2428,6 +2432,22 @@ DO $$ BEGIN
 	) THEN
 		ALTER TABLE gateway_messages
 			ADD COLUMN reply_binding_id UUID REFERENCES openclaw_reply_bindings(id) ON DELETE SET NULL;
+	END IF;
+END $$;
+
+-- Explicit legacy upgrade: gateway rows created before the pre-dispatch retry budget carry no attempts and no wait. One
+-- statement adds both columns with the fresh checks, rows are kept as they are, and reruns skip.
+DO $$ BEGIN
+	IF NOT EXISTS (
+		SELECT 1 FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'gateway_messages'
+			AND column_name = 'dispatch_attempts'
+	) THEN
+		ALTER TABLE gateway_messages
+			ADD COLUMN dispatch_attempts INTEGER NOT NULL DEFAULT 0,
+			ADD COLUMN next_attempt_at TIMESTAMP WITH TIME ZONE,
+			ADD CONSTRAINT ck_gateway_messages_dispatch_attempts CHECK (dispatch_attempts >= 0),
+			ADD CONSTRAINT ck_gateway_messages_retry_wait CHECK (next_attempt_at IS NULL OR delivered_at IS NULL);
 	END IF;
 END $$;
 

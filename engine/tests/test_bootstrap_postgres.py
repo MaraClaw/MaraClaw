@@ -231,6 +231,7 @@ async def test_fresh_init_and_rerun_preserve_current_schema(schema_db: DbConnect
         ("tenants", "is_default_end_user_org"): "false",
         ("local_departments", "description"): "''::text",
         ("workspace_file_revisions", "content_omitted"): "false",
+        ("gateway_messages", "dispatch_attempts"): "0",
     }
     assert {key: defaults[key] for key in expected} == expected
     description = next(
@@ -266,6 +267,7 @@ async def test_fresh_init_and_rerun_preserve_current_schema(schema_db: DbConnect
         ("gateway_messages", "selected_slot"),
         ("gateway_messages", "guest_model_ref"),
         ("gateway_messages", "routing_reason"),
+        ("gateway_messages", "next_attempt_at"),
         ("local_departments", "name"),
         ("local_department_memberships", "department_id"),
         ("admin_audit_logs", "changes"),
@@ -718,6 +720,74 @@ async def test_legacy_gateway_messages_without_reply_binding_are_upgraded_in_pla
     assert [claimed.reply_binding_id] == [row["id"] for row in binding]
     created = await gateway_message_dao.create(obj_in={"agent_id": agent_id, "content": "New"})
     assert (created.content, created.reply_binding_id) == ("New", None)
+
+
+_GATEWAY_CHECKS = (
+    "SELECT conname, pg_get_constraintdef(oid) AS definition FROM pg_constraint "
+    "WHERE conrelid = 'gateway_messages'::regclass AND contype = 'c' ORDER BY conname"
+)
+
+
+async def test_legacy_gateway_messages_without_retry_state_are_upgraded_in_place(schema_db: DbConnection) -> None:
+    # Given a fresh schema recorded as the contract, then reverted to the table that kept no retry state.
+    await bootstrap_db.main()
+    fresh_columns = await schema_db.fetchall(_GATEWAY_COLUMNS)
+    fresh_checks = await schema_db.fetchall(_GATEWAY_CHECKS)
+    assert {row["conname"] for row in fresh_checks} == {
+        "ck_gateway_messages_dispatch_attempts",
+        "ck_gateway_messages_retry_wait",
+    }
+    tenant_id, user_id, agent_id, pending_id, delivered_id = uuid4(), uuid4(), uuid4(), uuid4(), uuid4()
+    await schema_db.execute(
+        "INSERT INTO tenants (id, name, slug, tier) VALUES (%(tenant)s, 'Legacy', 'legacy', 'ultra')",
+        {"tenant": tenant_id},
+    )
+    await schema_db.execute(
+        "INSERT INTO users (id, tenant_id, display_name) VALUES (%(user)s, %(tenant)s, 'Legacy')",
+        {"user": user_id, "tenant": tenant_id},
+    )
+    await schema_db.execute(
+        "INSERT INTO agents (id, name, role_description, creator_id, tenant_id, max_triggers, min_poll_interval_min, "
+        "webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes) "
+        "VALUES (%(agent)s, 'Legacy', 'Legacy', %(user)s, %(tenant)s, 1, 1, 1, 'company', 'use', 1)",
+        {"agent": agent_id, "user": user_id, "tenant": tenant_id},
+    )
+    await schema_db.execute(
+        "INSERT INTO gateway_messages (id, agent_id, content, status, delivered_at) VALUES "
+        "(%(pending)s, %(agent)s, 'Keep me', 'pending', NULL), (%(delivered)s, %(agent)s, 'Running', 'delivered', now())",
+        {"pending": pending_id, "delivered": delivered_id, "agent": agent_id},
+    )
+    await schema_db.execute("ALTER TABLE gateway_messages DROP COLUMN dispatch_attempts, DROP COLUMN next_attempt_at")
+    # When bootstrap upgrades it, a wait is recorded, and bootstrap runs again.
+    await bootstrap_db.main()
+    kept = "SELECT id, dispatch_attempts, next_attempt_at FROM gateway_messages ORDER BY content"
+    assert await schema_db.fetchall(kept) == [
+        {"id": pending_id, "dispatch_attempts": 0, "next_attempt_at": None},
+        {"id": delivered_id, "dispatch_attempts": 0, "next_attempt_at": None},
+    ]
+    await schema_db.execute(
+        "UPDATE gateway_messages SET dispatch_attempts = 2, next_attempt_at = now() + interval '1 hour' "
+        "WHERE id = %(id)s",
+        {"id": pending_id},
+    )
+    one_row = "SELECT id, dispatch_attempts, next_attempt_at FROM gateway_messages WHERE id = %(id)s"
+    waiting = await schema_db.fetchall(one_row, {"id": pending_id})
+    await bootstrap_db.main()
+    # Then the outstanding wait survives the rerun and the columns and checks match the fresh definition.
+    assert await schema_db.fetchall(one_row, {"id": pending_id}) == waiting
+    assert waiting[0]["dispatch_attempts"] == 2
+    assert waiting[0]["next_attempt_at"] is not None
+    assert await schema_db.fetchall(_GATEWAY_COLUMNS) == fresh_columns
+    assert await schema_db.fetchall(_GATEWAY_CHECKS) == fresh_checks
+    # And the rules hold on the upgraded table: a claimed row carries no wait, and attempts never go negative.
+    with pytest.raises(CheckViolationError):
+        await schema_db.execute(
+            "UPDATE gateway_messages SET next_attempt_at = now() WHERE id = %(id)s", {"id": delivered_id}
+        )
+    with pytest.raises(CheckViolationError):
+        await schema_db.execute(
+            "UPDATE gateway_messages SET dispatch_attempts = -1 WHERE id = %(id)s", {"id": pending_id}
+        )
 
 
 _MIRROR_SKIP_CHECKS = (
