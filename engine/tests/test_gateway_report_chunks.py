@@ -59,6 +59,8 @@ async def test_planned_identity_changes_retry_without_silent_retarget(monkeypatc
             store.session.external_conv_id = "other-channel"
         case "provider":
             store.session.source_channel = "discord"
+        case _:
+            raise AssertionError(change)
 
     await relay.relay_batch(store.clock)
 
