@@ -5,6 +5,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from app.core.acl_locks import lock_agent, lock_tenants, lock_user
+from app.core.domain.users import UserRole
 from app.core.security import raise_if_password_change_required
 from app.dao import agent_agent_relationship_dao, agent_relationship_dao, user_dao
 from app.db.session import connection_ctx
@@ -21,7 +22,7 @@ async def sync_okr_agent_relationships(tenant_id: UUID, okr_agent_id: UUID, acto
             user is None
             or not user.is_active
             or (user.identity is not None and not user.identity.is_active)
-            or user.role not in ("org_admin", "platform_admin")
+            or user.role not in (UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN)
         ):
             raise HTTPException(403, "Only active org admins can sync OKR relationships")
         raise_if_password_change_required(user)

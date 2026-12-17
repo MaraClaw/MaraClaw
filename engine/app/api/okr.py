@@ -26,6 +26,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from app.api.auth import get_current_user
 from app.core.domain.channels import ChannelType
 from app.core.domain.okr import KeyResultStatus
+from app.core.domain.users import UserRole
 from app.core.json_types import JsonObject, object_mapping_from, str_from_row, uuid_from_row
 from app.core.logging import logger
 from app.dao.agent_dao import agent_dao
@@ -98,7 +99,7 @@ collection_router = APIRouter(prefix="/api/okr", tags=["okr"])
 
 
 def _is_okr_admin(user: UserRecord) -> bool:
-    return getattr(user, "role", None) in ("org_admin", "platform_admin")
+    return getattr(user, "role", None) in (UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN)
 
 
 def _dashboard_write_forbidden() -> HTTPException:
@@ -262,7 +263,7 @@ async def update_okr_settings(body: OKRSettingsUpdate, user: UserRecord = Depend
     """Update OKR configuration. Org admins only."""
     # Allow org admins and platform admins to modify OKR settings.
     # user.role is the canonical authority; is_admin is not a real field.
-    if getattr(user, "role", None) not in ("org_admin", "platform_admin"):
+    if getattr(user, "role", None) not in (UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN):
         raise HTTPException(403, "Only org admins can modify OKR settings")
 
     settings = await _get_or_create_settings(_require_tenant_id(user))
@@ -342,7 +343,7 @@ async def sync_okr_relationships(user: UserRecord = Depends(get_current_user)) -
 
     Org admins and platform admins only.
     """
-    if getattr(user, "role", None) not in ("org_admin", "platform_admin"):
+    if getattr(user, "role", None) not in (UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN):
         raise HTTPException(403, "Only org admins can sync OKR relationships")
 
     settings = await _get_or_create_settings(_require_tenant_id(user))
@@ -841,7 +842,7 @@ async def upsert_member_daily_report(
     target_member_type = body.member_type or "user"
     target_member_id = uuid.UUID(body.member_id) if body.member_id not in (None, "") else user.id
 
-    if getattr(user, "role", None) not in ("org_admin", "platform_admin") and (
+    if getattr(user, "role", None) not in (UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN) and (
         target_member_type != "user" or target_member_id != user.id
     ):
         raise HTTPException(403, "You can only submit your own daily report")
@@ -894,7 +895,7 @@ async def regenerate_company_report(
     user: UserRecord = Depends(get_current_user),
 ) -> CompanyReportOut:
     """Rebuild a single company report for a target period."""
-    if getattr(user, "role", None) not in ("org_admin", "platform_admin"):
+    if getattr(user, "role", None) not in (UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN):
         raise HTTPException(403, "Only org admins can regenerate company reports")
 
     from app.services.okr_reporting import (
