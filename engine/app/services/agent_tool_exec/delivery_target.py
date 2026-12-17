@@ -10,6 +10,9 @@ from app.records.gateway_message import GatewayMessageRecord
 
 type Address = Literal["member", "user", "agent"]
 
+NAME_MATCH_LIMIT = 2
+"""Recipients of one name a fenced send reads: one proves the name is theirs alone, a second proves it is shared."""
+
 
 @dataclass(frozen=True, slots=True)
 class DeliveryTarget:
@@ -17,6 +20,8 @@ class DeliveryTarget:
     id: UUID
     check_lease: Callable[[], Awaitable[None]]
     on_enqueued: Callable[[GatewayMessageRecord], Awaitable[None]] | None = None
+    tracked_member_id: UUID | None = None
+    deduplicate_pending: bool = True
 
 
 # Internal to the current send. Neither the IDs nor the lease check come from
