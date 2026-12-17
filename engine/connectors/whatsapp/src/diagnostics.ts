@@ -29,7 +29,7 @@ export const diagnosticSchema = z.strictObject({
   qr_available: z.boolean().optional(), identity_accepted: z.boolean().optional(),
   outcome: z.enum(['accepted', 'rejected', 'uncertain']).optional(),
   close_reason: z.enum(['logged_out', 'replaced', 'forbidden', 'transport_failed', 'auth_store_failed',
-    'lease_expired', 'shutdown']).optional(),
+    'auth_read_unavailable', 'lease_expired', 'shutdown']).optional(),
 });
 export type Diagnostic = Readonly<z.infer<typeof diagnosticSchema>>;
 export function safeCategory(category: string): z.infer<typeof categorySchema> {
