@@ -7,6 +7,7 @@ Supported provider keys mitigate that ambiguity, not guarantee exactly-once deli
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from secrets import randbelow
 from typing import Final, assert_never, override
 
@@ -39,6 +40,16 @@ from app.services.channels.outbound_plan import build_plan, configured_outbound
 from app.services.channels.outbound_transport import send_chunk
 from app.services.channels.types import im_provider_key
 from app.services.channels.whatsapp_window import WhatsAppReplyWindowError
+from app.services.gateway_report_relay_expiry import (
+    ExpiredError,
+    Retry,
+    exhausted,
+    expire,
+    queued_exhaustion,
+    rejection_reason,
+    retire_queued,
+    retry_or_expire,
+)
 from app.services.gateway_report_relay_identity import PresendIdentityContentionError, lock_identity as _lock_identity
 from app.services.gateway_report_slots import DeliverySlots
 from app.services.gateway_report_wake import listen, subscribe_wakes
@@ -82,6 +93,7 @@ def _random_unit() -> float:
 
 jitter_unit: Callable[[], float] = _random_unit
 RETRY_CEILING_SECONDS: Final = 300
+PERSONAL_POLL_CEILING: Final = timedelta(seconds=30)
 
 
 def retry_delay(attempts: int, unit: float) -> timedelta:
@@ -92,16 +104,6 @@ def retry_delay(attempts: int, unit: float) -> timedelta:
 
 def _failure_detail(error: BaseException) -> str:
     return str(error) if isinstance(error, ProviderDeliveryError) else type(error).__name__
-
-
-def _exhausted(claim: GatewayReportDeliveryRecord, now: datetime) -> TerminalReason | None:
-    if claim.attempts >= get_settings().GATEWAY_REPORT_MAX_ATTEMPTS:
-        return "attempts_exhausted"
-    if claim.created_at is not None and now - claim.created_at >= timedelta(
-        hours=get_settings().GATEWAY_REPORT_MAX_AGE_HOURS
-    ):
-        return "age_exhausted"
-    return None
 
 
 async def _finish_failed(
@@ -169,6 +171,14 @@ async def _acknowledge(claim: GatewayReportDeliveryRecord, clock: Callable[[], d
         raise LostClaimError
 
 
+async def _hold_claim(claim: GatewayReportDeliveryRecord, clock: Callable[[], datetime]) -> None:
+    """Run inside the journal's transaction, just before a send is queued: only a live, unexpired claim may queue one."""
+    if not await gateway_report_delivery_dao.lock_claim(claim, now=clock()):
+        raise LostClaimError
+    if (reason := exhausted(claim, clock())) is not None:
+        raise ExpiredError(reason)
+
+
 async def _deliver_agent(
     claim: GatewayReportDeliveryRecord, clock: Callable[[], datetime], timing: RelayTimeline
 ) -> None:
@@ -207,6 +217,9 @@ async def _deliver_agent(
 
 
 async def _deliver_im(claim: GatewayReportDeliveryRecord, clock: Callable[[], datetime], timing: RelayTimeline) -> None:
+    if (reason := queued_exhaustion(claim, clock())) is not None:
+        timing.result = await expire(claim, reason, detail=None, clock=clock)
+        return
     prepared = None
     candidate = None
     prepared_result = None
@@ -243,6 +256,7 @@ async def _deliver_im(claim: GatewayReportDeliveryRecord, clock: Callable[[], da
             message, agent = await _source(claim)
             session = await _im_destination(claim, message)
         except _IdentityError as error:
+            await retire_queued(claim)
             await _finish_identity(claim, error, clock)
             timing.result = "terminal"
             return
@@ -269,10 +283,13 @@ async def _deliver_im(claim: GatewayReportDeliveryRecord, clock: Callable[[], da
             raise InvalidReportDestinationError("IM configuration or destination changed after planning")
         if not await gateway_report_delivery_dao.lock_claim(claim, now=clock()):
             raise LostClaimError
-    if outbound.target.provider == OutboundProvider.WHATSAPP:
-        await send_chunk(outbound, plan.chunks[claim.next_chunk], clock=clock)
+    chunk = plan.chunks[claim.next_chunk]
+    if outbound.target.mode == "personal_qr":
+        await send_chunk(outbound, chunk, clock=clock, guard=partial(_hold_claim, claim, clock))
+    elif outbound.target.provider == OutboundProvider.WHATSAPP:
+        await send_chunk(outbound, chunk, clock=clock)
     else:
-        await send_chunk(outbound, plan.chunks[claim.next_chunk])
+        await send_chunk(outbound, chunk)
     timing.mark("sent")
     async with connection_ctx():
         if not await gateway_report_delivery_dao.checkpoint_chunk(claim, now=clock()):
@@ -282,7 +299,11 @@ async def _deliver_im(claim: GatewayReportDeliveryRecord, clock: Callable[[], da
 
 async def deliver_claim(claim: GatewayReportDeliveryRecord, clock: Callable[[], datetime] = _utcnow) -> None:
     """One bounded attempt. Cancellation intentionally leaves the lease untouched."""
-    from app.services.channels.whatsapp_personal_journal import PersonalSendPendingError, PersonalSendTerminalError
+    from app.services.channels.whatsapp_personal_journal import (
+        PersonalSendPendingError,
+        PersonalSendTerminalError,
+        PersonalSendUnconfirmedError,
+    )
 
     timing = RelayTimeline(claim.message_id, claim.id, claim.destination_kind, claim.attempts)
     timing.mark("claimed")
@@ -297,28 +318,36 @@ async def deliver_claim(claim: GatewayReportDeliveryRecord, clock: Callable[[], 
                     assert_never(claim.destination_kind)
     except LostClaimError:
         timing.result = "lost"
+    except ExpiredError as error:
+        timing.result = await expire(claim, error.reason, detail=None, clock=clock)
     except PresendIdentityContentionError as error:
-        timing.result = "retry"
         logger.warning(
             "[GatewayReportRelay] identity contention intent={} attempt={} stage={} sqlstate=55P03",
             claim.id,
             claim.attempts,
             error.stage,
         )
-        now = clock()
-        _ = await gateway_report_delivery_dao.retry(
-            claim, available_at=now + timedelta(milliseconds=1000 + randbelow(1001)), now=now
-        )
-    except PersonalSendTerminalError:
+        wait = timedelta(milliseconds=1000 + randbelow(1001))
+        timing.result = await retry_or_expire(claim, clock, Retry(clock() + wait, str(error)))
+    except PersonalSendUnconfirmedError as error:
         timing.result = "terminal"
         if claim.claim_token is not None:
             _ = await gateway_report_delivery_dao.finish_terminal(
-                claim.id, claim.claim_token, "payload_rejected", now=clock()
+                claim.id, claim.claim_token, "dispatch_unconfirmed", now=clock(), detail=str(error)
             )
-    except PersonalSendPendingError:
-        timing.result = "retry"
+    except PersonalSendTerminalError as error:
+        timing.result = await expire(claim, rejection_reason(error.code), detail=error.code, clock=clock)
+    except PersonalSendPendingError as error:
+        # A file transfer can hold a retiring bridge for minutes. Back off polls of the same command or recovering
+        # route, but check once more before the age deadline and never schedule a poll past it.
         now = clock()
-        _ = await gateway_report_delivery_dao.retry(claim, available_at=now + retry_delay(1, jitter_unit()), now=now)
+        due = now + min(retry_delay(claim.attempts, jitter_unit()), PERSONAL_POLL_CEILING)
+        if claim.created_at is not None:
+            deadline = claim.created_at + timedelta(hours=get_settings().GATEWAY_REPORT_MAX_AGE_HOURS)
+            if due >= deadline:
+                last_check = deadline - timedelta(seconds=1)
+                due = last_check if now < last_check else deadline
+        timing.result = await retry_or_expire(claim, clock, Retry(due, str(error)))
     except WhatsAppReplyWindowError as error:
         timing.result = "terminal"
         if claim.claim_token is not None:
@@ -335,13 +364,8 @@ async def deliver_claim(claim: GatewayReportDeliveryRecord, clock: Callable[[], 
     except Exception as exc:
         logger.warning("[GatewayReportRelay] delivery failed intent={} attempt={}: {}", claim.id, claim.attempts, exc)
         now = clock()
-        if (exhausted := _exhausted(claim, now)) is not None:
-            timing.result = "terminal"
-            await _finish_failed(claim, exhausted, exc, clock)
-        else:
-            timing.result = "retry"
-            available_at = max(now + retry_delay(claim.attempts, jitter_unit()), retry_at(exc, now) or now)
-            _ = await gateway_report_delivery_dao.retry(claim, available_at=available_at, now=now)
+        available_at = max(now + retry_delay(claim.attempts, jitter_unit()), retry_at(exc, now) or now)
+        timing.result = await retry_or_expire(claim, clock, Retry(available_at, _failure_detail(exc)))
     finally:
         timing.emit()
 
