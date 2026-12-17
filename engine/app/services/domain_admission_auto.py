@@ -1,6 +1,7 @@
 from typing import TypeGuard
 
 from app.core.acl_locks import lock_tenants, lock_user
+from app.core.domain.users import UserRole
 from app.core.json_types import uuid_from_row
 from app.dao.company_admission_dao import company_admission_dao as admissions
 from app.dao.company_transfer_dao import company_transfer_dao as transfers
@@ -20,7 +21,7 @@ def eligible_member(user: UserRecord | None) -> TypeGuard[UserRecord]:
         and user.email_verified
         and not user.is_genesis
         and not user.is_platform_admin
-        and user.role == "member"
+        and user.role == UserRole.MEMBER
         and not user.must_change_password
         and user.identity is not None
         and user.identity.is_active
@@ -52,8 +53,8 @@ async def stage_verified_domain_admission(user: UserRecord) -> CompanyAdmissionR
         if await transfers.active_for(user.id) is not None or await has_owned_agents(current):
             return None
         row = await db.fetchone(
-            "SELECT id FROM users WHERE tenant_id=%(id)s AND role='org_admin' AND is_genesis AND is_active",
-            {"id": target.id},
+            "SELECT id FROM users WHERE tenant_id=%(id)s AND role=%(role)s AND is_genesis AND is_active",
+            {"id": target.id, "role": UserRole.ORG_ADMIN},
         )
         if row is None:
             return None
@@ -64,7 +65,7 @@ async def stage_verified_domain_admission(user: UserRecord) -> CompanyAdmissionR
             reviewer is None
             or not reviewer.is_active
             or not reviewer.is_genesis
-            or reviewer.role != "org_admin"
+            or reviewer.role != UserRole.ORG_ADMIN
             or reviewer.is_platform_admin
             or reviewer.must_change_password
             or (reviewer.identity is not None and not reviewer.identity.is_active)
