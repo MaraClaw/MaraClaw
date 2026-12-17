@@ -129,6 +129,7 @@ export function AgentChatPage() {
   const rejectedTurnRef = useRef(false)
   const historyCountRef = useRef(0)
   const historyTailRoleRef = useRef<string | undefined>(undefined)
+  const historyTailEntryRef = useRef<string | undefined>(undefined)
   const lastChunkAtRef = useRef(0)
   const historySessionRef = useRef<string | undefined>(undefined)
   const updateLines = useCallback((update: Line[] | ((previous: Line[]) => Line[])) => {
@@ -255,6 +256,8 @@ export function AgentChatPage() {
     historySessionRef.current = activeId
     historyCountRef.current = historyQuery.data.length
     historyTailRoleRef.current = historyQuery.data.at(-1)?.role
+    const previousTailEntry = historyTailEntryRef.current
+    historyTailEntryRef.current = historyQuery.data.at(-1)?.entry_id
     submissions.reconcile(historyQuery.data)
     const retainedEntries = new Set(historyQuery.data.map((row) => row.entry_id))
     const local = switched ? [] : linesRef.current.filter((row) => !row.fromHistory || (row.entry_id !== undefined && retainedEntries.has(row.entry_id)))
@@ -270,7 +273,10 @@ export function AgentChatPage() {
       setSlow(false)
       return
     }
-    if (liveStore.latest().turnId === null && !next.some((row) => row.pending) && next.at(-1)?.role === 'assistant') {
+    const { turnId: liveTurn, gap } = liveStore.latest()
+    if (liveTurn === null && !next.some((row) => row.pending) && next.at(-1)?.role === 'assistant') {
+      // A turn paused before it showed anything has no quiet timer, so a reply saved since then is what retires it.
+      if (gap !== null && !firstLoad && historyTailEntryRef.current !== previousTailEntry) liveStore.clear(gap.turnId)
       setBusy(false)
       setInfo(null)
       setThinking('')
