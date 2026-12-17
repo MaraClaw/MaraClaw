@@ -25,7 +25,15 @@ from tests.llm_retry_fakes import (
     install_retry_policy,
     trip,
 )
+from tests.llm_stream_cutoff_fixtures import (
+    FINISHED_CUTS,
+    UNFINISHED_CUTS,
+    CallbackLog,
+    Turn,
+    stream_logged,
+)
 
+from app.services.llm import retry_policy
 from app.services.llm.base import LLMError
 from app.services.llm.failover import FailoverErrorType, classify_error
 from app.services.llm.provider_health import ProviderUnavailableError, guarded, is_unavailable
@@ -639,3 +647,50 @@ async def test_a_slow_stream_that_finishes_inside_the_deadline_is_not_cut(
     # Then it completes untouched.
     assert response.content == "".join(case.chunks)
     assert slow.keepalives == 0
+
+
+# A provider's connection can close cleanly anywhere. The recorded tool turns of tests/llm_stream_cutoff_fixtures.py are
+# cut at every event boundary: only a stream that reached its provider's own final event is a finished answer, and a
+# stream a callback already saw is never asked for again.
+
+
+@pytest.mark.parametrize(("turn", "count"), UNFINISHED_CUTS)
+async def test_a_stream_cut_before_its_final_event_is_an_error_and_what_was_delivered_is_never_replayed(
+    monkeypatch: pytest.MonkeyPatch, turn: Turn, count: int, sleeps: list[float]
+) -> None:
+    # Given a provider whose connection closes cleanly after `count` events, every time it is asked.
+    responses = [turn.cut(count) for _ in range(3)]
+    http = ScriptedHttpClient(*responses)
+    log = CallbackLog()
+    # When it is streamed with every callback supplied.
+    with pytest.raises(LLMError) as raised:
+        _ = await stream_logged(monkeypatch, turn.case, http, log)
+    # Then the cut is a retryable provider failure rather than an answer, and each callback fired once, in order.
+    assert isinstance(raised.value, retry_policy.StreamIncompleteError)
+    assert classify_error(raised.value) is FailoverErrorType.RETRYABLE
+    fired = turn.fired(count)
+    assert log.events == fired
+    # And only a stream no callback saw was asked for again, up to the usual three attempts, each one closed.
+    attempts = 1 if fired else 3
+    assert len(http.requests) == attempts
+    assert sleeps == [0.75, 1.5][: attempts - 1]
+    assert all(response.closed for response in responses[:attempts])
+
+
+@pytest.mark.parametrize(("turn", "count"), FINISHED_CUTS)
+async def test_a_stream_cut_at_or_after_its_final_event_is_a_finished_answer(
+    monkeypatch: pytest.MonkeyPatch, turn: Turn, count: int, sleeps: list[float]
+) -> None:
+    # Given a provider whose connection closes once its final event is in, with or without the events trailing it.
+    http = ScriptedHttpClient(turn.cut(count))
+    log = CallbackLog()
+    # When it is streamed with every callback supplied.
+    response = await stream_logged(monkeypatch, turn.case, http, log)
+    # Then the tool turn parses whole, usage is whatever had arrived, and nothing was asked for twice.
+    assert response.content == turn.content
+    assert response.tool_calls == turn.tool_calls
+    assert response.finish_reason == turn.finish_reason
+    assert response.usage == (turn.usage if count >= turn.usage_at else None)
+    assert log.events == turn.fired(count)
+    assert len(http.requests) == 1
+    assert sleeps == []

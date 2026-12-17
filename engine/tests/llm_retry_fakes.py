@@ -351,6 +351,17 @@ def capture_retry_logs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return logged
 
 
+def scripted_client(monkeypatch: pytest.MonkeyPatch, case: ProviderCase, http: ScriptedHttpClient) -> LLMClient:
+    """A fresh client for ``case`` whose pooled HTTP client is ``http``."""
+    client = case.make()
+
+    async def get_client() -> ScriptedHttpClient:
+        return http
+
+    monkeypatch.setattr(client, "_get_client", get_client)
+    return client
+
+
 async def call_provider(
     monkeypatch: pytest.MonkeyPatch,
     case: ProviderCase,
@@ -362,12 +373,7 @@ async def call_provider(
     on_thinking: ThinkingCallback | None = None,
 ) -> LLMResponse:
     """Call ``complete`` or ``stream`` on a fresh client whose pooled HTTP client is ``http``."""
-    client = case.make()
-
-    async def get_client() -> ScriptedHttpClient:
-        return http
-
-    monkeypatch.setattr(client, "_get_client", get_client)
+    client = scripted_client(monkeypatch, case, http)
     messages = [LLMMessage(role="user", content=PROMPT)]
     if mode == "complete":
         return await client.complete(messages=messages)
