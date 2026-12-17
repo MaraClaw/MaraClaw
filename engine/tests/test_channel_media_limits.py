@@ -795,3 +795,28 @@ async def test_spool_capped_accepts_responses_that_fill_the_spool_exactly():
             await spool_capped(response, spool, LIMIT)
         # Then
         assert spool.size == LIMIT
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"Content-Range": "bytes 0-9/10"}, {"Content-Range": "bytes 4-9/10"}, {"Content-Range": "not a range"}],
+    ids=["bare", "from the start", "from the middle", "malformed"],
+)
+async def test_a_partial_answer_is_refused_unread_unless_the_caller_asked_for_a_range(headers):
+    # Given: a 206 on a request that carried no Range
+    unasked = Chunked([b"0123456789"])
+    # When / Then: spool_capped refuses it before a byte is read, and so does the bytes adapter
+    with media_spool() as spool:
+        async with streamed(lambda _: httpx.Response(206, headers=headers, stream=unasked)) as response:
+            with pytest.raises(httpx.HTTPStatusError) as raised:
+                await spool_capped(response, spool, LIMIT)
+        assert (raised.value.response.status_code, spool.size, unasked.consumed) == (206, 0, 0)
+    with pytest.raises(httpx.HTTPStatusError):
+        _ = await read(lambda _: httpx.Response(206, headers=headers, stream=Chunked([b"0123456789"])))
+    # And: a caller that sent a Range opts in, and the answer is spooled as it came
+    with media_spool() as spool:
+        async with streamed(
+            lambda _: httpx.Response(206, headers=headers, stream=Chunked([b"0123456789"]))
+        ) as response:
+            await spool_capped(response, spool, LIMIT, allow_partial=True)
+        assert spool.size == len(b"0123456789")

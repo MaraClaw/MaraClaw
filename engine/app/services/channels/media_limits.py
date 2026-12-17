@@ -130,6 +130,8 @@ async def spool_capped(
     sink: ChunkSink,
     limit: int,
     budget: MediaBudget | None = None,
+    *,
+    allow_partial: bool = False,
 ) -> None:
     """Write an open streaming response into ``sink`` under the rules of ``read_capped``, which raises the same way.
 
@@ -139,9 +141,12 @@ async def spool_capped(
     response, and only then checks the budget and stores ``spool.source()``. ``read`` still counts the decoded bytes pulled
     before the abort, kept or not. A read that fails any other way leaves what it pulled in the sink, never trimmed: a
     caller that carries on charges ``sink.size``, one that gives up drops the spool unpublished.
+
+    A 206 answers a request for a range, so it is refused (``HTTPStatusError``, before a byte is read) unless the caller
+    sent one and says so with ``allow_partial``; it then checks the answer's Content-Range itself, as WeCom does.
     """
     try:
-        content = _admitted_content(response, limit - sink.size)
+        content = _admitted_content(response, limit - sink.size, partial=allow_partial)
     except MediaTooLargeError as error:
         raise MediaTooLargeError(limit, sink.size + error.read) from error
     if content is not None:
@@ -156,7 +161,7 @@ async def read_capped(response: httpx.Response, limit: int, budget: MediaBudget 
     With a ``budget`` the read is also abandoned with ``MediaDeadlineError`` once its deadline has passed, checked as each
     chunk arrives; a host that sends nothing is bounded by ``MediaBudget.window`` around the request instead.
 
-    HTTP errors (including 5xx) and timeouts propagate unchanged. An unbuffered disk spool (``media_spool``) holds the body
+    HTTP errors (including 5xx), a 206 that no range was asked for and timeouts propagate unchanged. An unbuffered disk spool (``media_spool``) holds the body
     until decoding finishes; all streaming generators are released before the single final allocation of at most ``limit``
     bytes. With C = min(64 KiB, (limit + 64 KiB) // 4), compressed transport yields must be at most C bytes.
     Identity yields may use min(64 KiB, 4C), since they have no decoder copies. Both bounds are checked before decoding.
@@ -177,9 +182,12 @@ async def read_capped(response: httpx.Response, limit: int, budget: MediaBudget 
         return spool.source().body().read()
 
 
-def _admitted_content(response: httpx.Response, limit: int) -> bytes | None:
-    """Refuse an error status or a declared oversize; the body HTTPX already decoded, or None for an unread stream."""
+def _admitted_content(response: httpx.Response, limit: int, *, partial: bool = False) -> bytes | None:
+    """Refuse an error status, an unrequested 206 or a declared oversize; the body HTTPX decoded, or None if unread."""
     _ = response.raise_for_status()
+    if response.status_code == 206 and not partial:
+        message = "Attachment host answered 206 Partial Content to a request for the whole file"
+        raise httpx.HTTPStatusError(message, request=response.request, response=response)
     declared = http_header(response.headers, "content-length")
     if declared.isdecimal() and int(declared) > limit:
         raise MediaTooLargeError(limit)
