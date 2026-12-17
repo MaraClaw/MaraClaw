@@ -16,7 +16,9 @@ from app.api.tool_probes import (
     check_mcp_connection,
     router as connection_probe_router,
 )
+from app.core.domain.agents import PermissionAccessLevel
 from app.core.domain.channels import ChannelType
+from app.core.domain.users import UserRole
 from app.core.json_types import (
     JsonObject,
     datetime_from_row,
@@ -126,7 +128,7 @@ def _resolve_target_tenant_id(current_user: UserRecord, tenant_id: str | None = 
 
 
 def _require_catalog_manager(current_user: UserRecord) -> None:
-    if not current_user.is_platform_admin and current_user.role != "org_admin":
+    if not current_user.is_platform_admin and current_user.role != UserRole.ORG_ADMIN:
         raise HTTPException(status_code=403, detail="Admin access required")
 
 
@@ -496,7 +498,7 @@ async def update_agent_tools(
 ) -> ToolAcknowledgement:
     """Update tool assignments for an agent."""
     _agent, access_level = await check_agent_access(current_user, agent_id)
-    if access_level != "manage":
+    if access_level != PermissionAccessLevel.MANAGE:
         raise HTTPException(status_code=403, detail="Manage access required")
     agent_obj = await _load_agent_for_tool_scope(agent_id)
     assignments = await _load_agent_tool_assignments(agent_id)
@@ -628,11 +630,14 @@ async def update_agent_tool_config(
 ) -> ToolAcknowledgement:
     """Save per-agent config override for a tool."""
     _agent, access_level = await check_agent_access(current_user, agent_id)
-    if access_level != "manage" and current_user.role not in {"platform_admin", "org_admin"}:
+    if access_level != PermissionAccessLevel.MANAGE and current_user.role not in {
+        UserRole.PLATFORM_ADMIN,
+        UserRole.ORG_ADMIN,
+    }:
         raise HTTPException(status_code=403, detail="Manage access required")
     # Network / proxy settings affect untrusted code egress; admin-only.
     _network_proxy_keys = ("allow_network", "http_proxy", "https_proxy", "no_proxy")
-    is_admin = current_user.is_platform_admin or current_user.role == "org_admin"
+    is_admin = current_user.is_platform_admin or current_user.role == UserRole.ORG_ADMIN
     if any(key in data.config for key in _network_proxy_keys) and not is_admin:
         raise HTTPException(
             status_code=403,
