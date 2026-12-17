@@ -8,6 +8,8 @@ from fastapi import HTTPException
 from pydantic import BaseModel
 
 from app.core.acl_locks import lock_agent, lock_tenants, lock_user
+from app.core.domain.agents import PermissionAccessLevel
+from app.core.domain.users import UserRole
 from app.core.permissions import check_agent_access, compute_agent_access_level
 from app.core.security import raise_if_password_change_required
 from app.dao import org_member_dao, user_dao
@@ -35,7 +37,7 @@ async def human_relationship_mutation(agent_id: UUID, actor: UserRecord) -> Asyn
             raise HTTPException(403, "User is not available")
         raise_if_password_change_required(fresh)
         agent, access = await check_agent_access(fresh, agent_id, fresh=True)
-        if access != "manage" and fresh.role not in ("org_admin", "platform_admin"):
+        if access != PermissionAccessLevel.MANAGE and fresh.role not in (UserRole.ORG_ADMIN, UserRole.PLATFORM_ADMIN):
             raise HTTPException(403, "Only org admins or managers can modify relationships")
         yield agent
 
