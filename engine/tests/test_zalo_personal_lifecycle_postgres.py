@@ -25,29 +25,34 @@ from tests.personal_tick_fixtures import (
     record_statements,
     touching,
 )
+from tests.test_personal_bridge_candidates_postgres import BRIDGES, Bridge, seed
 from tests.test_whatsapp_personal_surfaces import use_pool
 from tests.zalo_personal_fixtures import bind, channel_db, claimed, connected, message_for, receipt_db, route_for
-from tests.zalo_personal_lifecycle_fixtures import BRIDGE
+from tests.zalo_personal_lifecycle_fixtures import BRIDGE, ROTATING_BRIDGE, frames_written, pooled, results_seen
 
+from app.config import get_settings
 from app.core.domain.gateway import GatewayMessageStatus
 from app.dao.agent_dao import agent_dao
 from app.dao.gateway_report_delivery_dao import gateway_report_delivery_dao
+from app.dao.personal_bridge_fleet import FleetFullError
 from app.dao.zalo_personal_auth_dao import read_auth
-from app.dao.zalo_personal_dao import claim, get_personal, reaped
+from app.dao.zalo_personal_dao import candidates, claim, get_personal, reaped
+from app.dao.zalo_personal_runtime_dao import runtime_for
 from app.db.pool import close_pool, init_pool
 from app.db.session import transaction
 from app.records.outbound_plan import OutboundChunk
 from app.records.zalo_personal import ZaloConnection
 from app.services import gateway_report_relay, gateway_report_wake, openclaw_routing, quota_guard
 from app.services.agent_manager import agent_manager
-from app.services.channels import zalo_personal_child as child_module
-from app.services.channels.whatsapp_personal_journal import PersonalSendTerminalError
+from app.services.channels import zalo_personal_child as child_module, zalo_personal_retirement as retirement_module
+from app.services.channels.whatsapp_personal_journal import PersonalSendPendingError, PersonalSendTerminalError
 from app.services.channels.zalo_personal_access import zalo_owner
 from app.services.channels.zalo_personal_child import ZaloChild
 from app.services.channels.zalo_personal_control import disconnect, start, status
 from app.services.channels.zalo_personal_events import handle_frame
-from app.services.channels.zalo_personal_journal import enqueue
-from app.services.channels.zalo_personal_protocol import ChildFrame, CredsSet
+from app.services.channels.zalo_personal_journal import authorize_dispatch, enqueue
+from app.services.channels.zalo_personal_protocol import ChildFrame, Closed, CredsSet
+from app.services.channels.zalo_personal_retirement import verify_handoff
 from app.services.openclaw_gateway_delivery import settle_native_report
 from app.services.organization_plans import tier_for_tenant
 
@@ -728,3 +733,280 @@ async def test_idle_tick_runs_one_owner_check_one_renewal_and_lock_free_probes(
     ):
         assert index in await planned_with_index(f.db.first, probe)
     assert [(frame["type"], frame["lease_ms"]) for frame in frames] == [("lease", 30000)]
+
+
+async def queue_replies(owned: ZaloConnection, *texts: str) -> None:
+    for text in texts:
+        with pytest.raises(PersonalSendPendingError):
+            await enqueue(route_for(owned).external_id(), OutboundChunk(text=text, key=uuid4()))
+
+
+async def journal(f: ChannelDatabase) -> dict[str, tuple[str, object]]:
+    async with transaction(f.db.second):
+        rows = await f.db.second.fetchall("SELECT text,state,claim_token FROM zalo_personal_sends")
+    return {str(row["text"]): (str(row["state"]), row["claim_token"]) for row in rows}
+
+
+async def charged(owned: ZaloConnection) -> tuple[int, bool]:
+    runtime = await runtime_for(owned.config_id)
+    return runtime.reconnect_attempts, runtime.retry_at is not None
+
+
+async def test_clean_rotation_at_fleet_capacity_hands_the_slot_on_without_a_charge_or_a_resend(
+    channel_db: ChannelDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a full fleet whose only slot a connected account holds, another connection waiting and two replies.
+    f = channel_db
+    monkeypatch.setattr(get_settings(), "ZALO_PERSONAL_MAX_RUNNING_CHILDREN", 1)
+    first_result, second_result = results_seen(monkeypatch, 1), results_seen(monkeypatch, 2)
+    frames = frames_written(monkeypatch)
+    zalo = next(entry.values[0] for entry in BRIDGES if entry.id == "zalo_personal")
+    assert isinstance(zalo, Bridge)
+    async with transaction(f.db.first):
+        owned = await connected(f)
+        await bind(f, owned)
+        waiting = await seed(f, zalo, runtime={})
+    async with pooled(f):
+        retiring = ZaloChild(owned)
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tasks:
+                # When its bridge announces a drain with one reply in flight and the other still queued, then
+                # refreshes its login.
+                tasks.start_soon(retiring.run, (sys.executable, "-u", "-c", ROTATING_BRIDGE, "rotate"))
+                await queue_replies(owned, "first", "second")
+                await first_result.wait()
+                # Then the retiring bridge keeps both the slot and the connection until it has exited.
+                assert await claim(owned.config_id) is None
+                with pytest.raises(FleetFullError):
+                    await claim(waiting)
+        # And it ends orderly: asked to close once and exited cleanly, no charge, no retry gate, the login and the
+        # intent kept, the queued reply untouched.
+        assert retiring.process is not None
+        assert retiring.process.returncode == 0
+        assert [frame["type"] for frame in frames].count("shutdown") == 1
+        current = await get_personal(owned.agent_id)
+        assert current is not None
+        assert (current.state, current.desired, current.claim_token, current.account_id) == (
+            "reconnecting",
+            True,
+            None,
+            owned.account_id,
+        )
+        assert await charged(owned) == (0, False)
+        assert await f.db.first.fetchval("SELECT count(*) FROM zalo_personal_auth") == 1
+        assert await journal(f) == {"first": ("accepted", owned.claim_token), "second": ("pending", None)}
+        # And the successor waits its turn under the normal fleet check, behind the longer-waiting connection.
+        assert [entry.config_id for entry in await candidates()] == [waiting, owned.config_id]
+        assert await claim(waiting) is not None
+        with pytest.raises(FleetFullError):
+            await claim(owned.config_id)
+        async with transaction(f.db.first):
+            await f.db.first.execute(
+                "UPDATE zalo_personal_connections SET lease_until=now()-interval '1 second' WHERE config_id=%(id)s",
+                {"id": waiting},
+            )
+        successor = await claim(owned.config_id)
+        assert successor is not None
+        assert successor.claim_token not in (None, owned.claim_token)
+        # Then the successor starts with the login refreshed while draining and sends only the reply the retiring
+        # bridge never saw.
+        async with transaction(f.db.second):
+            assert await read_auth(successor) == "refreshed-session"
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(
+                    ZaloChild(successor).run,
+                    (sys.executable, "-u", "-c", ROTATING_BRIDGE, "successor", "second", "refreshed-session"),
+                )
+                await second_result.wait()
+                tasks.cancel_scope.cancel()
+        assert await journal(f) == {
+            "first": ("accepted", owned.claim_token),
+            "second": ("accepted", successor.claim_token),
+        }
+
+
+async def test_a_crash_after_dispatch_follows_the_retry_policy_and_never_resends_the_uncertain_reply(
+    channel_db: ChannelDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a connected account with two replies queued, whose bridge dies right after the first dispatch.
+    f = channel_db
+    result = results_seen(monkeypatch, 1)
+    async with transaction(f.db.first):
+        owned = await connected(f)
+        await bind(f, owned)
+        sealed = await f.db.first.fetchval("SELECT ciphertext FROM zalo_personal_auth")
+    async with pooled(f):
+        crashed = ZaloChild(owned)
+        # When the child runs to its end.
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(crashed.run, (sys.executable, "-u", "-c", ROTATING_BRIDGE, "crash"))
+                await queue_replies(owned, "first", "second")
+        # Then the death is charged once, the dispatched reply is uncertain and the other one is still queued.
+        assert crashed.process is not None
+        assert crashed.process.returncode == 1
+        current = await get_personal(owned.agent_id)
+        assert current is not None
+        assert (current.state, current.desired, current.claim_token) == ("reconnecting", True, None)
+        assert await charged(owned) == (1, True)
+        assert await f.db.first.fetchval("SELECT ciphertext FROM zalo_personal_auth") == sealed
+        assert await journal(f) == {"first": ("uncertain", owned.claim_token), "second": ("pending", None)}
+        assert await claim(owned.config_id) is None
+        # When the retry gate opens and a successor runs.
+        async with transaction(f.db.first):
+            await f.db.first.execute(
+                "UPDATE channel_configs SET extra_config=jsonb_set(extra_config::jsonb,"
+                "'{zalo_runtime,retry_at}',to_jsonb(now()-interval '1 second'))::json"
+            )
+        successor = await claim(owned.config_id)
+        assert successor is not None
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(
+                    ZaloChild(successor).run,
+                    (sys.executable, "-u", "-c", ROTATING_BRIDGE, "successor", "second", "opaque-session"),
+                )
+                await result.wait()
+                tasks.cancel_scope.cancel()
+        # Then only the queued reply was sent, and the uncertain one stays uncertain under its old claim.
+        assert await journal(f) == {
+            "first": ("uncertain", owned.claim_token),
+            "second": ("accepted", successor.claim_token),
+        }
+
+
+@pytest.mark.parametrize(
+    ("mode", "first"),
+    [
+        ("killed", "accepted"),
+        ("refuses", "accepted"),
+        ("unasked", "accepted"),
+        ("silent", "uncertain"),
+        ("nonzero", "accepted"),
+        ("hangs", "accepted"),
+    ],
+)
+async def test_a_failed_drain_is_charged_like_a_crash_and_repeats_nothing(channel_db, monkeypatch, mode, first):
+    # Given a bridge that drains badly: killed when asked to close, answering with a plain shutdown, claiming to be
+    # drained unasked, never answering its dispatched reply before the drain deadline, exiting with an error status
+    # after closing drained, or never exiting after it.
+    f = channel_db
+    if mode == "silent":
+        monkeypatch.setattr(retirement_module, "DRAIN_SECONDS", 1.0)
+    async with transaction(f.db.first):
+        owned = await connected(f)
+        await bind(f, owned)
+    async with pooled(f):
+        child = ZaloChild(owned)
+        # When the child runs to its end.
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(child.run, (sys.executable, "-u", "-c", ROTATING_BRIDGE, mode))
+                await queue_replies(owned, "first", "second")
+        # Then the handoff is not trusted: charged once with a retry gate, nothing re-sent, the other reply queued.
+        current = await get_personal(owned.agent_id)
+        assert current is not None
+        assert (current.state, current.desired, current.claim_token) == ("reconnecting", True, None)
+        assert await charged(owned) == (1, True)
+        assert await journal(f) == {"first": (first, owned.claim_token), "second": ("pending", None)}
+
+
+@pytest.mark.parametrize("intent", ["disconnect", "relink"])
+async def test_a_disconnect_or_relink_during_a_drain_wins_over_the_handoff(channel_db, monkeypatch, intent):
+    # Given a draining bridge with one reply answered and one still queued.
+    f = channel_db
+    result = results_seen(monkeypatch, 1)
+    async with transaction(f.db.first):
+        owned = await connected(f)
+        await bind(f, owned)
+    async with pooled(f):
+        child = ZaloChild(owned)
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(child.run, (sys.executable, "-u", "-c", ROTATING_BRIDGE, "rotate"))
+                await queue_replies(owned, "first", "second")
+                await result.wait()
+                # When the owner disconnects or relinks before the handoff completes.
+                if intent == "disconnect":
+                    await disconnect(owned.agent_id, f.db.user.id, owned.generation)
+                else:
+                    await start(owned.agent_id, f.db.user.id, owned.generation, relink=True)
+        # Then the connection follows the owner, not the rotation: nothing is kept, charged or sent.
+        assert child.process is not None
+        assert child.process.returncode == 0
+        final = await get_personal(owned.agent_id)
+        assert final is not None
+        assert (final.desired, final.claim_token, final.account_id) == (intent == "relink", None, None)
+        assert final.state == ("pending" if intent == "relink" else "disconnected")
+        assert await charged(owned) == (0, False)
+        assert await f.db.first.fetchval("SELECT count(*) FROM zalo_personal_auth") == 0
+        assert await journal(f) == {"first": ("accepted", owned.claim_token), "second": ("cancelled", None)}
+
+
+@pytest.mark.parametrize(
+    ("reason", "asked", "unsettled", "exits", "charge"),
+    [
+        ("drained", True, False, True, False),
+        ("drained", True, True, True, True),
+        ("drained", True, False, False, True),
+        ("drained", False, False, True, True),
+        ("shutdown", True, False, True, True),
+        ("shutdown", False, False, True, False),
+    ],
+)
+async def test_a_close_keeps_the_retry_budget_only_when_it_completes_a_verified_handoff(
+    channel_db, monkeypatch, reason, asked, unsettled, exits, charge
+):
+    # Given a connected account, with a dispatched reply that nobody answered when the case says so.
+    f = channel_db
+    use_pool(f, monkeypatch)
+    async with transaction(f.db.first):
+        owned = await connected(f)
+        await bind(f, owned)
+        if unsettled:
+            await queue_replies(owned, "reply")
+            assert await authorize_dispatch(owned) is not None
+    child = ZaloChild(owned)
+    if asked:
+        child.retirement.begin()
+        child.retirement.request()
+    # When its bridge closes with the reason, after the engine asked it to drain or not, and its process then exits
+    # cleanly or not.
+    closed = Closed(type="closed", id="closed", token="test", reason=child.retirement.close(reason))
+    await handle_frame(owned, closed)
+    await verify_handoff(child, exited_cleanly=exits)
+    # Then only a drained close that was asked for, left no unanswered dispatch and ended in a clean exit is free.
+    assert await charged(owned) == ((1, True) if charge else (0, False))
+
+
+async def test_a_disconnect_landing_with_a_drained_close_wins_over_the_charge_for_its_bad_exit(channel_db, monkeypatch):
+    # Given a connected account whose bridge closes drained and then exits with an error status.
+    f = channel_db
+    async with transaction(f.db.first):
+        owned = await connected(f)
+        await bind(f, owned)
+    handled = child_module.handle_frame
+
+    async def disconnecting(connection: ZaloConnection, frame: ChildFrame) -> None:
+        await handled(connection, frame)
+        if isinstance(frame, Closed):
+            await disconnect(owned.agent_id, f.db.user.id, owned.generation)
+
+    monkeypatch.setattr(child_module, "handle_frame", disconnecting)
+    async with pooled(f):
+        child = ZaloChild(owned)
+        # When the owner disconnects just as the close is read.
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(child.run, (sys.executable, "-u", "-c", ROTATING_BRIDGE, "nonzero"))
+                await queue_replies(owned, "first", "second")
+        # Then the disconnect stands: nothing is charged, kept or sent, whatever the exit status was.
+        assert child.process is not None
+        assert child.process.returncode == 2
+        final = await get_personal(owned.agent_id)
+        assert final is not None
+        assert (final.desired, final.claim_token, final.account_id, final.state) == (False, None, None, "disconnected")
+        assert await charged(owned) == (0, False)
+        assert await f.db.first.fetchval("SELECT count(*) FROM zalo_personal_auth") == 0
+        assert await journal(f) == {"first": ("accepted", owned.claim_token), "second": ("cancelled", None)}
