@@ -908,6 +908,7 @@ export const workspace = {
   "Enable": "Kích hoạt",
   "Period": "Thời kỳ",
   "Loading OKR settings…": "Đang tải cài đặt OKR…",
+  "Loading members without OKRs…": "Đang tải danh sách thành viên chưa có OKR…",
   "Unable to load OKR settings.": "Không thể tải cài đặt OKR.",
   "Retry OKR settings": "Thử lại cài đặt OKR",
   "Unable to load periods.": "Không thể tải các thời kỳ.",
