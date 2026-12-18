@@ -13,6 +13,7 @@ from botocore.exceptions import ClientError
 from app.core.json_types import json_as_int
 from app.services.storage_runtime.base import (
     BATCH_KEY_LIMIT,
+    AtomicCreateUnsupportedError,
     ConditionalWriteResult,
     DownloadedObject,
     MaterializedFile,
@@ -315,8 +316,12 @@ class S3StorageBackend(S3CopyBackend):
 
         The provider compares that ETag as it deletes, so a key that changed since the listing comes back refused and
         stays. A version whose ETag no object here can have (none, or another store's) matches no object and is left
-        alone without a request; keys the provider does not answer for raise.
+        alone without a request; keys the provider does not answer for raise. A provider that compares no ETag
+        (``supports_delete_etags`` false) cannot hold a delete to its version, so a call with any version raises
+        ``AtomicCreateUnsupportedError`` before the first request.
         """
+        if versions and not self.supports_delete_etags:
+            raise AtomicCreateUnsupportedError("an endpoint whose DeleteObjects ignores ETags", versions[0].key)
         client = self._client_or_raise()
         results: dict[str, ConditionalWriteResult] = {}
         unconfirmed: list[str] = []
