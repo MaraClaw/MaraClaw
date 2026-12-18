@@ -97,7 +97,7 @@ def _get_docker() -> DockerClientFactory:
 _DOCKER_IMAGES = {
     "python": "python:3.15.3-slim-trixie",
     "bash": "bash:5.3",
-    "node": "node:26.15.0-trixie-slim",
+    "node": "node:26.15.1-trixie-slim",
 }
 
 # Docker run command mapping
