@@ -147,12 +147,12 @@ def wechat_poll(
     )
 
 
-def wechat_text(message_id: str, sender: str) -> JsonObject:
+def wechat_text(message_id: str, sender: str, *, reply_context: str = "context-token") -> JsonObject:
     return {
         "message_id": message_id,
         "from_user_id": sender,
         "session_id": f"chat-{sender}",
-        "context_token": "context-token",
+        "context_token": reply_context,
         "item_list": [{"type": 1, "text_item": {"text": "Please check."}}],
     }
 
@@ -164,6 +164,25 @@ def wechat_image(message_id: str, sender: str) -> JsonObject:
         "item_list": [
             {"type": 1, "text_item": {"text": "Please check."}},
             {"type": 2, "image_item": {"media": {"encrypt_query_param": "signed"}}},
+        ],
+    }
+
+
+CORRUPT_IMAGE_KEY = "not-a-key-SECRET"
+CORRUPT_IMAGE_QUERY = "signed+query/secret"
+CORRUPT_IMAGE_CAPTION = "Private caption."
+
+
+def wechat_corrupt_image(message_id: str, sender: str, *, reply_context: str = "context-token") -> JsonObject:
+    """A caption with one image whose key can never decrypt anything: a permanently malformed message."""
+    return {
+        **wechat_text(message_id, sender, reply_context=reply_context),
+        "item_list": [
+            {"type": 1, "text_item": {"text": CORRUPT_IMAGE_CAPTION}},
+            {
+                "type": 2,
+                "image_item": {"aeskey": CORRUPT_IMAGE_KEY, "media": {"encrypt_query_param": CORRUPT_IMAGE_QUERY}},
+            },
         ],
     }
 
