@@ -1685,6 +1685,8 @@ CREATE TABLE IF NOT EXISTS agent_schedules (
 	lease_token UUID,
 	lease_expires_at TIMESTAMP WITH TIME ZONE,
 	pending_started_at TIMESTAMP WITH TIME ZONE,
+	pending_start_count INTEGER,
+	pending_start_lease UUID,
 	run_count INTEGER NOT NULL, 
 	created_by UUID NOT NULL, 
 	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
@@ -1697,8 +1699,35 @@ CREATE TABLE IF NOT EXISTS agent_schedules (
 		OR (pending_due_at IS NOT NULL AND pending_instruction IS NOT NULL
 		 AND lease_token IS NOT NULL AND lease_expires_at IS NOT NULL AND is_enabled IS TRUE
 		 AND pending_notify_on_failure IS NOT NULL)
+	),
+	CONSTRAINT ck_agent_schedules_start_budget CHECK (
+		(pending_due_at IS NULL AND pending_start_count IS NULL AND pending_start_lease IS NULL)
+		OR (pending_due_at IS NOT NULL AND pending_start_count IS NOT NULL AND pending_start_count >= 0
+		 AND (pending_start_lease IS NULL OR pending_start_count > 0)
+		 AND (pending_started_at IS NULL) = (pending_start_count = 0))
 	)
 );
+
+-- Explicit legacy upgrade: an occurrence claimed before starts were counted keeps its place. One already started counts
+-- that start, because it may have had effects, and one never started has used none. The lease that was charged is not
+-- known, so the next owner is charged. A rerun finds the columns and skips.
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'agent_schedules' AND column_name = 'pending_start_count'
+    ) THEN
+        ALTER TABLE agent_schedules ADD COLUMN pending_start_count INTEGER, ADD COLUMN pending_start_lease UUID;
+        UPDATE agent_schedules
+        SET pending_start_count = CASE WHEN pending_started_at IS NULL THEN 0 ELSE 1 END
+        WHERE pending_due_at IS NOT NULL;
+        ALTER TABLE agent_schedules ADD CONSTRAINT ck_agent_schedules_start_budget CHECK (
+            (pending_due_at IS NULL AND pending_start_count IS NULL AND pending_start_lease IS NULL)
+            OR (pending_due_at IS NOT NULL AND pending_start_count IS NOT NULL AND pending_start_count >= 0
+             AND (pending_start_lease IS NULL OR pending_start_count > 0)
+             AND (pending_started_at IS NULL) = (pending_start_count = 0))
+        );
+    END IF;
+END $$;
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_schedules_agent_id ON agent_schedules (agent_id)$ddl$);
 

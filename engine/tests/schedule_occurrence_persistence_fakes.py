@@ -20,8 +20,20 @@ SLOT_COLUMNS = (
     "lease_token",
     "lease_expires_at",
     "pending_started_at",
+    "pending_start_count",
+    "pending_start_lease",
     "pending_notify_on_failure",
 )
+
+
+def _owns(row: AgentScheduleRecord, token: object, now: datetime) -> bool:
+    return (
+        row.is_enabled
+        and row.pending_due_at is not None
+        and row.lease_token == token
+        and row.lease_expires_at is not None
+        and row.lease_expires_at > now
+    )
 
 
 @final
@@ -82,6 +94,15 @@ class _Cursor:
                 schedule_id = params["id"]
                 assert isinstance(schedule_id, UUID)
                 row = pool.rows.get(schedule_id)
+                if row is not None and "lease_token = %(token)s AND lease_expires_at > %(now)s" in sql:
+                    now, limit = params["now"], params["limit"]
+                    assert isinstance(now, datetime)
+                    assert isinstance(limit, int)
+                    assert (
+                        "AND pending_start_lease IS DISTINCT FROM %(token)s AND pending_start_count >= %(limit)s" in sql
+                    )
+                    spent = row.pending_start_lease != params["token"] and (row.pending_start_count or 0) >= limit
+                    row = row if _owns(row, params["token"], now) and spent else None
                 self.rows = [asdict(row)] if row is not None else []
             return
         if "agent_id IN (" in sql:
@@ -102,9 +123,10 @@ class _Cursor:
         if row is None:
             return
         changes: dict[str, object]
-        if "AND pending_started_at IS NULL RETURNING id" in sql:
+        if "AND pending_start_lease IS DISTINCT FROM %(token)s RETURNING id" in sql:
             assert sql.startswith("UPDATE agent_schedules SET lease_expires_at = %(now)s WHERE id = %(id)s")
-            if row.pending_due_at is None or row.lease_token != params["token"] or row.pending_started_at is not None:
+            charged = row.pending_start_lease == params["token"]
+            if row.pending_due_at is None or row.lease_token != params["token"] or charged:
                 return
             changes = {"lease_expires_at": params["now"]}
         elif "token" in params:
@@ -112,23 +134,23 @@ class _Cursor:
             assert "lease_token = %(token)s AND lease_expires_at > %(now)s" in sql
             now = params["now"]
             assert isinstance(now, datetime)
-            if not (
-                row.is_enabled
-                and row.pending_due_at is not None
-                and row.lease_token == params["token"]
-                and row.lease_expires_at is not None
-                and row.lease_expires_at > now
-            ):
+            if not _owns(row, params["token"], now):
                 return
             if "CASE WHEN pending_started_at IS NULL" in sql:
                 assert "pending_started_at = COALESCE(pending_started_at, %(now)s)" in sql
                 assert "ELSE run_count END" in sql
                 assert "ELSE last_run_at END" in sql
-                changes = (
-                    {"pending_started_at": now, "last_run_at": now, "run_count": row.run_count + 1}
-                    if row.pending_started_at is None
-                    else {}
-                )
+                assert "pending_start_count = CASE WHEN pending_start_lease = %(token)s" in sql
+                assert "AND (pending_start_lease = %(token)s OR pending_start_count < %(limit)s) RETURNING id" in sql
+                started, limit = row.pending_start_count, params["limit"]
+                assert started is not None
+                assert isinstance(limit, int)
+                charged = row.pending_start_lease == params["token"]
+                if not charged and started >= limit:
+                    return
+                changes = {"pending_start_lease": params["token"], "pending_start_count": started + int(not charged)}
+                if row.pending_started_at is None:
+                    changes |= {"pending_started_at": now, "last_run_at": now, "run_count": row.run_count + 1}
             elif "lease_expires_at = %(lease_expires_at)s" in sql:
                 changes = {"lease_expires_at": params["lease_expires_at"]}
             else:
@@ -150,12 +172,14 @@ class _Cursor:
             if "pending_due_at = next_run_at" in sql:
                 assert "pending_instruction = instruction" in sql
                 assert "pending_notify_on_failure = notify_on_failure" in sql
-                assert "pending_started_at = NULL" in sql
+                assert "pending_started_at = NULL, pending_start_count = 0, pending_start_lease = NULL" in sql
                 changes.update(
                     pending_due_at=row.next_run_at,
                     pending_instruction=row.instruction,
                     pending_notify_on_failure=row.notify_on_failure,
                     pending_started_at=None,
+                    pending_start_count=0,
+                    pending_start_lease=None,
                 )
             else:
                 assert "next_run_at" not in params

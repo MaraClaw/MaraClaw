@@ -5,6 +5,7 @@ from uuid import uuid4
 import pytest
 
 from app.dao.schedule_dao import agent_schedule_dao
+from app.records.schedule_start import StartVerdict
 from schedule_occurrence_persistence_fakes import SLOT_COLUMNS
 from test_schedule_dao import NEXT, NOW, _next_run, _Pool, _schedule, pool
 
@@ -16,7 +17,7 @@ async def test_edit_uses_current_pending_snapshot_even_with_stale_record(pool: _
     pool.rows[row.id] = row
     (claim,) = await agent_schedule_dao.claim_due(NOW, _next_run)
     assert claim.lease_token is not None
-    assert await agent_schedule_dao.start_occurrence(row.id, claim.lease_token, NOW)
+    assert await agent_schedule_dao.start_occurrence(row.id, claim.lease_token, NOW) is StartVerdict.STARTED
     patch = {
         "name": "Changed",
         "instruction": "Future instruction",
@@ -33,6 +34,8 @@ async def test_edit_uses_current_pending_snapshot_even_with_stale_record(pool: _
         timezone="Asia/Ho_Chi_Minh",
         next_run_at=NEXT + timedelta(hours=1),
         pending_started_at=NOW,
+        pending_start_count=1,
+        pending_start_lease=claim.lease_token,
         last_run_at=NOW,
         run_count=row.run_count + 1,
     )
@@ -44,7 +47,7 @@ async def test_explicit_disable_discards_pending_slot_and_revokes_owner(pool: _P
     pool.rows[row.id] = row
     (claim,) = await agent_schedule_dao.claim_due(NOW, _next_run)
     assert claim.lease_token is not None
-    assert await agent_schedule_dao.start_occurrence(row.id, claim.lease_token, NOW)
+    assert await agent_schedule_dao.start_occurrence(row.id, claim.lease_token, NOW) is StartVerdict.STARTED
     patch = {"is_enabled": False, "next_run_at": NEXT}
     updated = await agent_schedule_dao.update(db_obj=row, obj_in=patch)
     assert updated == replace(row, is_enabled=False, next_run_at=None, last_run_at=NOW, run_count=row.run_count + 1)
@@ -52,7 +55,7 @@ async def test_explicit_disable_discards_pending_slot_and_revokes_owner(pool: _P
     assert not await agent_schedule_dao.renew_occurrence(row.id, claim.lease_token, NOW)
     enabled = await agent_schedule_dao.update(db_obj=updated, obj_in={"is_enabled": True, "next_run_at": NEXT})
     assert enabled == replace(updated, is_enabled=True, next_run_at=NEXT)
-    assert not await agent_schedule_dao.start_occurrence(row.id, claim.lease_token, NOW)
+    assert await agent_schedule_dao.start_occurrence(row.id, claim.lease_token, NOW) is StartVerdict.LOST
 
 
 @pytest.mark.parametrize("scope", ["tenant", "creator", "creator_tenant"])

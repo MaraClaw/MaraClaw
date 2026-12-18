@@ -9,6 +9,7 @@ import pytest
 from app.dao.schedule_dao import agent_schedule_dao
 from app.db.session import connection_ctx
 from app.records.schedule import AgentScheduleRecord
+from app.records.schedule_start import StartVerdict
 from schedule_occurrence_persistence_fakes import SLOT_COLUMNS
 from test_schedule_dao import NEXT, NOW, _next_run, _Pool, _Raw, _schedule, pool
 
@@ -56,7 +57,7 @@ async def test_recovered_start_counts_once_even_when_repeated(pool: _Pool) -> No
     (first,) = await agent_schedule_dao.claim_due(NOW, _next_run)
     assert first.lease_token is not None
     started_at = NOW + timedelta(seconds=1)
-    assert await agent_schedule_dao.start_occurrence(row.id, first.lease_token, started_at)
+    assert await agent_schedule_dao.start_occurrence(row.id, first.lease_token, started_at) is StartVerdict.STARTED
     (recovered,) = await agent_schedule_dao.claim_due(NOW + timedelta(minutes=5), _next_run)
     assert recovered.lease_token is not None
     outcomes = await asyncio.gather(
@@ -65,10 +66,12 @@ async def test_recovered_start_counts_once_even_when_repeated(pool: _Pool) -> No
             for _ in range(2)
         )
     )
-    assert outcomes == [True, True]
+    assert outcomes == [StartVerdict.STARTED, StartVerdict.STARTED]
     assert pool.rows[row.id].run_count == row.run_count + 1
     assert pool.rows[row.id].last_run_at == started_at
     assert pool.rows[row.id].pending_started_at == started_at
+    assert pool.rows[row.id].pending_start_count == 2
+    assert pool.rows[row.id].pending_start_lease == recovered.lease_token
 
 
 @pytest.mark.parametrize("operation", ["renew_occurrence", "start_occurrence", "finish_occurrence"])
@@ -98,7 +101,7 @@ async def test_owner_writes_are_fenced(pool: _Pool, operation: str, state: str) 
         "finish_occurrence": agent_schedule_dao.finish_occurrence,
     }[operation]
     outcome = await write(row.id, token, now)
-    assert outcome is False
+    assert outcome is (StartVerdict.LOST if operation == "start_occurrence" else False)
     assert pool.rows == before
 
 
@@ -119,7 +122,7 @@ async def test_finish_clears_only_occurrence_and_allows_next_slot(pool: _Pool, s
     (claim,) = await agent_schedule_dao.claim_due(NOW, _next_run)
     assert claim.lease_token is not None
     if started:
-        assert await agent_schedule_dao.start_occurrence(row.id, claim.lease_token, NOW)
+        assert await agent_schedule_dao.start_occurrence(row.id, claim.lease_token, NOW) is StartVerdict.STARTED
     assert await agent_schedule_dao.finish_occurrence(row.id, claim.lease_token, NOW)
     assert pool.rows[row.id] == replace(
         row, next_run_at=NEXT, run_count=row.run_count + int(started), last_run_at=NOW if started else None
@@ -129,6 +132,7 @@ async def test_finish_clears_only_occurrence_and_allows_next_slot(pool: _Pool, s
     assert next_claim.pending_due_at == NEXT
     assert next_claim.lease_token != claim.lease_token
     assert next_claim.pending_started_at is None
+    assert (next_claim.pending_start_count, next_claim.pending_start_lease) == (0, None)
 
 
 async def test_claim_rolls_back_preceding_row_when_later_cron_raises(pool: _Pool) -> None:
@@ -166,13 +170,63 @@ async def test_start_and_finish_rollback_with_outer_transaction(pool: _Pool) -> 
     async def fail_transaction() -> None:
         assert claim.lease_token is not None
         async with connection_ctx():
-            assert await agent_schedule_dao.start_occurrence(row.id, claim.lease_token, NOW)
+            assert await agent_schedule_dao.start_occurrence(row.id, claim.lease_token, NOW) is StartVerdict.STARTED
             assert await agent_schedule_dao.finish_occurrence(row.id, claim.lease_token, NOW)
             raise RuntimeError("activity failed")
 
     with pytest.raises(RuntimeError, match="activity failed"):
         await fail_transaction()
     assert pool.rows[row.id] == claim
+
+
+async def test_start_budget_gives_the_original_and_one_recovery_then_refuses_a_third_owner(pool: _Pool) -> None:
+    row = _schedule()
+    pool.rows[row.id] = row
+    (first,) = await agent_schedule_dao.claim_due(NOW, _next_run)
+    assert (first.pending_start_count, first.pending_start_lease) == (0, None)
+    assert first.lease_token is not None
+    assert await agent_schedule_dao.start_occurrence(row.id, first.lease_token, NOW) is StartVerdict.STARTED
+    # When each owner is lost and its lease expires before the next claim.
+    recovery_at, third_at = NOW + timedelta(minutes=5), NOW + timedelta(minutes=10)
+    (second,) = await agent_schedule_dao.claim_due(recovery_at, lambda *_: pytest.fail("recomputed"))
+    assert second.lease_token is not None
+    assert (second.pending_start_count, second.pending_start_lease) == (1, first.lease_token)
+    assert await agent_schedule_dao.start_occurrence(row.id, second.lease_token, recovery_at) is StartVerdict.STARTED
+    (third,) = await agent_schedule_dao.claim_due(third_at, lambda *_: pytest.fail("recomputed"))
+    assert third.lease_token is not None
+    assert (third.pending_start_count, third.pending_start_lease) == (2, second.lease_token)
+    # Then the third owner is refused as exhausted and a returning former owner as lost, without charging anything.
+    assert await agent_schedule_dao.start_occurrence(row.id, third.lease_token, third_at) is StartVerdict.EXHAUSTED
+    assert await agent_schedule_dao.start_occurrence(row.id, second.lease_token, third_at) is StartVerdict.LOST
+    assert pool.rows[row.id] == third
+    assert pool.rows[row.id].run_count == row.run_count + 1
+    # And the exhausted owner still settles the occurrence, so the next one starts with a fresh budget.
+    assert await agent_schedule_dao.finish_occurrence(row.id, third.lease_token, third_at)
+    (next_claim,) = await agent_schedule_dao.claim_due(NEXT, lambda *_: NEXT + timedelta(days=1))
+    assert (next_claim.pending_start_count, next_claim.pending_start_lease) == (0, None)
+
+
+async def test_unlaunched_claims_use_none_of_the_start_budget(pool: _Pool) -> None:
+    row = _schedule()
+    pool.rows[row.id] = row
+    (first,) = await agent_schedule_dao.claim_due(NOW, _next_run)
+    assert first.lease_token is not None
+    assert await agent_schedule_dao.release_unstarted_occurrence(row.id, first.lease_token, NOW)
+    (second,) = await agent_schedule_dao.claim_due(NOW, lambda *_: pytest.fail("recomputed"))
+    assert second.lease_token is not None
+    assert (second.pending_start_count, second.pending_start_lease) == (0, None)
+    assert await agent_schedule_dao.start_occurrence(row.id, second.lease_token, NOW) is StartVerdict.STARTED
+    # When a recovery claim is never launched and expires, then the next owner still gets the last start.
+    (idle,) = await agent_schedule_dao.claim_due(NOW + timedelta(minutes=5), lambda *_: pytest.fail("recomputed"))
+    assert idle.pending_start_count == 1
+    (third,) = await agent_schedule_dao.claim_due(NOW + timedelta(minutes=10), lambda *_: pytest.fail("recomputed"))
+    assert third.lease_token is not None
+    assert third.pending_start_count == 1
+    assert (
+        await agent_schedule_dao.start_occurrence(row.id, third.lease_token, NOW + timedelta(minutes=10))
+        is StartVerdict.STARTED
+    )
+    assert pool.rows[row.id].pending_start_count == 2
 
 
 def test_record_restores_nullable_occurrence_fields_and_empty_instruction() -> None:
@@ -184,9 +238,12 @@ def test_record_restores_nullable_occurrence_fields_and_empty_instruction() -> N
         lease_token=uuid4(),
         lease_expires_at=NEXT,
         pending_started_at=NOW,
+        pending_start_count=1,
+        pending_start_lease=uuid4(),
     )
     values = asdict(row)
     values["lease_token"] = str(row.lease_token)
+    values["pending_start_lease"] = str(row.pending_start_lease)
     assert AgentScheduleRecord.from_row(values) == row
     empty = asdict(_schedule())
     assert all(empty[column] is None for column in SLOT_COLUMNS)

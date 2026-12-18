@@ -11,6 +11,7 @@ from app.core.logging import logger
 from app.dao.agent_billing_gate import agent_work_sql, claim_candidate_sql
 from app.dao.base import BaseDAO
 from app.records.schedule import AgentScheduleRecord
+from app.records.schedule_start import MAX_RUN_STARTS, StartVerdict
 
 _COLUMNS = (
     "id",
@@ -33,6 +34,8 @@ _COLUMNS = (
     "lease_token",
     "lease_expires_at",
     "pending_started_at",
+    "pending_start_count",
+    "pending_start_lease",
 )
 _SLOT_COLUMNS = (
     "pending_due_at",
@@ -40,6 +43,8 @@ _SLOT_COLUMNS = (
     "lease_token",
     "lease_expires_at",
     "pending_started_at",
+    "pending_start_count",
+    "pending_start_lease",
     "pending_notify_on_failure",
 )
 _CLEAR_SLOT = ", ".join(f"{column} = NULL" for column in _SLOT_COLUMNS)
@@ -139,7 +144,7 @@ class AgentScheduleDAO(BaseDAO[AgentScheduleRecord]):
                         assignments += (
                             ", pending_due_at = next_run_at, pending_instruction = instruction, "
                             "pending_notify_on_failure = notify_on_failure, pending_started_at = NULL, "
-                            "next_run_at = %(next_run_at)s"
+                            "pending_start_count = 0, pending_start_lease = NULL, next_run_at = %(next_run_at)s"
                         )
                         values["next_run_at"] = (
                             next_run if schedule.ends_at is None or next_run < schedule.ends_at else None
@@ -161,7 +166,7 @@ class AgentScheduleDAO(BaseDAO[AgentScheduleRecord]):
             row = await db.fetchone(
                 "UPDATE agent_schedules SET lease_expires_at = %(now)s "
                 "WHERE id = %(id)s AND pending_due_at IS NOT NULL AND lease_token = %(token)s "
-                "AND pending_started_at IS NULL RETURNING id",
+                "AND pending_start_lease IS DISTINCT FROM %(token)s RETURNING id",
                 {"id": schedule_id, "token": token, "now": now},
             )
             return row is not None
@@ -175,18 +180,29 @@ class AgentScheduleDAO(BaseDAO[AgentScheduleRecord]):
             )
             return row is not None
 
-    async def start_occurrence(self, schedule_id: UUID, token: UUID, now: datetime) -> bool:
-        """Count the first eligible start; an already-counted live owner remains valid."""
+    async def start_occurrence(self, schedule_id: UUID, token: UUID, now: datetime) -> StartVerdict:
+        """Charge one start to this lease, once; ``EXHAUSTED`` when earlier leases already spent them all."""
+        owned = f"{_OWNER_PREDICATE} AND {agent_work_sql('agent_schedules.agent_id')}"
+        params: dict[str, object] = {"id": schedule_id, "token": token, "now": now, "limit": MAX_RUN_STARTS}
         async with self.session() as db:
             row = await db.fetchone(
                 "UPDATE agent_schedules SET "
                 "run_count = CASE WHEN pending_started_at IS NULL THEN COALESCE(run_count, 0) + 1 ELSE run_count END, "
                 "last_run_at = CASE WHEN pending_started_at IS NULL THEN %(now)s ELSE last_run_at END, "
-                "pending_started_at = COALESCE(pending_started_at, %(now)s) "
-                f"WHERE {_OWNER_PREDICATE} AND {agent_work_sql('agent_schedules.agent_id')} RETURNING id",
-                {"id": schedule_id, "token": token, "now": now},
+                "pending_started_at = COALESCE(pending_started_at, %(now)s), "
+                "pending_start_count = CASE WHEN pending_start_lease = %(token)s THEN pending_start_count "
+                "ELSE pending_start_count + 1 END, pending_start_lease = %(token)s "
+                f"WHERE {owned} AND (pending_start_lease = %(token)s OR pending_start_count < %(limit)s) RETURNING id",
+                params,
             )
-            return row is not None
+            if row is not None:
+                return StartVerdict.STARTED
+            spent = await db.fetchone(
+                f"SELECT id FROM agent_schedules WHERE {owned} "
+                "AND pending_start_lease IS DISTINCT FROM %(token)s AND pending_start_count >= %(limit)s",
+                params,
+            )
+            return StartVerdict.LOST if spent is None else StartVerdict.EXHAUSTED
 
     async def finish_occurrence(self, schedule_id: UUID, token: UUID, now: datetime) -> bool:
         async with self.session() as db:
