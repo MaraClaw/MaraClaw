@@ -2,7 +2,7 @@
 
 # ─── MaraClaw admin console (web-a) ─────────────────────────────────────────
 # Multi-stage production image:
-#   1) deps    - install lockfile deps on Node 26.15.0 (cache-friendly layer)
+#   1) deps    - install lockfile deps on Node 26.15.1 (cache-friendly layer)
 #   2) build   - typecheck + Vite production bundle
 #   3) runtime - unprivileged Caddy serves dist and proxies /api/ to engine
 #
