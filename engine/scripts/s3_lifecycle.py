@@ -10,7 +10,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from app.config import Settings, get_settings
+from app.config import Settings, StorageBackendType, get_settings
 from app.services.agent_state_snapshot import PREFIX as STATE_SNAPSHOT_PREFIX
 from app.services.storage_runtime.s3_types import client_error_response, new_s3_client
 from app.services.storage_runtime.utils import normalize_storage_key
@@ -216,7 +216,7 @@ def lifecycle_prefix(s3_prefix: str) -> str:
 
 
 def _unsupported(settings: Settings) -> str | None:
-    if (settings.STORAGE_BACKEND or "local").strip().lower() != "s3":
+    if StorageBackendType(settings.STORAGE_BACKEND) is not StorageBackendType.S3:
         return "STORAGE_BACKEND is not s3, so there is no bucket to manage"
     if "storage.googleapis.com" in settings.S3_ENDPOINT_URL:
         return "S3_ENDPOINT_URL is Google Cloud Storage, which has no S3 lifecycle API; configure its lifecycle there"
