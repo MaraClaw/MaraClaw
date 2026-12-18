@@ -13,7 +13,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr, make_msgid
 from functools import partial
-from typing import Literal, TypedDict
+from typing import Final, Literal, TypedDict
 from uuid import UUID
 
 from app.config import get_settings
@@ -22,6 +22,7 @@ from app.core.json_types import json_as_str, json_object_from
 from app.core.logging import get_logger
 from app.core.outbound_policy import OutboundPolicyError
 from app.core.thread_lanes import ThreadLane
+from app.core.thread_slots import SlotsBusyError
 from app.services.email_config import (
     SystemEmailConfig,
     resolve_email_config_async,
@@ -30,11 +31,15 @@ from app.services.email_config import (
 __all__ = [
     "DEFAULT_EMAIL_TEMPLATES",
     "EMAIL_TEMPLATE_VARIABLES",
+    "SMTP_TEST_LANE",
+    "SMTP_TEST_THREADS",
+    "SMTP_TEST_WAITERS",
     "EmailAttemptOutcome",
     "EmailHandoffOutcome",
     "EmailTemplate",
     "EmailTemplates",
     "OutgoingEmail",
+    "SMTPHandoffUnknownError",
     "SendThreads",
     "SystemEmailConfig",
     "attempt_config",
@@ -44,6 +49,7 @@ __all__ = [
     "render_email_template",
     "resolve_email_config_async",
     "send_password_reset_email",
+    "send_smtp_test",
     "send_system_email",
     "send_with_config",
     "wait_for_abandoned_sends",
@@ -52,6 +58,12 @@ __all__ = [
 logger = get_logger(__name__)
 
 SYSTEM_EMAIL_LANE = ThreadLane(get_settings().SYSTEM_EMAIL_LANE_THREADS, name="system-email-lane")
+
+# The organization SMTP test has a small lane of its own: a slow relay can fill these threads and waiting places,
+# never the system lane that carries password reset and verification mail.
+SMTP_TEST_THREADS: Final = 4
+SMTP_TEST_WAITERS: Final = 4
+SMTP_TEST_LANE = ThreadLane(SMTP_TEST_THREADS, name="smtp-test-lane", max_waiters=SMTP_TEST_WAITERS)
 
 
 class EmailTemplate(TypedDict):
@@ -81,6 +93,10 @@ class EmailHandoffOutcome:
 
     kind: Literal["sent", "uncertain"] | SMTPRefusal
     error: str | None = None
+
+
+class SMTPHandoffUnknownError(Exception):
+    """The test message began to leave and the relay gave no verdict, so it may have been delivered: never send it again."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,12 +233,44 @@ async def attempt_handoff(config: SystemEmailConfig, email: OutgoingEmail, threa
     try:
         await SYSTEM_EMAIL_LANE.run(counted, abandon_on_cancel=True)
     except _SEND_FAILURES as exc:
-        if handoff.accepted:
-            return EmailHandoffOutcome("sent")
-        if handoff.payload_started and not isinstance(exc, smtplib.SMTPDataError):
-            return EmailHandoffOutcome("uncertain", type(exc).__name__)
-        return EmailHandoffOutcome(*_refusal(exc))
+        return _handoff_failure(handoff, exc)
     return EmailHandoffOutcome("sent")
+
+
+def _handoff_failure(
+    handoff: SMTPHandoff, exc: smtplib.SMTPException | OSError | ValueError | OutboundPolicyError
+) -> EmailHandoffOutcome:
+    """How far a failed send got: ``sent`` once the relay accepted the message, ``uncertain`` once the payload began to
+    leave without a DATA reply, else the relay's own refusal.
+    """
+    if handoff.accepted:
+        return EmailHandoffOutcome("sent")
+    if handoff.payload_started and not isinstance(exc, smtplib.SMTPDataError):
+        return EmailHandoffOutcome("uncertain", type(exc).__name__)
+    return EmailHandoffOutcome(*_refusal(exc))
+
+
+async def send_smtp_test(config: SystemEmailConfig, to: str, subject: str, body: str) -> None:
+    """Send one organization SMTP test on ``SMTP_TEST_LANE``, bounded in running tests and in waiting ones.
+
+    ``SlotsBusyError`` means every thread and waiting place is taken (or the lane is closed) and nothing started.
+    ``SMTPHandoffUnknownError`` means the message began to leave without a verdict; a relay that accepted it counts as
+    sent whatever happens to the session after. Any other failure is the relay's own ``smtplib`` or ``OSError``.
+    Nothing is ever retried. A cancelled caller leaves at once and the send finishes on its thread, which keeps its
+    lane slot until it returns.
+    """
+    handoff = SMTPHandoff()
+    send = partial(_send_email_with_config_sync, config, to, subject, body, handoff=handoff)
+    try:
+        await SMTP_TEST_LANE.run(send, abandon_on_cancel=True)
+    except SlotsBusyError:
+        raise
+    except _SEND_FAILURES as exc:
+        outcome = _handoff_failure(handoff, exc)
+        if outcome.kind == "uncertain":
+            raise SMTPHandoffUnknownError from exc
+        if outcome.kind != "sent":
+            raise
 
 
 async def send_system_email(to: str, subject: str, body: str, *, tenant_id: UUID | None = None) -> None:

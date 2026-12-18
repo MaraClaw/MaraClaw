@@ -30,6 +30,7 @@ _LANE_NAMES: Final = (
     "guest-config-lane",
     "guest-io-lane",
     "s3-lane",
+    "smtp-test-lane",
     "system-email-lane",
 )
 _refused: Refusals[str] = Refusals()
