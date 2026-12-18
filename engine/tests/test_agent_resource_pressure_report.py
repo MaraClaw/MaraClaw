@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import override
 from uuid import UUID, uuid4
 
+import anyio
 import pytest
 from fastapi import HTTPException
 
@@ -618,3 +619,79 @@ async def test_a_malformed_summary_cursor_is_a_400_before_any_read(monkeypatch: 
 
     assert (refused.value.status_code, refused.value.detail) == (400, "Invalid cursor")
     assert episodes.filters == []
+
+
+async def test_the_streamed_bytes_do_not_depend_on_the_page_size(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(report, "agent_resource_pressure_episode_dao", FakeListing(_listings(5)))
+
+    async def chunks(page_size: int) -> list[bytes]:
+        monkeypatch.setattr(report, "EXPORT_PAGE_SIZE", page_size)
+        return [chunk async for chunk in report.stream_episodes_csv(EpisodeFilters())]
+
+    paged, whole = await chunks(2), await chunks(500)
+
+    assert (len(paged), len(whole)) == (1 + 3, 1 + 1)
+    assert b"".join(paged) == b"".join(whole)
+
+
+async def test_a_page_is_read_only_when_the_consumer_asks_for_it_and_closing_stops_the_reads(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    store = FakeListing(_listings(5))
+    monkeypatch.setattr(report, "agent_resource_pressure_episode_dao", store)
+    monkeypatch.setattr(report, "EXPORT_PAGE_SIZE", 2)
+    stream = report.stream_episodes_csv(EpisodeFilters())
+
+    _ = await anext(stream)
+    assert store.calls == []
+    _ = await anext(stream)
+    assert len(store.calls) == 1
+    await stream.aclose()
+
+    with pytest.raises(StopAsyncIteration):
+        _ = await anext(stream)
+    assert len(store.calls) == 1
+
+
+class GatedListing(FakeListing):
+    """Answers the first read and holds the second open until the consumer is cancelled."""
+
+    def __init__(self, listings: list[EpisodeListing]) -> None:
+        super().__init__(listings)
+        self.second_read: anyio.Event = anyio.Event()
+        self.cancelled: bool = False
+
+    @override
+    async def list_page(
+        self, filters: EpisodeFilters, *, after: EpisodePosition | None, limit: int
+    ) -> list[EpisodeListing]:
+        page = await super().list_page(filters, after=after, limit=limit)
+        if len(self.calls) == 2:
+            self.second_read.set()
+            try:
+                await anyio.sleep_forever()
+            except anyio.get_cancelled_exc_class():
+                self.cancelled = True
+                raise
+        return page
+
+
+async def test_cancelling_the_consumer_during_a_page_read_ends_the_stream_without_reading_on(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    store = GatedListing(_listings(5))
+    monkeypatch.setattr(report, "agent_resource_pressure_episode_dao", store)
+    monkeypatch.setattr(report, "EXPORT_PAGE_SIZE", 2)
+
+    async def consume() -> None:
+        async for _chunk in report.stream_episodes_csv(EpisodeFilters()):
+            pass
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(consume)
+        with anyio.fail_after(5):
+            await store.second_read.wait()
+        group.cancel_scope.cancel()
+
+    assert store.cancelled
+    assert len(store.calls) == 2

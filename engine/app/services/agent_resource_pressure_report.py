@@ -8,7 +8,7 @@ import io
 import json
 from base64 import b64decode, urlsafe_b64encode
 from binascii import Error as Base64Error
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncGenerator, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import ClassVar, Final, Self
@@ -267,7 +267,7 @@ def _csv_chunk(rows: Iterable[Iterable[str | int | float]]) -> bytes:
     return buffer.getvalue().encode("utf-8")
 
 
-async def stream_episodes_csv(filters: EpisodeFilters) -> AsyncIterator[bytes]:
+async def stream_episodes_csv(filters: EpisodeFilters) -> AsyncGenerator[bytes]:
     """CSV of every episode under ``filters``, newest first, read in keyset pages (one short query each)."""
     yield _csv_chunk([CSV_COLUMNS])
     after: EpisodePosition | None = None
