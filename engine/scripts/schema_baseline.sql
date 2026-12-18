@@ -3888,12 +3888,34 @@ CREATE TABLE IF NOT EXISTS agent_schedule_manual_runs (
     outcome TEXT CHECK (outcome IN ('success', 'failure', 'cancelled', 'unknown')),
     lease_token UUID,
     lease_expires_at TIMESTAMPTZ,
+    start_count INTEGER NOT NULL DEFAULT 0,
+    start_lease UUID,
     UNIQUE (requester_id, schedule_id, idempotency_key),
     CHECK (idempotency_key IS NULL OR length(btrim(idempotency_key)) > 0),
     CHECK ((lease_token IS NULL) = (lease_expires_at IS NULL)),
     CHECK ((finished_at IS NULL) = (outcome IS NULL)),
-    CHECK (finished_at IS NULL OR lease_token IS NULL)
+    CHECK (finished_at IS NULL OR lease_token IS NULL),
+    CONSTRAINT ck_agent_schedule_manual_runs_start_budget CHECK (
+        start_count >= 0 AND (start_lease IS NULL OR start_count > 0) AND (started_at IS NULL) = (start_count = 0)
+    )
 );
+
+-- Explicit legacy upgrade: a manual run started before starts were counted has used one. A rerun finds the column and
+-- skips.
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'agent_schedule_manual_runs' AND column_name = 'start_count'
+    ) THEN
+        ALTER TABLE agent_schedule_manual_runs
+            ADD COLUMN start_count INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN start_lease UUID;
+        UPDATE agent_schedule_manual_runs SET start_count = 1 WHERE started_at IS NOT NULL;
+        ALTER TABLE agent_schedule_manual_runs ADD CONSTRAINT ck_agent_schedule_manual_runs_start_budget CHECK (
+            start_count >= 0 AND (start_lease IS NULL OR start_count > 0) AND (started_at IS NULL) = (start_count = 0)
+        );
+    END IF;
+END $$;
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_schedule_manual_runs_pending
     ON agent_schedule_manual_runs (lease_expires_at, created_at, id) WHERE finished_at IS NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_schedule_manual_runs_schedule

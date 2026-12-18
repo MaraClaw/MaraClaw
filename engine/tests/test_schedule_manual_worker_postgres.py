@@ -14,6 +14,7 @@ from app.dao.schedule_dao import agent_schedule_dao
 from app.dao.schedule_manual_run_dao import schedule_manual_run_dao as runs
 from app.db.session import connection_ctx
 from app.records.schedule import AgentScheduleRecord
+from app.records.schedule_start import StartVerdict
 from app.services import schedule_manual, scheduler, scheduler_tasks
 from app.services.llm.background_guard import BackgroundCallGuard, BackgroundCallOutcome
 from app.services.schedule_lease import SCHEDULE_RUN_TIMEOUT_ERROR
@@ -373,7 +374,7 @@ async def test_live_manual_release_is_token_safe_and_only_for_unstarted_runs(
     assert run.lease_token is not None
     assert not await runs.release_unstarted(run.id, uuid4())
     assert await runs.get(run.id) is not None
-    assert await runs.start(run.id, run.lease_token, datetime.now(UTC))
+    assert await runs.start(run.id, run.lease_token, datetime.now(UTC)) is StartVerdict.STARTED
     assert not await runs.release_unstarted(run.id, run.lease_token)
     other = await runs.accept(manual_schedule.id, manual_schedule.created_by, "other")
     assert other is not None

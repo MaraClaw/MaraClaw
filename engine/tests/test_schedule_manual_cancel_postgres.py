@@ -12,6 +12,7 @@ from app.dao.schedule_dao import agent_schedule_dao
 from app.dao.schedule_manual_run_dao import schedule_manual_run_dao as runs
 from app.db.session import connection_ctx
 from app.records.schedule import AgentScheduleRecord
+from app.records.schedule_start import StartVerdict
 from app.services.schedule_lease import in_fresh_schedule_context
 from app.services.schedule_manual_control import cancel_manual_run
 from test_schedule_occurrence_postgres import (
@@ -106,7 +107,7 @@ async def test_live_start_cancel_lock_winner_is_authoritative(
     assert token is not None
     entered = anyio.Event()
     pids: list[int] = []
-    result: list[bool | int] = []
+    result: list[StartVerdict | int] = []
 
     async def compete() -> None:
         async def transaction() -> None:
@@ -129,7 +130,7 @@ async def test_live_start_cancel_lock_winner_is_authoritative(
     with anyio.fail_after(5):
         async with anyio.create_task_group() as tasks, connection_ctx() as db:
             if winner == "start":
-                assert await runs.start(claim.id, token, datetime.now(UTC))
+                assert await runs.start(claim.id, token, datetime.now(UTC)) is StartVerdict.STARTED
             else:
                 await cancel_manual_run(claim)
             tasks.start_soon(compete)
@@ -142,7 +143,7 @@ async def test_live_start_cancel_lock_winner_is_authoritative(
                 if blocked["blocked"]:
                     break
     # Then PostgreSQL predicate rechecking rejects the losing state transition.
-    assert result == ([409] if winner == "start" else [False])
+    assert result == ([409] if winner == "start" else [StartVerdict.LOST])
     current = await runs.get(claim.id)
     schedule = await agent_schedule_dao.get(manual_schedule.id)
     assert current is not None
@@ -161,7 +162,7 @@ async def test_live_cancel_conflicts_except_already_cancelled(manual_schedule: A
     claim = await accept_claim(manual_schedule)
     token = claim.lease_token
     assert token is not None
-    assert await runs.start(claim.id, token, datetime.now(UTC))
+    assert await runs.start(claim.id, token, datetime.now(UTC)) is StartVerdict.STARTED
     if state != "running":
         assert await runs.finish(claim, datetime.now(UTC), state)
     async with httpx.AsyncClient(

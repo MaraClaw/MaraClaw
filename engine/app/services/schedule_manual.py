@@ -13,10 +13,16 @@ from app.dao.activity_log_dao import agent_activity_log_dao
 from app.dao.schedule_manual_run_dao import schedule_manual_run_dao
 from app.db.session import connection_ctx
 from app.records.schedule_manual_run import ScheduleManualRunRecord
+from app.records.schedule_start import StartVerdict
 from app.services.agent_context import build_agent_context
 from app.services.llm import call_agent_llm_with_tools
 from app.services.llm.background_guard import ScheduleLeaseLostError
-from app.services.schedule_lease import SCHEDULE_RUN_TIMEOUT_ERROR, ScheduleRunTimeoutError, in_fresh_schedule_context
+from app.services.schedule_lease import (
+    SCHEDULE_RESTARTS_EXHAUSTED_ERROR,
+    SCHEDULE_RUN_TIMEOUT_ERROR,
+    ScheduleRunTimeoutError,
+    in_fresh_schedule_context,
+)
 from app.services.schedule_manual_lease import ManualScheduleLeaseHold
 from app.services.scheduler_tasks import free_schedule_capacity, schedule_execution
 
@@ -69,34 +75,37 @@ async def execute_manual_run(run: ScheduleManualRunRecord) -> None:
                         started = await in_fresh_schedule_context(
                             schedule_manual_run_dao.start(run.id, token, datetime.now(UTC))
                         )
-                        if not started:
+                        if started is StartVerdict.LOST:
                             raise ScheduleLeaseLostError("Manual run ownership was revoked before start")
                         outcome = "failure"
                         summary = f"Manual scheduled task failed: {run.instruction[:60]}"
-                        try:
-                            static, dynamic = await build_agent_context(
-                                run.agent_id, agent.name, agent.role_description or ""
-                            )
-                            await hold.confirm()
-                            result = await call_agent_llm_with_tools(
-                                agent_id=run.agent_id,
-                                system_prompt=f"{static}\n\n{dynamic}",
-                                user_prompt=f"[Scheduled task] {run.instruction}",
-                                max_rounds=50,
-                                session_id=str(run.id),
-                                guard=hold,
-                            )
-                            await hold.confirm()
-                            outcome = result.status
-                            detail["reply"] = result.content[:500]
-                            if outcome == "success":
-                                summary = f"Manual scheduled task executed: {run.instruction[:60]}"
-                        except ScheduleLeaseLostError:
-                            raise
-                        except Exception as exc:
-                            await hold.confirm()
-                            detail["error"] = str(exc)[:500]
-                            logger.bind(run_id=str(run.id)).exception("Manual schedule execution failed")
+                        if started is StartVerdict.EXHAUSTED:
+                            detail["error"] = SCHEDULE_RESTARTS_EXHAUSTED_ERROR
+                        else:
+                            try:
+                                static, dynamic = await build_agent_context(
+                                    run.agent_id, agent.name, agent.role_description or ""
+                                )
+                                await hold.confirm()
+                                result = await call_agent_llm_with_tools(
+                                    agent_id=run.agent_id,
+                                    system_prompt=f"{static}\n\n{dynamic}",
+                                    user_prompt=f"[Scheduled task] {run.instruction}",
+                                    max_rounds=50,
+                                    session_id=str(run.id),
+                                    guard=hold,
+                                )
+                                await hold.confirm()
+                                outcome = result.status
+                                detail["reply"] = result.content[:500]
+                                if outcome == "success":
+                                    summary = f"Manual scheduled task executed: {run.instruction[:60]}"
+                            except ScheduleLeaseLostError:
+                                raise
+                            except Exception as exc:
+                                await hold.confirm()
+                                detail["error"] = str(exc)[:500]
+                                logger.bind(run_id=str(run.id)).exception("Manual schedule execution failed")
                     detail["status"] = outcome
                     await hold.confirm()
             except ScheduleRunTimeoutError:

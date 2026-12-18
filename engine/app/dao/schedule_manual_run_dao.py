@@ -2,7 +2,7 @@ from datetime import datetime, timedelta
 from typing import ClassVar, final
 from uuid import UUID, uuid4
 
-from app.core.json_types import uuid_from_row
+from app.core.json_types import int_from_row, uuid_from_row
 from app.dao.agent_billing_gate import (
     agent_work_sql,
     billing_refusal,
@@ -13,6 +13,7 @@ from app.dao.agent_billing_gate import (
 from app.dao.base import BaseDAO
 from app.db.connection import DbConnection
 from app.records.schedule_manual_run import ScheduleManualRunRecord
+from app.records.schedule_start import MAX_RUN_STARTS, StartVerdict
 
 _LEASE_DURATION = timedelta(minutes=5)
 _OWNER = "id = %(id)s AND finished_at IS NULL AND lease_token = %(token)s AND lease_expires_at > %(now)s"
@@ -45,6 +46,8 @@ class ScheduleManualRunDAO(BaseDAO[ScheduleManualRunRecord]):
         "outcome",
         "lease_token",
         "lease_expires_at",
+        "start_count",
+        "start_lease",
     )
     record_factory = staticmethod(ScheduleManualRunRecord.from_row)
 
@@ -111,12 +114,12 @@ class ScheduleManualRunDAO(BaseDAO[ScheduleManualRunRecord]):
             return claimed
 
     async def release_unstarted(self, run_id: UUID, token: UUID) -> bool:
-        """Drop a claim that never launched so a peer can take it; only the matching unstarted token releases."""
+        """Drop a claim that never launched so a peer can take it; a token that charged a start never releases."""
         async with self.session() as db:
             row = await db.fetchone(
                 "UPDATE agent_schedule_manual_runs SET lease_token = NULL, lease_expires_at = NULL "
-                "WHERE id = %(id)s AND finished_at IS NULL AND started_at IS NULL AND lease_token = %(token)s "
-                "RETURNING id",
+                "WHERE id = %(id)s AND finished_at IS NULL AND lease_token = %(token)s "
+                "AND start_lease IS DISTINCT FROM %(token)s RETURNING id",
                 {"id": run_id, "token": token},
             )
             return row is not None
@@ -132,27 +135,36 @@ class ScheduleManualRunDAO(BaseDAO[ScheduleManualRunRecord]):
             )
             return row is not None
 
-    async def start(self, run_id: UUID, token: UUID, now: datetime) -> bool:
+    async def start(self, run_id: UUID, token: UUID, now: datetime) -> StartVerdict:
+        """Charge one start to this lease, once; ``EXHAUSTED`` when earlier leases already spent them all."""
         async with self.session() as db:
             agent_id = await _lock_billable_run_agent(db, run_id)
             if agent_id is None:
-                return False
+                return StartVerdict.LOST
             params = {"id": run_id, "agent": agent_id, "token": token, "now": now}
             row = await db.fetchone(
-                f"SELECT schedule_id, started_at FROM agent_schedule_manual_runs WHERE {_WORK_OWNER} FOR UPDATE", params
+                "SELECT schedule_id, started_at, start_count, start_lease FROM agent_schedule_manual_runs "
+                f"WHERE {_WORK_OWNER} FOR UPDATE",
+                params,
             )
             if row is None:
-                return False
+                return StartVerdict.LOST
+            if row["start_lease"] == token:
+                return StartVerdict.STARTED
+            if int_from_row(row["start_count"]) >= MAX_RUN_STARTS:
+                return StartVerdict.EXHAUSTED
+            await db.execute(
+                "UPDATE agent_schedule_manual_runs SET started_at = COALESCE(started_at, %(now)s), "
+                f"start_count = start_count + 1, start_lease = %(token)s WHERE {_WORK_OWNER}",
+                params,
+            )
             if row["started_at"] is None:
-                await db.execute(
-                    f"UPDATE agent_schedule_manual_runs SET started_at = %(now)s WHERE {_WORK_OWNER}", params
-                )
                 await db.execute(
                     "UPDATE agent_schedules SET run_count = COALESCE(run_count, 0) + 1, last_run_at = %(now)s "
                     "WHERE id = %(id)s",
                     {"id": row["schedule_id"], "now": now},
                 )
-            return True
+            return StartVerdict.STARTED
 
     async def finish(self, run: ScheduleManualRunRecord, now: datetime, outcome: str) -> bool:
         async with self.session() as db:

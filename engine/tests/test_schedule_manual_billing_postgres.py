@@ -14,6 +14,7 @@ from app.core.domain.approvals import ApprovalAction
 from app.dao.schedule_dao import agent_schedule_dao
 from app.dao.schedule_manual_run_dao import schedule_manual_run_dao as runs
 from app.db.session import connection_ctx
+from app.records.schedule_start import StartVerdict
 from app.services import agent_billing_stops as stops, organization_billing_settlement as billing, schedule_manual
 from app.services.llm.background_guard import BackgroundCallOutcome, ScheduleLeaseLostError
 from app.services.schedule_manual_lease import ManualScheduleLeaseHold
@@ -64,9 +65,9 @@ async def test_committed_manual_claim_cannot_start_or_renew_after_the_billing_cu
     assert token is not None
     now = datetime.now(UTC)
     wrong = uuid4()
-    assert not await runs.start(claim.id, wrong, now)
+    assert await runs.start(claim.id, wrong, now) is StartVerdict.LOST
     assert not await runs.renew(claim.id, wrong, now)
-    outcomes: dict[str, bool] = {}
+    outcomes: dict[str, bool | StartVerdict] = {}
 
     async def try_start() -> None:
         outcomes["start"] = await runs.start(claim.id, token, now + timedelta(seconds=1))
@@ -100,7 +101,7 @@ async def test_committed_manual_claim_cannot_start_or_renew_after_the_billing_cu
                 ):
                     await checkpoint()
         after_commit = (await runs.start(claim.id, token, now), await runs.renew(claim.id, token, now))
-        assert (outcomes, after_commit) == ({"start": False, "renew": False}, (False, False))
+        assert (outcomes, after_commit) == ({"start": StartVerdict.LOST, "renew": False}, (StartVerdict.LOST, False))
         with pytest.raises(ScheduleLeaseLostError, match="ownership was revoked"):
             await hold.confirm()
 
@@ -118,7 +119,7 @@ async def test_committed_manual_claim_cannot_start_or_renew_after_the_billing_cu
     await billing.submit_evidence(payer.actor, payer.key, receipt, data=PNG_BYTES, filename=None, now=cutoff)
     await billing.decide(s.genesis.id, payer.key, receipt, action=ApprovalAction.APPROVE, now=cutoff)
     assert not await billing.is_billing_blocked(tenant)
-    assert not await runs.start(claim.id, token, now)
+    assert await runs.start(claim.id, token, now) is StartVerdict.LOST
     assert not await runs.renew(claim.id, token, now)
     assert await runs.get_scoped(claim.id, schedule.id, agent_id) == before
 
