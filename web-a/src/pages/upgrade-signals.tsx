@@ -193,7 +193,7 @@ function UpgradeSignalsResults({ filters, filtered, paging, onPage }: {
           </p>
         </div>
         <div className="flex min-w-0 flex-col items-start gap-1">
-          <UpgradeSignalsCsvButton key={JSON.stringify(filters)} filters={filters} />
+          <UpgradeSignalsCsvButton filters={filters} />
           <p className="max-w-xs text-xs text-muted-foreground">{t('Includes every episode that matches the current filters, not only the rows shown.')}</p>
         </div>
       </div>
