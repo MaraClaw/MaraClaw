@@ -8,6 +8,7 @@ export const tenantId = 'a8122022-c233-4f10-91df-91e2d065d2cb'
 export const otherTenantId = '5b9d6c1e-4a0f-4c55-8a4e-0d1c2f3a4b5c'
 export const agentId = '66dccce3-bcfb-40ef-b334-49c2b47d614d'
 export const episodeCursor = 'eyJ2ZXJzaW9uIjoxfQ'
+export const summaryCursor = 'eyJsYXN0X3NlZW4iOiIyMDI2LTExLTEyIn0'
 
 export const summaryRow = {
   tenant_id: tenantId, tenant_name: 'Acme Corp', current_tier: 'pro',
@@ -20,6 +21,8 @@ export const quietSummaryRow = {
   episode_counts: { memory: 0, cpu: 0, workspace_disk: 1, managed_storage: 0 },
   oom_count: 0, pressure_seconds: 0, max_peak_ratio: 0.9, agents_affected: 1,
 }
+
+export const summaryPage = { items: [summaryRow, quietSummaryRow], next_cursor: summaryCursor, total_companies: 45, total_upgrades: 12 }
 
 export const episodeRow = {
   id: 'b0e03217-e53b-4e50-b4a8-1488d7d92b31', tenant_id: tenantId, tenant_name: 'Acme Corp',

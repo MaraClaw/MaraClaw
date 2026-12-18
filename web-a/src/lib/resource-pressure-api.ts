@@ -7,9 +7,11 @@ import {
   PressureResourceValues,
   ResourcePressureEpisodeOutSchema,
   ResourcePressureEpisodePageSchema,
+  ResourcePressureSummaryPageSchema,
   ResourcePressureTenantSummarySchema,
 } from './engine-contracts.generated.ts'
 
+export const RESOURCE_PRESSURE_SUMMARY_PAGE_SIZE = 20
 export const RESOURCE_PRESSURE_EPISODE_PAGE_SIZE = 25
 export const RESOURCE_PRESSURE_CSV_FILENAME = 'resource-pressure-episodes.csv'
 const MAX_CURSOR_LENGTH = 512
@@ -37,8 +39,12 @@ const episodePageSchema = ResourcePressureEpisodePageSchema.strip().extend({
   next_cursor: z.string().min(1).max(MAX_CURSOR_LENGTH).nullable(),
 })
 const csvSchema = z.string()
+const summaryPageSchema = ResourcePressureSummaryPageSchema.strip().extend({
+  items: summarySchema.array().max(RESOURCE_PRESSURE_SUMMARY_PAGE_SIZE),
+}).refine((page) => page.total_upgrades <= page.total_companies && (page.next_cursor === null || page.items.length > 0))
 
 export type ResourcePressureSummary = z.infer<typeof summarySchema>
+export type ResourcePressureSummaryPage = z.infer<typeof summaryPageSchema>
 export type ResourcePressureEpisode = z.infer<typeof episodeSchema>
 export type ResourcePressureEpisodePage = z.infer<typeof episodePageSchema>
 
@@ -80,6 +86,18 @@ export async function getResourcePressureEpisodes(
   params.set('limit', String(RESOURCE_PRESSURE_EPISODE_PAGE_SIZE))
   if (cursor) params.set('cursor', z.string().max(MAX_CURSOR_LENGTH).parse(cursor))
   return apiRequest(`/api/admin/resource-pressure/episodes?${params}`, { schema: episodePageSchema, signal })
+}
+
+export async function getResourcePressureSummaryPage(
+  filters: ResourcePressureFilters,
+  cursor: string | null,
+  signal?: AbortSignal,
+): Promise<ResourcePressureSummaryPage> {
+  const parsed = resourcePressureFiltersSchema.parse(filters)
+  const params = resourcePressureSummaryParams(parsed)
+  params.set('limit', String(RESOURCE_PRESSURE_SUMMARY_PAGE_SIZE))
+  if (cursor !== null) params.set('cursor', z.string().max(MAX_CURSOR_LENGTH).parse(cursor))
+  return apiRequest(`/api/admin/resource-pressure/summary/page?${params}`, { schema: summaryPageSchema, signal })
 }
 
 /**
