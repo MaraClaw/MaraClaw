@@ -19,7 +19,7 @@ from app.config import get_settings
 from app.core.security import decrypt_data, encrypt_data
 from app.dao.llm_dao import llm_model_dao
 from app.db.session import optional_connection_ctx, run_after_commit
-from app.records.llm import LLMModelRecord
+from app.records.llm import LLMModelRecord, RefreshFence
 from app.records.user import UserRecord
 from app.services.enterprise_llm import (
     activate_pool_model_for_tenant,
@@ -38,10 +38,11 @@ from app.services.llm import get_model_api_key
 from app.services.subscription_boundaries import (
     SubscriptionRefreshError,
     active_subscription_tenant,
+    end_subscription_refresh,
     fresh_subscription_actor,
     unchanged_subscription_model,
 )
-from app.services.subscription_refresh_lock import refresh_single_flight
+from app.services.subscription_refresh_lock import committed_subscription_model, refresh_single_flight
 
 AUTH_KIND_API_KEY: Final = "api_key"
 AUTH_KIND_GROK_SUBSCRIPTION: Final = "grok_subscription"
@@ -206,15 +207,24 @@ async def persist_subscription_tokens(
     tokens: GrokOAuthTokens,
     *,
     existing: LLMModelRecord | None = None,
+    fence: RefreshFence | None = None,
 ) -> LLMModelRecord:
     async with optional_connection_ctx():
-        return await _persist_subscription_tokens(tenant_id, tokens, existing=existing)
+        return await _persist_subscription_tokens(tenant_id, tokens, existing=existing, fence=fence)
 
 
 async def _persist_subscription_tokens(
-    tenant_id: uuid.UUID, tokens: GrokOAuthTokens, *, existing: LLMModelRecord | None = None
+    tenant_id: uuid.UUID,
+    tokens: GrokOAuthTokens,
+    *,
+    existing: LLMModelRecord | None = None,
+    fence: RefreshFence | None = None,
 ) -> LLMModelRecord:
-    """Upsert the company Grok subscription pool row. Access + refresh stay encrypted."""
+    """Upsert the company Grok subscription pool row. Access + refresh stay encrypted.
+
+    A refresh passes the claim it owns as ``fence`` and this write ends it; any other caller is a new sign-in, which ends
+    whatever refresh attempt the row has, an unresolved one included.
+    """
     expires_at = datetime.now(UTC) + timedelta(seconds=tokens.expires_in)
     updates: dict[str, object] = {
         "api_key_encrypted": _encrypt(tokens.access_token),
@@ -229,6 +239,7 @@ async def _persist_subscription_tokens(
     row = existing or await llm_model_dao.get_subscription_for_tenant(tenant_id)
     if row is not None:
         saved = await llm_model_dao.update(db_obj=row, obj_in=updates)
+        await end_subscription_refresh(row.id, fence)
     else:
         saved = await llm_model_dao.create(
             obj_in={
@@ -311,21 +322,27 @@ async def _finish_grok_subscription_status(session: GrokOAuthSession, poll: Toke
 async def refresh_subscription_model(model: LLMModelRecord, *, actor: UserRecord | None = None) -> LLMModelRecord:
     """Refresh a stored subscription without a new browser login. Shipped refresh path.
 
-    Single flight per row: a caller that finds the row already refreshed under the lock returns it untouched.
+    Single flight per row across replicas: the row's refresh attempt is claimed in the database before xAI is asked.
     """
     kind = getattr(model, "auth_kind", AUTH_KIND_API_KEY) or AUTH_KIND_API_KEY
     if kind != AUTH_KIND_GROK_SUBSCRIPTION:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Not a Grok subscription model")
-    return await refresh_single_flight(model, partial(_refresh_row, actor=actor))
+    if model.tenant_id is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Model is not tenant-scoped")
+    return await refresh_single_flight(model, _send_refresh, partial(_persist_refreshed, model.tenant_id), actor=actor)
 
 
-async def _refresh_row(model: LLMModelRecord, *, actor: UserRecord | None) -> LLMModelRecord:
+async def _send_refresh(model: LLMModelRecord) -> GrokOAuthTokens:
     refresh = _decrypt(getattr(model, "refresh_token_encrypted", None))
     if not refresh:
         raise SubscriptionRefreshError("Grok subscription has no refresh token; connect again", terminal=True)
     poll = await refresh_access_token(refresh)
     if poll.status != "authorized" or poll.tokens is None:
-        raise SubscriptionRefreshError(poll.error or "Grok subscription refresh failed", terminal=poll.terminal)
+        raise SubscriptionRefreshError(
+            poll.error or "Grok subscription refresh failed",
+            terminal=poll.terminal,
+            outcome_unknown=poll.outcome_unknown,
+        )
     tokens = poll.tokens
     if not tokens.refresh_token:
         tokens = GrokOAuthTokens(
@@ -335,11 +352,13 @@ async def _refresh_row(model: LLMModelRecord, *, actor: UserRecord | None) -> LL
             token_type=tokens.token_type,
             scope=tokens.scope,
         )
-    if model.tenant_id is None:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Model is not tenant-scoped")
-    async with optional_connection_ctx():
-        current = await unchanged_subscription_model(model, actor)
-        return await persist_subscription_tokens(model.tenant_id, tokens, existing=current)
+    return tokens
+
+
+async def _persist_refreshed(
+    tenant_id: uuid.UUID, current: LLMModelRecord, tokens: GrokOAuthTokens, fence: RefreshFence | None
+) -> LLMModelRecord:
+    return await persist_subscription_tokens(tenant_id, tokens, existing=current, fence=fence)
 
 
 def _is_fresh(model: LLMModelRecord) -> bool:
@@ -363,7 +382,7 @@ async def ensure_fresh_access_token(model: LLMModelRecord, *, actor: UserRecord 
     except HTTPException:
         if actor is not None:
             raise
-        return model
+        return await committed_subscription_model(model)
 
 
 async def refresh_grok_subscription_for_admin(user: UserRecord, model_id: uuid.UUID) -> GrokSubscriptionRefreshOut:
