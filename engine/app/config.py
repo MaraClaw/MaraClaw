@@ -4,10 +4,11 @@ import os
 import re
 import socket
 import uuid
+from enum import StrEnum
 from functools import lru_cache
 from ipaddress import ip_network
 from pathlib import Path
-from typing import Annotated, ClassVar, Final, Literal
+from typing import Annotated, ClassVar, Final, Literal, override
 from urllib.parse import unquote, urlsplit
 
 from pydantic import Field, field_validator, model_validator
@@ -102,6 +103,22 @@ def _read_version() -> str:
         except OSError:
             continue
     return "0.0.0"
+
+
+class StorageBackendType(StrEnum):
+    LOCAL = "local"
+    S3 = "s3"
+    GCS = "gcs"
+    CLOUDFLARE_R2 = "cloudflare-r2"
+
+    @classmethod
+    @override
+    def _missing_(cls, value: object) -> StorageBackendType | None:
+        if not isinstance(value, str):
+            return None
+        # Preserve the existing local fallback for blank or unrecognized backend names.
+        name = value.strip().lower()
+        return next((backend for backend in cls if backend.value == name), cls.LOCAL)
 
 
 class Settings(BaseSettings):
@@ -355,9 +372,9 @@ class Settings(BaseSettings):
     # Master switch for Feishu/WeCom/DingTalk token sharing. 0 disables.
     IM_TOKEN_CACHE_TTL_SECONDS: int = 1
 
-    # File Storage. STORAGE_BACKEND is local, s3 or gcs (case and surrounding spaces ignored); the S3_* and GCS_* groups
-    # below are independent, and only the selected group is read.
-    STORAGE_BACKEND: str = "local"
+    # File Storage. STORAGE_BACKEND is local, s3, gcs or cloudflare-r2 (case and surrounding spaces ignored); the S3_*,
+    # GCS_* and R2_* groups below are independent, and only the selected group is read.
+    STORAGE_BACKEND: StorageBackendType = StorageBackendType.LOCAL
     AGENT_DATA_DIR: str = Field(default_factory=_default_agent_data_dir)
     AGENT_TEMPLATE_DIR: str = _default_agent_template_dir()
     STORAGE_LOCAL_ROOT: str = Field(default_factory=_default_agent_data_dir)
@@ -382,6 +399,18 @@ class Settings(BaseSettings):
     GCS_MAX_POOL_CONNECTIONS: int = Field(default=50, ge=1)
     # Threads the storage lane runs blocking GCS calls on; capped at GCS_MAX_POOL_CONNECTIONS.
     GCS_THREAD_LANE_SIZE: int = Field(default=32, ge=1)
+    # Cloudflare R2 (STORAGE_BACKEND=cloudflare-r2). A blank bucket, account id (or jurisdiction endpoint URL) or
+    # credential is refused when the backend is created. The presigned-URL lifetime is capped at the 7 days R2 allows.
+    R2_BUCKET: str = ""
+    R2_ACCOUNT_ID: str = ""
+    R2_ENDPOINT_URL: str = ""
+    R2_ACCESS_KEY_ID: str = ""
+    R2_SECRET_ACCESS_KEY: str = ""
+    R2_PREFIX: str = "agents"
+    R2_PRESIGN_TTL_SECONDS: int = Field(default=3600, ge=1, le=604_800)
+    R2_MAX_POOL_CONNECTIONS: int = Field(default=50, ge=1)
+    # Threads the storage lane runs blocking R2 calls on; capped at R2_MAX_POOL_CONNECTIONS.
+    R2_THREAD_LANE_SIZE: int = Field(default=32, ge=1)
     # Largest file the editor, the text and CSV previews and the enterprise knowledge base content read take into memory,
     # and the most text one save may carry. A larger file answers 413 `file_too_large` and is downloaded instead.
     WORKSPACE_FILE_CONTENT_MAX_BYTES: int = Field(default=1048576, gt=0, le=67108864)
