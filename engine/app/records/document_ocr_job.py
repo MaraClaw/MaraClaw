@@ -4,6 +4,7 @@ import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 from typing import Final
 from uuid import UUID
 
@@ -22,6 +23,19 @@ class NewDocumentOcrJob:
     filename: str
     content_sha256: str
     size_bytes: int
+
+
+# The most scans one owner (an agent, or a company's knowledge base) holds pending or running at once. A job that
+# settled stops counting at once; the original of a scan refused for it stays stored.
+OWNER_OUTSTANDING_LIMIT: Final = 8
+
+
+class DocumentOcrAdmission(StrEnum):
+    """What queueing a scan came to: queued now, already queued or running for these bytes, or refused at the limit."""
+
+    ADMITTED = "admitted"
+    ACTIVE = "active"
+    CAPACITY = "capacity"
 
 
 @dataclass(frozen=True, slots=True)

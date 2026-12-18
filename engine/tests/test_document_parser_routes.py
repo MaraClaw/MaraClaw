@@ -26,6 +26,7 @@ from app.config import get_settings
 from app.core.domain.documents import DocumentOcrState, DocumentScope, DocumentType
 from app.dao.document_ocr_job_dao import document_ocr_job_dao
 from app.records.document_ocr_job import (
+    DocumentOcrAdmission,
     DocumentOcrOccupied,
     DocumentOcrOutput,
     DocumentOcrPublication,
@@ -128,16 +129,21 @@ class OcrJobs:
 
     def __init__(self) -> None:
         self.queued: list[dict[str, Any]] = []
+        self.attempts: list[dict[str, Any]] = []
+        self.admission = DocumentOcrAdmission.ADMITTED
         self.inputs: dict[JobInput, DocumentOcrResult] = {}
         self.input_lookups: list[JobInput] = []
         self.enqueue_error: Exception | None = None
         self.input_error: Exception | None = None
 
-    async def enqueue(self, **job: Any) -> bool:
+    async def enqueue(self, **job: Any) -> DocumentOcrAdmission:
+        """Answer ``admission`` for every attempt; only an admitted scan becomes a queued job."""
         if self.enqueue_error is not None:
             raise self.enqueue_error
-        self.queued.append(job)
-        return True
+        self.attempts.append(job)
+        if self.admission == DocumentOcrAdmission.ADMITTED:
+            self.queued.append(job)
+        return self.admission
 
     async def result(
         self,
@@ -1410,7 +1416,7 @@ async def test_queue_ocr_for_scanned_when_given_the_size_and_digest_then_the_job
         size_bytes=19,
     )
 
-    assert queued is True
+    assert queued == DocumentOcrAdmission.ADMITTED
     assert [(job["content_sha256"], job["size_bytes"]) for job in ocr_jobs.queued] == [(digest, 19)]
 
 

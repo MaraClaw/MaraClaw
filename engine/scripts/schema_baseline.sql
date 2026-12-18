@@ -3240,6 +3240,11 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document
     ON document_ocr_jobs (settled_at, id) WHERE settled_at IS NOT NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_agent ON document_ocr_jobs (agent_id)$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_tenant ON document_ocr_jobs (tenant_id)$ddl$);
+-- What an owner holds against its admission limit: the pending and running jobs of one agent, or of one company's
+-- knowledge base. An owner is its scope and its id, because an agent's id and a company's id come from two tables and
+-- may be equal. An enqueue counts them, so the count never reads the settled rows kept until the retention purge.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_outstanding_owner
+    ON document_ocr_jobs (scope, (COALESCE(agent_id, tenant_id))) WHERE state IN ('pending', 'running')$ddl$);
 
 -- The inference output of one OCR job, kept until the job settles so that a failed publish retries the write and never
 -- the model. Keyed by the job alone and never looked up by digest, so it cannot become a shared OCR cache. The identity

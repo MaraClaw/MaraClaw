@@ -1,5 +1,6 @@
 import hashlib
 import importlib
+from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -19,6 +20,7 @@ from app.db.errors import CheckViolationError, DbError, ForeignKeyViolationError
 from app.db.session import connection_ctx
 from app.records.document_ocr_job import (
     OCR_CHECKPOINT_MAX_BYTES,
+    DocumentOcrAdmission,
     DocumentOcrCheckpoint,
     DocumentOcrCheckpointIdentity,
     DocumentOcrInput,
@@ -89,6 +91,11 @@ async def states(db: PersistenceDB) -> list[DocumentOcrState]:
     return [DocumentOcrState(str(row["state"])) for row in rows]
 
 
+async def admit(scan: NewDocumentOcrJob) -> None:
+    """Queue a scan its owner has room for: it must come out as new work, not as a repeat or a refusal."""
+    assert await jobs.enqueue(scan) == DocumentOcrAdmission.ADMITTED
+
+
 STALE_OUTPUT = output_at(SIDECARS[1], b"# Read by the holder whose lease lapsed")
 type PublicationColumns = tuple[object, object, object, object]
 NOT_PUBLISHED: PublicationColumns = (None, None, None, None)
@@ -108,17 +115,17 @@ async def stored_publication(db: PersistenceDB) -> PublicationColumns:
 async def test_enqueue_is_idempotent_while_the_same_original_is_active(broadcast_db: PersistenceDB) -> None:
     # Given one queued scan.
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    assert await jobs.enqueue(new_job(agent_id=agent_id)) == DocumentOcrAdmission.ADMITTED
     # When the same bytes under the same key are queued again, or while it runs.
-    assert not await jobs.enqueue(new_job(agent_id=agent_id))
+    assert await jobs.enqueue(new_job(agent_id=agent_id)) == DocumentOcrAdmission.ACTIVE
     first = await claim_one(broadcast_db)
-    assert not await jobs.enqueue(new_job(agent_id=agent_id))
+    assert await jobs.enqueue(new_job(agent_id=agent_id)) == DocumentOcrAdmission.ACTIVE
     # Then no second job exists, but a replacement upload (other bytes) is its own job.
     assert await states(broadcast_db) == [DocumentOcrState.RUNNING]
-    assert await jobs.enqueue(new_job(agent_id=agent_id, data=b"replacement"))
+    assert await jobs.enqueue(new_job(agent_id=agent_id, data=b"replacement")) == DocumentOcrAdmission.ADMITTED
     # And once the first settles, the same bytes can be queued again.
     assert await jobs.mark_done(first, PUBLISHED, now=await database_now(broadcast_db))
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    assert await jobs.enqueue(new_job(agent_id=agent_id)) == DocumentOcrAdmission.ADMITTED
     assert sorted(await states(broadcast_db)) == [
         DocumentOcrState.DONE,
         DocumentOcrState.PENDING,
@@ -129,7 +136,7 @@ async def test_enqueue_is_idempotent_while_the_same_original_is_active(broadcast
 async def test_concurrent_enqueues_of_one_original_create_exactly_one_job(broadcast_db: PersistenceDB) -> None:
     # Given six requests racing to queue the same upload.
     _, agent_id = await owner(broadcast_db)
-    created: list[bool] = []
+    created: list[DocumentOcrAdmission] = []
 
     async def enqueue() -> None:
         created.append(await jobs.enqueue(new_job(agent_id=agent_id)))
@@ -139,7 +146,7 @@ async def test_concurrent_enqueues_of_one_original_create_exactly_one_job(broadc
         for _ in range(6):
             tasks.start_soon(enqueue)
     # Then one created the job and the others reported it already queued.
-    assert sorted(created) == [False] * 5 + [True]
+    assert Counter(created) == {DocumentOcrAdmission.ADMITTED: 1, DocumentOcrAdmission.ACTIVE: 5}
     assert await states(broadcast_db) == [DocumentOcrState.PENDING]
 
 
@@ -151,15 +158,18 @@ async def test_the_service_stores_only_the_id_its_scope_uses(broadcast_db: Persi
         (DocumentScope.ENTERPRISE, "enterprise/kb.pdf"),
     ]
     for scope, key in cases:
-        assert await enqueue_document_ocr(
-            scope=scope,
-            agent_id=agent_id,
-            tenant_id=tenant_id,
-            storage_key=key,
-            sidecar_keys=SIDECARS,
-            filename="scan.pdf",
-            content_sha256=hashlib.sha256(ORIGINAL).hexdigest(),
-            size_bytes=len(ORIGINAL),
+        assert (
+            await enqueue_document_ocr(
+                scope=scope,
+                agent_id=agent_id,
+                tenant_id=tenant_id,
+                storage_key=key,
+                sidecar_keys=SIDECARS,
+                filename="scan.pdf",
+                content_sha256=hashlib.sha256(ORIGINAL).hexdigest(),
+                size_bytes=len(ORIGINAL),
+            )
+            == DocumentOcrAdmission.ADMITTED
         )
     # Then each row keeps only its own owner.
     rows = await broadcast_db.admin.fetchall("SELECT scope, agent_id, tenant_id FROM document_ocr_jobs ORDER BY scope")
@@ -176,15 +186,18 @@ async def test_enqueue_joins_the_callers_transaction(broadcast_db: PersistenceDB
 
     async def rolled_back_request() -> None:
         async with connection_ctx():
-            assert await enqueue_document_ocr(
-                scope=DocumentScope.AGENT,
-                agent_id=agent_id,
-                tenant_id=None,
-                storage_key=KEY,
-                sidecar_keys=list(SIDECARS),
-                filename="scan.pdf",
-                content_sha256=hashlib.sha256(ORIGINAL).hexdigest(),
-                size_bytes=len(ORIGINAL),
+            assert (
+                await enqueue_document_ocr(
+                    scope=DocumentScope.AGENT,
+                    agent_id=agent_id,
+                    tenant_id=None,
+                    storage_key=KEY,
+                    sidecar_keys=list(SIDECARS),
+                    filename="scan.pdf",
+                    content_sha256=hashlib.sha256(ORIGINAL).hexdigest(),
+                    size_bytes=len(ORIGINAL),
+                )
+                == DocumentOcrAdmission.ADMITTED
             )
             assert await input_state(scan) == DocumentOcrState.PENDING
             raise RuntimeError("request rollback")
@@ -231,7 +244,7 @@ async def test_the_schema_rejects_inconsistent_rows(broadcast_db: PersistenceDB,
 async def test_the_schema_ties_state_to_the_claim_and_the_settlement(broadcast_db: PersistenceDB) -> None:
     # Given a pending job.
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await admit(new_job(agent_id=agent_id))
     # Then a claim token needs a lease, a running state needs a claim, and a settled state needs its timestamp.
     for statement in (
         "UPDATE document_ocr_jobs SET claim_token = gen_random_uuid()",
@@ -247,7 +260,7 @@ async def test_the_schema_ties_state_to_the_claim_and_the_settlement(broadcast_d
 async def done_with_an_output(db: PersistenceDB) -> None:
     """Queue a scan under an agent and settle it as done with the output at the first sidecar name."""
     _, agent_id = await owner(db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await admit(new_job(agent_id=agent_id))
     await make_due(db)
     assert await jobs.mark_done(await claim_one(db), PUBLISHED, now=await database_now(db))
 
@@ -283,7 +296,7 @@ async def test_the_schema_refuses_a_publication_on_a_job_that_is_not_done(
 ) -> None:
     # Given a job that is pending, or settled without text.
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await admit(new_job(agent_id=agent_id))
     if state == DocumentOcrState.EMPTY:
         await make_due(broadcast_db)
         assert await jobs.mark_empty(await claim_one(broadcast_db), now=await database_now(broadcast_db))
@@ -298,7 +311,7 @@ async def test_the_schema_accepts_a_done_job_without_a_publication_an_occupied_o
 ) -> None:
     # Given a pending job.
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await admit(new_job(agent_id=agent_id))
     # Then a done job may carry no publication (a historical one), a collision, or either candidate name.
     await broadcast_db.admin.execute("UPDATE document_ocr_jobs SET state = 'done', settled_at = now()")
     assert await stored_publication(broadcast_db) == NOT_PUBLISHED
@@ -316,8 +329,8 @@ async def test_the_schema_accepts_a_done_job_without_a_publication_an_occupied_o
 async def test_a_claim_leases_the_oldest_due_job_and_counts_the_attempt(broadcast_db: PersistenceDB) -> None:
     # Given two queued scans.
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id, storage_key="a/one.pdf"))
-    assert await jobs.enqueue(new_job(agent_id=agent_id, storage_key="a/two.pdf"))
+    await admit(new_job(agent_id=agent_id, storage_key="a/one.pdf"))
+    await admit(new_job(agent_id=agent_id, storage_key="a/two.pdf"))
     await make_due(broadcast_db)
     now = await database_now(broadcast_db)
     # When two claims run.
@@ -335,7 +348,7 @@ async def test_concurrent_claims_are_exclusive(broadcast_db: PersistenceDB) -> N
     # Given three due jobs and eight workers claiming at once.
     _, agent_id = await owner(broadcast_db)
     for index in range(3):
-        assert await jobs.enqueue(new_job(agent_id=agent_id, storage_key=f"a/{index}.pdf"))
+        await admit(new_job(agent_id=agent_id, storage_key=f"a/{index}.pdf"))
     await make_due(broadcast_db)
     now = await database_now(broadcast_db)
     claimed: list[DocumentOcrJobRecord | None] = []
@@ -355,8 +368,8 @@ async def test_concurrent_claims_are_exclusive(broadcast_db: PersistenceDB) -> N
 async def test_a_claim_skips_a_job_locked_by_another_transaction(broadcast_db: PersistenceDB) -> None:
     # Given two due jobs, one of them row-locked elsewhere.
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id, storage_key="a/one.pdf"))
-    assert await jobs.enqueue(new_job(agent_id=agent_id, storage_key="a/two.pdf"))
+    await admit(new_job(agent_id=agent_id, storage_key="a/one.pdf"))
+    await admit(new_job(agent_id=agent_id, storage_key="a/two.pdf"))
     await make_due(broadcast_db)
     async with connection_ctx() as db:
         await db.execute("SELECT id FROM document_ocr_jobs WHERE storage_key = 'a/one.pdf' FOR UPDATE")
@@ -371,7 +384,7 @@ async def test_a_running_job_is_not_claimable_until_its_lease_lapses_and_the_old
 ) -> None:
     # Given a claimed job.
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await admit(new_job(agent_id=agent_id))
     await make_due(broadcast_db)
     now = await database_now(broadcast_db)
     stale = await claim_one(broadcast_db, at=now)
@@ -399,7 +412,7 @@ async def test_a_running_job_is_not_claimable_until_its_lease_lapses_and_the_old
 async def test_a_lapsed_holder_nobody_reclaimed_can_still_renew_and_settle(broadcast_db: PersistenceDB) -> None:
     # Given a job whose lease lapsed without another worker taking it (a long database stall).
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await admit(new_job(agent_id=agent_id))
     await make_due(broadcast_db)
     now = await database_now(broadcast_db)
     claim = await claim_one(broadcast_db, at=now)
@@ -412,7 +425,7 @@ async def test_a_lapsed_holder_nobody_reclaimed_can_still_renew_and_settle(broad
 async def test_renewing_moves_the_lease_expiry(broadcast_db: PersistenceDB) -> None:
     # Given a claimed job.
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await admit(new_job(agent_id=agent_id))
     await make_due(broadcast_db)
     now = await database_now(broadcast_db)
     claim = await claim_one(broadcast_db, at=now)
@@ -427,7 +440,7 @@ async def test_renewing_moves_the_lease_expiry(broadcast_db: PersistenceDB) -> N
 async def test_retry_waits_for_its_backoff_and_fails_at_the_attempt_limit(broadcast_db: PersistenceDB) -> None:
     # Given a job with two attempts allowed.
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await admit(new_job(agent_id=agent_id))
     await make_due(broadcast_db)
     now = await database_now(broadcast_db)
     first = await claim_one(broadcast_db, at=now, max_attempts=2)
@@ -452,7 +465,7 @@ async def test_a_lapsed_lease_past_the_attempt_limit_fails_the_job_instead_of_ru
 ) -> None:
     # Given a job that already used its only attempt and whose worker died.
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await admit(new_job(agent_id=agent_id))
     await make_due(broadcast_db)
     now = await database_now(broadcast_db)
     _ = await claim_one(broadcast_db, at=now, max_attempts=1)
@@ -491,7 +504,7 @@ async def test_the_input_lookup_finds_the_job_for_these_exact_bytes_in_every_sta
     assert await jobs.latest_for_input(input_of(scan)) is None
     assert await input_state(scan) is None
     # When it is queued, claimed and settled, then the lookup finds that job in each state.
-    assert await jobs.enqueue(scan)
+    await admit(scan)
     queued = await jobs.latest_for_input(input_of(scan))
     assert queued is not None
     assert (queued.state, queued.storage_key, queued.content_sha256) == (
@@ -507,7 +520,7 @@ async def test_the_input_lookup_finds_the_job_for_these_exact_bytes_in_every_sta
     # And so does every other way a job ends, none of them with a publication.
     for state in (DocumentOcrState.EMPTY, DocumentOcrState.SUPERSEDED, DocumentOcrState.FAILED):
         other = new_job(agent_id=agent_id, storage_key=f"agent/inbox/{state.value}.pdf")
-        assert await jobs.enqueue(other)
+        await admit(other)
         await make_due(broadcast_db)
         claim = await claim_one(broadcast_db)
         now = await database_now(broadcast_db)
@@ -532,7 +545,7 @@ async def test_the_result_carries_exactly_the_publication_the_settlement_recorde
     # Given a scan settled done with the publication.
     _, agent_id = await owner(broadcast_db)
     scan = new_job(agent_id=agent_id)
-    assert await jobs.enqueue(scan)
+    await admit(scan)
     await make_due(broadcast_db)
     assert await jobs.mark_done(await claim_one(broadcast_db), publication, now=await database_now(broadcast_db))
     # Then the result of these bytes reads it back whole, and the row holds the key and identity, never the text.
@@ -549,13 +562,13 @@ async def test_the_input_lookup_follows_the_newest_job_for_the_same_bytes(broadc
     # Given a scan whose job is done.
     _, agent_id = await owner(broadcast_db)
     scan = new_job(agent_id=agent_id)
-    assert await jobs.enqueue(scan)
+    await admit(scan)
     await make_due(broadcast_db)
     done = await claim_one(broadcast_db)
     assert await jobs.mark_done(done, PUBLISHED, now=await database_now(broadcast_db))
     assert await input_state(scan) == DocumentOcrState.DONE
     # When the same bytes are queued again, then the newer job is what the lookup reports.
-    assert await jobs.enqueue(scan)
+    await admit(scan)
     newest = await jobs.latest_for_input(input_of(scan))
     assert newest is not None
     assert (newest.state, newest.id != done.id) == (DocumentOcrState.PENDING, True)
@@ -566,11 +579,11 @@ async def test_the_input_lookup_keeps_other_bytes_under_the_same_key_apart(broad
     _, agent_id = await owner(broadcast_db)
     original = new_job(agent_id=agent_id)
     replacement = new_job(agent_id=agent_id, data=b"replacement")
-    assert await jobs.enqueue(original)
+    await admit(original)
     await make_due(broadcast_db)
     claim = await claim_one(broadcast_db)
     assert await jobs.mark_empty(claim, now=await database_now(broadcast_db))
-    assert await jobs.enqueue(replacement)
+    await admit(replacement)
     # Then each input reports only its own job, whichever was queued later.
     assert await input_state(replacement) == DocumentOcrState.PENDING
     assert await input_state(original) == DocumentOcrState.EMPTY
@@ -583,12 +596,12 @@ async def test_the_input_lookup_never_crosses_scopes_or_owners(broadcast_db: Per
     tenant_id, agent_id = await owner(broadcast_db)
     other_tenant, other_agent = await owner(broadcast_db)
     agent_scan = new_job(agent_id=agent_id)
-    assert await jobs.enqueue(agent_scan)
+    await admit(agent_scan)
     await make_due(broadcast_db)
     claim = await claim_one(broadcast_db)
     assert await jobs.mark_done(claim, PUBLISHED, now=await database_now(broadcast_db))
     company_scan = new_job(tenant_id=tenant_id)
-    assert await jobs.enqueue(company_scan)
+    await admit(company_scan)
     # Then each scope finds its own job.
     assert await input_state(agent_scan) == DocumentOcrState.DONE
     assert await input_state(company_scan) == DocumentOcrState.PENDING
@@ -617,10 +630,10 @@ async def test_the_input_lookup_forgets_a_job_once_it_is_purged(broadcast_db: Pe
     old = new_job(agent_id=agent_id)
     fresh = new_job(agent_id=agent_id, storage_key="agent/inbox/fresh.pdf")
     now = await database_now(broadcast_db)
-    assert await jobs.enqueue(old)
+    await admit(old)
     await make_due(broadcast_db)
     assert await jobs.mark_done(await claim_one(broadcast_db, at=now), PUBLISHED, now=now - timedelta(days=40))
-    assert await jobs.enqueue(fresh)
+    await admit(fresh)
     await make_due(broadcast_db)
     assert await jobs.mark_done(await claim_one(broadcast_db, at=now), PUBLISHED, now=now)
     # When the purge runs at the retention cutoff.
@@ -656,7 +669,7 @@ async def test_purge_removes_only_old_settled_jobs_within_its_limit(broadcast_db
     # Given an old and a fresh settled job, a running job and a pending one.
     _, agent_id = await owner(broadcast_db)
     for index in range(4):
-        assert await jobs.enqueue(new_job(agent_id=agent_id, storage_key=f"a/{index}.pdf"))
+        await admit(new_job(agent_id=agent_id, storage_key=f"a/{index}.pdf"))
     await make_due(broadcast_db)
     now = await database_now(broadcast_db)
     old = await claim_one(broadcast_db, at=now)
@@ -689,7 +702,7 @@ async def test_deleting_an_agent_or_a_tenant_deletes_its_jobs_and_the_results_th
     ]
     now = await database_now(broadcast_db)
     for scan in scans:
-        assert await jobs.enqueue(scan)
+        await admit(scan)
     await make_due(broadcast_db)
     for _ in scans:
         assert await jobs.mark_done(await claim_one(broadcast_db, at=now), PUBLISHED, now=now)
@@ -719,7 +732,7 @@ def seams(monkeypatch: pytest.MonkeyPatch) -> tuple[FakeStorage, FakeOCR, FakeSe
 
 async def queued_claim(db: PersistenceDB, *, attempts_used: int = 0) -> DocumentOcrJobRecord:
     _, agent_id = await owner(db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await admit(new_job(agent_id=agent_id))
     await make_due(db)
     if attempts_used:
         await db.admin.execute("UPDATE document_ocr_jobs SET attempts = %(n)s", {"n": attempts_used})
@@ -762,7 +775,7 @@ async def test_a_published_output_is_what_the_result_of_the_same_bytes_names_in_
     storage.files[SIDECARS[0]] = b"handwritten notes"
     tenant_id, agent_id = await owner(broadcast_db)
     scan = new_job(agent_id=agent_id) if scope == DocumentScope.AGENT else new_job(tenant_id=tenant_id)
-    assert await jobs.enqueue(scan)
+    await admit(scan)
     await make_due(broadcast_db)
     # When the worker runs it.
     await worker._run(await claim_one(broadcast_db))
@@ -958,7 +971,7 @@ async def test_a_checkpoint_stays_with_its_job_across_a_retry_and_follows_the_ne
 ) -> None:
     # Given a claimed job holding a checkpoint it saved.
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await admit(new_job(agent_id=agent_id))
     await make_due(broadcast_db)
     now = await database_now(broadcast_db)
     first = await claim_one(broadcast_db, at=now)
@@ -986,7 +999,7 @@ async def test_a_lapsed_holder_nobody_reclaimed_can_still_save_load_and_settle_a
 ) -> None:
     # Given a job whose lease lapsed without another worker taking it (a long database stall).
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await admit(new_job(agent_id=agent_id))
     await make_due(broadcast_db)
     now = await database_now(broadcast_db)
     claim = await claim_one(broadcast_db, at=now)
@@ -1006,7 +1019,7 @@ async def test_a_lapsed_holder_nobody_reclaimed_can_still_save_load_and_settle_a
 async def test_every_terminal_settlement_clears_the_checkpoint(broadcast_db: PersistenceDB, settlement: str) -> None:
     # Given a claimed job on its last attempt, with a checkpoint.
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await admit(new_job(agent_id=agent_id))
     await make_due(broadcast_db)
     now = await database_now(broadcast_db)
     claim = await claim_one(broadcast_db, at=now, max_attempts=1)
@@ -1031,7 +1044,7 @@ async def test_every_terminal_settlement_clears_the_checkpoint(broadcast_db: Per
 async def test_a_settlement_by_a_stale_holder_leaves_the_checkpoint_alone(broadcast_db: PersistenceDB) -> None:
     # Given a checkpoint saved by a holder whose lease lapsed, and a second worker that reclaimed the job.
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await admit(new_job(agent_id=agent_id))
     await make_due(broadcast_db)
     now = await database_now(broadcast_db)
     stale = await claim_one(broadcast_db, at=now)
@@ -1053,7 +1066,7 @@ async def test_the_checkpoint_is_cleared_in_the_same_transaction_as_the_state_ch
 ) -> None:
     # Given a claimed job with a checkpoint, and a database that refuses to delete checkpoints.
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await admit(new_job(agent_id=agent_id))
     await make_due(broadcast_db)
     now = await database_now(broadcast_db)
     claim = await claim_one(broadcast_db, at=now, max_attempts=1)
@@ -1091,7 +1104,7 @@ async def test_the_checkpoint_is_cleared_in_the_same_transaction_as_the_state_ch
 async def test_a_retry_keeps_the_checkpoint_until_the_attempts_are_spent(broadcast_db: PersistenceDB) -> None:
     # Given a job with two attempts allowed and a checkpoint saved on the first.
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await admit(new_job(agent_id=agent_id))
     await make_due(broadcast_db)
     now = await database_now(broadcast_db)
     first = await claim_one(broadcast_db, at=now, max_attempts=2)
@@ -1112,7 +1125,7 @@ async def test_attempt_exhaustion_clears_only_the_checkpoints_of_the_jobs_it_fai
     # Given three claimed jobs, each with a checkpoint: one will lapse past the limit, one waits pending past it.
     _, agent_id = await owner(broadcast_db)
     for name in ("lapsed", "waiting", "reclaimable"):
-        assert await jobs.enqueue(new_job(agent_id=agent_id, storage_key=f"a/{name}.pdf"))
+        await admit(new_job(agent_id=agent_id, storage_key=f"a/{name}.pdf"))
     await make_due(broadcast_db)
     now = await database_now(broadcast_db)
     claims = {claim.storage_key: claim for claim in [await claim_one(broadcast_db, at=now) for _ in range(3)]}
@@ -1175,7 +1188,7 @@ async def test_attempt_exhaustion_clears_a_checkpoint_that_lands_after_it_failed
 ) -> None:
     # Given a claimed job on its last attempt whose lease lapsed, so the next claim fails it.
     _, agent_id = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id))
+    await admit(new_job(agent_id=agent_id))
     await make_due(broadcast_db)
     now = await database_now(broadcast_db)
     claim = await claim_one(broadcast_db, at=now, max_attempts=1)
@@ -1204,9 +1217,9 @@ async def test_deleting_an_agent_or_a_tenant_deletes_the_checkpoints_of_its_jobs
     # Given an agent job, an enterprise job of the same tenant and another tenant's job, each with a checkpoint.
     tenant_id, agent_id = await owner(broadcast_db)
     _, other_agent = await owner(broadcast_db)
-    assert await jobs.enqueue(new_job(agent_id=agent_id, storage_key="a/agent.pdf"))
-    assert await jobs.enqueue(new_job(tenant_id=tenant_id, storage_key="enterprise/kb.pdf"))
-    assert await jobs.enqueue(new_job(agent_id=other_agent, storage_key="a/other.pdf"))
+    await admit(new_job(agent_id=agent_id, storage_key="a/agent.pdf"))
+    await admit(new_job(tenant_id=tenant_id, storage_key="enterprise/kb.pdf"))
+    await admit(new_job(agent_id=other_agent, storage_key="a/other.pdf"))
     await make_due(broadcast_db)
     now = await database_now(broadcast_db)
     claims = {claim.storage_key: claim for claim in [await claim_one(broadcast_db, at=now) for _ in range(3)]}
@@ -1382,7 +1395,7 @@ async def settled_jobs_of_every_kind(db: PersistenceDB) -> list[NewDocumentOcrJo
         for name in ("published", "occupied", "failed", "pending")
     ]
     for scan in scans:
-        assert await jobs.enqueue(scan)
+        await admit(scan)
     await make_due(db)
     now = await database_now(db)
     first, second, third = [await claim_one(db, at=now) for _ in range(3)]

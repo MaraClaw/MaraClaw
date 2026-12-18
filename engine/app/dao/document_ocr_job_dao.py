@@ -13,7 +13,9 @@ from app.db.connection import DbConnection
 from app.db.pool import get_pool
 from app.db.session import transaction
 from app.records.document_ocr_job import (
+    OWNER_OUTSTANDING_LIMIT,
     PUBLICATION_COLUMNS,
+    DocumentOcrAdmission,
     DocumentOcrCheckpoint,
     DocumentOcrInput,
     DocumentOcrJobRecord,
@@ -68,16 +70,40 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
     # A claim token changes on every reclaim, so the token alone fences a holder whose lease lapsed unclaimed.
     _FENCE: ClassVar[str] = "id = %(id)s AND claim_token = %(claim_token)s AND state = 'running'"
 
-    async def enqueue(self, job: NewDocumentOcrJob) -> bool:
-        """Join the caller's transaction; False when the same original already has an active job."""
+    async def enqueue(self, job: NewDocumentOcrJob) -> DocumentOcrAdmission:
+        """Join the caller's transaction and queue the job, unless its owner already holds its limit of active jobs.
+
+        ``ACTIVE`` is the same original already queued or running, which is reused at the limit too. ``CAPACITY`` is
+        any other scan while the owner holds ``OWNER_OUTSTANDING_LIMIT`` active jobs: nothing is inserted then. An
+        owner is a scope and an id: an agent's id and a company's may be equal, and then they are two owners.
+        """
+        owner_id = job.agent_id or job.tenant_id
         async with self.session() as db:
-            row = await db.fetchone(
-                """INSERT INTO document_ocr_jobs
-                   (id, scope, agent_id, tenant_id, storage_key, sidecar_keys, filename, content_sha256, size_bytes)
-                   VALUES (%(id)s, %(scope)s, %(agent_id)s, %(tenant_id)s, %(storage_key)s, %(sidecar_keys)s,
-                           %(filename)s, %(content_sha256)s, %(size_bytes)s)
-                   ON CONFLICT (storage_key, content_sha256) WHERE state IN ('pending', 'running') DO NOTHING
-                   RETURNING id""",
+            # One owner's submissions take turns here until the caller's transaction ends, and the count below is a
+            # statement of its own, so it starts after the lock is won and sees every submission admitted before it.
+            await db.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%(key)s, 0))",
+                {"key": f"document_ocr:admit:{job.scope.value}:{owner_id}"},
+            )
+            admission = await db.fetchval(
+                """WITH admitted AS (
+                       INSERT INTO document_ocr_jobs
+                       (id, scope, agent_id, tenant_id, storage_key, sidecar_keys, filename, content_sha256, size_bytes)
+                       SELECT %(id)s, %(scope)s, %(agent_id)s::uuid, %(tenant_id)s::uuid, %(storage_key)s,
+                              %(sidecar_keys)s, %(filename)s, %(content_sha256)s, %(size_bytes)s
+                       WHERE (SELECT count(*) FROM document_ocr_jobs
+                              WHERE scope = %(scope)s AND COALESCE(agent_id, tenant_id) = %(owner_id)s
+                                AND state IN ('pending', 'running'))
+                             < %(limit)s
+                       ON CONFLICT (storage_key, content_sha256) WHERE state IN ('pending', 'running') DO NOTHING
+                       RETURNING id
+                   ) SELECT CASE
+                       WHEN EXISTS (SELECT 1 FROM admitted) THEN 'admitted'
+                       WHEN EXISTS (SELECT 1 FROM document_ocr_jobs
+                                    WHERE storage_key = %(storage_key)s AND content_sha256 = %(content_sha256)s
+                                      AND state IN ('pending', 'running')) THEN 'active'
+                       ELSE 'capacity'
+                   END""",
                 {
                     "id": uuid4(),
                     "scope": job.scope.value,
@@ -88,9 +114,11 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
                     "filename": job.filename,
                     "content_sha256": job.content_sha256,
                     "size_bytes": job.size_bytes,
+                    "owner_id": owner_id,
+                    "limit": OWNER_OUTSTANDING_LIMIT,
                 },
             )
-        return row is not None
+        return DocumentOcrAdmission(admission)
 
     async def latest_for_input(self, job_input: DocumentOcrInput) -> DocumentOcrJobRecord | None:
         """The newest job for exactly this original in this scope, in any state; None when there is none."""
