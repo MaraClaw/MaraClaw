@@ -17,7 +17,7 @@ Scope: query-option factories, context providers, session ownership and consumer
 - `invitation-options.ts`: tenant-keyed invitation history, send and revoke.
 - `broadcast-options.ts`: broadcast email-status and job-status polling (`broadcastJobStatusOptions(owner, id)` runs the read through `runOwned`).
 - `grok-subscription-options.ts`: the Grok sign-in status poll (`grokSubscriptionStatusOptions(session)`).
-- `resource-pressure-options.ts`: parsed-filter summary and cursor-page episode reads (`['admin-resource-pressure', ...]`, `retry: false`).
+- `resource-pressure-options.ts`: parsed-filter summary (single-company detail), company summary pages keyed by filters and cursor (`'summary-page'`) and cursor-page episode reads (`['admin-resource-pressure', ...]`, `retry: false`).
 - `organization-plan-options.ts`: the public plan catalog read (`['organization-plans']`, `retry: false`) behind the create-company form's plan summaries.
 - `clawbook-options.ts`: Clawbook post pages and per-post comment pages (infinite, cursor `null` first, no retry).
 - `company-options.ts`: company reads and mutations; `companyRuntimeOptions` keys runtime pages by company and cursor, forwards the signal and disables retries. Picker reads live under `['admin-companies', 'options', ...]`: `companyOptionsBrowseOptions` (infinite, load more by `next_cursor`), `companyOptionsSearchOptions(q)` (one ranked page keyed by the trimmed query, skipped when empty, no load more) and `companyOptionByIdOptions(id)` (`getTenant`, 404 is `null`, a non-UUID is never sent; `isCompanyId`).
