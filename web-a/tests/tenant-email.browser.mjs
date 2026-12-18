@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { expect } from '@playwright/test'
-import { createEmailHarness, tenantA, tenantB } from './tenant-email-browser-harness.mjs'
+import { TenantEmailTestBusyError, TenantEmailTestUnconfirmedError } from '../src/lib/tenant-email-api.ts'
+import { vietnamese } from '../src/lib/translations.ts'
+import { capacityRefusal, createEmailHarness, tenantA, tenantB } from './tenant-email-browser-harness.mjs'
 
 async function replaceMembership(page, state, tenant) {
   state.user = { ...state.user, tenant_id: tenant }
@@ -16,12 +18,13 @@ try {
     const getGate = Promise.withResolvers()
     await harness.scenario({ name: `${width}-${scheme}-after`, width, scheme, getGate, getStatus: 503 }, async (page, state, capture) => {
       const section = page.getByRole('region', { name: 'Organization SMTP', exact: true })
+      const errors = page.locator('[data-sonner-toast][data-type="error"]')
       // Given: a genesis PA is restricted to its own MaraClaw membership, without a picker.
       await expect(section.getByRole('combobox')).toHaveCount(0)
       await expect(section.getByText('Loading SMTP settings…', { exact: true })).toBeVisible()
       await capture('loading')
       getGate.resolve()
-      await expect(section.getByRole('alert')).toBeVisible()
+      await expect(errors).toHaveCount(1)
       await capture('load-error')
       state.getGate = null; state.getStatus = 200
       await section.getByRole('button', { name: 'Retry loading SMTP settings' }).click()
@@ -52,7 +55,7 @@ try {
       await capture('save-pending')
       state.putGate.resolve()
       // Then: failure retains the local draft; success clears plaintext and persists across reload.
-      await expect(section.getByRole('alert')).toContainText('422')
+      await expect(errors.filter({ hasText: '(422)' })).toHaveCount(1)
       await expect(name).toHaveValue('Updated sender'); await expect(password).toHaveValue('synthetic-only-secret')
       await capture('save-error')
       state.putStatus = 200; state.putGate = null
@@ -71,8 +74,34 @@ try {
       await capture('test-success')
       state.testStatus = 503
       await section.getByRole('button', { name: 'Send test email', exact: true }).click()
-      await expect(section.getByRole('alert')).toContainText('503')
+      await expect(errors.filter({ hasText: '(503)' })).toHaveCount(1)
       await capture('test-error')
+      // Given: the engine refuses a test before it starts because test capacity is full, and the form holds unsaved edits.
+      await name.fill('Unsaved busy draft'); await password.fill('busy-synthetic-secret')
+      const fieldValues = () => section.locator('input').evaluateAll((inputs) => inputs.map((input) => input.type === 'checkbox' ? input.checked : input.value))
+      const draft = await fieldValues()
+      const tests = () => state.requests.filter(({ method }) => method === 'POST').length
+      const before = tests()
+      const busy = page.locator('[data-sonner-toast]').filter({ hasText: /service is busy/ })
+      state.testStatus = 503; state.testDetail = capacityRefusal; state.putGate = Promise.withResolvers()
+      // When: duplicate clicks race before React paints pending state.
+      await section.getByRole('button', { name: 'Send test email', exact: true }).evaluate((button) => { button.click(); button.click() })
+      await expect(section.getByRole('button', { name: 'Sending test email…' })).toBeDisabled()
+      await expect.poll(tests).toBe(before + 1)
+      state.putGate.resolve(); state.putGate = null
+      // Then: one distinct busy message without the raw detail, no resend and every field kept.
+      await expect(busy).toHaveCount(1)
+      await expect(busy).not.toContainText('could not be sent')
+      await expect(page.locator('[data-sonner-toast]').filter({ hasText: capacityRefusal })).toHaveCount(0)
+      assert.deepEqual(await fieldValues(), draft)
+      assert.equal(tests(), before + 1)
+      await capture('test-busy')
+      // And: only an explicit second click asks again.
+      state.testStatus = 200; state.testDetail = null
+      await section.getByRole('button', { name: 'Send test email', exact: true }).click()
+      await expect(section.getByRole('status')).toContainText('operator@example.test')
+      assert.equal(tests(), before + 2)
+      assert.deepEqual(await fieldValues(), draft)
       await section.getByLabel('Enable organization SMTP', { exact: true }).uncheck()
       await save.click()
       await expect(section.getByText(/Organization email delivery is off\. Save and enable/)).toBeVisible()
@@ -156,7 +185,50 @@ try {
     assert.ok(state.requests.every(({ tenant }) => tenant === tenantA))
     await capture('keyboard-focus')
   })
-  for (const operation of ['save', 'read']) await harness.scenario({ name: `membership-change-${operation}`, getGate: operation === 'read' ? Promise.withResolvers() : null }, async (page, state, capture) => {
+  await harness.scenario({ name: 'busy-vietnamese', width: 390, language: 'vi' }, async (page, state, capture) => {
+    // Given: a Vietnamese-language admin whose test is refused because capacity is full.
+    const section = page.getByRole('region', { name: vietnamese['Organization SMTP'], exact: true })
+    await expect(section.getByLabel(vietnamese['SMTP host'], { exact: true })).toHaveValue('smtp.example.test')
+    state.testStatus = 503; state.testDetail = capacityRefusal
+    // When
+    await section.getByRole('button', { name: vietnamese['Send test email'], exact: true }).click()
+    // Then: the Vietnamese busy copy shows once, the English copy and the raw detail never do, and the host draft is kept.
+    const toasts = page.locator('[data-sonner-toast]')
+    await expect(toasts.filter({ hasText: vietnamese[new TenantEmailTestBusyError().key] })).toHaveCount(1)
+    await expect(toasts.filter({ hasText: /service is busy/ })).toHaveCount(0)
+    await expect(toasts.filter({ hasText: capacityRefusal })).toHaveCount(0)
+    await expect(section.getByLabel(vietnamese['SMTP host'], { exact: true })).toHaveValue('smtp.example.test')
+    assert.equal(state.requests.filter(({ method }) => method === 'POST').length, 1)
+    await capture('busy')
+  })
+  const handoffUnknown = 'The test email may have been delivered, but the mail server did not confirm it. Check your administrator inbox before testing again.'
+  for (const language of ['en', 'vi']) await harness.scenario({ name: `unconfirmed-${language}`, width: 390, language }, async (page, state, capture) => {
+    // Given: the engine began the handoff and answered 502 without a verdict, and the form holds an unsaved edit.
+    const copy = (key) => language === 'vi' ? vietnamese[key] : key
+    const section = page.getByRole('region', { name: copy('Organization SMTP'), exact: true })
+    const host = section.getByLabel(copy('SMTP host'), { exact: true })
+    const send = section.getByRole('button', { name: copy('Send test email'), exact: true })
+    const toasts = page.locator('[data-sonner-toast]')
+    const tests = () => state.requests.filter(({ method }) => method === 'POST').length
+    await expect(host).toHaveValue('smtp.example.test')
+    await host.fill('unsaved.example.test')
+    state.testStatus = 502; state.testDetail = handoffUnknown; state.putGate = Promise.withResolvers()
+    // When: duplicate clicks race before React paints pending state.
+    await send.evaluate((button) => { button.click(); button.click() })
+    await expect(section.getByRole('button', { name: copy('Sending test email…') })).toBeDisabled()
+    await expect.poll(tests).toBe(1)
+    state.putGate.resolve(); state.putGate = null
+    // Then: one distinct unconfirmed-delivery message, neither the raw detail nor the generic failure, no resend and the draft kept.
+    await expect(toasts.filter({ hasText: copy(new TenantEmailTestUnconfirmedError().key) })).toHaveCount(1)
+    await expect(toasts.filter({ hasText: handoffUnknown })).toHaveCount(0)
+    await expect(toasts.filter({ hasText: /\(502\)/ })).toHaveCount(0)
+    await expect(toasts.filter({ hasText: copy(new TenantEmailTestBusyError().key) })).toHaveCount(0)
+    await expect(host).toHaveValue('unsaved.example.test')
+    await expect(send).toBeEnabled()
+    assert.equal(tests(), 1)
+    await capture('unconfirmed')
+  })
+  for (const operation of ['save', 'read', 'test']) await harness.scenario({ name: `membership-change-${operation}`, getGate: operation === 'read' ? Promise.withResolvers() : null }, async (page, state, capture) => {
     // Given: the outgoing membership has an operation in flight.
     const section = page.getByRole('region', { name: 'Organization SMTP', exact: true })
     if (operation === 'save') {
@@ -165,8 +237,14 @@ try {
       state.putGate = Promise.withResolvers()
       await section.getByRole('button', { name: 'Save SMTP settings', exact: true }).click()
       await expect(section.getByRole('button', { name: 'Saving SMTP settings…' })).toBeDisabled()
+    } else if (operation === 'test') {
+      state.testStatus = 503; state.testDetail = capacityRefusal; state.putGate = Promise.withResolvers()
+      await section.getByRole('button', { name: 'Send test email', exact: true }).click()
+      await expect(section.getByRole('button', { name: 'Sending test email…' })).toBeDisabled()
     } else await expect(section.getByText('Loading SMTP settings…')).toBeVisible()
-    const held = state.requests.find(({ method }) => method === (operation === 'save' ? 'PUT' : 'GET'))
+    const heldMethod = { save: 'PUT', read: 'GET', test: 'POST' }[operation]
+    await expect.poll(() => state.requests.some(({ method }) => method === heldMethod)).toBe(true)
+    const held = state.requests.find(({ method }) => method === heldMethod)
     state.getGate = null
     // When: a new authenticated own membership replaces the old session.
     await replaceMembership(page, state, tenantB)
@@ -177,6 +255,13 @@ try {
     await expect(section.getByLabel('SMTP password', { exact: true })).toHaveValue('')
     await expect(section.getByRole('status')).toBeEmpty()
     await capture('late-operation-isolated')
+    if (operation === 'test') {
+      // And: the new membership tests on its own while nothing of the retired refusal shows.
+      state.testStatus = 200; state.testDetail = null
+      await section.getByRole('button', { name: 'Send test email', exact: true }).click()
+      await expect(section.getByRole('status')).toContainText('operator@example.test')
+      await expect(page.locator('[data-sonner-toast]').filter({ hasText: /service is busy/ })).toHaveCount(0)
+    }
   })
   await harness.scenario({ name: 'retired-smtp-session' }, async (page, state) => {
     // Given
