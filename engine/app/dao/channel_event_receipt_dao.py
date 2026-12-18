@@ -10,11 +10,15 @@ from app.records.channel_event_receipt import ChannelEventReceiptRecord, Channel
 
 class ChannelEventReceiptDAO:
     async def lock_conversation(self, receipt: ChannelEventReceiptRecord, conversation_id: str) -> None:
+        await self._lock((str(receipt.config_id), receipt.provider, conversation_id))
+
+    async def lock_event(self, receipt: ChannelEventReceiptRecord) -> None:
+        """Queue behind every transaction working on this native event key, then hold it until this one ends."""
+        await self._lock(("event", str(receipt.config_id), receipt.provider, receipt.event_key))
+
+    async def _lock(self, key: tuple[str, ...]) -> None:
         async with connection_ctx() as db:
-            await db.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended(%(key)s, 0))",
-                {"key": json.dumps([str(receipt.config_id), receipt.provider, conversation_id])},
-            )
+            await db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%(key)s, 0))", {"key": json.dumps(key)})
 
     async def reserve(self, receipt: ChannelEventReceiptRecord) -> bool:
         async with connection_ctx() as db:

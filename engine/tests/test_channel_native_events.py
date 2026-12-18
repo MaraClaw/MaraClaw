@@ -11,13 +11,20 @@ from tests.channel_shared_webhook_fixtures import (
     pipeline,
     webhook_pipeline,
 )
-from tests.test_channel_shared_processors import PROCESSORS, invoke_processor
+from tests.test_channel_shared_processors import PROCESSORS, deliver_dingtalk_file, installed_intakes, invoke_processor
 
 from app.api import dingtalk
 from app.core.domain.channels import ChannelType
 from app.core.json_types import JsonObject
 from app.dao.channel_config_dao import channel_config_dao
-from app.services.channels import feishu_submissions, slack_submissions, submissions, wecom_kf
+from app.services.channels import (
+    dingtalk_intake,
+    dingtalk_media,
+    feishu_submissions,
+    slack_submissions,
+    submissions,
+    wecom_kf,
+)
 from app.services.channels.stream_source import stream_source
 from app.services.channels.submissions import AcceptedChannelEvent, ChannelEvent
 
@@ -177,13 +184,12 @@ async def test_feishu_rotation_during_resource_download_forbids_storage_and_admi
 
 
 @pytest.mark.parametrize("stage", ["token", "lookup", "download"])
-async def test_dingtalk_rotation_between_external_steps_forbids_later_effects(pipeline, monkeypatch, stage):
-    from app.services import dingtalk_stream
-
+async def test_dingtalk_rotation_between_external_steps_forbids_later_effects_and_retries_under_the_new_source(
+    pipeline, monkeypatch, stage
+):
     config = pipeline[4]
     config.channel_type = ChannelType.DINGTALK
     config.app_id, config.app_secret = "app", "secret"
-    source = stream_source(config)
     calls = []
 
     async def external(name, result):
@@ -201,26 +207,26 @@ async def test_dingtalk_rotation_between_external_steps_forbids_later_effects(pi
     async def download(*args):
         return await external("download", b"image")
 
-    store, accept = AsyncMock(), AsyncMock()
-    monkeypatch.setattr(dingtalk_stream, "is_channel_event_replay", AsyncMock(return_value=False))
-    monkeypatch.setattr(dingtalk_stream.dingtalk_token_manager, "get_token", token)
-    monkeypatch.setattr(dingtalk_stream, "_get_media_download_url", lookup)
-    monkeypatch.setattr(dingtalk_stream, "_download_file", download)
-    monkeypatch.setattr(dingtalk_stream, "store_agent_upload", store)
+    store, accept = AsyncMock(return_value=("key", "workspace/uploads/image.jpg", None)), AsyncMock()
+    monkeypatch.setattr(dingtalk_media.dingtalk_token_manager, "get_token", token)
+    monkeypatch.setattr(dingtalk_media, "_get_media_download_url", lookup)
+    monkeypatch.setattr(dingtalk_media, "_download_file", download)
+    monkeypatch.setattr(dingtalk_media, "store_agent_upload", store)
     monkeypatch.setattr(dingtalk, "process_dingtalk_message", accept)
-    with pytest.raises(HTTPException) as refused:
-        await dingtalk_stream.DingTalkStreamManager._handle_media_and_dispatch(
-            {"msgtype": "picture", "content": {"downloadCode": "code"}},
-            "app",
-            "secret",
-            config.agent_id,
-            "sender",
-            "conversation",
-            "1",
-            message_id="native-1",
-            source=source,
-        )
-    assert refused.value.status_code == 403
-    assert calls == ["token", "lookup", "download"][: ["token", "lookup", "download"].index(stage) + 1]
+    # When: the app secret rotates while the worker is between two external steps
+    await deliver_dingtalk_file(config.agent_id, {"msgtype": "picture", "content": {"downloadCode": "code"}})
+    # Then: no later step ran under the old source, the attempt was left for a retry, and nothing was stored or accepted
+    order = ["token", "lookup", "download"]
+    assert calls == order[: order.index(stage) + 1]
+    intakes = installed_intakes()
+    assert (intakes.phases(), intakes.reasons()) == (["pending"], ["source_rotated"])
     store.assert_not_awaited()
     accept.assert_not_awaited()
+    # When: the retry comes due
+    intakes.make_due()
+    await dingtalk_intake.run_pass()
+    # Then: it runs under the new source and the message is accepted once
+    assert intakes.phases() == ["accepted"]
+    accept.assert_awaited_once()
+    assert accept.await_args is not None
+    assert accept.await_args.kwargs["native"].stream_source == stream_source(config)

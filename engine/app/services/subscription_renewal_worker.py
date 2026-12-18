@@ -12,8 +12,8 @@ from app.db.errors import DbError
 from app.runtime.tasks import capped_backoff, loop_progress
 from app.services.subscription_renewal import RenewalMemory, run_renewal_pass
 
-# One candidate's renewal is the longest stretch without a beat: the refresh lock wait, the provider call, the persist
-# and the sign-in alerts. The guest reconcile runs exempt.
+# One candidate's renewal is the longest stretch without a beat: the wait for a peer's refresh, the provider call, the
+# persist and the sign-in alerts. The guest reconcile runs exempt.
 RENEWAL_CALL_ALLOWANCE_SECONDS: Final = 180.0
 DB_RETRY_BASE_SECONDS: Final = 1.0
 DB_RETRY_CAP_SECONDS: Final = 30.0

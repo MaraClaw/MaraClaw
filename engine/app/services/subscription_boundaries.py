@@ -6,9 +6,11 @@ from app.core.security import raise_if_password_change_required
 from app.dao.llm_dao import llm_model_dao
 from app.dao.user_dao import user_dao
 from app.db.session import get_connection
-from app.records.llm import LLMModelRecord
+from app.records.llm import LLMModelRecord, RefreshFence, SubscriptionRenewalCandidate
 from app.records.user import UserRecord
 from app.services.enterprise_llm import assert_can_manage_model, assert_llm_pool_admin
+
+_MODEL_CHANGED = "Model changed during subscription request; retry"
 
 
 class SubscriptionRefreshError(HTTPException):
@@ -16,14 +18,18 @@ class SubscriptionRefreshError(HTTPException):
 
     Terminal: the provider reports the grant invalid, revoked or expired, or the row has no refresh token, so only a
     new sign-in helps. Any other failure of the refresh (the "Model changed" 409 included) is not an instance of
-    this class or has ``terminal`` false: it may succeed on the next attempt.
+    this class or has ``terminal`` false: it may succeed on the next attempt, unless ``outcome_unknown``: the provider
+    answered without settling the refresh, so its single-use refresh token may be spent and the next caller is told to
+    connect again.
     """
 
     terminal: bool
+    outcome_unknown: bool
 
-    def __init__(self, detail: str, *, terminal: bool) -> None:
+    def __init__(self, detail: str, *, terminal: bool, outcome_unknown: bool = False) -> None:
         super().__init__(status_code=409, detail=detail)
         self.terminal = terminal
+        self.outcome_unknown = outcome_unknown
 
 
 async def fresh_subscription_actor(user: UserRecord) -> UserRecord:
@@ -75,7 +81,18 @@ async def active_subscription_tenant(tenant_id: UUID) -> None:
         raise HTTPException(status_code=403, detail="Company is inactive")
 
 
-async def unchanged_subscription_model(snapshot: LLMModelRecord, actor: UserRecord | None = None) -> LLMModelRecord:
+def same_company_provider(current: LLMModelRecord, snapshot: LLMModelRecord | SubscriptionRenewalCandidate) -> bool:
+    """Whether ``current`` is still the row of the company and the provider ``snapshot`` was taken for."""
+    return (current.tenant_id, current.auth_kind) == (snapshot.tenant_id, snapshot.auth_kind)
+
+
+async def locked_subscription_model(snapshot: LLMModelRecord, actor: UserRecord | None = None) -> LLMModelRecord:
+    """The row as it is now, read under the company lock, its own row lock and the actor's fresh authority.
+
+    Whether it changed since ``snapshot`` is the caller's to decide, except that a row which has become another
+    company's or another provider's is refused (409): a request made for ``snapshot`` is never carried out on it.
+    Without a database the snapshot is the answer.
+    """
     db = get_connection()
     if db is None:
         return snapshot
@@ -89,6 +106,27 @@ async def unchanged_subscription_model(snapshot: LLMModelRecord, actor: UserReco
         raise HTTPException(status_code=404, detail="Model not found")
     if actor is not None:
         assert_can_manage_model(actor, current)
-    if current != snapshot:
-        raise HTTPException(status_code=409, detail="Model changed during subscription request; retry")
+    if not same_company_provider(current, snapshot):
+        raise HTTPException(status_code=409, detail=_MODEL_CHANGED)
     return current
+
+
+async def unchanged_subscription_model(snapshot: LLMModelRecord, actor: UserRecord | None = None) -> LLMModelRecord:
+    current = await locked_subscription_model(snapshot, actor)
+    if current != snapshot:
+        raise HTTPException(status_code=409, detail=_MODEL_CHANGED)
+    return current
+
+
+async def end_subscription_refresh(model_id: UUID, fence: RefreshFence | None) -> None:
+    """End the row's refresh attempt in the transaction that rewrites its tokens, so both commit or neither does.
+
+    A refresh settles the claim it holds and is refused (409, the write rolls back) when that claim is no longer on
+    record; a new sign-in has no claim and ends whatever attempt the row has, an unresolved one included.
+    """
+    if get_connection() is None:
+        return
+    if fence is None:
+        await llm_model_dao.supersede_refresh(model_id)
+    elif not await llm_model_dao.end_refresh(fence):
+        raise HTTPException(status_code=409, detail=_MODEL_CHANGED)

@@ -1,15 +1,23 @@
-"""What one WeChat iLink long poll reads from its channel row."""
+"""What one WeChat iLink long poll reads from its channel row, and why it can reject a message."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Final
 from uuid import UUID
 
 from app.core.json_types import json_as_str_or, str_from_row, uuid_from_row
 
 WECHAT_CONTEXT_CACHE_KEY: Final = "recent_context_tokens"
+
+
+class WeChatRejectionReason(StrEnum):
+    """Why a message can never be accepted. The values are what ``wechat_message_rejections`` stores."""
+
+    INVALID_DESCRIPTOR = "invalid_descriptor"
+    INVALID_KEY = "invalid_key"
 
 
 @dataclass(frozen=True, slots=True)

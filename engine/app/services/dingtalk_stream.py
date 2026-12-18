@@ -5,16 +5,14 @@ Uses the dingtalk-stream SDK to receive bot messages via persistent connections.
 """
 
 import asyncio
-import base64
 import json
 import threading
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from random import random as system_random
 from time import monotonic
-from typing import Final, TypedDict, cast, override
+from typing import Final, cast, override
 from weakref import WeakValueDictionary
 
 import httpx
@@ -23,374 +21,25 @@ from app.core.domain.channels import ChannelType
 from app.core.json_types import json_as_str, json_loads_value, json_object_from, json_object_from_response
 from app.core.logging import logger
 from app.records.channel_config import ChannelConfigRecord
-from app.records.chat_attachment import ChatAttachment
 from app.runtime.callbacks import CallbackAdmission, CallbackRefusedError
 from app.runtime.tasks import ReconnectBackoff
 from app.services.channel_user_service import ChannelUserResolutionError
-from app.services.channels import dingtalk_downloads
-from app.services.channels.dingtalk_downloads import get_media_download_url as _get_media_download_url
+from app.services.channels.dingtalk_intake import admit_dingtalk_media
+from app.services.channels.dingtalk_message import conversation_ref, event_key, media_event, parse_dingtalk_message
 from app.services.channels.dingtalk_stream_transport import DingTalkTransport
-from app.services.channels.media_limits import (
-    MediaBudget,
-    MediaTooLargeError,
-    limit_attachments,
-    skipped_attachments_note,
-    too_large_note,
-)
 from app.services.channels.stream_reconcile import StreamReconciler
-from app.services.channels.stream_source import (
-    StreamSource,
-    acquire_stream_source,
-    authorize_stream_source,
-    connection_credentials,
-)
-from app.services.channels.submissions import ChannelEvent, is_channel_event_replay
+from app.services.channels.stream_source import StreamSource, acquire_stream_source, connection_credentials
+from app.services.channels.submissions import ChannelEvent
 from app.services.dingtalk_token import dingtalk_token_manager
-from app.services.document_parser import MAX_INPUT_BYTES
-from app.services.im_sdk_types import dingtalk_chatbot_message, is_object_dict, is_object_list
-from app.services.storage import store_agent_upload
+from app.services.im_sdk_types import dingtalk_chatbot_message, is_object_dict
 
 DINGTALK_RECONNECT_BASE_SECONDS: Final = 2.0
 DINGTALK_RECONNECT_CAP_SECONDS: Final = 60.0
 DINGTALK_HEALTHY_RUN_SECONDS: Final = 60.0
 _random_source: Callable[[], float] = system_random
 _clock: Callable[[], float] = monotonic
-
-
-class _DingTalkText(TypedDict, total=False):
-    content: str
-
-
-class _DingTalkRichTextItem(TypedDict, total=False):
-    text: str
-    downloadCode: str
-
-
-class _DingTalkContent(TypedDict, total=False):
-    downloadCode: str
-    richText: list[_DingTalkRichTextItem | list[_DingTalkRichTextItem]]
-    recognition: str
-    duration: str | int
-    fileName: str
-
-
-class _DingTalkMessage(TypedDict, total=False):
-    msgtype: str
-    text: _DingTalkText
-    content: _DingTalkContent
-    downloadCode: str
-
-
-def _string_keyed_object(value: object) -> dict[str, object] | None:
-    if not is_object_dict(value):
-        return None
-    result: dict[str, object] = {}
-    for raw_key, raw_item in value.items():
-        if not isinstance(raw_key, str):
-            return None
-        result[raw_key] = raw_item
-    return result
-
-
-def _parse_rich_text_item(value: object) -> _DingTalkRichTextItem | None:
-    item_data = _string_keyed_object(value)
-    if item_data is None:
-        return None
-
-    item: _DingTalkRichTextItem = {}
-    text = item_data.get("text")
-    if isinstance(text, str):
-        item["text"] = text
-    download_code = item_data.get("downloadCode")
-    if isinstance(download_code, str):
-        item["downloadCode"] = download_code
-    return item or None
-
-
-def _parse_dingtalk_message(payload: object) -> _DingTalkMessage:
-    payload_data = _string_keyed_object(payload)
-    if payload_data is None:
-        raise ValueError("DingTalk callback payload must be an object")
-
-    message: _DingTalkMessage = {}
-    msgtype = payload_data.get("msgtype")
-    if isinstance(msgtype, str):
-        message["msgtype"] = msgtype
-    download_code = payload_data.get("downloadCode")
-    if isinstance(download_code, str):
-        message["downloadCode"] = download_code
-
-    text_data = _string_keyed_object(payload_data.get("text"))
-    if text_data is not None:
-        text_content = text_data.get("content")
-        if isinstance(text_content, str):
-            message["text"] = {"content": text_content}
-
-    content_data = _string_keyed_object(payload_data.get("content"))
-    if content_data is not None:
-        content: _DingTalkContent = {}
-        for key in ("downloadCode", "recognition", "fileName"):
-            value = content_data.get(key)
-            if isinstance(value, str):
-                content[key] = value
-        duration = content_data.get("duration")
-        if isinstance(duration, str | int):
-            content["duration"] = duration
-
-        raw_rich_text = content_data.get("richText")
-        if is_object_list(raw_rich_text):
-            rich_text: list[_DingTalkRichTextItem | list[_DingTalkRichTextItem]] = []
-            for section in raw_rich_text:
-                if is_object_list(section):
-                    rich_text.append([item for value in section if (item := _parse_rich_text_item(value)) is not None])
-                elif (item := _parse_rich_text_item(section)) is not None:
-                    rich_text.append(item)
-            content["richText"] = rich_text
-        message["content"] = content
-
-    return message
-
-
-# ─── DingTalk Media Helpers ─────────────────────────────
-
-
-async def _download_file(url: str, max_bytes: int) -> bytes | None:
-    """Stream a file from a URL and return its bytes.
-
-    Raises ``MediaTooLargeError`` once the body passes ``max_bytes``. Timeouts, transport errors and 5xx propagate so
-    DingTalk redelivers the message; a 4xx (expired or forbidden URL) is reported as ``None``.
-    """
-    try:
-        return await dingtalk_downloads.download_file(url, max_bytes)
-    except httpx.HTTPStatusError as error:
-        raise httpx.HTTPStatusError(
-            "DingTalk temporary download failed", request=error.request, response=error.response
-        ) from None
-    except httpx.RequestError as error:
-        raise type(error)("DingTalk temporary download failed", request=error.request) from None
-
-
-async def download_dingtalk_media(
-    app_key: str,
-    app_secret: str,
-    download_code: str,
-    *,
-    max_bytes: int = MAX_INPUT_BYTES,
-    source: StreamSource | None = None,
-) -> bytes | None:
-    """Download a media file from DingTalk using downloadCode.
-
-    Steps: get access_token -> get download URL -> download file bytes.
-    Returns None on a permanent failure; raises ``MediaTooLargeError`` when the file passes ``max_bytes`` and lets
-    timeouts and 5xx from the URL and download steps propagate.
-    """
-    if source is not None:
-        await authorize_stream_source(source)
-    access_token = await dingtalk_token_manager.get_token(app_key, app_secret)
-    if access_token in (None, ""):
-        return None
-
-    if source is not None:
-        await authorize_stream_source(source)
-
-    download_url = await _get_media_download_url(access_token, download_code, app_key)
-    if download_url in (None, ""):
-        return None
-
-    if source is not None:
-        await authorize_stream_source(source)
-
-    return await _download_file(download_url, max_bytes)
-
-
-async def _process_media_message(
-    msg_data: _DingTalkMessage,
-    app_key: str,
-    app_secret: str,
-    agent_id: uuid.UUID,
-    source: StreamSource | None = None,
-) -> tuple[str, list[str] | None, list[str] | None]:
-    """Process a DingTalk message and extract text + media info.
-
-    Returns:
-        (user_text, image_base64_list, saved_file_paths)
-        - user_text: text content for the LLM (may include markers)
-        - image_base64_list: list of base64-encoded image data URIs, or None
-        - saved_file_paths: list of saved file paths, or None
-    """
-    msgtype = msg_data.get("msgtype", "text")
-    logger.info(f"[DingTalk] Processing message type: {msgtype}")
-
-    image_base64_list: list[str] = []
-    saved_file_paths: list[str] = []
-    budget = MediaBudget()
-
-    async def fetch(download_code: str, filename: str) -> bytes | None:
-        if source is not None:
-            await authorize_stream_source(source)
-        try:
-            data = await download_dingtalk_media(
-                app_key, app_secret, download_code, max_bytes=budget.limit_for(filename), source=source
-            )
-        except MediaTooLargeError as error:
-            budget.spend(error.read)
-            raise
-        budget.spend(len(data or b""))
-        if source is not None:
-            await authorize_stream_source(source)
-        return data
-
-    if msgtype == "text":
-        text_content = msg_data.get("text", {}).get("content", "").strip()
-        return text_content, None, None
-
-    if msgtype == "picture":
-        download_code = msg_data.get("content", {}).get("downloadCode", "")
-        if not download_code:
-            download_code = msg_data.get("downloadCode", "")
-        if not download_code:
-            logger.warning("[DingTalk] Picture message without downloadCode")
-            return "[User sent an image, but it could not be downloaded]", None, None
-
-        filename = f"dingtalk_img_{uuid.uuid4().hex[:8]}.jpg"
-        try:
-            file_bytes = await fetch(download_code, filename)
-        except MediaTooLargeError as error:
-            return too_large_note(filename, error.limit), None, None
-        if file_bytes in (None, b""):
-            return "[User sent an image, but download failed]", None, None
-
-        _, workspace_path, _ = await store_agent_upload(
-            agent_id,
-            filename,
-            file_bytes,
-            content_type="image/jpeg",
-        )
-        logger.info(f"[DingTalk] Saved image to {workspace_path} ({len(file_bytes)} bytes)")
-
-        b64_data = base64.b64encode(file_bytes).decode("ascii")
-        image_marker = f"[image_data:data:image/jpeg;base64,{b64_data}]"
-        return (
-            f"[User sent an image]\n{image_marker}",
-            [f"data:image/jpeg;base64,{b64_data}"],
-            [workspace_path],
-        )
-
-    if msgtype == "richText":
-        rich_text = msg_data.get("content", {}).get("richText", [])
-        text_parts: list[str] = []
-        items = [item for section in rich_text for item in (section if isinstance(section, list) else [section])]
-        downloads = [item for item in items if "text" not in item and item.get("downloadCode", "")]
-        retrieved, skipped = limit_attachments(downloads)
-        remaining = len(retrieved)
-
-        for item in items:
-            if "text" in item:
-                text_parts.append(item["text"])
-            elif (download_code := item.get("downloadCode", "")) and remaining:
-                remaining -= 1
-                filename = f"dingtalk_richimg_{uuid.uuid4().hex[:8]}.jpg"
-                try:
-                    file_bytes = await fetch(download_code, filename)
-                except MediaTooLargeError as error:
-                    text_parts.append(too_large_note(filename, error.limit))
-                    continue
-                if file_bytes not in (None, b""):
-                    _, workspace_path, _ = await store_agent_upload(
-                        agent_id,
-                        filename,
-                        file_bytes,
-                        content_type="image/jpeg",
-                    )
-                    logger.info(f"[DingTalk] Saved rich text image to {workspace_path}")
-
-                    b64_data = base64.b64encode(file_bytes).decode("ascii")
-                    image_marker = f"[image_data:data:image/jpeg;base64,{b64_data}]"
-                    text_parts.append(image_marker)
-                    image_base64_list.append(f"data:image/jpeg;base64,{b64_data}")
-                    saved_file_paths.append(workspace_path)
-
-        if skipped:
-            text_parts.append(skipped_attachments_note(skipped))
-        combined_text = "\n".join(text_parts).strip()
-        if not combined_text:
-            combined_text = "[User sent a rich text message]"
-
-        return (
-            combined_text,
-            image_base64_list or None,
-            saved_file_paths or None,
-        )
-
-    if msgtype == "audio":
-        content = msg_data.get("content", {})
-        recognition = content.get("recognition", "")
-        if recognition:
-            logger.info(f"[DingTalk] Audio with recognition: {recognition[:80]}")
-            return f"[Voice message] {recognition}", None, None
-
-        download_code = content.get("downloadCode", "")
-        if download_code:
-            filename = f"dingtalk_audio_{uuid.uuid4().hex[:8]}.amr"
-            try:
-                file_bytes = await fetch(download_code, filename)
-            except MediaTooLargeError as error:
-                return too_large_note(filename, error.limit), None, None
-            if file_bytes not in (None, b""):
-                duration = content.get("duration", "unknown")
-                _, workspace_path, _ = await store_agent_upload(agent_id, filename, file_bytes)
-                logger.info(f"[DingTalk] Saved audio to {workspace_path} ({len(file_bytes)} bytes)")
-                return (
-                    f"[User sent a voice message, duration {duration}ms, saved to {filename}]",
-                    None,
-                    [workspace_path],
-                )
-        return "[User sent a voice message, but it could not be processed]", None, None
-
-    if msgtype == "video":
-        content = msg_data.get("content", {})
-        download_code = content.get("downloadCode", "")
-        if download_code:
-            filename = f"dingtalk_video_{uuid.uuid4().hex[:8]}.mp4"
-            try:
-                file_bytes = await fetch(download_code, filename)
-            except MediaTooLargeError as error:
-                return too_large_note(filename, error.limit), None, None
-            if file_bytes not in (None, b""):
-                duration = content.get("duration", "unknown")
-                _, workspace_path, _ = await store_agent_upload(agent_id, filename, file_bytes)
-                logger.info(f"[DingTalk] Saved video to {workspace_path} ({len(file_bytes)} bytes)")
-                return (
-                    f"[User sent a video, duration {duration}ms, saved to {filename}]",
-                    None,
-                    [workspace_path],
-                )
-        return "[User sent a video, but it could not be downloaded]", None, None
-
-    if msgtype == "file":
-        content = msg_data.get("content", {})
-        download_code = content.get("downloadCode", "")
-        original_filename = content.get("fileName", "unknown_file")
-        if download_code:
-            safe_name = f"dingtalk_{uuid.uuid4().hex[:8]}_{original_filename}"
-            try:
-                file_bytes = await fetch(download_code, safe_name)
-            except MediaTooLargeError as error:
-                return too_large_note(original_filename, error.limit), None, None
-            if file_bytes not in (None, b""):
-                _, workspace_path, _ = await store_agent_upload(agent_id, safe_name, file_bytes)
-                logger.info(
-                    f"[DingTalk] Saved file '{original_filename}' to {workspace_path} ({len(file_bytes)} bytes)"
-                )
-                return (
-                    f"[file:{original_filename}]",
-                    None,
-                    [workspace_path],
-                )
-        return f"[User sent file {original_filename}, but it could not be downloaded]", None, None
-
-    logger.warning(f"[DingTalk] Unsupported message type: {msgtype}")
-    return f"[User sent a {msgtype} message, which is not yet supported]", None, None
+# The answer to DingTalk when an acceptance fails. The failure itself stays out of it: it can carry identifiers.
+_ACCEPTANCE_FAILED: Final = "DingTalk acceptance failed"
 
 
 # ─── DingTalk Media Upload & Send ───────────────────────
@@ -684,7 +333,7 @@ class DingTalkStreamManager:
                     parsed_data = json_object_from(loaded)
                 else:
                     raise TypeError("DingTalk callback payload must be an object")
-                msg_data = _parse_dingtalk_message(parsed_data)
+                msg_data = parse_dingtalk_message(parsed_data)
 
                 msgtype = msg_data.get("msgtype", "text")
                 sender_staff_id = incoming.sender_staff_id or incoming.sender_id or ""
@@ -720,13 +369,9 @@ class DingTalkStreamManager:
                         config_id=source.config_id,
                         agent_id=agent_id,
                         provider="dingtalk",
-                        event_key=json.dumps([source.account_id, conversation_id, message_id], separators=(",", ":")),
+                        event_key=event_key(source, conversation_id, message_id),
                         sender_id=sender_staff_id,
-                        conversation_id=(
-                            f"dingtalk_group_{conversation_id}"
-                            if conversation_type == "2"
-                            else f"dingtalk_p2p_{sender_staff_id}"
-                        ),
+                        conversation_id=conversation_ref(conversation_id, conversation_type, sender_staff_id),
                         text=user_text,
                         is_group=conversation_type == "2",
                         stream_source=source,
@@ -737,22 +382,19 @@ class DingTalkStreamManager:
                     )
 
                 else:
-                    # Non-text message: process media in the main loop
-                    await manager_self._dispatch(
-                        main_loop,
-                        lambda: manager_self._handle_media_and_dispatch(
-                            msg_data=msg_data,
-                            app_key=app_key,
-                            app_secret=app_secret,
-                            agent_id=agent_id,
-                            sender_staff_id=sender_staff_id,
-                            conversation_id=conversation_id,
-                            conversation_type=conversation_type,
-                            message_id=message_id,
-                            source=source,
-                        ),
-                        admission,
+                    # Non-text message: authorize and record it before the acknowledgement; a worker fetches its files
+                    if source is None:
+                        raise RuntimeError("DingTalk connection source is required")
+                    media, descriptor = media_event(
+                        msg_data,
+                        source=source,
+                        agent_id=agent_id,
+                        sender_staff_id=sender_staff_id,
+                        conversation_id=conversation_id,
+                        conversation_type=conversation_type,
+                        message_id=message_id,
                     )
+                    await manager_self._dispatch(main_loop, lambda: admit_dingtalk_media(media, descriptor), admission)
 
                 return dingtalk_stream.AckMessage.STATUS_OK, "ok"
             except asyncio.CancelledError:
@@ -762,12 +404,9 @@ class DingTalkStreamManager:
                     "[DingTalk Stream] Ignored a message from a sender who is not a linked member of agent {}", agent_id
                 )
                 return dingtalk_stream.AckMessage.STATUS_OK, "ignored unlinked sender"
-            except Exception as e:
-                logger.error(f"[DingTalk Stream] Error in message handler: {e}")
-                import traceback
-
-                traceback.print_exc()
-                return dingtalk_stream.AckMessage.STATUS_SYSTEM_EXCEPTION, str(e)
+            except Exception as error:
+                logger.error("[DingTalk Stream] Error in message handler: {}", type(error).__name__)
+                return dingtalk_stream.AckMessage.STATUS_SYSTEM_EXCEPTION, _ACCEPTANCE_FAILED
 
         class MaraClawChatbotHandler(dingtalk_stream.ChatbotHandler):
             """Dispatches DingTalk stream messages to the MaraClaw LLM pipeline."""
@@ -818,81 +457,6 @@ class DingTalkStreamManager:
                 break  # stop was requested during wait
 
         logger.info(f"[DingTalk Stream] Client stopped for agent {agent_id}")
-
-    @staticmethod
-    async def _handle_media_and_dispatch(
-        msg_data: _DingTalkMessage,
-        app_key: str,
-        app_secret: str,
-        agent_id: uuid.UUID,
-        sender_staff_id: str,
-        conversation_id: str,
-        conversation_type: str,
-        message_id: str,
-        source: StreamSource | None = None,
-    ):
-        """Download media, then dispatch to process_dingtalk_message."""
-        from app.api.dingtalk import process_dingtalk_message
-
-        if source is None:
-            raise RuntimeError("DingTalk connection source is required")
-        await authorize_stream_source(source)
-        body = msg_data.get("content", {})
-        parts = [msg_data.get("text", {}).get("content", ""), body.get("recognition", "")]
-        media = [
-            code for code in (msg_data.get("downloadCode"), body.get("downloadCode")) if code is not None and code != ""
-        ]
-        for section in body.get("richText", []):
-            for item in section if isinstance(section, list) else [section]:
-                parts.append(item.get("text", ""))
-                code = item.get("downloadCode")
-                if code is not None and code != "":
-                    media.append(code)
-        native = ChannelEvent(
-            config_id=source.config_id,
-            agent_id=agent_id,
-            provider="dingtalk",
-            event_key=json.dumps([app_key, conversation_id, message_id], separators=(",", ":")),
-            sender_id=sender_staff_id,
-            conversation_id=(
-                f"dingtalk_group_{conversation_id}" if conversation_type == "2" else f"dingtalk_p2p_{sender_staff_id}"
-            ),
-            text="\n".join(part for part in parts if part),
-            kind=msg_data.get("msgtype", "text"),
-            media_ids=tuple(media),
-            is_group=conversation_type == "2",
-            stream_source=source,
-        )
-        if await is_channel_event_replay(native):
-            return
-
-        user_text, image_base64_list, saved_file_paths = await _process_media_message(
-            msg_data=msg_data,
-            app_key=app_key,
-            app_secret=app_secret,
-            agent_id=agent_id,
-            source=source,
-        )
-
-        if not user_text:
-            logger.info("[DingTalk Stream] Empty content after media processing, skipping")
-            return
-
-        native = replace(
-            native,
-            attachments=tuple(
-                ChatAttachment(path=path, name=PurePosixPath(path).name) for path in saved_file_paths or ()
-            ),
-        )
-
-        await authorize_stream_source(source)
-
-        await process_dingtalk_message(
-            native=native,
-            user_text=user_text,
-            image_base64_list=image_base64_list,
-            saved_file_paths=saved_file_paths,
-        )
 
     async def stop_client(self, agent_id: uuid.UUID):
         """Stop a running Stream client for an agent."""

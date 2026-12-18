@@ -1,10 +1,17 @@
 import asyncio
+import json
 import threading
 from concurrent.futures import CancelledError
+from uuid import uuid4
 
 import pytest
+from tests.dingtalk_intake_fakes import MemoryDingTalkIntakes
 
+from app.core.domain.channels import ChannelType
 from app.runtime.callbacks import CallbackAdmission, CallbackRefusedError
+from app.services.channels import dingtalk_intake, dingtalk_media, submissions
+from app.services.channels.dingtalk_message import media_event
+from app.services.channels.stream_source import StreamSource
 
 
 async def test_sdk_submissions_are_bounded_before_launch_and_closed_submissions_never_start():
@@ -101,4 +108,62 @@ async def test_application_callback_releases_capacity_after_every_outcome(outcom
     finally:
         release.set()
         await asyncio.gather(*admitted)
+        await owner.stop()
+
+
+async def test_dingtalk_media_admissions_share_the_bound_and_record_without_downloading(monkeypatch):
+    # Given: eight media admissions held in the intake record, and every download path armed to fail
+    owner = CallbackAdmission()
+    intakes, release, full = MemoryDingTalkIntakes(), asyncio.Event(), asyncio.Event()
+    source = StreamSource(uuid4(), uuid4(), ChannelType.DINGTALK, "websocket", "app", "digest")
+    recording = []
+    record = intakes.record
+
+    async def record_when_released(intake):
+        recording.append(intake.event_key)
+        if len(recording) == 8:
+            full.set()
+        await release.wait()
+        return await record(intake)
+
+    async def not_a_replay(_event):
+        return False
+
+    async def download(*_args, **_kwargs):
+        raise AssertionError("an SDK callback must not download")
+
+    monkeypatch.setattr(intakes, "record", record_when_released)
+    monkeypatch.setattr(dingtalk_intake, "dingtalk_intake_dao", intakes)
+    monkeypatch.setattr(submissions, "hold_channel_event", not_a_replay)
+    monkeypatch.setattr(dingtalk_media, "download_dingtalk_media", download)
+
+    def admission(index: int):
+        event, descriptor = media_event(
+            {"msgtype": "file", "content": {"downloadCode": f"code-{index}", "fileName": "report.docx"}},
+            source=source,
+            agent_id=source.agent_id,
+            sender_staff_id="staff",
+            conversation_id="chat",
+            conversation_type="1",
+            message_id=f"message-{index}",
+        )
+        return lambda: dingtalk_intake.admit_dingtalk_media(event, descriptor)
+
+    loop = asyncio.get_running_loop()
+    admitted = [owner.submit(loop, admission(index)) for index in range(8)]
+    try:
+        await asyncio.wait_for(full.wait(), 1)
+        # When: a ninth arrives while the eight wait on the database
+        with pytest.raises(CallbackRefusedError, match="full"):
+            owner.submit(loop, admission(8))
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*(asyncio.wrap_future(future) for future in admitted)), 1)
+        # Then: exactly the admitted eight were recorded, the capacity is free again, and nothing was downloaded
+        keys = [json.dumps(["app", "chat", f"message-{index}"], separators=(",", ":")) for index in range(8)]
+        assert sorted(row.intake.event_key for row in intakes.rows) == sorted(keys)
+        assert not owner.tasks
+        assert await asyncio.wait_for(asyncio.wrap_future(owner.submit(loop, admission(9))), 1) is None
+        assert len(intakes.rows) == 9
+    finally:
+        release.set()
         await owner.stop()

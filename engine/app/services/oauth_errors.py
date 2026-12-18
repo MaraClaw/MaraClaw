@@ -8,8 +8,9 @@ from app.core.json_types import JsonObject, is_str_dict, json_as_str
 REFRESH_TOKEN_ERRORS: Final = frozenset({"refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated"})
 
 # The identity provider says the grant itself is dead (invalid, revoked, expired, or the client may not use it) or the
-# request is malformed, so presenting the same refresh token again cannot succeed. Anything else is retried: a network
-# error, a timeout, 429, 5xx, `temporarily_unavailable` and `server_error`.
+# request is malformed, so presenting the same refresh token again cannot succeed. Anything else may pass on its own: a
+# network error, a timeout, 429, 5xx, `temporarily_unavailable` and `server_error`. Whether the refresh token may be
+# presented again is another question: see ``answer_leaves_grant_unknown``.
 TERMINAL_GRANT_ERRORS: Final = (
     frozenset(
         {"invalid_grant", "invalid_client", "invalid_request", "unauthorized_client", "access_denied", "expired_token"}
@@ -34,3 +35,14 @@ def is_terminal_grant_error(status: int, error: str) -> bool:
     if status >= 500 or status == 429:
         return False
     return status == 401 or error in TERMINAL_GRANT_ERRORS
+
+
+def answer_leaves_grant_unknown(status: int, *, got_tokens: bool) -> bool:
+    """Whether a token response leaves it open that the provider spent the refresh token it was sent.
+
+    Tokens in hand settle it, and so does a 4xx (a 429 included): the provider refused the request, which spends
+    nothing. A 2xx without usable tokens, a redirect or a 5xx says nothing either way: the provider may have rotated
+    the token before it failed, or before its answer was lost.
+    """
+    refused = 400 <= status < 500
+    return not (got_tokens or refused)

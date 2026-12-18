@@ -54,6 +54,21 @@ An expired file gets a skip note; unfinished intake beyond the interaction's 15-
 rows keep the identity and outcome, not the callback token or file descriptors. Text commands and Gateway messages
 do not use this queue.
 
+DingTalk media messages (picture, voice, video, file, rich text) commit to `dingtalk_media_intakes` before the SDK
+acknowledgment, because DingTalk pushes a bot message once and does not send it again. The callback authorizes the
+sender and the stream source, records the message's descriptors, receipt fingerprint and source identity (the channel,
+the agent and the app key; never an app secret) and acknowledges; it downloads nothing. Authorization, the event key
+and the insert share one transaction, so the channel stays locked until the row has committed and no text message with
+the same native ID can take the key in between. The intake then owns the key in any phase (a settled row included), and
+a text message under it is refused like any other conflicting message. A failed write, or a message that conflicts with
+the one already recorded under its key, answers the SDK with an error code. The `dingtalk_intake`
+worker re-reads the channel, so a secret rotated under the same app key keeps the work while another app key, agent
+or connection mode ends it (`channel_changed`). It resumes at the first file without a recorded outcome, in provider
+order, and submits through `accept_channel_event`. A download that keeps failing is left out with a note on the last
+attempt; a storage quota failure ends the intake with its own reason instead of becoming a note; unfinished intake
+older than 24 hours expires. Terminal rows keep the identity and outcome, not the descriptors. Text messages do not
+use this queue.
+
 `CHANNEL_MEDIA_ACK_BUDGET_SECONDS` (above 0 up to 30, default 2) bounds the wall-clock time a Slack,
 Telegram, WhatsApp Cloud or WeCom webhook spends starting fetches and stores for its attachments before it answers; Slack
 gives up after 3 seconds. Once it passes, no further file is requested and no further store starts: a fetch in
@@ -124,9 +139,9 @@ revoked connector source, a conflicting event, a 403 from authorization) still f
 
 A DingTalk stream message without a `msgId` has no identity to dedupe on: the event key would be the same for every
 such message of a conversation, so the second would be answered as a replay or a conflict, and a media message would
-be downloaded and stored before acceptance refused it. The bot message payload carries the message ID as `msgId`
+be recorded in the intake under that shared key before acceptance refused it. The bot message payload carries the message ID as `msgId`
 ([Receive messages](https://open.dingtalk.com/document/dingstart/robot-receive-message)), so the stream logs a
-warning and acknowledges a message without one before any replay check, download, store or acceptance. An error
+warning and acknowledges a message without one before any replay check, intake record, download, store or acceptance. An error
 acknowledgment would not help: DingTalk pushes bot messages once and uses the acknowledgment only for diagnosis
 ([Stream protocol FAQ](https://open-dingtalk.github.io/developerpedia/docs/learn/stream/protocol)). A message from a
 sender who is not a linked member is acknowledged and ignored too, with no reply and nothing written. Every other
@@ -203,6 +218,16 @@ and skips the message before any context cache write, media download or acceptan
 Storage, database, Redis and provider HTTP failures still propagate: the batch is fetched again from the old cursor
 and the receipts dedupe the messages already accepted.
 
+A message whose media descriptor or key is permanently malformed (no CDN reference, an AES key that is not 16 bytes)
+can never be fetched on any redelivery either, so it is rejected once instead of failing the batch: after the replay
+check and the context write, `reject_wechat_message` stores one `wechat_message_rejections` row for the channel, the
+login generation and the message (a reason code, never a token, URL, key or text), and the batch goes on. Nothing of
+that message is fetched, accepted or queued, and it gets no receipt. A replayed batch (a crash after the row was stored
+and before the cursor was) finds the row before it writes anything for that message and skips it like an accepted one:
+no second row and no reply context, so the token of the rejected message cannot replace the newer one of a message that
+followed it in the batch. A relink or a deletion that replaced the login drops the batch like any other write. A failed
+download, a decryption failure, a quota refusal and a database error are never rejections: they keep the cursor.
+
 Each WeChat account keeps its own poll loop and cursor, and every loop shares one HTTP client that is built on first use
 on the running event loop (a client of another loop is dropped unclosed, never reused) and closed by `stop_all`, which lets go of
 it before it awaits anything and again once its pollers stopped (`stop_client` leaves it open; it has no connection cap, because each account holds a long
@@ -244,9 +269,12 @@ existing-database upgrade is supplied.
 
 WeCom text webhook acknowledgments wait for acceptance. KF callbacks can leave a durable backlog as described above. DingTalk stream callbacks
 await acceptance on the application loop before returning an SDK success acknowledgment;
-an unavailable loop or failed acceptance returns an SDK error acknowledgment. DingTalk does not re-push bot
+an unavailable loop or failed acceptance returns an SDK error acknowledgment with a fixed message: the failure's own text
+can carry identifiers, so neither the acknowledgment nor the log holds it, and the log line names the exception type.
+For a media message the awaited work is
+its intake record; the `dingtalk_intake` worker accepts it afterwards from that row. DingTalk does not re-push bot
 messages after an error acknowledgment (only event-subscription topics are re-pushed), so a DingTalk message whose
-acceptance fails is not delivered again. Feishu WebSocket
+acceptance (or, for media, intake record) fails is not delivered again. Feishu WebSocket
 event frames likewise receive success only after acceptance, including multipart frames.
 Provider retry policies and connection lifetime still bound redelivery; these acknowledgments
 do not promise exactly-once external delivery.

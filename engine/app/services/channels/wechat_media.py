@@ -19,6 +19,7 @@ from app.core.json_types import JsonObject, json_as_str_or, json_object_from
 from app.core.outbound_policy import ensure_same_origin
 from app.core.outbound_transport import public_http_client
 from app.records.chat_attachment import ChatAttachment
+from app.records.wechat_poll import WeChatRejectionReason
 from app.services.storage import store_agent_upload
 
 from .media_limits import (
@@ -45,7 +46,12 @@ class WeChatMedia:
         return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def parse_wechat_media(item: JsonObject) -> WeChatMedia | None:
+def parse_wechat_media(item: JsonObject) -> WeChatMedia | WeChatRejectionReason | None:
+    """The media of one message item, the reason it can never be fetched, or None for an item without a descriptor.
+
+    Only a structurally invalid descriptor or key is rejected here: a failed fetch, decryption or storage write is not
+    decided at parse time, because a later attempt can still succeed.
+    """
     match item.get("type"):
         case 2:
             kind, field, filename = "image", "image_item", "image.jpg"
@@ -63,22 +69,27 @@ def parse_wechat_media(item: JsonObject) -> WeChatMedia | None:
     url = json_as_str_or(media.get("full_url"))
     if not url:
         if not query:
-            raise ValueError("WeChat media CDN descriptor is required")
+            return WeChatRejectionReason.INVALID_DESCRIPTOR
         url = WECHAT_CDN_ORIGIN + "/c2c/download?encrypted_query_param=" + quote(query, safe="")
-    key_hex = json_as_str_or(descriptor.get("aeskey")) if kind == "image" else ""
-    key_base64 = json_as_str_or(media.get("aes_key"))
+    key_hex = descriptor.get("aeskey") if kind == "image" else None
+    key_base64 = media.get("aes_key")
     key = b""
-    if key_hex:
-        if re.fullmatch(r"[0-9a-fA-F]{32}", key_hex) is None:
-            raise ValueError("WeChat image AES key must contain 16 bytes")
+    if key_hex is not None and key_hex != "":
+        if not isinstance(key_hex, str) or re.fullmatch(r"[0-9a-fA-F]{32}", key_hex) is None:
+            return WeChatRejectionReason.INVALID_KEY
         key = bytes.fromhex(key_hex)
-    elif key_base64:
-        decoded = base64.b64decode(key_base64, validate=True)
+    elif key_base64 is not None and key_base64 != "":
+        if not isinstance(key_base64, str):
+            return WeChatRejectionReason.INVALID_KEY
+        try:
+            decoded = base64.b64decode(key_base64, validate=True)
+        except ValueError:
+            return WeChatRejectionReason.INVALID_KEY
         key = bytes.fromhex(decoded.decode("ascii")) if re.fullmatch(rb"[0-9a-fA-F]{32}", decoded) else decoded
         if len(key) != 16:
-            raise ValueError("WeChat media AES key must contain 16 bytes")
+            return WeChatRejectionReason.INVALID_KEY
     elif kind != "image":
-        raise ValueError("WeChat file and video media require an AES key")
+        return WeChatRejectionReason.INVALID_KEY
     if kind == "file":
         filename = json_as_str_or(descriptor.get("file_name")) or filename
     return WeChatMedia(kind, filename, url, key)

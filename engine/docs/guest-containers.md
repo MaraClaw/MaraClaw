@@ -730,7 +730,11 @@ no quota. If the directory has no finished mirror generation and the pass fails 
 out of its 120-second budget, the start fails with `WorkspaceRestoreError`, because
 storage could not restore a workspace with no usable local copy. With a finished
 generation the failure is logged and the start goes on.
-Upgrades start with `rehydrate=False` and skip the pull.
+A skill folder whose replacement stopped part way is settled first; one that cannot be settled while storage is the
+guest's own tree fails the start with `WorkspaceRestoreError` too
+([Skill folder replacement](workspace-mirror.md#skill-folder-replacement)).
+Upgrades start with `rehydrate=False` and skip the pull. They settle nothing either, so they refuse the start, with
+`WorkspaceRestoreError` before any state is written, while a skill folder of the guest's own tree is half replaced.
 
 Mirrored files count against the managed S3 quota
 ([managed-storage-quota.md](managed-storage-quota.md)), not against the workspace disk

@@ -30,6 +30,7 @@ from app.dao.channel_event_receipt_dao import channel_event_receipt_dao
 from app.dao.channel_source_lock import lock_channel_source
 from app.dao.chat_dao import chat_session_dao
 from app.dao.company_admission_dao import company_admission_dao
+from app.dao.dingtalk_intake_dao import dingtalk_intake_dao
 from app.db.session import connection_ctx
 from app.records.agent import AgentRecord
 from app.records.channel_event_receipt import ChannelEventReceiptRecord
@@ -259,9 +260,37 @@ def _matching(existing: ChannelEventReceiptRecord | None, candidate: ChannelEven
     return True
 
 
+async def _hold_key(candidate: ChannelEventReceiptRecord) -> None:
+    """Take the native event key for the caller's transaction, and refuse a DingTalk message another one's intake owns.
+
+    A media message is recorded as an intake when the stream acknowledges it and gets its receipt only when the worker
+    accepts it, so until then the intake owns the key. Text acceptance and media admission both queue here before
+    either writes its owner row; the second finds the first's committed row and raises the conflict.
+    """
+    if candidate.provider != ChannelType.DINGTALK:
+        return
+    await channel_event_receipt_dao.lock_event(candidate)
+    owner = await dingtalk_intake_dao.fingerprint(candidate.config_id, candidate.event_key)
+    if owner is not None and owner != candidate.fingerprint:
+        raise ChannelEventConflictError(candidate.config_id, candidate.provider, candidate.event_key)
+
+
 async def is_channel_event_replay(event: ChannelEvent) -> bool:
     agent, _ = await _authorize(event)
     candidate = _receipt(event, agent)
+    return _matching(await channel_event_receipt_dao.find(candidate), candidate)
+
+
+async def hold_channel_event(event: ChannelEvent) -> bool:
+    """``is_channel_event_replay`` for a caller that commits its own record of the event and must own the key until then.
+
+    The channel authority this authorizes under and the key lock it takes last until the caller's transaction ends, so
+    the channel cannot change, and no other delivery can take the key, between this check and that commit. Call it
+    inside ``connection_ctx``.
+    """
+    agent, _ = await _authorize(event)
+    candidate = _receipt(event, agent)
+    await _hold_key(candidate)
     return _matching(await channel_event_receipt_dao.find(candidate), candidate)
 
 
@@ -443,6 +472,7 @@ async def _accept(
         source = event.personal_source
         route = personal_route(event.conversation_id, source) if source is not None else None
         candidate = _receipt(event, agent)
+        await _hold_key(candidate)
         if not await channel_event_receipt_dao.reserve(candidate):
             if _matching(await channel_event_receipt_dao.find(candidate), candidate):
                 if command is not None:

@@ -10,10 +10,18 @@ def _thread_lanes() -> tuple[ThreadLane, ...]:
     from app.services.email_service import AGENT_EMAIL_LANE
     from app.services.guest_config_lane import GUEST_CONFIG_LANE
     from app.services.guest_io import GUEST_IO_LANE
-    from app.services.system_email_service import SYSTEM_EMAIL_LANE
+    from app.services.system_email_service import SMTP_TEST_LANE, SYSTEM_EMAIL_LANE
     from app.services.task_goal_supervisor import GOAL_READ_LANE
 
-    return AGENT_EMAIL_LANE, SYSTEM_EMAIL_LANE, CONVERSION_LANE, GUEST_CONFIG_LANE, GUEST_IO_LANE, GOAL_READ_LANE
+    return (
+        AGENT_EMAIL_LANE,
+        SYSTEM_EMAIL_LANE,
+        SMTP_TEST_LANE,
+        CONVERSION_LANE,
+        GUEST_CONFIG_LANE,
+        GUEST_IO_LANE,
+        GOAL_READ_LANE,
+    )
 
 
 def reopen_thread_workers() -> None:

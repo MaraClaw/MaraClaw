@@ -17,6 +17,7 @@ from app.config import get_settings
 from app.core.domain.agents import AgentStatus
 from app.core.logging import logger
 from app.records.agent import AgentRecord
+from app.services.agent_materialize import WorkspaceRestoreError, settle_skills_before_start
 from app.services.agent_mcp_sync import restore_existing_guest
 from app.services.agent_start_store import start_store
 from app.services.agent_workspace_quota import layer_caused_block, remeasure_after_recreation
@@ -315,6 +316,12 @@ async def start_guest(manager: AgentManager, agent: AgentRecord) -> str | None:
             if resume:
                 if host_config is None or host_config.memory is None:
                     raise GuestAdmissionError("guest_memory_unbounded", "Guest has no hard memory limit")
+                try:
+                    _ = await settle_skills_before_start(manager._agent_dir(agent.id))
+                except WorkspaceRestoreError as exc:
+                    raise GuestStartPreflightError(
+                        "Guest skill replacement is unresolved", code="runtime_failed"
+                    ) from exc
                 target = await resolve_guest_limits(agent)
             await manager._prepare_tavily_proxy_token(agent.id)
             async with AsyncExitStack() as stack:

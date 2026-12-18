@@ -121,6 +121,18 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_l
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_llm_models_tenant_chatgpt_subscription
 	ON llm_models (tenant_id) WHERE auth_kind = 'chatgpt_subscription'$ddl$);
 
+-- Who owns the refresh of a subscription login (Grok, ChatGPT): one attempt per model, claimed by the one caller that is
+-- talking to the identity provider. It holds the claim token, a digest of the stored credential the claim was made on
+-- (a hash of the two stored ciphertexts, never a credential) and the lease the claim lives under. An attempt whose
+-- digest still matches the row and whose lease ran out was cut off after the provider may have spent the single-use
+-- refresh token: nobody refreshes the row again until a new sign-in changes its credential. It leaves with its model.
+CREATE TABLE IF NOT EXISTS llm_model_refresh_attempts (
+	model_id UUID PRIMARY KEY REFERENCES llm_models (id) ON DELETE CASCADE,
+	claim_token UUID NOT NULL,
+	credential_digest TEXT NOT NULL,
+	lease_expires_at TIMESTAMP WITH TIME ZONE NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS okr_alignments (
 	id UUID NOT NULL, 
 	source_type VARCHAR(20) NOT NULL, 
@@ -1929,6 +1941,19 @@ DO $$ BEGIN
 END $$;
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_channel_configs_agent_id ON channel_configs (agent_id)$ddl$);
+
+-- Messages of a WeChat poll page whose media can never be fetched, one row per message and login generation, so a
+-- replayed page rejects each once and the poll cursor can move past it. A row holds the message identity and a reason
+-- code, never a token, URL, key or body. A relink writes a new generation, so a replaced login never suppresses the
+-- new one's messages, and deleting the channel removes its rows.
+CREATE TABLE IF NOT EXISTS wechat_message_rejections (
+    config_id UUID NOT NULL REFERENCES channel_configs(id) ON DELETE CASCADE,
+    login_generation TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    reason TEXT NOT NULL CHECK (reason IN ('invalid_descriptor', 'invalid_key')),
+    rejected_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (config_id, login_generation, event_key)
+);
 
 CREATE TABLE IF NOT EXISTS wecom_kf_cursors (
     channel_config_id UUID NOT NULL REFERENCES channel_configs(id) ON DELETE CASCADE,
@@ -3957,6 +3982,39 @@ CREATE TABLE IF NOT EXISTS discord_interaction_intakes (
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_discord_interaction_intakes_due
     ON discord_interaction_intakes (available_at, id) WHERE phase IN ('recorded', 'deferred')$ddl$);
 
+-- DingTalk media messages (picture, voice, video, file, rich text), recorded before the stream acknowledges them: DingTalk
+-- does not send a bot message again, so a restart must be able to finish the download from this row alone. The row holds
+-- the message's descriptors, its fingerprint and the identity of its source (the channel, the agent and the DingTalk app
+-- key), never an app secret: a worker reads the channel's credentials when it claims the row. A secret rotated under the
+-- same app key keeps the work; another app key, another agent or a channel off the stream settles it as
+-- `channel_changed`. `media` holds each file's confirmed outcome in provider order. A settled row keeps only identity,
+-- phase and reason, and deleting the channel deletes its rows. Old receipts are never copied here.
+CREATE TABLE IF NOT EXISTS dingtalk_media_intakes (
+    id UUID PRIMARY KEY,
+    config_id UUID NOT NULL REFERENCES channel_configs(id) ON DELETE CASCADE,
+    agent_id UUID NOT NULL,
+    event_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    account_id TEXT NOT NULL CHECK (account_id <> ''),
+    phase TEXT NOT NULL DEFAULT 'pending' CHECK (phase IN ('pending', 'accepted', 'expired', 'failed')),
+    event JSONB CHECK (jsonb_typeof(event) = 'object'),
+    media JSONB NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(media) = 'array'),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    available_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    claim_token UUID,
+    lease_expires_at TIMESTAMPTZ,
+    expires_at TIMESTAMPTZ NOT NULL,
+    reason TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    settled_at TIMESTAMPTZ,
+    UNIQUE (config_id, event_key),
+    CHECK ((claim_token IS NULL) = (lease_expires_at IS NULL)),
+    CHECK ((phase = 'pending' AND event IS NOT NULL AND settled_at IS NULL)
+        OR (phase <> 'pending' AND event IS NULL AND media = '[]' AND claim_token IS NULL
+            AND settled_at IS NOT NULL AND reason IS NOT NULL))
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_dingtalk_media_intakes_due
+    ON dingtalk_media_intakes (available_at, id) WHERE phase = 'pending'$ddl$);
 -- Private outbound media commands retain uncertainty across connector restarts.
 CREATE TABLE IF NOT EXISTS zalo_personal_media_sends (
     command_id UUID PRIMARY KEY,

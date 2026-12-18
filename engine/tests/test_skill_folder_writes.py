@@ -9,7 +9,10 @@ import anyio
 import anyio.lowlevel
 import pytest
 from botocore.exceptions import ClientError
+from fastapi import HTTPException
+from tests.skill_replacement_fixtures import NEW, OLD, interrupt_replacement, make_world, replacement, tree
 
+from app.api import files as files_api
 from app.services.skill_provider import MAX_SKILL_SIZE
 from app.services.storage_runtime import skill_install
 from app.services.storage_runtime.base import ConditionalWriteResult, StorageBackend, WriteCondition
@@ -21,6 +24,8 @@ from app.services.storage_runtime.skill_install import (
     SkillFilesInvalidError,
     write_skill_files,
 )
+from app.services.storage_runtime.skill_journal import unfinished_skill_folders
+from app.services.storage_runtime.skill_replacement import settle_skill_replacements
 from s3_wire_server import S3Server
 
 SKILL_OLD = b"---\nname: report\ndescription: old\n---\n"
@@ -379,3 +384,69 @@ async def test_a_failed_rollback_step_is_logged_and_the_original_error_is_raised
     files, folders = _state(tmp_path)
     assert files == {**before, skill_key: SKILL_NEW if rollback == "raises" else b"theirs\n"}
     assert f"{folder}/scripts" not in folders
+
+
+async def test_a_manual_import_answers_409_while_a_replacement_is_unfinished_then_merges_once_it_settles(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given a replacement of the skill whose process stopped after its second remote change.
+    world = await make_world(monkeypatch, tmp_path)
+    await interrupt_replacement(world, 1, "after")
+    halfway = tree(world.durable)
+
+    # When an editor imports unrelated files into the same folder.
+    with pytest.raises(HTTPException) as refused:
+        _ = await files_api._write_skill_files(world.agent_id, "reporting", [("notes.md", "a note\n")])
+
+    # Then the import is refused as a conflict and writes nothing, so it cannot race the repair.
+    assert refused.value.status_code == 409
+    assert tree(world.durable) == halfway
+
+    # When the repair has run, the same import goes through and merges with what the folder holds.
+    assert await settle_skill_replacements(world.ws) == frozenset()
+    written = await files_api._write_skill_files(world.agent_id, "reporting", [("notes.md", "a note\n")])
+
+    # Then the finished skill keeps every one of its files, and the import adds only its own.
+    assert written == ["notes.md"]
+    assert tree(world.durable) == {**NEW, "notes.md": b"a note\n"}
+
+
+async def test_a_manual_import_racing_a_running_replacement_is_refused_and_the_replacement_completes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given a replacement that has made its first remote change when an editor imports a file.
+    world = await make_world(monkeypatch, tmp_path)
+    answers: list[int] = []
+
+    async def import_midway(when: str, label: str) -> None:
+        if when == "after" and not answers:
+            with pytest.raises(HTTPException) as refused:
+                _ = await files_api._write_skill_files(world.agent_id, "reporting", [("notes.md", "a note\n")])
+            answers.append(refused.value.status_code)
+
+    world.killer.hook, world.killer.counting = import_midway, True
+
+    # When the replacement runs to its end.
+    await skill_install.install_agent_skill(world.agent_id, world.guest, replacement())
+
+    # Then the import was refused as a conflict, and nothing of it is in the new skill.
+    assert answers == [409]
+    assert tree(world.durable) == NEW
+    assert tree(world.guest) == NEW
+
+
+async def test_a_manual_import_without_a_replacement_still_merges_with_the_files_around_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given a skill with no replacement in flight.
+    world = await make_world(monkeypatch, tmp_path)
+
+    # When an editor imports one changed file and one new file.
+    written = await files_api._write_skill_files(
+        world.agent_id, "reporting", [("SKILL.md", SKILL_NEW.decode()), ("notes.md", "a note\n")]
+    )
+
+    # Then only those two change, and the import leaves no replacement behind.
+    assert written == ["SKILL.md", "notes.md"]
+    assert tree(world.durable) == {**OLD, "SKILL.md": SKILL_NEW, "notes.md": b"a note\n"}
+    assert not unfinished_skill_folders(world.ws)

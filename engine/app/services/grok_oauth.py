@@ -7,7 +7,7 @@ Tests inject a transport; production uses httpx and never hits xAI in CI.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 import httpx
@@ -20,7 +20,7 @@ from app.core.json_types import (
     json_object_from,
     json_value_from_response,
 )
-from app.services.oauth_errors import is_terminal_grant_error, token_error_code
+from app.services.oauth_errors import answer_leaves_grant_unknown, is_terminal_grant_error, token_error_code
 
 # Shared Grok CLI / OpenClaw public client. xAI decides which subscriptions
 # can receive OAuth API tokens; ineligible accounts get 403 after login.
@@ -65,13 +65,17 @@ class GrokOAuthTokens:
 
 @dataclass(frozen=True, slots=True)
 class TokenPoll:
-    """Outcome of one token-endpoint poll or refresh call; ``terminal`` means the grant is dead, so retrying is futile."""
+    """Outcome of one token-endpoint poll or refresh call; ``terminal`` means the grant is dead, so retrying is futile.
+
+    ``outcome_unknown``: the answer does not say whether the provider spent the refresh token it was sent.
+    """
 
     status: str
     tokens: GrokOAuthTokens | None = None
     error: str | None = None
     interval: int | None = None
     terminal: bool = False
+    outcome_unknown: bool = False
 
 
 class HttpxGrokOAuthTransport:
@@ -152,6 +156,13 @@ def parse_token_payload(payload: JsonObject) -> GrokOAuthTokens:
 
 def interpret_token_response(status: int, payload: JsonObject, *, default_interval: int = 5) -> TokenPoll:
     """Map an RFC 8628 token poll (or refresh) onto a TokenPoll."""
+    poll = _classify_token_response(status, payload, default_interval)
+    if answer_leaves_grant_unknown(status, got_tokens=poll.tokens is not None):
+        return replace(poll, outcome_unknown=True)
+    return poll
+
+
+def _classify_token_response(status: int, payload: JsonObject, default_interval: int) -> TokenPoll:
     if status < 400:
         try:
             return TokenPoll(status="authorized", tokens=parse_token_payload(payload))

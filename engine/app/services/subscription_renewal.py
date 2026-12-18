@@ -12,10 +12,19 @@ once per token, when the loop first sees its access-token marker (``token_expire
 ``RenewalMemory.lifetimes``: an admin edit of the row bumps ``updated_at`` and must not shrink the window.
 
 A refresh the provider ends for good (the grant is invalid, revoked or expired, or no refresh token is stored) blocks the
-row: a Redis flag keyed by the row, valued with the access-token marker, makes later passes skip it without calling the
-provider, and the pass that sets it sends the company's org admins one sign-in alert. A new sign-in changes the marker,
-which clears the flag. Redis errors and database errors end the pass (the loop retries it with backoff); a transient
-provider failure only counts and is retried by the next pass.
+row, and so does one whose outcome nobody knows (an answer the provider gave without settling the refresh, or an attempt
+that a crash, a cancellation or a failed write left unresolved, on this replica or another, so the refresh token may be
+spent): a Redis flag keyed by the row, valued with the access-token marker, makes later passes skip it without calling
+the provider, and the pass that sets it sends the company's org admins one sign-in alert. A new sign-in changes the
+marker, which clears the flag. Redis errors and database errors end the pass (the loop retries it with backoff); a
+transient provider failure that proves nothing was spent, or a refresh a live peer is still making, only counts and is
+retried by the next pass.
+
+Redis holds nothing but that flag. Who may present a refresh token is decided in the database (``refresh_single_flight``
+claims the row's attempt), so a Redis that fails or forgets its keys after the pass looked at the flag cannot make two
+replicas, or the pass and an admin, spend the same token; a candidate whose login another caller replaced since the pass
+listed it (a refresh or a new sign-in, whatever its expiry: its access-token marker is not the listed one) counts as
+renewed and is not refreshed again, and one that has become another company's or provider's is left to the next pass.
 
 Reconcile: a company whose rows still wait for their login-import wave to settle gets one company push per pass until
 the wave reports settled (busy, held-back, failed and errored guests converge this way). The loop's own waves never wait
@@ -47,7 +56,7 @@ from app.services import chatgpt_subscription, grok_subscription
 from app.services.capacity_notifications import active_org_admins
 from app.services.notification_service import send_notification
 from app.services.openclaw_company_models import push_company_models_to_guests
-from app.services.subscription_boundaries import SubscriptionRefreshError
+from app.services.subscription_boundaries import SubscriptionRefreshError, same_company_provider
 from app.services.subscription_refresh_lock import as_utc, expiry_advanced
 
 # A token that lived less than this when it was last persisted is logged once: it is renewed as often as the clamp allows.
@@ -235,11 +244,17 @@ async def _renew(row: SubscriptionRenewalCandidate, now: datetime) -> Outcome:
         return await _block(row, now)
     try:
         model = await llm_model_dao.get(row.id)
-        if model is None or not model.enabled:
+        if model is None or not model.enabled or not same_company_provider(model, row):
             return "idle"
+        if await llm_model_dao.access_marker(row.id) != row.access_marker:
+            # Replaced since the pass listed it, by a refresh or by a new sign-in, whatever its expiry: the stored login
+            # is not the one listed, and presenting its refresh token is a second refresh nobody needs.
+            return "renewed"
         _ = await _refresh(model)
     except SubscriptionRefreshError as exc:
-        return await _block(row, now) if exc.terminal else await _after_transient_failure(row, exc)
+        if exc.terminal or exc.outcome_unknown:
+            return await _block(row, now)
+        return await _after_transient_failure(row, exc)
     except HTTPException as exc:
         return await _after_transient_failure(row, exc)
     except DbError, PsycopgError, RedisError:

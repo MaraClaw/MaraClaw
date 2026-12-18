@@ -169,6 +169,7 @@ class Runtime:
                 progress_budget_seconds as capacity_renewal_budget_seconds,
                 start_capacity_renewal_worker,
             )
+            from app.services.channels.dingtalk_intake import run_pass as recover_dingtalk
             from app.services.channels.discord_intake import run_pass as recover_discord
             from app.services.channels.wecom_kf_worker import run_pass as recover_wecom_kf
             from app.services.chat_goal_worker import run_pass as recover_goals
@@ -240,6 +241,7 @@ class Runtime:
             mail_restarts = replace(restarts, before_restart=wait_for_abandoned_sends)
             for name, run_pass, policy in (
                 ("invitation_email", deliver_invitations, mail_restarts),
+                ("dingtalk_intake", partial(recover_dingtalk, draining), restarts),
                 ("discord_intake", partial(recover_discord, draining), restarts),
                 ("wecom_kf", recover_wecom_kf, restarts),
                 ("chat_goal", partial(recover_goals, draining), restarts),

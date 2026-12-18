@@ -27,6 +27,7 @@ from app.dao.clawbook_dao import clawbook_comment_dao, clawbook_like_dao, clawbo
 from app.dao.company_admission_dao import company_admission_dao
 from app.dao.company_transfer_cleanup_dao import company_transfer_cleanup_dao
 from app.dao.company_transfer_dao import company_transfer_dao
+from app.dao.dingtalk_intake_dao import dingtalk_intake_dao
 from app.dao.discord_intake_dao import discord_intake_dao
 from app.dao.document_ocr_job_dao import document_ocr_job_dao
 from app.dao.enterprise_info_dao import enterprise_info_dao
@@ -121,6 +122,7 @@ __all__ = [
     "company_report_dao",
     "company_transfer_cleanup_dao",
     "company_transfer_dao",
+    "dingtalk_intake_dao",
     "discord_intake_dao",
     "document_ocr_job_dao",
     "enterprise_info_dao",

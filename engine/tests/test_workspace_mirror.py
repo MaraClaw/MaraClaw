@@ -4,19 +4,34 @@ import hashlib
 import itertools
 import os
 import stat
-from collections.abc import Callable, Iterator
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import BinaryIO, override
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import anyio
 import pytest
+from tests.skill_replacement_fixtures import (
+    NEW,
+    OLD,
+    World,
+    interrupt_replacement,
+    make_world,
+    replacement,
+    settled_version,
+    tree,
+)
 
 from app.config import get_settings
+from app.dao.workspace_mirror_entry_dao import workspace_mirror_entry_dao
+from app.records.agent import AgentRecord
 from app.records.workspace_mirror_entry import WorkspaceMirrorEntryRecord
-from app.services import workspace_mirror_sides
+from app.services import workspace_mirror, workspace_mirror_sides
 from app.services.storage_runtime.agent_files import agent_storage_key
 from app.services.storage_runtime.base import (
     DownloadedObject,
@@ -26,11 +41,14 @@ from app.services.storage_runtime.base import (
     StorageVersion,
     content_hash_bytes,
 )
+from app.services.storage_runtime.skill_install import install_agent_skill
+from app.services.storage_runtime.skill_journal import folder_guard, unfinished_skill_folders
 from app.services.workspace_mirror import (
     MirrorBusyError,
     MirrorMode,
     MirrorReconcileError,
     ReconcileReport,
+    mirror_agent,
     mirror_lock,
     reconcile_agent,
 )
@@ -837,3 +855,195 @@ async def test_a_pass_cancelled_in_front_of_its_walk_closes_the_paused_scan_it_t
 
     # The cancelled pass had taken the scan out of the registry, so nothing else would ever close it.
     assert (paused.walk.open_directories, listings.scans) == (0, {})
+
+
+class _Manifest:
+    """The manifest table kept in memory: the three calls a pass makes."""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, WorkspaceMirrorEntryRecord] = {}
+
+    async def list_for_agent(self, agent_id: UUID) -> dict[str, WorkspaceMirrorEntryRecord]:
+        del agent_id
+        return dict(self.rows)
+
+    async def upsert(self, record: WorkspaceMirrorEntryRecord) -> None:
+        self.rows[record.path] = record
+
+    async def delete_paths(self, agent_id: UUID, paths: Sequence[str]) -> int:
+        del agent_id
+        return sum(self.rows.pop(path, None) is not None for path in paths)
+
+
+@pytest.fixture
+def manifest(monkeypatch: pytest.MonkeyPatch) -> _Manifest:
+    """An in-memory manifest, and passes that run a minute after the guest last wrote so every file has settled."""
+    rows = _Manifest()
+    monkeypatch.setattr(workspace_mirror_entry_dao, "list_for_agent", rows.list_for_agent)
+    monkeypatch.setattr(workspace_mirror_entry_dao, "upsert", rows.upsert)
+    monkeypatch.setattr(workspace_mirror_entry_dao, "delete_paths", rows.delete_paths)
+    monkeypatch.setattr(workspace_mirror, "_wall_clock_ns", lambda: time.time_ns() + 60_000_000_000)
+    return rows
+
+
+async def _pass(world: World) -> ReconcileReport:
+    return await reconcile_agent(world.agent_id, world.ws, world.storage, mode=MirrorMode.FULL)
+
+
+def _moved(report: ReconcileReport) -> tuple[int, int, int, int, int]:
+    return (report.pushed, report.pulled, report.deleted_remote, report.deleted_local, report.conflicts)
+
+
+@pytest.mark.parametrize(("event", "when"), [(0, "before"), (2, "before"), (3, "before"), (4, "after"), (5, "before")])
+async def test_a_pass_after_a_stop_mid_replacement_restores_the_old_skill_before_it_compares(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, manifest: _Manifest, event: int, when: str
+) -> None:
+    # Given two sides in step, and a replacement whose process stopped part of the way through publishing.
+    world = await make_world(monkeypatch, tmp_path)
+    assert _moved(await _pass(world)) == (0, 0, 0, 0, 0)
+    await interrupt_replacement(world, event, when)
+
+    # When the restarted engine's mirror pass runs.
+    report = await _pass(world)
+
+    # Then the half-published files were never taken for the guest's or an editor's changes: both sides hold the
+    # old skill whole, and the next pass finds nothing to move.
+    assert _moved(report) == (0, 0, 0, 0, 0)
+    assert tree(world.durable) == OLD
+    assert tree(world.guest) == OLD
+    assert not unfinished_skill_folders(world.ws)
+    assert _moved(await _pass(world)) == (0, 0, 0, 0, 0)
+
+
+@pytest.mark.parametrize("event", [0, 2, 3])
+async def test_a_pass_after_a_stop_with_a_write_in_doubt_finishes_the_replacement_before_it_compares(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, manifest: _Manifest, event: int
+) -> None:
+    # Given two sides in step, and a replacement whose process stopped right after one of its own writes returned.
+    world = await make_world(monkeypatch, tmp_path)
+    assert _moved(await _pass(world)) == (0, 0, 0, 0, 0)
+    await interrupt_replacement(world, event, "after")
+
+    # When the restarted engine's mirror pass runs.
+    report = await _pass(world)
+
+    # Then the replacement was finished around the object nothing proves is its own, never undone over it: the pass
+    # deleted nothing and both sides hold the new skill, and the next pass finds nothing to move.
+    assert (report.deleted_remote, report.deleted_local, report.conflicts) == (0, 0, 0)
+    assert tree(world.durable) == NEW
+    assert tree(world.guest) == NEW
+    assert not unfinished_skill_folders(world.ws)
+    assert _moved(await _pass(world)) == (0, 0, 0, 0, 0)
+
+
+async def test_a_pass_leaves_a_replacement_that_is_being_repaired_alone_and_still_syncs_the_rest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, manifest: _Manifest
+) -> None:
+    # Given a stop right after the guest's skill folder was set aside, so it looks deleted and storage holds new files.
+    world = await make_world(monkeypatch, tmp_path)
+    assert _moved(await _pass(world)) == (0, 0, 0, 0, 0)
+    await interrupt_replacement(world, 4, "after")
+    stored = tree(world.durable)
+    assert not world.guest.exists()
+    note = world.ws / "workspace" / "notes.md"
+    note.parent.mkdir(parents=True)
+    _ = note.write_bytes(b"a note")
+    os.utime(note, ns=(1, 1))
+
+    # When a pass runs while another process holds the repair of that folder.
+    async with folder_guard(world.ws, "reporting"):
+        report = await _pass(world)
+
+    # Then the folder is out of the pass: nothing is pulled into the vacated place, nothing deleted from storage, the
+    # replacement is still unfinished, and the unrelated file went up.
+    assert (report.pulled, report.deleted_remote, report.deleted_local) == (0, 0, 0)
+    assert report.frozen > 0
+    assert not world.guest.exists()
+    assert tree(world.durable) == stored
+    assert unfinished_skill_folders(world.ws) == {"reporting"}
+    assert report.pushed == 1
+    assert tree(world.durable.parents[1] / "workspace")["notes.md"] == b"a note"
+
+
+async def test_a_pass_never_consumes_the_folder_of_a_blocked_replacement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, manifest: _Manifest
+) -> None:
+    # Given a stop after every remote change and before the guest folder moved, and an editor who then rewrote SKILL.md.
+    world = await make_world(monkeypatch, tmp_path)
+    assert _moved(await _pass(world)) == (0, 0, 0, 0, 0)
+    await interrupt_replacement(world, 4, "before")
+    edit = b"changed by a teammate\n"
+    await world.storage.write_bytes(f"{world.agent_id}/skills/reporting/SKILL.md", edit)
+
+    # When the mirror pass runs.
+    report = await _pass(world)
+
+    # Then the edit is neither overwritten nor pulled into the guest, the rest of the folder is back as it was, and the
+    # replacement stays unfinished with its evidence.
+    assert _moved(report) == (0, 0, 0, 0, 0)
+    assert (world.durable / "SKILL.md").read_bytes() == edit
+    assert tree(world.guest) == OLD
+    assert tree(world.durable)["scripts/old.py"] == OLD["scripts/old.py"]
+    assert unfinished_skill_folders(world.ws) == {"reporting"}
+
+
+async def test_a_pass_that_overlaps_a_running_replacement_neither_pulls_its_half_nor_deletes_its_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, manifest: _Manifest
+) -> None:
+    # Given a replacement that has changed every remote file but not yet published the guest's folder.
+    world = await make_world(monkeypatch, tmp_path)
+    assert _moved(await _pass(world)) == (0, 0, 0, 0, 0)
+    reports: list[ReconcileReport] = []
+
+    async def pass_midway(when: str, label: str) -> None:
+        if (when, label) == ("after", "delete scripts/old.py"):
+            reports.append(await _pass(world))
+
+    world.killer.hook, world.killer.counting = pass_midway, True
+
+    # When a mirror pass runs at that moment, and the replacement then finishes.
+    await install_agent_skill(world.agent_id, world.guest, replacement())
+    world.killer.counting = False
+
+    # Then the pass moved nothing, and the next one finds both sides holding the new skill.
+    assert [_moved(report) for report in reports] == [(0, 0, 0, 0, 0)]
+    assert tree(world.durable) == NEW
+    assert tree(world.guest) == NEW
+    assert _moved(await _pass(world)) == (0, 0, 0, 0, 0)
+    assert tree(world.durable) == NEW
+
+
+async def test_a_worker_pass_settles_a_replacement_under_the_guest_write_section_then_the_mirror_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, manifest: _Manifest
+) -> None:
+    # Given an interrupted replacement and a pass whose two locks and settling are recorded.
+    world = await make_world(monkeypatch, tmp_path)
+    await interrupt_replacement(world, 2, "after")
+    order: list[str] = []
+
+    @asynccontextmanager
+    async def recorded(name: str):
+        order.append(f"take {name}")
+        yield
+        order.append(f"release {name}")
+
+    settle = workspace_mirror.settle_skill_replacements
+
+    async def settling(agent_dir: Path, storage: StorageBackend | None = None) -> frozenset[str]:
+        order.append("settle")
+        return await settle(agent_dir)
+
+    monkeypatch.setattr(workspace_mirror, "durable_store", lambda: world.storage)
+    monkeypatch.setattr(workspace_mirror, "agent_state_dir", lambda agent_id: world.ws)
+    monkeypatch.setattr(workspace_mirror, "guest_write_section", lambda agent_id: recorded("guest write"))
+    monkeypatch.setattr(workspace_mirror, "mirror_lock", lambda agent_dir, *, wait_seconds: recorded("mirror lock"))
+    monkeypatch.setattr(workspace_mirror.agent_dao, "get", AsyncMock(return_value=object()))
+    monkeypatch.setattr(workspace_mirror, "settle_skill_replacements", settling)
+
+    # When the worker runs its pass for the agent.
+    report = await mirror_agent(AgentRecord(id=world.agent_id, name="agent", creator_id=uuid4()))
+
+    # Then the replacement is settled inside both locks, in the order the mirror always takes them.
+    assert report is not None
+    assert order == ["take guest write", "take mirror lock", "settle", "release mirror lock", "release guest write"]
+    assert tree(world.durable) == settled_version(2, "after")

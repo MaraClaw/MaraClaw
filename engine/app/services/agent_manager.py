@@ -966,7 +966,8 @@ class AgentManager:
 
         ``image`` overrides the agent's pinned image, which overrides the configured one.
         ``rehydrate=False`` reuses the on-disk state as-is (no storage materialization or
-        gogcli restore); the OpenClaw upgrade executor needs that to keep its snapshot exact.
+        gogcli restore); the OpenClaw upgrade executor needs that to keep its snapshot exact. It is refused while an
+        unfinished skill replacement left the guest's own files half changed.
         An environment-only restart reconciles saved MCP config even without rehydration.
         A subscription login the state holds stale is replaced by the doctor (see ``_replace_stale_logins``); a doctor
         that fails while the guest had a login for every provider it should replace leaves it the login it had and the
@@ -1422,7 +1423,9 @@ class AgentManager:
         """Write the guest's mounted state; every old owned writer must already be stopped.
 
         Rehydrating restores the agent's state snapshot first when the host has no OpenClaw state, with
-        ``guest_image``, the image the guest will run.
+        ``guest_image``, the image the guest will run. A start that keeps the state as it is writes none of it from
+        storage, so it only refuses, before anything is written, while an unfinished skill replacement left the guest's
+        own files half changed; it settles nothing.
         """
         if rehydrate:
             from app.services.agent_materialize import pull_durable_state
@@ -1434,7 +1437,10 @@ class AgentManager:
             if settings.GOGCLI_ENABLED and agent.gogcli_enabled:
                 _ = await restore_gogcli_state(agent.id, agent_dir)
         else:
+            from app.services.agent_materialize import refuse_half_replaced_skills
+
             agent_dir = self._agent_dir(agent.id)
+            await GUEST_CONFIG_LANE.run(partial(refuse_half_replaced_skills, agent_dir))
         # Each blocking step is its own lane call: none holds a thread or the agent scope across the database await.
         await GUEST_CONFIG_LANE.run(partial(self._install_guest_config, agent, models, agent_dir))
         if rehydrate or reconcile_mcp:

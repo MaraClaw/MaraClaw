@@ -22,14 +22,14 @@ from app.db.connection import DbConnection
 from app.records.identity import IdentityRecord
 from app.records.user import UserRecord
 from app.schemas.schemas import LLMModelCreate, LLMModelUpdate
-from app.services import chatgpt_subscription, grok_subscription
-from subscription_renewal_fakes import unreachable_redis
+from refresh_attempt_fakes import AUTHORITY_CHANGES, Database, FencedProvider, database, kit, provider
+from subscription_renewal_fakes import Kit, clock, stored_row
 
 if TYPE_CHECKING:
     from tests.enterprise_audit_fakes import AuditDatabase
 
 pytest_plugins = ("tests.enterprise_audit_fakes",)
-__all__ = ["unreachable_redis"]
+__all__ = ["clock", "database", "kit", "provider"]
 
 
 @pytest.fixture
@@ -130,40 +130,27 @@ async def test_model_mutation_and_audit_share_transaction_and_recover_savepoint(
     assert "RELEASE SAVEPOINT admin_audit_write" in audit_db.statements
 
 
-@pytest.mark.usefixtures("unreachable_redis")
-@pytest.mark.parametrize("service", [grok_subscription, chatgpt_subscription])
-async def test_admin_refresh_rechecks_revoked_actor_even_when_credentials_changed(monkeypatch, owned_pool, service):
-    kind = "grok_subscription" if service is grok_subscription else "chatgpt_subscription"
-    model = _model(auth_kind=kind, refresh_token_encrypted="old-refresh")
-    user = UserRecord(id=model.id, tenant_id=model.tenant_id, role=UserRole.ORG_ADMIN)
-    revoked = replace(user, is_active=False)
-    entered = asyncio.Event()
-    release = asyncio.Event()
+async def test_admin_refresh_rechecks_revoked_actor_even_when_credentials_changed(
+    kit: Kit, provider: FencedProvider, database: Database
+) -> None:
+    # Given an admin whose refresh is at the provider.
+    model = database.add(stored_row(kit))
+    user = provider.admin_for(model)
+    provider.gate = asyncio.Event()
+    task = asyncio.create_task(kit.admin_refresh()(user, model.id))
+    await asyncio.wait_for(provider.entered.wait(), 2)
 
-    async def remote(refresh):
-        assert session.get_connection() is None
-        assert owned_pool.active == 0
-        entered.set()
-        await release.wait()
-        return SimpleNamespace(status="authorized", tokens=SimpleNamespace(refresh_token="rotated"))
+    # When the admin is revoked and the row changes before the provider answers.
+    provider.change_authority(is_active=False)
+    database.rows[model.id] = replace(model, label="changed")
+    provider.gate.set()
 
-    monkeypatch.setattr(service.llm_model_dao, "get", AsyncMock(side_effect=[model, replace(model, label="changed")]))
-    monkeypatch.setattr(enterprise.user_dao, "get_with_identity", AsyncMock(return_value=revoked))
-    monkeypatch.setattr(service, "refresh_access_token", remote)
-    persist = AsyncMock(return_value=model)
-    monkeypatch.setattr(service, "persist_subscription_tokens", persist)
-    refresh = (
-        grok_subscription.refresh_grok_subscription_for_admin
-        if service is grok_subscription
-        else chatgpt_subscription.refresh_chatgpt_subscription_for_admin
-    )
-    task = asyncio.create_task(refresh(user, model.id))
-    await asyncio.wait_for(entered.wait(), 2)
-    release.set()
+    # Then the recheck refuses the write, nothing was saved, and no connection was held during the provider call.
     with pytest.raises(HTTPException) as exc:
         await task
     assert exc.value.status_code in {401, 403}
-    persist.assert_not_awaited()
+    assert provider.writes == []
+    assert [(call.checkouts, call.transaction) for call in provider.during_call] == [(0, False)]
 
 
 def _actor(model):
@@ -173,53 +160,34 @@ def _actor(model):
     )
 
 
-@pytest.mark.usefixtures("unreachable_redis")
-@pytest.mark.parametrize("service", [grok_subscription, chatgpt_subscription])
-@pytest.mark.parametrize("change", ["identity", "membership", "role", "tenant", "password", "model", "credential"])
-async def test_refresh_rejects_changed_authority_or_snapshot(monkeypatch, owned_pool, service, change):
-    kind = "grok_subscription" if service is grok_subscription else "chatgpt_subscription"
-    model = _model(auth_kind=kind, refresh_token_encrypted="old-refresh")
-    user = _actor(model)
-    assert user.identity is not None
-    fresh = user
-    current = model
-    if change == "identity":
-        fresh = replace(user, identity=replace(user.identity, is_active=False))
-    elif change == "membership":
-        fresh = replace(user, tenant_id=uuid.uuid4())
-    elif change == "role":
-        fresh = replace(user, role="member")
-    elif change == "password":
-        fresh = replace(user, identity=replace(user.identity, must_change_password=True))
-    elif change == "model":
-        current = replace(model, base_url="https://changed.invalid")
+@pytest.mark.parametrize("change", [*AUTHORITY_CHANGES, "model", "credential"])
+async def test_refresh_rejects_changed_authority_or_snapshot(
+    kit: Kit, provider: FencedProvider, database: Database, owned_pool: CountingPool, change: str
+) -> None:
+    # Given an admin whose refresh is at the provider.
+    model = database.add(stored_row(kit))
+    user = provider.admin_for(model)
+    provider.gate = asyncio.Event()
+    task = asyncio.create_task(kit.admin_refresh()(user, model.id))
+    await asyncio.wait_for(provider.entered.wait(), 2)
+
+    # When their authority or the row changes before the provider answers.
+    if change == "model":
+        database.rows[model.id] = replace(model, base_url="https://changed.invalid")
     elif change == "credential":
-        current = replace(model, refresh_token_encrypted="newer-refresh")
-    if change == "tenant":
-        monkeypatch.setattr(DbConnection, "fetchone", AsyncMock(return_value={"is_active": False}))
-    monkeypatch.setattr(service.llm_model_dao, "get", AsyncMock(side_effect=[model, current]))
-    monkeypatch.setattr(enterprise.user_dao, "get_with_identity", AsyncMock(return_value=fresh))
+        database.rows[model.id] = replace(model, refresh_token_encrypted="newer-refresh")
+    else:
+        provider.revoke(change)
+    provider.gate.set()
 
-    async def remote(_refresh):
-        assert session.get_connection() is None
-        assert owned_pool.active == 0
-        async with session.connection_ctx():
-            pass
-        return SimpleNamespace(status="authorized", tokens=SimpleNamespace(refresh_token="rotated"))
-
-    monkeypatch.setattr(service, "refresh_access_token", remote)
-    persist = AsyncMock(return_value=model)
-    monkeypatch.setattr(service, "persist_subscription_tokens", persist)
-    refresh = (
-        grok_subscription.refresh_grok_subscription_for_admin
-        if service is grok_subscription
-        else chatgpt_subscription.refresh_chatgpt_subscription_for_admin
-    )
+    # Then the write is refused (a changed authority is a 403, a changed row a 409), nothing was saved and no
+    # connection was held during the provider call.
     with pytest.raises(HTTPException) as exc:
-        await refresh(user, model.id)
+        await task
     assert exc.value.status_code == (409 if change in {"model", "credential"} else 403)
-    persist.assert_not_awaited()
+    assert provider.writes == []
     assert owned_pool.active == 0
+    assert [(call.checkouts, call.transaction) for call in provider.during_call] == [(0, False)]
 
 
 @pytest.mark.parametrize("failure", ["error", "cancel"])

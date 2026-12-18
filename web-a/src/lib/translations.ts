@@ -460,6 +460,8 @@ export const vietnamese = {
   'Retry loading SMTP settings': 'Thử tải lại cài đặt SMTP',
   'Could not load your organization name.': 'Không tải được tên tổ chức.',
   'Could not confirm the SMTP operation. Your draft is unchanged. Check the connection and try again.': 'Không thể xác nhận thao tác SMTP. Bản nháp được giữ nguyên. Kiểm tra kết nối rồi thử lại.',
+  'The SMTP test service is busy, so no test email was sent. Your settings and draft are unchanged. Wait a moment, then choose Send test email again.': 'Dịch vụ kiểm tra SMTP đang bận nên chưa có email thử nào được gửi. Cài đặt và bản nháp của bạn được giữ nguyên. Hãy đợi một lát rồi chọn Gửi email thử lại.',
+  'Delivery couldn’t be confirmed. Check your inbox before sending another test.': 'Không thể xác nhận email thử đã được gửi. Hãy kiểm tra hộp thư của bạn trước khi gửi email thử khác.',
   'SMTP settings saved. The password field has been cleared.': 'Đã lưu cài đặt SMTP. Trường mật khẩu đã được xóa.',
   'SMTP configuration removed. Organization email delivery is off.': 'Đã xóa cấu hình SMTP. Tổ chức đã tắt gửi email.',
   'Could not confirm removal. It may already have been applied. Reload the settings before trying again.': 'Không thể xác nhận việc xóa. Thao tác có thể đã áp dụng. Tải lại cài đặt trước khi thử lại.',

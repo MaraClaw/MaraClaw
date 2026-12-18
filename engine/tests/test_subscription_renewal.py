@@ -188,6 +188,9 @@ class World:
                 return model
             return replace(model, token_expires_at=self.advanced[row_id])
 
+        async def access_marker(row_id: UUID) -> str | None:
+            return next((row.access_marker for row in self.rows if row.id == row_id), None)
+
         async def active_admins(_tenant_id: UUID) -> list[UserRecord]:
             if self.admin_lookup_errors:
                 raise self.admin_lookup_errors.pop(0)
@@ -207,7 +210,12 @@ class World:
                 raise answer
             return answer
 
-        dao = SimpleNamespace(list_subscription_renewal_candidates=list_candidates, get=get, get_metadata=get_metadata)
+        dao = SimpleNamespace(
+            list_subscription_renewal_candidates=list_candidates,
+            get=get,
+            get_metadata=get_metadata,
+            access_marker=access_marker,
+        )
         monkeypatch.setattr(renewal, "llm_model_dao", dao)
         monkeypatch.setattr(grok_subscription, "refresh_subscription_model", self.refresher("grok"))
         monkeypatch.setattr(chatgpt_subscription, "refresh_subscription_model", self.refresher("chatgpt"))

@@ -8,7 +8,7 @@ from typing import NotRequired, TypedDict
 
 from app.core.json_types import JsonValue
 from app.core.logging import logger
-from app.records.wechat_poll import WeChatPollState
+from app.records.wechat_poll import WeChatPollState, WeChatRejectionReason
 from app.services.channel_user_service import ChannelUserResolutionError
 from app.services.channels.wechat_media import WeChatMedia, parse_wechat_media, store_wechat_media
 
@@ -21,6 +21,7 @@ class WeChatMessageItem(TypedDict):
     type: int
     text_item: NotRequired[WeChatTextItem]
     media: NotRequired[WeChatMedia]
+    rejection: NotRequired[WeChatRejectionReason]
 
 
 class WeChatInboundMessage(TypedDict):
@@ -47,8 +48,10 @@ def _parse_wechat_message_item(value: JsonValue) -> WeChatMessageItem | None:
 
     item: WeChatMessageItem = {"type": item_type}
     media = parse_wechat_media(value)
-    if media is not None:
+    if isinstance(media, WeChatMedia):
         item["media"] = media
+    elif media is not None:
+        item["rejection"] = media
     text_item = value.get("text_item")
     if not isinstance(text_item, dict):
         return item
@@ -78,11 +81,14 @@ def _parse_wechat_message(raw_message: JsonValue) -> WeChatInboundMessage | None
 
 
 async def process_wechat_message(agent_id: uuid.UUID, raw_message: JsonValue, poll: WeChatPollState) -> None:
-    """Accept one message of a page polled under ``poll``'s login.
+    """Accept one message of a page polled under ``poll``'s login, or reject it when its media is permanently malformed.
 
-    A relink or deletion since that poll began raises ``WeChatLoginChangedError``, which drops the rest of the page:
-    from the context write, or from the acceptance, which refuses an event whose login no longer owns the row even
-    after the message waited on its media.
+    A message whose media descriptor or key is structurally invalid is rejected once under that login instead of
+    failing the page, and nothing of it is fetched, accepted or queued. Redelivered after a crash it is a replay, like
+    an accepted message: nothing is written for it, so its older reply context cannot replace the newer one that a later
+    message of the page stored. A relink or deletion since that poll began raises ``WeChatLoginChangedError``, which
+    drops the rest of the page: from the context write, from the rejection, or from the acceptance, which refuses an
+    event whose login no longer owns the row even after the message waited on its media.
     """
     from app.services.channels.submissions import (
         ChannelEvent,
@@ -90,7 +96,13 @@ async def process_wechat_message(agent_id: uuid.UUID, raw_message: JsonValue, po
         accept_channel_event,
         is_channel_event_replay,
     )
-    from app.services.wechat_channel import WeChatLoginChangedError, _extract_wechat_text, remember_wechat_context
+    from app.services.wechat_channel import (
+        WeChatLoginChangedError,
+        _extract_wechat_text,
+        is_wechat_rejection_replay,
+        reject_wechat_message,
+        remember_wechat_context,
+    )
 
     message = _parse_wechat_message(raw_message)
     if message is None:
@@ -100,7 +112,8 @@ async def process_wechat_message(agent_id: uuid.UUID, raw_message: JsonValue, po
         return
     user_text = _extract_wechat_text(message["item_list"])
     media = tuple(attachment for item in message["item_list"] if (attachment := item.get("media")) is not None)
-    if not user_text and not media:
+    rejection = next((reason for item in message["item_list"] if (reason := item.get("rejection")) is not None), None)
+    if not user_text and not media and rejection is None:
         return
     context_token = message["context_token"]
     if context_token is None:
@@ -112,6 +125,7 @@ async def process_wechat_message(agent_id: uuid.UUID, raw_message: JsonValue, po
     if not message["message_id"]:
         logger.warning(f"[WeChat] Message without an ID for agent {agent_id}, message skipped")
         return
+    media_ids = (f"rejected:{rejection}",) if rejection is not None else tuple(item.fingerprint_id() for item in media)
     native = ChannelEvent(
         config_id=poll.config_id,
         agent_id=agent_id,
@@ -120,12 +134,14 @@ async def process_wechat_message(agent_id: uuid.UUID, raw_message: JsonValue, po
         sender_id=from_user_id,
         conversation_id=f"wechat_{message['session_id']}",
         text=user_text,
-        kind="media" if media else "text",
-        media_ids=tuple(item.fingerprint_id() for item in media),
+        kind="media" if media_ids else "text",
+        media_ids=media_ids,
         login_generation=poll.login_generation,
     )
     try:
         if await is_channel_event_replay(native):
+            return
+        if rejection is not None and await is_wechat_rejection_replay(poll, event_key=native.event_key):
             return
         await remember_wechat_context(
             poll=poll,
@@ -133,7 +149,10 @@ async def process_wechat_message(agent_id: uuid.UUID, raw_message: JsonValue, po
             context_token=context_token,
             conv_id=native.conversation_id,
         )
-        if media:
+        if rejection is not None:
+            await reject_wechat_message(poll, event_key=native.event_key, reason=rejection)
+            logger.warning(f"[WeChat] Message {native.event_key} of agent {agent_id} has malformed media ({rejection})")
+        elif media:
             media_content, attachments = await store_wechat_media(agent_id, media)
             content = "\n".join(part for part in (user_text, media_content) if part)
             await accept_channel_event(replace(native, attachments=attachments), content=content, saved_content=content)

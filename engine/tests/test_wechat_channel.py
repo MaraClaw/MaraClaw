@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from tests.im_webhook_fixtures import channel_config
 
 from app.api import wechat as wechat_api
@@ -38,6 +39,7 @@ from wechat_poll_fixtures import (
     seed_wechat_channel,
     stored_channel,
     stub_agent_turn,
+    wechat_corrupt_image,
     wechat_image,
     wechat_poll,
     wechat_text,
@@ -392,6 +394,53 @@ def poll_manager(
     return manager, set_connected
 
 
+@dataclass(frozen=True)
+class PageRun:
+    """A poller whose steps are recorded in the order they ran: each accepted or rejected message and each cursor."""
+
+    manager: wechat_channel.WeChatPollManager
+    poll: WeChatPollState
+    set_connected: AsyncMock
+    delays: list[float]
+    cursor: AsyncMock
+    accept: AsyncMock
+    reject: AsyncMock
+    order: Mock
+
+    @property
+    def steps(self) -> list[str]:
+        return [entry[0] for entry in self.order.mock_calls]
+
+    @property
+    def cursors(self) -> list[tuple[tuple[object, ...], Mapping[str, object]]]:
+        return [(entry.args, entry.kwargs) for entry in self.cursor.await_args_list]
+
+
+def page_run(
+    monkeypatch: pytest.MonkeyPatch,
+    outcomes: Sequence[Exception | dict[str, object]],
+    *,
+    reject: AsyncMock | None = None,
+) -> PageRun:
+    poll = wechat_poll()
+    manager, set_connected = poll_manager(monkeypatch, outcomes, polls=[poll])
+    delays = record_retry_waits(monkeypatch)
+    cursor = AsyncMock(return_value=True)
+    accept = AsyncMock(return_value=submissions.AcceptedChannelEvent(replayed=False))
+    rejected = reject if reject is not None else AsyncMock()
+    order = Mock()
+    order.attach_mock(accept, "accept")
+    order.attach_mock(rejected, "reject")
+    order.attach_mock(cursor, "cursor")
+    monkeypatch.setattr(wechat_channel.channel_config_dao, "record_poll", cursor)
+    monkeypatch.setattr(wechat_channel, "remember_wechat_context", AsyncMock())
+    monkeypatch.setattr(wechat_channel, "reject_wechat_message", rejected)
+    monkeypatch.setattr(wechat_channel, "is_wechat_rejection_replay", AsyncMock(return_value=False))
+    monkeypatch.setattr(submissions, "is_channel_event_replay", AsyncMock(return_value=False))
+    monkeypatch.setattr(submissions, "accept_channel_event", accept)
+    return PageRun(manager, poll, set_connected, delays, cursor, accept, rejected, order)
+
+
 @pytest.mark.parametrize(("value", "expected"), [(0.0, [2, 4, 8, 15, 15, 15]), (1.0, [4, 8, 16, 30, 30, 30])])
 async def test_poll_errors_back_off_within_the_jitter_window_and_the_cap(
     monkeypatch: pytest.MonkeyPatch, value: float, expected: list[float]
@@ -499,6 +548,114 @@ async def test_a_transient_failure_after_a_skipped_message_keeps_the_cursor_unti
     assert len(delays) == 1
     assert [entry[0] for entry in order.mock_calls] == ["accept", "accept", "cursor", "cursor"]
     assert (record.await_args_list[0].args, record.await_args_list[0].kwargs) == ((poll,), {"cursor": "next"})
+
+
+async def test_a_poll_batch_rejects_a_malformed_message_between_two_good_ones_before_the_cursor_moves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a batch of a good message, one whose image key can never decrypt anything, and another good message.
+    batch: dict[str, object] = {
+        "get_updates_buf": "next",
+        "msgs": [
+            wechat_text("m-1", "friend-1"),
+            wechat_corrupt_image("m-2", "friend-2"),
+            wechat_text("m-3", "friend-3"),
+        ],
+    }
+    run = page_run(monkeypatch, [batch])
+    # When the poller handles the batch and polls once more.
+    await run.manager._run_client(uuid.uuid4())
+    # Then the bad message was rejected once between the two accepted ones, nothing backed off, and the cursor moved
+    # only after all three.
+    run.reject.assert_awaited_once_with(run.poll, event_key="bot-app:chat-friend-2:m-2", reason="invalid_key")
+    assert run.steps == ["accept", "reject", "accept", "cursor", "cursor"]
+    assert run.cursors == [((run.poll,), {"cursor": "next"}), ((run.poll,), {"cursor": "", "session_expired": True})]
+    assert run.delays == []
+
+
+async def test_a_rejection_the_database_refuses_keeps_the_cursor_and_holds_back_the_later_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a batch of a malformed message and a good one, and a rejection that meets a database outage once.
+    batch: dict[str, object] = {
+        "get_updates_buf": "next",
+        "msgs": [wechat_corrupt_image("m-1", "friend-1"), wechat_text("m-2", "friend-2")],
+    }
+    outage = AsyncMock(side_effect=[OSError("database unavailable"), None])
+    run = page_run(monkeypatch, [batch, batch], reject=outage)
+    # When the poller retries the batch.
+    await run.manager._run_client(uuid.uuid4())
+    # Then the failed poll accepted nothing and stored no cursor, and waited once; the retry rejected the message,
+    # accepted the good one and only then moved the cursor.
+    assert run.steps == ["reject", "reject", "accept", "cursor", "cursor"]
+    assert run.cursors[0] == ((run.poll,), {"cursor": "next"})
+    assert len(run.delays) == 1
+
+
+async def test_a_relink_during_a_rejection_drops_the_page_without_a_cursor_or_a_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a batch of a malformed message and a good one, and a login that was replaced while the rejection was stored.
+    batch: dict[str, object] = {
+        "get_updates_buf": "next",
+        "msgs": [wechat_corrupt_image("m-1", "friend-1"), wechat_text("m-2", "friend-2")],
+    }
+    run = page_run(monkeypatch, [batch], reject=AsyncMock(side_effect=wechat_channel.WeChatLoginChangedError))
+    # When the poller handles the batch.
+    await run.manager._run_client(uuid.uuid4())
+    # Then the good message was never accepted, nothing backed off, and the only cursor write is the session end's.
+    assert run.steps == ["reject", "cursor"]
+    assert run.cursors == [((run.poll,), {"cursor": "", "session_expired": True})]
+    assert run.delays == []
+
+
+async def test_cancellation_while_a_rejection_is_stored_ends_the_poller_without_a_cursor_or_a_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a poller parked while it stores the rejection of a malformed message.
+    parked = asyncio.Event()
+
+    async def park(*_args: object, **_kwargs: object) -> None:
+        parked.set()
+        await asyncio.Event().wait()
+
+    batch: dict[str, object] = {"get_updates_buf": "next", "msgs": [wechat_corrupt_image("m-1", "friend-1")]}
+    run = page_run(monkeypatch, [batch], reject=AsyncMock(side_effect=park))
+    task = asyncio.create_task(run.manager._run_client(uuid.uuid4()))
+    await asyncio.wait_for(parked.wait(), 2)
+    # When it is cancelled.
+    task.cancel()
+    done, _ = await asyncio.wait({task}, timeout=2)
+    # Then it ends at once, cancelled and reporting the channel disconnected, having stored no cursor and waited for nothing.
+    assert task in done
+    assert task.cancelled()
+    assert run.steps == ["reject"]
+    assert run.delays == []
+    assert run.set_connected.await_args is not None
+    assert run.set_connected.await_args.args[1] is False
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [httpx.ConnectError("cdn unavailable"), HTTPException(507, "quota")],
+    ids=["cdn_unavailable", "quota"],
+)
+async def test_a_media_failure_a_retry_can_overcome_is_retried_from_the_same_cursor_and_never_rejected(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    # Given a batch of one good image whose first storing fails.
+    batch: dict[str, object] = {"get_updates_buf": "next", "msgs": [wechat_image("m-1", "friend-1")]}
+    run = page_run(monkeypatch, [batch, batch])
+    store = AsyncMock(side_effect=[failure, ("", ())])
+    run.order.attach_mock(store, "store")
+    monkeypatch.setattr(wechat_message_processor, "store_wechat_media", store)
+    # When the poller retries the batch.
+    await run.manager._run_client(uuid.uuid4())
+    # Then the failed poll stored no cursor and waited once, and the retry stored, accepted and then moved the cursor.
+    run.reject.assert_not_awaited()
+    assert run.steps == ["store", "store", "accept", "cursor", "cursor"]
+    assert run.cursors[0] == ((run.poll,), {"cursor": "next"})
+    assert len(run.delays) == 1
 
 
 async def test_cancellation_during_a_poll_error_wait_ends_the_poller_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -722,7 +879,13 @@ async def test_a_message_of_a_replaced_login_that_waited_on_its_media_is_never_a
     await manager.start_client(agent_id)
     try:
         stale = await wire.next_poll()
-        stale.answer({"ret": 0, "get_updates_buf": "c9", "msgs": [wechat_image("m-1", "friend")]})
+        stale.answer(
+            {
+                "ret": 0,
+                "get_updates_buf": "c9",
+                "msgs": [wechat_image("m-1", "friend"), wechat_corrupt_image("m-2", "friend")],
+            }
+        )
         await asyncio.wait_for(storing.wait(), 10)
         # When the owner scans a new QR code during that wait, and the old login's storing then finishes.
         _ = await wechat_api.get_wechat_qrcode_status(agent_id, qrcode="qr", current_user=user)
@@ -730,11 +893,12 @@ async def test_a_message_of_a_replaced_login_that_waited_on_its_media_is_never_a
         # Then the poller drops the page and polls again as the new login, from the new login's empty cursor.
         fresh = await wire.next_poll()
         assert (fresh.token, fresh.cursor) == ("new-token", "")
-        # And nothing of the old login's message was stored, accepted or queued, and the loop never backed off.
+        # And nothing of the old login's page was stored, accepted, queued or rejected, and the loop never backed off.
         for count in (
             "SELECT count(*) FROM channel_event_receipts",
             "SELECT count(*) FROM chat_messages",
             "SELECT count(*) FROM gateway_messages",
+            "SELECT count(*) FROM wechat_message_rejections",
         ):
             assert await db.fetchval(count) == 0, count
         relinked = await stored_channel(agent_id)
