@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import BinaryIO, override
 from uuid import UUID, uuid4
 
+import anyio
 import pytest
 
 from app.config import get_settings
@@ -25,7 +26,14 @@ from app.services.storage_runtime.base import (
     StorageVersion,
     content_hash_bytes,
 )
-from app.services.workspace_mirror import MirrorBusyError, mirror_lock
+from app.services.workspace_mirror import (
+    MirrorBusyError,
+    MirrorMode,
+    MirrorReconcileError,
+    ReconcileReport,
+    mirror_lock,
+    reconcile_agent,
+)
 from app.services.workspace_mirror_local import MARKER, complete_generation, read_or_create_generation
 from app.services.workspace_mirror_ops import Done, Outcome, PathWork, refusal, run
 from app.services.workspace_mirror_plan import (
@@ -39,8 +47,8 @@ from app.services.workspace_mirror_plan import (
     mass_delete,
     scope_directories,
 )
-from app.services.workspace_mirror_scope import MAX_FILE_BYTES, LocalFile
-from app.services.workspace_mirror_sides import Listing, RemoteListings
+from app.services.workspace_mirror_scope import MAX_FILE_BYTES, LocalFile, LocalScan
+from app.services.workspace_mirror_sides import Listing, RemoteListings, Scan, ScanCut, Sides, gather
 
 NOW = datetime(2026, 11, 19, 12, 30, 45, tzinfo=UTC)
 NOW_NS = int(NOW.timestamp()) * 1_000_000_000
@@ -656,3 +664,176 @@ def test_retain_drops_the_listings_of_every_other_agent():
     listings.retain({paged})
 
     assert set(listings.kept) == {paged}
+
+
+def _tree(root: Path, files: int) -> Path:
+    """An agent directory whose `workspace/` holds `files` plain files, settled long ago."""
+    (root / "workspace").mkdir(parents=True)
+    for number in range(files):
+        path = root / "workspace" / f"f{number:02d}.txt"
+        _ = path.write_bytes(b"x")
+        os.utime(path, ns=(NOW_NS - 60_000_000_000, NOW_NS - 60_000_000_000))
+    return root
+
+
+def _paused_scan(root: Path, generation: UUID) -> Scan:
+    walk = LocalScan(_tree(root, 25))
+    assert not walk.advance(deadline_seconds=30, max_entries=10)
+    return Scan(generation, walk)
+
+
+def test_a_report_of_a_paused_scan_is_a_change_and_never_finished():
+    paused = ReconcileReport(scan_cut=True, scan_passes=2)
+
+    assert (paused.changed, paused.finished) == (True, False)
+    assert ReconcileReport(scan_passes=2).finished
+
+
+async def test_a_pass_whose_scan_pauses_compares_nothing_and_leaves_the_generation_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(workspace_mirror_sides, "MAX_ENTRIES", 5)
+    agent_dir, store = _tree(tmp_path / "agent", 12), _VersionedStore()
+
+    report = await reconcile_agent(uuid4(), agent_dir, store, mode=MirrorMode.FULL)
+
+    assert (report.scan_cut, report.scan_passes, report.finished) == (True, 1, False)
+    assert (store.objects, store.writes) == ({}, 0)
+    assert read_or_create_generation(agent_dir)[1] is False
+
+
+async def test_a_restore_whose_scan_pauses_is_refused_without_a_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(workspace_mirror_sides, "MAX_ENTRIES", 5)
+    agent_dir = _tree(tmp_path / "agent", 12)
+
+    with pytest.raises(MirrorReconcileError) as refused:
+        _ = await reconcile_agent(uuid4(), agent_dir, _VersionedStore(), mode=MirrorMode.PULL_ONLY)
+
+    assert refused.value.had_base is False
+    assert read_or_create_generation(agent_dir)[1] is False
+
+
+async def test_a_restore_whose_scan_pauses_is_reported_when_a_base_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(workspace_mirror_sides, "MAX_ENTRIES", 5)
+    agent_dir = _tree(tmp_path / "agent", 12)
+    generation, _ = read_or_create_generation(agent_dir)
+    complete_generation(agent_dir, generation)
+
+    report = await reconcile_agent(uuid4(), agent_dir, _VersionedStore(), mode=MirrorMode.PULL_ONLY)
+
+    assert (report.had_base, report.scan_cut, report.finished) == (True, True, False)
+
+
+def test_a_paused_scan_of_the_same_generation_is_resumed_once(tmp_path: Path):
+    listings, agent_id, generation = RemoteListings(), uuid4(), uuid4()
+    paused = _paused_scan(tmp_path / "agent", generation)
+    listings.park(agent_id, paused)
+
+    assert listings.scan_for(agent_id, tmp_path / "agent", generation) is paused
+    fresh = listings.scan_for(agent_id, tmp_path / "agent", generation)
+
+    assert (fresh is paused, fresh.restarts, listings.scans) == (False, 0, {})
+    paused.close()
+    fresh.close()
+
+
+def test_a_scan_started_under_another_generation_is_closed_and_counted_as_a_restart(tmp_path: Path):
+    listings, agent_id, generation = RemoteListings(), uuid4(), uuid4()
+    paused = _paused_scan(tmp_path / "agent", generation)
+    listings.park(agent_id, paused)
+
+    resumed = listings.scan_for(agent_id, tmp_path / "agent", uuid4())
+
+    assert resumed is not paused
+    assert (resumed.restarts, paused.walk.open_directories, listings.scans) == (1, 0, {})
+    resumed.close()
+
+
+def test_retain_and_close_release_the_scans_they_drop(tmp_path: Path):
+    listings, generation = RemoteListings(), uuid4()
+    kept_id, dropped_id = uuid4(), uuid4()
+    kept = _paused_scan(tmp_path / "kept", generation)
+    dropped = _paused_scan(tmp_path / "dropped", generation)
+    listings.park(kept_id, kept)
+    listings.park(dropped_id, dropped)
+
+    listings.retain({kept_id})
+
+    assert (set(listings.scans), kept.walk.open_directories > 0, dropped.walk.open_directories) == ({kept_id}, True, 0)
+    listings.close()
+    assert (listings.scans, kept.walk.open_directories) == ({}, 0)
+
+
+def test_release_closes_the_scan_and_drops_the_listing_of_one_agent(tmp_path: Path):
+    listings, agent_id = RemoteListings(), uuid4()
+    paused = _paused_scan(tmp_path / "agent", uuid4())
+    listings.park(agent_id, paused)
+    listings.keep(agent_id, Listing(1, 0.0, {}))
+
+    listings.release(agent_id)
+
+    assert (listings.scans, listings.kept, paused.walk.open_directories) == ({}, {}, 0)
+
+
+async def test_paths_that_differ_only_by_case_stay_frozen_when_a_scan_met_them_in_different_passes(tmp_path: Path):
+    agent = tmp_path / "agent"
+    (agent / "workspace").mkdir(parents=True)
+    first, second = "workspace/Straße.txt", "workspace/STRASSE.txt"
+    _ = (agent / first).write_bytes(b"x")
+    remote: dict[str, Remote] = {}
+    if (agent / second).exists():
+        # A case-insensitive guest can encounter the other spelling only in storage.
+        remote[second] = REMOTE
+        _ = (agent / "workspace/other.txt").write_bytes(b"y")
+    else:
+        _ = (agent / second).write_bytes(b"x")
+    scan = LocalScan(agent)
+    assert not scan.advance(deadline_seconds=30, max_entries=2)
+    met_first = {file.rel for file in scan.result()}
+    assert scan.advance(deadline_seconds=30, max_entries=2)
+    local = {file.rel: file for file in scan.result()}
+
+    sides = Sides(uuid4(), local, remote, {})
+    frozen = await workspace_mirror_sides.frozen_paths(agent, sides, sorted(local.keys() | remote.keys()))
+
+    assert (len(met_first), len(local), set(frozen)) == (1, 2, {first, second})
+
+
+async def test_a_paused_walk_whose_directory_was_replaced_starts_over_in_the_next_pass_and_compares_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(workspace_mirror_sides, "MAX_ENTRIES", 5)
+    agent_dir, store = _tree(tmp_path / "agent", 12), _VersionedStore()
+    listings, agent_id, generation = RemoteListings(), uuid4(), uuid4()
+    assert isinstance(await gather(agent_id, agent_dir, store, generation, 20, listings), ScanCut)
+    (agent_dir / "workspace").rename(agent_dir / "workspace.old")
+    _ = _tree(agent_dir, 12)
+
+    cut = await gather(agent_id, agent_dir, store, generation, 20, listings)
+
+    # A pass advances one walk once: the new walk waits for the next pass instead of getting a second turn in this one.
+    parked = listings.scans[agent_id]
+    assert isinstance(cut, ScanCut)
+    assert (cut.restarts, parked.restarts, parked.walk.passes, parked.walk.open_directories) == (1, 1, 0, 0)
+    assert (store.objects, store.writes) == ({}, 0)
+    listings.close()
+
+
+async def test_a_pass_cancelled_in_front_of_its_walk_closes_the_paused_scan_it_took(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(workspace_mirror_sides, "MAX_ENTRIES", 5)
+    agent_dir, store = _tree(tmp_path / "agent", 12), _VersionedStore()
+    listings, agent_id, generation = RemoteListings(), uuid4(), uuid4()
+    assert isinstance(await gather(agent_id, agent_dir, store, generation, 20, listings), ScanCut)
+    paused = listings.scans[agent_id]
+    assert paused.walk.open_directories > 0
+
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        _ = await gather(agent_id, agent_dir, store, generation, 20, listings)
+
+    # The cancelled pass had taken the scan out of the registry, so nothing else would ever close it.
+    assert (paused.walk.open_directories, listings.scans) == (0, {})

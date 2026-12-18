@@ -647,11 +647,17 @@ export type DepartmentOptionOut = z.infer<typeof DepartmentOptionOutSchema>;
 export const DepartmentOptionsOutSchema = z.looseObject({ ["departments"]: z.array(DepartmentOptionOutSchema) });
 export type DepartmentOptionsOut = z.infer<typeof DepartmentOptionsOutSchema>;
 
+export const DepartmentOptionsPageOutSchema = z.looseObject({ ["items"]: z.array(DepartmentOptionOutSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 1024), z.null()]) });
+export type DepartmentOptionsPageOut = z.infer<typeof DepartmentOptionsPageOutSchema>;
+
 export const DepartmentUpdateSchema = z.looseObject({ ["description"]: z.string().optional(), ["name"]: z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 100) });
 export type DepartmentUpdate = z.infer<typeof DepartmentUpdateSchema>;
 
 export const DepartmentsOutSchema = z.looseObject({ ["departments"]: z.array(DepartmentOutSchema) });
 export type DepartmentsOut = z.infer<typeof DepartmentsOutSchema>;
+
+export const DepartmentsPageOutSchema = z.looseObject({ ["items"]: z.array(DepartmentOutSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 1024), z.null()]) });
+export type DepartmentsPageOut = z.infer<typeof DepartmentsPageOutSchema>;
 
 export const DingTalkExtraConfigSchema = z.looseObject({ ["agent_id"]: z.string().optional(), ["connection_mode"]: z.string().optional() });
 export type DingTalkExtraConfig = z.infer<typeof DingTalkExtraConfigSchema>;
@@ -919,6 +925,15 @@ export type ObjectivePageOut = z.infer<typeof ObjectivePageOutSchema>;
 export const ObjectiveUpdateSchema = z.looseObject({ ["description"]: z.union([z.string(), z.null()]).optional(), ["status"]: z.union([z.string(), z.null()]).optional(), ["title"]: z.union([z.string(), z.null()]).optional() });
 export type ObjectiveUpdate = z.infer<typeof ObjectiveUpdateSchema>;
 
+export const OutreachErrorSchema = z.looseObject({ ["is_read"]: z.boolean(), ["message"]: z.string(), ["timestamp"]: z.string() });
+export type OutreachError = z.infer<typeof OutreachErrorSchema>;
+
+export const GapPreviewMemberSchema = z.looseObject({ ["display_name"]: z.string(), ["id"]: z.string(), ["type"]: z.intersection(z.union([z.literal("user"), z.literal("agent")]), z.string()) });
+export type GapPreviewMember = z.infer<typeof GapPreviewMemberSchema>;
+
+export const OkrGapPreviewOutSchema = z.looseObject({ ["last_outreach_error"]: z.union([OutreachErrorSchema, z.null()]), ["members_without_okr"]: z.array(GapPreviewMemberSchema).max(20), ["total"]: z.number().refine(Number.isInteger) });
+export type OkrGapPreviewOut = z.infer<typeof OkrGapPreviewOutSchema>;
+
 export const OnboardingStartRequestSchema = z.looseObject({ ["entry_mode"]: z.string().regex(new RegExp("^(create|join)$", "u")).optional() });
 export type OnboardingStartRequest = z.infer<typeof OnboardingStartRequestSchema>;
 
@@ -1175,11 +1190,17 @@ export type ResourcePressureEpisodeOut = z.infer<typeof ResourcePressureEpisodeO
 export const ResourcePressureEpisodePageSchema = z.looseObject({ ["items"]: z.array(ResourcePressureEpisodeOutSchema), ["next_cursor"]: z.union([z.string(), z.null()]) });
 export type ResourcePressureEpisodePage = z.infer<typeof ResourcePressureEpisodePageSchema>;
 
+export const ResourcePressureExportOutSchema = z.strictObject({ ["expires_in"]: z.number().gt(0).refine(Number.isInteger), ["ticket"]: z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 128) });
+export type ResourcePressureExportOut = z.infer<typeof ResourcePressureExportOutSchema>;
+
 export const ResourcePressureEpisodeCountsSchema = z.looseObject({ ["cpu"]: z.number().refine(Number.isInteger), ["managed_storage"]: z.number().refine(Number.isInteger), ["memory"]: z.number().refine(Number.isInteger), ["workspace_disk"]: z.number().refine(Number.isInteger) });
 export type ResourcePressureEpisodeCounts = z.infer<typeof ResourcePressureEpisodeCountsSchema>;
 
 export const ResourcePressureTenantSummarySchema = z.looseObject({ ["agents_affected"]: z.number().refine(Number.isInteger), ["current_tier"]: OrganizationPlanIdSchema, ["episode_counts"]: ResourcePressureEpisodeCountsSchema, ["last_seen_at"]: z.iso.datetime({ offset: true, local: true }), ["max_peak_ratio"]: z.number(), ["oom_count"]: z.number().refine(Number.isInteger), ["pressure_seconds"]: z.number().refine(Number.isInteger), ["suggested_tier"]: z.union([OrganizationPlanIdSchema, z.null()]), ["tenant_id"]: z.guid(), ["tenant_name"]: z.string() });
 export type ResourcePressureTenantSummary = z.infer<typeof ResourcePressureTenantSummarySchema>;
+
+export const ResourcePressureSummaryPageSchema = z.looseObject({ ["items"]: z.array(ResourcePressureTenantSummarySchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 512), z.null()]), ["total_companies"]: z.number().min(0).refine(Number.isInteger), ["total_upgrades"]: z.number().min(0).refine(Number.isInteger) });
+export type ResourcePressureSummaryPage = z.infer<typeof ResourcePressureSummaryPageSchema>;
 
 export const RestoreSelectedRequestSchema = z.looseObject({ ["ids"]: z.array(z.guid()).min(1).max(200) });
 export type RestoreSelectedRequest = z.infer<typeof RestoreSelectedRequestSchema>;

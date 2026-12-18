@@ -17,6 +17,13 @@ from app.core.json_types import (
     uuid_from_row,
 )
 from app.dao.base import BaseDAO
+from app.dao.okr_gap_preview import (
+    GapPreview,
+    GapPreviewScope,
+    gap_preview_from_rows,
+    gap_preview_params,
+    gap_preview_statement,
+)
 from app.records.okr import (
     CompanyReportRecord,
     MemberDailyReportRecord,
@@ -102,6 +109,19 @@ _COMPANY_REPORT_COLUMNS = (
     "generated_at",
     "updated_at",
 )
+
+
+# The objectives that cover their owner for a period: this company's, live, inside the period and owned by a person
+# or an agent. Every read of who is covered builds on it, so what counts as coverage has one definition.
+_COVERING_OWNER_TYPES = ("user", "agent")
+_COVERED_OWNERS = (
+    "SELECT owner_id FROM okr_objectives "
+    "WHERE tenant_id = %(tenant_id)s "
+    "AND owner_type = ANY(%(owner_types)s) "
+    "AND period_start >= %(period_start)s AND period_end <= %(period_end)s "
+    "AND status <> 'archived' AND owner_id IS NOT NULL"
+)
+_GAP_PREVIEW = gap_preview_statement(_COVERED_OWNERS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,17 +277,13 @@ class OKRObjectiveDAO(BaseDAO[OKRObjectiveRecord]):
         *,
         period_start: date,
         period_end: date,
-        owner_types: Sequence[str] = ("user", "agent"),
+        owner_types: Sequence[str] = _COVERING_OWNER_TYPES,
         owner_ids: Sequence[UUID] | None = None,
     ) -> set[UUID]:
-        only_owners = "AND owner_id = ANY(%(owner_ids)s) " if owner_ids is not None else ""
+        only_owners = " AND owner_id = ANY(%(owner_ids)s)" if owner_ids is not None else ""
         async with self.session() as db:
             rows = await db.fetchall(
-                "SELECT owner_id FROM okr_objectives "
-                "WHERE tenant_id = %(tenant_id)s "
-                "AND owner_type = ANY(%(owner_types)s) "
-                "AND period_start >= %(period_start)s AND period_end <= %(period_end)s "
-                f"AND status <> 'archived' {only_owners}AND owner_id IS NOT NULL",
+                f"{_COVERED_OWNERS}{only_owners}",
                 {
                     "tenant_id": tenant_id,
                     "owner_types": list(owner_types),
@@ -277,6 +293,18 @@ class OKRObjectiveDAO(BaseDAO[OKRObjectiveRecord]):
                 },
             )
             return {uuid_from_row(row["owner_id"]) for row in rows if row.get("owner_id") is not None}
+
+    async def gap_preview(self, scope: GapPreviewScope, *, limit: int) -> GapPreview:
+        """The tracked people and agents that own no objective in the period: all of them counted, ``limit`` named.
+
+        One statement counts and names the same audience in the database (`okr_gap_preview`), so the rows loaded never
+        grow with the team.
+        """
+        async with self.session() as db:
+            rows = await db.fetchall(
+                _GAP_PREVIEW, gap_preview_params(scope, owner_types=_COVERING_OWNER_TYPES, limit=limit)
+            )
+        return gap_preview_from_rows(rows)
 
 
 @final

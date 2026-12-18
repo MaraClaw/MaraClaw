@@ -8,9 +8,10 @@ import type { ResourcePressureSummary } from '@/lib/resource-pressure-api'
 import { summaryRowView } from '@/lib/resource-pressure-format'
 import { cn } from '@/lib/utils'
 
-export function UpgradeSignalsCompanySummary({ entry, to }: {
+export function UpgradeSignalsCompanySummary({ entry, to, state }: {
   readonly entry: ResourcePressureSummary
   readonly to?: string
+  readonly state?: unknown
 }) {
   const { t, number, date } = useTranslation()
   const row = summaryRowView(entry, { t, number, date })
@@ -23,7 +24,7 @@ export function UpgradeSignalsCompanySummary({ entry, to }: {
 
   return (
     <Card className={cn('relative min-w-0', to && 'transition-colors hover:bg-muted/40 active:bg-muted/60')}>
-      {to ? <Link to={to} aria-label={t('Open {name}', { name: row.company })} className="absolute inset-0 z-10 rounded-[inherit] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2" /> : null}
+      {to ? <Link to={to} state={state} aria-label={t('Open {name}', { name: row.company })} className="absolute inset-0 z-10 rounded-[inherit] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2" /> : null}
       <CardHeader className="flex-row items-start justify-between gap-4">
         <CardTitle className="min-w-0 text-lg [overflow-wrap:anywhere]">{row.company}</CardTitle>
         {to ? <ChevronRight className="size-5 shrink-0 text-muted-foreground" aria-hidden /> : null}

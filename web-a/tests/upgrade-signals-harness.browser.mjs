@@ -23,7 +23,7 @@ export async function createHarness({ match } = {}) {
   const profile = join(work, 'chromium')
   const selected = match ? new RegExp(match) : null
   const receipt = { output, work, match, scenarios: [], captures: [], requests: [], blocked: [], cleanup: { contextsOpened: 0, contextsClosed: 0, browserClosed: false, viteClosed: false, runtimeRemoved: false } }
-  let server, owned, browser, omowright, base
+  let server, owned, browser, omowright, base, active
   async function close(completed) {
     receipt.completed = completed && receipt.scenarios.length > 0
     try { await browser?.close() }
@@ -45,6 +45,14 @@ export async function createHarness({ match } = {}) {
     server = await createServer({ configLoader: 'runner', cacheDir: join(work, 'vite'), server: { host: '127.0.0.1', port: 0, hmr: false }, plugins: [{ name: 'upgrade-signals-no-live-api', configureServer(instance) {
       instance.middlewares.use((request, response, next) => {
         if (!/^\/(api|ws|p)(\/|$)/.test(request.url ?? '')) return next()
+        const url = new URL(request.url, 'http://synthetic.test')
+        if (request.method === 'GET' && url.pathname === '/api/admin/resource-pressure/download') {
+          // A browser download started by an anchor never reaches page.route, so the synthetic server answers it itself.
+          const exchange = { path: url.pathname, params: Object.fromEntries(url.searchParams), method: 'GET', authorized: 'authorization' in request.headers }
+          active?.requests.push(exchange); receipt.requests.push({ scenario: active?.name, ...exchange })
+          response.writeHead(200, { 'content-type': 'text/csv', 'content-disposition': 'attachment; filename="resource-pressure-episodes.csv"' }); response.end(csvBody)
+          return
+        }
         receipt.blocked.push(request.url)
         response.writeHead(599); response.end('Synthetic traffic only')
       })
@@ -67,8 +75,16 @@ export async function createHarness({ match } = {}) {
     if (selected && !selected.test(options.name)) return
     const context = await browser.newContext({ ...(options.mobile ? devices['iPhone 14'] : { viewport: { width: 1440, height: 1000 } }), colorScheme: options.scheme ?? 'light', reducedMotion: 'reduce', locale: 'en-US', timezoneId: 'UTC' })
     receipt.cleanup.contextsOpened++
-    const state = { summaryStatus: options.summaryStatus ?? 200, episodeStatus: options.episodeStatus ?? 200, rows: options.rows ?? [summaryRow, quietSummaryRow], requests: [], errors: [] }
+    // `hold(kind)` makes the next summary-page or export-ticket reply wait until the returned release runs; teardown releases every gate.
+    const queues = { page: [], ticket: [] }, gates = []
+    const state = {
+      summaryStatus: options.summaryStatus ?? 200, episodeStatus: options.episodeStatus ?? 200, ticketStatus: 200,
+      name: options.name, rows: options.rows ?? [summaryRow, quietSummaryRow], pageSize: options.pageSize, tickets: 0,
+      answered: { page: [], ticket: 0 }, requests: [], errors: [],
+      hold(kind) { const gate = Promise.withResolvers(); queues[kind].push(gate.promise); gates.push(gate); return () => gate.resolve() },
+    }
     const page = await context.newPage()
+    active = state
     try {
       await context.addInitScript(() => localStorage.setItem('maraclaw-admin-token', 'synthetic-pressure-token'))
       await context.route('**/*', (route) => new URL(route.request().url()).origin === new URL(base).origin ? route.continue() : route.abort())
@@ -77,9 +93,9 @@ export async function createHarness({ match } = {}) {
       await page.route('**/api/**', async (route) => {
         const request = route.request(), url = new URL(request.url()), path = url.pathname
         const params = Object.fromEntries(url.searchParams)
-        const exchange = { path, params, method: request.method() }
+        const exchange = { path, params, method: request.method(), authorized: 'authorization' in request.headers() }
         state.requests.push(exchange); receipt.requests.push({ scenario: options.name, ...exchange })
-        assert.equal(request.method(), 'GET', 'QA must not mutate a live or synthetic API')
+        assert.equal(request.method() === 'GET' || (request.method() === 'POST' && path === '/api/admin/resource-pressure/export-ticket'), true, 'QA may only issue the synthetic export ticket')
         let body, status = 200
         if (path === '/api/auth/me') body = { ...adminUser(agentId), identity_id: agentId, tenant_id: tenantId, role: options.orgAdmin ? 'org_admin' : 'platform_admin', is_platform_admin: !options.orgAdmin }
         else if (path === '/api/notifications/unread-count') body = { unread_count: 0 }
@@ -94,13 +110,30 @@ export async function createHarness({ match } = {}) {
         else if (path.endsWith('/resource-pressure/summary')) {
           status = state.summaryStatus
           body = status === 200 ? state.rows.filter((row) => !params.tenant_id || row.tenant_id === params.tenant_id) : { detail: 'Synthetic summary unavailable' }
+        } else if (path.endsWith('/resource-pressure/summary/page')) {
+          assert.equal(params.limit, '20')
+          await queues.page.shift()
+          status = state.summaryStatus
+          if (status === 200) {
+            const rows = state.rows.filter((row) => !params.tenant_id || row.tenant_id === params.tenant_id)
+            const size = state.pageSize ?? Number(params.limit), start = params.cursor ? Number(params.cursor.slice(1)) : 0
+            body = {
+              items: rows.slice(start, start + size), next_cursor: start + size < rows.length ? `c${start + size}` : null,
+              total_companies: rows.length, total_upgrades: rows.filter((row) => row.suggested_tier !== null).length,
+            }
+          } else body = { detail: 'Synthetic summary unavailable' }
+          state.answered.page.push(params.cursor)
         } else if (path.endsWith('/resource-pressure/episodes')) {
           status = state.episodeStatus
           const filtered = params.agent_id || params.kind || params.open_only
           const item = { ...episodeRow, agent_name: params.cursor ? 'Older assistant' : filtered ? 'Filtered assistant' : 'Sales assistant' }
           body = status === 200 ? { items: options.emptyEpisodes ? [] : [item], next_cursor: params.cursor ? null : episodeCursor } : { detail: 'Synthetic episodes unavailable' }
-        } else if (path.endsWith('/resource-pressure/export.csv')) {
-          await route.fulfill({ status: 200, contentType: 'text/csv', body: csvBody }); return
+        } else if (path.endsWith('/resource-pressure/export-ticket')) {
+          const ticket = `ticket-${++state.tickets}`
+          await queues.ticket.shift()
+          status = state.ticketStatus
+          body = status === 200 ? { ticket, expires_in: 60 } : { detail: 'Synthetic export unavailable' }
+          state.answered.ticket++
         } else if (path === '/api/admin/search-analytics/summary') body = { event_count: 0, error_count: 0, quota_count: 0, unique_orgs: 0, unique_agents: 0, unattributed_count: 0, avg_latency_ms: 0, by_kind: [], scope: 'system' }
         else if (path === '/api/admin/search-analytics/orgs') body = []
         else throw new Error(`Unexpected synthetic API ${path}`)
@@ -119,7 +152,11 @@ export async function createHarness({ match } = {}) {
         await page.screenshot({ path: join(output, 'failure.png') })
       }
       throw error
-    } finally { await context.close(); receipt.cleanup.contextsClosed++ }
+    } finally {
+      active = undefined
+      for (const gate of gates) gate.resolve()
+      await context.close(); receipt.cleanup.contextsClosed++
+    }
   }
 
   async function capture(page, name) {

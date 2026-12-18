@@ -7,8 +7,9 @@ import { useMutation, useQuery, useWorkspaceSession } from '@/hooks/session-work
 import { userFacingRequestError } from '@/lib/http'
 import { showRequestError } from '@/lib/request-error-toast'
 import { RequestErrorToast } from '@/components/request-error-toast'
-import { createKeyResult, listCompanyReports, membersWithoutOkr, syncOkrRelationships, triggerOkrOutreach } from '@/lib/okr-api'
+import { createKeyResult, listCompanyReports, okrGapPreview, syncOkrRelationships, triggerOkrOutreach } from '@/lib/okr-api'
 import type { OutreachResponse } from '@/lib/okr-api'
+import { okrGapKey, refreshOkrGaps } from '@/lib/okr-gap-query'
 
 function OutreachNotice({ outreach }: { readonly outreach: OutreachResponse }) {
   const { t: translate, formatNumber } = useTranslation()
@@ -26,14 +27,15 @@ export function OkrReports({ isAdmin, enabled }: { readonly isAdmin: boolean; re
   const { t: translate, owned, formatNumber, formatDate } = useTranslation()
   const scope = useWorkspaceSession()
   const company = useQuery({ queryKey: ['okr', 'company'], queryFn: listCompanyReports })
-  const gaps = useQuery({ queryKey: ['okr', 'gaps'], queryFn: membersWithoutOkr, enabled })
+  const adminTools = isAdmin && enabled
+  const gaps = useQuery({ queryKey: okrGapKey, queryFn: okrGapPreview, enabled: adminTools })
   // Blocks a second click before React renders the pending state; one nudge runs at a time.
   const nudging = useRef(false)
   const nudge = useMutation({
     mutationFn: triggerOkrOutreach,
     onSettled() {
       nudging.current = false
-      void scope.client.invalidateQueries({ queryKey: ['okr', 'gaps'] })
+      void refreshOkrGaps(scope.client)
     },
   })
   function fail(error: unknown, fallback: string) {
@@ -62,14 +64,17 @@ export function OkrReports({ isAdmin, enabled }: { readonly isAdmin: boolean; re
           </article>
         ))}
       </section>
-      {isAdmin && enabled ? (
+      {adminTools ? (
         <section className="space-y-3">
           <div className="flex flex-wrap gap-2">
             <Button
               size="sm"
               variant="outline"
               onClick={() => scope.isCurrent() &&
-                void syncOkrRelationships().then(scope.effect(() => toast.success(translate("Relationships synced")))).catch((error) => fail(error, 'Sync failed'))
+                void syncOkrRelationships().then(scope.effect(() => {
+                  toast.success(translate("Relationships synced"))
+                  void refreshOkrGaps(scope.client)
+                })).catch((error) => fail(error, 'Sync failed'))
               }
             >
               {translate("Sync relationships")}</Button>
@@ -91,10 +96,10 @@ export function OkrReports({ isAdmin, enabled }: { readonly isAdmin: boolean; re
               {Number.isNaN(Date.parse(failure.timestamp)) ? null : <>{' '}<time dateTime={failure.timestamp} className="text-muted-foreground">{formatDate(failure.timestamp, { dateStyle: 'medium', timeStyle: 'short' })}</time></>}
             </p> : null}
           </div>
-          {gaps.isError ? <RequestErrorToast error={gaps.error} message="Unable to load members without OKRs. Try again." /> : <p className="text-sm text-muted-foreground">
-            {formatNumber(gaps.data?.total ?? 0)} {translate("tracked members without an OKR this period.")}</p>}
+          {gaps.isError ? <RequestErrorToast error={gaps.error} message="Unable to load members without OKRs. Try again." /> : gaps.data ? <p className="text-sm text-muted-foreground">
+            {formatNumber(gaps.data.total)} {translate("tracked members without an OKR this period.")}</p> : <p role="status" className="text-sm text-muted-foreground">{translate("Loading members without OKRs…")}</p>}
           <ul className="min-h-5 space-y-1 text-sm">
-            {(gaps.data?.members_without_okr ?? []).slice(0, 20).map((member) => (
+            {(gaps.data?.members_without_okr ?? []).map((member) => (
               <li key={`${member.type}-${member.id}`}>
                 {member.display_name} <span className="text-muted-foreground">{owned(member.type)}</span>
               </li>

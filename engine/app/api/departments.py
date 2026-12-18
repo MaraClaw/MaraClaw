@@ -14,6 +14,7 @@ from app.db.errors import UniqueViolationError
 from app.db.session import connection_ctx
 from app.records.user import UserRecord
 from app.schemas.department import (
+    MAX_DEPARTMENT_CURSOR_LENGTH,
     AssignmentOut,
     AssignmentsOut,
     DepartmentAssignment,
@@ -27,11 +28,15 @@ from app.schemas.department import (
     DepartmentMergeSelection,
     DepartmentOptionOut,
     DepartmentOptionsOut,
+    DepartmentOptionsPageOut,
     DepartmentOut,
+    DepartmentPageRequest,
     DepartmentsOut,
+    DepartmentsPageOut,
     DepartmentUpdate,
 )
 from app.services.admin_audit import field_change, write_admin_audit
+from app.services.department_pages import list_department_options_page, list_departments_page
 from app.services.org_departments import (
     admin_tenant,
     assign_department,
@@ -45,6 +50,14 @@ from app.services.org_departments import (
 )
 
 router = APIRouter(tags=["departments"])
+
+
+async def department_page_request(
+    search: str | None = Query(None, max_length=100),
+    limit: int = Query(20, ge=1, le=100),
+    cursor: str | None = Query(None, max_length=MAX_DEPARTMENT_CURSOR_LENGTH),
+) -> DepartmentPageRequest:
+    return DepartmentPageRequest(search, limit, cursor)
 
 
 @router.get("/departments/options", response_model=DepartmentOptionsOut)
@@ -64,6 +77,25 @@ async def list_departments(
         raise HTTPException(404, "Organization not found")
     departments = await org_department_dao.list_for_tenant(tenant)
     return DepartmentsOut(departments=[DepartmentOut.model_validate(row) for row in departments])
+
+
+@router.get("/departments/options/page", response_model=DepartmentOptionsPageOut)
+async def get_department_options_page(
+    page: DepartmentPageRequest = Depends(department_page_request),
+    current_user: UserRecord = Depends(get_current_user),
+) -> DepartmentOptionsPageOut:
+    """Own-company ids and names for any signed-in user; ``GET /departments/options`` keeps the unpaged list."""
+    return await list_department_options_page(current_user, page)
+
+
+@router.get("/departments/page", response_model=DepartmentsPageOut)
+async def get_departments_page(
+    tenant_id: UUID | None = Query(None),
+    page: DepartmentPageRequest = Depends(department_page_request),
+    current_user: UserRecord = Depends(get_current_user),
+) -> DepartmentsPageOut:
+    """The administrator's directory one bounded page at a time; ``GET /departments`` keeps the unpaged list."""
+    return await list_departments_page(current_user, tenant_id, page)
 
 
 @router.get("/departments/assignments", response_model=list[AssignmentOut])

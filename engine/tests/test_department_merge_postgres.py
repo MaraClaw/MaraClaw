@@ -18,6 +18,7 @@ from department_merge_postgres_fixtures import (
     merge_request,
     merge_state,
     merge_store,
+    read_directory_pages,
     schema_db,
 )
 
@@ -265,3 +266,11 @@ async def test_merge_audit_failure_is_savepoint_isolated(merge_store):
     }
     assert await store.db.fetchall("SELECT id FROM admin_audit_logs") == []
     assert set(store.invalidated) == {*store.agents, destination_agent}
+
+
+async def test_merge_between_directory_pages_leaves_a_cursor_at_the_retired_department_usable(merge_store):
+    store, _, unrelated = merge_store
+    before, cursor = await read_directory_pages(store, 2)
+    assert (await merge_request(store, "merge")).status_code == 200
+    after, cursor = await read_directory_pages(store, 1, cursor)
+    assert (before, after, cursor) == ([str(store.other), str(store.selected)], [str(unrelated)], None)

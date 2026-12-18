@@ -4,13 +4,15 @@ import { toast } from 'sonner'
 
 import { ErrorToast } from '@/components/error-toast'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import { useSessionCurrent } from '@/hooks/use-auth'
 import { useTranslation } from '@/hooks/use-translation'
 import { previewDepartmentMerge, type Department } from '@/lib/departments-api'
 import { ApiError } from '@/lib/http'
-import { useMergeDepartment } from './users-department-queries'
+import { DepartmentPager } from './users-department-pager'
+import { useDepartmentPages, useMergeDepartment } from './users-department-queries'
 
 function isMergePreviewChanged(error: unknown) {
   return error instanceof ApiError && error.status === 409
@@ -18,9 +20,8 @@ function isMergePreviewChanged(error: unknown) {
     && 'code' in error.detail && error.detail.code === 'department_merge_preview_changed'
 }
 
-export function DepartmentMerge({ department, departments, tenantId, onCancel, onMerged }: {
+export function DepartmentMerge({ department, tenantId, onCancel, onMerged }: {
   readonly department: Department
-  readonly departments: readonly Department[]
   readonly tenantId: string
   readonly onCancel: () => void
   readonly onMerged: () => void
@@ -31,11 +32,16 @@ export function DepartmentMerge({ department, departments, tenantId, onCancel, o
   const applying = useRef(false)
   const isCurrent = useSessionCurrent()
   const merge = useMergeDepartment()
-  const [destinationId, setDestinationId] = useState('')
+  const picker = useDepartmentPages(tenantId)
+  // The destination is kept as chosen: it may be on no page of the search the picker shows next.
+  const [destination, setDestination] = useState<Department | null>(null)
   const [confirmedToken, setConfirmedToken] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
-  const destinations = departments.filter((item) => item.id !== department.id && item.tenant_id === tenantId)
-  const destination = destinations.find((item) => item.id === destinationId)
+  const destinationId = destination?.id ?? ''
+  // Results of an earlier search or page, kept on screen while the next loads, are no choices for the search now typed.
+  const stale = picker.page.isPlaceholderData || picker.input.trim() !== picker.search
+  const results = stale ? [] : (picker.page.data?.items ?? []).filter((item) => item.id !== department.id)
+  const choices = destination && !results.some((item) => item.id === destination.id) ? [destination, ...results] : results
   const selection = { tenantId, sourceId: department.id, destinationId }
   const preview = useQuery({
     queryKey: ['admin-department-merge-preview', tenantId, department.id, destinationId, id, attempt],
@@ -91,19 +97,32 @@ export function DepartmentMerge({ department, departments, tenantId, onCancel, o
         {t('Move memberships and eligible custom-agent use grants into an existing department, then permanently remove the source. Existing overlaps are kept only once. This cannot be undone.')}
       </p>
       <div className="grid min-w-0 gap-2">
+        <Label htmlFor={`${id}-search`}>{t('Find destination department')}</Label>
+        <Input id={`${id}-search`} type="search" autoComplete="off" maxLength={100} value={picker.input} disabled={merge.isPending} onChange={(event) => picker.setInput(event.target.value)} />
+      </div>
+      <div className="grid min-w-0 gap-2">
         <Label htmlFor={`${id}-destination`}>{t('Destination department')}</Label>
-        <Select id={`${id}-destination`} name="destination_id" value={destinationId} disabled={merge.isPending || destinations.length === 0}
+        <Select id={`${id}-destination`} name="destination_id" value={destinationId} disabled={merge.isPending || choices.length === 0}
           onChange={(event) => {
-            setDestinationId(event.target.value)
+            setDestination(choices.find((item) => item.id === event.target.value) ?? null)
             setConfirmedToken(null)
             setAttempt((value) => value + 1)
             merge.reset()
           }}>
           <option value="">{t('Select a department')}</option>
-          {destinations.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+          {choices.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
         </Select>
       </div>
-      {destinations.length === 0 ? <p className="text-sm text-muted-foreground">{t('Create another department before merging.')}</p> : null}
+      <DepartmentPager label={t('Destination department pages')} pages={picker} />
+      <p role="status" className={stale || picker.page.isLoading ? 'text-sm text-muted-foreground' : 'sr-only'}>{stale || picker.page.isLoading ? t('Loading departments…') : ''}</p>
+      {picker.page.isError && !stale ? (
+        <div className="space-y-2">
+          <ErrorToast error={picker.page.error} message={picker.page.error instanceof ApiError ? picker.page.error.message : t('Failed to load departments')} />
+          <Button type="button" variant="outline" className="h-11" disabled={picker.page.isFetching} onClick={() => { if (!isCurrent()) return; heading.current?.focus(); void picker.page.refetch() }}>{t('Retry')}</Button>
+        </div>
+      ) : null}
+      {picker.page.isSuccess && !stale && choices.length === 0
+        ? <p className="text-sm text-muted-foreground">{picker.search ? t('No other departments match this search.') : t('Create another department before merging.')}</p> : null}
       <p role="status" className={preview.isFetching || preview.fetchStatus === 'paused' ? 'text-sm text-muted-foreground' : 'sr-only'}>
         {preview.fetchStatus === 'paused' ? t('Waiting for connection to load merge preview.') : preview.isFetching ? t('Loading merge preview…') : ''}
       </p>

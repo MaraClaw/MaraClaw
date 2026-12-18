@@ -74,6 +74,14 @@ class TenantResourcePeak:
     oom: bool
 
 
+@dataclass(frozen=True, slots=True)
+class TenantPosition:
+    """Where a page of organizations ended: its last organization's newest ``last_seen_at``, then its tenant id."""
+
+    last_seen_at: datetime
+    tenant_id: UUID
+
+
 def _where(filters: EpisodeFilters) -> tuple[str, dict[str, object]]:
     clauses: list[str] = []
     params: dict[str, object] = {}
@@ -359,9 +367,26 @@ class AgentResourcePressureEpisodeDAO(BaseDAO[AgentResourcePressureEpisodeRecord
             )
             return [EpisodeListing(self._from_row(row), str_from_row(row["tenant_name"])) for row in rows]
 
-    async def tenant_aggregates(self, filters: EpisodeFilters) -> list[TenantPressureAggregate]:
-        """One row per organization with episodes under ``filters``, most recently seen first."""
+    async def tenant_aggregates(
+        self, filters: EpisodeFilters, *, after: TenantPosition | None = None, limit: int | None = None
+    ) -> list[TenantPressureAggregate]:
+        """One row per organization with episodes under ``filters``, most recently seen first (ties by tenant id).
+
+        ``after`` skips the organizations a previous page ended with and ``limit`` bounds the rows returned; each row
+        still aggregates every matching episode of its organization.
+        """
         where, params = _where(filters)
+        having = ""
+        if after is not None:
+            having = (
+                "HAVING max(e.last_seen_at) < %(after_seen)s "
+                "OR (max(e.last_seen_at) = %(after_seen)s AND e.tenant_id > %(after_tenant)s)"
+            )
+            params |= {"after_seen": after.last_seen_at, "after_tenant": after.tenant_id}
+        bound = ""
+        if limit is not None:
+            bound = "LIMIT %(limit)s"
+            params["limit"] = limit
         counts = ",\n".join(
             f"count(*) FILTER (WHERE e.kind = 'threshold' AND e.resource = '{resource.value}') "
             f"AS {resource.value}_count"
@@ -381,7 +406,9 @@ class AgentResourcePressureEpisodeDAO(BaseDAO[AgentResourcePressureEpisodeRecord
                 FROM {self.table} e JOIN tenants t ON t.id = e.tenant_id
                 WHERE {where}
                 GROUP BY e.tenant_id, t.name, t.tier
+                {having}
                 ORDER BY max(e.last_seen_at) DESC, e.tenant_id
+                {bound}
                 """,
                 params,
             )
@@ -407,15 +434,35 @@ class AgentResourcePressureEpisodeDAO(BaseDAO[AgentResourcePressureEpisodeRecord
             )
         return result
 
+    async def tenant_count(self, filters: EpisodeFilters) -> int:
+        """How many organizations ``tenant_aggregates`` returns for ``filters`` across every page."""
+        where, params = _where(filters)
+        async with self.session() as db:
+            return int_from_row(
+                await db.fetchval(
+                    f"SELECT count(DISTINCT e.tenant_id) FROM {self.table} e "
+                    f"JOIN tenants t ON t.id = e.tenant_id WHERE {where}",
+                    params,
+                )
+            )
+
     async def tenant_resource_peaks(self, filters: EpisodeFilters) -> list[TenantResourcePeak]:
         """Highest observed value per organization, recorded tier and resource, and whether an OOM kill is among them."""
+        return await self._peaks(filters, current_tier_only=False)
+
+    async def current_tier_peaks(self, filters: EpisodeFilters) -> list[TenantResourcePeak]:
+        """``tenant_resource_peaks`` of the episodes recorded under each organization's current tier only."""
+        return await self._peaks(filters, current_tier_only=True)
+
+    async def _peaks(self, filters: EpisodeFilters, *, current_tier_only: bool) -> list[TenantResourcePeak]:
         where, params = _where(filters)
+        tenants = "JOIN tenants t ON t.id = e.tenant_id AND t.tier = e.tier" if current_tier_only else ""
         async with self.session() as db:
             rows = await db.fetchall(
                 f"""
                 SELECT e.tenant_id, e.tier, e.resource, max(e.peak_value) AS peak_value,
                     bool_or(e.kind = 'oom_kill') AS oom
-                FROM {self.table} e WHERE {where}
+                FROM {self.table} e {tenants} WHERE {where}
                 GROUP BY e.tenant_id, e.tier, e.resource
                 """,
                 params,

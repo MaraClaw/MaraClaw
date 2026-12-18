@@ -10,14 +10,14 @@ RUN npm ci
 COPY connectors/whatsapp/ ./
 RUN npm test && npm run build && npm prune --omit=dev
 
-FROM node:26.15.0-trixie-slim AS zalo_personal
+FROM node:26.15.1-trixie-slim AS zalo_personal
 WORKDIR /bridge
 COPY connectors/zalo_personal/package.json connectors/zalo_personal/package-lock.json ./
 RUN npm ci
 COPY connectors/zalo_personal/ ./
 RUN npm test && npm prune --omit=dev
 
-FROM node:26.15.0-trixie-slim AS zalo_bot
+FROM node:26.15.1-trixie-slim AS zalo_bot
 WORKDIR /bridge
 COPY connectors/zalo_bot/package.json connectors/zalo_bot/package-lock.json ./
 RUN npm ci --ignore-scripts

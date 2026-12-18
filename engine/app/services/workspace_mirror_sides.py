@@ -5,7 +5,6 @@ from collections.abc import AsyncGenerator, Callable, Collection
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from functools import partial
 from pathlib import Path
 from uuid import UUID
 
@@ -24,10 +23,11 @@ from app.services.workspace_mirror_scope import (
     MAX_ENTRIES,
     ROOT_FILES,
     LocalFile,
+    LocalScan,
+    ScanReplacedError,
     case_collisions,
     in_scope,
     scope_storage_prefixes,
-    walk_local,
 )
 
 
@@ -41,11 +41,39 @@ class Listing:
 
 
 @dataclass(slots=True)
+class Scan:
+    """One agent's walk of its guest tree that a pass had to pause, with the generation it began under.
+
+    Only a pass under that same generation goes on with it; under another, what the walk saw may no longer fit the
+    guest's base, so the tree is walked again from the start. The walk holds guest observations alone and storage is
+    listed once it is complete, so neither a change of storage's stamp nor an operation of it left unresolved can make
+    the walk start over.
+    """
+
+    generation: UUID
+    walk: LocalScan
+    restarts: int = 0
+
+    def advance(self, budget_seconds: float) -> bool:
+        """Walk on for half of `budget_seconds` and one pass's entries; True once the tree is fully listed."""
+        return self.walk.advance(deadline_seconds=budget_seconds / 2, max_entries=MAX_ENTRIES)
+
+    def close(self) -> None:
+        self.walk.close()
+
+
+@dataclass(slots=True)
 class RemoteListings:
-    """The worker's last full storage listing of each agent, reused while the agent's change stamp holds."""
+    """What the worker keeps of each agent between its passes, in memory only: the last full storage listing, reused
+    while the agent's change stamp holds, and the guest walk a pass had to pause.
+
+    Neither is a base. A listing only saves requests, a paused walk only the entries it already read, and a restarted
+    worker starts with none of them and rebuilds from the guest tree and storage.
+    """
 
     clock: Callable[[], float] = time.monotonic
     kept: dict[UUID, Listing] = field(default_factory=dict[UUID, Listing])
+    scans: dict[UUID, Scan] = field(default_factory=dict[UUID, Scan])
 
     def take(self, agent_id: UUID, stamp: int | None) -> Listing | None:
         """Remove the agent's listing and return it when it still stands for `stamp` and the backstop has not passed."""
@@ -60,9 +88,38 @@ class RemoteListings:
         if len(listing.remote) <= MAX_ENTRIES:
             self.kept[agent_id] = listing
 
+    def scan_for(self, agent_id: UUID, agent_dir: Path, generation: UUID) -> Scan:
+        """Take the agent's paused scan if it still stands for `generation`, else start one from scratch.
+
+        A scan that no longer stands is closed, and the new one counts it as a restart. The caller owns what it
+        takes: it parks the scan again at the next pause and closes it on any other end.
+        """
+        paused = self.scans.pop(agent_id, None)
+        if paused is None:
+            return Scan(generation, LocalScan(agent_dir))
+        if paused.generation == generation:
+            return paused
+        paused.close()
+        return Scan(generation, LocalScan(agent_dir), paused.restarts + 1)
+
+    def park(self, agent_id: UUID, scan: Scan) -> None:
+        self.scans[agent_id] = scan
+
+    def release(self, agent_id: UUID) -> None:
+        """Drop the agent's listing and close its paused scan."""
+        _ = self.kept.pop(agent_id, None)
+        scan = self.scans.pop(agent_id, None)
+        if scan is not None:
+            scan.close()
+
     def retain(self, agent_ids: Collection[UUID]) -> None:
-        """Drop the listings of every agent outside `agent_ids`."""
-        self.kept = {agent_id: listing for agent_id, listing in self.kept.items() if agent_id in agent_ids}
+        """Release every agent outside `agent_ids`."""
+        for agent_id in (self.kept.keys() | self.scans.keys()) - set(agent_ids):
+            self.release(agent_id)
+
+    def close(self) -> None:
+        """Release every agent: the loop that owned these is over."""
+        self.retain(())
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +127,7 @@ class Sides:
     """The guest's files, storage's objects and the manifest of one agent, as one pass gathered them.
 
     `listing` is the storage side as the pass may keep it for the next one: `None` when it cannot stand for a stamp.
+    `passes` and `restarts` are the guest walk's: the passes it took to reach the end and how often it started over.
     """
 
     generation: UUID
@@ -77,6 +135,8 @@ class Sides:
     remote: dict[str, Remote]
     manifest: dict[str, WorkspaceMirrorEntryRecord]
     listing: Listing | None = None
+    passes: int = 1
+    restarts: int = 0
 
     def base(self, rel: str) -> WorkspaceMirrorEntryRecord | None:
         entry = self.manifest.get(rel)
@@ -86,6 +146,17 @@ class Sides:
         """Whether storage permanently refused this path in an earlier pass and the row still stands."""
         entry = self.base(rel)
         return entry is not None and entry.skip_reason == "refused"
+
+
+@dataclass(frozen=True, slots=True)
+class ScanCut:
+    """What a pass has when its walk of the guest tree paused at its entry or time bound: part of one side, nothing else.
+
+    The paused walk waits for the next pass. This pass reads no other side and compares and writes nothing.
+    """
+
+    passes: int
+    restarts: int
 
 
 def moment(now_ns: int) -> datetime:
@@ -147,13 +218,40 @@ async def gather(
     generation: UUID,
     budget_seconds: float,
     listings: RemoteListings | None = None,
-) -> Sides:
-    walk = partial(walk_local, agent_dir, deadline_seconds=budget_seconds / 2)
-    local = {file.rel: file for file in await anyio.to_thread.run_sync(walk)}
+) -> Sides | ScanCut:
+    """Both sides and the manifest of one agent, or `ScanCut` when the walk of the guest tree paused first.
+
+    Storage and the manifest are read only once the walk has reached the end of the tree, so a paused pass plans on no
+    part of a side, leaves nothing in the listing cache and never depends on storage's change stamp. With `listings`
+    the walk is the agent's paused one while it still stands for this generation, and a pause parks it for the next
+    pass; without them it starts afresh and ends with the pass. A directory the guest replaced under a paused walk
+    starts the walk over in the next pass, not in this one, so a pass never does more than its bound.
+    """
+    scan = (
+        Scan(generation, LocalScan(agent_dir))
+        if listings is None
+        else listings.scan_for(agent_id, agent_dir, generation)
+    )
+    try:
+        try:
+            complete = await anyio.to_thread.run_sync(scan.advance, budget_seconds)
+        except ScanReplacedError:
+            scan = Scan(generation, LocalScan(agent_dir), scan.restarts + 1)
+            complete = False
+    except BaseException:
+        scan.close()
+        raise
+    if not complete:
+        if listings is None:
+            scan.close()
+        else:
+            listings.park(agent_id, scan)
+        return ScanCut(scan.walk.passes, scan.restarts)
+    local = {file.rel: file for file in scan.walk.result()}
     listing = None if listings is None else await _listing(store, agent_id, listings)
     remote = await _listed(store, agent_id) if listing is None else listing.remote
     manifest = await workspace_mirror_entry_dao.list_for_agent(agent_id)
-    return Sides(generation, local, remote, manifest, listing)
+    return Sides(generation, local, remote, manifest, listing, scan.walk.passes, scan.restarts)
 
 
 async def frozen_paths(agent_dir: Path, sides: Sides, paths: list[str]) -> dict[str, str]:

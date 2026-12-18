@@ -1,28 +1,36 @@
 import { apiRequest } from './http.ts'
 import { z } from 'zod'
-import { CompanyReportOutSchema, KeyResultOutSchema, MemberDailyReportOutSchema, MemberDailyReportPageOutSchema, ObjectiveOutSchema, ObjectivePageOutSchema, OKRSettingsOutSchema, PeriodOutSchema } from './engine-contracts.generated.ts'
+import { CompanyReportOutSchema, KeyResultOutSchema, MemberDailyReportOutSchema, MemberDailyReportPageOutSchema, ObjectiveOutSchema, ObjectivePageOutSchema, OKRSettingsOutSchema, OkrGapPreviewOutSchema, PeriodOutSchema } from './engine-contracts.generated.ts'
 import type { CompanyReportRegenerate, KeyResultCreate, MemberDailyReportOut, ObjectiveCreate, ObjectiveUpdate, OKRSettingsUpdate } from './engine-contracts.generated.ts'
 export type { CompanyReportOut as CompanyReport, KeyResultOut as OkrKeyResult, MemberDailyReportOut as DailyReport, OKRSettingsOut as OkrSettings, PeriodOut as OkrPeriod } from './engine-contracts.generated.ts'
 const objectiveSchema = ObjectiveOutSchema.extend({ key_results: z.array(KeyResultOutSchema).default([]) })
 export type OkrObjective = z.infer<typeof objectiveSchema>
 
-const memberWithoutOkrSchema = z.object({
-  id: z.string(),
-  type: z.string(),
-  display_name: z.string(),
-  source_label: z.string().nullish(),
-})
-export type MemberWithoutOkr = z.infer<typeof memberWithoutOkrSchema>
-
-/** The latest recorded failure of a nudge, kept by the engine until the failure is resolved. */
-const outreachFailureSchema = z.object({ message: z.string(), timestamp: z.string(), is_read: z.boolean() })
-const membersWithoutOkrSchema = z.object({
-  okr_agent_id: z.string().nullish(),
-  company_okr_exists: z.boolean().optional(),
-  members_without_okr: z.array(memberWithoutOkrSchema),
-  total: z.number().int().nonnegative(),
-  last_outreach_error: outreachFailureSchema.nullish(),
-})
+/**
+ * The generated answer already bounds the names at 20 and requires the recorded nudge failure or null. The audience is
+ * `total`, never the length of this page, so a negative total, a total below the names listed or a repeated member is
+ * off-contract and rejected whole; what is handed on keeps only the preview's own fields.
+ */
+const okrGapPreviewSchema = OkrGapPreviewOutSchema.extend({
+  total: OkrGapPreviewOutSchema.shape.total.nonnegative(),
+}).superRefine((preview, context) => {
+  if (preview.members_without_okr.length > preview.total) {
+    context.addIssue({ code: 'custom', message: 'Preview lists more members than its total', path: ['total'] })
+  }
+  const seen = new Set<string>()
+  preview.members_without_okr.forEach((member, index) => {
+    const identity = `${member.type}:${member.id}`
+    if (seen.has(identity)) context.addIssue({ code: 'custom', message: 'Member appears twice in the preview', path: ['members_without_okr', index] })
+    seen.add(identity)
+  })
+}).transform(({ total, members_without_okr, last_outreach_error }) => ({
+  total,
+  members_without_okr: members_without_okr.map(({ id, type, display_name }) => ({ id, type, display_name })),
+  last_outreach_error: last_outreach_error && {
+    message: last_outreach_error.message, timestamp: last_outreach_error.timestamp, is_read: last_outreach_error.is_read,
+  },
+}))
+export type OkrGapPreview = z.infer<typeof okrGapPreviewSchema>
 
 /** `accepted` carries the number the engine will contact; `no_action` means nobody was left to contact. */
 const outreachFields = { message: z.string(), okr_agent_id: z.string() }
@@ -143,8 +151,8 @@ export async function regenerateCompanyReport(body: CompanyReportRegenerate) {
   return apiRequest('/api/okr/company-reports/regenerate', { schema: CompanyReportOutSchema, method: 'POST', body })
 }
 
-export async function membersWithoutOkr() {
-  return apiRequest('/api/okr/members-without-okr', { schema: membersWithoutOkrSchema })
+export async function okrGapPreview() {
+  return apiRequest('/api/okr/members-without-okr/preview', { schema: okrGapPreviewSchema })
 }
 
 export async function triggerOkrOutreach() {

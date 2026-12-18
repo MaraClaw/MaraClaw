@@ -1,12 +1,12 @@
 import { z } from 'zod'
 
 import { apiRequest } from './http.ts'
-import { DepartmentMergePreviewOutSchema } from './engine-contracts.generated.ts'
+import { DepartmentMergePreviewOutSchema, DepartmentsPageOutSchema } from './engine-contracts.generated.ts'
 
 const departmentSchema = z.object({
-  id: z.string(),
+  id: z.string().min(1),
   tenant_id: z.string(),
-  name: z.string(),
+  name: z.string().min(1),
   description: z.string(),
   created_at: z.string(),
 }).readonly()
@@ -17,9 +17,16 @@ const assignmentSchema = z.object({
   department_id: z.string(),
 })
 
-const departmentsSchema = z.object({
-  departments: z.array(departmentSchema).readonly(),
+export const departmentsPageLimit = 20
+
+const departmentsPageSchema = DepartmentsPageOutSchema.strip().extend({
+  items: z.array(departmentSchema).max(departmentsPageLimit).readonly(),
 }).readonly()
+
+const departmentsPageOf = (tenantId: string) => departmentsPageSchema.refine(
+  (page) => page.items.every((item) => item.tenant_id === tenantId),
+  'A department page holds a department of another company',
+)
 
 const departmentAssignmentsSchema = z.array(assignmentSchema.readonly()).readonly()
 
@@ -38,7 +45,8 @@ const deletionPreviewSchema = z.object({
   agent_grant_count: z.number().int().nonnegative(),
 }).readonly()
 
-export type DepartmentsResponse = z.infer<typeof departmentsSchema>
+export type DepartmentsPage = z.infer<typeof departmentsPageSchema>
+export type DepartmentsPageRequest = { readonly tenantId: string; readonly search: string; readonly cursor: string | null }
 export type DepartmentAssignments = z.infer<typeof departmentAssignmentsSchema>
 export type Department = z.infer<typeof departmentSchema>
 export type DepartmentInput = { readonly name: string; readonly description?: string }
@@ -77,9 +85,12 @@ export function groupDepartmentAssignments(assignments: DepartmentAssignments): 
   return grouped
 }
 
-export async function listDepartments(tenantId: string, signal?: AbortSignal) {
-  const query = new URLSearchParams({ tenant_id: tenantId })
-  return apiRequest(`/api/departments?${query}`, { schema: departmentsSchema, signal })
+export async function listDepartmentsPage(request: DepartmentsPageRequest, signal?: AbortSignal) {
+  const query = new URLSearchParams({ limit: String(departmentsPageLimit) })
+  if (request.search !== '') query.set('search', request.search)
+  if (request.cursor !== null) query.set('cursor', request.cursor)
+  query.set('tenant_id', request.tenantId)
+  return apiRequest(`/api/departments/page?${query}`, { schema: departmentsPageOf(request.tenantId), signal })
 }
 
 export async function listDepartmentAssignments(tenantId: string, userIds: readonly string[], signal?: AbortSignal) {

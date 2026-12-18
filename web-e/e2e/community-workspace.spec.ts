@@ -10,7 +10,7 @@ const featureApi = /\/api\/(?:okr|org|departments)(?:\/|\?|$)/
 const destinations = [
   { path: '/app/okr', heading: 'OKR', content: 'Company objective', endpoint: '/api/okr/objectives/page' },
   { path: '/app/directory', heading: 'Directory', content: 'No people in this company yet.', endpoint: '/api/org/users/page' },
-  { path: '/app/directory?tab=departments', heading: 'Directory', content: 'No org departments yet.', endpoint: '/api/departments/options' },
+  { path: '/app/directory?tab=departments', heading: 'Directory', content: 'No org departments yet.', endpoint: '/api/departments/options/page' },
   { path: '/app/OKR', heading: 'OKR', content: 'Company objective', endpoint: '/api/okr/objectives/page' },
   { path: '/app/Directory', heading: 'Directory', content: 'No people in this company yet.', endpoint: '/api/org/users/page' },
 ] as const
@@ -49,7 +49,7 @@ async function prepareOrganization(page: Page, tenant: {
       ], next_cursor: null } })
       case '/api/okr/member-daily-reports/page': return route.fulfill({ json: { items: [], next_cursor: null } })
       case '/api/okr/company-reports': return route.fulfill({ json: [] })
-      case '/api/departments/options': return route.fulfill({ json: { departments: [] } })
+      case '/api/departments/options/page': return route.fulfill({ json: { items: [], next_cursor: null } })
       case '/api/org/users/page': return route.fulfill({ json: { items: [], next_cursor: null } })
       default: throw new Error(`Unexpected community workspace API request: ${path}`)
     }

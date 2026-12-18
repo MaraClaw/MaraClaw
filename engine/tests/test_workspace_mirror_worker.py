@@ -1,4 +1,5 @@
 import asyncio
+import shutil
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -11,9 +12,10 @@ from app.config import get_settings
 from app.core.thread_slots import SlotsBusyError
 from app.db.errors import DbError
 from app.records.agent import AgentRecord
-from app.services import workspace_mirror, workspace_mirror_worker as worker
+from app.services import workspace_mirror, workspace_mirror_sides, workspace_mirror_worker as worker
 from app.services.workspace_mirror import PASS_BUDGET_SECONDS, MirrorReconcileError, ReconcileReport
-from app.services.workspace_mirror_sides import Listing, RemoteListings
+from app.services.workspace_mirror_scope import LocalScan
+from app.services.workspace_mirror_sides import Listing, RemoteListings, Scan
 from managed_storage_fixtures import quota_world
 from worker_progress_fixtures import WorkerHTTP, worker_http
 from workspace_mirror_fixtures import FULL_LISTING, HOUR_NS, Mirror, mirror
@@ -418,3 +420,95 @@ async def test_a_failing_agent_frees_its_tenant_and_every_agent_is_still_mirrore
     await worker_http.pacing.paused()
 
     assert sorted(mirrored) == sorted(agent.id for agent in agents)
+
+
+def _park_a_paused_scan(listings: RemoteListings, agent_id: UUID, root: Path) -> LocalScan:
+    (root / "workspace").mkdir(parents=True, exist_ok=True)
+    for number in range(25):
+        _ = (root / "workspace" / f"f{number:02d}.txt").write_bytes(b"x")
+    walk = LocalScan(root)
+    assert not walk.advance(deadline_seconds=30, max_entries=10)
+    listings.park(agent_id, Scan(uuid4(), walk))
+    return walk
+
+
+async def test_the_loop_releases_a_scan_when_its_agent_leaves_and_every_scan_when_it_stops(
+    monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP, sleeps: list[float], tmp_path: Path
+):
+    # Given three agents whose passes each leave a scan paused, and every agent still gets its turn.
+    monkeypatch.setattr(get_settings(), "WORKSPACE_MIRROR_CONCURRENCY", 1)
+    agents = _agents(3)
+    first, middle, last = (agent.id for agent in agents)
+    directory, walks, mirrored = Directory(agents), {}, []
+
+    async def pausing(agent: AgentRecord, listings: RemoteListings) -> ReconcileReport:
+        mirrored.append(agent.id)
+        if agent.id not in listings.scans:
+            walks[agent.id] = _park_a_paused_scan(listings, agent.id, tmp_path / str(agent.id))
+        return ReconcileReport(scan_cut=True)
+
+    task = start(monkeypatch, worker_http, tmp_path, directory, [], mirror_with=pausing)
+    await worker_http.pacing.paused()
+    assert sorted(mirrored) == sorted(walks) == sorted(agent.id for agent in agents)
+    assert all(walk.open_directories > 0 for walk in walks.values())
+    # When the middle agent leaves before the next round ends.
+    directory.agents = [agents[0], agents[2]]
+    await worker_http.pacing.step()
+    # Then its scan was closed with that round, the others go on, and a stop closes the rest.
+    assert [walks[first].open_directories > 0, walks[middle].open_directories, walks[last].open_directories > 0] == [
+        True,
+        0,
+        True,
+    ]
+    _ = task.cancel()
+    _ = await asyncio.gather(task, return_exceptions=True)
+    assert all(walk.open_directories == 0 for walk in walks.values())
+
+
+async def test_the_loop_releases_the_scan_of_an_agent_whose_directory_is_gone(
+    monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP, sleeps: list[float], tmp_path: Path
+):
+    # Given an agent whose pass left a scan paused.
+    agent, walks, missing = _agents(1)[0], {}, set()
+
+    async def pausing(agent: AgentRecord, listings: RemoteListings) -> ReconcileReport:
+        walks[agent.id] = _park_a_paused_scan(listings, agent.id, tmp_path / str(agent.id))
+        return ReconcileReport(scan_cut=True)
+
+    task = start(monkeypatch, worker_http, tmp_path, Directory([agent]), [], missing=missing, mirror_with=pausing)
+    await worker_http.pacing.paused()
+    assert walks[agent.id].open_directories > 0
+    # When its directory is removed before the next round.
+    shutil.rmtree(tmp_path / str(agent.id))
+    missing.add(agent.id)
+    await worker_http.pacing.step()
+    # Then the round closes the scan it can no longer go on with, and the loop lives on.
+    assert (walks[agent.id].open_directories, task.done()) == (0, False)
+    _ = task.cancel()
+    _ = await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_worker_rounds_finish_a_tree_larger_than_one_pass_and_hold_no_scan_afterwards(
+    mirror: Mirror, monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP, sleeps: list[float], tmp_path: Path
+) -> None:
+    monkeypatch.setattr(workspace_mirror_sides, "MAX_ENTRIES", 12)
+    names = [f"workspace/big/f{number:02d}.txt" for number in range(30)]
+    for rel in names:
+        _ = mirror.write(rel, rel.encode())
+    handed: list[RemoteListings] = []
+
+    async def mirroring(agent: AgentRecord, listings: RemoteListings) -> ReconcileReport | None:
+        handed.append(listings)
+        return await workspace_mirror.mirror_agent(agent, listings)
+
+    task = start(monkeypatch, worker_http, tmp_path, Directory([await mirror.agent()]), [], mirror_with=mirroring)
+    for _ in range(10):
+        await asyncio.wait_for(worker_http.pacing.entered.get(), 10)
+        if all(mirror.stored(rel) is not None for rel in names):
+            break
+        worker_http.pacing.release()
+
+    assert {rel: mirror.stored(rel) for rel in names} == {rel: rel.encode() for rel in names}
+    _ = task.cancel()
+    _ = await asyncio.gather(task, return_exceptions=True)
+    assert handed[0].scans == {}

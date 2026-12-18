@@ -76,11 +76,7 @@ export function UpgradeSignalsEpisodes({ tenantId, company, filters }: {
         <h3 id={`${id}-title`} className="font-display text-lg font-semibold [overflow-wrap:anywhere]">
           {t('Episodes for {company}', { company })}
         </h3>
-        <UpgradeSignalsCsvButton
-          key={JSON.stringify(scope)}
-          filters={scope}
-          accessibleName={t('Download CSV for {company}', { company })}
-        />
+        <UpgradeSignalsCsvButton filters={scope} accessibleName={t('Download CSV for {company}', { company })} />
       </div>
 
       <form noValidate onSubmit={form.handleSubmit(applyFilters)} className="flex flex-col gap-4">

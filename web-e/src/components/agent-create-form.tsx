@@ -1,9 +1,10 @@
 import { zodResolver } from '@hookform/resolvers/zod'
 import { Loader2 } from 'lucide-react'
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
 import { z } from 'zod'
 
+import { AgentCreateDepartmentField } from '@/components/agent-create-department-field'
 import { RequestErrorToast } from '@/components/request-error-toast'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -11,12 +12,12 @@ import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
 import { ValidationMessage } from '@/components/validation-message'
-import { useQuery, useWorkspaceSession } from '@/hooks/session-workspace'
+import { useQuery } from '@/hooks/session-workspace'
 import { useAuth } from '@/hooks/use-auth'
+import { useOrgDepartmentChoices } from '@/hooks/use-org-department-choices'
 import { useTranslation } from '@/hooks/use-translation'
 import { composeSoul, draftSoul, editSoul, fillCreationDetails, renameSoul, soulFields, type SoulDraft } from '@/lib/agent-soul'
 import type { AgentCreate } from '@/lib/engine-contracts.generated'
-import { listOrgDepartments } from '@/lib/org-departments-api'
 import { getDefaultSoul, listTemplates } from '@/lib/workspace-api'
 
 const schema = z.object({
@@ -71,7 +72,6 @@ function toAgentCreate(values: FormValues, soulLoaded: boolean): AgentCreate {
 
 export function AgentCreateForm({ defaults, defaultTemplateName, submitLabel, pending, onSubmit, actions }: AgentCreateFormProps) {
   const { t: translate } = useTranslation()
-  const scope = useWorkspaceSession()
   const creatorName = useAuth().user?.display_name ?? ''
   const templates = useQuery({ queryKey: ['agent-templates'], queryFn: listTemplates })
   const defaultSoul = useQuery({ queryKey: ['agent-default-soul'], queryFn: getDefaultSoul })
@@ -90,14 +90,9 @@ export function AgentCreateForm({ defaults, defaultTemplateName, submitLabel, pe
   const formValues = useWatch({ control: form.control })
   const { visibility } = formValues
   const readiness = schema.safeParse(formValues)
-  const departments = useQuery({
-    queryKey: ['local-departments'],
-    queryFn: ({ signal }) => listOrgDepartments(signal),
-    enabled: visibility === 'department',
-  })
-  const departmentUnavailable = departments.isPending || departments.isError || departments.data?.length === 0
-  const departmentError = form.formState.errors.department_id?.message
-  const [retryButton, setRetryButton] = useState<HTMLButtonElement | null>(null)
+  const departmentChoices = useOrgDepartmentChoices(visibility === 'department')
+  const { query: departments, unavailable: departmentUnavailable, term: departmentSearch } = departmentChoices
+  const focusDepartment = useCallback(() => form.setFocus('department_id'), [form])
   const soulSeeded = useRef(false)
   const [soulDraft, setSoulDraft] = useState<SoulDraft | null>(null)
   const soulTemplate = defaultSoul.data
@@ -130,13 +125,6 @@ export function AgentCreateForm({ defaults, defaultTemplateName, submitLabel, pe
     if (soulDraft !== null) setSoulDraft(editSoul(soulDraft, event.target.value))
   }
 
-  useLayoutEffect(() => {
-    if (!retryButton || departments.isFetching) return
-    if (scope.isCurrent() && visibility === 'department' && !departmentUnavailable && document.activeElement === retryButton) {
-      form.setFocus('department_id')
-    }
-  }, [departmentUnavailable, departments.isFetching, form, retryButton, scope, visibility])
-
   useEffect(() => {
     if (soulSeeded.current || soulTemplate === undefined || (defaultTemplateName && templates.isPending)) return
     soulSeeded.current = true
@@ -155,7 +143,9 @@ export function AgentCreateForm({ defaults, defaultTemplateName, submitLabel, pe
           ? 'Wait for departments to load.'
           : departments.isError
             ? 'Retry departments or change visibility.'
-            : 'Choose another visibility to continue.'
+            : departmentSearch !== ''
+              ? 'Change or clear the search to continue.'
+              : 'Choose another visibility to continue.'
         : readiness.error?.issues[0]?.message
 
   return (
@@ -207,61 +197,19 @@ export function AgentCreateForm({ defaults, defaultTemplateName, submitLabel, pe
         </div>
         <div className="space-y-2">
           <Label htmlFor="visibility">{translate("Visibility")}</Label>
-          <Select id="visibility" {...form.register('visibility', { onChange: () => setRetryButton(null) })}>
+          <Select id="visibility" {...form.register('visibility')}>
             <option value="private">{translate("Private (just me)")}</option>
             <option value="company">{translate("Company-wide")}</option>
             <option value="department">{translate("Department")}</option>
           </Select>
         </div>
         {visibility === 'department' ? (
-          <div className="space-y-2">
-            <Label htmlFor="department">{translate("Department (required)")}</Label>
-            <Select
-              id="department"
-              {...form.register('department_id')}
-              required
-              disabled={departmentUnavailable}
-              aria-invalid={Boolean(departmentError)}
-              aria-describedby={`department-description department-status department-admin-hint${departmentError ? ' department-error' : ''}`}
-            >
-              <option value="">{translate("Choose a department")}</option>
-              {(departments.data ?? []).map((department) => (
-                <option key={department.id} value={department.id}>{department.name}</option>
-              ))}
-            </Select>
-            <p id="department-description" className="text-sm text-muted-foreground">
-              {translate("Members of this department can use the agent. You remain its creator and can manage it.")}</p>
-            <p id="department-status" role="status" className="text-sm text-muted-foreground">
-              {departments.isPending
-                ? translate("Loading org departments...")
-                : departments.isError
-                  ? ''
-                  : departments.data?.length === 0
-                    ? translate("No org departments yet. Ask a company admin to create one, or choose another visibility.")
-                    : ''}
-            </p>
-            {departments.isError || retryButton ? (
-              <>{departments.isError ? <RequestErrorToast error={departments.error} message="Unable to load org departments. Try again or choose another visibility." /> : null}
-              <Button
-                type="button"
-                variant="outline"
-                aria-disabled={departments.isFetching}
-                aria-busy={departments.isFetching}
-                onBlur={() => setRetryButton(null)}
-                onClick={scope.effect((event) => {
-                  if (departments.isFetching) return
-                  const button = event.currentTarget
-                  setRetryButton(button)
-                  void departments.refetch({ cancelRefetch: false }).then(scope.effect(() => {
-                    if (document.activeElement !== button) setRetryButton(null)
-                  }))
-                })}
-              >
-                {translate("Retry departments")}</Button></>
-            ) : null}
-            <p id="department-admin-hint" className="text-sm text-muted-foreground">{translate("Company admins manage org departments and membership.")}</p>
-            {departmentError ? <p id="department-error" className="text-sm text-destructive">{departmentError}</p> : null}
-          </div>
+          <AgentCreateDepartmentField
+            choices={departmentChoices}
+            select={form.register('department_id', { onChange: (event) => departmentChoices.select(event.target.value) })}
+            error={form.formState.errors.department_id?.message}
+            focusSelect={focusDepartment}
+          />
         ) : null}
         <div className="space-y-2">
           <div className="flex gap-2">

@@ -24,6 +24,7 @@ from app.core.domain.users import UserRole
 from app.core.json_types import JsonObject
 from app.core.notification_kinds import NotificationKind
 from app.dao.approval_page import ApprovalPage, ApprovalPosition
+from app.dao.okr_gap_preview import GapMember, GapPreview, GapPreviewScope
 from app.db.session import bind_crud_connection
 from app.records.agent import AgentPermissionRecord, AgentRecord
 from app.records.agent_agent_relationship import AgentAgentRelationshipRecord
@@ -45,7 +46,12 @@ from app.schemas.collaboration_response_agents import (
     agent_model_dump,
 )
 from app.schemas.collaboration_response_metrics import AgentMetricsResponse
-from app.schemas.collaboration_response_okr import MemberOutreachResponse, MembersWithoutOkrResponse
+from app.schemas.collaboration_response_okr import (
+    GAP_PREVIEW_LIMIT,
+    MemberOutreachResponse,
+    MembersWithoutOkrResponse,
+    OkrGapPreviewOut,
+)
 from app.schemas.schemas import AgentOut, AgentUpdate
 from app.services import okr_audience, okr_daily_collection, onboarding
 from app.services.agent_manager import agent_manager
@@ -365,6 +371,105 @@ async def test_missing_okr_members_keep_fallback_omissions_and_tracked_warnings(
         assert "source_label" not in payload["members_without_okr"][0]
         assert payload["last_outreach_error"] is None
         assert payload["channel_warnings"] == []
+
+
+@pytest.fixture
+def roster_reads(monkeypatch: pytest.MonkeyPatch) -> list[AsyncMock]:
+    """The reads only the full list makes: the tracked roster, every covered owner, the company roster and the channel
+    warnings. A preview that awaits one of them has loaded what it must not."""
+    reads = (
+        (okr_audience.agent_relationship_dao, "list_for_agent_with_members_and_providers"),
+        (okr_audience.agent_agent_relationship_dao, "list_target_agents"),
+        (okr.okr_objective_dao, "list_owner_ids_for_period"),
+        (okr.okr_objective_dao, "company_exists_for_period"),
+        (okr.agent_dao, "list_id_name_avatar_active_nonsystem"),
+        (okr.user_dao, "list_id_name_avatar_for_tenant"),
+        (okr.channel_config_dao, "list_configured_types_for_agent"),
+    )
+    mocks = [AsyncMock() for _ in reads]
+    for (owner, name), mock in zip(reads, mocks, strict=True):
+        monkeypatch.setattr(owner, name, mock)
+    return mocks
+
+
+@pytest.mark.parametrize("tracked", [False, True], ids=["no_okr_agent", "okr_agent"])
+async def test_missing_okr_preview_is_one_bounded_read_without_the_roster_or_warnings(
+    client: AsyncClient,
+    actor: UserRecord,
+    agent: AgentRecord,
+    monkeypatch: pytest.MonkeyPatch,
+    roster_reads: list[AsyncMock],
+    tracked: bool,
+) -> None:
+    assert actor.tenant_id is not None
+    okr_agent_id = agent.id if tracked else None
+    period = (date(2026, 10, 1), date(2026, 12, 31))
+    listed = tuple(
+        GapMember(uuid4(), "agent" if index % 2 else "user", f"Name {index}") for index in range(GAP_PREVIEW_LIMIT)
+    )
+    gap_preview = AsyncMock(return_value=GapPreview(total=57, members=listed))
+    failure = AsyncMock(
+        return_value=NotificationRecord(uuid4(), NotificationKind.SYSTEM, "Outreach", body="failure", created_at=None)
+    )
+    settings = OKRSettingsRecord(actor.tenant_id, enabled=True, okr_agent_id=okr_agent_id)
+    monkeypatch.setattr(okr, "_get_or_create_settings", AsyncMock(return_value=settings))
+    monkeypatch.setattr(okr, "_compute_current_period", Mock(return_value=period))
+    monkeypatch.setattr(okr.okr_objective_dao, "gap_preview", gap_preview)
+    monkeypatch.setattr(okr.notification_dao, "latest_system_task_failed", failure)
+
+    response = await client.get("/api/okr/members-without-okr/preview")
+
+    assert response.status_code == 200
+    payload = TypeAdapter(OkrGapPreviewOut).validate_json(response.content)
+    assert payload["total"] == 57
+    assert payload["members_without_okr"] == [
+        {"id": str(member.id), "type": member.type, "display_name": member.display_name} for member in listed
+    ]
+    assert payload["last_outreach_error"] == (
+        {"message": "failure", "timestamp": "", "is_read": False} if tracked else None
+    )
+    gap_preview.assert_awaited_once_with(
+        GapPreviewScope(actor.tenant_id, okr_agent_id, *period), limit=GAP_PREVIEW_LIMIT
+    )
+    assert failure.await_count == int(tracked)
+    for unused in roster_reads:
+        unused.assert_not_awaited()
+
+
+@pytest.mark.parametrize("refusal", [400, 403], ids=["no_tenant", "disabled"])
+async def test_missing_okr_preview_keeps_the_tenant_and_enabled_checks(
+    client: AsyncClient,
+    actor: UserRecord,
+    monkeypatch: pytest.MonkeyPatch,
+    roster_reads: list[AsyncMock],
+    refusal: int,
+) -> None:
+    gap_preview = AsyncMock()
+    monkeypatch.setattr(okr.okr_objective_dao, "gap_preview", gap_preview)
+    if refusal == 400:
+        actor.tenant_id = None
+    else:
+        settings = OKRSettingsRecord(uuid4(), enabled=False)
+        monkeypatch.setattr(okr, "_get_or_create_settings", AsyncMock(return_value=settings))
+
+    response = await client.get("/api/okr/members-without-okr/preview")
+
+    assert response.status_code == refusal
+    gap_preview.assert_not_awaited()
+    for unused in roster_reads:
+        unused.assert_not_awaited()
+
+
+def test_gap_preview_contract_bounds_the_listed_names_and_their_kind() -> None:
+    member = {"id": str(uuid4()), "type": "user", "display_name": "Ana"}
+    body = {"total": 99, "members_without_okr": [member] * GAP_PREVIEW_LIMIT, "last_outreach_error": None}
+    contract = TypeAdapter(OkrGapPreviewOut)
+
+    _ = contract.validate_python(body)
+    with pytest.raises(ValidationError):
+        _ = contract.validate_python({**body, "members_without_okr": [member] * (GAP_PREVIEW_LIMIT + 1)})
+    with pytest.raises(ValidationError):
+        _ = contract.validate_python({**body, "members_without_okr": [{**member, "type": "team"}]})
 
 
 @pytest.mark.parametrize("total", [0, 3])

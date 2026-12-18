@@ -3,6 +3,7 @@ import { expect, test } from '@playwright/test'
 import { directoryPath, orgDepartment, prepareOrgDepartments, siblingDepartment } from './org-departments-fixture'
 import { registerOrgDepartmentRosterTests } from './org-department-rosters-cases'
 import { registerOrgDepartmentRosterPagingTests } from './org-department-roster-paging-cases'
+import { registerOrgDepartmentSearchTests } from './org-department-search-cases'
 import { originalCompany } from './session-fencing-fixture'
 
 for (const role of ['member', 'agent_admin']) {
@@ -41,6 +42,7 @@ test('org admin saves a trimmed name with Enter and sees the refreshed card', as
 
 registerOrgDepartmentRosterTests()
 registerOrgDepartmentRosterPagingTests()
+registerOrgDepartmentSearchTests()
 
 test('successful rename restores focus while the list refresh is still pending', async ({ page }) => {
   // Given
@@ -50,10 +52,10 @@ test('successful rename restores focus while the list refresh is still pending',
   await page.getByLabel('Department name').fill('Product engineering')
   const refreshStarted = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
-  await page.route('**/api/departments/options', async (route) => {
+  await page.route('**/api/departments/options/page**', async (route) => {
     refreshStarted.resolve()
     await release.promise
-    await route.fulfill({ json: { departments: state.departments } })
+    await route.fulfill({ json: { items: state.departments, next_cursor: null } })
   })
   try {
     // When
@@ -75,7 +77,7 @@ test('failed list refresh keeps the saved name and sibling cards with inline ret
   await page.goto(directoryPath)
   await page.getByRole('button', { name: 'Edit name for Engineering', exact: true }).click()
   await page.getByLabel('Department name').fill('Product engineering')
-  await page.route('**/api/departments/options', (route) => route.fulfill({ status: 503, json: { detail: 'Unavailable' } }))
+  await page.route('**/api/departments/options/page**', (route) => route.fulfill({ status: 503, json: { detail: 'Unavailable' } }))
   // When
   await page.getByLabel('Department name').press('Enter')
   // Then
@@ -173,7 +175,7 @@ test('failed local department requests can retry to empty after loading', async 
   const state = await prepareOrgDepartments(page)
   state.departments = []
   const release = Promise.withResolvers<void>()
-  await page.route('**/api/departments/options', async (route) => {
+  await page.route('**/api/departments/options/page**', async (route) => {
     await release.promise
     await route.fulfill({ status: 503, json: { detail: 'Unavailable' } })
   })
@@ -182,7 +184,7 @@ test('failed local department requests can retry to empty after loading', async 
   await expect(local.getByRole('status')).toHaveText('Loading org departments...')
   release.resolve()
   await expect(page.locator('[data-sonner-toast]').filter({ hasText: 'Unable to load org departments' })).toContainText('Unable to load org departments')
-  await page.unroute('**/api/departments/options')
+  await page.unroute('**/api/departments/options/page**')
   // When
   await local.getByRole('button', { name: 'Retry', exact: true }).click()
   // Then

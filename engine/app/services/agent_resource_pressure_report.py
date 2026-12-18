@@ -8,10 +8,10 @@ import io
 import json
 from base64 import b64decode, urlsafe_b64encode
 from binascii import Error as Base64Error
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncGenerator, Iterable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import ClassVar, Final
+from typing import ClassVar, Final, Self
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -23,11 +23,14 @@ from app.dao.agent_resource_pressure_episode_dao import (
     EpisodeFilters,
     EpisodeListing,
     EpisodePosition,
+    TenantPressureAggregate,
+    TenantResourcePeak,
     agent_resource_pressure_episode_dao,
 )
 from app.records.agent_resource_pressure_episode import PressureResource
 from app.records.organization_plan import OrganizationPlan, OrganizationPlanId
 from app.schemas.agent_resource_pressure import (
+    MAX_CURSOR_LENGTH,
     ResourcePressureEpisodeCounts,
     ResourcePressureEpisodeOut,
     ResourcePressureEpisodePage,
@@ -37,7 +40,6 @@ from app.services.organization_plans import ORGANIZATION_PLANS, plan_for
 
 DEFAULT_PAGE_SIZE: Final = 50
 MAX_PAGE_SIZE: Final = 200
-MAX_CURSOR_LENGTH: Final = 512
 EXPORT_PAGE_SIZE: Final = 500
 TIERS: Final = tuple(plan.id for plan in ORGANIZATION_PLANS)
 CSV_COLUMNS: Final = (
@@ -110,6 +112,42 @@ def suggest_tier(
     return max(fitting, key=TIERS.index, default=None)
 
 
+type DemandsByTier = dict[tuple[UUID, OrganizationPlanId], list[ResourceDemand]]
+
+
+def group_demands(peaks: Iterable[TenantResourcePeak]) -> DemandsByTier:
+    """Each organization's demands per recorded tier, from one pass over ``peaks``."""
+    grouped: DemandsByTier = {}
+    for peak in peaks:
+        grouped.setdefault((peak.tenant_id, peak.tier), []).append(
+            ResourceDemand(peak.resource, peak.peak_value, peak.oom)
+        )
+    return grouped
+
+
+def tenant_summary(
+    row: TenantPressureAggregate, demands: Iterable[ResourceDemand], threshold: float
+) -> ResourcePressureTenantSummary:
+    """One organization's card; ``demands`` are the peaks recorded under its current tier."""
+    return ResourcePressureTenantSummary(
+        tenant_id=row.tenant_id,
+        tenant_name=row.tenant_name,
+        current_tier=row.tier,
+        episode_counts=ResourcePressureEpisodeCounts(
+            memory=row.episode_counts[PressureResource.MEMORY],
+            cpu=row.episode_counts[PressureResource.CPU],
+            workspace_disk=row.episode_counts[PressureResource.WORKSPACE_DISK],
+            managed_storage=row.episode_counts[PressureResource.MANAGED_STORAGE],
+        ),
+        oom_count=row.oom_count,
+        pressure_seconds=row.pressure_seconds,
+        max_peak_ratio=row.max_peak_ratio,
+        agents_affected=row.agents_affected,
+        last_seen_at=row.last_seen_at,
+        suggested_tier=suggest_tier(row.tier, demands, threshold),
+    )
+
+
 async def tenant_summaries(filters: EpisodeFilters) -> list[ResourcePressureTenantSummary]:
     """One row per organization with episodes under ``filters``, most recently seen first.
 
@@ -119,49 +157,26 @@ async def tenant_summaries(filters: EpisodeFilters) -> list[ResourcePressureTena
     aggregates = await agent_resource_pressure_episode_dao.tenant_aggregates(filters)
     if not aggregates:
         return []
-    peaks = await agent_resource_pressure_episode_dao.tenant_resource_peaks(filters)
+    demands = group_demands(await agent_resource_pressure_episode_dao.tenant_resource_peaks(filters))
     threshold = get_settings().AGENT_RESOURCE_PRESSURE_THRESHOLD
-    summaries: list[ResourcePressureTenantSummary] = []
-    for row in aggregates:
-        demands = [
-            ResourceDemand(peak.resource, peak.peak_value, peak.oom)
-            for peak in peaks
-            if peak.tenant_id == row.tenant_id and peak.tier is row.tier
-        ]
-        summaries.append(
-            ResourcePressureTenantSummary(
-                tenant_id=row.tenant_id,
-                tenant_name=row.tenant_name,
-                current_tier=row.tier,
-                episode_counts=ResourcePressureEpisodeCounts(
-                    memory=row.episode_counts[PressureResource.MEMORY],
-                    cpu=row.episode_counts[PressureResource.CPU],
-                    workspace_disk=row.episode_counts[PressureResource.WORKSPACE_DISK],
-                    managed_storage=row.episode_counts[PressureResource.MANAGED_STORAGE],
-                ),
-                oom_count=row.oom_count,
-                pressure_seconds=row.pressure_seconds,
-                max_peak_ratio=row.max_peak_ratio,
-                agents_affected=row.agents_affected,
-                last_seen_at=row.last_seen_at,
-                suggested_tier=suggest_tier(row.tier, demands, threshold),
-            )
-        )
-    return summaries
+    return [tenant_summary(row, demands.get((row.tenant_id, row.tier), ()), threshold) for row in aggregates]
 
 
-class EpisodeCursor(BaseModel):
+class PageCursor(BaseModel):
+    """An opaque keyset position: versioned JSON in unpadded base64url. A subclass adds its sort-key fields.
+
+    Fields are required and extras refused, so the cursor of one page kind never decodes as another's.
+    """
+
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
 
     version: int = Field(strict=True, ge=1, le=1)
-    started_at: AwareDatetime
-    id: UUID
 
     def encode(self) -> str:
         return urlsafe_b64encode(self.model_dump_json().encode()).decode().rstrip("=")
 
     @classmethod
-    def decode(cls, value: str) -> EpisodeCursor:
+    def decode(cls, value: str) -> Self:
         if not value or len(value) > MAX_CURSOR_LENGTH:
             raise HTTPException(status_code=400, detail="Invalid cursor")
         try:
@@ -169,6 +184,11 @@ class EpisodeCursor(BaseModel):
             return cls.model_validate_json(raw, strict=True)
         except (Base64Error, ValueError) as exc:
             raise HTTPException(status_code=400, detail="Invalid cursor") from exc
+
+
+class EpisodeCursor(PageCursor):
+    started_at: AwareDatetime
+    id: UUID
 
 
 def _episode_out(listing: EpisodeListing) -> ResourcePressureEpisodeOut:
@@ -247,7 +267,7 @@ def _csv_chunk(rows: Iterable[Iterable[str | int | float]]) -> bytes:
     return buffer.getvalue().encode("utf-8")
 
 
-async def stream_episodes_csv(filters: EpisodeFilters) -> AsyncIterator[bytes]:
+async def stream_episodes_csv(filters: EpisodeFilters) -> AsyncGenerator[bytes]:
     """CSV of every episode under ``filters``, newest first, read in keyset pages (one short query each)."""
     yield _csv_chunk([CSV_COLUMNS])
     after: EpisodePosition | None = None

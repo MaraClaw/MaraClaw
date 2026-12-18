@@ -58,6 +58,7 @@ from app.services.workspace_mirror_plan import (
 from app.services.workspace_mirror_scope import MAX_FILE_BYTES, LocalFile, in_scope, is_shareable
 from app.services.workspace_mirror_sides import (
     RemoteListings,
+    ScanCut,
     Sides,
     frozen_paths,
     gather,
@@ -126,6 +127,10 @@ class ReconcileReport:
     mass_delete_guarded: bool = False
     remote_missing_guarded: bool = False
     budget_exhausted: bool = False
+    scan_cut: bool = False
+    # How the walk of the guest tree went, for the log and the tests; not something the pass did, so not compared.
+    scan_passes: int = field(default=0, compare=False)
+    scan_restarts: int = field(default=0, compare=False)
 
     @property
     def changed(self) -> bool:
@@ -136,12 +141,15 @@ class ReconcileReport:
             or self.accounting_unavailable
             or self.mass_delete_guarded
             or self.remote_missing_guarded
+            or self.scan_cut
         )
 
     @property
     def finished(self) -> bool:
-        """Every path was settled or deliberately frozen: no budget cut, no hold on the whole pass, no failed path."""
-        return not (self.budget_exhausted or self.remote_missing_guarded or self.failed or self.refused)
+        """Every path was settled or deliberately frozen: no budget or scan cut, no hold on the pass, no failed path."""
+        return not (
+            self.budget_exhausted or self.scan_cut or self.remote_missing_guarded or self.failed or self.refused
+        )
 
 
 def agents_root() -> Path:
@@ -232,6 +240,12 @@ async def _reconcile(
     deadline = _monotonic() + budget_seconds
     generation, report.had_base = await anyio.to_thread.run_sync(read_or_create_generation, agent_dir)
     sides = await gather(agent_id, agent_dir, store, generation, budget_seconds, listings)
+    report.scan_passes, report.scan_restarts = sides.passes, sides.restarts
+    if isinstance(sides, ScanCut):
+        # Part of the guest tree says nothing about the rest: an unseen path is not a deleted one, and a case collision may sit in a later page.
+        report.scan_cut = True
+        logger.debug(f"Workspace mirror of agent {agent_id} paused its walk of the guest tree in pass {sides.passes}")
+        return
     recorded = recorded_count(sides.manifest, generation)
     if recorded > 0 and not sides.remote:
         report.remote_missing_guarded = True
@@ -362,6 +376,12 @@ async def reconcile_agent(
 
     With `listings` the pass reuses the agent's kept storage listing while its change stamp holds, and keeps its own
     listing only when it reaches the end without its budget cutting it short.
+
+    A walk of the guest tree that hits the pass's entry or time bound first pauses instead of failing: the pass reports
+    `scan_cut`, compares nothing and forgets nothing, and the generation stays pending. With `listings` the next pass
+    goes on from where the walk stopped while the generation holds, and storage and the manifest are read only once
+    the walk has reached the end, so a tree beyond one pass is compared whole; without them, as at a start, the walk is
+    dropped.
     """
     report = ReconcileReport()
     try:

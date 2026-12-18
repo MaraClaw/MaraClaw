@@ -2,35 +2,150 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { ZodError } from 'zod'
 
-import { listOrgDepartmentMembersPage, listOrgDepartments, orgDepartmentNameSchema, renameOrgDepartment } from '../src/lib/org-departments-api.ts'
+import {
+  listOrgDepartmentMembersPage, listOrgDepartmentOptionsPage, orgDepartmentNameSchema, renameOrgDepartment,
+} from '../src/lib/org-departments-api.ts'
 import { assertForwardsCancellation } from './cancellation-fixture.ts'
 
-test('options parses only safe summaries from the own-tenant endpoint', async (context) => {
+test('options page asks for the first page with only a limit, forwards the signal and keeps only safe summaries', async (context) => {
   // Given
   const caller = new AbortController()
   const { signal } = caller
   const forwarded: (AbortSignal | null | undefined)[] = []
+  const requested: string[] = []
   context.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
-    assert.equal(path, '/api/departments/options')
+    requested.push(path)
     forwarded.push(init.signal)
-    return Response.json({ departments: [{ id: 'local', name: 'Engineering', tenant_id: 'private' }] })
+    return Response.json({
+      items: [{ id: 'local', name: 'Engineering', tenant_id: 'private', created_at: 'private' }],
+      next_cursor: 'gAAAA_next-page=',
+    })
   })
   // When
-  const departments = await listOrgDepartments(signal)
+  const page = await listOrgDepartmentOptionsPage('', null, signal)
   // Then
-  assert.deepEqual(departments, [{ id: 'local', name: 'Engineering' }])
+  assert.deepEqual(requested, ['/api/departments/options/page?limit=20'])
+  assert.deepEqual(page, { items: [{ id: 'local', name: 'Engineering' }], next_cursor: 'gAAAA_next-page=' })
   assertForwardsCancellation(forwarded, caller)
 })
 
-test('options rejects an invalid server response instead of rendering it', async (context) => {
+test('options page sends the trimmed search and an opaque cursor encoded, and never a tenant', async (context) => {
   // Given
-  context.mock.method(globalThis, 'fetch', async () => Response.json({ departments: [{ id: 'local' }] }))
+  const requested: string[] = []
+  context.mock.method(globalThis, 'fetch', async (path: string) => {
+    requested.push(path)
+    return Response.json({ items: [], next_cursor: null })
+  })
+  const signal = new AbortController().signal
   // When
-  const response = listOrgDepartments(new AbortController().signal)
+  await listOrgDepartmentOptionsPage('  R&D / Ops? ', null, signal)
+  await listOrgDepartmentOptionsPage('R&D / Ops?', 'gAAAA_this+page/=', signal)
   // Then
-  await assert.rejects(response, ZodError)
+  assert.deepEqual(requested, [
+    '/api/departments/options/page?limit=20&search=R%26D+%2F+Ops%3F',
+    '/api/departments/options/page?limit=20&search=R%26D+%2F+Ops%3F&cursor=gAAAA_this%2Bpage%2F%3D',
+  ])
+  for (const path of requested) assert.equal(new URL(path, 'http://engine.test').searchParams.has('tenant_id'), false)
 })
 
+for (const search of ['', '   ', '\t\n']) {
+  test(`options page leaves the search out for blank input ${JSON.stringify(search)}`, async (context) => {
+    // Given
+    const requested: string[] = []
+    context.mock.method(globalThis, 'fetch', async (path: string) => {
+      requested.push(path)
+      return Response.json({ items: [], next_cursor: null })
+    })
+    // When
+    await listOrgDepartmentOptionsPage(search, 'position', new AbortController().signal)
+    // Then
+    assert.deepEqual(requested, ['/api/departments/options/page?limit=20&cursor=position'])
+  })
+}
+
+const departmentRow = { id: 'local', name: 'Engineering' }
+for (const response of [
+  {}, { items: [departmentRow] }, { next_cursor: null }, { items: null, next_cursor: null },
+  { items: [departmentRow], next_cursor: '' }, { items: [departmentRow], next_cursor: 7 },
+  { items: [departmentRow], next_cursor: 'x'.repeat(1025) },
+  { items: [{ id: 'local' }], next_cursor: null }, { items: [{ name: 'Engineering' }], next_cursor: null },
+  { items: [{ ...departmentRow, name: 42 }], next_cursor: null },
+  { items: [{ ...departmentRow, id: '' }], next_cursor: null }, { items: [{ ...departmentRow, name: '' }], next_cursor: null },
+  { departments: [departmentRow] },
+]) {
+  test(`options page rejects malformed page ${JSON.stringify(response).slice(0, 80)}`, async (context) => {
+    // Given
+    context.mock.method(globalThis, 'fetch', async () => Response.json(response))
+    // When
+    const page = listOrgDepartmentOptionsPage('', null, new AbortController().signal)
+    // Then
+    await assert.rejects(page, ZodError)
+  })
+}
+
+test('options page accepts as many rows as it asked for and rejects one more', async (context) => {
+  // Given
+  const rows = (count: number) => Array.from({ length: count }, (_, index) => ({ id: `team-${index}`, name: `Team ${index}` }))
+  let asked = 0
+  let extra = 0
+  context.mock.method(globalThis, 'fetch', async (path: string) => {
+    asked = Number(new URL(path, 'http://engine.test').searchParams.get('limit'))
+    return Response.json({ items: rows(asked + extra), next_cursor: null })
+  })
+  const signal = new AbortController().signal
+  // When
+  const full = await listOrgDepartmentOptionsPage('', null, signal)
+  extra = 1
+  const over = listOrgDepartmentOptionsPage('', null, signal)
+  // Then
+  assert.ok(asked > 0)
+  assert.equal(full.items.length, asked)
+  await assert.rejects(over, ZodError)
+})
+test('options page accepts a 1024-character cursor and an empty last page', async (context) => {
+  // Given
+  const cursor = 'x'.repeat(1024)
+  context.mock.method(globalThis, 'fetch', async () => Response.json({ items: [], next_cursor: cursor }))
+  // When
+  const long = await listOrgDepartmentOptionsPage('', null, new AbortController().signal)
+  context.mock.method(globalThis, 'fetch', async () => Response.json({ items: [], next_cursor: null }))
+  const last = await listOrgDepartmentOptionsPage('', cursor, new AbortController().signal)
+  // Then
+  assert.deepEqual(long, { items: [], next_cursor: cursor })
+  assert.deepEqual(last, { items: [], next_cursor: null })
+})
+
+test('a failed options page is requested again from the same search and position', async (context) => {
+  // Given
+  const requested: string[] = []
+  context.mock.method(globalThis, 'fetch', async (path: string) => {
+    requested.push(path)
+    return requested.length === 1
+      ? Response.json({ detail: 'Unavailable' }, { status: 503 })
+      : Response.json({ items: [departmentRow], next_cursor: null })
+  })
+  const signal = new AbortController().signal
+  // When
+  await assert.rejects(listOrgDepartmentOptionsPage('eng', 'position', signal), { status: 503 })
+  const retried = await listOrgDepartmentOptionsPage('eng', 'position', signal)
+  // Then
+  assert.equal(requested.length, 2)
+  assert.equal(requested[0], requested[1])
+  assert.deepEqual(retried, { items: [departmentRow], next_cursor: null })
+})
+
+test('options page discards a response when its forwarded signal is aborted', async (context) => {
+  // Given
+  const controller = new AbortController()
+  context.mock.method(globalThis, 'fetch', async () => {
+    controller.abort()
+    return Response.json({ items: [], next_cursor: null })
+  })
+  // When
+  const page = listOrgDepartmentOptionsPage('', null, controller.signal)
+  // Then
+  await assert.rejects(page, { name: 'AbortError' })
+})
 test('members page encodes the id and position, forwards the signal, and strips private fields without merging duplicate names', async (context) => {
   // Given
   const caller = new AbortController()

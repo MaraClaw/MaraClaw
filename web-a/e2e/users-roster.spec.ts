@@ -1,7 +1,7 @@
 import type { Page } from '@playwright/test'
 import { rosterOverscan } from '../src/pages/users-roster-window.ts'
 import { test, expect } from './fixtures.ts'
-import { syntheticRoster, type SyntheticRoster } from './synthetic-api.ts'
+import { syntheticRoster, type SyntheticRoster } from './synthetic-roster.ts'
 
 test.use({ actor: 'org_admin' })
 

@@ -8191,6 +8191,37 @@
         "title": "DepartmentOptionsOut",
         "type": "object"
       },
+      "DepartmentOptionsPageOut": {
+        "description": "One page of own-company names; ``next_cursor`` is present only when more departments follow.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DepartmentOptionOut"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "DepartmentOptionsPageOut",
+        "type": "object"
+      },
       "DepartmentOut": {
         "properties": {
           "created_at": {
@@ -8262,6 +8293,37 @@
           "departments"
         ],
         "title": "DepartmentsOut",
+        "type": "object"
+      },
+      "DepartmentsPageOut": {
+        "description": "One page of the administrator's directory; ``next_cursor`` is present only when more departments follow.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DepartmentOut"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "DepartmentsPageOut",
         "type": "object"
       },
       "DingTalkChannelPayload": {
@@ -9199,6 +9261,33 @@
           "message"
         ],
         "title": "ForgotPasswordResponse",
+        "type": "object"
+      },
+      "GapPreviewMember": {
+        "properties": {
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "user",
+              "agent"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "display_name"
+        ],
+        "title": "GapPreviewMember",
         "type": "object"
       },
       "GatewayReportRequest": {
@@ -13502,6 +13591,40 @@
         "title": "ObjectiveUpdate",
         "type": "object"
       },
+      "OkrGapPreviewOut": {
+        "description": "How many tracked people and agents have no objective this period, and the first few of them.\n\n``total`` is the whole audience, never the length of ``members_without_okr``, which holds at most\n``GAP_PREVIEW_LIMIT`` entries. Unlike ``MembersWithoutOkrResponse`` it carries no tracked ids and no channel\nwarnings.",
+        "properties": {
+          "last_outreach_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OutreachError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "members_without_okr": {
+            "items": {
+              "$ref": "#/components/schemas/GapPreviewMember"
+            },
+            "maxItems": 20,
+            "title": "Members Without Okr",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "members_without_okr",
+          "last_outreach_error"
+        ],
+        "title": "OkrGapPreviewOut",
+        "type": "object"
+      },
       "OnboardedEvent": {
         "additionalProperties": false,
         "properties": {
@@ -14955,6 +15078,29 @@
           "MAX",
           "ULTRA"
         ]
+      },
+      "OutreachError": {
+        "properties": {
+          "is_read": {
+            "title": "Is Read",
+            "type": "boolean"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "timestamp": {
+            "title": "Timestamp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "timestamp",
+          "is_read"
+        ],
+        "title": "OutreachError",
+        "type": "object"
       },
       "OwnershipTransferRequest": {
         "additionalProperties": false,
@@ -16687,6 +16833,75 @@
           "next_cursor"
         ],
         "title": "ResourcePressureEpisodePage",
+        "type": "object"
+      },
+      "ResourcePressureExportOut": {
+        "additionalProperties": false,
+        "description": "A single-use download ticket for the CSV of the filters it was issued with.",
+        "properties": {
+          "expires_in": {
+            "description": "Seconds the ticket stays redeemable.",
+            "exclusiveMinimum": 0.0,
+            "title": "Expires In",
+            "type": "integer"
+          },
+          "ticket": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Ticket",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket",
+          "expires_in"
+        ],
+        "title": "ResourcePressureExportOut",
+        "type": "object"
+      },
+      "ResourcePressureSummaryPage": {
+        "description": "Cards for one page of organizations, newest activity first, and totals over every organization the filters match.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ResourcePressureTenantSummary"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "total_companies": {
+            "description": "Organizations with episodes under the filters, across all pages.",
+            "minimum": 0.0,
+            "title": "Total Companies",
+            "type": "integer"
+          },
+          "total_upgrades": {
+            "description": "Of those, the organizations whose suggested_tier is set, whichever page their card is on.",
+            "minimum": 0.0,
+            "title": "Total Upgrades",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor",
+          "total_companies",
+          "total_upgrades"
+        ],
+        "title": "ResourcePressureSummaryPage",
         "type": "object"
       },
       "ResourcePressureTenantSummary": {
@@ -22089,7 +22304,7 @@
   },
   "info": {
     "title": "MaraClaw",
-    "version": "1.1.85"
+    "version": "1.1.90"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -24216,6 +24431,51 @@
         ]
       }
     },
+    "/api/admin/resource-pressure/download": {
+      "get": {
+        "description": "Spend a ticket, check its administrator again, then stream the CSV of the filters it captured and no others.",
+        "operationId": "get_2f6170692f61646d696e2f7265736f757263652d70726573737572652f646f776e6c6f6164",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "ticket",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Ticket",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "CSV of the matching episodes, newest first."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Download Resource Pressure Episodes",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
     "/api/admin/resource-pressure/episodes": {
       "get": {
         "operationId": "get_2f6170692f61646d696e2f7265736f757263652d70726573737572652f657069736f646573",
@@ -24409,6 +24669,177 @@
           }
         ],
         "summary": "List Resource Pressure Episodes",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/resource-pressure/export-ticket": {
+      "post": {
+        "description": "Mint a single-use ticket for the CSV of these filters; the browser downloads it without a token in the URL.",
+        "operationId": "post_2f6170692f61646d696e2f7265736f757263652d70726573737572652f6578706f72742d7469636b6574",
+        "parameters": [
+          {
+            "description": "Episodes that started at or after this instant.",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Episodes that started at or after this instant.",
+              "title": "Since"
+            }
+          },
+          {
+            "description": "Episodes that started before this instant.",
+            "in": "query",
+            "name": "until",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Episodes that started before this instant.",
+              "title": "Until"
+            }
+          },
+          {
+            "description": "Tier recorded when the episode opened.",
+            "in": "query",
+            "name": "tier",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/OrganizationPlanId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Tier recorded when the episode opened.",
+              "title": "Tier"
+            }
+          },
+          {
+            "in": "query",
+            "name": "resource",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/PressureResource"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Resource"
+            }
+          },
+          {
+            "in": "query",
+            "name": "tenant_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tenant Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "agent_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Agent Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/PressureKind"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "open_only",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Open Only",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePressureExportOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Issue Resource Pressure Export Ticket",
         "tags": [
           "admin"
         ]
@@ -24710,6 +25141,161 @@
           }
         ],
         "summary": "Get Resource Pressure Summary",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/resource-pressure/summary/page": {
+      "get": {
+        "operationId": "get_2f6170692f61646d696e2f7265736f757263652d70726573737572652f73756d6d6172792f70616765",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "description": "Episodes that started at or after this instant.",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Episodes that started at or after this instant.",
+              "title": "Since"
+            }
+          },
+          {
+            "description": "Episodes that started before this instant.",
+            "in": "query",
+            "name": "until",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Episodes that started before this instant.",
+              "title": "Until"
+            }
+          },
+          {
+            "description": "Tier recorded when the episode opened.",
+            "in": "query",
+            "name": "tier",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/OrganizationPlanId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Tier recorded when the episode opened.",
+              "title": "Tier"
+            }
+          },
+          {
+            "in": "query",
+            "name": "resource",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/PressureResource"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Resource"
+            }
+          },
+          {
+            "in": "query",
+            "name": "tenant_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tenant Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePressureSummaryPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Resource Pressure Summary Page",
         "tags": [
           "admin"
         ]
@@ -39164,6 +39750,193 @@
         ]
       }
     },
+    "/api/departments/options/page": {
+      "get": {
+        "description": "Own-company ids and names for any signed-in user; ``GET /departments/options`` keeps the unpaged list.",
+        "operationId": "get_2f6170692f6465706172746d656e74732f6f7074696f6e732f70616765",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "search",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 100,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DepartmentOptionsPageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Department Options Page",
+        "tags": [
+          "departments"
+        ]
+      }
+    },
+    "/api/departments/page": {
+      "get": {
+        "description": "The administrator's directory one bounded page at a time; ``GET /departments`` keeps the unpaged list.",
+        "operationId": "get_2f6170692f6465706172746d656e74732f70616765",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "tenant_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tenant Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "search",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 100,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DepartmentsPageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Departments Page",
+        "tags": [
+          "departments"
+        ]
+      }
+    },
     "/api/departments/{department_id}": {
       "delete": {
         "operationId": "delete_2f6170692f6465706172746d656e74732f7b6465706172746d656e745f69647d",
@@ -44300,6 +45073,33 @@
           }
         ],
         "summary": "Members Without Okr",
+        "tags": [
+          "okr"
+        ]
+      }
+    },
+    "/api/okr/members-without-okr/preview": {
+      "get": {
+        "description": "The reports panel's compact read: how many tracked people and agents have no OKRs this period, and the first few.\n\nIt describes the audience `members_without_okr` lists, without its tracked ids, roster or channel warnings, and\nthe audience the nudge queues is not limited to the names shown here.",
+        "operationId": "get_2f6170692f6f6b722f6d656d626572732d776974686f75742d6f6b722f70726576696577",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkrGapPreviewOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Members Without Okr Preview",
         "tags": [
           "okr"
         ]
@@ -51628,9 +52428,11 @@
       "DepartmentMergePreviewOut",
       "DepartmentMergeRequest",
       "DepartmentOptionsOut",
+      "DepartmentOptionsPageOut",
       "DepartmentOut",
       "DepartmentUpdate",
       "DepartmentsOut",
+      "DepartmentsPageOut",
       "DingTalkChannelPayload",
       "DiscordChannelPayload",
       "EmailConnectionResult",
@@ -51698,6 +52500,7 @@
       "ObjectiveOut",
       "ObjectivePageOut",
       "ObjectiveUpdate",
+      "OkrGapPreviewOut",
       "OnboardingStartRequest",
       "OrgAdminCreateRequest",
       "OrgAdminCreateResponse",
@@ -51760,6 +52563,8 @@
       "ResetPasswordRequest",
       "ResetPasswordResponse",
       "ResourcePressureEpisodePage",
+      "ResourcePressureExportOut",
+      "ResourcePressureSummaryPage",
       "ResourcePressureTenantSummary",
       "RestoreSelectedRequest",
       "ReviewPage",
@@ -51999,9 +52804,11 @@
       "DepartmentMergeRequest",
       "DepartmentOptionOut",
       "DepartmentOptionsOut",
+      "DepartmentOptionsPageOut",
       "DepartmentOut",
       "DepartmentUpdate",
       "DepartmentsOut",
+      "DepartmentsPageOut",
       "DingTalkChannelPayload",
       "DingTalkExtraConfig",
       "DiscordChannelPayload",
@@ -52019,6 +52826,7 @@
       "FocusUpsertBody",
       "ForgotPasswordRequest",
       "ForgotPasswordResponse",
+      "GapPreviewMember",
       "GoogleChatChannelPayload",
       "HTTPValidationError",
       "HandoverRequest",
@@ -52093,6 +52901,7 @@
       "ObjectiveOut",
       "ObjectivePageOut",
       "ObjectiveUpdate",
+      "OkrGapPreviewOut",
       "OnboardedEvent",
       "OnboardingRejectionReason",
       "OnboardingStartRequest",
@@ -52137,6 +52946,7 @@
       "OrganizationPlansResponse",
       "OrganizationStorageLimitBytes",
       "OrganizationWorkspaceDiskBytes",
+      "OutreachError",
       "OwnershipTransferRequest",
       "OwnershipTransferResponse",
       "PatchSessionIn",
@@ -52177,6 +52987,8 @@
       "ResourcePressureEpisodeCounts",
       "ResourcePressureEpisodeOut",
       "ResourcePressureEpisodePage",
+      "ResourcePressureExportOut",
+      "ResourcePressureSummaryPage",
       "ResourcePressureTenantSummary",
       "RestoreSelectedRequest",
       "ReviewPage",

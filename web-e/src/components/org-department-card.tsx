@@ -9,6 +9,7 @@ import { Label } from '@/components/ui/label'
 import { useMutation, useQuery, useWorkspaceSession } from '@/hooks/session-workspace'
 import { ApiError, userFacingRequestError } from '@/lib/http'
 import { listOrgDepartmentMembersPage, orgDepartmentNameSchema, renameOrgDepartment, type OrgDepartment } from '@/lib/org-departments-api'
+import { orgDepartmentsKey, renameOrgDepartmentInPages, type OrgDepartmentPages } from '@/lib/org-departments-query'
 
 const pagerButton = 'aria-disabled:pointer-events-none aria-disabled:opacity-70'
 
@@ -67,12 +68,10 @@ export function OrgDepartmentCard({ department, canEdit }: {
   const rename = useMutation({
     mutationFn: (nextName: Parameters<typeof renameOrgDepartment>[1]) => renameOrgDepartment(department.id, nextName),
     onSuccess: (updated) => {
-      scope.client.setQueryData<readonly OrgDepartment[]>(['local-departments'], (current) =>
-        current?.map((item) => item.id === updated.id ? { id: updated.id, name: updated.name } : item),
-      )
+      scope.client.setQueriesData<OrgDepartmentPages>({ queryKey: orgDepartmentsKey }, (current) => renameOrgDepartmentInPages(current, updated))
       closeEditor()
       void Promise.all([
-        scope.client.invalidateQueries({ queryKey: ['local-departments'] }),
+        scope.client.invalidateQueries({ queryKey: orgDepartmentsKey }),
         scope.client.invalidateQueries({ queryKey: ['permissions'] }),
         scope.client.invalidateQueries({ queryKey: ['permission-departments'] }),
       ])

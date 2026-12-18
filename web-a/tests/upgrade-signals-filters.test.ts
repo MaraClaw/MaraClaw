@@ -80,3 +80,11 @@ test('no filters send no summary or episode parameters', () => {
   assert.equal(resourcePressureSummaryParams(parsed).size, 0)
   assert.equal(resourcePressureEpisodeParams(parsed).size, 0)
 })
+
+test('the form neither reads nor writes a page cursor, so applying it starts from the first page', () => {
+  // Given
+  const paged = new URLSearchParams([...writeUpgradeSignalsForm(everything), ['cursor', 'c1']])
+  // When / Then
+  assert.deepEqual(readUpgradeSignalsForm(paged), everything)
+  assert.deepEqual([...writeUpgradeSignalsForm(readUpgradeSignalsForm(paged))], Object.entries(everything))
+})

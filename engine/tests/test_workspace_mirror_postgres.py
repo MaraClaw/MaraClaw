@@ -16,8 +16,10 @@ import pytest
 from agent_deletion_fixtures import deletion_scenario
 from app.api import files
 from app.config import get_settings
+from app.dao.agent_storage_dao import agent_storage_dao
 from app.db.errors import DbError
-from app.services import workspace_mirror, workspace_mirror_ops
+from app.db.session import connection_ctx
+from app.services import workspace_mirror, workspace_mirror_ops, workspace_mirror_sides
 from app.services.storage_runtime import quota_s3
 from app.services.storage_runtime.base import MaterializedFile, StorageConditionalRaceError, StorageVersion
 from app.services.storage_runtime.fallback import FallbackStorageBackend
@@ -34,6 +36,7 @@ from app.services.workspace_mirror import (
     mirror_lock,
     sync_path,
 )
+from app.services.workspace_mirror_local import read_or_create_generation
 from app.services.workspace_mirror_plan import conflict_path
 from app.services.workspace_mirror_sides import RemoteListings
 from managed_storage_fixtures import quota_world
@@ -1063,3 +1066,166 @@ async def test_a_pass_cancelled_during_a_gated_download_leaves_no_stage_and_no_f
 
     assert (staged(mirror), mirror.read(rel), await mirror.entries()) == ([], None, {})
     assert await asyncio.wait_for(mirror.world.backend.lane.run(lambda: 1), 10) == 1
+
+
+@pytest.fixture
+def small_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Passes that may examine twelve entries each, so a few dozen files take several of them."""
+    monkeypatch.setattr(workspace_mirror_sides, "MAX_ENTRIES", 12)
+
+
+async def _until_finished(mirror: Mirror, listings: RemoteListings) -> list[ReconcileReport]:
+    reports: list[ReconcileReport] = []
+    for _ in range(30):
+        reports.append(await mirror.run(listings=listings))
+        if reports[-1].finished:
+            return reports
+    raise AssertionError(f"no pass finished: {reports[-3:]}")
+
+
+@pytest.mark.usefixtures("small_passes")
+async def test_a_tree_over_the_pass_bound_converges_across_passes_with_changes_on_both_sides(mirror: Mirror):
+    names = [f"workspace/big/f{number:02d}.txt" for number in range(30)]
+    for rel in names:
+        _ = mirror.write(rel, rel.encode())
+    listings = RemoteListings()
+
+    first = await mirror.run(listings=listings)
+
+    # The first pass saw part of the guest tree: it compared nothing, wrote nothing and left the generation pending.
+    assert (first.scan_cut, first.finished, first.pushed) == (True, False, 0)
+    assert (await mirror.entries(), mirror.store_writes(), mirror.listing_requests()) == ({}, 0, (0, 0))
+    assert read_or_create_generation(mirror.agent_dir)[1] is False
+    # Both sides change while the scan waits.
+    await mirror.put("workspace/remote.txt", b"remote")
+    _ = mirror.write("workspace/big/late.txt", b"late")
+
+    reports = await _until_finished(mirror, listings)
+
+    assert {rel: mirror.stored(rel) for rel in names} == {rel: rel.encode() for rel in names}
+    assert (mirror.read("workspace/remote.txt"), listings.scans) == (b"remote", {})
+    # Storage changed while the walk waited, and the walk holds the guest side alone: it went on without starting over.
+    assert (reports[-1].scan_restarts, sum(r.deleted_remote + r.deleted_local for r in reports)) == (0, 0)
+    assert read_or_create_generation(mirror.agent_dir)[1] is True
+    # A directory listing held open while a file is made in it may not return it: the next scan has it.
+    _ = await _until_finished(mirror, listings)
+    assert mirror.stored("workspace/big/late.txt") == b"late"
+
+
+@pytest.mark.usefixtures("small_passes")
+async def test_a_restart_rebuilds_a_paused_scan_and_promotes_nothing(mirror: Mirror):
+    names = [f"workspace/f{number:02d}.txt" for number in range(30)]
+    for rel in names:
+        _ = mirror.write(rel, rel.encode())
+    listings = RemoteListings()
+    assert (await mirror.run(listings=listings)).scan_cut
+    listings.close()
+
+    assert (listings.scans, await mirror.entries(), mirror.store_writes()) == ({}, {}, 0)
+    reports = await _until_finished(mirror, RemoteListings())
+
+    assert reports[0].scan_passes == 1
+    assert {rel: mirror.stored(rel) for rel in names} == {rel: rel.encode() for rel in names}
+
+
+@pytest.mark.usefixtures("small_passes")
+async def test_a_paused_scan_never_reads_a_path_it_has_not_seen_as_deleted(mirror: Mirror):
+    kept = [f"workspace/keep/k{number}.txt" for number in range(3)]
+    for rel in kept:
+        _ = mirror.write(rel, rel.encode())
+    assert (await mirror.run()).finished
+    rows, writes = await mirror.entries(), mirror.store_writes()
+    for number in range(20):
+        _ = mirror.write(f"workspace/new/n{number:02d}.txt", b"new")
+    (mirror.agent_dir / kept[0]).unlink()
+    listings = RemoteListings()
+
+    paused = await mirror.run(listings=listings)
+
+    assert (paused.scan_cut, paused.deleted_remote) == (True, 0)
+    assert (await mirror.entries(), mirror.store_writes()) == (rows, writes)
+    assert all(mirror.stored(rel) == rel.encode() for rel in kept)
+    reports = await _until_finished(mirror, listings)
+    assert sum(report.deleted_remote for report in reports) == 1
+    assert (mirror.stored(kept[0]), mirror.stored(kept[1])) == (None, kept[1].encode())
+    assert all(mirror.stored(f"workspace/new/n{number:02d}.txt") == b"new" for number in range(20))
+
+
+@pytest.mark.usefixtures("small_passes")
+async def test_a_stored_change_made_while_the_scan_waits_is_not_hidden_by_it(mirror: Mirror):
+    _ = mirror.write("workspace/doc.txt", b"v1")
+    listings = RemoteListings()
+    assert (await mirror.run(listings=listings)).finished
+    assert set(listings.kept) == {mirror.agent_id}
+    for number in range(30):
+        _ = mirror.write(f"workspace/new/n{number:02d}.txt", b"n")
+    assert (await mirror.run(listings=listings)).scan_cut
+    await mirror.put("workspace/doc.txt", b"v2 from storage")
+
+    reports = await _until_finished(mirror, listings)
+
+    assert (mirror.read("workspace/doc.txt"), reports[-1].scan_restarts) == (b"v2 from storage", 0)
+
+
+@pytest.mark.usefixtures("small_passes")
+async def test_a_stored_path_that_differs_only_by_case_from_a_walked_one_stays_frozen_across_passes(mirror: Mirror):
+    for number in range(30):
+        _ = mirror.write(f"workspace/big/f{number:02d}.txt", b"x")
+    _ = mirror.write("workspace/Report.md", b"local")
+    await mirror.put("workspace/report.md", b"stored")
+    listings = RemoteListings()
+    assert (await mirror.run(listings=listings)).scan_cut
+
+    reports = await _until_finished(mirror, listings)
+
+    assert (reports[-1].frozen, reports[-1].pushed) == (2, 30)
+    assert (mirror.stored("workspace/Report.md"), mirror.stored("workspace/report.md")) == (None, b"stored")
+    assert mirror.read("workspace/Report.md") == b"local"
+
+
+async def test_a_pending_reservation_does_not_starve_the_unrelated_paths_of_a_scan(
+    mirror: Mirror, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(workspace_mirror_sides, "MAX_ENTRIES", 4)
+    await mirror.put("workspace/healthy.txt", b"other bytes")
+    mirror.world.s3.state.put_faults[mirror.key("workspace/lost.txt")] = "reject_500"
+    with pytest.raises(StorageKeyPendingError):
+        await mirror.put("workspace/lost.txt", b"lost")
+    async with connection_ctx() as db:
+        assert await agent_storage_dao.listing_stamp(db, mirror.agent_id) is None
+    for number in range(10):
+        _ = mirror.write(f"workspace/{number}.tmp", b"skip")
+    listings = RemoteListings()
+
+    reports: list[ReconcileReport] = []
+    for _ in range(6):
+        reports.append(await mirror.run(listings=listings))
+        # No listing can stand for an unknown stamp: none is reused or kept, and the walk never starts over for it.
+        assert listings.kept == {}
+        if not reports[-1].scan_cut:
+            break
+
+    assert [report.scan_cut for report in reports] == [True] * (len(reports) - 1) + [False]
+    assert [report.scan_restarts for report in reports] == [0] * len(reports)
+    assert (reports[-1].pulled, mirror.read("workspace/healthy.txt")) == (1, b"other bytes")
+
+
+@pytest.mark.usefixtures("small_passes")
+async def test_a_directory_replaced_after_the_walk_read_it_is_not_listed_as_it_was(mirror: Mirror):
+    for number in range(3):
+        for index in range(5):
+            _ = mirror.write(f"workspace/d{number}/f{index}.txt", b"old")
+    listings = RemoteListings()
+    assert (await mirror.run(listings=listings)).scan_cut
+    held = {file.rel for file in listings.scans[mirror.agent_id].walk.result()}
+    read = next(number for number in range(3) if sum(rel.startswith(f"workspace/d{number}/") for rel in held) == 5)
+    (mirror.agent_dir / f"workspace/d{read}").rename(mirror.agent_dir / "away")
+    _ = mirror.write(f"workspace/d{read}/NEW.txt", b"new")
+
+    reports = await _until_finished(mirror, listings)
+
+    assert (reports[-1].scan_restarts, reports[-1].frozen) == (1, 0)
+    assert mirror.stored(f"workspace/d{read}/NEW.txt") == b"new"
+    assert [mirror.stored(f"workspace/d{read}/f{index}.txt") for index in range(5)] == [None] * 5
+    kept = [number for number in range(3) if number != read]
+    assert all(mirror.stored(f"workspace/d{number}/f{index}.txt") == b"old" for number in kept for index in range(5))

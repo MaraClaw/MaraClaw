@@ -17,14 +17,14 @@ import { readUpgradeSignalsForm, upgradeSignalsQuery } from '@/pages/upgrade-sig
 export function UpgradeSignalsDetailPage() {
   const { t } = useTranslation()
   const { tenantId } = useParams<{ tenantId: string }>()
-  const { search } = useLocation()
+  const { search, state } = useLocation()
   const [params] = useSearchParams()
   const tenant = z.guid().safeParse(tenantId)
   const query = useMemo(() => upgradeSignalsQuery(readUpgradeSignalsForm(params)), [params])
 
   return (
     <div className="mx-auto flex w-full max-w-6xl flex-col gap-6">
-      <BackLink to={`/upgrade-signals${search}`} label={t('Back to summary')} className="self-start" />
+      <BackLink to={`/upgrade-signals${search}`} state={state} label={t('Back to summary')} className="self-start" />
       {!tenant.success ? <p role="alert">{t('That company was not found.')}</p>
         : query.filters === null ? <p role="alert">{t('The To date must be on or after the From date.')}</p>
           : <CompanySignals key={JSON.stringify([tenant.data, query.filters])} filters={{ ...query.filters, tenantId: tenant.data }} tenantId={tenant.data} />}

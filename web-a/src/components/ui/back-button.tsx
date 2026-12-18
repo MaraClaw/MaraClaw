@@ -12,7 +12,7 @@ type BackControlProps = {
   readonly variant?: 'outline' | 'ghost'
 }
 type BackButtonProps = BackControlProps & Pick<ComponentProps<'button'>, 'onClick' | 'disabled'>
-type BackLinkProps = BackControlProps & Pick<ComponentProps<typeof Link>, 'to'>
+type BackLinkProps = BackControlProps & Pick<ComponentProps<typeof Link>, 'to' | 'state'>
 
 function BackTooltip({ label, children }: { readonly label: string; readonly children: ReactElement }) {
   return <Tooltip.Provider delayDuration={300}>
@@ -35,10 +35,10 @@ export function BackButton({ label, className, variant = 'outline', ...props }: 
   </BackTooltip>
 }
 
-export function BackLink({ label, to, className, variant = 'outline' }: BackLinkProps) {
+export function BackLink({ label, to, state, className, variant = 'outline' }: BackLinkProps) {
   return <BackTooltip label={label}>
     <Button asChild variant={variant} size="icon" className={cn('size-11 shrink-0', className)}>
-      <Link to={to} aria-label={label}><MoveLeft className="size-4" aria-hidden /></Link>
+      <Link to={to} state={state} aria-label={label}><MoveLeft className="size-4" aria-hidden /></Link>
     </Button>
   </BackTooltip>
 }

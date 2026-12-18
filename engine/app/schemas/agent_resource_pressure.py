@@ -1,7 +1,7 @@
 """Platform-admin responses for agent resource-pressure episodes (tier-upsell evidence)."""
 
 from datetime import datetime
-from typing import ClassVar
+from typing import ClassVar, Final
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -9,6 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.core.json_types import JsonObject
 from app.records.agent_resource_pressure_episode import PressureKind, PressureResource
 from app.records.organization_plan import OrganizationPlanId
+
+MAX_CURSOR_LENGTH: Final = 512
+MAX_TICKET_LENGTH: Final = 128
 
 
 class ResourcePressureEpisodeCounts(BaseModel):
@@ -66,3 +69,25 @@ class ResourcePressureEpisodePage(BaseModel):
 
     items: tuple[ResourcePressureEpisodeOut, ...]
     next_cursor: str | None
+
+
+class ResourcePressureSummaryPage(BaseModel):
+    """Cards for one page of organizations, newest activity first, and totals over every organization the filters match."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
+
+    items: tuple[ResourcePressureTenantSummary, ...]
+    next_cursor: str | None = Field(min_length=1, max_length=MAX_CURSOR_LENGTH)
+    total_companies: int = Field(ge=0, description="Organizations with episodes under the filters, across all pages.")
+    total_upgrades: int = Field(
+        ge=0, description="Of those, the organizations whose suggested_tier is set, whichever page their card is on."
+    )
+
+
+class ResourcePressureExportOut(BaseModel):
+    """A single-use download ticket for the CSV of the filters it was issued with."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
+
+    ticket: str = Field(min_length=1, max_length=MAX_TICKET_LENGTH)
+    expires_in: int = Field(gt=0, description="Seconds the ticket stays redeemable.")

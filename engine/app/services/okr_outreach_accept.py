@@ -18,12 +18,12 @@ async def accept_outreach(run: NewOutreachRun) -> int:
     )
     subjects = [
         OutreachSubject(OutreachKind.MEMBER, person.id)
-        for person in await tracked_people(run.agent_id)
+        for person in await tracked_people(run.agent_id, run.tenant_id)
         if not is_covered(person, covered)
     ]
     subjects += [
         OutreachSubject(OutreachKind.AGENT, agent.id)
-        for agent in await tracked_agents(run.agent_id)
+        for agent in await tracked_agents(run.agent_id, run.tenant_id)
         if agent.id not in covered
     ]
     if subjects:

@@ -1,6 +1,8 @@
 """Dictionary contracts for OKR coordination responses."""
 
-from typing import Literal, NotRequired, TypedDict
+from typing import Annotated, Final, Literal, NotRequired, TypedDict
+
+from pydantic import Field
 
 
 class MemberWithoutOkr(TypedDict):
@@ -37,6 +39,28 @@ class MembersWithoutOkrResponse(TypedDict):
     total: int
     last_outreach_error: OutreachError | None
     channel_warnings: list[ChannelWarning]
+
+
+GAP_PREVIEW_LIMIT: Final = 20
+
+
+class GapPreviewMember(TypedDict):
+    id: str
+    type: Literal["user", "agent"]
+    display_name: str
+
+
+class OkrGapPreviewOut(TypedDict):
+    """How many tracked people and agents have no objective this period, and the first few of them.
+
+    ``total`` is the whole audience, never the length of ``members_without_okr``, which holds at most
+    ``GAP_PREVIEW_LIMIT`` entries. Unlike ``MembersWithoutOkrResponse`` it carries no tracked ids and no channel
+    warnings.
+    """
+
+    total: int
+    members_without_okr: Annotated[list[GapPreviewMember], Field(max_length=GAP_PREVIEW_LIMIT)]
+    last_outreach_error: OutreachError | None
 
 
 class OutreachNoActionResponse(TypedDict):

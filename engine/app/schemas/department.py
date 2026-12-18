@@ -7,6 +7,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+MAX_DEPARTMENT_CURSOR_LENGTH = 1024
+
 
 class DepartmentCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
@@ -57,6 +59,15 @@ class DepartmentMergeSelection:
     tenant_id: UUID | None
 
 
+@dataclass(frozen=True, slots=True)
+class DepartmentPageRequest:
+    """One directory page as asked: a name fragment to look for, how many to return, and where to continue."""
+
+    search: str | None
+    limit: int
+    cursor: str | None
+
+
 class DepartmentMergePreviewOut(BaseModel):
     """Reviewed associations whose confirmation is checked by apply under its locks."""
 
@@ -79,6 +90,14 @@ class DepartmentOptionOut(BaseModel):
 
 class DepartmentOptionsOut(BaseModel):
     departments: list[DepartmentOptionOut]
+
+
+class DepartmentOptionsPageOut(BaseModel):
+    """One page of own-company names; ``next_cursor`` is present only when more departments follow."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
+    items: list[DepartmentOptionOut]
+    next_cursor: str | None = Field(min_length=1, max_length=MAX_DEPARTMENT_CURSOR_LENGTH)
 
 
 class DepartmentMemberOut(BaseModel):
@@ -125,3 +144,11 @@ class AssignmentsOut(DepartmentAssignments):
 
 class DepartmentsOut(BaseModel):
     departments: list[DepartmentOut]
+
+
+class DepartmentsPageOut(BaseModel):
+    """One page of the administrator's directory; ``next_cursor`` is present only when more departments follow."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
+    items: list[DepartmentOut]
+    next_cursor: str | None = Field(min_length=1, max_length=MAX_DEPARTMENT_CURSOR_LENGTH)

@@ -1,20 +1,22 @@
 import type { QueryClient, QueryFilters } from '@tanstack/react-query'
 
-import { createDepartment, deleteDepartment, mergeDepartment, renameDepartment, setUserDepartments, type Department, type DepartmentAssignments, type DepartmentInput, type DepartmentMergeApply, type DepartmentMergePreview, type DepartmentsResponse, type UserDepartments } from '../lib/departments-api.ts'
+import { createDepartment, deleteDepartment, mergeDepartment, renameDepartment, setUserDepartments, type Department, type DepartmentAssignments, type DepartmentInput, type DepartmentMergeApply, type DepartmentMergePreview, type DepartmentsPage, type UserDepartments } from '../lib/departments-api.ts'
 
-import { departmentAssignmentsKey, departmentDirectoryKey } from './users-department-assignment-options.ts'
+import { departmentAssignmentsKey, departmentDirectoryKey, departmentPagesKey } from './users-department-assignment-options.ts'
+
+/** Rewrites the departments of every cached directory page of one tenant; other tenants' pages are never visited. */
+function patchDirectoryPages(queryClient: QueryClient, tenantId: string, patch: (departments: readonly Department[]) => readonly Department[]) {
+  queryClient.setQueriesData<DepartmentsPage>({ queryKey: departmentPagesKey(tenantId) }, (page) => page ? { ...page, items: patch(page.items) } : undefined)
+}
 
 type CreateDepartmentInput = DepartmentInput & { readonly tenantId: string }
 
 export function createDepartmentOptions(queryClient: QueryClient) {
   return {
     mutationFn: ({ tenantId, ...input }: CreateDepartmentInput) => createDepartment(tenantId, input),
-    onSuccess: async (created: Department, input: CreateDepartmentInput) => {
-      const queryKey = departmentDirectoryKey(input.tenantId)
-      queryClient.setQueryData<DepartmentsResponse>(queryKey, (current) => current
-        ? { ...current, departments: [...current.departments.filter((department) => department.id !== created.id), created] }
-        : undefined)
-      await queryClient.invalidateQueries({ queryKey, exact: true })
+    // The server orders and filters the directory: the new department is read back into whichever page holds it.
+    onSuccess: async (_created: Department, input: CreateDepartmentInput) => {
+      await queryClient.invalidateQueries({ queryKey: departmentPagesKey(input.tenantId) })
     },
   }
 }
@@ -28,14 +30,8 @@ export function renameDepartmentOptions(queryClient: QueryClient) {
   return {
     mutationFn: ({ tenantId, departmentId, ...input }: RenameDepartmentInput) => renameDepartment(tenantId, departmentId, input),
     onSuccess: (updated: Department, input: RenameDepartmentInput) => {
-      const queryKey = departmentDirectoryKey(input.tenantId)
-      queryClient.setQueryData<DepartmentsResponse>(queryKey, (current) => current
-        ? {
-            ...current,
-            departments: current.departments.map((department) => department.id === updated.id ? updated : department),
-          }
-        : undefined)
-      void queryClient.invalidateQueries({ queryKey, exact: true })
+      patchDirectoryPages(queryClient, input.tenantId, (departments) => departments.map((department) => department.id === updated.id ? updated : department))
+      void queryClient.invalidateQueries({ queryKey: departmentPagesKey(input.tenantId) })
     },
   }
 }
@@ -61,11 +57,8 @@ export function deleteDepartmentOptions(queryClient: QueryClient) {
   return {
     mutationFn: (input: DeleteDepartmentInput) => deleteDepartment(input.tenantId, input.departmentId),
     onSuccess: (_deleted: void, input: DeleteDepartmentInput) => {
-      const queryKey = departmentDirectoryKey(input.tenantId)
-      void queryClient.cancelQueries({ queryKey })
-      queryClient.setQueryData<DepartmentsResponse>(queryKey, (directory) => directory
-        ? { departments: directory.departments.filter((department) => department.id !== input.departmentId) }
-        : undefined)
+      void queryClient.cancelQueries({ queryKey: departmentDirectoryKey(input.tenantId) })
+      patchDirectoryPages(queryClient, input.tenantId, (departments) => departments.filter((department) => department.id !== input.departmentId))
       refreshDepartmentMemberships(queryClient, input.tenantId)
     },
   }
@@ -76,14 +69,9 @@ export function mergeDepartmentOptions(queryClient: QueryClient) {
     mutationFn: (input: DepartmentMergeApply) => mergeDepartment(input),
     retry: false,
     onSuccess: (merged: DepartmentMergePreview, input: DepartmentMergeApply) => {
-      const queryKey = departmentDirectoryKey(input.tenantId)
-      void queryClient.cancelQueries({ queryKey })
-      queryClient.setQueryData<DepartmentsResponse>(queryKey, (directory) => directory
-        ? {
-            departments: directory.departments.filter((department) => department.id !== input.sourceId)
-              .map((department) => department.id === input.destinationId ? merged.destination : department),
-          }
-        : undefined)
+      void queryClient.cancelQueries({ queryKey: departmentDirectoryKey(input.tenantId) })
+      patchDirectoryPages(queryClient, input.tenantId, (departments) => departments.filter((department) => department.id !== input.sourceId)
+        .map((department) => department.id === input.destinationId ? merged.destination : department))
       refreshDepartmentMemberships(queryClient, input.tenantId)
     },
   }

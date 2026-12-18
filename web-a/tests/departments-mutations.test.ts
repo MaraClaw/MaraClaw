@@ -5,10 +5,10 @@ import { z } from 'zod'
 
 import { ownMutationOptions } from '../src/hooks/session-mutation.ts'
 import { createSessionQueryScope } from '../src/hooks/session-query-client.ts'
-import { renameDepartment, setUserDepartments, type DepartmentAssignments, type DepartmentsResponse } from '../src/lib/departments-api.ts'
+import { renameDepartment, setUserDepartments, type DepartmentAssignments, type DepartmentsPage } from '../src/lib/departments-api.ts'
 import { ApiError } from '../src/lib/http.ts'
 import { StaleSessionError } from '../src/lib/session-policy.ts'
-import { assignmentsByPage, departmentAssignmentsOptions, observedAssignmentPages } from '../src/pages/users-department-assignment-options.ts'
+import { assignmentsByPage, departmentAssignmentsOptions, departmentPageKey, observedAssignmentPages } from '../src/pages/users-department-assignment-options.ts'
 import { createDepartmentOptions, deleteDepartmentOptions, replaceUserDepartmentsOptions, renameDepartmentOptions } from '../src/pages/users-department-mutations.ts'
 import { createFixture } from './helpers.ts'
 
@@ -16,16 +16,22 @@ const original = { id: 'department/a +?', tenant_id: 'tenant &a', name: 'Operati
 const renamed = { ...original, name: 'Customer operations' }
 const input = { tenantId: original.tenant_id, departmentId: original.id, name: renamed.name }
 const queryKey = ['admin-departments', original.tenant_id]
-const initial: DepartmentsResponse = {
-  departments: [original, { ...original, id: 'engineering', name: 'Engineering' }],
+const pageKey = departmentPageKey(original.tenant_id, '', null)
+const searchPageKey = departmentPageKey(original.tenant_id, 'oper', 'cursor/2+')
+const initial: DepartmentsPage = {
+  items: [original, { ...original, id: 'engineering', name: 'Engineering' }],
+  next_cursor: null,
 }
 
 for (const description of [undefined, '', '  New responsibilities\nEscalations  ']) {
-  test(`create adapter carries ${JSON.stringify(description)} into the wire and owned directory`, async (t) => {
+  test(`create adapter carries ${JSON.stringify(description)} into the wire and refreshes only the tenant's directory pages`, async (t) => {
     // Given
     const client = new QueryClient()
     t.after(() => client.clear())
-    client.setQueryData(queryKey, initial)
+    const otherTenantPage = departmentPageKey('tenant-b', '', null)
+    client.setQueryData(pageKey, initial)
+    client.setQueryData(searchPageKey, initial)
+    client.setQueryData(otherTenantPage, initial)
     const payload = description === undefined ? { name: 'Support' } : { name: 'Support', description }
     const created = { ...original, id: 'support', ...payload, description: description ?? '' }
     const fetch = t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, _options?: RequestInit) => Response.json(created))
@@ -35,7 +41,9 @@ for (const description of [undefined, '', '  New responsibilities\nEscalations  
     await observer.mutate({ tenantId: original.tenant_id, ...payload })
     // Then
     assert.deepEqual(JSON.parse(String(fetch.mock.calls[0]?.arguments[1]?.body)), payload)
-    assert.deepEqual(client.getQueryData<DepartmentsResponse>(queryKey)?.departments.at(-1), created)
+    // The server orders and filters the directory, so the new department is read back, never guessed into a page.
+    for (const key of [pageKey, searchPageKey]) assert.equal(client.getQueryState(key)?.isInvalidated, true)
+    assert.equal(client.getQueryState(otherTenantPage)?.isInvalidated, false)
   })
 }
 
@@ -44,7 +52,7 @@ test('late create description cannot populate a replacement session directory', 
   const { policy } = createFixture()
   const client = new QueryClient()
   t.after(() => client.clear())
-  client.setQueryData(queryKey, initial)
+  client.setQueryData(pageKey, initial)
   const response = Promise.withResolvers<Response>()
   const started = Promise.withResolvers<void>()
   t.mock.method(globalThis, 'fetch', () => { started.resolve(); return response.promise })
@@ -56,8 +64,8 @@ test('late create description cannot populate a replacement session directory', 
   response.resolve(Response.json({ ...original, id: 'support', description: '  Private responsibilities  ' }))
   // Then
   await rejected
-  assert.deepEqual(client.getQueryData(queryKey), initial)
-  assert.equal(client.getQueryState(queryKey)?.isInvalidated, false)
+  assert.deepEqual(client.getQueryData(pageKey), initial)
+  assert.equal(client.getQueryState(pageKey)?.isInvalidated, false)
 })
 
 test('rename sends an encoded scoped PATCH and parses the department response', async (t) => {
@@ -93,7 +101,7 @@ for (const description of ['', '  Revised billing ownership\n\nOnboarding  ']) {
     // Given
     const client = new QueryClient()
     t.after(() => client.clear())
-    client.setQueryData(queryKey, initial)
+    client.setQueryData(pageKey, initial)
     const updated = { ...original, description }
     const fetch = t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, _options?: RequestInit) => Response.json(updated))
     const observer = new MutationObserver(client, renameDepartmentOptions(client))
@@ -101,7 +109,7 @@ for (const description of ['', '  Revised billing ownership\n\nOnboarding  ']) {
     await observer.mutate({ tenantId: original.tenant_id, departmentId: original.id, name: original.name, description })
     // Then
     assert.deepEqual(JSON.parse(String(fetch.mock.calls[0]?.arguments[1]?.body)), { name: original.name, description })
-    assert.deepEqual(client.getQueryData<DepartmentsResponse>(queryKey)?.departments[0], updated)
+    assert.deepEqual(client.getQueryData<DepartmentsPage>(pageKey)?.items[0], updated)
   })
 }
 
@@ -114,21 +122,22 @@ test('rename preserves duplicate-name errors for inline field feedback', async (
   await assert.rejects(pending, (error) => error instanceof ApiError && error.status === 409)
 })
 
-test('rename replaces the cached department in place and invalidates only the exact tenant list', async (t) => {
+test('rename replaces the department in every cached directory page of the tenant and invalidates only those pages', async (t) => {
   // Given
   const client = new QueryClient()
   t.after(() => client.clear())
-  client.setQueryData(queryKey, initial)
-  const unrelatedKeys = [['admin-departments', 'tenant-b'], [...queryKey, 'assignments', ['member-a']], ['admin-users', original.tenant_id]]
+  client.setQueryData(pageKey, initial)
+  client.setQueryData(searchPageKey, { items: [original], next_cursor: null })
+  const unrelatedKeys = [departmentPageKey('tenant-b', '', null), [...queryKey, 'assignments', ['member-a']], ['admin-users', original.tenant_id]]
   for (const key of unrelatedKeys) client.setQueryData(key, initial)
   t.mock.method(globalThis, 'fetch', async () => Response.json(renamed))
   const observer = new MutationObserver(client, renameDepartmentOptions(client))
   // When
   await observer.mutate(input)
   // Then
-  const result = client.getQueryData<DepartmentsResponse>(queryKey)
-  assert.deepEqual(result?.departments, [renamed, initial.departments[1]])
-  assert.equal(client.getQueryState(queryKey)?.isInvalidated, true)
+  assert.deepEqual(client.getQueryData<DepartmentsPage>(pageKey)?.items, [renamed, initial.items[1]])
+  assert.deepEqual(client.getQueryData<DepartmentsPage>(searchPageKey)?.items, [renamed])
+  for (const key of [pageKey, searchPageKey]) assert.equal(client.getQueryState(key)?.isInvalidated, true)
   for (const key of unrelatedKeys) {
     assert.deepEqual(client.getQueryData(key), initial)
     assert.equal(client.getQueryState(key)?.isInvalidated, false)
@@ -138,9 +147,9 @@ test('rename replaces the cached department in place and invalidates only the ex
 test('a saved rename completes while its list reconciliation is pending', { timeout: 1000 }, async (t) => {
   // Given
   const client = new QueryClient()
-  const refreshed = Promise.withResolvers<DepartmentsResponse>()
-  client.setQueryData(queryKey, initial)
-  const query = new QueryObserver(client, { queryKey, queryFn: () => refreshed.promise, staleTime: Infinity })
+  const refreshed = Promise.withResolvers<DepartmentsPage>()
+  client.setQueryData(pageKey, initial)
+  const query = new QueryObserver(client, { queryKey: pageKey, queryFn: () => refreshed.promise, staleTime: Infinity })
   const unsubscribe = query.subscribe(() => {})
   t.after(() => { refreshed.resolve(initial); unsubscribe(); client.clear() })
   t.mock.method(globalThis, 'fetch', async () => Response.json(renamed))
@@ -150,23 +159,23 @@ test('a saved rename completes while its list reconciliation is pending', { time
   // Then
   assert.equal(observer.getCurrentResult().status, 'success')
   assert.equal(query.getCurrentResult().isFetching, true)
-  assert.equal(client.getQueryData<DepartmentsResponse>(queryKey)?.departments[0]?.name, renamed.name)
+  assert.equal(client.getQueryData<DepartmentsPage>(pageKey)?.items[0]?.name, renamed.name)
 })
 
 test('a rejected rename leaves the cached name and assignments unchanged', async (t) => {
   // Given
   const client = new QueryClient()
   t.after(() => client.clear())
-  client.setQueryData(queryKey, initial)
-  const before = client.getQueryData(queryKey)
+  client.setQueryData(pageKey, initial)
+  const before = client.getQueryData(pageKey)
   t.mock.method(globalThis, 'fetch', async () => Response.json({ detail: 'Unavailable' }, { status: 503 }))
   const observer = new MutationObserver(client, renameDepartmentOptions(client))
   // When
   const pending = observer.mutate(input)
   // Then
   await assert.rejects(pending, (error) => error instanceof ApiError && error.status === 503)
-  assert.strictEqual(client.getQueryData(queryKey), before)
-  assert.equal(client.getQueryState(queryKey)?.isInvalidated, false)
+  assert.strictEqual(client.getQueryData(pageKey), before)
+  assert.equal(client.getQueryState(pageKey)?.isInvalidated, false)
 })
 
 test('a late rename cannot rewrite or invalidate a retired session cache', async (t) => {
@@ -175,7 +184,7 @@ test('a late rename cannot rewrite or invalidate a retired session cache', async
   const owner = policy.capture()
   const client = new QueryClient()
   t.after(() => client.clear())
-  client.setQueryData(queryKey, initial)
+  client.setQueryData(pageKey, initial)
   const response = Promise.withResolvers<Response>()
   const started = Promise.withResolvers<void>()
   t.mock.method(globalThis, 'fetch', () => { started.resolve(); return response.promise })
@@ -188,8 +197,8 @@ test('a late rename cannot rewrite or invalidate a retired session cache', async
   response.resolve(Response.json(renamed))
   // Then
   await rejected
-  assert.deepEqual(client.getQueryData(queryKey), initial)
-  assert.equal(client.getQueryState(queryKey)?.isInvalidated, false)
+  assert.deepEqual(client.getQueryData(pageKey), initial)
+  assert.equal(client.getQueryState(pageKey)?.isInvalidated, false)
 })
 
 const memberId = 'member/a +?'
@@ -256,7 +265,7 @@ for (const departmentIds of [['engineering', original.id], ['engineering'], []])
     const subjectDetail = ['admin-user', memberId]
     const unrelated = [otherPage, otherTenantPage, ['admin-user', 'member-b'], ['admin-users', original.tenant_id, 'page']]
     const otherMembership = memberships.filter((row) => row.user_id !== memberId)
-    client.setQueryData(queryKey, initial)
+    client.setQueryData(pageKey, initial)
     client.setQueryData(assignmentPage, memberships)
     client.setQueryData(overlap, []) // The page contains the subject even if its cached response has no rows.
     client.setQueryData(subjectDetail, { id: memberId })
@@ -270,8 +279,8 @@ for (const departmentIds of [['engineering', original.id], ['engineering'], []])
     const updatedRows = departmentIds.map((department_id) => ({ user_id: memberId, tenant_id: original.tenant_id, department_id }))
     assert.deepEqual(client.getQueryData(assignmentPage), [...otherMembership, ...updatedRows])
     assert.deepEqual(client.getQueryData(overlap), updatedRows)
-    assert.deepEqual(client.getQueryData(queryKey), initial)
-    assert.equal(client.getQueryState(queryKey)?.isInvalidated, false)
+    assert.deepEqual(client.getQueryData(pageKey), initial)
+    assert.equal(client.getQueryState(pageKey)?.isInvalidated, false)
     assert.equal(client.getQueryState(subjectDetail)?.isInvalidated, true)
     for (const key of unrelated) {
       assert.deepEqual(client.getQueryData(key), otherMembership)
@@ -321,7 +330,7 @@ for (const status of [200, 403]) {
 const rosterPages = Array.from({ length: 5 }, (_, page) => Array.from({ length: 50 }, (_, row) => `member-${page}-${String(row).padStart(2, '0')}`).reverse())
 const pageRows = (userIds: readonly string[]): DepartmentAssignments => userIds.map((user_id) => ({ tenant_id: original.tenant_id, user_id, department_id: user_id.slice(0, 8) }))
 const requestedIds = (url: RequestInfo | URL) => new URL(String(url), 'https://example.test').searchParams.getAll('user_id')
-const pageKey = (userIds: readonly string[]) => [...userIds].sort().join()
+const sortedIdsKey = (userIds: readonly string[]) => [...userIds].sort().join()
 
 function idle(client: QueryClient) {
   return new Promise<void>((resolve) => {
@@ -398,7 +407,7 @@ test('delete refetches only observed assignment pages; inactive pages stay inval
   await deletion.mutate({ tenantId: original.tenant_id, departmentId: original.id })
   await idle(client)
 
-  assert.deepEqual(assignmentRequests.map(pageKey).sort(), [second ?? [], third ?? []].map(pageKey).sort())
+  assert.deepEqual(assignmentRequests.map(sortedIdsKey).sort(), [second ?? [], third ?? []].map(sortedIdsKey).sort())
   for (const userIds of rosterPages.filter((ids) => ids !== second && ids !== third)) {
     assert.equal(client.getQueryState(departmentAssignmentsOptions(original.tenant_id, userIds).queryKey)?.isInvalidated, true)
   }
@@ -406,5 +415,5 @@ test('delete refetches only observed assignment pages; inactive pages stay inval
   t.after(reopened.subscribe(() => {}))
   await idle(client)
   assert.equal(assignmentRequests.length, 3)
-  assert.equal(pageKey(assignmentRequests.at(-1) ?? []), pageKey(fourth ?? []))
+  assert.equal(sortedIdsKey(assignmentRequests.at(-1) ?? []), sortedIdsKey(fourth ?? []))
 })

@@ -2,6 +2,19 @@ from typing import Literal, assert_never
 from uuid import UUID
 
 import pytest
+from tests.okr_gap_preview_fixtures import (
+    PREVIEW_PATH,
+    Objective,
+    Tracked,
+    add_objective,
+    assert_preview_matches,
+    read_both,
+    roster,
+    rows_loaded,
+    track,
+    track_agent,
+    track_visitors,
+)
 from tests.relationship_postgres_fixtures import (
     RelationshipDatabase,
     add_agent,
@@ -16,14 +29,16 @@ from tests.relationship_postgres_fixtures import (
 from app.api import relationships
 from app.core.domain.agents import AgentSharingMode
 from app.dao import agent_agent_relationship_dao, agent_dao, agent_relationship_dao, org_member_dao
+from app.dao.okr_settings_dao import okr_settings_dao
 from app.db.connection import Row
 from app.db.session import connection_ctx
 from app.records.org import OrgMemberRecord
+from app.schemas.collaboration_response_okr import GAP_PREVIEW_LIMIT
 from app.services import access_relationships, okr_agent_hook
 from app.services.okr_relationships import sync_okr_agent_relationships
 from app.services.registration_service import registration_service
 
-__all__ = ["relationship_database", "statements"]
+__all__ = ["relationship_database", "rows_loaded", "statements"]
 
 SYNC_DESCRIPTION = "OKR tracking - auto-linked via Sync Relationships"
 
@@ -309,3 +324,212 @@ async def test_backfill_costs_the_same_statements_for_three_and_sixty_missing_me
 
         assert added == size
     assert counts[0] == counts[1], f"{counts[0]} statements for 3 missing members, {counts[1]} for 60"
+
+
+GAP_ROSTER = (
+    Tracked("Ana feishu", external_id="E1"),
+    Tracked("Giang", external_id="E2", login="giang"),
+    Tracked("Giang old", external_id="E2", login="giang-old"),
+    Tracked("Ana platform", external_id="E1", login="ana"),
+    Tracked("Bao"),
+    Tracked("Chi", login="chi"),
+    Tracked("Chi again", login="chi"),
+    Tracked("Dung", cover="member"),
+    Tracked("Em", login="em", cover="login"),
+    Tracked("Phuc", status="inactive"),
+    Tracked("Hoa", external_id="E3", cover="member"),
+    Tracked("Hoa alias", external_id="E3"),
+    Tracked("Quyen", status=""),
+)
+
+
+async def test_preview_describes_the_audience_the_full_list_shows(relationship_database: RelationshipDatabase) -> None:
+    data = relationship_database
+    members = await track(data, GAP_ROSTER)
+    elsewhere = await add_tenant("Elsewhere")
+    # None of these covers Bao: an archived or earlier objective, another company's, one owned by the company itself.
+    for noise in (
+        Objective(members["Bao"], status="archived"),
+        Objective(members["Bao"], earlier=True),
+        Objective(members["Bao"], tenant_id=elsewhere),
+        Objective(members["Bao"], owner_type="company"),
+    ):
+        await add_objective(data, noise)
+    _ = await track_agent(data, "Open agent")
+    _ = await track_agent(data, "Covered agent", covered=True)
+    for name, fields in (
+        ("Stopped", {"status": "stopped"}),
+        ("Failed", {"status": "error"}),
+        ("System", {"is_system": True}),
+    ):
+        _ = await track_agent(data, name, fields=fields)
+
+    detailed, preview = await read_both(data)
+
+    # Ana's two rows are one person (the linked row wins, at the place the first one held), Chi's two logins are one,
+    # a member with no status set is active, and the inactive, covered and aliased rows are no gap.
+    assert [member["display_name"] for member in detailed["members_without_okr"]] == [
+        "Ana platform",
+        "Giang",
+        "Bao",
+        "Chi",
+        "Quyen",
+        "Open agent",
+    ]
+    assert_preview_matches(detailed, preview, ordered=5)
+
+
+@pytest.mark.parametrize("login_covered", [False, True], ids=["alias_open", "login_covered"])
+async def test_preview_counts_a_platform_linked_alias_beyond_the_page_once(
+    relationship_database: RelationshipDatabase, login_covered: bool
+) -> None:
+    data = relationship_database
+    people = [Tracked(f"Member {number:02d}", external_id="E03" if number == 3 else None) for number in range(1, 26)]
+    people += [
+        Tracked("Zed", login="zed", cover="login" if login_covered else None),
+        Tracked("Zed alias", login="zed"),
+        Tracked("Member 03 mirror", external_id="E03", login="mirror"),
+    ]
+    _ = await track(data, people)
+
+    detailed, preview = await read_both(data)
+
+    assert preview["total"] == detailed["total"] == (25 if login_covered else 26)
+    assert len(preview["members_without_okr"]) == GAP_PREVIEW_LIMIT
+    # The linked mirror, the last row tracked, is the person Member 03 stands for, so it leads the first page.
+    assert preview["members_without_okr"][0]["display_name"] == "Member 03 mirror"
+    assert_preview_matches(detailed, preview, ordered=GAP_PREVIEW_LIMIT)
+
+
+async def test_a_twice_tracked_member_and_agent_is_one_gap_in_both_reads(
+    relationship_database: RelationshipDatabase,
+) -> None:
+    data = relationship_database
+    members = await track(data, [Tracked("Ana")])
+    helper = await track_agent(data, "Helper")
+    # Nothing forbids a second relationship row for the same member or agent; each is still one gap.
+    _ = await agent_relationship_dao.create(
+        obj_in={"id": UUID(int=99), "agent_id": data.agent.id, "member_id": members["Ana"], "relation": "team_member"}
+    )
+    _ = await agent_agent_relationship_dao.create(obj_in={"agent_id": data.agent.id, "target_agent_id": helper})
+
+    detailed, preview = await read_both(data)
+
+    assert detailed["total"] == preview["total"] == 2
+    assert [(member["type"], member["display_name"]) for member in detailed["members_without_okr"]] == [
+        ("user", "Ana"),
+        ("agent", "Helper"),
+    ]
+    assert detailed["tracked_agent_ids"] == [str(helper)]
+    assert_preview_matches(detailed, preview, ordered=2)
+
+
+async def test_another_companys_member_and_agent_are_no_gap_in_either_read(
+    relationship_database: RelationshipDatabase,
+) -> None:
+    data = relationship_database
+    _ = await track(data, [Tracked("Linh")])
+    outside = await track_visitors(data)
+
+    detailed, preview = await read_both(data)
+
+    # Linh is the only one tracked and has no platform login, so the company fills in around them.
+    assert {member["display_name"] for member in detailed["members_without_okr"]} == {"Linh", "Manager"}
+    assert str(outside) not in detailed["tracked_agent_ids"]
+    assert_preview_matches(detailed, preview, ordered=1)
+
+
+async def test_preview_of_a_period_without_gaps_is_empty(relationship_database: RelationshipDatabase) -> None:
+    data = relationship_database
+    _ = await track(data, [Tracked("Ana", cover="member"), Tracked("Bao", login="bao", cover="login")])
+    _ = await track_agent(data, "Helper", covered=True)
+
+    detailed, preview = await read_both(data)
+
+    assert detailed["members_without_okr"] == []
+    assert preview == {"total": 0, "members_without_okr": [], "last_outreach_error": None}
+
+
+@pytest.mark.parametrize("okr_agent", [True, False], ids=["unlinked_members_only", "no_okr_agent"])
+async def test_preview_falls_back_to_the_company_like_the_full_list(
+    relationship_database: RelationshipDatabase, okr_agent: bool
+) -> None:
+    data = relationship_database
+    if okr_agent:
+        _ = await track(data, [Tracked("Linh"), Tracked("Minh", cover="member")])
+    else:
+        settings = await okr_settings_dao.get_or_create(data.tenant_id)
+        _ = await okr_settings_dao.update(db_obj=settings, obj_in={"okr_agent_id": None})
+    elsewhere = await add_tenant("Elsewhere")
+    _ = await add_agent(data.tenant_id, data.actor.id, "Idle worker", mode="company")
+    _ = await add_agent(data.tenant_id, data.actor.id, "Stopped worker", mode="company", fields={"status": "stopped"})
+    _ = await add_agent(elsewhere, data.actor.id, "Foreign worker", mode="company")
+    busy_worker = await add_agent(data.tenant_id, data.actor.id, "Busy worker", mode="company")
+    _ = await add_user(data.tenant_id, "Away", active=False)
+    busy = await add_user(data.tenant_id, "Busy")
+    _ = await add_user(elsewhere, "Foreign user")
+    await add_objective(data, Objective(busy.id))
+    await add_objective(data, Objective(busy_worker.id, owner_type="agent"))
+
+    detailed, preview = await read_both(data)
+
+    # Tracking only people without a platform login tracks nobody the fallback can skip, so every company agent and
+    # login (an inactive one too) is a gap on top of the tracked people.
+    assert {member["display_name"] for member in detailed["members_without_okr"]} == (
+        {"Linh"} if okr_agent else set()
+    ) | {"Idle worker", "Manager", "Away"}
+    assert_preview_matches(detailed, preview, ordered=1 if okr_agent else 0)
+
+
+async def test_preview_loads_the_same_rows_whatever_the_roster_size(
+    relationship_database: RelationshipDatabase, rows_loaded: list[int]
+) -> None:
+    data = relationship_database
+    _ = await track_agent(data, "Helper")
+    totals: list[int] = []
+    listed: list[int] = []
+    loaded: list[int] = []
+    for first, last in ((1, 30), (31, 130)):
+        _ = await track(data, roster(first, last), first=first)
+        rows_loaded.clear()
+        response = await data.client.get(PREVIEW_PATH)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert set(body) == {"total", "members_without_okr", "last_outreach_error"}
+        totals.append(body["total"])
+        listed.append(len(body["members_without_okr"]))
+        loaded.append(sum(rows_loaded))
+    assert totals == [31, 131]
+    assert listed == [GAP_PREVIEW_LIMIT, GAP_PREVIEW_LIMIT]
+    assert loaded[0] == loaded[1]
+
+    detailed, preview = await read_both(data)
+
+    assert_preview_matches(detailed, preview, ordered=GAP_PREVIEW_LIMIT)
+
+
+async def test_the_nudge_queues_everyone_the_preview_counts(relationship_database: RelationshipDatabase) -> None:
+    data = relationship_database
+    _ = await track(data, roster(1, GAP_PREVIEW_LIMIT + 5))
+    _ = await track_agent(data, "Helper")
+    _, preview = await read_both(data)
+
+    response = await data.client.post("/api/okr/trigger-member-outreach")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["members_count"] == preview["total"] == GAP_PREVIEW_LIMIT + 6
+    async with connection_ctx() as db:
+        assert await db.fetchval("SELECT count(*) FROM okr_outreach_targets") == preview["total"]
+
+
+async def test_the_nudge_queues_no_member_or_agent_of_another_company(
+    relationship_database: RelationshipDatabase,
+) -> None:
+    data = relationship_database
+    _ = await track(data, [Tracked("Linh")])
+    _ = await track_visitors(data)
+
+    response = await data.client.post("/api/okr/trigger-member-outreach")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["members_count"] == 1

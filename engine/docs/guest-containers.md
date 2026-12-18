@@ -798,9 +798,11 @@ can be missed.
 
 Rows have no foreign key to agents, so they survive agent deletion (`agent_id` stays,
 `agent_name` is the name when recorded), and they are deleted with their company.
-Platform admins read them through the three
-[`/api/admin/resource-pressure`](admin-apis.md) endpoints. In the summary,
-`suggested_tier` is a heuristic, not a quote:
+Platform admins read them through the
+[`/api/admin/resource-pressure`](admin-apis.md) endpoints: the summary (unpaged, or in
+pages of organizations with the company and upgrade totals of the whole result), episode
+pages, and the CSV (with a Bearer token, or a single-use ticket for a plain browser
+download). In the summary, `suggested_tier` is a heuristic, not a quote:
 
 - It uses the organization's tier (`current_tier`, `tenants.tier`) and only episodes
   recorded under that tier, so a tier change starts from a clean slate.

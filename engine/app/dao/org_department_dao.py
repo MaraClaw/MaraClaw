@@ -13,6 +13,7 @@ from app.core.domain.agents import PermissionAccessLevel
 from app.core.domain.users import UserRole
 from app.core.json_types import uuid_from_row
 from app.dao.base import BaseDAO
+from app.dao.department_page import DepartmentPage, DepartmentPosition, DepartmentWindow
 from app.records.org_department import OrgDepartmentRecord
 from app.schemas.department import (
     AssignmentOut,
@@ -86,6 +87,33 @@ class OrgDepartmentDAO(BaseDAO[OrgDepartmentRecord]):
                 {"tenant": tenant_id},
             )
             return [OrgDepartmentRecord.from_row(row) for row in rows]
+
+    async def list_page(self, window: DepartmentWindow) -> DepartmentPage:
+        """Up to ``window.limit`` departments strictly after ``window.after``, in the order ``list_for_tenant`` uses.
+
+        The company and the name search are conditions of the statement that cuts the page, so a page is full whenever
+        enough departments match. The seek compares the lowered name and then the id, both folded by the database, so
+        departments whose names fold alike neither repeat nor vanish across a boundary. One row past the page decides
+        ``next_position``.
+        """
+        params: dict[str, object] = {"tenant": window.tenant_id, "lookahead": window.limit + 1}
+        conditions = ""
+        if window.search is not None:
+            params["search"] = window.search
+            conditions += "AND strpos(lower(name), lower(%(search)s::text)) > 0 "
+        if window.after is not None:
+            params.update(after_name=window.after.name, after_id=window.after.id)
+            conditions += "AND (lower(name), id) > (lower(%(after_name)s::text), %(after_id)s) "
+        async with self.session() as db:
+            rows = await db.fetchall(
+                "SELECT id, tenant_id, name, description, created_at FROM local_departments "
+                f"WHERE tenant_id = %(tenant)s {conditions}ORDER BY lower(name), id LIMIT %(lookahead)s",
+                params,
+            )
+        departments = [OrgDepartmentRecord.from_row(row) for row in rows]
+        kept = departments[: window.limit]
+        last = kept[-1] if len(departments) > window.limit else None
+        return DepartmentPage(kept, None if last is None else DepartmentPosition(name=last.name, id=last.id))
 
     async def list_assignments_for_users(self, tenant_id: UUID, user_ids: Sequence[UUID]) -> list[AssignmentOut]:
         if not user_ids:
