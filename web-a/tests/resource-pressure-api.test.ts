@@ -4,15 +4,16 @@ import { z } from 'zod'
 
 import { ApiError } from '../src/lib/http.ts'
 import {
-  exportResourcePressureCsv,
   getResourcePressureEpisodes,
   getResourcePressureSummary,
   getResourcePressureSummaryPage,
+  issueResourcePressureExportTicket,
   RESOURCE_PRESSURE_EPISODE_PAGE_SIZE,
   RESOURCE_PRESSURE_SUMMARY_PAGE_SIZE,
+  resourcePressureDownloadUrl,
 } from '../src/lib/resource-pressure-api.ts'
 import {
-  agentId, cpuEpisodeRow, csvBody, episodeCursor, episodeRow, otherTenantId, ownPressureSession,
+  agentId, cpuEpisodeRow, episodeCursor, episodeRow, exportTicket, otherTenantId, ownPressureSession,
   pressureToken, quietSummaryRow, summaryCursor, summaryPage, summaryRow, tenantId,
 } from './resource-pressure-fixtures.ts'
 
@@ -94,7 +95,7 @@ for (const [name, filters] of [
   await assert.rejects(getResourcePressureSummary(filters as never), z.ZodError)
   await assert.rejects(getResourcePressureSummaryPage(filters as never, null), z.ZodError)
   await assert.rejects(getResourcePressureEpisodes(filters as never), z.ZodError)
-  await assert.rejects(exportResourcePressureCsv(filters as never), z.ZodError)
+  await assert.rejects(issueResourcePressureExportTicket(filters as never), z.ZodError)
   assert.equal(fetch.mock.callCount(), 0)
 })
 
@@ -239,38 +240,74 @@ test('episode reads forward cancellation to the transport', async (context) => {
   assert.equal(signal?.aborted, true)
 })
 
-test('CSV export sends the current filters with the bearer token and returns the body as text', async (context) => {
+test('the export ticket is a bodiless POST that carries every episode filter and the bearer token', async (context) => {
   // Given
   ownPressureSession(context)
-  const fetch = context.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, _options?: RequestInit) => new Response(csvBody, { headers: { 'Content-Type': 'text/csv; charset=utf-8' } }))
+  const fetch = context.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, _options?: RequestInit) => Response.json(exportTicket))
   // When
-  const csv = await exportResourcePressureCsv({ ...everyFilter, tenantId: otherTenantId })
+  const issued = await issueResourcePressureExportTicket({ ...everyFilter, tenantId: otherTenantId })
   // Then
   const { url, options } = requestOf(fetch.mock.calls[0])
-  assert.equal(url.pathname, '/api/admin/resource-pressure/export.csv')
+  assert.equal(url.pathname, '/api/admin/resource-pressure/export-ticket')
   assert.deepEqual([...url.searchParams], [
     ['since', range.since], ['until', range.until], ['tier', 'pro'], ['resource', 'memory'], ['tenant_id', otherTenantId],
     ['agent_id', agentId], ['kind', 'oom_kill'], ['open_only', 'true'],
   ])
-  assert.equal(options?.method, 'GET')
+  assert.equal(options?.method, 'POST')
+  assert.equal(options?.body, undefined)
   assert.deepEqual(options?.headers, { Accept: 'application/json', Authorization: `Bearer ${pressureToken}` })
-  assert.equal(csv, csvBody)
+  assert.deepEqual(issued, exportTicket)
 })
 
-test('CSV export of an unfiltered header-only file has no query string', async (context) => {
+test('an unfiltered export ticket has no query string and one request is all a click sends', async (context) => {
   // Given
-  const header = 'id,tenant_id,tenant_name\r\n'
-  const fetch = context.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, _options?: RequestInit) => new Response(header))
+  const fetch = context.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, _options?: RequestInit) => Response.json(exportTicket))
   // When
-  const csv = await exportResourcePressureCsv({})
+  await issueResourcePressureExportTicket({})
   // Then
-  assert.equal(fetch.mock.calls[0]?.arguments[0], '/api/admin/resource-pressure/export.csv')
-  assert.equal(csv, header)
+  assert.equal(fetch.mock.calls[0]?.arguments[0], '/api/admin/resource-pressure/export-ticket')
+  assert.equal(fetch.mock.callCount(), 1)
 })
 
-test('CSV export failure keeps the server detail', async (context) => {
+for (const [name, body] of [
+  ['an empty body', {}],
+  ['a numeric ticket', { ...exportTicket, ticket: 1 }],
+  ['an empty ticket', { ...exportTicket, ticket: '' }],
+  ['an oversized ticket', { ...exportTicket, ticket: 'x'.repeat(129) }],
+  ['a zero lifetime', { ...exportTicket, expires_in: 0 }],
+  ['a fractional lifetime', { ...exportTicket, expires_in: 1.5 }],
+  ['inline CSV', { ...exportTicket, csv: 'id\r\n' }],
+] as const) test(`the export ticket rejects ${name}`, async (context) => {
   // Given
-  context.mock.method(globalThis, 'fetch', async () => Response.json({ detail: 'until must be after since' }, { status: 400 }))
+  context.mock.method(globalThis, 'fetch', async () => Response.json(body))
   // When / Then
-  await assert.rejects(exportResourcePressureCsv({}), (error) => error instanceof ApiError && error.status === 400 && error.message === 'until must be after since')
+  await assert.rejects(issueResourcePressureExportTicket({}), z.ZodError)
+})
+
+test('an export ticket failure keeps the server detail and is never replayed', async (context) => {
+  // Given
+  const fetch = context.mock.method(globalThis, 'fetch', async () => Response.json({ detail: 'Export temporarily unavailable' }, { status: 503 }))
+  // When / Then
+  await assert.rejects(issueResourcePressureExportTicket({}), (error) => error instanceof ApiError && error.status === 503 && error.message === 'Export temporarily unavailable')
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
+test('export ticket requests forward cancellation to the transport', async (context) => {
+  // Given
+  const response = Promise.withResolvers<Response>()
+  let signal: AbortSignal | null | undefined
+  context.mock.method(globalThis, 'fetch', (_url: RequestInfo | URL, options?: RequestInit) => { signal = options?.signal; return response.promise })
+  const controller = new AbortController()
+  const rejected = assert.rejects(issueResourcePressureExportTicket({}, controller.signal), (error) => error instanceof DOMException && error.name === 'AbortError')
+  // When
+  controller.abort()
+  response.resolve(Response.json(exportTicket))
+  // Then
+  await rejected
+  assert.equal(signal?.aborted, true)
+})
+
+test('the download URL carries only the encoded ticket, never a token or a filter', () => {
+  // When / Then
+  assert.equal(resourcePressureDownloadUrl('opaque/+?'), '/api/admin/resource-pressure/download?ticket=opaque%2F%2B%3F')
 })

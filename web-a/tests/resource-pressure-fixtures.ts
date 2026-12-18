@@ -23,6 +23,7 @@ export const quietSummaryRow = {
 }
 
 export const summaryPage = { items: [summaryRow, quietSummaryRow], next_cursor: summaryCursor, total_companies: 45, total_upgrades: 12 }
+export const exportTicket = { ticket: 'opaque-pressure-ticket', expires_in: 60 }
 
 export const episodeRow = {
   id: 'b0e03217-e53b-4e50-b4a8-1488d7d92b31', tenant_id: tenantId, tenant_name: 'Acme Corp',

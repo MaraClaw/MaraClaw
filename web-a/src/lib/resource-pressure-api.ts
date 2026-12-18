@@ -7,6 +7,7 @@ import {
   PressureResourceValues,
   ResourcePressureEpisodeOutSchema,
   ResourcePressureEpisodePageSchema,
+  ResourcePressureExportOutSchema,
   ResourcePressureSummaryPageSchema,
   ResourcePressureTenantSummarySchema,
 } from './engine-contracts.generated.ts'
@@ -15,6 +16,7 @@ export const RESOURCE_PRESSURE_SUMMARY_PAGE_SIZE = 20
 export const RESOURCE_PRESSURE_EPISODE_PAGE_SIZE = 25
 export const RESOURCE_PRESSURE_CSV_FILENAME = 'resource-pressure-episodes.csv'
 const MAX_CURSOR_LENGTH = 512
+
 // The export streams every matching episode with no row cap, so it gets far longer than a page request.
 const CSV_EXPORT_TIMEOUT_MS = 10 * 60_000
 
@@ -110,4 +112,19 @@ export async function exportResourcePressureCsv(filters: ResourcePressureFilters
   const query = resourcePressureEpisodeParams(parsed).toString()
   const suffix = query ? `?${query}` : ''
   return apiRequest(`/api/admin/resource-pressure/export.csv${suffix}`, { schema: csvSchema, signal, timeoutMs: CSV_EXPORT_TIMEOUT_MS })
+}
+
+/**
+ * The export itself is a native browser download of `resourcePressureDownloadUrl`: this POST only issues the
+ * one-use ticket for the episode filters, so the CSV never passes through the JSON client.
+ */
+export async function issueResourcePressureExportTicket(filters: ResourcePressureFilters, signal?: AbortSignal) {
+  const parsed = resourcePressureFiltersSchema.parse(filters)
+  const query = resourcePressureEpisodeParams(parsed).toString()
+  const suffix = query ? `?${query}` : ''
+  return apiRequest(`/api/admin/resource-pressure/export-ticket${suffix}`, { method: 'POST', schema: ResourcePressureExportOutSchema, signal })
+}
+
+export function resourcePressureDownloadUrl(ticket: string): string {
+  return `/api/admin/resource-pressure/download?${new URLSearchParams({ ticket })}`
 }
