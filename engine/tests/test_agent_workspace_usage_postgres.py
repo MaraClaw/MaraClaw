@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from itertools import permutations
 from pathlib import Path
 from uuid import UUID
@@ -633,6 +633,101 @@ async def test_a_pass_measures_the_agents_asked_for_first_once_each_and_clears_w
         measured = await dao.get(agent_id)
         assert measured is not None
         assert (measured.dir_bytes, measured.walk_failed_at) == (GIB, None)
+
+
+class Instants:
+    """Stands in for ``datetime`` in a module under test: ``now`` is wherever the test last put the clock."""
+
+    def __init__(self, start: datetime) -> None:
+        self.current: datetime = start
+
+    def now(self, _tz: tzinfo | None = None) -> datetime:
+        return self.current
+
+
+async def _run_passes(
+    clock: Instants, workspace: Workspace, monkeypatch: pytest.MonkeyPatch, instants: Sequence[float]
+) -> list[list[str]]:
+    """One incarnation of the worker with a pass at each of ``instants`` (seconds after ``T0``); each pass's walks."""
+    walked: list[list[str]] = []
+    upcoming = iter(instants[1:])
+    mark = len(workspace.walks)
+    clock.current = _at(instants[0])
+
+    async def sleep_until_the_next_pass(_seconds: float) -> None:
+        nonlocal mark
+        walked.append([path.name for path in workspace.walks[mark:]])
+        mark = len(workspace.walks)
+        following = next(upcoming, None)
+        if following is None:
+            raise PassDoneError
+        clock.current = _at(following)
+
+    monkeypatch.setattr(worker, "sleep", sleep_until_the_next_pass)
+    with pytest.raises(PassDoneError):
+        await worker.start_agent_workspace_quota_worker()
+    return walked
+
+
+async def test_failing_agents_are_walked_on_their_stored_schedule_across_pages_and_restarts_beside_healthy_ones(
+    deletion_scenario: DeletionScenario, workspace: Workspace, monkeypatch: pytest.MonkeyPatch
+):
+    # Given six agents in three pages of two, the first and the fourth of which can never finish a walk in time.
+    scenario = deletion_scenario
+    dao = agent_workspace_usage_dao
+    await set_tenant_tier(scenario.db, scenario.tenant_id, OrganizationPlanId.PRO)
+    ids = sorted([await scenario.agent("owner", f"Agent {number}") for number in range(6)])
+    failing, healthy = [ids[0], ids[3]], [ids[1], ids[2], ids[4], ids[5]]
+    workspace.dir_bytes = GIB
+    workspace.timing_out.update(str(agent_id) for agent_id in failing)
+    clock = Instants(T0)
+    monkeypatch.setattr(worker, "datetime", clock)
+    monkeypatch.setattr(quota, "datetime", clock)
+    monkeypatch.setattr(get_settings(), "AGENT_WORKSPACE_QUOTA_CONCURRENCY", 1)
+    monkeypatch.setattr(worker, "PAGE_SIZE", 2)
+    # The failing agents are due again 10 minutes after the first walk, then after 20, 40, 80 and 160 minutes, then
+    # after the 6-hour cap every time. The worker passes just before and just at each of those instants, and a
+    # second incarnation replaces the first at 3000 s, between two of them.
+    due = (0, 600, 1800, 4200, 9000, 18600, 37800, 59400, 81000, 102600)
+    first_run = [0, 599, 600, 1799, 1800]
+    second_run = [3000, *(at for retry in due[3:] for at in (retry - 1, retry))]
+
+    def expected(at: float) -> list[str]:
+        if at == 0:
+            return [str(agent_id) for agent_id in ids]  # nothing is stored yet: one sweep of every agent in id order
+        asked = failing if at in due else []
+        return [str(agent_id) for agent_id in [*asked, *healthy]]
+
+    # When the worker runs.
+    walked = await _run_passes(clock, workspace, monkeypatch, first_run)
+    walked += await _run_passes(clock, workspace, monkeypatch, second_run)
+    # Then a pass walks a failing agent only when its stored wait is over, asked ones first, and every healthy agent
+    # once, in id order, and the restart does not walk the failing agents early.
+    assert walked == [expected(at) for at in [*first_run, *second_run]]
+    for agent_id in failing:
+        row = await dao.get(agent_id)
+        assert row is not None
+        assert (row.measured_at, row.walk_failures, row.walk_failed_at, row.walk_retry_at) == (
+            None,
+            len(due),
+            _at(due[-1]),
+            _at(due[-1] + RETRY_WAITS[-1]),
+        )
+    # And once a walk gets through, the retry stores the usage and clears the wait.
+    workspace.timing_out.clear()
+    final = [due[-1] + RETRY_WAITS[-1]]
+    asked_again = [str(agent_id) for agent_id in [*failing, *healthy]]
+    assert await _run_passes(clock, workspace, monkeypatch, final) == [asked_again]
+    for agent_id in failing:
+        row = await dao.get(agent_id)
+        assert row is not None
+        assert (row.dir_bytes, row.measured_at, row.walk_failed_at, row.walk_failures, row.walk_retry_at) == (
+            GIB,
+            _at(final[0]),
+            None,
+            0,
+            None,
+        )
 
 
 async def test_the_alert_is_claimed_once_per_overage(deletion_scenario: DeletionScenario):
