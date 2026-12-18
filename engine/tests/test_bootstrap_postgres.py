@@ -403,8 +403,45 @@ async def test_rerun_keeps_old_events_out_of_recovery_and_preserves_kf_position(
     assert await schema_db.fetchval("SELECT cursor FROM wecom_kf_cursors") == "checkpoint"
     assert await schema_db.fetchval("SELECT count(*) FROM invitation_email_deliveries") == 0
     assert await schema_db.fetchval("SELECT count(*) FROM discord_interaction_intakes") == 0
+    assert await schema_db.fetchval("SELECT count(*) FROM dingtalk_media_intakes") == 0
     assert await schema_db.fetchval("SELECT count(*) FROM wecom_kf_backlog") == 0
     assert await schema_db.fetchval("SELECT count(*) FROM chat_goal_operations") == 0
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        "UPDATE dingtalk_media_intakes SET phase = 'accepted'",
+        "UPDATE dingtalk_media_intakes SET claim_token = gen_random_uuid()",
+        "UPDATE dingtalk_media_intakes SET event = NULL",
+    ],
+)
+async def test_rerun_preserves_an_open_dingtalk_intake_and_keeps_its_constraints(
+    schema_db: DbConnection, update: str
+) -> None:
+    # Given a captured DingTalk media message with one confirmed file, in a bootstrapped schema.
+    await bootstrap_db.main()
+    tenant = await insert_tenant(schema_db)
+    agent = await insert_agent(schema_db, tenant, await member(schema_db, tenant))
+    await schema_db.execute(
+        "INSERT INTO channel_configs (id, agent_id, channel_type, is_configured, is_connected) "
+        "VALUES (gen_random_uuid(), %(agent)s, 'dingtalk', true, false)",
+        {"agent": agent},
+    )
+    await schema_db.execute(
+        "INSERT INTO dingtalk_media_intakes (id, config_id, agent_id, event_key, fingerprint, account_id, event, media, "
+        "attempts, expires_at) SELECT gen_random_uuid(), id, agent_id, 'key', 'v1:fingerprint', 'app', '{}'::jsonb, "
+        "jsonb_build_array(jsonb_build_object('outcome', 'missing', 'ordinal', 0, 'read', 0)), 1, "
+        "now() + interval '1 day' FROM channel_configs WHERE channel_type = 'dingtalk'"
+    )
+    # When bootstrap reruns.
+    await bootstrap_db.main()
+    # Then the open work is untouched, and the table still refuses a row that breaks its phase or lease rules.
+    assert await schema_db.fetchall(
+        "SELECT phase, attempts, jsonb_array_length(media) AS confirmed FROM dingtalk_media_intakes"
+    ) == [{"phase": "pending", "attempts": 1, "confirmed": 1}]
+    with pytest.raises(CheckViolationError):
+        await schema_db.execute(update)
 
 
 async def test_dirty_duplicate_memberships_are_rejected(schema_db: DbConnection) -> None:
