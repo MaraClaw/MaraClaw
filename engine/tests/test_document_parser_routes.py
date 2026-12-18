@@ -487,6 +487,67 @@ async def test_enterprise_upload_when_scanned_pdf_then_queues_ocr_for_the_tenant
     ]
 
 
+@pytest.mark.parametrize(
+    ("admission", "status"),
+    [(DocumentOcrAdmission.ACTIVE, "queued"), (DocumentOcrAdmission.CAPACITY, "capacity")],
+)
+async def test_agent_upload_when_the_queue_holds_or_refuses_the_scan_then_reports_it_and_keeps_the_original(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    ocr_jobs: OcrJobs,
+    admission: DocumentOcrAdmission,
+    status: str,
+) -> None:
+    user = make_user()
+    agent = make_agent(user.id, tenant_id=user.tenant_id)
+    storage = LocalStorageBackend(str(tmp_path))
+    data = _fixture("scanned.pdf")
+
+    async def fake_check_agent_access(_current_user: object, _agent_id: uuid.UUID) -> object:
+        return agent, "manage"
+
+    _bind_storage(monkeypatch, storage, tmp_path)
+    monkeypatch.setattr(files_api, "check_agent_access", fake_check_agent_access)
+    ocr_jobs.admission = admission
+
+    upload: Any = MemoryUpload("scan.pdf", data)
+    result = await files_api.upload_file_to_workspace(
+        agent_id=agent.id, file=upload, path="workspace/knowledge_base", current_user=user
+    )
+
+    assert result["path"] == "workspace/knowledge_base/scan.pdf"
+    assert (result["extracted_text_path"], result["ocr_status"]) == (None, status)
+    assert await storage.read_bytes(f"{agent.id}/workspace/knowledge_base/scan.pdf") == data
+    assert not await storage.is_file(f"{agent.id}/workspace/knowledge_base/scan.md")
+    assert (ocr_jobs.queued, len(ocr_jobs.attempts)) == ([], 1)
+
+
+@pytest.mark.parametrize(
+    ("admission", "status"),
+    [(DocumentOcrAdmission.ACTIVE, "queued"), (DocumentOcrAdmission.CAPACITY, "capacity")],
+)
+async def test_enterprise_upload_when_the_queue_holds_or_refuses_the_scan_then_reports_it_and_keeps_the_original(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    ocr_jobs: OcrJobs,
+    admission: DocumentOcrAdmission,
+    status: str,
+) -> None:
+    user = make_user(role="org_admin")
+    storage = LocalStorageBackend(str(tmp_path))
+    data = _fixture("scanned.pdf")
+    _bind_storage(monkeypatch, storage, tmp_path)
+    ocr_jobs.admission = admission
+
+    upload: Any = MemoryUpload("scan.pdf", data)
+    result = await files_api.upload_enterprise_kb_file(file=upload, sub_path="knowledge_base", current_user=user)
+
+    assert result["path"] == "knowledge_base/scan.pdf"
+    assert (result["extracted_text_path"], result["ocr_status"]) == (None, status)
+    assert await storage.read_bytes(f"enterprise_info_{user.tenant_id}/knowledge_base/scan.pdf") == data
+    assert (ocr_jobs.queued, len(ocr_jobs.attempts)) == ([], 1)
+
+
 async def test_preview_when_docx_then_returns_docling_text(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     user = make_user()
     agent = make_agent(user.id, tenant_id=user.tenant_id)
