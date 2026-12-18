@@ -5,8 +5,9 @@ measurement is over its tier's allowance refuses new human work until a later me
 still start, relay reports, run work already accepted and delete files. Measurements run on the guest I/O lane
 (`guest_io.py`), never on the event loop or a shared worker, and never inside a database connection. A directory walk
 that passes its deadline stops and is recorded on the usage row as a failed walk: the stored sizes and block stand, and
-the worker measures that agent first in its next pass. A lane with no room refuses the walk before it starts and
-changes nothing either.
+the worker walks that agent again only when the wait stored with the row is over (ten minutes after the first failure,
+doubling to six hours), or once for a request that handed it over. A lane with no room refuses the walk before it
+starts and changes nothing either.
 """
 
 import asyncio
@@ -215,8 +216,9 @@ async def measure_agent(agent: AgentRecord, layers: LayerReads | None = None) ->
     fail this pass.
 
     A directory walk that passes ``WALK_DEADLINE_SECONDS`` is logged and recorded on the usage row as a failed walk
-    (``record_walk_failure``), then abandons the measurement before the layer read and the store: no size, pressure
-    sample or alert, and the stored sizes and ``over_since`` stand. A failed walk neither lifts nor creates a block.
+    (``record_walk_failure``, which also stores when the worker may walk the agent again), then abandons the
+    measurement before the layer read and the store: no size, pressure sample or alert, and the stored sizes and
+    ``over_since`` stand. A failed walk neither lifts nor creates a block.
 
     A measurement is ordered by when it started. If one that started later is already stored (a delete's re-measure
     overtook this one), nothing is written, fed to the episodes or alerted: the stored row decides.

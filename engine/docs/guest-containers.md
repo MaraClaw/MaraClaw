@@ -626,9 +626,12 @@ belong to an organization in id-ordered pages of 50, measures up to
 in-flight agent holds one directory-walk thread of the [guest I/O lane](../app/services/guest_io.py) and may run one Docker layer read), then
 sleeps `AGENT_WORKSPACE_QUOTA_INTERVAL_SECONDS` (default `600`, range `30` to `86400`). A pass
 takes about the fleet size divided by the concurrency in directory walks. One agent's
-failure is logged and the pass continues. Agents whose usage row asks to be measured first
-(a failed walk, below, or a re-measure a request handed over) are paged before all others
-and not measured again in that pass.
+failure is logged and the pass continues. The pass reads every page against the instant it
+began. Agents that a request handed over for a re-measure after their latest failed walk
+started, or whose failed walk's retry time (below) has come, are paged before all others.
+The rest follow in id order, except agents still waiting out a failed walk and agents
+already measured since the pass began, so no agent is measured twice in a pass and the
+worker keeps no list of ids between pages.
 
 - The directory size sums regular files. Symlinks are neither followed nor counted, a
   hard-linked file counts once, and unreadable or vanished entries are skipped.
@@ -659,14 +662,25 @@ and not measured again in that pass.
   stored, sampled or alerted and the stored row stands, the worker logs that agent and measures it in its next pass, and
   a request's re-measure hands the agent to the worker as for a slower one.
 - A directory walk that passes its 120-second deadline stops and is recorded on the
-  agent's row (`walk_failed_at`), so it is visible and the next pass measures that agent
-  first. The platform-admin runtime inventory (`GET /api/admin/companies/{id}/runtime`)
-  returns it per agent with `remeasure_requested_at` and `measured_at`. It is not a
-  measurement: the stored sizes, `over_since` and alert state stay as they were, so it
-  neither lifts nor creates a block, and nothing is sampled or alerted.
+  agent's row (`walk_failed_at`), so it is visible, with the number of walks in a row that
+  failed (`walk_failures`) and the earliest instant the worker may walk the agent again
+  (`walk_retry_at`). The wait counts from the start of the failed walk: 10 minutes after
+  the first failure, twice as long after each further one (20, 40, 80 and 160 minutes), and
+  6 hours at most. It is stored with the row, so a restart never shortens it, and it holds
+  for an agent that was never measured too. Ten minutes is about one pass at the default
+  interval, and a tree that never finishes costs at most four walks a day once it reaches
+  the cap. Until the wait is over the worker leaves the agent alone; a re-measure a
+  request handed over (below) skips it once: the next pass walks the agent, and if that
+  walk fails too the schedule goes on with its next wait. The platform-admin runtime
+  inventory (`GET /api/admin/companies/{id}/runtime`) returns `walk_failed_at` per agent
+  with `remeasure_requested_at` and `measured_at`. A failed walk is not a measurement: the
+  stored sizes, `over_since` and alert state stay as they were, so it neither lifts nor
+  creates a block, and nothing is sampled or alerted.
   An agent that was never measured gets a row with an empty `measured_at` and zero
-  placeholder sizes, which blocks nothing; any later measurement replaces it. A stored
-  measurement that started at or after the failure clears it.
+  placeholder sizes, which blocks nothing; any later measurement replaces it. Failures and
+  measurements are ordered by when they started: a stored measurement that started at or
+  after the failure clears it with its count and wait, one that started before a later
+  failure leaves it, and a failed walk that started before a stored measurement is dropped.
 
 While an agent is over quota, only **new human work** is refused. The check runs in the
 accepting transaction, right before the per-agent daily message charge:
