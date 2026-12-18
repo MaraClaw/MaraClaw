@@ -2,12 +2,12 @@ import hashlib
 import importlib
 from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import override
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import anyio
 import pytest
@@ -20,6 +20,7 @@ from app.db.errors import CheckViolationError, DbError, ForeignKeyViolationError
 from app.db.session import connection_ctx
 from app.records.document_ocr_job import (
     OCR_CHECKPOINT_MAX_BYTES,
+    OWNER_OUTSTANDING_LIMIT,
     DocumentOcrAdmission,
     DocumentOcrCheckpoint,
     DocumentOcrCheckpointIdentity,
@@ -40,6 +41,7 @@ from app.services.document_parser import (
     EncryptedDocumentError,
     UnsupportedDocumentError,
 )
+from app.services.document_sidecar import queue_ocr_for_scanned
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
 from broadcast_email_persistence_fixtures import PersistenceDB, broadcast_db
 from document_ocr_fixtures import (
@@ -91,9 +93,59 @@ async def states(db: PersistenceDB) -> list[DocumentOcrState]:
     return [DocumentOcrState(str(row["state"])) for row in rows]
 
 
+async def outstanding(db: PersistenceDB, owner_id: UUID) -> int:
+    """How many jobs of one agent or tenant are pending or running, whatever else the table holds."""
+    count = await db.admin.fetchval(
+        "SELECT count(*) FROM document_ocr_jobs "
+        "WHERE COALESCE(agent_id, tenant_id) = %(id)s AND state IN ('pending', 'running')",
+        {"id": owner_id},
+    )
+    assert isinstance(count, int)
+    return count
+
+
 async def admit(scan: NewDocumentOcrJob) -> None:
     """Queue a scan its owner has room for: it must come out as new work, not as a repeat or a refusal."""
     assert await jobs.enqueue(scan) == DocumentOcrAdmission.ADMITTED
+
+
+async def fill(agent_id: UUID, count: int, *, prefix: str = "a") -> list[NewDocumentOcrJob]:
+    """Queue ``count`` distinct scans of one agent, one upload after the other."""
+    scans = [new_job(agent_id=agent_id, storage_key=f"{prefix}/{index}.pdf") for index in range(count)]
+    for scan in scans:
+        await admit(scan)
+    return scans
+
+
+async def waiting_on_a_lock(db: PersistenceDB) -> bool:
+    """Whether a backend of this database is blocked on a lock that another transaction holds."""
+    waiting = await db.admin.fetchval(
+        "SELECT count(*) > 0 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()"
+    )
+    return waiting is True
+
+
+async def agent_and_company_with_one_id(db: PersistenceDB) -> UUID:
+    """One UUID that is a company's id and also the id of an agent of another company: the tables share no id space."""
+    company_id, _ = await owner(db)
+    _, agent_id = await owner(db)
+    await db.admin.execute(
+        "UPDATE agents SET id = %(company)s WHERE id = %(agent)s", {"company": company_id, "agent": agent_id}
+    )
+    return company_id
+
+
+async def outstanding_by_scope(db: PersistenceDB) -> dict[str, int]:
+    """Pending and running jobs per scope, for a database whose jobs belong to one agent and one company."""
+    rows = await db.admin.fetchall(
+        "SELECT scope, count(*) AS held FROM document_ocr_jobs WHERE state IN ('pending', 'running') GROUP BY scope"
+    )
+    held: dict[str, int] = {}
+    for row in rows:
+        count = row["held"]
+        assert isinstance(count, int)
+        held[str(row["scope"])] = count
+    return held
 
 
 STALE_OUTPUT = output_at(SIDECARS[1], b"# Read by the holder whose lease lapsed")
@@ -208,6 +260,239 @@ async def test_enqueue_joins_the_callers_transaction(broadcast_db: PersistenceDB
     # Then no job was queued.
     assert await input_state(scan) is None
     assert await states(broadcast_db) == []
+
+
+async def test_the_last_slot_goes_to_exactly_one_of_many_simultaneous_submissions(
+    broadcast_db: PersistenceDB,
+) -> None:
+    # Given an agent one scan short of its limit.
+    _, agent_id = await owner(broadcast_db)
+    _ = await fill(agent_id, OWNER_OUTSTANDING_LIMIT - 1)
+    answers: list[DocumentOcrAdmission] = []
+
+    async def submit(index: int) -> None:
+        answers.append(await jobs.enqueue(new_job(agent_id=agent_id, storage_key=f"race/{index}.pdf")))
+
+    # When twelve more scans are submitted at once, each in its own transaction.
+    async with anyio.create_task_group() as tasks:
+        for index in range(12):
+            tasks.start_soon(submit, index)
+    # Then the agent holds exactly its limit, and only one submission got the last slot.
+    assert await outstanding(broadcast_db, agent_id) == OWNER_OUTSTANDING_LIMIT
+    assert Counter(answers) == {DocumentOcrAdmission.ADMITTED: 1, DocumentOcrAdmission.CAPACITY: 11}
+
+
+@pytest.mark.parametrize(
+    ("outcome", "decision"),
+    [("commits", DocumentOcrAdmission.CAPACITY), ("rolls back", DocumentOcrAdmission.ADMITTED)],
+)
+async def test_a_submission_waits_for_an_open_request_that_took_the_last_slot(
+    broadcast_db: PersistenceDB, outcome: str, decision: DocumentOcrAdmission
+) -> None:
+    # Given an agent one scan short of its limit, and a request that took the last slot and has not finished yet.
+    _, agent_id = await owner(broadcast_db)
+    _ = await fill(agent_id, OWNER_OUTSTANDING_LIMIT - 1)
+    holding, finish, decided = anyio.Event(), anyio.Event(), anyio.Event()
+    answers: list[DocumentOcrAdmission] = []
+
+    async def request() -> None:
+        with suppress(RuntimeError):
+            async with connection_ctx():
+                await admit(new_job(agent_id=agent_id, storage_key="held/0.pdf"))
+                holding.set()
+                await finish.wait()
+                if outcome == "rolls back":
+                    raise RuntimeError("request rollback")
+
+    async def other_submission() -> None:
+        answers.append(await jobs.enqueue(new_job(agent_id=agent_id, storage_key="held/1.pdf")))
+        decided.set()
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(request)
+        await holding.wait()
+        # When another scan is submitted meanwhile, then it is held back behind that request.
+        tasks.start_soon(other_submission)
+        with anyio.fail_after(10):
+            while not decided.is_set() and not await waiting_on_a_lock(broadcast_db):
+                pass
+        assert not decided.is_set(), "the submission did not wait for the open request"
+        finish.set()
+    # And the way the request ended decides it: the slot is taken for good, or free again.
+    assert answers == [decision]
+
+
+async def test_the_same_bytes_at_capacity_are_still_queued_and_other_scans_are_refused(
+    broadcast_db: PersistenceDB,
+) -> None:
+    # Given an agent holding its limit of scans.
+    _, agent_id = await owner(broadcast_db)
+    scans = await fill(agent_id, OWNER_OUTSTANDING_LIMIT)
+    # When one of them is submitted again, then a new scan, then other bytes under a queued scan's key.
+    again = await jobs.enqueue(scans[0])
+    new = await jobs.enqueue(new_job(agent_id=agent_id, storage_key="new/0.pdf"))
+    replaced = await jobs.enqueue(new_job(agent_id=agent_id, storage_key=scans[0].storage_key, data=b"replacement"))
+    # Then nothing was added: the repeat is the job already queued, and the other two are refused.
+    assert await outstanding(broadcast_db, agent_id) == OWNER_OUTSTANDING_LIMIT
+    assert [again, new, replaced] == [
+        DocumentOcrAdmission.ACTIVE,
+        DocumentOcrAdmission.CAPACITY,
+        DocumentOcrAdmission.CAPACITY,
+    ]
+
+
+@pytest.mark.parametrize(
+    "settlement", ["done", "empty", "superseded", "failed", "retry-at-the-limit", "attempt-exhaustion"]
+)
+async def test_a_job_that_settled_frees_its_slot_before_any_retention(
+    broadcast_db: PersistenceDB, settlement: str
+) -> None:
+    # Given an agent holding its limit of scans, one of them claimed on its last attempt.
+    _, agent_id = await owner(broadcast_db)
+    _ = await fill(agent_id, OWNER_OUTSTANDING_LIMIT)
+    await make_due(broadcast_db)
+    now = await database_now(broadcast_db)
+    claim = await claim_one(broadcast_db, at=now, max_attempts=1)
+    refused = await jobs.enqueue(new_job(agent_id=agent_id, storage_key="new/0.pdf"))
+    assert await outstanding(broadcast_db, agent_id) == OWNER_OUTSTANDING_LIMIT
+    assert refused == DocumentOcrAdmission.CAPACITY
+    # When it settles.
+    match settlement:
+        case "done":
+            assert await jobs.mark_done(claim, PUBLISHED, now=now)
+        case "empty":
+            assert await jobs.mark_empty(claim, now=now)
+        case "superseded":
+            assert await jobs.mark_superseded(claim, now=now)
+        case "failed":
+            assert await jobs.mark_failed(claim, error="encrypted", now=now)
+        case "retry-at-the-limit":
+            assert await jobs.retry(claim, error="timeout", available_at=now, max_attempts=1, now=now)
+        case _:
+            # A later claim fails the job whose lease lapsed out of attempts, and takes another one in its place.
+            lapsed = now + timedelta(seconds=LEASE_SECONDS)
+            _ = await jobs.claim(lease_seconds=LEASE_SECONDS, max_attempts=1, now=lapsed)
+    # Then its slot is free at once, though the settled row is still kept: one more scan fits, and no more.
+    admitted = await jobs.enqueue(new_job(agent_id=agent_id, storage_key="new/1.pdf"))
+    over = await jobs.enqueue(new_job(agent_id=agent_id, storage_key="new/2.pdf"))
+    assert await outstanding(broadcast_db, agent_id) == OWNER_OUTSTANDING_LIMIT
+    assert (admitted, over) == (DocumentOcrAdmission.ADMITTED, DocumentOcrAdmission.CAPACITY)
+    assert await broadcast_db.admin.fetchval("SELECT count(*) FROM document_ocr_jobs") == OWNER_OUTSTANDING_LIMIT + 1
+
+
+async def test_a_retry_keeps_the_slot_of_its_job_and_takes_no_other(broadcast_db: PersistenceDB) -> None:
+    # Given an agent holding its limit of scans, one of them claimed.
+    _, agent_id = await owner(broadcast_db)
+    scans = await fill(agent_id, OWNER_OUTSTANDING_LIMIT)
+    await make_due(broadcast_db)
+    now = await database_now(broadcast_db)
+    claim = await claim_one(broadcast_db, at=now)
+    # When it asks for a retry later, and is claimed and retried once more.
+    assert await jobs.retry(claim, error="timeout", available_at=now, max_attempts=MAX_ATTEMPTS, now=now)
+    again = await claim_one(broadcast_db, at=now)
+    assert await jobs.retry(again, error="timeout", available_at=now, max_attempts=MAX_ATTEMPTS, now=now)
+    # Then the job still holds its one slot: no slot is free, and the same bytes are still the job queued.
+    refused = await jobs.enqueue(new_job(agent_id=agent_id, storage_key="new/0.pdf"))
+    repeated = await jobs.enqueue(scans[0])
+    assert await outstanding(broadcast_db, agent_id) == OWNER_OUTSTANDING_LIMIT
+    assert (refused, repeated) == (DocumentOcrAdmission.CAPACITY, DocumentOcrAdmission.ACTIVE)
+
+
+async def test_each_owner_in_each_scope_has_its_own_limit(broadcast_db: PersistenceDB) -> None:
+    # Given an agent and its company, both holding their limit, and another agent with one scan.
+    tenant_id, agent_id = await owner(broadcast_db)
+    _, other_agent = await owner(broadcast_db)
+    _ = await fill(agent_id, OWNER_OUTSTANDING_LIMIT)
+    for index in range(OWNER_OUTSTANDING_LIMIT):
+        await admit(new_job(tenant_id=tenant_id, storage_key=f"kb/{index}.pdf"))
+    await admit(new_job(agent_id=other_agent, storage_key="other/0.pdf"))
+    # When each of them submits one more scan.
+    answers = [
+        await jobs.enqueue(new_job(agent_id=agent_id, storage_key="a/more.pdf")),
+        await jobs.enqueue(new_job(tenant_id=tenant_id, storage_key="kb/more.pdf")),
+        await jobs.enqueue(new_job(agent_id=other_agent, storage_key="other/1.pdf")),
+    ]
+    # Then each count is its owner's alone: the two full owners are refused and the other agent is admitted.
+    held = [await outstanding(broadcast_db, owner_id) for owner_id in (agent_id, tenant_id, other_agent)]
+    assert held == [OWNER_OUTSTANDING_LIMIT, OWNER_OUTSTANDING_LIMIT, 2]
+    assert answers == [DocumentOcrAdmission.CAPACITY, DocumentOcrAdmission.CAPACITY, DocumentOcrAdmission.ADMITTED]
+
+
+async def test_an_agent_and_a_company_with_one_id_do_not_share_their_limit(broadcast_db: PersistenceDB) -> None:
+    # Given an agent and a company that are one UUID, with scans of each queued in turn up to the limit.
+    shared = await agent_and_company_with_one_id(broadcast_db)
+    answers: list[DocumentOcrAdmission] = []
+    for index in range(OWNER_OUTSTANDING_LIMIT):
+        answers.append(await jobs.enqueue(new_job(agent_id=shared, storage_key=f"agent/{index}.pdf")))
+        answers.append(await jobs.enqueue(new_job(tenant_id=shared, storage_key=f"company/{index}.pdf")))
+    # When each of them submits one more scan.
+    over = [
+        await jobs.enqueue(new_job(agent_id=shared, storage_key="agent/over.pdf")),
+        await jobs.enqueue(new_job(tenant_id=shared, storage_key="company/over.pdf")),
+    ]
+    # Then each holds exactly its own limit, and only the scans beyond it were refused.
+    assert await outstanding_by_scope(broadcast_db) == {
+        "agent": OWNER_OUTSTANDING_LIMIT,
+        "enterprise": OWNER_OUTSTANDING_LIMIT,
+    }
+    assert answers == [DocumentOcrAdmission.ADMITTED] * (2 * OWNER_OUTSTANDING_LIMIT)
+    assert over == [DocumentOcrAdmission.CAPACITY, DocumentOcrAdmission.CAPACITY]
+
+
+async def test_an_open_request_for_an_agent_does_not_hold_up_the_company_with_one_id(
+    broadcast_db: PersistenceDB,
+) -> None:
+    # Given an agent and a company that are one UUID, and a request that queued a scan for the agent and is still open.
+    shared = await agent_and_company_with_one_id(broadcast_db)
+    holding, finish = anyio.Event(), anyio.Event()
+
+    async def request() -> None:
+        async with connection_ctx():
+            await admit(new_job(agent_id=shared, storage_key="agent/0.pdf"))
+            holding.set()
+            await finish.wait()
+
+    answers: list[DocumentOcrAdmission] = []
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(request)
+        await holding.wait()
+        # When the company submits a scan meanwhile, then it is decided without waiting for that request.
+        with anyio.fail_after(5):
+            answers.append(await jobs.enqueue(new_job(tenant_id=shared, storage_key="company/0.pdf")))
+        finish.set()
+    assert answers == [DocumentOcrAdmission.ADMITTED]
+
+
+async def test_queueing_through_the_sidecar_service_tells_refusal_from_failure_and_keeps_the_callers_transaction(
+    broadcast_db: PersistenceDB,
+) -> None:
+    # Given an agent holding its limit of scans, and another agent with room.
+    _, full = await owner(broadcast_db)
+    _, free = await owner(broadcast_db)
+    _ = await fill(full, OWNER_OUTSTANDING_LIMIT)
+
+    async def queue(agent_id: UUID, key: str) -> DocumentOcrAdmission | None:
+        return await queue_ocr_for_scanned(
+            scope=DocumentScope.AGENT,
+            agent_id=agent_id,
+            tenant_id=None,
+            storage_key=key,
+            sidecar_keys=[f"{key}.md"],
+            filename="scan.pdf",
+            content_sha256=hashlib.sha256(ORIGINAL).hexdigest(),
+            size_bytes=len(ORIGINAL),
+        )
+
+    # When one request queues a scan of the full agent, one of an agent that does not exist, then one of the other.
+    async with connection_ctx():
+        answers = [
+            await queue(full, "full/over.pdf"),
+            await queue(uuid4(), "missing/0.pdf"),
+            await queue(free, "free/0.pdf"),
+        ]
+    # Then the refusal and the failure are told apart, and the request still committed the scan queued after them.
+    assert answers == [DocumentOcrAdmission.CAPACITY, None, DocumentOcrAdmission.ADMITTED]
+    assert [await outstanding(broadcast_db, owner_id) for owner_id in (full, free)] == [OWNER_OUTSTANDING_LIMIT, 1]
 
 
 @pytest.mark.parametrize(
