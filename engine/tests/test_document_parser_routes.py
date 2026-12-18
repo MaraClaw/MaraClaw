@@ -45,7 +45,7 @@ from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.storage_runtime.upload_source import UploadSource
 from broadcast_email_persistence_fixtures import PersistenceDB, broadcast_db
 from document_input_fixtures import CountingParseLane, HeldParseLane
-from document_ocr_fixtures import FakeOCR, FakeSection, owner
+from document_ocr_fixtures import FakeOCR, FakeSection, new_job, owner
 from materialize_fixtures import temp_files, temp_root
 from openclaw_update_gate_fixtures import open_guest_write_gate
 
@@ -1020,6 +1020,28 @@ async def test_read_document_when_enterprise_pdf_is_scanned_then_queues_ocr_for_
         _queued_job(data, "scan.pdf", stored, scope=DocumentScope.ENTERPRISE, tenant_id=tenant_id)
     ]
     assert parse_lane.jobs == 1
+
+
+async def test_read_document_when_a_scan_is_queued_held_or_refused_then_each_reply_differs_and_only_a_job_names_a_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs, parse_lane: CountingParseLane
+) -> None:
+    # Given a scan no job covers yet, read once for each answer the queue can give.
+    _, agent_id, data = await _scan_in_storage(monkeypatch, tmp_path)
+    replies: dict[DocumentOcrAdmission, str] = {}
+    for admission in DocumentOcrAdmission:
+        ocr_jobs.admission = admission
+        replies[admission] = await documents._read_document_from_storage(agent_id, "workspace/scan.pdf")
+    # Then a new job, a job already active for these bytes and a full queue read differently,
+    assert len(set(replies.values())) == len(DocumentOcrAdmission)
+    # and only the first two promise the file the text will be saved as.
+    assert {admission: "workspace/scan.md" in reply for admission, reply in replies.items()} == {
+        DocumentOcrAdmission.ADMITTED: True,
+        DocumentOcrAdmission.ACTIVE: True,
+        DocumentOcrAdmission.CAPACITY: False,
+    }
+    key = f"{agent_id}/workspace/scan.pdf"
+    assert (parse_lane.jobs, len(ocr_jobs.attempts)) == (3, 3)
+    assert ocr_jobs.queued == [_queued_job(data, "scan.pdf", key, agent_id=agent_id)]
 
 
 async def test_agent_upload_when_markdown_exists_then_does_not_clobber(
@@ -2008,6 +2030,12 @@ class ScanDesk:
     async def job_count(self) -> int:
         return cast("int", await self.db.admin.fetchval("SELECT count(*) FROM document_ocr_jobs"))
 
+    async def fill_queue(self, count: int) -> None:
+        """Queue ``count`` scans of other files of this agent, so that its queue holds them."""
+        for index in range(count):
+            scan = new_job(agent_id=self.agent_id, storage_key=self.key(f"queued-{index}.pdf"))
+            assert await document_ocr_job_dao.enqueue(scan) == DocumentOcrAdmission.ADMITTED
+
 
 @pytest.fixture
 async def desk(
@@ -2112,3 +2140,48 @@ async def test_read_document_when_the_job_expired_then_the_file_left_behind_answ
     assert await desk.read() == ("recognized words", 0)
     assert (await desk.job_count(), len(desk.ocr.calls)) == (1, 2)
     assert await desk.storage.read_bytes(desk.key("minutes.pdf.md")) == b"recognized words"
+
+
+async def test_read_document_when_the_agent_is_at_capacity_then_nothing_is_queued_until_a_slot_frees_up(
+    desk: ScanDesk,
+) -> None:
+    # Given an agent whose queue holds its limit of scans of other files.
+    await desk.fill_queue(OWNER_OUTSTANDING_LIMIT)
+    # When the scan is read, again and again, then the original is parsed, nothing is queued and no file is promised.
+    for _ in range(2):
+        refused, slots = await desk.read()
+        assert slots == 1
+        assert "workspace/minutes.md" not in refused
+        assert await desk.job_count() == OWNER_OUTSTANDING_LIMIT
+    # And once a scan of the queue settles, the next read queues this one, and the read after it finds it in progress.
+    await desk.run_worker()
+    queued, slots = await desk.read()
+    assert slots == 1
+    assert "workspace/minutes.md" in queued
+    assert await desk.job_count() == OWNER_OUTSTANDING_LIMIT + 1
+    retried, slots = await desk.read()
+    assert (slots, "in progress" in retried) == (0, True)
+    assert await desk.job_count() == OWNER_OUTSTANDING_LIMIT + 1
+
+
+async def test_read_document_when_the_agent_is_at_capacity_then_a_finished_scan_still_answers_from_its_verified_output(
+    desk: ScanDesk,
+) -> None:
+    # Given a scan OCR'd and published, and then the agent's queue filled to its limit.
+    _ = await desk.read()
+    await desk.run_worker()
+    await desk.fill_queue(OWNER_OUTSTANDING_LIMIT)
+    jobs_held = OWNER_OUTSTANDING_LIMIT + 1
+    # Then the output still answers, with no slot and no job.
+    assert await desk.read() == ("recognized words", 0)
+    # And an edited output is reported as changed: never returned, never replaced by a queued job.
+    await desk.storage.write_bytes(desk.key("minutes.pdf.md"), b"recognized words, corrected by hand")
+    changed, slots = await desk.read()
+    assert (slots, await desk.job_count()) == (0, jobs_held)
+    assert "workspace/minutes.pdf.md" in changed
+    assert "corrected by hand" not in changed
+    # And a deleted output asks for a new job, which the full queue refuses, so the reply promises no file.
+    await desk.storage.delete(desk.key("minutes.pdf.md"))
+    refused, slots = await desk.read()
+    assert (slots, await desk.job_count()) == (0, jobs_held)
+    assert "workspace/minutes" not in refused

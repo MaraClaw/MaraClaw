@@ -8,7 +8,13 @@ from typing import Final
 import anyio.to_thread
 
 from app.core.domain.documents import DocumentOcrState, DocumentScope
-from app.records.document_ocr_job import DocumentOcrOccupied, DocumentOcrOutput, DocumentOcrResult
+from app.records.document_ocr_job import (
+    OWNER_OUTSTANDING_LIMIT,
+    DocumentOcrAdmission,
+    DocumentOcrOccupied,
+    DocumentOcrOutput,
+    DocumentOcrResult,
+)
 from app.services.document_ocr_jobs import document_ocr_result
 from app.services.document_parser import MAX_INPUT_BYTES, DocumentTooLargeError, decode_text_bytes, format_parse_failure
 from app.services.document_sidecar import queue_ocr_for_scanned, sidecar_destination, sidecar_rel_options
@@ -89,10 +95,7 @@ class ScannedPdf:
             return await self._queue_ocr()
         match result.state:
             case DocumentOcrState.PENDING | DocumentOcrState.RUNNING:
-                return (
-                    "OCR of this scanned PDF is in progress in the background and may take a while. "
-                    f"Retry read_document in a few minutes; the text will be saved as {self._destination()}."
-                )
+                return self._in_progress()
             case DocumentOcrState.FAILED:
                 return _FAILED
             case DocumentOcrState.SUPERSEDED:
@@ -150,7 +153,7 @@ class ScannedPdf:
         )
 
     async def _queue_ocr(self) -> str:
-        queued = await queue_ocr_for_scanned(
+        admission = await queue_ocr_for_scanned(
             scope=self.scope,
             agent_id=self.agent_id if self.enterprise_tenant is None else None,
             tenant_id=self.enterprise_tenant,
@@ -160,11 +163,30 @@ class ScannedPdf:
             content_sha256=self.content_sha256,
             size_bytes=self.size_bytes,
         )
-        if not queued:
-            return _NOT_QUEUED
+        match admission:
+            case None:
+                return _NOT_QUEUED
+            case DocumentOcrAdmission.CAPACITY:
+                return self._queue_full()
+            case DocumentOcrAdmission.ACTIVE:
+                return self._in_progress()
+            case DocumentOcrAdmission.ADMITTED:
+                return (
+                    "This PDF has no text layer (scanned). OCR was started in the background and may take a while. "
+                    f"Retry read_document in a few minutes; the text will be saved as {self._destination()}."
+                )
+
+    def _in_progress(self) -> str:
         return (
-            "This PDF has no text layer (scanned). OCR was started in the background and may take a while. "
+            "OCR of this scanned PDF is in progress in the background and may take a while. "
             f"Retry read_document in a few minutes; the text will be saved as {self._destination()}."
+        )
+
+    def _queue_full(self) -> str:
+        owner = "this agent" if self.scope == DocumentScope.AGENT else "the company knowledge base"
+        return (
+            f"This PDF has no text layer (scanned) and its OCR was not started: {owner} already has "
+            f"{OWNER_OUTSTANDING_LIMIT} scans waiting. Retry read_document once some of them have finished."
         )
 
     def _destination(self) -> str:
