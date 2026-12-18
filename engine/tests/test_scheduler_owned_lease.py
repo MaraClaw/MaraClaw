@@ -10,6 +10,7 @@ import pytest
 from app.core.logging import get_trace_id, set_trace_id
 from app.dao.schedule_dao import agent_schedule_dao
 from app.db import session
+from app.records.schedule_start import StartVerdict
 from app.services import schedule_lease
 from app.services.llm.background_guard import ScheduleLeaseLostError
 from app.services.schedule_lease import ScheduleLeaseHold, ScheduleRunTimeoutError
@@ -257,7 +258,7 @@ async def test_stale_release_cannot_expire_a_reclaimed_or_started_lease(occurren
     assert not await agent_schedule_dao.release_unstarted_occurrence(occurrence.id, occurrence.lease_token, NOW)
     assert pool.rows[occurrence.id] == reclaimed
     # When the new owner has started, even its own token can no longer release.
-    assert await agent_schedule_dao.start_occurrence(reclaimed.id, reclaimed.lease_token, NOW)
+    assert await agent_schedule_dao.start_occurrence(reclaimed.id, reclaimed.lease_token, NOW) is StartVerdict.STARTED
     started = pool.rows[occurrence.id]
     assert not await agent_schedule_dao.release_unstarted_occurrence(reclaimed.id, reclaimed.lease_token, NOW)
     assert pool.rows[occurrence.id] == started

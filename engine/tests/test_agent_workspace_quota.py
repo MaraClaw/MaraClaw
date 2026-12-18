@@ -41,6 +41,9 @@ from thread_lane_fixtures import ParkedThread, forbid_shared_threads, turns
 
 GIB = 1024**3
 PRO_LIMIT = 3_221_225_472
+# The wait the usage store double puts on a failed walk. The real schedule is the DAO's, proven against PostgreSQL in
+# test_agent_workspace_usage_postgres.py; the service never reads it.
+RETRY = timedelta(seconds=600)
 
 
 def _write(path: Path, size: int) -> Path:
@@ -265,6 +268,7 @@ class World:
         if previous is not None and previous.measured_at is not None and previous.measured_at > started:
             return None
         over = dir_bytes + layer_bytes > limit_bytes
+        failure = previous if previous is not None and _outlives(previous.walk_failed_at, started) else None
         row = AgentWorkspaceUsageRecord(
             agent_id,
             dir_bytes,
@@ -273,7 +277,9 @@ class World:
             measured_at=started,
             over_since=(previous.over_since if previous and previous.over_since else started) if over else None,
             notified_at=previous.notified_at if over and previous else None,
-            walk_failed_at=_outlives(previous.walk_failed_at if previous else None, started),
+            walk_failed_at=failure.walk_failed_at if failure else None,
+            walk_failures=failure.walk_failures if failure else 0,
+            walk_retry_at=failure.walk_retry_at if failure else None,
             remeasure_requested_at=_outlives(previous.remeasure_requested_at if previous else None, started),
         )
         self.rows[agent_id] = row
@@ -284,13 +290,20 @@ class World:
     ) -> AgentWorkspaceUsageRecord | None:
         previous = self.rows.get(agent_id)
         if previous is None:
-            row = AgentWorkspaceUsageRecord(agent_id, 0, 0, limit_bytes, walk_failed_at=started)
+            row = AgentWorkspaceUsageRecord(
+                agent_id, 0, 0, limit_bytes, walk_failed_at=started, walk_failures=1, walk_retry_at=started + RETRY
+            )
         else:
             superseded = previous.measured_at is not None and previous.measured_at > started
             repeated = previous.walk_failed_at is not None and previous.walk_failed_at >= started
             if superseded or repeated:
                 return None
-            row = replace(previous, walk_failed_at=started)
+            row = replace(
+                previous,
+                walk_failed_at=started,
+                walk_failures=previous.walk_failures + 1,
+                walk_retry_at=started + RETRY,
+            )
         self.rows[agent_id] = row
         return row
 
@@ -655,6 +668,60 @@ async def test_an_older_started_under_quota_write_never_lifts_a_newer_block_or_a
     assert [sample[2] for sample in world.pressure] == [4 * GIB]
 
 
+async def test_a_failed_walk_that_started_before_a_stored_measurement_and_lands_after_it_changes_nothing(
+    world: World, monkeypatch: pytest.MonkeyPatch
+):
+    # The walk that started first is slow and runs out of time after a later one has stored its measurement.
+    monkeypatch.setattr(quota, "datetime", Clock(LATER, EARLIER))
+    agent = _agent()
+    world.dir_bytes = GIB
+    await quota.measure_agent(agent)
+    stored = world.rows[agent.id]
+    world.walk_error = quota.WorkspaceMeasurementTimeoutError("deadline")
+
+    await quota.measure_agent(agent)
+
+    assert world.rows == {agent.id: stored}
+    assert [sample[2] for sample in world.pressure] == [GIB]
+    world.notify.assert_not_awaited()
+
+
+async def test_a_measurement_that_started_before_a_newer_failed_walk_is_stored_and_a_later_one_clears_the_failure(
+    world: World, monkeypatch: pytest.MonkeyPatch
+):
+    # A walk that started at LATER ran out of time before another that started at EARLIER finished over the allowance.
+    later_still = LATER + timedelta(seconds=5)
+    monkeypatch.setattr(quota, "datetime", Clock(LATER, EARLIER, later_still))
+    agent = _agent()
+    world.walk_error = quota.WorkspaceMeasurementTimeoutError("deadline")
+    await quota.measure_agent(agent)
+    world.walk_error = None
+    world.dir_bytes = 4 * GIB
+
+    await quota.measure_agent(agent)
+
+    # The late measurement is a valid one: it blocks and alerts, and it leaves the newer failure and its wait alone.
+    row = world.rows[agent.id]
+    assert (row.measured_at, row.walk_failed_at, row.walk_failures, row.walk_retry_at) == (
+        EARLIER,
+        LATER,
+        1,
+        LATER + RETRY,
+    )
+    with pytest.raises(WorkspaceDiskQuotaExceeded):
+        await quota.ensure_workspace_within_quota(agent)
+    world.notify.assert_awaited_once()
+    # A measurement that starts after the failed walk lifts the block and ends the wait, without another alert.
+    world.dir_bytes = GIB
+    await quota.measure_agent(agent)
+    row = world.rows[agent.id]
+    assert (row.measured_at, row.over_since) == (later_still, None)
+    assert (row.walk_failed_at, row.walk_failures, row.walk_retry_at) == (None, 0, None)
+    await quota.ensure_workspace_within_quota(agent)
+    world.notify.assert_awaited_once()
+    assert [sample[2] for sample in world.pressure] == [4 * GIB, GIB]
+
+
 async def test_each_stored_measurement_feeds_the_pressure_episodes(world: World):
     agent = _agent()
     world.dir_bytes, world.layer_bytes = GIB, GIB // 2
@@ -895,8 +962,11 @@ async def test_a_walk_that_passes_its_deadline_is_recorded_on_the_row_and_is_not
     await quota.measure_agent(agent)
     # Then no size, pressure sample, alert or layer read came of it, and the failed attempt is the row's only change.
     record.assert_not_awaited()
-    placeholder = AgentWorkspaceUsageRecord(agent.id, 0, 0, PRO_LIMIT, walk_failed_at=LATER)
-    assert world.rows == {agent.id: replace(previous, walk_failed_at=LATER) if stored else placeholder}
+    placeholder = AgentWorkspaceUsageRecord(
+        agent.id, 0, 0, PRO_LIMIT, walk_failed_at=LATER, walk_failures=1, walk_retry_at=LATER + RETRY
+    )
+    failed = replace(previous, walk_failed_at=LATER, walk_failures=1, walk_retry_at=LATER + RETRY)
+    assert world.rows == {agent.id: failed if stored else placeholder}
     assert world.pressure == []
     assert world.inspects == []
     world.notify.assert_not_awaited()
@@ -1027,6 +1097,42 @@ async def test_a_request_after_the_earlier_walk_could_have_ended_measures_again_
     row = world.rows[agent.id]
     assert (row.over_since, row.remeasure_requested_at) == (None, None)
     assert row.measured_at == started + timedelta(seconds=1)
+
+
+@pytest.mark.parametrize("outcome", ["fails", "succeeds"])
+async def test_a_request_made_while_a_walk_runs_stays_newer_than_that_walk_whatever_its_outcome(
+    world: World, monkeypatch: pytest.MonkeyPatch, outcome: str
+):
+    # Given a blocked agent whose walk runs on the guest lane and will either run out of time or finish under the allowance.
+    parked = ParkedThread()
+
+    def walk(_path: Path) -> int:
+        parked.run()
+        if outcome == "fails":
+            raise quota.WorkspaceMeasurementTimeoutError("deadline")
+        return GIB
+
+    monkeypatch.setattr(quota, "measure_directory_bytes", walk)
+    monkeypatch.setattr(quota, "datetime", Clock(EARLIER, LATER))
+    agent = _agent()
+    blocked = _over(agent)
+    world.rows[agent.id] = blocked
+    measuring = asyncio.create_task(quota.measure_agent(agent))
+    try:
+        await asyncio.wait_for(parked.entered.wait(), 5)
+        # When a delete asks for a re-measure that cannot wait for the walk, so the agent is handed to the worker.
+        _ = _park(monkeypatch)
+        await quota.refresh_workspace_usage_after_delete(agent)
+    finally:
+        parked.release.set()
+    await asyncio.wait_for(measuring, 5)
+    # Then the request is newer than the walk that started before it, so the walk's end does not answer it.
+    row = world.rows[agent.id]
+    assert row.remeasure_requested_at == LATER
+    if outcome == "fails":
+        assert (row.walk_failed_at, row.over_since) == (EARLIER, blocked.over_since)
+    else:
+        assert (row.measured_at, row.over_since) == (EARLIER, None)
 
 
 async def test_a_hand_off_that_cannot_be_stored_never_raises(world: World, monkeypatch: pytest.MonkeyPatch):

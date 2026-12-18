@@ -16,6 +16,7 @@ from app.dao.schedule_dao import agent_schedule_dao
 from app.dao.schedule_manual_run_dao import schedule_manual_run_dao as runs
 from app.db.session import connection_ctx
 from app.records.schedule import AgentScheduleRecord
+from app.records.schedule_start import StartVerdict
 from test_schedule_occurrence_postgres import (
     accept_claim,
     live_schedule,
@@ -109,7 +110,7 @@ async def test_live_reclaim_preserves_snapshot_and_counts_start_once(manual_sche
     first = await accept_claim(manual_schedule)
     assert first.lease_token is not None
     now = datetime.now(UTC)
-    assert await runs.start(first.id, first.lease_token, now)
+    assert await runs.start(first.id, first.lease_token, now) is StartVerdict.STARTED
     disabled = await agent_schedule_dao.update(
         db_obj=manual_schedule,
         obj_in={
@@ -129,7 +130,7 @@ async def test_live_reclaim_preserves_snapshot_and_counts_start_once(manual_sche
         )
     )
     # Then the accepted snapshot and first-start bookkeeping survive ownership rotation.
-    assert started == [True, True]
+    assert started == [StartVerdict.STARTED, StartVerdict.STARTED]
     assert reclaimed.instruction == manual_schedule.instruction
     assert reclaimed.lease_token != first.lease_token
     assert await agent_schedule_dao.get(manual_schedule.id) == replace(
@@ -147,7 +148,7 @@ async def test_live_manual_owner_writes_reject_expiry_rotation_and_delete(
     assert token is not None
     assert expires is not None
 
-    async def write() -> bool:
+    async def write() -> bool | StartVerdict:
         match operation:
             case "renew":
                 return await runs.renew(claim.id, token, expires)
@@ -165,7 +166,8 @@ async def test_live_manual_owner_writes_reject_expiry_rotation_and_delete(
     await agent_schedule_dao.delete(record_id=manual_schedule.id)
     deleted = await runs.finish(reclaimed, expires, "success")
     # Then every stale write is fenced, including the previously current owner after deletion.
-    assert [expired, rotated, deleted] == [False, False, False]
+    refused = StartVerdict.LOST if operation == "start" else False
+    assert [expired, rotated, deleted] == [refused, refused, False]
 
 
 async def test_live_terminal_history_rolls_back_and_commits_once(manual_schedule: AgentScheduleRecord) -> None:
@@ -211,11 +213,14 @@ async def test_live_concurrent_first_starts_increment_once(manual_schedule: Agen
     assert token is not None
     # When competing starts race on the same ownership token.
     results = await asyncio.gather(*(runs.start(claim.id, token, datetime.now(UTC)) for _ in range(3)))
-    # Then all valid starts succeed but only the first increments the counter.
+    # Then all valid starts succeed but only the first charges a start and increments the counter.
     current = await agent_schedule_dao.get(manual_schedule.id)
-    assert results == [True, True, True]
+    stored = await runs.get(claim.id)
+    assert results == [StartVerdict.STARTED] * 3
     assert current is not None
     assert current.run_count == manual_schedule.run_count + 1
+    assert stored is not None
+    assert (stored.start_count, stored.start_lease) == (1, token)
 
 
 async def test_live_acceptance_failure_rolls_back_without_http_success(

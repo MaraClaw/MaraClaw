@@ -21,6 +21,8 @@ class AgentWorkspaceUsageRecord:
     notified_at: datetime | None = None
     walk_failed_at: datetime | None = None
     remeasure_requested_at: datetime | None = None
+    walk_failures: int = 0
+    walk_retry_at: datetime | None = None
 
     @property
     def used_bytes(self) -> int:
@@ -38,4 +40,6 @@ class AgentWorkspaceUsageRecord:
             notified_at=datetime_from_row(row.get("notified_at")),
             walk_failed_at=datetime_from_row(row.get("walk_failed_at")),
             remeasure_requested_at=datetime_from_row(row.get("remeasure_requested_at")),
+            walk_failures=int_from_row(row["walk_failures"]),
+            walk_retry_at=datetime_from_row(row.get("walk_retry_at")),
         )

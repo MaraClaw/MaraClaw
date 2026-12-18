@@ -15,6 +15,7 @@ from app.core.permissions import check_agent_access
 from app.core.security import get_current_user
 from app.dao import chat_upload_dao
 from app.db.session import connection_ctx, optional_connection_ctx
+from app.records.document_ocr_job import OWNER_OUTSTANDING_LIMIT, DocumentOcrAdmission
 from app.records.user import UserRecord
 from app.schemas.content_response_files import ChatUploadResponse
 from app.services import chat_upload
@@ -101,14 +102,14 @@ async def extract_text_async(
 async def _scanned_pdf_message(
     source: OwnedDocumentInput, filename: str, agent_id: uuid.UUID | None, workspace_path: str
 ) -> str:
-    """Queue the OCR of a stored scanned PDF and tell the model where its text will appear."""
+    """Queue the OCR of a stored scanned PDF and tell the model where its text will appear, if it was queued."""
     if agent_id is None:
         return (
             "[PDF text extraction failed] This PDF has no text layer (scanned); "
             "OCR is only available for files attached to an agent."
         )
     sidecar_rels = sidecar_rel_options(workspace_path, filename)
-    queued = await queue_ocr_for_scanned(
+    admission = await queue_ocr_for_scanned(
         scope=DocumentScope.AGENT,
         agent_id=agent_id,
         tenant_id=None,
@@ -118,10 +119,16 @@ async def _scanned_pdf_message(
         content_sha256=source.sha256,
         size_bytes=source.size_bytes,
     )
-    if not queued:
+    if admission is None:
         return (
             "[PDF text extraction failed] This PDF has no text layer (scanned) "
             "and its background OCR could not be queued. Try uploading it again later."
+        )
+    if admission == DocumentOcrAdmission.CAPACITY:
+        return (
+            "[Scanned PDF: it has no text layer, so no text is attached. The file is saved, but OCR was not started "
+            f"because this agent already has {OWNER_OUTSTANDING_LIMIT} scans waiting. read_document on the PDF "
+            "starts OCR once there is room.]"
         )
     return (
         "[Scanned PDF: it has no text layer, so no text is attached. OCR is running in the background and may take a "

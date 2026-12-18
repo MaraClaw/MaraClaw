@@ -763,6 +763,27 @@ async def test_a_job_whose_lease_was_taken_before_the_write_writes_nothing(world
     assert world.jobs.settlements == []
 
 
+@pytest.mark.parametrize("held_up", ["taken", "vanished"])
+async def test_a_job_whose_lease_was_taken_while_it_waited_on_a_name_writes_nothing_more(
+    world: World, monkeypatch: pytest.MonkeyPatch, held_up: str
+) -> None:
+    # Given a first name that holds the worker up before it can write: another file holds it, or it was refused and
+    # is gone by the time it is read.
+    storage = (
+        FakeStorage({KEY: ORIGINAL, SIDECARS[0]: b"user text"})
+        if held_up == "taken"
+        else RefusesOnceThenVanishes({KEY: ORIGINAL})
+    )
+    monkeypatch.setattr(worker, "get_storage_backend", lambda: storage)
+    # And another worker that reclaims the job during that wait, after the first attempt's renewal.
+    world.jobs.renewed = [True, False]
+    # When the worker publishes.
+    await worker._run(job())
+    # Then it checked ownership again before the next write attempt: nothing was written and nothing was settled.
+    assert (storage.writes, world.jobs.settlements) == ([], [])
+    assert len(world.jobs.renewals) == 2
+
+
 async def test_the_lease_is_renewed_every_interval_while_the_ocr_runs(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -952,6 +973,32 @@ async def test_a_running_job_is_exempt_from_the_progress_budget(world: World, oc
     await idle(ocr_loop)
     assert ocr_loop.tasks.ready()
     assert world.jobs.settlements == [(DocumentOcrState.DONE, None, None)]
+
+
+async def test_a_job_reclaimed_while_it_ran_is_left_to_its_new_owner_and_the_loop_serves_its_next_claim(
+    world: World, ocr_loop: Loop
+) -> None:
+    # Given two claimed jobs of different owners, the first of which another worker reclaims while its OCR runs.
+    first, second = job(), job(DocumentScope.ENTERPRISE)
+    world.jobs.queue = [first, second]
+    runs = 0
+
+    async def reclaimed_during_the_first() -> None:
+        nonlocal runs
+        runs += 1
+        if runs == 1:
+            _ = world.jobs.reclaim(first)
+
+    world.ocr.during = reclaimed_during_the_first
+    ocr_loop.start()
+    # When the loop drains its claims.
+    await idle(ocr_loop)
+    # Then only the job the loop still held was published and settled, and nothing was left half done.
+    assert len(world.ocr.calls) == 2
+    assert world.storage.writes == [(SIDECARS[0], b"# Scanned text", "text/plain; charset=utf-8")]
+    assert world.jobs.settlements == [(DocumentOcrState.DONE, None, None)]
+    assert set(world.jobs.checkpoints) == {second.id}
+    assert len(world.jobs.claims) == 3
 
 
 async def test_a_finished_job_is_followed_by_an_immediate_claim(world: World, ocr_loop: Loop) -> None:

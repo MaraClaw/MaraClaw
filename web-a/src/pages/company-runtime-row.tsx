@@ -5,8 +5,9 @@ import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { useTranslation } from '@/hooks/use-translation'
 import type { CompanyRuntimePage } from '@/lib/companies-api'
-import { dateTimeFormat, formatBytes } from '@/lib/resource-pressure-format'
+import { dateTimeFormat } from '@/lib/resource-pressure-format'
 import { workspaceMeasurementStatuses, type WorkspaceMeasurementKind } from './company-runtime-measurement'
+import { formatStorageBytes, managedStorageFields } from './company-runtime-storage'
 
 type RuntimeAgent = CompanyRuntimePage['items'][number]
 const observationLabels = {
@@ -31,7 +32,7 @@ export function CompanyRuntimeRow({ agent }: { readonly agent: RuntimeAgent }) {
   const unknown = t('Unknown')
   const at = (value: string | null | undefined) => value ? date(value, dateTimeFormat) : t('None')
   const yesNo = (value: boolean | null | undefined) => value === null || value === undefined ? unknown : t(value ? 'Yes' : 'No')
-  const bytes = (value: number) => value < 1024 ** 2 ? `${number(value)} B` : formatBytes(value, number)
+  const bytes = (value: number) => formatStorageBytes(value, number)
   return (
     <Card role="article" aria-labelledby={`runtime-agent-${agent.agent_id}`} className="min-w-0 [overflow-wrap:anywhere]">
       <CardHeader>
@@ -73,6 +74,8 @@ export function CompanyRuntimeRow({ agent }: { readonly agent: RuntimeAgent }) {
           </RuntimeField>
           <RuntimeField label={t('Workspace measured')}>{at(workspace?.measured_at)}</RuntimeField>
           <RuntimeField label={t('Workspace over limit since')}>{at(workspace?.over_since)}</RuntimeField>
+          {/* Managed charges are the engine's own accounting: neither the workspace walk nor the Docker observation changes them. */}
+          {managedStorageFields(agent.managed_storage, { t, number }).map(({ key, label, value }) => <RuntimeField key={key} label={label}>{value}</RuntimeField>)}
         </dl>
       </CardContent>
     </Card>

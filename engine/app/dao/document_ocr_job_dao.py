@@ -1,4 +1,4 @@
-"""Idempotent OCR job enqueue in the caller's transaction and independently committed, leased settlement."""
+"""OCR job admission bounded per owner, owner-fair claims, and independently committed, leased settlement."""
 
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -13,7 +13,9 @@ from app.db.connection import DbConnection
 from app.db.pool import get_pool
 from app.db.session import transaction
 from app.records.document_ocr_job import (
+    OWNER_OUTSTANDING_LIMIT,
     PUBLICATION_COLUMNS,
+    DocumentOcrAdmission,
     DocumentOcrCheckpoint,
     DocumentOcrInput,
     DocumentOcrJobRecord,
@@ -67,17 +69,46 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
     record_factory: Callable[[Mapping[str, object]], DocumentOcrJobRecord] = DocumentOcrJobRecord.from_row
     # A claim token changes on every reclaim, so the token alone fences a holder whose lease lapsed unclaimed.
     _FENCE: ClassVar[str] = "id = %(id)s AND claim_token = %(claim_token)s AND state = 'running'"
+    # What a claim may take, on a table aliased ``job``: a pending job that came due, or a running one whose lease lapsed.
+    _DUE: ClassVar[str] = (
+        "job.attempts < %(max_attempts)s AND ((job.state = 'pending' AND job.available_at <= %(now)s) "
+        "OR (job.state = 'running' AND job.lease_expires_at <= %(now)s))"
+    )
 
-    async def enqueue(self, job: NewDocumentOcrJob) -> bool:
-        """Join the caller's transaction; False when the same original already has an active job."""
+    async def enqueue(self, job: NewDocumentOcrJob) -> DocumentOcrAdmission:
+        """Join the caller's transaction and queue the job, unless its owner already holds its limit of active jobs.
+
+        ``ACTIVE`` is the same original already queued or running, which is reused at the limit too. ``CAPACITY`` is
+        any other scan while the owner holds ``OWNER_OUTSTANDING_LIMIT`` active jobs: nothing is inserted then. An
+        owner is a scope and an id: an agent's id and a company's may be equal, and then they are two owners.
+        """
+        owner_id = job.agent_id or job.tenant_id
         async with self.session() as db:
-            row = await db.fetchone(
-                """INSERT INTO document_ocr_jobs
-                   (id, scope, agent_id, tenant_id, storage_key, sidecar_keys, filename, content_sha256, size_bytes)
-                   VALUES (%(id)s, %(scope)s, %(agent_id)s, %(tenant_id)s, %(storage_key)s, %(sidecar_keys)s,
-                           %(filename)s, %(content_sha256)s, %(size_bytes)s)
-                   ON CONFLICT (storage_key, content_sha256) WHERE state IN ('pending', 'running') DO NOTHING
-                   RETURNING id""",
+            # One owner's submissions take turns here until the caller's transaction ends, and the count below is a
+            # statement of its own, so it starts after the lock is won and sees every submission admitted before it.
+            await db.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%(key)s, 0))",
+                {"key": f"document_ocr:admit:{job.scope.value}:{owner_id}"},
+            )
+            admission = await db.fetchval(
+                """WITH admitted AS (
+                       INSERT INTO document_ocr_jobs
+                       (id, scope, agent_id, tenant_id, storage_key, sidecar_keys, filename, content_sha256, size_bytes)
+                       SELECT %(id)s, %(scope)s, %(agent_id)s::uuid, %(tenant_id)s::uuid, %(storage_key)s,
+                              %(sidecar_keys)s, %(filename)s, %(content_sha256)s, %(size_bytes)s
+                       WHERE (SELECT count(*) FROM document_ocr_jobs
+                              WHERE scope = %(scope)s AND COALESCE(agent_id, tenant_id) = %(owner_id)s
+                                AND state IN ('pending', 'running'))
+                             < %(limit)s
+                       ON CONFLICT (storage_key, content_sha256) WHERE state IN ('pending', 'running') DO NOTHING
+                       RETURNING id
+                   ) SELECT CASE
+                       WHEN EXISTS (SELECT 1 FROM admitted) THEN 'admitted'
+                       WHEN EXISTS (SELECT 1 FROM document_ocr_jobs
+                                    WHERE storage_key = %(storage_key)s AND content_sha256 = %(content_sha256)s
+                                      AND state IN ('pending', 'running')) THEN 'active'
+                       ELSE 'capacity'
+                   END""",
                 {
                     "id": uuid4(),
                     "scope": job.scope.value,
@@ -88,9 +119,11 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
                     "filename": job.filename,
                     "content_sha256": job.content_sha256,
                     "size_bytes": job.size_bytes,
+                    "owner_id": owner_id,
+                    "limit": OWNER_OUTSTANDING_LIMIT,
                 },
             )
-        return row is not None
+        return DocumentOcrAdmission(admission)
 
     async def latest_for_input(self, job_input: DocumentOcrInput) -> DocumentOcrJobRecord | None:
         """The newest job for exactly this original in this scope, in any state; None when there is none."""
@@ -111,7 +144,13 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
         return None if row is None else self.record_factory(row)
 
     async def claim(self, *, lease_seconds: int, max_attempts: int, now: datetime) -> DocumentOcrJobRecord | None:
-        """Claim the oldest due job: a pending one, or a running one whose lease lapsed. Both count an attempt."""
+        """Claim a due job: a pending one, or a running one whose lease lapsed. Both count an attempt.
+
+        Each owner's due jobs rank in their own due order and the lowest ranks go first; among equal ranks the owner
+        served longest ago does, so owners take turns however many jobs one of them has queued. An owner is a scope
+        and an id, since an agent's id and a company's may be equal. A job another claim holds is skipped, which sends
+        a concurrent claim to the next owner.
+        """
         if lease_seconds <= 0:
             raise ValueError("lease_seconds must be positive")
         params = {
@@ -142,15 +181,27 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
                 )
             row = await db.fetchone(
                 f"""WITH due AS (
-                        SELECT id FROM document_ocr_jobs
-                        WHERE attempts < %(max_attempts)s
-                          AND ((state = 'pending' AND available_at <= %(now)s)
-                               OR (state = 'running' AND lease_expires_at <= %(now)s))
-                        ORDER BY available_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
-                    ) UPDATE document_ocr_jobs AS job
-                      SET state = 'running', claim_token = gen_random_uuid(), lease_expires_at = %(lease_until)s,
-                          attempts = job.attempts + 1, updated_at = %(now)s
-                      FROM due WHERE job.id = due.id RETURNING {self._select_list("job")}""",
+                        SELECT job.id, job.available_at, job.scope, COALESCE(job.agent_id, job.tenant_id) AS owner_id,
+                               row_number() OVER (PARTITION BY job.scope, COALESCE(job.agent_id, job.tenant_id)
+                                                  ORDER BY job.available_at, job.id) AS place
+                        FROM document_ocr_jobs AS job WHERE {self._DUE}
+                    ), picked AS (
+                        SELECT job.id FROM due
+                        JOIN document_ocr_jobs AS job ON job.id = due.id
+                        LEFT JOIN document_ocr_turns AS turn ON turn.scope = due.scope AND turn.owner_id = due.owner_id
+                        WHERE {self._DUE}
+                        ORDER BY due.place, turn.served_at NULLS FIRST, due.available_at, due.id
+                        LIMIT 1 FOR UPDATE OF job SKIP LOCKED
+                    ), claimed AS (
+                        UPDATE document_ocr_jobs AS job
+                        SET state = 'running', claim_token = gen_random_uuid(), lease_expires_at = %(lease_until)s,
+                            attempts = job.attempts + 1, updated_at = %(now)s
+                        FROM picked WHERE job.id = picked.id RETURNING {self._select_list("job")}
+                    ), served AS (
+                        INSERT INTO document_ocr_turns (scope, owner_id, served_at)
+                        SELECT scope, COALESCE(agent_id, tenant_id), clock_timestamp() FROM claimed
+                        ON CONFLICT (scope, owner_id) DO UPDATE SET served_at = EXCLUDED.served_at
+                    ) SELECT * FROM claimed""",
                 params,
             )
         return None if row is None else self.record_factory(row)
@@ -238,6 +289,7 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
         return row is not None
 
     async def purge_settled(self, *, older_than: datetime, limit: int) -> int:
+        """Delete up to ``limit`` jobs settled before ``older_than``, and forget the turns of owners not served since."""
         if limit <= 0:
             return 0
         async with _job_transaction() as db:
@@ -250,6 +302,7 @@ class DocumentOcrJobDAO(BaseDAO[DocumentOcrJobRecord]):
                      WHERE job.id = expired.id RETURNING job.id""",
                 {"cutoff": older_than, "limit": limit},
             )
+            await db.execute("DELETE FROM document_ocr_turns WHERE served_at < %(cutoff)s", {"cutoff": older_than})
         return len(rows)
 
     async def save_checkpoint(self, claim: DocumentOcrJobRecord, checkpoint: DocumentOcrCheckpoint) -> bool:

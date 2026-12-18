@@ -3,7 +3,7 @@ from uuid import UUID
 
 from app.core.json_types import int_from_row, json_as_bool, str_from_row, uuid_from_row, uuid_from_row_opt
 from app.db.connection import DbConnection
-from app.records.agent_storage import StorageObjectRecord, StorageUsageRecord
+from app.records.agent_storage import StorageBreakdownRecord, StorageObjectRecord, StorageUsageRecord
 
 
 class AgentStorageDAO:
@@ -73,6 +73,37 @@ class AgentStorageDAO:
             {"agents": list(agent_ids)},
         )
         return {uuid_from_row(row["agent_id"]): int_from_row(row["charged_bytes"]) for row in rows}
+
+    async def breakdown_for_agents(
+        self, db: DbConnection, agent_ids: Sequence[UUID]
+    ) -> dict[UUID, StorageBreakdownRecord]:
+        """What each agent's charge is made of, from one statement and so one snapshot of both tables.
+
+        Every requested agent gets a record, all zeros when it never wrote through managed storage. Only a key with an
+        operation counts as pending or unknown (``outcome_unknown`` splits the two, so they never overlap), each at
+        ``GREATEST(committed_bytes, reserved_bytes)``. A write in flight is charged the larger of the bytes it
+        replaces and the bytes it reserved. A delete in flight reserves nothing but keeps its committed bytes
+        charged until the provider confirms it. A key with nothing committed and nothing reserved, such as one
+        whose delete is in flight but which was never written, is charged zero bytes and still counts as a key.
+        The read takes no lock and writes nothing, so a settlement in flight is seen whole or not at all.
+        """
+        if not agent_ids:
+            return {}
+        rows = await db.fetchall(
+            "SELECT a.agent_id, COALESCE(u.charged_bytes, 0) AS charged_bytes, "
+            "COALESCE(p.pending_keys, 0) AS pending_keys, COALESCE(p.pending_bytes, 0) AS pending_bytes, "
+            "COALESCE(p.unknown_keys, 0) AS unknown_keys, COALESCE(p.unknown_bytes, 0) AS unknown_bytes "
+            "FROM unnest(%(agents)s::uuid[]) AS a(agent_id) "
+            "LEFT JOIN agent_storage_usage u ON u.agent_id = a.agent_id "
+            "LEFT JOIN (SELECT agent_id, count(*) FILTER (WHERE NOT outcome_unknown) AS pending_keys, "
+            "COALESCE(sum(GREATEST(committed_bytes, reserved_bytes)) FILTER (WHERE NOT outcome_unknown), 0)::bigint "
+            "AS pending_bytes, count(*) FILTER (WHERE outcome_unknown) AS unknown_keys, "
+            "COALESCE(sum(GREATEST(committed_bytes, reserved_bytes)) FILTER (WHERE outcome_unknown), 0)::bigint "
+            "AS unknown_bytes FROM agent_storage_objects WHERE agent_id = ANY(%(agents)s) "
+            "AND operation_id IS NOT NULL GROUP BY agent_id) p ON p.agent_id = a.agent_id",
+            {"agents": list(agent_ids)},
+        )
+        return {record.agent_id: record for record in map(StorageBreakdownRecord.from_row, rows)}
 
     async def get_object(self, db: DbConnection, agent_id: UUID, object_key: str) -> StorageObjectRecord | None:
         row = await db.fetchone(

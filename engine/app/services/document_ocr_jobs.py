@@ -6,7 +6,12 @@ from uuid import UUID
 from app.core.domain.documents import DocumentScope
 from app.core.logging import logger
 from app.dao.document_ocr_job_dao import document_ocr_job_dao
-from app.records.document_ocr_job import DocumentOcrInput, DocumentOcrResult, NewDocumentOcrJob
+from app.records.document_ocr_job import (
+    DocumentOcrAdmission,
+    DocumentOcrInput,
+    DocumentOcrResult,
+    NewDocumentOcrJob,
+)
 
 
 async def enqueue_document_ocr(
@@ -19,14 +24,18 @@ async def enqueue_document_ocr(
     filename: str,
     content_sha256: str,
     size_bytes: int,
-) -> bool:
-    """Insert one job in the caller's transaction; False when the same bytes under that key are already queued or running.
+) -> DocumentOcrAdmission:
+    """Insert one job in the caller's transaction, or say why none was inserted.
+
+    ``ADMITTED`` is a new job, ``ACTIVE`` the same bytes under that key already queued or running (so a retry at the
+    limit still reads as queued), and ``CAPACITY`` a scan the owner has no room for: ``OWNER_OUTSTANDING_LIMIT`` jobs
+    are queued or running, so nothing was inserted. The caller keeps the original in every case.
 
     ``sidecar_keys`` are the candidate storage keys in the order the worker tries them. ``content_sha256`` is the
     lowercase hex digest of the stored original. Only the id the scope uses is stored (an agent job its agent, an
     enterprise job its tenant). A handler only inserts: the worker role does the OCR.
     """
-    created = await document_ocr_job_dao.enqueue(
+    admission = await document_ocr_job_dao.enqueue(
         NewDocumentOcrJob(
             scope=scope,
             agent_id=agent_id if scope == DocumentScope.AGENT else None,
@@ -38,8 +47,8 @@ async def enqueue_document_ocr(
             size_bytes=size_bytes,
         )
     )
-    logger.info("[DocumentOcr] Queued scope={} size_bytes={} created={}", scope, size_bytes, created)
-    return created
+    logger.info("[DocumentOcr] Admission scope={} size_bytes={} result={}", scope, size_bytes, admission)
+    return admission
 
 
 async def document_ocr_result(

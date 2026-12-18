@@ -14,8 +14,9 @@ from agent_deletion_fixtures import deletion_scenario
 from app.services.storage_runtime.base import CopyRequest, StorageVersion
 from app.services.storage_runtime.gcs import ManagedGCSStorageBackend
 from app.services.storage_runtime.gcs_auth import GCSAuth
-from app.services.storage_runtime.quota_errors import StorageDeleteIncompleteError
+from app.services.storage_runtime.quota_errors import StorageDeleteIncompleteError, StorageKeyPendingError
 from managed_storage_fixtures import StorageWorld, quota_world
+from runtime_storage_fixtures import figures
 
 __all__ = ["deletion_scenario", "quota_world"]
 
@@ -24,7 +25,10 @@ OBJECTS = f"/storage/v1/b/{BUCKET}/o"
 
 
 class Provider:
-    """A bucket that numbers every write with a generation and answers a generation-matched delete the way GCS does."""
+    """A bucket that numbers every write with a generation and answers a generation-matched delete the way GCS does.
+
+    A key in ``unanswered`` gets a 500 for every request that would write or delete it, and nothing is applied.
+    """
 
     def __init__(self) -> None:
         self.objects: dict[str, tuple[bytes, int]] = {}
@@ -41,8 +45,11 @@ class Provider:
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == f"/upload{OBJECTS}":
-            self.store(request.url.params["name"], request.content)
-            return httpx.Response(200, json={"generation": self.generation(request.url.params["name"])})
+            name = request.url.params["name"]
+            if name in self.unanswered:
+                return httpx.Response(500)
+            self.store(name, request.content)
+            return httpx.Response(200, json={"generation": self.generation(name)})
         assert request.method == "DELETE", f"unexpected request {request.method} {request.url.path}"
         name, match = request.url.path.removeprefix(f"{OBJECTS}/"), request.url.params["ifGenerationMatch"]
         held = self.objects.get(name)
@@ -103,6 +110,7 @@ async def test_a_batch_delete_refunds_only_the_key_the_provider_confirmed(
     }
     assert set(provider.objects) == {keys[1], keys[2]}
     assert await world.usage(agent) == 20
+    assert await world.charges(agent) == figures(charged_bytes=20, unknown_keys=1, unknown_bytes=10)
     deleted, conflict, unknown = [
         await world.row(agent, f"tree/{name}") for name in ("deleted", "edited", "unanswered")
     ]
@@ -161,3 +169,21 @@ async def test_a_batch_delete_of_a_version_the_bucket_never_held_claims_nothing(
     assert provider.deletes == {}
     assert await world.usage(agent) == 0
     assert await world.row(agent, "tree/legacy") is None
+
+
+async def test_an_overwrite_the_provider_never_answered_stays_charged_at_the_larger_size(
+    quota_world: StorageWorld, provider: Provider, gcs: ManagedGCSStorageBackend
+):
+    world = quota_world
+    agent = await world.agent()
+    key = world.key(agent, "tree/report")
+    await gcs.write_bytes(key, b"o" * 30)
+    provider.unanswered.add(key)
+
+    with pytest.raises(StorageKeyPendingError):
+        await gcs.write_bytes(key, b"n" * 10)
+
+    shown = figures(charged_bytes=30, unknown_keys=1, unknown_bytes=30)
+    assert provider.objects[key][0] == b"o" * 30
+    assert await world.charges(agent) == shown
+    assert await world.inventory(agent, backend="gcs") == shown

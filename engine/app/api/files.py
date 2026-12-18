@@ -38,6 +38,7 @@ from app.dao.skill_dao import skill_dao
 from app.dao.workspace_dao import workspace_file_revision_dao
 from app.db.session import connection_ctx, optional_connection_ctx
 from app.records.agent import AgentRecord
+from app.records.document_ocr_job import DocumentOcrAdmission
 from app.records.user import UserRecord
 from app.records.workspace import WorkspaceFileRevisionRecord
 from app.schemas.content_response_files import (
@@ -748,14 +749,18 @@ async def _sidecar_or_queue_ocr(
     agent_id: uuid.UUID | None,
     tenant_id: uuid.UUID | None,
 ) -> tuple[str | None, FileOcrStatus | None]:
-    """The sidecar path of an uploaded document, or ``queued`` when a scanned PDF is left to the OCR job."""
+    """The sidecar path of an uploaded document, or what became of the OCR job of a scanned PDF.
+
+    ``queued`` is a job queued now or already active for these bytes; ``capacity`` is no job, because the owner
+    already holds its limit of scans. Neither is set when the job could not be queued.
+    """
     try:
         return await _persist_office_sidecar(storage, make_key, office_rel, filename, source), None
     except ScannedDocumentError:
         original_key = make_key(office_rel)
         if original_key is None:
             return None, None
-        queued = await queue_ocr_for_scanned(
+        admission = await queue_ocr_for_scanned(
             scope=DocumentScope.AGENT if agent_id is not None else DocumentScope.ENTERPRISE,
             agent_id=agent_id,
             tenant_id=tenant_id,
@@ -767,7 +772,9 @@ async def _sidecar_or_queue_ocr(
             content_sha256=source.sha256,
             size_bytes=source.size_bytes,
         )
-        return None, "queued" if queued else None
+        if admission is None:
+            return None, None
+        return None, "capacity" if admission == DocumentOcrAdmission.CAPACITY else "queued"
 
 
 async def _read_storage_companion(

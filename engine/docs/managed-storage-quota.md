@@ -41,7 +41,7 @@ No foreign keys, so accounting outlives the agent, user and tenant rows. The usa
 
 ## Open decision
 
-An uncertain operation, including a worker dying between reservation and call, keeps its charge and blocks its key indefinitely. Retiring such rows would require a separate provider-fencing or namespace-retirement contract; neither an operator's guess nor a time horizon proves that the old request cannot arrive later. No automatic retirement or reconciliation is supplied. Rows are indexed through `ix_agent_storage_objects_pending`.
+An uncertain operation, including a worker dying between reservation and call, keeps its charge and blocks its key indefinitely. Retiring such rows would require a separate provider-fencing or namespace-retirement contract; neither an operator's guess nor a time horizon proves that the old request cannot arrive later. No automatic retirement or reconciliation is supplied. Rows are indexed through `ix_agent_storage_objects_pending`. A platform admin can see what each agent's unresolved keys hold in the company runtime inventory (`managed_storage`, [admin-apis.md](admin-apis.md)), a read that changes no charge.
 
 ## Tests
 

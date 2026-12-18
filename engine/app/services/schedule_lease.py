@@ -22,6 +22,9 @@ LEASE_RENEW_INTERVAL = timedelta(seconds=60)
 LEASE_STOP_MARGIN = timedelta(seconds=60)
 _EXPIRED = "Schedule occurrence lease not renewed before it could expire"
 SCHEDULE_RUN_TIMEOUT_ERROR = "Scheduled run ran out of its time budget"
+SCHEDULE_RESTARTS_EXHAUSTED_ERROR = (
+    "Scheduled run was interrupted too often to start again; earlier attempts may already have had external effects"
+)
 
 
 class ScheduleRunTimeoutError(ScheduleLeaseLostError):

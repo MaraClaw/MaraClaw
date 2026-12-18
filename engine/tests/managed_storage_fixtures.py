@@ -2,12 +2,17 @@
 
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 
 from agent_deletion_fixtures import DeletionScenario
+from app.api.admin_company_runtime import router as company_runtime
+from app.config import get_settings
+from app.dao.agent_storage_dao import agent_storage_dao
 from app.dao.tenant_dao import tenant_dao
 from app.records.agent_storage import StorageObjectRecord
 from app.records.organization_plan import OrganizationPlan, OrganizationPlanId
@@ -78,6 +83,25 @@ class StorageWorld:
             {"a": agent_id, "k": name},
         )
         return StorageObjectRecord.from_row(fetched) if fetched is not None else None
+
+    async def charges(self, agent_id: UUID) -> dict[str, int]:
+        """The five figures the company runtime inventory is built from, read for this one agent."""
+        record = (await agent_storage_dao.breakdown_for_agents(self.scenario.db, [agent_id]))[agent_id]
+        return {name: value for name, value in asdict(record).items() if name != "agent_id"}
+
+    async def inventory(self, agent_id: UUID, backend: str = "s3") -> dict[str, int] | None:
+        """The ``managed_storage`` a platform admin's inventory shows for the agent, over the real route."""
+        self.monkeypatch.setattr(get_settings(), "STORAGE_BACKEND", backend)
+        company = await self.scenario.db.fetchval("SELECT tenant_id FROM agents WHERE id = %(a)s", {"a": agent_id})
+        app = FastAPI()
+        app.include_router(company_runtime, prefix="/api")
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://inventory.test") as client:
+            response = await client.get(f"/api/admin/companies/{company}/runtime", headers=self.scenario.headers("psa"))
+        assert response.status_code == 200, response.text
+        shown: dict[str, dict[str, int] | None] = {
+            item["agent_id"]: item["managed_storage"] for item in response.json()["items"]
+        }
+        return shown[str(agent_id)]
 
     async def seed_move(self, *, draft: bytes, report: bytes | None) -> tuple[UUID, str, str]:
         """An agent holding ``DRAFT`` and, unless ``report`` is None, ``REPORT``: the agent and both object keys."""

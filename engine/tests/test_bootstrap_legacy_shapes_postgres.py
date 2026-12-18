@@ -242,6 +242,7 @@ _PREVIOUS_REASONS = f"{_REASONS}, 'provider_permanent_error', 'attempts_exhauste
 _REASON_CHECK = "gateway_report_deliveries_terminal_reason_check"
 _DOWNGRADES = (
     "ALTER TABLE agent_workspace_usage DROP COLUMN walk_failed_at, DROP COLUMN remeasure_requested_at",
+    "ALTER TABLE agent_workspace_usage DROP COLUMN walk_failures, DROP COLUMN walk_retry_at",
     "ALTER TABLE agent_workspace_usage ALTER COLUMN measured_at SET NOT NULL",
     "ALTER TABLE workspace_file_revisions DROP COLUMN content_omitted",
     "ALTER TABLE gateway_report_deliveries DROP COLUMN failure_detail, DROP COLUMN created_at",
@@ -255,6 +256,12 @@ _CUSTOM_OID = (
 _USAGE_ROW = (
     "INSERT INTO agent_workspace_usage (agent_id, dir_bytes, layer_bytes, limit_bytes, measured_at, over_since, "
     "notified_at) VALUES (%(agent)s, 10, 20, 30, %(at)s, %(at)s, %(at)s)"
+)
+_PRE_SCHEDULE_ROWS = (  # a failed first walk, an outstanding request, and a failed walk a later request follows
+    "INSERT INTO agent_workspace_usage (agent_id, dir_bytes, layer_bytes, limit_bytes, measured_at, walk_failed_at, "
+    "remeasure_requested_at) VALUES (%(never)s, 0, 0, 1, NULL, %(failed)s, NULL), "
+    "(%(asked)s, 10, 20, 30, %(measured)s, NULL, %(requested)s), "
+    "(%(both)s, 10, 20, 30, %(measured)s, %(failed)s, %(requested)s)"
 )
 _DELIVERY_ROWS = (  # pending, delivered and terminal, each with a legacy reason or none
     "INSERT INTO gateway_report_deliveries (id, message_id, destination_kind, destination_id, tenant_id, available_at, "
@@ -271,6 +278,33 @@ _SETTLE = (
     "UPDATE gateway_report_deliveries SET terminal_reason = %(reason)s, terminal_at = %(at)s, "
     "failure_detail = %(detail)s WHERE id = %(id)s"
 )
+
+
+async def test_legacy_usage_rows_keep_their_failed_walks_and_requests_and_start_the_retry_schedule(
+    schema_db: DbConnection,
+) -> None:
+    # Given a current schema rebuilt as it was before the retry schedule, holding a failed first walk, a measured agent
+    # whose request is outstanding and one whose failed walk a later request follows.
+    await bootstrap_db.main()
+    fresh = await _catalog(schema_db)
+    never, asked, both = [(await _agent(schema_db))[1] for _ in range(3)]
+    await schema_db.execute("ALTER TABLE agent_workspace_usage DROP COLUMN walk_failures, DROP COLUMN walk_retry_at")
+    params = {"never": never, "asked": asked, "both": both, "measured": CREATED, "failed": _at(3), "requested": _at(4)}
+    await schema_db.execute(_PRE_SCHEDULE_ROWS, params)
+    # When bootstrap upgrades it, and then runs again.
+    await bootstrap_db.main()
+    upgraded = await _rows(schema_db, ["agent_workspace_usage"])
+    await bootstrap_db.main()
+    # Then it is a fresh schema's catalog, an outstanding failure counts once and is due at once, and nothing else moved.
+    assert await _catalog(schema_db) == fresh
+    marks = ("measured_at", "walk_failed_at", "walk_failures", "walk_retry_at", "remeasure_requested_at")
+    stored = {row["agent_id"]: tuple(row[mark] for mark in marks) for row in upgraded["agent_workspace_usage"]}
+    assert stored == {
+        never: (None, _at(3), 1, _at(3), None),
+        asked: (CREATED, None, 0, None, _at(4)),
+        both: (CREATED, _at(3), 1, _at(3), _at(4)),
+    }
+    assert await _rows(schema_db, ["agent_workspace_usage"]) == upgraded
 
 
 @pytest.mark.parametrize("renamed", [False, True], ids=["original-check-name", "renamed-beside-a-custom-check"])
@@ -316,12 +350,14 @@ async def test_legacy_usage_deliveries_and_revisions_keep_their_data_and_gain_de
     upgraded_rows = await _rows(schema_db, _OTHERS)
     assert _kept(upgraded_rows, legacy_rows) == legacy_rows
     assert await _versions(schema_db, _OTHERS) == legacy_versions
-    # And usage gained two NULL columns and a nullable measured_at (a failed first walk stores no measurement).
+    # And usage gained its failed-walk and request columns, empty, and a nullable measured_at (a failed first walk
+    # stores no measurement, and only with a count and a retry time).
+    marks = ("walk_failed_at", "walk_failures", "walk_retry_at", "remeasure_requested_at")
     usage = upgraded_rows["agent_workspace_usage"]
-    assert [(r["walk_failed_at"], r["remeasure_requested_at"]) for r in usage] == [(None, None)]
+    assert [tuple(row[mark] for mark in marks) for row in usage] == [(None, 0, None, None)]
     await schema_db.execute(
-        "INSERT INTO agent_workspace_usage (agent_id, dir_bytes, layer_bytes, limit_bytes, walk_failed_at) "
-        "VALUES (%(agent)s, 0, 0, 1, %(at)s)",
+        "INSERT INTO agent_workspace_usage (agent_id, dir_bytes, layer_bytes, limit_bytes, walk_failed_at, "
+        "walk_failures, walk_retry_at) VALUES (%(agent)s, 0, 0, 1, %(at)s, 1, %(at)s)",
         {"agent": second_agent, "at": CREATED},
     )
     # And revisions default content_omitted to false for old and new rows, through the typed DAO too.

@@ -31,6 +31,7 @@ This package abstracts local, S3-compatible, native Google Cloud Storage, and mi
 
 - Use `get_storage_backend()` from `facade.py`; do not construct concrete backends from callers except tests/backend internals.
 - The facade caches one process-local backend. Settings changes after first call do not switch backends unless the cache is reset.
+- `managed_storage_selected()` answers from the settings alone whether `STORAGE_BACKEND` selects a metered backend (`s3` or `gcs`, normalized by `_configured_backend`, which `_new_remote_backend` also builds from: keep the two names in step). Ask it when only the mode matters: `get_storage_backend()` builds and caches a backend, which can raise (a GCS backend with no bucket) and must not be a side effect of showing a figure. The company runtime inventory shows `managed_storage` only while it is true.
 - `STORAGE_BACKEND=local` uses `LocalStorageBackend(STORAGE_LOCAL_ROOT or AGENT_DATA_DIR)`.
 - `STORAGE_BACKEND=s3` uses `ManagedS3StorageBackend` (an `S3StorageBackend` that meters agent keys); with `STORAGE_LOCAL_FALLBACK_ENABLED=true`, it wraps that S3 primary plus local fallback.
 - `STORAGE_BACKEND=gcs` uses `ManagedGCSStorageBackend` (see GCS below), wrapped with the local fallback the same way.

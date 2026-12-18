@@ -14,6 +14,7 @@ from app.dao.schedule_dao import agent_schedule_dao
 from app.db import session as session_module
 from app.db.pool import reset_pool_for_tests
 from app.records.schedule import AgentScheduleRecord
+from app.records.schedule_start import StartVerdict
 from schedule_occurrence_persistence_fakes import NEXT, NOW, _Pool, _Raw
 
 __all__ = ["NEXT", "NOW", "_Pool", "_Raw"]
@@ -66,6 +67,7 @@ async def test_claim_coalesces_downtime_without_counting_when_due(pool: _Pool) -
         pending_due_at=row.next_run_at,
         pending_instruction=row.instruction,
         pending_notify_on_failure=False,
+        pending_start_count=0,
         lease_token=claim.lease_token,
         lease_expires_at=NOW + timedelta(minutes=5),
     )
@@ -222,7 +224,7 @@ async def test_release_refuses_a_started_occurrence(pool: _Pool) -> None:
     pool.rows[row.id] = row
     (claim,) = await agent_schedule_dao.claim_due(NOW, _next_run)
     assert claim.lease_token is not None
-    assert await agent_schedule_dao.start_occurrence(claim.id, claim.lease_token, NOW)
+    assert await agent_schedule_dao.start_occurrence(claim.id, claim.lease_token, NOW) is StartVerdict.STARTED
     started = pool.rows[row.id]
     assert not await agent_schedule_dao.release_unstarted_occurrence(claim.id, claim.lease_token, NOW)
     assert pool.rows[row.id] == started

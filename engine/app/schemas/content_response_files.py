@@ -6,7 +6,7 @@ from app.core.domain.documents import DocumentType
 
 type PreviewDocumentType = Literal[DocumentType.PDF, DocumentType.XLSX, DocumentType.DOCX, DocumentType.PPTX]
 type FilePreviewKind = Literal["markdown", "html", "text", "csv", "image", "binary"] | PreviewDocumentType
-type FileOcrStatus = Literal["queued"]
+type FileOcrStatus = Literal["queued", "capacity"]
 
 
 class FilePreviewBase(TypedDict):

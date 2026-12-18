@@ -1122,11 +1122,16 @@ CREATE TABLE IF NOT EXISTS agent_daily_message_usage (
 
 -- Last measured host workspace directory plus guest writable-layer bytes per agent (agents of organizations only).
 -- over_since is set while the measurement exceeds limit_bytes and blocks new human work; notified_at records the one
--- in-app alert of that overage. walk_failed_at is the start of the latest attempt whose directory walk passed its
--- deadline, and remeasure_requested_at the moment a request path handed its re-measure to the worker; either makes the
--- next pass measure the agent first, and the first stored measurement that started at or after it clears it. A failed
--- walk never changes the stored sizes or over_since; for an agent never measured it leaves a row with NULL measured_at
--- whose zero sizes are placeholders.
+-- in-app alert of that overage. A failed walk never changes the stored sizes or over_since; for an agent never
+-- measured it leaves a row with NULL measured_at whose zero sizes are placeholders.
+-- walk_failed_at is the start of the latest attempt whose directory walk passed its deadline, walk_failures how many
+-- walks in a row failed and walk_retry_at the earliest instant the worker walks the agent again: ten minutes after the
+-- first failed walk started, twice as long after each further one, six hours at most (agent_workspace_usage_dao.py owns
+-- the schedule). The three are set together and cleared together by the first stored measurement that started at or
+-- after walk_failed_at, so a restart never shortens a wait. remeasure_requested_at is the moment a request path handed
+-- its re-measure to the worker; the first stored measurement that started at or after it clears it. The next pass
+-- measures an agent first when its wait is over or a request is newer than its latest failed walk; a request that walk
+-- started at or after has had its one attempt and does not skip the wait again.
 CREATE TABLE IF NOT EXISTS agent_workspace_usage (
     agent_id UUID PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
     dir_bytes BIGINT NOT NULL CHECK (dir_bytes >= 0),
@@ -1136,10 +1141,16 @@ CREATE TABLE IF NOT EXISTS agent_workspace_usage (
     over_since TIMESTAMPTZ,
     notified_at TIMESTAMPTZ,
     walk_failed_at TIMESTAMPTZ,
-    remeasure_requested_at TIMESTAMPTZ
+    remeasure_requested_at TIMESTAMPTZ,
+    walk_failures INTEGER NOT NULL DEFAULT 0 CHECK (walk_failures >= 0),
+    walk_retry_at TIMESTAMPTZ,
+    CONSTRAINT ck_agent_workspace_usage_walk_failure CHECK (
+        (walk_failed_at IS NULL) = (walk_failures = 0) AND (walk_failed_at IS NULL) = (walk_retry_at IS NULL)
+    )
 );
 
--- Explicit legacy upgrade: failed walks can create a row before the first measurement.
+-- Explicit legacy upgrade: failed walks can create a row before the first measurement, and a failed walk stored before
+-- the retry columns existed counts as the first failure, due at once.
 DO $$ BEGIN
     IF EXISTS (
         SELECT 1 FROM pg_attribute
@@ -1157,6 +1168,18 @@ DO $$ BEGIN
         WHERE attrelid = 'agent_workspace_usage'::regclass AND attname = 'remeasure_requested_at'
     ) THEN
         ALTER TABLE agent_workspace_usage ADD COLUMN remeasure_requested_at TIMESTAMPTZ;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute WHERE attrelid = 'agent_workspace_usage'::regclass AND attname = 'walk_failures'
+    ) THEN
+        ALTER TABLE agent_workspace_usage
+            ADD COLUMN walk_failures INTEGER NOT NULL DEFAULT 0 CHECK (walk_failures >= 0),
+            ADD COLUMN walk_retry_at TIMESTAMPTZ;
+        UPDATE agent_workspace_usage SET walk_failures = 1, walk_retry_at = walk_failed_at
+        WHERE walk_failed_at IS NOT NULL;
+        ALTER TABLE agent_workspace_usage ADD CONSTRAINT ck_agent_workspace_usage_walk_failure CHECK (
+            (walk_failed_at IS NULL) = (walk_failures = 0) AND (walk_failed_at IS NULL) = (walk_retry_at IS NULL)
+        );
     END IF;
 END $$;
 
@@ -1685,6 +1708,8 @@ CREATE TABLE IF NOT EXISTS agent_schedules (
 	lease_token UUID,
 	lease_expires_at TIMESTAMP WITH TIME ZONE,
 	pending_started_at TIMESTAMP WITH TIME ZONE,
+	pending_start_count INTEGER,
+	pending_start_lease UUID,
 	run_count INTEGER NOT NULL, 
 	created_by UUID NOT NULL, 
 	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
@@ -1697,8 +1722,35 @@ CREATE TABLE IF NOT EXISTS agent_schedules (
 		OR (pending_due_at IS NOT NULL AND pending_instruction IS NOT NULL
 		 AND lease_token IS NOT NULL AND lease_expires_at IS NOT NULL AND is_enabled IS TRUE
 		 AND pending_notify_on_failure IS NOT NULL)
+	),
+	CONSTRAINT ck_agent_schedules_start_budget CHECK (
+		(pending_due_at IS NULL AND pending_start_count IS NULL AND pending_start_lease IS NULL)
+		OR (pending_due_at IS NOT NULL AND pending_start_count IS NOT NULL AND pending_start_count >= 0
+		 AND (pending_start_lease IS NULL OR pending_start_count > 0)
+		 AND (pending_started_at IS NULL) = (pending_start_count = 0))
 	)
 );
+
+-- Explicit legacy upgrade: an occurrence claimed before starts were counted keeps its place. One already started counts
+-- that start, because it may have had effects, and one never started has used none. The lease that was charged is not
+-- known, so the next owner is charged. A rerun finds the columns and skips.
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'agent_schedules' AND column_name = 'pending_start_count'
+    ) THEN
+        ALTER TABLE agent_schedules ADD COLUMN pending_start_count INTEGER, ADD COLUMN pending_start_lease UUID;
+        UPDATE agent_schedules
+        SET pending_start_count = CASE WHEN pending_started_at IS NULL THEN 0 ELSE 1 END
+        WHERE pending_due_at IS NOT NULL;
+        ALTER TABLE agent_schedules ADD CONSTRAINT ck_agent_schedules_start_budget CHECK (
+            (pending_due_at IS NULL AND pending_start_count IS NULL AND pending_start_lease IS NULL)
+            OR (pending_due_at IS NOT NULL AND pending_start_count IS NOT NULL AND pending_start_count >= 0
+             AND (pending_start_lease IS NULL OR pending_start_count > 0)
+             AND (pending_started_at IS NULL) = (pending_start_count = 0))
+        );
+    END IF;
+END $$;
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_schedules_agent_id ON agent_schedules (agent_id)$ddl$);
 
@@ -3240,6 +3292,11 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document
     ON document_ocr_jobs (settled_at, id) WHERE settled_at IS NOT NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_agent ON document_ocr_jobs (agent_id)$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_tenant ON document_ocr_jobs (tenant_id)$ddl$);
+-- What an owner holds against its admission limit: the pending and running jobs of one agent, or of one company's
+-- knowledge base. An owner is its scope and its id, because an agent's id and a company's id come from two tables and
+-- may be equal. An enqueue counts them, so the count never reads the settled rows kept until the retention purge.
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_document_ocr_jobs_outstanding_owner
+    ON document_ocr_jobs (scope, (COALESCE(agent_id, tenant_id))) WHERE state IN ('pending', 'running')$ddl$);
 
 -- The inference output of one OCR job, kept until the job settles so that a failed publish retries the write and never
 -- the model. Keyed by the job alone and never looked up by digest, so it cannot become a shared OCR cache. The identity
@@ -3257,6 +3314,19 @@ CREATE TABLE IF NOT EXISTS document_ocr_checkpoints (
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
     CHECK ((scope = 'agent') = (agent_id IS NOT NULL)),
     CHECK ((scope = 'enterprise') = (tenant_id IS NOT NULL))
+);
+
+-- When each owner, an agent or a company's knowledge base, last had a job claimed. A claim serves the due job of the
+-- owner served longest ago (one never served goes first), so a bulk import cannot keep every other owner waiting.
+-- An owner is the job's scope and its agent_id or tenant_id: the two ids come from different tables and may be equal.
+-- It has no foreign key on purpose: a claim holds its job row when it stamps its owner, and a key would make it wait
+-- for the agent or tenant row, which the deletion of that owner holds while it waits for the job row. The retention
+-- purge forgets the stamps older than its cutoff, deleted owners' too.
+CREATE TABLE IF NOT EXISTS document_ocr_turns (
+    scope TEXT NOT NULL CHECK (scope IN ('agent', 'enterprise')),
+    owner_id UUID NOT NULL,
+    served_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    PRIMARY KEY (scope, owner_id)
 );
 
 CREATE TABLE IF NOT EXISTS broadcast_submissions (
@@ -3841,12 +3911,34 @@ CREATE TABLE IF NOT EXISTS agent_schedule_manual_runs (
     outcome TEXT CHECK (outcome IN ('success', 'failure', 'cancelled', 'unknown')),
     lease_token UUID,
     lease_expires_at TIMESTAMPTZ,
+    start_count INTEGER NOT NULL DEFAULT 0,
+    start_lease UUID,
     UNIQUE (requester_id, schedule_id, idempotency_key),
     CHECK (idempotency_key IS NULL OR length(btrim(idempotency_key)) > 0),
     CHECK ((lease_token IS NULL) = (lease_expires_at IS NULL)),
     CHECK ((finished_at IS NULL) = (outcome IS NULL)),
-    CHECK (finished_at IS NULL OR lease_token IS NULL)
+    CHECK (finished_at IS NULL OR lease_token IS NULL),
+    CONSTRAINT ck_agent_schedule_manual_runs_start_budget CHECK (
+        start_count >= 0 AND (start_lease IS NULL OR start_count > 0) AND (started_at IS NULL) = (start_count = 0)
+    )
 );
+
+-- Explicit legacy upgrade: a manual run started before starts were counted has used one. A rerun finds the column and
+-- skips.
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'agent_schedule_manual_runs' AND column_name = 'start_count'
+    ) THEN
+        ALTER TABLE agent_schedule_manual_runs
+            ADD COLUMN start_count INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN start_lease UUID;
+        UPDATE agent_schedule_manual_runs SET start_count = 1 WHERE started_at IS NOT NULL;
+        ALTER TABLE agent_schedule_manual_runs ADD CONSTRAINT ck_agent_schedule_manual_runs_start_budget CHECK (
+            start_count >= 0 AND (start_lease IS NULL OR start_count > 0) AND (started_at IS NULL) = (start_count = 0)
+        );
+    END IF;
+END $$;
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_schedule_manual_runs_pending
     ON agent_schedule_manual_runs (lease_expires_at, created_at, id) WHERE finished_at IS NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_agent_schedule_manual_runs_schedule

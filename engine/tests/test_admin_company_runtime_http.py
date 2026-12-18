@@ -1,8 +1,9 @@
 from base64 import urlsafe_b64encode
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Literal, assert_never
+from typing import Literal, NoReturn, assert_never
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
@@ -13,20 +14,41 @@ from pywhales import DockerClient
 from tests.test_admin_company_page_http import principal
 
 from app.api.admin_company_runtime import router
+from app.config import get_settings
 from app.core.domain.agents import AgentStatus
 from app.core.domain.users import UserRole
 from app.dao.agent_lifecycle_projection_dao import AgentLifecycleProjections
+from app.records import agent_storage
 from app.records.agent import AgentRecord
 from app.records.agent_workspace_usage import AgentWorkspaceUsageRecord
 from app.records.organization_plan import OrganizationPlanId
 from app.records.tenant import TenantRecord
 from app.services import admin_companies as cursors, admin_company_runtime as runtime
 from app.services.agent_resource_pressure_docker import GuestInspection
+from app.services.docker_capacity import DockerBusyError
+from app.services.storage_runtime import facade
+from runtime_storage_fixtures import figures, local_storage, managed
 
-__all__ = ["principal"]
+__all__ = ["local_storage", "managed", "principal"]
 _COMPANY = UUID(int=100)
 _PATH = f"/api/admin/companies/{_COMPANY}/runtime"
 _HEADERS = {"Authorization": "Bearer t"}
+
+
+def _ledger(agent_id: UUID) -> dict[str, int]:
+    """Figures that differ for every agent, so a swapped or shifted row shows."""
+    number = agent_id.int
+    return figures(
+        charged_bytes=1000 * number,
+        pending_keys=number,
+        pending_bytes=100 * number,
+        unknown_keys=2 * number,
+        unknown_bytes=10 * number,
+    )
+
+
+def _no_provider() -> NoReturn:
+    raise AssertionError("the runtime inventory reached for a storage provider")
 
 
 @pytest.fixture
@@ -65,16 +87,24 @@ def inventory(monkeypatch, principal):
         )
         for number in range(1, 5)
     ]
+
+    async def breakdowns(_db: None, agent_ids: Sequence[UUID]):
+        assert state["connection_open"]
+        return {agent_id: agent_storage.StorageBreakdownRecord(agent_id, **_ledger(agent_id)) for agent_id in agent_ids}
+
     reads = {
         "tenant": AsyncMock(return_value=company),
         "company_page": AsyncMock(return_value=agents),
         "many": AsyncMock(return_value=AgentLifecycleProjections()),
         "owners": AsyncMock(return_value={principal.id: principal}),
+        "storage": AsyncMock(side_effect=breakdowns),
     }
     monkeypatch.setattr(runtime.company_admission_dao, "tenant", reads["tenant"])
     monkeypatch.setattr(runtime.agent_lifecycle_projection_dao, "company_page", reads["company_page"])
     monkeypatch.setattr(runtime.agent_lifecycle_projection_dao, "many", reads["many"])
     monkeypatch.setattr(runtime.user_dao, "get_many_with_identity", reads["owners"])
+    monkeypatch.setattr(runtime.agent_storage_dao, "breakdown_for_agents", reads["storage"])
+    monkeypatch.setattr(facade, "get_storage_backend", _no_provider)
     guest = GuestInspection("guest-1", str(agents[0].id), False, 0, 0, True, None, "", 137, 7, status="exited")
 
     def inspect(_docker, references, timeout):
@@ -88,7 +118,7 @@ def inventory(monkeypatch, principal):
 
 
 @pytest.mark.parametrize("kind", ["missing", "member", "org_admin", "force_change"])
-async def test_authorization_precedes_reads_and_cursor_parsing(client, principal, inventory, kind):
+async def test_authorization_precedes_reads_and_cursor_parsing(client, principal, inventory, managed, kind):
     match kind:
         case "member":
             principal.role = UserRole.MEMBER
@@ -256,3 +286,54 @@ async def test_workspace_projects_measurement_state_with_nullable_times(client, 
         },
         None,
     ]
+
+
+async def test_managed_storage_is_read_for_the_displayed_agents_only_and_names_no_key_or_token(
+    client, inventory, managed
+):
+    agents, reads, _inspection = inventory
+    response = await client.get(_PATH, headers=_HEADERS, params={"limit": 3})
+    assert response.status_code == 200
+    assert [item["managed_storage"] for item in response.json()["items"]] == [_ledger(agent.id) for agent in agents[:3]]
+    reads["storage"].assert_awaited_once_with(None, [agent.id for agent in agents[:3]])
+    for internal in ("object_key", "expected_etag", "outcome_unknown", "reserved_bytes", "committed_bytes"):
+        assert internal not in response.text
+
+
+@pytest.mark.parametrize(
+    ("backend", "metered"),
+    [("s3", True), (" S3 ", True), ("gcs", True), ("GCS", True), ("local", False), ("", False), ("azure", False)],
+)
+async def test_managed_storage_is_null_unless_the_configured_backend_meters_agent_keys(
+    client, inventory, monkeypatch, backend, metered
+):
+    agents, reads, _inspection = inventory
+    monkeypatch.setattr(get_settings(), "STORAGE_BACKEND", backend)
+    response = await client.get(_PATH, headers=_HEADERS, params={"limit": 2})
+    assert response.status_code == 200
+    expected = [_ledger(agent.id) for agent in agents[:2]] if metered else [None, None]
+    assert [item["managed_storage"] for item in response.json()["items"]] == expected
+    assert reads["storage"].await_count == int(metered)
+
+
+@pytest.mark.parametrize("docker", ["missing", "busy", "unanswered"])
+async def test_storage_figures_survive_docker_being_missing_busy_or_silent(
+    client, inventory, managed, monkeypatch, docker: Literal["missing", "busy", "unanswered"]
+):
+    agents, _reads, inspection = inventory
+    match docker:
+        case "missing":
+            monkeypatch.setattr(runtime.agent_manager, "docker_client", None)
+        case "busy":
+            monkeypatch.setattr(runtime, "run_docker", AsyncMock(side_effect=DockerBusyError()))
+        case "unanswered":
+            inspection.side_effect = None
+            inspection.return_value = None
+        case _:
+            assert_never(docker)
+    response = await client.get(_PATH, headers=_HEADERS, params={"limit": 3})
+    assert response.status_code == 200
+    body = response.json()
+    assert not body["observation_available"]
+    assert [item["observation"]["state"] for item in body["items"]] == ["unavailable"] * 3
+    assert [item["managed_storage"] for item in body["items"]] == [_ledger(agent.id) for agent in agents[:3]]

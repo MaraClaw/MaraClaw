@@ -50,7 +50,8 @@ async def retire_suspended_work(db: DbConnection, agent_id: UUID) -> None:
     )
     await db.execute(
         """UPDATE agent_schedules SET pending_due_at=NULL,pending_instruction=NULL,pending_notify_on_failure=NULL,
-           lease_token=NULL,lease_expires_at=NULL,pending_started_at=NULL WHERE agent_id=%(id)s AND pending_due_at IS NOT NULL""",
+           lease_token=NULL,lease_expires_at=NULL,pending_started_at=NULL,pending_start_count=NULL,
+           pending_start_lease=NULL WHERE agent_id=%(id)s AND pending_due_at IS NOT NULL""",
         params,
     )
 

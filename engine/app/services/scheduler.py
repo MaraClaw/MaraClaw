@@ -19,6 +19,7 @@ from app.core.json_types import JsonObject
 from app.core.logging import logger, new_trace_id
 from app.db.session import connection_ctx
 from app.records.schedule import AgentScheduleRecord
+from app.records.schedule_start import StartVerdict
 from app.runtime.tasks import loop_progress
 from app.services.schedule_time import next_local_run
 from app.services.scheduler_tasks import free_schedule_capacity, schedule_execution
@@ -109,6 +110,7 @@ async def _execute_periodic_schedule(schedule: AgentScheduleRecord) -> None:
     from app.services.llm.background_guard import ScheduleLeaseLostError
     from app.services.notification_service import send_notification
     from app.services.schedule_lease import (
+        SCHEDULE_RESTARTS_EXHAUSTED_ERROR,
         SCHEDULE_RUN_TIMEOUT_ERROR,
         ScheduleLeaseHold,
         ScheduleRunTimeoutError,
@@ -178,35 +180,40 @@ async def _execute_periodic_schedule(schedule: AgentScheduleRecord) -> None:
                         started = await in_fresh_schedule_context(
                             agent_schedule_dao.start_occurrence(schedule.id, token, datetime.now(UTC))
                         )
-                        if not started:
+                        if started is StartVerdict.LOST:
                             raise ScheduleLeaseLostError("Schedule occurrence ownership was revoked before start")
                         await hold.confirm()
                         summary = f"Scheduled task failed: {instruction[:60]}"
                         detail["status"] = "failure"
-                        try:
-                            static_prompt, dynamic_prompt = await build_agent_context(
-                                schedule.agent_id, agent.name, agent.role_description or ""
-                            )
-                            await hold.confirm()
-                            outcome = await call_agent_llm_with_tools(
-                                agent_id=schedule.agent_id,
-                                system_prompt=f"{static_prompt}\n\n{dynamic_prompt}",
-                                user_prompt=f"[Scheduled task] {instruction}",
-                                max_rounds=50,
-                                session_id=str(schedule.id),
-                                guard=hold,
-                            )
-                            await hold.confirm()
-                            detail["status"] = outcome.status
-                            detail["reply"] = outcome.content[:500]
-                            if outcome.status == "success":
-                                summary = f"Scheduled task executed: {instruction[:60]}"
-                        except ScheduleLeaseLostError:
-                            raise
-                        except Exception as exc:
-                            await hold.confirm()
-                            detail["error"] = str(exc)[:500]
-                            logger.bind(schedule_id=str(schedule.id)).exception("Periodic schedule execution failed")
+                        if started is StartVerdict.EXHAUSTED:
+                            detail["error"] = SCHEDULE_RESTARTS_EXHAUSTED_ERROR
+                        else:
+                            try:
+                                static_prompt, dynamic_prompt = await build_agent_context(
+                                    schedule.agent_id, agent.name, agent.role_description or ""
+                                )
+                                await hold.confirm()
+                                outcome = await call_agent_llm_with_tools(
+                                    agent_id=schedule.agent_id,
+                                    system_prompt=f"{static_prompt}\n\n{dynamic_prompt}",
+                                    user_prompt=f"[Scheduled task] {instruction}",
+                                    max_rounds=50,
+                                    session_id=str(schedule.id),
+                                    guard=hold,
+                                )
+                                await hold.confirm()
+                                detail["status"] = outcome.status
+                                detail["reply"] = outcome.content[:500]
+                                if outcome.status == "success":
+                                    summary = f"Scheduled task executed: {instruction[:60]}"
+                            except ScheduleLeaseLostError:
+                                raise
+                            except Exception as exc:
+                                await hold.confirm()
+                                detail["error"] = str(exc)[:500]
+                                logger.bind(schedule_id=str(schedule.id)).exception(
+                                    "Periodic schedule execution failed"
+                                )
                     await hold.confirm()
             except ScheduleRunTimeoutError:
                 summary = f"Scheduled task timed out: {instruction[:60]}"

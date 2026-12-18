@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from app.core.json_types import datetime_from_row, str_from_row, uuid_from_row
+from app.core.json_types import datetime_from_row, int_from_row, str_from_row, uuid_from_row
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,6 +20,8 @@ class ScheduleManualRunRecord:
     outcome: str | None = None
     lease_token: UUID | None = None
     lease_expires_at: datetime | None = None
+    start_count: int = 0
+    start_lease: UUID | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, object]) -> ScheduleManualRunRecord:
@@ -36,4 +38,6 @@ class ScheduleManualRunRecord:
             outcome=str_from_row(row["outcome"]) if row.get("outcome") is not None else None,
             lease_token=uuid_from_row(row["lease_token"]) if row.get("lease_token") is not None else None,
             lease_expires_at=datetime_from_row(row.get("lease_expires_at")),
+            start_count=int_from_row(row.get("start_count")),
+            start_lease=uuid_from_row(row["start_lease"]) if row.get("start_lease") is not None else None,
         )

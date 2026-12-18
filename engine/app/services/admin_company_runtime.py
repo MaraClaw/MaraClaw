@@ -7,11 +7,14 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from app.dao.agent_lifecycle_projection_dao import CompanyRuntimePageQuery, agent_lifecycle_projection_dao
+from app.dao.agent_storage_dao import agent_storage_dao
 from app.dao.company_admission_dao import company_admission_dao
 from app.dao.user_dao import user_dao
 from app.db.session import connection_ctx
+from app.records.agent_storage import StorageBreakdownRecord
 from app.schemas.admin_companies import (
     CompanyRuntimeAgentOut,
+    CompanyRuntimeManagedStorageOut,
     CompanyRuntimeObservationOut,
     CompanyRuntimePageOut,
     CompanyRuntimeWorkspaceOut,
@@ -22,6 +25,7 @@ from app.services.agent_manager import agent_manager
 from app.services.agent_resource_pressure_docker import GuestInspection, inspect_guests
 from app.services.agent_work_eligibility import AgentWorkPolicyContext, policy_blocking_codes
 from app.services.docker_capacity import DockerBusyError, DockerPriority, run_docker
+from app.services.storage_runtime.facade import managed_storage_selected
 
 INVENTORY_INSPECT_TIMEOUT_SECONDS: Final = 5.0
 
@@ -39,6 +43,13 @@ async def company_runtime_page(company_id: UUID, cursor: str | None, limit: int)
         page = rows[:page_size]
         projections = await agent_lifecycle_projection_dao.many(db, [agent.id for agent in page])
         owners = await user_dao.get_many_with_identity(list({agent.creator_id for agent in page}))
+        # The displayed agents only, never the extra cursor row, read in this checkout so a missing or busy Docker
+        # cannot hide the figures. Local storage has no ledger to read.
+        storage = (
+            await agent_storage_dao.breakdown_for_agents(db, [agent.id for agent in page])
+            if managed_storage_selected()
+            else None
+        )
         as_of = datetime.now(UTC)
         items: list[CompanyRuntimeAgentOut] = []
         for agent in page:
@@ -63,6 +74,7 @@ async def company_runtime_page(company_id: UUID, cursor: str | None, limit: int)
                     )
                     if workspace is not None
                     else None,
+                    managed_storage=_managed_storage(storage[agent.id]) if storage is not None else None,
                     blocking_codes=policy_blocking_codes(
                         agent,
                         AgentWorkPolicyContext(
@@ -104,6 +116,16 @@ async def company_runtime_page(company_id: UUID, cursor: str | None, limit: int)
         observation_available=inspections is not None,
         items=[item.model_copy(update={"observation": _observation(item, inspections)}) for item in items],
         next_cursor=encode_runtime_cursor(company_id, page[-1].id) if len(rows) > page_size else None,
+    )
+
+
+def _managed_storage(record: StorageBreakdownRecord) -> CompanyRuntimeManagedStorageOut:
+    return CompanyRuntimeManagedStorageOut(
+        charged_bytes=record.charged_bytes,
+        pending_keys=record.pending_keys,
+        pending_bytes=record.pending_bytes,
+        unknown_keys=record.unknown_keys,
+        unknown_bytes=record.unknown_bytes,
     )
 
 

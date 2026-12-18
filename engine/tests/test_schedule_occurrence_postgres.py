@@ -1,10 +1,11 @@
 import asyncio
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from contextvars import Context
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import final
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
@@ -28,9 +29,11 @@ from app.db.pool import close_pool, init_pool
 from app.db.session import bind_crud_connection, connection_ctx
 from app.records.schedule import AgentScheduleRecord
 from app.records.schedule_manual_run import ScheduleManualRunRecord
+from app.records.schedule_start import StartVerdict
 from app.records.user import UserRecord
 from app.scripts.bootstrap_db import SCHEMA_BASELINE, _statement_bodies
 from app.services import schedule_lease, scheduler
+from app.services.billing_work_retirement import retire_suspended_work
 from schedule_occurrence_persistence_fakes import SLOT_COLUMNS
 from test_schedule_dao import NEXT, NOW, _next_run, _schedule
 from test_scheduler import _Clock
@@ -155,7 +158,7 @@ async def test_live_reclaim_preserves_edits_and_counts_once(live_schedule: Agent
     _ = await agent_schedule_dao.update(db_obj=live_schedule, obj_in={"notify_on_failure": notify})
     (first,) = await agent_schedule_dao.claim_due(NOW, _next_run)
     assert first.lease_token is not None
-    assert await agent_schedule_dao.start_occurrence(first.id, first.lease_token, NOW)
+    assert await agent_schedule_dao.start_occurrence(first.id, first.lease_token, NOW) is StartVerdict.STARTED
     edited = await agent_schedule_dao.update(
         db_obj=live_schedule,
         obj_in={
@@ -180,8 +183,10 @@ async def test_live_reclaim_preserves_edits_and_counts_once(live_schedule: Agent
             for _ in range(2)
         )
     )
-    assert outcomes == [True, True]
-    assert await agent_schedule_dao.get(reclaimed.id) == reclaimed
+    assert outcomes == [StartVerdict.STARTED, StartVerdict.STARTED]
+    assert await agent_schedule_dao.get(reclaimed.id) == replace(
+        reclaimed, pending_start_count=2, pending_start_lease=reclaimed.lease_token
+    )
     compute.assert_not_called()
 
 
@@ -191,9 +196,14 @@ async def test_live_competing_first_starts_increment_once(live_schedule: AgentSc
     outcomes = await asyncio.gather(
         *(agent_schedule_dao.start_occurrence(claim.id, claim.lease_token, NOW) for _ in range(2))
     )
-    assert outcomes == [True, True]
+    assert outcomes == [StartVerdict.STARTED, StartVerdict.STARTED]
     assert await agent_schedule_dao.get(claim.id) == replace(
-        claim, run_count=live_schedule.run_count + 1, last_run_at=NOW, pending_started_at=NOW
+        claim,
+        run_count=live_schedule.run_count + 1,
+        last_run_at=NOW,
+        pending_started_at=NOW,
+        pending_start_count=1,
+        pending_start_lease=claim.lease_token,
     )
 
 
@@ -209,9 +219,10 @@ async def test_live_owner_write_rejects_exact_expiry_and_rotated_token(
         "finish_occurrence": agent_schedule_dao.finish_occurrence,
     }[operation]
     expired_at = NOW + timedelta(minutes=5)
-    assert not await write(claim.id, claim.lease_token, expired_at)
+    refused = StartVerdict.LOST if operation == "start_occurrence" else False
+    assert await write(claim.id, claim.lease_token, expired_at) is refused
     (reclaimed,) = await agent_schedule_dao.claim_due(expired_at, _next_run)
-    assert not await write(claim.id, claim.lease_token, expired_at)
+    assert await write(claim.id, claim.lease_token, expired_at) is refused
     assert await agent_schedule_dao.get(claim.id) == reclaimed
 
 
@@ -226,7 +237,7 @@ async def test_live_renew_finish_and_disable_fence_old_owner(live_schedule: Agen
     assert finished == replace(live_schedule, next_run_at=NEXT)
     disabled = await agent_schedule_dao.update(db_obj=live_schedule, obj_in={"is_enabled": False})
     assert disabled == replace(live_schedule, is_enabled=False, next_run_at=None)
-    assert not await agent_schedule_dao.start_occurrence(claim.id, claim.lease_token, now)
+    assert await agent_schedule_dao.start_occurrence(claim.id, claim.lease_token, now) is StartVerdict.LOST
 
 
 async def test_live_claim_rollback_restores_slot_and_future_cron(live_schedule: AgentScheduleRecord) -> None:
@@ -245,7 +256,7 @@ async def test_live_claim_rollback_restores_slot_and_future_cron(live_schedule: 
 async def test_live_finalization_rollback_preserves_started_occurrence(live_schedule: AgentScheduleRecord) -> None:
     (claim,) = await agent_schedule_dao.claim_due(NOW, _next_run)
     assert claim.lease_token is not None
-    assert await agent_schedule_dao.start_occurrence(claim.id, claim.lease_token, NOW)
+    assert await agent_schedule_dao.start_occurrence(claim.id, claim.lease_token, NOW) is StartVerdict.STARTED
 
     async def fail_transaction() -> None:
         assert claim.lease_token is not None
@@ -256,7 +267,12 @@ async def test_live_finalization_rollback_preserves_started_occurrence(live_sche
     with pytest.raises(RuntimeError, match="activity failed"):
         await fail_transaction()
     assert await agent_schedule_dao.get(claim.id) == replace(
-        claim, pending_started_at=NOW, last_run_at=NOW, run_count=live_schedule.run_count + 1
+        claim,
+        pending_started_at=NOW,
+        pending_start_count=1,
+        pending_start_lease=claim.lease_token,
+        last_run_at=NOW,
+        run_count=live_schedule.run_count + 1,
     )
 
 
@@ -274,6 +290,7 @@ async def test_live_bulk_disable_revokes_pending_lease(live_schedule: AgentSched
         )
     (claim,) = await agent_schedule_dao.claim_due(NOW, _next_run)
     assert claim.lease_token is not None
+    assert await agent_schedule_dao.start_occurrence(claim.id, claim.lease_token, NOW) is StartVerdict.STARTED
     if scope == "tenant":
         count = await agent_schedule_dao.disable_for_tenant(tenant_id)
     else:
@@ -281,15 +298,19 @@ async def test_live_bulk_disable_revokes_pending_lease(live_schedule: AgentSched
             live_schedule.created_by, tenant_id=tenant_id if scope == "creator_tenant" else None
         )
     assert count == 1
-    assert await agent_schedule_dao.get(claim.id) == replace(live_schedule, is_enabled=False, next_run_at=None)
+    assert await agent_schedule_dao.get(claim.id) == replace(
+        live_schedule, is_enabled=False, next_run_at=None, last_run_at=NOW, run_count=live_schedule.run_count + 1
+    )
     assert not await agent_schedule_dao.finish_occurrence(claim.id, claim.lease_token, NOW)
 
 
-@pytest.mark.parametrize("field", [column for column in SLOT_COLUMNS if column != "pending_started_at"])
+@pytest.mark.parametrize(
+    "field", [column for column in SLOT_COLUMNS if column not in ("pending_started_at", "pending_start_lease")]
+)
 async def test_live_schema_rejects_partial_occurrence(live_schedule: AgentScheduleRecord, field: str) -> None:
     (claim,) = await agent_schedule_dao.claim_due(NOW, _next_run)
     assert claim.lease_token is not None
-    assert await agent_schedule_dao.start_occurrence(claim.id, claim.lease_token, NOW)
+    assert await agent_schedule_dao.start_occurrence(claim.id, claim.lease_token, NOW) is StartVerdict.STARTED
     with pytest.raises(CheckViolationError):
         async with connection_ctx() as db:
             await db.execute(
@@ -341,7 +362,7 @@ async def test_live_final_eligible_claim_preserves_lease_without_successor(
     assert claim.is_enabled is True
     assert claim.next_run_at == (NEXT if successor_offset_us < 0 else None)
     assert claim.lease_token is not None
-    assert await agent_schedule_dao.start_occurrence(claim.id, claim.lease_token, NOW)
+    assert await agent_schedule_dao.start_occurrence(claim.id, claim.lease_token, NOW) is StartVerdict.STARTED
     assert await agent_schedule_dao.finish_occurrence(claim.id, claim.lease_token, NOW)
 
 
@@ -353,7 +374,7 @@ async def test_live_cutoff_edit_keeps_recovery_and_token_fencing(
     (first,) = await agent_schedule_dao.claim_due(NOW, _next_run)
     assert first.lease_token is not None
     if started:
-        assert await agent_schedule_dao.start_occurrence(first.id, first.lease_token, NOW)
+        assert await agent_schedule_dao.start_occurrence(first.id, first.lease_token, NOW) is StartVerdict.STARTED
     cutoff = NOW - timedelta(days=6)
     monkeypatch.setattr(schedules, "compute_next_run", lambda *_args, **_kwargs: NEXT)
     async with httpx.AsyncClient(
@@ -378,9 +399,15 @@ async def test_live_cutoff_edit_keeps_recovery_and_token_fencing(
     assert recovered.lease_token != first.lease_token
     assert recovered.pending_instruction == first.pending_instruction
     assert recovered.pending_notify_on_failure == first.pending_notify_on_failure
-    for write in (restarted.renew_occurrence, restarted.start_occurrence, restarted.finish_occurrence):
-        assert not await write(first.id, first.lease_token, NOW + timedelta(minutes=5))
-    assert await restarted.start_occurrence(first.id, recovered.lease_token, NOW + timedelta(minutes=5))
+    stale = [
+        await write(first.id, first.lease_token, NOW + timedelta(minutes=5))
+        for write in (restarted.renew_occurrence, restarted.start_occurrence, restarted.finish_occurrence)
+    ]
+    assert stale == [False, StartVerdict.LOST, False]
+    assert (
+        await restarted.start_occurrence(first.id, recovered.lease_token, NOW + timedelta(minutes=5))
+        is StartVerdict.STARTED
+    )
     assert await restarted.finish_occurrence(first.id, recovered.lease_token, NOW + timedelta(minutes=5))
     saved = await restarted.get(first.id)
     assert saved is not None
@@ -565,7 +592,290 @@ async def test_live_spent_budget_settles_the_occurrence_so_no_worker_reclaims_it
 async def test_live_release_refuses_started_and_superseded_claims(live_schedule: AgentScheduleRecord) -> None:
     (claim,) = await agent_schedule_dao.claim_due(NOW, _next_run, 1)
     assert claim.lease_token is not None
-    assert await agent_schedule_dao.start_occurrence(claim.id, claim.lease_token, NOW)
+    assert await agent_schedule_dao.start_occurrence(claim.id, claim.lease_token, NOW) is StartVerdict.STARTED
     started = await agent_schedule_dao.get(claim.id)
     assert not await agent_schedule_dao.release_unstarted_occurrence(claim.id, claim.lease_token, NOW)
     assert await agent_schedule_dao.get(claim.id) == started
+
+
+RECOVERY = timedelta(minutes=5)
+
+
+@final
+class BlockedProvider:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.entered = asyncio.Event()
+
+    async def __call__(self, *, session_id: str, **_kwargs: object) -> None:
+        self.calls.append(session_id)
+        self.entered.set()
+        await asyncio.Event().wait()
+
+    async def lose(self, run: Coroutine[None, None, None]) -> None:
+        task = asyncio.create_task(run)
+        await asyncio.wait_for(self.entered.wait(), timeout=5)
+        self.entered.clear()
+        _ = task.cancel()
+        _ = await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.fixture
+def provider(manual_schedule: AgentScheduleRecord, monkeypatch: pytest.MonkeyPatch) -> BlockedProvider:
+    blocked = BlockedProvider()
+    monkeypatch.setattr(scheduler, "datetime", _Clock)
+    monkeypatch.setattr(schedule_lease, "datetime", _Clock)
+    monkeypatch.setattr(scheduler, "get_settings", lambda: SimpleNamespace(SCHEDULE_RUN_BUDGET_SECONDS=30.0))
+    monkeypatch.setattr("app.services.agent_context.build_agent_context", AsyncMock(return_value=("static", "dynamic")))
+    monkeypatch.setattr("app.services.llm.call_agent_llm_with_tools", blocked)
+    return blocked
+
+
+async def claim_recovery(at: datetime) -> AgentScheduleRecord:
+    compute = Mock(side_effect=AssertionError("Recoveries must not recompute the cron"))
+    (claim,) = await agent_schedule_dao.claim_due(at, compute)
+    return claim
+
+
+async def test_live_start_budget_charges_each_lease_once_and_refuses_the_third_owner(
+    live_schedule: AgentScheduleRecord,
+) -> None:
+    # Given an occurrence whose first owner started it and was lost.
+    (first,) = await agent_schedule_dao.claim_due(NOW, _next_run)
+    assert first.lease_token is not None
+    assert (first.pending_start_count, first.pending_start_lease) == (0, None)
+    assert await agent_schedule_dao.start_occurrence(first.id, first.lease_token, NOW) is StartVerdict.STARTED
+    # When its replacement starts it, the second start is charged to the replacement's lease alone.
+    second = await claim_recovery(NOW + RECOVERY)
+    assert second.lease_token is not None
+    assert (second.pending_start_count, second.pending_start_lease) == (1, first.lease_token)
+    recovered = await agent_schedule_dao.start_occurrence(second.id, second.lease_token, NOW + RECOVERY)
+    assert recovered is StartVerdict.STARTED
+    started = await agent_schedule_dao.get(first.id)
+    assert started == replace(second, pending_start_count=2, pending_start_lease=second.lease_token)
+    assert started is not None
+    assert (started.run_count, started.last_run_at) == (live_schedule.run_count + 1, NOW)
+    # Then a third owner is refused as exhausted and a returning former owner as lost; neither changes the row.
+    third = await claim_recovery(NOW + 2 * RECOVERY)
+    assert third.lease_token is not None
+    refused = await agent_schedule_dao.start_occurrence(third.id, third.lease_token, NOW + 2 * RECOVERY)
+    assert refused is StartVerdict.EXHAUSTED
+    returned = await agent_schedule_dao.start_occurrence(second.id, second.lease_token, NOW + 2 * RECOVERY)
+    assert returned is StartVerdict.LOST
+    assert await agent_schedule_dao.get(first.id) == third
+
+
+async def test_live_racing_replacements_charge_the_last_start_once(live_schedule: AgentScheduleRecord) -> None:
+    # Given an occurrence started once by an owner that is then lost.
+    (first,) = await agent_schedule_dao.claim_due(NOW, _next_run)
+    assert first.lease_token is not None
+    assert await agent_schedule_dao.start_occurrence(first.id, first.lease_token, NOW) is StartVerdict.STARTED
+    # When two replacement workers claim at the same instant and the winner's duplicate requests race the old owner.
+    compute = Mock(side_effect=AssertionError("Recoveries must not recompute the cron"))
+    batches = await asyncio.gather(
+        agent_schedule_dao.claim_due(NOW + RECOVERY, compute), agent_schedule_dao.claim_due(NOW + RECOVERY, compute)
+    )
+    (winner,) = [claim for batch in batches for claim in batch]
+    assert winner.lease_token is not None
+    verdicts = await asyncio.gather(
+        agent_schedule_dao.start_occurrence(winner.id, winner.lease_token, NOW + RECOVERY),
+        agent_schedule_dao.start_occurrence(winner.id, winner.lease_token, NOW + RECOVERY),
+        agent_schedule_dao.start_occurrence(first.id, first.lease_token, NOW + RECOVERY),
+    )
+    # Then the last allowed start is charged once, to the winner, and the returning owner launches nothing.
+    assert verdicts == [StartVerdict.STARTED, StartVerdict.STARTED, StartVerdict.LOST]
+    stored = await agent_schedule_dao.get(first.id)
+    assert stored is not None
+    assert (stored.pending_start_count, stored.pending_start_lease) == (2, winner.lease_token)
+    assert stored.run_count == live_schedule.run_count + 1
+    # And racing third owners are both refused without charging anything.
+    batches = await asyncio.gather(
+        agent_schedule_dao.claim_due(NOW + 2 * RECOVERY, compute),
+        agent_schedule_dao.claim_due(NOW + 2 * RECOVERY, compute),
+    )
+    (last,) = [claim for batch in batches for claim in batch]
+    assert last.lease_token is not None
+    refused = await asyncio.gather(
+        *(agent_schedule_dao.start_occurrence(last.id, last.lease_token, NOW + 2 * RECOVERY) for _ in range(2))
+    )
+    assert refused == [StartVerdict.EXHAUSTED, StartVerdict.EXHAUSTED]
+    assert await agent_schedule_dao.get(first.id) == last
+
+
+async def test_live_next_occurrence_after_exhaustion_proceeds_with_a_fresh_budget(
+    live_schedule: AgentScheduleRecord,
+) -> None:
+    # Given an exhausted occurrence settled by its third owner.
+    (first,) = await agent_schedule_dao.claim_due(NOW, _next_run)
+    assert first.lease_token is not None
+    assert await agent_schedule_dao.start_occurrence(first.id, first.lease_token, NOW) is StartVerdict.STARTED
+    second = await claim_recovery(NOW + RECOVERY)
+    assert second.lease_token is not None
+    assert (
+        await agent_schedule_dao.start_occurrence(second.id, second.lease_token, NOW + RECOVERY) is StartVerdict.STARTED
+    )
+    third = await claim_recovery(NOW + 2 * RECOVERY)
+    assert third.lease_token is not None
+    assert await agent_schedule_dao.finish_occurrence(third.id, third.lease_token, NOW + 2 * RECOVERY)
+    # When the next cron occurrence falls due.
+    (fresh,) = await agent_schedule_dao.claim_due(NEXT, lambda *_: NEXT + timedelta(days=1))
+    # Then it is claimed from the schedule's next slot with a full budget of its own.
+    assert fresh.lease_token is not None
+    assert fresh.pending_due_at == NEXT
+    assert (fresh.pending_start_count, fresh.pending_start_lease) == (0, None)
+    assert await agent_schedule_dao.start_occurrence(fresh.id, fresh.lease_token, NEXT) is StartVerdict.STARTED
+
+
+async def test_live_unlaunched_claims_use_none_of_the_start_budget(live_schedule: AgentScheduleRecord) -> None:
+    # Given a fresh claim that its worker releases before launching it.
+    (claim,) = await agent_schedule_dao.claim_due(NOW, _next_run)
+    assert claim.lease_token is not None
+    assert await agent_schedule_dao.release_unstarted_occurrence(claim.id, claim.lease_token, NOW)
+    second = await claim_recovery(NOW)
+    assert second.lease_token is not None
+    assert (second.pending_start_count, second.pending_start_lease) == (0, None)
+    assert await agent_schedule_dao.start_occurrence(second.id, second.lease_token, NOW) is StartVerdict.STARTED
+    # When a recovery claim is never launched and expires, then the next owner still gets the last start.
+    idle = await claim_recovery(NOW + RECOVERY)
+    assert idle.pending_start_count == 1
+    last = await claim_recovery(NOW + 2 * RECOVERY)
+    assert last.lease_token is not None
+    assert last.pending_start_count == 1
+    assert (
+        await agent_schedule_dao.start_occurrence(last.id, last.lease_token, NOW + 2 * RECOVERY) is StartVerdict.STARTED
+    )
+    stored = await agent_schedule_dao.get(last.id)
+    assert stored is not None
+    assert (stored.pending_start_count, stored.pending_start_lease) == (2, last.lease_token)
+
+
+async def test_live_interrupted_owners_exhaust_the_start_budget_and_settle_without_the_model(
+    manual_schedule: AgentScheduleRecord, provider: BlockedProvider
+) -> None:
+    # Given an occurrence whose first two owners are each lost inside the provider call.
+    (first,) = await agent_schedule_dao.claim_due(NOW, _next_run)
+    await provider.lose(scheduler._execute_periodic_schedule(first))
+    await provider.lose(scheduler._execute_periodic_schedule(await claim_recovery(NOW + RECOVERY)))
+    third = await claim_recovery(NOW + RECOVERY)
+    # When a third owner takes over the occurrence.
+    await asyncio.wait_for(scheduler._execute_periodic_schedule(third), timeout=5)
+    # Then it settles the occurrence as one failure without calling the model or tools again.
+    assert len(provider.calls) == 2
+    settled = await agent_schedule_dao.get(first.id)
+    assert settled is not None
+    budget = (settled.pending_due_at, settled.lease_token, settled.pending_start_count, settled.pending_start_lease)
+    assert budget == (None, None, None, None)
+    assert (settled.run_count, settled.next_run_at) == (manual_schedule.run_count + 1, NEXT)
+    (entry,) = await agent_activity_log_dao.list_schedule_history(first.agent_id, first.id)
+    assert entry.detail_json["status"] == "failure"
+    assert entry.detail_json["error"] == schedule_lease.SCHEDULE_RESTARTS_EXHAUSTED_ERROR
+
+
+async def test_live_failed_exhaustion_settlement_stays_recoverable_without_another_start(
+    manual_schedule: AgentScheduleRecord, provider: BlockedProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a third owner whose history write fails inside the settlement transaction.
+    (first,) = await agent_schedule_dao.claim_due(NOW, _next_run)
+    await provider.lose(scheduler._execute_periodic_schedule(first))
+    second = await claim_recovery(NOW + RECOVERY)
+    await provider.lose(scheduler._execute_periodic_schedule(second))
+    third = await claim_recovery(NOW + RECOVERY)
+    with monkeypatch.context() as broken:
+        broken.setattr(agent_activity_log_dao, "create", AsyncMock(side_effect=RuntimeError("History insert failed")))
+        await asyncio.wait_for(scheduler._execute_periodic_schedule(third), timeout=5)
+    # Then the occurrence, its lease and its spent budget are all still in place, with no history.
+    interrupted = await agent_schedule_dao.get(first.id)
+    assert interrupted is not None
+    assert (interrupted.pending_due_at, interrupted.lease_token) == (third.pending_due_at, third.lease_token)
+    assert (interrupted.pending_start_count, interrupted.pending_start_lease) == (2, second.lease_token)
+    assert await agent_activity_log_dao.list_schedule_history(first.agent_id, first.id) == []
+    # When a restarted worker takes the expired lease over.
+    await asyncio.wait_for(scheduler._execute_periodic_schedule(await claim_recovery(NOW + RECOVERY)), timeout=5)
+    # Then the occurrence settles with one history entry and the model was never called a third time.
+    assert len(provider.calls) == 2
+    settled = await agent_schedule_dao.get(first.id)
+    assert settled is not None
+    assert (settled.pending_due_at, settled.pending_start_count) == (None, None)
+    assert settled.run_count == manual_schedule.run_count + 1
+    (entry,) = await agent_activity_log_dao.list_schedule_history(first.agent_id, first.id)
+    assert entry.detail_json["error"] == schedule_lease.SCHEDULE_RESTARTS_EXHAUSTED_ERROR
+
+
+async def test_live_spent_budget_on_the_last_allowed_start_still_settles_as_a_timeout(
+    manual_schedule: AgentScheduleRecord, provider: BlockedProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a recovery that holds the last allowed start and whose provider never returns.
+    (first,) = await agent_schedule_dao.claim_due(NOW, _next_run)
+    await provider.lose(scheduler._execute_periodic_schedule(first))
+    run = asyncio.create_task(scheduler._execute_periodic_schedule(await claim_recovery(NOW + RECOVERY)))
+    await asyncio.wait_for(provider.entered.wait(), timeout=5)
+    # When the loop clock moves past the 30-second run budget.
+    loop = asyncio.get_running_loop()
+    monotonic = loop.time
+    monkeypatch.setattr(loop, "time", lambda: monotonic() + 31)
+    await asyncio.wait_for(run, timeout=5)
+    # Then the run settles once as an ordinary timeout, not as an exhausted budget.
+    assert len(provider.calls) == 2
+    settled = await agent_schedule_dao.get(first.id)
+    assert settled is not None
+    assert (settled.pending_due_at, settled.pending_start_count) == (None, None)
+    assert settled.run_count == manual_schedule.run_count + 1
+    (entry,) = await agent_activity_log_dao.list_schedule_history(first.agent_id, first.id)
+    assert entry.detail_json["status"] == "failure"
+    assert entry.detail_json["error"] == schedule_lease.SCHEDULE_RUN_TIMEOUT_ERROR
+
+
+@pytest.mark.parametrize(
+    ("state", "column", "value"),
+    [
+        ("fresh", "pending_start_count", 1),
+        ("fresh", "pending_start_lease", uuid4()),
+        ("started", "pending_start_count", None),
+        ("started", "pending_start_count", 0),
+        ("started", "pending_start_count", -1),
+        ("started", "pending_started_at", None),
+        ("settled", "pending_start_count", 0),
+        ("settled", "pending_start_lease", uuid4()),
+    ],
+)
+async def test_live_schema_rejects_an_inconsistent_start_budget(
+    live_schedule: AgentScheduleRecord, state: str, column: str, value: object
+) -> None:
+    (claim,) = await agent_schedule_dao.claim_due(NOW, _next_run)
+    assert claim.lease_token is not None
+    if state != "fresh":
+        assert await agent_schedule_dao.start_occurrence(claim.id, claim.lease_token, NOW) is StartVerdict.STARTED
+    if state == "settled":
+        assert await agent_schedule_dao.finish_occurrence(claim.id, claim.lease_token, NOW)
+    with pytest.raises(CheckViolationError) as rejected:
+        async with connection_ctx() as db:
+            await db.execute(
+                sql.SQL("UPDATE agent_schedules SET {} = %(value)s WHERE id = %(id)s")
+                .format(sql.Identifier(column))
+                .as_string(),
+                {"id": claim.id, "value": value},
+            )
+    assert rejected.value.constraint == "ck_agent_schedules_start_budget"
+
+
+@pytest.mark.parametrize("reset", ["disable", "billing_retirement"])
+async def test_live_reset_paths_clear_the_start_budget_with_the_started_occurrence(
+    live_schedule: AgentScheduleRecord, reset: str
+) -> None:
+    # Given an occurrence that is claimed and started.
+    (claim,) = await agent_schedule_dao.claim_due(NOW, _next_run)
+    assert claim.lease_token is not None
+    assert await agent_schedule_dao.start_occurrence(claim.id, claim.lease_token, NOW) is StartVerdict.STARTED
+    # When the schedule is disabled or its agent's work is retired for billing.
+    if reset == "disable":
+        _ = await agent_schedule_dao.update(db_obj=live_schedule, obj_in={"is_enabled": False})
+    else:
+        async with connection_ctx() as db:
+            await retire_suspended_work(db, claim.agent_id)
+    # Then the occurrence and its budget go together, and the old owner can neither start nor settle.
+    cleared = await agent_schedule_dao.get(claim.id)
+    assert cleared is not None
+    slot = (cleared.pending_due_at, cleared.lease_token, cleared.pending_started_at)
+    assert (*slot, cleared.pending_start_count, cleared.pending_start_lease) == (None,) * 5
+    assert await agent_schedule_dao.start_occurrence(claim.id, claim.lease_token, NOW) is StartVerdict.LOST
+    assert not await agent_schedule_dao.finish_occurrence(claim.id, claim.lease_token, NOW)
