@@ -4,7 +4,9 @@ import csv
 import io
 import json
 from base64 import urlsafe_b64encode
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime, timedelta
+from typing import override
 from uuid import UUID, uuid4
 
 import pytest
@@ -409,3 +411,28 @@ async def test_an_empty_export_is_just_the_header(monkeypatch: pytest.MonkeyPatc
 
     assert await _export() == [list(report.CSV_COLUMNS)]
     assert len(store.calls) == 1
+
+
+class CountedPeaks(list[TenantResourcePeak]):
+    """Peaks that count how many times they are walked, so a scan per organization shows."""
+
+    def __init__(self, peaks: Iterable[TenantResourcePeak]) -> None:
+        super().__init__(peaks)
+        self.walks: int = 0
+
+    @override
+    def __iter__(self) -> Iterator[TenantResourcePeak]:
+        self.walks += 1
+        return super().__iter__()
+
+
+async def test_each_peak_is_walked_once_however_many_organizations_there_are(monkeypatch: pytest.MonkeyPatch):
+    tenants = [uuid4() for _ in range(40)]
+    peaks = CountedPeaks(_peak(tenant, PRO, MEMORY, int(1.9 * GIB)) for tenant in tenants)
+    aggregates = [_aggregate(tenant, f"Org {index}") for index, tenant in enumerate(tenants)]
+    monkeypatch.setattr(report, "agent_resource_pressure_episode_dao", FakeEpisodes(aggregates, peaks))
+
+    rows = await report.tenant_summaries(EpisodeFilters())
+
+    assert [row.suggested_tier for row in rows] == [MAX] * 40
+    assert peaks.walks == 1

@@ -23,6 +23,8 @@ from app.dao.agent_resource_pressure_episode_dao import (
     EpisodeFilters,
     EpisodeListing,
     EpisodePosition,
+    TenantPressureAggregate,
+    TenantResourcePeak,
     agent_resource_pressure_episode_dao,
 )
 from app.records.agent_resource_pressure_episode import PressureResource
@@ -110,6 +112,42 @@ def suggest_tier(
     return max(fitting, key=TIERS.index, default=None)
 
 
+type DemandsByTier = dict[tuple[UUID, OrganizationPlanId], list[ResourceDemand]]
+
+
+def group_demands(peaks: Iterable[TenantResourcePeak]) -> DemandsByTier:
+    """Each organization's demands per recorded tier, from one pass over ``peaks``."""
+    grouped: DemandsByTier = {}
+    for peak in peaks:
+        grouped.setdefault((peak.tenant_id, peak.tier), []).append(
+            ResourceDemand(peak.resource, peak.peak_value, peak.oom)
+        )
+    return grouped
+
+
+def tenant_summary(
+    row: TenantPressureAggregate, demands: Iterable[ResourceDemand], threshold: float
+) -> ResourcePressureTenantSummary:
+    """One organization's card; ``demands`` are the peaks recorded under its current tier."""
+    return ResourcePressureTenantSummary(
+        tenant_id=row.tenant_id,
+        tenant_name=row.tenant_name,
+        current_tier=row.tier,
+        episode_counts=ResourcePressureEpisodeCounts(
+            memory=row.episode_counts[PressureResource.MEMORY],
+            cpu=row.episode_counts[PressureResource.CPU],
+            workspace_disk=row.episode_counts[PressureResource.WORKSPACE_DISK],
+            managed_storage=row.episode_counts[PressureResource.MANAGED_STORAGE],
+        ),
+        oom_count=row.oom_count,
+        pressure_seconds=row.pressure_seconds,
+        max_peak_ratio=row.max_peak_ratio,
+        agents_affected=row.agents_affected,
+        last_seen_at=row.last_seen_at,
+        suggested_tier=suggest_tier(row.tier, demands, threshold),
+    )
+
+
 async def tenant_summaries(filters: EpisodeFilters) -> list[ResourcePressureTenantSummary]:
     """One row per organization with episodes under ``filters``, most recently seen first.
 
@@ -119,35 +157,9 @@ async def tenant_summaries(filters: EpisodeFilters) -> list[ResourcePressureTena
     aggregates = await agent_resource_pressure_episode_dao.tenant_aggregates(filters)
     if not aggregates:
         return []
-    peaks = await agent_resource_pressure_episode_dao.tenant_resource_peaks(filters)
+    demands = group_demands(await agent_resource_pressure_episode_dao.tenant_resource_peaks(filters))
     threshold = get_settings().AGENT_RESOURCE_PRESSURE_THRESHOLD
-    summaries: list[ResourcePressureTenantSummary] = []
-    for row in aggregates:
-        demands = [
-            ResourceDemand(peak.resource, peak.peak_value, peak.oom)
-            for peak in peaks
-            if peak.tenant_id == row.tenant_id and peak.tier is row.tier
-        ]
-        summaries.append(
-            ResourcePressureTenantSummary(
-                tenant_id=row.tenant_id,
-                tenant_name=row.tenant_name,
-                current_tier=row.tier,
-                episode_counts=ResourcePressureEpisodeCounts(
-                    memory=row.episode_counts[PressureResource.MEMORY],
-                    cpu=row.episode_counts[PressureResource.CPU],
-                    workspace_disk=row.episode_counts[PressureResource.WORKSPACE_DISK],
-                    managed_storage=row.episode_counts[PressureResource.MANAGED_STORAGE],
-                ),
-                oom_count=row.oom_count,
-                pressure_seconds=row.pressure_seconds,
-                max_peak_ratio=row.max_peak_ratio,
-                agents_affected=row.agents_affected,
-                last_seen_at=row.last_seen_at,
-                suggested_tier=suggest_tier(row.tier, demands, threshold),
-            )
-        )
-    return summaries
+    return [tenant_summary(row, demands.get((row.tenant_id, row.tier), ()), threshold) for row in aggregates]
 
 
 class EpisodeCursor(BaseModel):
