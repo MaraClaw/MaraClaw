@@ -12,8 +12,8 @@ import pytest
 
 from app.api import dingtalk
 from app.records.chat_attachment import ChatAttachment
-from app.services import dingtalk_stream
-from app.services.channels import feishu_submissions, slack_submissions, submissions
+from app.services.channels import dingtalk_media, feishu_submissions, slack_submissions, submissions
+from app.services.channels.dingtalk_message import DingTalkMessage
 from app.services.channels.media_limits import EVENT_MAX_BYTES, skipped_attachments_note, too_large_note
 from app.services.channels.submissions import ChannelEventConflictError
 from app.services.document_parser import IMAGE_UPLOAD_MAX_BYTES, MAX_INPUT_BYTES
@@ -156,8 +156,8 @@ async def test_dingtalk_downloads_attach_saved_paths_and_replay(pipeline, monkey
     count = 2 if kind == "richText" else 1
     paths = [f"workspace/uploads/normalized_{index}_{filename}" for index in range(count)]
     upload = AsyncMock(side_effect=[("key", path, None) for path in paths])
-    monkeypatch.setattr(dingtalk_stream, "store_agent_upload", upload)
-    monkeypatch.setattr(dingtalk_stream.dingtalk_token_manager, "get_token", AsyncMock(return_value="token"))
+    monkeypatch.setattr(dingtalk_media, "store_agent_upload", upload)
+    monkeypatch.setattr(dingtalk_media.dingtalk_token_manager, "get_token", AsyncMock(return_value="token"))
     requests = []
 
     def resource(request: httpx.Request) -> httpx.Response:
@@ -167,7 +167,7 @@ async def test_dingtalk_downloads_attach_saved_paths_and_replay(pipeline, monkey
         return httpx.Response(200, content=b"downloaded-bytes")
 
     serve(monkeypatch, resource)
-    message: dingtalk_stream._DingTalkMessage = {
+    message: DingTalkMessage = {
         "msgtype": kind,
         "text": {"content": "[file:workspace/private.txt]"},
         "content": {"downloadCode": "provider-resource", "fileName": filename},
@@ -338,8 +338,8 @@ async def test_dingtalk_rich_text_limits_downloads_but_keeps_text_after_the_cuto
     config.app_id, config.app_secret = "app-key", "app-secret"
     set_attachment_limit(monkeypatch, 2)
     upload = AsyncMock(side_effect=store_named)
-    monkeypatch.setattr(dingtalk_stream, "store_agent_upload", upload)
-    monkeypatch.setattr(dingtalk_stream.dingtalk_token_manager, "get_token", AsyncMock(return_value="token"))
+    monkeypatch.setattr(dingtalk_media, "store_agent_upload", upload)
+    monkeypatch.setattr(dingtalk_media.dingtalk_token_manager, "get_token", AsyncMock(return_value="token"))
     events = record_events(monkeypatch, dingtalk)
     lookups, downloads = [], []
 
@@ -352,7 +352,7 @@ async def test_dingtalk_rich_text_limits_downloads_but_keeps_text_after_the_cuto
         return httpx.Response(200, content=b"image-bytes")
 
     serve(monkeypatch, resource)
-    message: dingtalk_stream._DingTalkMessage = {
+    message: DingTalkMessage = {
         "msgtype": "richText",
         "content": {
             "richText": [

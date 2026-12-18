@@ -6,20 +6,18 @@ from uuid import uuid4
 
 import anyio
 import dingtalk_stream
-import httpx
 import pytest
 from fastapi import HTTPException
-from tests.test_channel_shared_processors import context, pipeline
+from tests.dingtalk_intake_fakes import MemoryDingTalkIntakes
+from tests.test_channel_shared_processors import context, installed_intakes, pipeline
 
 from app.api import dingtalk
 from app.core.domain.channels import ChannelType
-from app.services import dingtalk_stream as dingtalk_media
-from app.services.channels import binding, submissions
+from app.services import dingtalk_stream as stream_service
+from app.services.channels import binding, dingtalk_intake, dingtalk_media, submissions
 from app.services.channels.dingtalk_stream_transport import DingTalkTransport
-from app.services.channels.media_limits import MediaTooLargeError
 from app.services.channels.stream_source import stream_source
 from app.services.dingtalk_stream import DingTalkStreamManager
-from channel_media_fixtures import serve
 from stream_source_fixtures import connection_config
 
 __all__ = ["context", "pipeline"]
@@ -36,13 +34,13 @@ def bot_message(kind, text="hello", **fields):
     }
 
 
-async def deliver(monkeypatch, agent_id, messages):
-    """Send each message through the real SDK client of a started manager and return the acknowledgement codes."""
+async def acknowledge(monkeypatch, agent_id, messages):
+    """Send each message through the real SDK client of a started manager and return the acknowledgements it sent."""
     manager, done, loop = DingTalkStreamManager(), asyncio.Event(), asyncio.get_running_loop()
     acknowledgements = []
 
     async def send(payload):
-        acknowledgements.append(json.loads(payload)["code"])
+        acknowledgements.append(json.loads(payload))
 
     def run(transport, client):
         client.websocket = type("Socket", (), {"send": staticmethod(send)})()
@@ -70,6 +68,11 @@ async def deliver(monkeypatch, agent_id, messages):
     finally:
         await manager.stop_all()
     return acknowledgements
+
+
+async def deliver(monkeypatch, agent_id, messages):
+    """The acknowledgement codes of ``acknowledge``."""
+    return [acknowledgement["code"] for acknowledgement in await acknowledge(monkeypatch, agent_id, messages)]
 
 
 @pytest.mark.parametrize("fails", [False, True])
@@ -143,12 +146,9 @@ async def test_actual_thread_burst_bounds_enrichment_and_acknowledges_only_commi
 
     connection_config(monkeypatch, agent_id, "dingtalk")
 
-    async def replay(event):
-        return False
-
-    async def media(**kwargs):
-        enriched.append(kwargs)
-        return "hello", None, None
+    async def media(*args, **kwargs):
+        enriched.append(args)
+        raise AssertionError("the SDK callback does no media work")
 
     async def accept(**kwargs):
         assert asyncio.get_running_loop() is loop
@@ -159,6 +159,9 @@ async def test_actual_thread_burst_bounds_enrichment_and_acknowledges_only_commi
         if failing:
             raise RuntimeError("durable acceptance failed")
         committed.append(kwargs)
+
+    async def admit(event, descriptor):
+        await accept(native=event, descriptor=descriptor)
 
     async def send(payload):
         acknowledgements.append(json.loads(payload)["code"])
@@ -193,8 +196,8 @@ async def test_actual_thread_burst_bounds_enrichment_and_acknowledges_only_commi
             stop.set()
             loop.call_soon_threadsafe(completed.set)
 
-    monkeypatch.setattr(dingtalk_media, "is_channel_event_replay", replay)
-    monkeypatch.setattr(dingtalk_media, "_process_media_message", media)
+    monkeypatch.setattr(dingtalk_media, "download_dingtalk_media", media)
+    monkeypatch.setattr(stream_service, "admit_dingtalk_media", admit)
     monkeypatch.setattr(dingtalk, "process_dingtalk_message", accept)
     monkeypatch.setattr(DingTalkTransport, "run", lambda self, client: start(client))
     try:
@@ -202,7 +205,7 @@ async def test_actual_thread_burst_bounds_enrichment_and_acknowledges_only_commi
         await asyncio.wait_for(started.wait(), 2)
         await asyncio.wait_for(refused.wait(), 2)
         assert len(entered) == 8
-        assert len(enriched) == (8 if kind == "picture" else 0)
+        assert enriched == []
         assert committed == []
         assert acknowledgements == [dingtalk_stream.AckMessage.STATUS_SYSTEM_EXCEPTION] * 24
         if outcome == "cancel":
@@ -248,17 +251,20 @@ async def test_connected_sdk_refuses_rotated_text_and_media_sources_before_new_e
     config.app_id, config.app_secret = "app", "secret"
     manager, done = DingTalkStreamManager(), asyncio.Event()
     loop = asyncio.get_running_loop()
-    acknowledgements, enriched = [], []
+    acknowledgements = []
     original = submissions.accept_channel_event
+    intakes = installed_intakes()
+    record = intakes.record
 
     async def accept(event, **kwargs):
         result = await original(event, **kwargs)
         config.app_secret = "rotated"
         return result
 
-    async def media(**kwargs):
-        enriched.append(kwargs["source"])
-        return "hello", None, None
+    async def record_then_rotate(intake):
+        result = await record(intake)
+        config.app_secret = "rotated"
+        return result
 
     async def send(payload):
         acknowledgements.append(json.loads(payload)["code"])
@@ -292,7 +298,7 @@ async def test_connected_sdk_refuses_rotated_text_and_media_sources_before_new_e
             loop.call_soon_threadsafe(done.set)
 
     monkeypatch.setattr(dingtalk, "accept_channel_event", accept)
-    monkeypatch.setattr(dingtalk_media, "_process_media_message", media)
+    monkeypatch.setattr(intakes, "record", record_then_rotate)
     monkeypatch.setattr(DingTalkTransport, "run", run)
     try:
         await manager.start_client(config.agent_id, "app", "secret")
@@ -301,9 +307,14 @@ async def test_connected_sdk_refuses_rotated_text_and_media_sources_before_new_e
             dingtalk_stream.AckMessage.STATUS_OK,
             dingtalk_stream.AckMessage.STATUS_SYSTEM_EXCEPTION,
         ]
-        assert len(enriched) == (1 if kind == "picture" else 0)
-        pipeline[-2].assert_awaited_once()
-        pipeline[-1].assert_awaited_once()
+        if kind == "text":
+            pipeline[-2].assert_awaited_once()
+            pipeline[-1].assert_awaited_once()
+        else:
+            # The callback only recorded the first message; the rotation refused the second before it could be recorded.
+            assert len(intakes.rows) == 1
+            pipeline[-2].assert_not_awaited()
+            pipeline[-1].assert_not_awaited()
     finally:
         await manager.stop_all()
 
@@ -317,19 +328,21 @@ async def test_message_without_an_id_is_acknowledged_before_any_replay_check_dow
     agent_id, effects = uuid4(), []
     connection_config(monkeypatch, agent_id, "dingtalk")
 
+    intakes = MemoryDingTalkIntakes()
+
     async def replay(event):
         effects.append(("replay", event.event_key))
         return False
 
-    async def media(**kwargs):
+    async def media(*args, **kwargs):
         effects.append(("media", None))
-        return "hello", None, None
 
     async def accept(**kwargs):
         effects.append(("accept", kwargs["native"].event_key))
 
-    monkeypatch.setattr(dingtalk_media, "is_channel_event_replay", replay)
-    monkeypatch.setattr(dingtalk_media, "_process_media_message", media)
+    monkeypatch.setattr(submissions, "hold_channel_event", replay)
+    monkeypatch.setattr(dingtalk_intake, "dingtalk_intake_dao", intakes)
+    monkeypatch.setattr(dingtalk_media, "download_dingtalk_media", media)
     monkeypatch.setattr(dingtalk, "process_dingtalk_message", accept)
     # When: two different messages of one conversation arrive without an ID, then a normal one
     acknowledgements = await deliver(
@@ -341,10 +354,11 @@ async def test_message_without_an_id_is_acknowledged_before_any_replay_check_dow
             bot_message(kind, "third", msgId="native-1"),
         ],
     )
-    # Then: all three are acknowledged, and only the one with an ID reached replay check, download and acceptance
+    # Then: all three are acknowledged, and only the one with an ID reached the replay check and was recorded or accepted
     key = '["app","chat-id","native-1"]'
     assert acknowledgements == [dingtalk_stream.AckMessage.STATUS_OK] * 3
-    assert effects == ([("accept", key)] if kind == "text" else [("replay", key), ("media", None), ("accept", key)])
+    assert effects == ([("accept", key)] if kind == "text" else [("replay", key)])
+    assert [row.intake.event_key for row in intakes.rows] == ([] if kind == "text" else [key])
 
 
 @pytest.mark.parametrize("kind", ["text", "picture"])
@@ -363,13 +377,7 @@ async def test_unlinked_sender_is_acknowledged_and_ignored_but_any_other_refusal
     config.channel_type = ChannelType.DINGTALK
     config.app_id, config.app_secret = "app", "secret"
     *_, persist, enqueue = pipeline
-    downloads, reserve = [], AsyncMock(return_value=True)
-
-    async def media(**kwargs):
-        downloads.append(kwargs["source"])
-        return "hello", None, None
-
-    monkeypatch.setattr(dingtalk_media, "_process_media_message", media)
+    reserve = AsyncMock(return_value=True)
     monkeypatch.setattr(submissions.channel_event_receipt_dao, "reserve", reserve)
     if refusal == "unbound":
         monkeypatch.setattr(binding.channel_user_service, "_find_org_member", AsyncMock(return_value=None))
@@ -377,9 +385,9 @@ async def test_unlinked_sender_is_acknowledged_and_ignored_but_any_other_refusal
         monkeypatch.setattr(binding, "check_agent_access", AsyncMock(side_effect=HTTPException(403)))
     # When
     acknowledgements = await deliver(monkeypatch, config.agent_id, [bot_message(kind, msgId="native-1")])
-    # Then: only the unlinked sender is acknowledged; nothing was downloaded, reserved, stored or queued either way
+    # Then: only the unlinked sender is acknowledged; nothing was recorded, reserved, stored or queued either way
     assert acknowledgements == [code]
-    assert downloads == []
+    assert installed_intakes().rows == []
     reserve.assert_not_awaited()
     persist.assert_not_awaited()
     enqueue.assert_not_awaited()
@@ -409,50 +417,3 @@ async def test_dispatch_rejects_unavailable_acceptance_loop(unavailable):
     finally:
         if loop is not None and unavailable == "stopped":
             loop.close()
-
-
-async def test_download_file_signals_oversize_and_permanent_failures_but_lets_a_5xx_propagate(monkeypatch):
-    # Given: a provider that serves 503, 403 and an oversize body from three URLs
-    def handler(request):
-        if request.url.path == "/unavailable":
-            return httpx.Response(503)
-        if request.url.path == "/forbidden":
-            return httpx.Response(403)
-        return httpx.Response(200, content=b"x" * 16)
-
-    serve(monkeypatch, handler)
-    # When / Then: oversize has its own signal, a 5xx keeps its retry signal, an expired URL still reports None
-    with pytest.raises(httpx.HTTPStatusError):
-        await dingtalk_media._download_file("https://files.invalid/unavailable", 1024)
-    assert await dingtalk_media._download_file("https://files.invalid/forbidden", 1024) is None
-    with pytest.raises(MediaTooLargeError):
-        await dingtalk_media._download_file("https://files.invalid/large", 8)
-    assert await dingtalk_media._download_file("https://files.invalid/large", 16) == b"x" * 16
-
-
-async def test_download_file_lets_a_timeout_propagate(monkeypatch):
-    # Given
-    def handler(request):
-        raise httpx.ReadTimeout("slow provider", request=request)
-
-    serve(monkeypatch, handler)
-    # When / Then
-    with pytest.raises(httpx.ReadTimeout):
-        await dingtalk_media._download_file("https://files.invalid/slow", 1024)
-
-
-async def test_media_download_url_lookup_lets_a_5xx_propagate_and_reports_a_refusal_as_none(monkeypatch):
-    # Given: DingTalk answers the lookup with 503, then a 403 error body, then a download URL
-    answers = iter(
-        [
-            httpx.Response(503, text="<html>bad gateway</html>"),
-            httpx.Response(403, json={"code": "Forbidden.AccessDenied"}),
-            httpx.Response(200, json={"downloadUrl": "https://files.invalid/f"}),
-        ]
-    )
-    serve(monkeypatch, lambda _: next(answers))
-    # When / Then
-    with pytest.raises(httpx.HTTPStatusError):
-        await dingtalk_media._get_media_download_url("token", "code", "robot")
-    assert await dingtalk_media._get_media_download_url("token", "code", "robot") is None
-    assert await dingtalk_media._get_media_download_url("token", "code", "robot") == "https://files.invalid/f"
