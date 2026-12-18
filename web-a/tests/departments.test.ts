@@ -4,17 +4,20 @@ import { MutationObserver, QueryClient, QueryObserver } from '@tanstack/react-qu
 import { z } from 'zod'
 
 import { ownMutationOptions } from '../src/hooks/session-mutation.ts'
-import { createDepartment, deleteDepartment, listDepartments, mergeDepartment, previewDepartmentDeletion, previewDepartmentMerge, type DepartmentsResponse } from '../src/lib/departments-api.ts'
+import { createDepartment, deleteDepartment, listDepartmentsPage, mergeDepartment, previewDepartmentDeletion, previewDepartmentMerge, type DepartmentsPage } from '../src/lib/departments-api.ts'
 import { ApiError } from '../src/lib/http.ts'
 import { StaleSessionError } from '../src/lib/session-policy.ts'
+import { departmentPageKey, departmentPageOptions } from '../src/pages/users-department-assignment-options.ts'
 import { deleteDepartmentOptions } from '../src/pages/users-department-mutations.ts'
 import { createFixture, assertForwardsCancellation } from './helpers.ts'
 
 const department = { id: 'department/a +?', tenant_id: 'tenant &a', name: 'Operations', description: '  Escalations\nBilling questions  ', created_at: '2026-10-18T00:00:00Z' }
 const input = { tenantId: department.tenant_id, departmentId: department.id }
 const queryKey = ['admin-departments', input.tenantId]
-const directory: DepartmentsResponse = {
-  departments: [department, { ...department, id: 'engineering', name: 'Engineering' }],
+const pageKey = departmentPageKey(input.tenantId, '', null)
+const directory: DepartmentsPage = {
+  items: [department, { ...department, id: 'engineering', name: 'Engineering' }],
+  next_cursor: null,
 }
 
 const mergeSelection = { tenantId: '86b8142b-31e6-44ab-a35e-e10998037030', sourceId: department.id, destinationId: '64c0b6ca-0312-42aa-996d-ff606043337a' }
@@ -26,13 +29,120 @@ const mergeResult = {
   source_agent_grant_count: 4, destination_agent_grant_count: 5, overlapping_agent_grant_count: 2,
 }
 
-test('list retains exact non-null department descriptions', async (t) => {
+test('a directory page request is bounded and scoped by limit, search, cursor and tenant, and forwards cancellation', async (t) => {
   // Given
-  t.mock.method(globalThis, 'fetch', async () => Response.json(directory))
+  const controller = new AbortController()
+  const page = { items: directory.items, next_cursor: 'next/1+=' }
+  const fetch = t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, _options?: RequestInit) => Response.json(page))
   // When
-  const result = await listDepartments(input.tenantId)
+  const result = await listDepartmentsPage({ tenantId: input.tenantId, search: 'Ops & Eng', cursor: 'cursor/1+=' }, controller.signal)
   // Then
+  const [url, options] = fetch.mock.calls[0]?.arguments ?? []
+  assert.equal(url, '/api/departments/page?limit=20&search=Ops+%26+Eng&cursor=cursor%2F1%2B%3D&tenant_id=tenant+%26a')
+  assertForwardsCancellation(options?.signal, controller)
+  assert.deepEqual(result, page)
+})
+
+test('the first unfiltered page sends only the limit and the tenant and retains exact descriptions', async (t) => {
+  // Given
+  const fetch = t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, _options?: RequestInit) => Response.json(directory))
+  // When
+  const result = await listDepartmentsPage({ tenantId: input.tenantId, search: '', cursor: null })
+  // Then
+  assert.equal(fetch.mock.calls[0]?.arguments[0], '/api/departments/page?limit=20&tenant_id=tenant+%26a')
   assert.deepEqual(result, directory)
+})
+
+test('an opaque continuation of exactly 1024 characters is accepted', async (t) => {
+  // Given
+  const page = { items: directory.items, next_cursor: 'c'.repeat(1024) }
+  t.mock.method(globalThis, 'fetch', async () => Response.json(page))
+  // When / Then
+  assert.deepEqual(await listDepartmentsPage({ tenantId: input.tenantId, search: '', cursor: null }), page)
+})
+
+for (const body of [
+  { items: directory.items },
+  { items: directory.items, next_cursor: '' },
+  { items: directory.items, next_cursor: 'c'.repeat(1025) },
+  { items: directory.items, next_cursor: 7 },
+  { items: 'none', next_cursor: null },
+  { departments: directory.items },
+]) {
+  test(`a directory page rejects the malformed envelope ${JSON.stringify(body).slice(0, 60)}`, async (t) => {
+    // Given
+    t.mock.method(globalThis, 'fetch', async () => Response.json(body))
+    // When / Then
+    await assert.rejects(listDepartmentsPage({ tenantId: input.tenantId, search: '', cursor: null }), z.ZodError)
+  })
+}
+
+for (const description of [null, undefined, 42]) {
+  test(`directory page rejects malformed description ${description}`, async (t) => {
+    // Given
+    t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [{ ...department, description }], next_cursor: null }))
+    // When / Then
+    await assert.rejects(listDepartmentsPage({ tenantId: input.tenantId, search: '', cursor: null }), z.ZodError)
+  })
+}
+
+const pageRead = { tenantId: input.tenantId, search: '', cursor: null }
+const rows = (count: number) => Array.from({ length: count }, (_, index) => ({ ...department, id: `department-${index}`, name: `Department ${index}` }))
+
+test('a directory page of exactly twenty departments is accepted', async (t) => {
+  // Given
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ items: rows(20), next_cursor: null }))
+  // When / Then
+  assert.equal((await listDepartmentsPage(pageRead)).items.length, 20)
+})
+
+test('a directory page of twenty-one departments is rejected', async (t) => {
+  // Given
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ items: rows(21), next_cursor: null }))
+  // When / Then
+  await assert.rejects(listDepartmentsPage(pageRead), z.ZodError)
+})
+
+for (const [label, row] of [
+  ['an empty id', { ...department, id: '' }],
+  ['no id', { ...department, id: undefined }],
+  ['an empty name', { ...department, name: '' }],
+  ['no name', { ...department, name: undefined }],
+  ['another company', { ...department, tenant_id: 'tenant-b' }],
+] as const) {
+  test(`a directory page rejects a department with ${label}`, async (t) => {
+    // Given
+    t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [department, row], next_cursor: null }))
+    // When / Then
+    await assert.rejects(listDepartmentsPage(pageRead), z.ZodError)
+  })
+}
+
+test('directory pages cache by tenant, search and position and a late previous-company response stays in its own entry', async (t) => {
+  // Given
+  const client = new QueryClient()
+  t.after(() => client.clear())
+  const other = 'tenant-b'
+  const beta = { ...department, id: 'beta', tenant_id: other, name: 'Beta' }
+  const late = Promise.withResolvers<Response>()
+  const started = Promise.withResolvers<void>()
+  t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => {
+    if (new URL(String(url), 'https://example.test').searchParams.get('tenant_id') !== input.tenantId) return Response.json({ items: [beta], next_cursor: null })
+    started.resolve()
+    return late.promise
+  })
+  const keys = [pageKey, departmentPageKey(input.tenantId, 'eng', null), departmentPageKey(input.tenantId, '', 'cursor-2'), departmentPageKey(other, '', null)]
+  // When
+  const previous = client.fetchQuery(departmentPageOptions(input.tenantId, '', null))
+  await started.promise
+  const current = await client.fetchQuery(departmentPageOptions(other, '', null))
+  late.resolve(Response.json(directory))
+  await previous
+  // Then
+  assert.equal(new Set(keys.map((key) => JSON.stringify(key))).size, keys.length)
+  assert.deepEqual(current.items, [beta])
+  assert.deepEqual(client.getQueryData(departmentPageKey(other, '', null)), current)
+  assert.deepEqual(client.getQueryData(pageKey), directory)
 })
 
 for (const description of [undefined, '', '  Billing\n\nEscalations  ']) {
@@ -46,15 +156,6 @@ for (const description of [undefined, '', '  Billing\n\nEscalations  ']) {
     // Then
     assert.deepEqual(JSON.parse(String(fetch.mock.calls[0]?.arguments[1]?.body)), payload)
     assert.deepEqual(result, created)
-  })
-}
-
-for (const description of [null, undefined, 42]) {
-  test(`directory rejects malformed description ${description}`, async (t) => {
-    // Given
-    t.mock.method(globalThis, 'fetch', async () => Response.json({ ...directory, departments: [{ ...department, description }] }))
-    // When / Then
-    await assert.rejects(listDepartments(input.tenantId), z.ZodError)
   })
 }
 
@@ -139,16 +240,17 @@ test('delete sends the encoded tenant-scoped DELETE and accepts an empty 204', a
   assert.equal(result, undefined)
 })
 
-test('successful deletion prunes the owned directory and invalidates even inactive assignment pages and user details', async (t) => {
+test('successful deletion prunes every cached directory page and invalidates even inactive assignment pages and user details', async (t) => {
   // Given
   const client = new QueryClient()
   t.after(() => client.clear())
+  const pages = [pageKey, departmentPageKey(input.tenantId, 'eng', null), departmentPageKey(input.tenantId, '', 'cursor-2')]
   const ownedKeys = [
-    queryKey, [...queryKey, 'assignments', ['member-a']], [...queryKey, 'assignments', ['member-b']],
+    ...pages, [...queryKey, 'assignments', ['member-a']], [...queryKey, 'assignments', ['member-b']],
     ['admin-users', input.tenantId], ['admin-users', input.tenantId, 'page', 'search', 1, 0],
     ['admin-user', 'member-a'], ['admin-user', 'member-c'],
   ]
-  const unrelatedKeys = [['admin-departments', 'tenant-b', 'assignments', ['member-b']], ['admin-users', 'tenant-b', 'page']]
+  const unrelatedKeys = [departmentPageKey('tenant-b', '', null), ['admin-departments', 'tenant-b', 'assignments', ['member-b']], ['admin-users', 'tenant-b', 'page']]
   for (const key of [...ownedKeys, ...unrelatedKeys]) client.setQueryData(key, directory)
   t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 204 }))
   const { policy } = createFixture()
@@ -156,7 +258,7 @@ test('successful deletion prunes the owned directory and invalidates even inacti
   // When
   await observer.mutate(input)
   // Then
-  assert.deepEqual(client.getQueryData(queryKey), { departments: [directory.departments[1]] })
+  for (const key of pages) assert.deepEqual(client.getQueryData(key), { items: [directory.items[1]], next_cursor: null })
   for (const key of ownedKeys) assert.equal(client.getQueryState(key)?.isInvalidated, true)
   for (const key of unrelatedKeys) {
     assert.deepEqual(client.getQueryData(key), directory)
@@ -167,9 +269,9 @@ test('successful deletion prunes the owned directory and invalidates even inacti
 test('confirmed deletion finishes while directory reconciliation remains pending', { timeout: 1000 }, async (t) => {
   // Given
   const client = new QueryClient()
-  const refreshed = Promise.withResolvers<DepartmentsResponse>()
-  client.setQueryData(queryKey, directory)
-  const query = new QueryObserver(client, { queryKey, queryFn: () => refreshed.promise, staleTime: Infinity })
+  const refreshed = Promise.withResolvers<DepartmentsPage>()
+  client.setQueryData(pageKey, directory)
+  const query = new QueryObserver(client, { queryKey: pageKey, queryFn: () => refreshed.promise, staleTime: Infinity })
   const unsubscribe = query.subscribe(() => {})
   t.after(() => { refreshed.resolve(directory); unsubscribe(); client.clear() })
   t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 204 }))
@@ -179,7 +281,7 @@ test('confirmed deletion finishes while directory reconciliation remains pending
   // Then
   assert.equal(observer.getCurrentResult().status, 'success')
   assert.equal(query.getCurrentResult().isFetching, true)
-  assert.equal(client.getQueryData<DepartmentsResponse>(queryKey)?.departments.length, 1)
+  assert.equal(client.getQueryData<DepartmentsPage>(pageKey)?.items.length, 1)
 })
 
 for (const status of [403, 404, 409, 503]) {
@@ -187,15 +289,15 @@ for (const status of [403, 404, 409, 503]) {
     // Given
     const client = new QueryClient()
     t.after(() => client.clear())
-    client.setQueryData(queryKey, directory)
+    client.setQueryData(pageKey, directory)
     t.mock.method(globalThis, 'fetch', async () => Response.json({ detail: 'Department could not be deleted' }, { status }))
     const observer = new MutationObserver(client, deleteDepartmentOptions(client))
     // When
     const pending = observer.mutate(input)
     // Then
     await assert.rejects(pending, (error) => error instanceof ApiError && error.status === status)
-    assert.deepEqual(client.getQueryData(queryKey), directory)
-    assert.equal(client.getQueryState(queryKey)?.isInvalidated, false)
+    assert.deepEqual(client.getQueryData(pageKey), directory)
+    assert.equal(client.getQueryState(pageKey)?.isInvalidated, false)
   })
 }
 
@@ -205,7 +307,7 @@ for (const status of [204, 403]) {
     const { policy } = createFixture()
     const client = new QueryClient()
     t.after(() => client.clear())
-    const keys = [queryKey, ['admin-users', input.tenantId, 'page'], ['admin-user', 'member-a']]
+    const keys = [pageKey, ['admin-users', input.tenantId, 'page'], ['admin-user', 'member-a']]
     for (const key of keys) client.setQueryData(key, directory)
     const response = Promise.withResolvers<Response>()
     const started = Promise.withResolvers<void>()

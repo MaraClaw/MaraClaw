@@ -5,10 +5,10 @@ import { z } from 'zod'
 
 import { ownMutationOptions } from '../src/hooks/session-mutation.ts'
 import { createSessionQueryScope } from '../src/hooks/session-query-client.ts'
-import { mergeDepartment, previewDepartmentMerge, type DepartmentsResponse } from '../src/lib/departments-api.ts'
+import { mergeDepartment, previewDepartmentMerge, type DepartmentsPage } from '../src/lib/departments-api.ts'
 import { ApiError } from '../src/lib/http.ts'
 import { StaleSessionError } from '../src/lib/session-policy.ts'
-import { departmentAssignmentsOptions } from '../src/pages/users-department-assignment-options.ts'
+import { departmentAssignmentsOptions, departmentPageKey } from '../src/pages/users-department-assignment-options.ts'
 import { mergeDepartmentOptions } from '../src/pages/users-department-mutations.ts'
 import { createFixture } from './helpers.ts'
 
@@ -18,9 +18,11 @@ const other = { ...source, id: '10000000-0000-4000-8000-000000000003', name: 'Fi
 const confirmationToken = `v1:${'6'.repeat(64)}`
 const input = { tenantId: source.tenant_id, sourceId: source.id, destinationId: destination.id, confirmationToken }
 const queryKey = ['admin-departments', input.tenantId]
+const pageKey = departmentPageKey(input.tenantId, '', null)
 const assignment = (user_id: string, department_id: string) => ({ user_id, department_id, tenant_id: source.tenant_id })
-const directory: DepartmentsResponse = {
-  departments: [source, destination, other],
+const directory: DepartmentsPage = {
+  items: [source, destination, other],
+  next_cursor: null,
 }
 
 for (const field of ['source', 'destination'] as const) {
@@ -68,7 +70,7 @@ test('merge refreshes inactive assignment pages and user details without touchin
   const client = new QueryClient()
   t.after(() => client.clear())
   const page = [...queryKey, 'assignments', ['source-only']]
-  const owned = [queryKey, page, ['admin-users', input.tenantId, 'page', 'search'], ['admin-user', 'unseen-user']]
+  const owned = [pageKey, page, ['admin-users', input.tenantId, 'page', 'search'], ['admin-user', 'unseen-user']]
   const unrelated = [['admin-departments', 'other-tenant', 'assignments', ['source-only']], ['admin-users', 'other-tenant', 'page']]
   for (const key of [...owned, ...unrelated]) client.setQueryData(key, directory)
   client.setQueryData(page, [assignment('source-only', source.id), assignment('source-only', other.id)])
@@ -78,7 +80,7 @@ test('merge refreshes inactive assignment pages and user details without touchin
   // When
   await observer.mutate(input)
   // Then
-  assert.deepEqual(client.getQueryData(queryKey), { departments: [result.destination, other] })
+  assert.deepEqual(client.getQueryData(pageKey), { items: [result.destination, other], next_cursor: null })
   const current = [assignment('source-only', destination.id), assignment('source-only', other.id)]
   const reopened = await client.fetchQuery({ queryKey: page, queryFn: async () => current, staleTime: Infinity })
   assert.deepEqual(reopened, current)
@@ -89,12 +91,33 @@ test('merge refreshes inactive assignment pages and user details without touchin
   }
 })
 
+test('merge into a destination outside the first page prunes the source, replaces the destination wherever cached and refreshes every page', async (t) => {
+  // Given
+  const client = new QueryClient()
+  t.after(() => client.clear())
+  const laterKey = departmentPageKey(input.tenantId, '', 'cursor/2+')
+  const searchKey = departmentPageKey(input.tenantId, 'eng', null)
+  client.setQueryData(pageKey, { items: [source, other], next_cursor: 'cursor/2+' })
+  client.setQueryData(laterKey, { items: [destination], next_cursor: null })
+  client.setQueryData(searchKey, { items: [destination], next_cursor: null })
+  t.mock.method(globalThis, 'fetch', async () => Response.json(result))
+  const { policy } = createFixture()
+  const observer = new MutationObserver(client, ownMutationOptions(policy, policy.capture(), mergeDepartmentOptions(client)))
+  // When
+  await observer.mutate(input)
+  // Then
+  assert.deepEqual(client.getQueryData(pageKey), { items: [other], next_cursor: 'cursor/2+' })
+  assert.deepEqual(client.getQueryData(laterKey), { items: [result.destination], next_cursor: null })
+  assert.deepEqual(client.getQueryData(searchKey), { items: [result.destination], next_cursor: null })
+  for (const key of [pageKey, laterKey, searchKey]) assert.equal(client.getQueryState(key)?.isInvalidated, true)
+})
+
 test('confirmed merge finishes without waiting for directory reconciliation', { timeout: 1000 }, async (t) => {
   // Given
   const client = new QueryClient()
-  client.setQueryData(queryKey, directory)
-  const refreshed = Promise.withResolvers<DepartmentsResponse>()
-  const query = new QueryObserver(client, { queryKey, queryFn: () => refreshed.promise, staleTime: Infinity })
+  client.setQueryData(pageKey, directory)
+  const refreshed = Promise.withResolvers<DepartmentsPage>()
+  const query = new QueryObserver(client, { queryKey: pageKey, queryFn: () => refreshed.promise, staleTime: Infinity })
   const unsubscribe = query.subscribe(() => {})
   t.after(() => { refreshed.resolve(directory); unsubscribe(); client.clear() })
   t.mock.method(globalThis, 'fetch', async () => Response.json(result))
@@ -104,7 +127,7 @@ test('confirmed merge finishes without waiting for directory reconciliation', { 
   // Then
   assert.equal(observer.getCurrentResult().status, 'success')
   assert.equal(query.getCurrentResult().isFetching, true)
-  assert.equal(client.getQueryData<DepartmentsResponse>(queryKey)?.departments.some((item) => item.id === source.id), false)
+  assert.equal(client.getQueryData<DepartmentsPage>(pageKey)?.items.some((item) => item.id === source.id), false)
 })
 
 for (const status of [403, 404, 409, 422, 503]) {
@@ -112,15 +135,15 @@ for (const status of [403, 404, 409, 422, 503]) {
     // Given
     const client = new QueryClient()
     t.after(() => client.clear())
-    client.setQueryData(queryKey, directory)
+    client.setQueryData(pageKey, directory)
     const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ detail: 'Merge rejected' }, { status }))
     const observer = new MutationObserver(client, mergeDepartmentOptions(client))
     // When
     const pending = observer.mutate(input)
     // Then
     await assert.rejects(pending, (error) => error instanceof ApiError && error.status === status)
-    assert.deepEqual(client.getQueryData(queryKey), directory)
-    assert.equal(client.getQueryState(queryKey)?.isInvalidated, false)
+    assert.deepEqual(client.getQueryData(pageKey), directory)
+    assert.equal(client.getQueryState(pageKey)?.isInvalidated, false)
     assert.equal(fetch.mock.callCount(), 1)
   })
 }
@@ -131,7 +154,7 @@ for (const status of [200, 403, 409]) {
     const { policy } = createFixture()
     const client = new QueryClient()
     t.after(() => client.clear())
-    const keys = [queryKey, ['admin-users', input.tenantId, 'page'], ['admin-user', 'overlap']]
+    const keys = [pageKey, ['admin-users', input.tenantId, 'page'], ['admin-user', 'overlap']]
     for (const key of keys) client.setQueryData(key, directory)
     const response = Promise.withResolvers<Response>()
     const started = Promise.withResolvers<void>()
