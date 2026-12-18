@@ -3264,6 +3264,19 @@ CREATE TABLE IF NOT EXISTS document_ocr_checkpoints (
     CHECK ((scope = 'enterprise') = (tenant_id IS NOT NULL))
 );
 
+-- When each owner, an agent or a company's knowledge base, last had a job claimed. A claim serves the due job of the
+-- owner served longest ago (one never served goes first), so a bulk import cannot keep every other owner waiting.
+-- An owner is the job's scope and its agent_id or tenant_id: the two ids come from different tables and may be equal.
+-- It has no foreign key on purpose: a claim holds its job row when it stamps its owner, and a key would make it wait
+-- for the agent or tenant row, which the deletion of that owner holds while it waits for the job row. The retention
+-- purge forgets the stamps older than its cutoff, deleted owners' too.
+CREATE TABLE IF NOT EXISTS document_ocr_turns (
+    scope TEXT NOT NULL CHECK (scope IN ('agent', 'enterprise')),
+    owner_id UUID NOT NULL,
+    served_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    PRIMARY KEY (scope, owner_id)
+);
+
 CREATE TABLE IF NOT EXISTS broadcast_submissions (
     id UUID PRIMARY KEY,
     tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,

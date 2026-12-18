@@ -117,6 +117,16 @@ async def fill(agent_id: UUID, count: int, *, prefix: str = "a") -> list[NewDocu
     return scans
 
 
+async def two_agents_with_two_scans(db: PersistenceDB) -> tuple[UUID, UUID]:
+    """Two agents with two due scans each, under ``first/`` and ``second/``, the first agent's queued first."""
+    _, first = await owner(db)
+    _, second = await owner(db)
+    _ = await fill(first, 2, prefix="first")
+    _ = await fill(second, 2, prefix="second")
+    await make_due(db)
+    return first, second
+
+
 async def waiting_on_a_lock(db: PersistenceDB) -> bool:
     """Whether a backend of this database is blocked on a lock that another transaction holds."""
     waiting = await db.admin.fetchval(
@@ -763,6 +773,193 @@ async def test_a_lapsed_lease_past_the_attempt_limit_fails_the_job_instead_of_ru
     assert (row["state"], row["last_error"]) == (DocumentOcrState.FAILED, "attempt_limit")
 
 
+async def claim_order(db: PersistenceDB, count: int) -> list[str]:
+    """The storage keys of the next ``count`` claims, in the order they were made."""
+    return [(await claim_one(db)).storage_key for _ in range(count)]
+
+
+async def test_a_small_owners_scan_is_claimed_right_after_the_first_job_of_a_bulk_import(
+    broadcast_db: PersistenceDB,
+) -> None:
+    # Given an agent that queued six scans, and another that queued one scan after them.
+    _, importer = await owner(broadcast_db)
+    _, invoice = await owner(broadcast_db)
+    _ = await fill(importer, 6, prefix="import")
+    _ = await fill(invoice, 1, prefix="invoice")
+    await make_due(broadcast_db)
+    # When workers claim one job after another.
+    # Then the invoice waits for one import job, not six, and the import goes on in its own order.
+    assert await claim_order(broadcast_db, 4) == ["import/0.pdf", "invoice/0.pdf", "import/1.pdf", "import/2.pdf"]
+
+
+async def test_claims_alternate_between_owners_that_have_work_due(broadcast_db: PersistenceDB) -> None:
+    # Given two agents with two due scans each, the first agent's queued first.
+    _ = await two_agents_with_two_scans(broadcast_db)
+    # When workers claim one job after another, then the owners take turns.
+    assert await claim_order(broadcast_db, 4) == ["first/0.pdf", "second/0.pdf", "first/1.pdf", "second/1.pdf"]
+
+
+async def test_rotation_keeps_the_due_order_inside_each_owner(broadcast_db: PersistenceDB) -> None:
+    # Given two agents with two due scans each, where the first agent's second scan came due long before its first.
+    _ = await two_agents_with_two_scans(broadcast_db)
+    await broadcast_db.admin.execute(
+        "UPDATE document_ocr_jobs SET available_at = available_at - interval '1 day' WHERE storage_key = 'first/1.pdf'"
+    )
+    # When workers claim one job after another, then each owner's scans follow its own due order, the owners in turn.
+    assert await claim_order(broadcast_db, 4) == ["first/1.pdf", "second/0.pdf", "first/0.pdf", "second/1.pdf"]
+
+
+async def test_a_lapsed_lease_does_not_put_its_owner_back_ahead_of_the_owners_served_since(
+    broadcast_db: PersistenceDB,
+) -> None:
+    # Given two agents with one due scan each, the first agent's queued first, and a worker that claimed it and died.
+    _, first = await owner(broadcast_db)
+    _, second = await owner(broadcast_db)
+    _ = await fill(first, 1, prefix="first")
+    _ = await fill(second, 1, prefix="second")
+    await make_due(broadcast_db)
+    now = await database_now(broadcast_db)
+    assert (await claim_one(broadcast_db, at=now)).storage_key == "first/0.pdf"
+    # When its lease lapses and workers claim again.
+    lapsed = now + timedelta(seconds=LEASE_SECONDS)
+    again = [await claim_one(broadcast_db, at=lapsed) for _ in range(2)]
+    # Then the agent that was not served goes first, and the lapsed scan runs again after it, on its second attempt.
+    assert [(claim.storage_key, claim.attempts) for claim in again] == [("second/0.pdf", 1), ("first/0.pdf", 2)]
+
+
+async def test_the_rotation_survives_a_worker_restart_and_a_baseline_rerun(broadcast_db: PersistenceDB) -> None:
+    # Given an agent with two due scans, another with one, and a worker that claimed the first agent's first.
+    _, first = await owner(broadcast_db)
+    _, second = await owner(broadcast_db)
+    _ = await fill(first, 2, prefix="first")
+    _ = await fill(second, 1, prefix="second")
+    await make_due(broadcast_db)
+    assert (await claim_one(broadcast_db)).storage_key == "first/0.pdf"
+    # When the workers restart: the baseline runs again and every connection is opened anew.
+    await bootstrap_db.main()
+    await broadcast_db.restart()
+    # Then the agent that was not served goes next, and the first agent after it.
+    assert await claim_order(broadcast_db, 2) == ["second/0.pdf", "first/1.pdf"]
+
+
+async def test_a_claim_that_skips_a_locked_job_takes_the_next_owners_first_scan(broadcast_db: PersistenceDB) -> None:
+    # Given two agents with two due scans each, and the first agent's first row locked by another worker's open claim.
+    _ = await two_agents_with_two_scans(broadcast_db)
+    async with connection_ctx() as db:
+        await db.execute("SELECT id FROM document_ocr_jobs WHERE storage_key = 'first/0.pdf' FOR UPDATE")
+        # When a worker claims, then it takes the other agent's first scan, not the first agent's second, and never waits.
+        with anyio.fail_after(2):
+            claim = await claim_one(broadcast_db)
+    assert claim.storage_key == "second/0.pdf"
+
+
+async def test_simultaneous_claims_split_between_owners_and_never_share_a_job(broadcast_db: PersistenceDB) -> None:
+    # Given two agents with four due scans each.
+    _, first = await owner(broadcast_db)
+    _, second = await owner(broadcast_db)
+    _ = await fill(first, 4, prefix="first")
+    _ = await fill(second, 4, prefix="second")
+    await make_due(broadcast_db)
+    now = await database_now(broadcast_db)
+    claimed: list[DocumentOcrJobRecord] = []
+
+    async def take() -> None:
+        won = await jobs.claim(lease_seconds=LEASE_SECONDS, max_attempts=MAX_ATTEMPTS, now=now)
+        assert won is not None
+        claimed.append(won)
+
+    # When four workers claim at once.
+    async with anyio.create_task_group() as tasks:
+        for _ in range(4):
+            tasks.start_soon(take)
+    # Then every job went to one worker, and each agent got two: no bulk import took all four.
+    assert len({claim.id for claim in claimed}) == 4
+    assert Counter(claim.agent_id for claim in claimed) == {first: 2, second: 2}
+
+
+async def test_an_agent_and_a_company_with_one_id_take_turns_like_any_two_owners(broadcast_db: PersistenceDB) -> None:
+    # Given an agent and a company that are one UUID, with two due scans each, the agent's queued first.
+    shared = await agent_and_company_with_one_id(broadcast_db)
+    _ = await fill(shared, 2, prefix="agent")
+    for index in range(2):
+        await admit(new_job(tenant_id=shared, storage_key=f"company/{index}.pdf"))
+    await make_due(broadcast_db)
+    # When workers claim one job after another, then the two owners alternate: neither is served as the other.
+    assert await claim_order(broadcast_db, 4) == ["agent/0.pdf", "company/0.pdf", "agent/1.pdf", "company/1.pdf"]
+
+
+def scan_of(scope: DocumentScope, owner_id: UUID, key: str) -> NewDocumentOcrJob:
+    return (
+        new_job(agent_id=owner_id, storage_key=key)
+        if scope == DocumentScope.AGENT
+        else new_job(tenant_id=owner_id, storage_key=key)
+    )
+
+
+@pytest.mark.parametrize("deleted", [DocumentScope.AGENT, DocumentScope.ENTERPRISE])
+async def test_deleting_one_of_two_owners_with_one_id_leaves_the_other_its_scans_and_its_limit(
+    broadcast_db: PersistenceDB, deleted: DocumentScope
+) -> None:
+    # Given an agent and a company that are one UUID, each holding its limit of due scans and each served once.
+    shared = await agent_and_company_with_one_id(broadcast_db)
+    for index in range(OWNER_OUTSTANDING_LIMIT):
+        await admit(new_job(agent_id=shared, storage_key=f"agent/{index}.pdf"))
+        await admit(new_job(tenant_id=shared, storage_key=f"company/{index}.pdf"))
+    await make_due(broadcast_db)
+    assert await claim_order(broadcast_db, 2) == ["agent/0.pdf", "company/0.pdf"]
+    # When one of them is deleted.
+    if deleted == DocumentScope.AGENT:
+        await broadcast_db.admin.execute("DELETE FROM agents WHERE id = %(id)s", {"id": shared})
+        kept, prefix = DocumentScope.ENTERPRISE, "company"
+    else:
+        await tenant_dao.delete_cascade(shared)
+        kept, prefix = DocumentScope.AGENT, "agent"
+    # Then the other still holds every scan it had and so its limit, and goes on in its own order.
+    assert await outstanding_by_scope(broadcast_db) == {kept.value: OWNER_OUTSTANDING_LIMIT}
+    assert await jobs.enqueue(scan_of(kept, shared, "more/0.pdf")) == DocumentOcrAdmission.CAPACITY
+    assert await claim_order(broadcast_db, 2) == [f"{prefix}/1.pdf", f"{prefix}/2.pdf"]
+
+
+async def test_the_purge_forgets_the_turn_of_each_owner_on_its_own_age_for_owners_with_one_id(
+    broadcast_db: PersistenceDB,
+) -> None:
+    # Given an agent and a company that are one UUID, served in turn with the purge cutoff between the two turns.
+    shared = await agent_and_company_with_one_id(broadcast_db)
+    await admit(new_job(agent_id=shared, storage_key="agent/0.pdf"))
+    await admit(new_job(tenant_id=shared, storage_key="company/0.pdf"))
+    await make_due(broadcast_db)
+    assert (await claim_one(broadcast_db)).storage_key == "agent/0.pdf"
+    cutoff = await database_now(broadcast_db)
+    assert (await claim_one(broadcast_db)).storage_key == "company/0.pdf"
+    # When the agent is deleted and the purge runs.
+    await broadcast_db.admin.execute("DELETE FROM agents WHERE id = %(id)s", {"id": shared})
+    _ = await jobs.purge_settled(older_than=cutoff, limit=10)
+    # Then only the company's turn is left: the agent's was older than the cutoff and the company's was not.
+    turns = await broadcast_db.admin.fetchall("SELECT scope, owner_id FROM document_ocr_turns")
+    assert [(row["scope"], row["owner_id"]) for row in turns] == [("enterprise", shared)]
+
+
+@pytest.mark.parametrize("scope", [DocumentScope.AGENT, DocumentScope.ENTERPRISE])
+async def test_a_claim_is_not_held_up_by_the_row_of_an_owner_whose_deletion_is_open(
+    broadcast_db: PersistenceDB, scope: DocumentScope
+) -> None:
+    # Given a due scan, and the deletion of its owner open: it holds the owner's row and has not reached the jobs yet.
+    tenant_id, agent_id = await owner(broadcast_db)
+    owner_id = agent_id if scope == DocumentScope.AGENT else tenant_id
+    lock_owner_row = {
+        DocumentScope.AGENT: "SELECT id FROM agents WHERE id = %(id)s FOR UPDATE",
+        DocumentScope.ENTERPRISE: "SELECT id FROM tenants WHERE id = %(id)s FOR UPDATE",
+    }[scope]
+    await admit(scan_of(scope, owner_id, "doomed/0.pdf"))
+    await make_due(broadcast_db)
+    async with connection_ctx() as db:
+        await db.execute(lock_owner_row, {"id": owner_id})
+        # When a worker claims the scan meanwhile, then it does not wait for that row.
+        with anyio.fail_after(5):
+            claim = await claim_one(broadcast_db)
+    assert claim.storage_key == "doomed/0.pdf"
+
+
 def input_of(job: NewDocumentOcrJob) -> DocumentOcrInput:
     return DocumentOcrInput(job.scope, job.agent_id, job.tenant_id, job.storage_key, job.content_sha256)
 
@@ -1191,23 +1388,9 @@ async def test_a_job_whose_agent_was_deleted_during_the_ocr_writes_no_sidecar(
     assert await states(broadcast_db) == []
 
 
-async def test_the_loop_claims_a_queued_scan_and_writes_its_sidecar(
-    broadcast_db: PersistenceDB, seams: tuple[FakeStorage, FakeOCR, FakeSection], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Given a scan queued through the service, and a loop whose sleeps the test controls.
-    storage, _, _ = seams
-    _, agent_id = await owner(broadcast_db)
-    assert await enqueue_document_ocr(
-        scope=DocumentScope.AGENT,
-        agent_id=agent_id,
-        tenant_id=None,
-        storage_key=KEY,
-        sidecar_keys=SIDECARS,
-        filename="scan.pdf",
-        content_sha256=hashlib.sha256(ORIGINAL).hexdigest(),
-        size_bytes=len(ORIGINAL),
-    )
-    await make_due(broadcast_db)
+@asynccontextmanager
+async def drained_loop(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[OwnedTasks]:
+    """Run the worker loop on sleeps the test controls, and yield once it has claimed all that was due and idles."""
     pacer = Pacer()
     monkeypatch.setattr(worker, "sleep", pacer.sleep)
     tasks = OwnedTasks()
@@ -1218,19 +1401,77 @@ async def test_the_loop_claims_a_queued_scan_and_writes_its_sidecar(
         progress_budget_seconds=worker.PROGRESS_BUDGET_SECONDS,
     )
     try:
-        # When the loop reaches its idle poll.
         while True:
             await pacer.parked()
             if pacer.waits[-1] == worker.get_settings().DOCUMENT_OCR_POLL_SECONDS:
                 break
+        yield tasks
+    finally:
+        await tasks.stop()
+
+
+async def test_the_loop_claims_a_queued_scan_and_writes_its_sidecar(
+    broadcast_db: PersistenceDB, seams: tuple[FakeStorage, FakeOCR, FakeSection], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a scan queued through the service.
+    storage, _, _ = seams
+    _, agent_id = await owner(broadcast_db)
+    assert (
+        await enqueue_document_ocr(
+            scope=DocumentScope.AGENT,
+            agent_id=agent_id,
+            tenant_id=None,
+            storage_key=KEY,
+            sidecar_keys=SIDECARS,
+            filename="scan.pdf",
+            content_sha256=hashlib.sha256(ORIGINAL).hexdigest(),
+            size_bytes=len(ORIGINAL),
+        )
+        == DocumentOcrAdmission.ADMITTED
+    )
+    await make_due(broadcast_db)
+    # When the loop reaches its idle poll.
+    async with drained_loop(monkeypatch) as tasks:
         # Then the job is done, its sidecar exists and the bytes' result names it.
         assert storage.files[SIDECARS[0]] == SCANNED_TEXT
         assert await result_of(new_job(agent_id=agent_id)) == DocumentOcrResult(
             DocumentOcrState.DONE, PUBLISHED, SIDECARS
         )
         assert tasks.ready()
-    finally:
-        await tasks.stop()
+
+
+async def test_the_loop_serves_the_owners_in_turn(
+    broadcast_db: PersistenceDB, seams: tuple[FakeStorage, FakeOCR, FakeSection], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an agent that queued three scans and another that queued one after them, every original stored.
+    storage, ocr, _ = seams
+    _, importer = await owner(broadcast_db)
+    _, invoice = await owner(broadcast_db)
+    for agent_id, name in [
+        (importer, "import-0"),
+        (importer, "import-1"),
+        (importer, "import-2"),
+        (invoice, "invoice-0"),
+    ]:
+        key = f"{name}/scan.pdf"
+        storage.files[key] = ORIGINAL
+        await admit(
+            replace(
+                new_job(agent_id=agent_id, storage_key=key), filename=f"{name}.pdf", sidecar_keys=(f"{name}/scan.md",)
+            )
+        )
+    await make_due(broadcast_db)
+    # When the loop works through the queue.
+    async with drained_loop(monkeypatch) as tasks:
+        # Then the other agent's scan was read after one import scan, not after all three, and every scan is done.
+        assert [filename for _, filename in ocr.calls] == [
+            "import-0.pdf",
+            "invoice-0.pdf",
+            "import-1.pdf",
+            "import-2.pdf",
+        ]
+        assert await states(broadcast_db) == [DocumentOcrState.DONE] * 4
+        assert tasks.ready()
 
 
 def checkpoint_of(
