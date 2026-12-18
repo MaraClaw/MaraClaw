@@ -121,6 +121,18 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_l
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_llm_models_tenant_chatgpt_subscription
 	ON llm_models (tenant_id) WHERE auth_kind = 'chatgpt_subscription'$ddl$);
 
+-- Who owns the refresh of a subscription login (Grok, ChatGPT): one attempt per model, claimed by the one caller that is
+-- talking to the identity provider. It holds the claim token, a digest of the stored credential the claim was made on
+-- (a hash of the two stored ciphertexts, never a credential) and the lease the claim lives under. An attempt whose
+-- digest still matches the row and whose lease ran out was cut off after the provider may have spent the single-use
+-- refresh token: nobody refreshes the row again until a new sign-in changes its credential. It leaves with its model.
+CREATE TABLE IF NOT EXISTS llm_model_refresh_attempts (
+	model_id UUID PRIMARY KEY REFERENCES llm_models (id) ON DELETE CASCADE,
+	claim_token UUID NOT NULL,
+	credential_digest TEXT NOT NULL,
+	lease_expires_at TIMESTAMP WITH TIME ZONE NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS okr_alignments (
 	id UUID NOT NULL, 
 	source_type VARCHAR(20) NOT NULL, 

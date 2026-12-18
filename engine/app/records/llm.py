@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 from uuid import UUID
 
 from app.core.json_types import (
@@ -101,3 +102,31 @@ class SubscriptionRenewalCandidate:
             has_refresh_token=bool(row.get("has_refresh_token")),
             access_marker=str_from_row(row.get("access_marker")),
         )
+
+
+class RefreshState(StrEnum):
+    """What a caller finds when it claims the refresh of a subscription login."""
+
+    CLAIMED = "claimed"
+    LIVE = "live"
+    UNRESOLVED = "unresolved"
+
+
+@dataclass(frozen=True, slots=True)
+class RefreshFence:
+    """The claim one refresh holds on its row; ending, abandoning or settling it takes this token."""
+
+    model_id: UUID
+    token: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class RefreshClaim:
+    """The answer to a claim: ``fence`` is set exactly when the caller owns the refresh (``CLAIMED``).
+
+    ``LIVE`` means another caller is refreshing the row now. ``UNRESOLVED`` means an earlier refresh was cut off after
+    the provider may have spent the single-use refresh token: it is never taken over, only a new sign-in ends it.
+    """
+
+    state: RefreshState
+    fence: RefreshFence | None = None

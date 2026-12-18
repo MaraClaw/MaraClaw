@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from datetime import timedelta
 from typing import ClassVar, final, override
 from uuid import UUID, uuid4
 
@@ -12,7 +13,7 @@ from app.core.logging import logger
 from app.core.stored_credentials import StoredCredentialError, open_credential, seal_credential
 from app.dao.base import BaseDAO
 from app.dao.credential_contexts import model_key_context
-from app.records.llm import LLMModelRecord, SubscriptionRenewalCandidate
+from app.records.llm import LLMModelRecord, RefreshClaim, RefreshFence, RefreshState, SubscriptionRenewalCandidate
 
 _LLM_COLUMNS = (
     "id",
@@ -36,6 +37,17 @@ _LLM_COLUMNS = (
     "created_at",
     "updated_at",
 )
+
+# The credential a refresh attempt was made on, as the hash of the two stored ciphertexts (``m`` is the model row): the
+# attempt is for this credential only, and a new sign-in or an edit of either secret ends its claim on the row.
+_CREDENTIAL_DIGEST = (
+    "encode(sha256(convert_to(COALESCE(m.api_key_encrypted, '') || chr(10) || "
+    "COALESCE(m.refresh_token_encrypted, ''), 'UTF8')), 'hex')"
+)
+
+# A digest of the stored access token (``m`` is the model row). It changes exactly when the row is persisted with a new
+# token, so the renewal loop reads a refresh or a new sign-in off it, whatever the new expiry.
+_ACCESS_MARKER = "md5(m.api_key_encrypted)"
 
 
 @final
@@ -185,7 +197,7 @@ class LLMModelDAO(BaseDAO[LLMModelRecord]):
             rows = await db.fetchall(
                 "SELECT m.id, m.tenant_id, m.label, m.auth_kind, m.token_expires_at, m.updated_at, "
                 "COALESCE(m.refresh_token_encrypted, '') <> '' AS has_refresh_token, "
-                "md5(m.api_key_encrypted) AS access_marker "
+                f"{_ACCESS_MARKER} AS access_marker "
                 "FROM llm_models m JOIN tenants t ON t.id = m.tenant_id "
                 "WHERE m.enabled IS TRUE AND t.is_active IS TRUE "
                 "AND m.auth_kind IN ('grok_subscription', 'chatgpt_subscription') "
@@ -195,6 +207,81 @@ class LLMModelDAO(BaseDAO[LLMModelRecord]):
                 "ORDER BY m.tenant_id, m.id"
             )
             return [SubscriptionRenewalCandidate.from_row(row) for row in rows]
+
+    async def access_marker(self, model_id: UUID) -> str | None:
+        """The marker of the row's stored access token as the renewal listing carries it; None when the row is gone."""
+        async with self.session() as db:
+            sql = f"SELECT {_ACCESS_MARKER} FROM llm_models m WHERE m.id = %(id)s"
+            marker = await db.fetchval(sql, {"id": model_id})
+            return None if marker is None else str_from_row(marker)
+
+    async def claim_refresh(self, model_id: UUID, lease: timedelta) -> RefreshClaim:
+        """Claim the refresh of a subscription row, or learn why it cannot be had.
+
+        One statement arbitrates every replica: the row takes the claim when it has no attempt or its attempt was made
+        on a credential the row no longer holds. Otherwise the attempt on record decides, and is never touched: a live
+        lease is another caller still refreshing (``LIVE``); a lapsed or abandoned one was cut off after the provider
+        may have spent the single-use refresh token (``UNRESOLVED``), so nobody takes it over and the token is never
+        presented twice. The lease is counted on the database clock.
+        """
+        token = uuid4()
+        async with self.session() as db:
+            claimed = await db.fetchval(
+                "INSERT INTO llm_model_refresh_attempts AS a (model_id, claim_token, credential_digest, lease_expires_at) "
+                f"SELECT m.id, %(token)s, {_CREDENTIAL_DIGEST}, clock_timestamp() + %(lease)s "
+                "FROM llm_models m WHERE m.id = %(id)s "
+                "ON CONFLICT (model_id) DO UPDATE SET claim_token = EXCLUDED.claim_token, "
+                "credential_digest = EXCLUDED.credential_digest, lease_expires_at = EXCLUDED.lease_expires_at "
+                "WHERE a.credential_digest <> EXCLUDED.credential_digest RETURNING TRUE",
+                {"id": model_id, "token": token, "lease": lease},
+            )
+            if claimed:
+                return RefreshClaim(RefreshState.CLAIMED, RefreshFence(model_id, token))
+            lapsed = await db.fetchval(
+                "SELECT lease_expires_at <= clock_timestamp() FROM llm_model_refresh_attempts WHERE model_id = %(id)s",
+                {"id": model_id},
+            )
+        return RefreshClaim(RefreshState.UNRESOLVED if lapsed else RefreshState.LIVE)
+
+    async def refresh_in_flight(self, model_id: UUID) -> bool:
+        """Whether a caller is refreshing the row now: an attempt on its current credential with an unexpired lease."""
+        async with self.session() as db:
+            return bool(
+                await db.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM llm_model_refresh_attempts a JOIN llm_models m ON m.id = a.model_id "
+                    "WHERE a.model_id = %(id)s AND a.lease_expires_at > clock_timestamp() "
+                    f"AND a.credential_digest = {_CREDENTIAL_DIGEST})",
+                    {"id": model_id},
+                )
+            )
+
+    async def end_refresh(self, fence: RefreshFence) -> bool:
+        """End the claim: it settled with the token write, or the provider proved it spent nothing.
+
+        False when the row's attempt is no longer this claim's (a new sign-in ended it or another credential replaced it).
+        """
+        async with self.session() as db:
+            return bool(
+                await db.fetchval(
+                    "DELETE FROM llm_model_refresh_attempts WHERE model_id = %(id)s AND claim_token = %(token)s "
+                    "RETURNING TRUE",
+                    {"id": fence.model_id, "token": fence.token},
+                )
+            )
+
+    async def abandon_refresh(self, fence: RefreshFence) -> None:
+        """Leave the claim on record, over: the provider may have spent the refresh token and the outcome is unknown."""
+        async with self.session() as db:
+            await db.execute(
+                "UPDATE llm_model_refresh_attempts SET lease_expires_at = clock_timestamp() "
+                "WHERE model_id = %(id)s AND claim_token = %(token)s",
+                {"id": fence.model_id, "token": fence.token},
+            )
+
+    async def supersede_refresh(self, model_id: UUID) -> None:
+        """A new sign-in replaced the credential: whatever attempt the row had is over, claimed or unresolved."""
+        async with self.session() as db:
+            await db.execute("DELETE FROM llm_model_refresh_attempts WHERE model_id = %(id)s", {"id": model_id})
 
 
 llm_model_dao = LLMModelDAO()
