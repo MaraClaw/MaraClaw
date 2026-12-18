@@ -44,8 +44,10 @@ async def start_workspace_mirror_worker() -> None:
     is retried in place with capped backoff, resumes from the same cursor and never beats. When there is no durable
     store to mirror into (local storage, or the mirror disabled) the loop keeps beating and sleeping without paging.
 
-    Each agent's last full storage listing stays in this loop's memory for its next pass; a round drops the listings of
-    agents it did not page, and a restarted loop starts with none.
+    Each agent's last full storage listing, and the walk of a guest tree too large for one pass, stay in this loop's
+    memory for the agent's next pass. A pass is bounded, so such a tree takes several rounds and every other agent still
+    gets its turn in between. A round releases what it holds of the agents it did not page, the end of the loop
+    (cancellation or shutdown) closes every walk, and a restarted loop starts with none and walks again.
     """
     progress = loop_progress()
     failures = 0
@@ -53,30 +55,35 @@ async def start_workspace_mirror_worker() -> None:
     listings = RemoteListings()
     paged: set[UUID] = set()
     new_trace_id()
-    while True:
-        if durable_store() is None:
+    try:
+        while True:
+            if durable_store() is None:
+                progress.beat()
+                await sleep(get_settings().WORKSPACE_MIRROR_INTERVAL_SECONDS)
+                continue
+            try:
+                page = await agent_dao.list_workspace_mirror_page(cursor, PAGE_SIZE)
+            except (DbError, PsycopgError, OSError) as exc:
+                logger.warning("[WorkspaceMirror] listing agents failed; will retry: {}", type(exc).__name__)
+                await sleep(
+                    capped_backoff(failures, base_seconds=DB_RETRY_BASE_SECONDS, cap_seconds=DB_RETRY_CAP_SECONDS)
+                )
+                failures += 1
+                continue
+            failures = 0
+            paged.update(agent.id for agent in page)
+            await _mirror_page(page, progress.beat, listings)
             progress.beat()
+            if len(page) == PAGE_SIZE:
+                cursor = page[-1].id
+                continue
+            cursor = None
+            listings.retain(paged)
+            paged.clear()
             await sleep(get_settings().WORKSPACE_MIRROR_INTERVAL_SECONDS)
-            continue
-        try:
-            page = await agent_dao.list_workspace_mirror_page(cursor, PAGE_SIZE)
-        except (DbError, PsycopgError, OSError) as exc:
-            logger.warning("[WorkspaceMirror] listing agents failed; will retry: {}", type(exc).__name__)
-            await sleep(capped_backoff(failures, base_seconds=DB_RETRY_BASE_SECONDS, cap_seconds=DB_RETRY_CAP_SECONDS))
-            failures += 1
-            continue
-        failures = 0
-        paged.update(agent.id for agent in page)
-        await _mirror_page(page, progress.beat, listings)
-        progress.beat()
-        if len(page) == PAGE_SIZE:
-            cursor = page[-1].id
-            continue
-        cursor = None
-        listings.retain(paged)
-        paged.clear()
-        await sleep(get_settings().WORKSPACE_MIRROR_INTERVAL_SECONDS)
-        new_trace_id()
+            new_trace_id()
+    finally:
+        listings.close()
 
 
 def _claim(waiting: list[AgentRecord], busy: set[UUID | None]) -> AgentRecord | None:
@@ -125,5 +132,7 @@ async def _mirror(agent: AgentRecord, listings: RemoteListings) -> None:
     try:
         if await AsyncPath(agent_state_dir(agent.id)).is_dir():
             _ = await mirror_agent(agent, listings)
+        else:
+            listings.release(agent.id)
     except Exception as exc:
         logger.bind(exception_type=type(exc).__name__).warning("[WorkspaceMirror] mirroring failed agent={}", agent.id)
