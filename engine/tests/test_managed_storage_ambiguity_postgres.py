@@ -1,10 +1,13 @@
 """Ambiguous provider outcomes, cancellation, restart and ledger outages (opt-in ``MARACLAW_TEST_POSTGRES_DSN``)."""
 
 import hashlib
+from collections.abc import Mapping
 from contextlib import AsyncExitStack
+from typing import cast, override
 
 import anyio
 import pytest
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 from agent_deletion_fixtures import deletion_scenario
@@ -14,12 +17,15 @@ from app.db.session import connection_ctx
 from app.services.storage_runtime import quota_ledger
 from app.services.storage_runtime.quota_errors import (
     StorageAccountingUnavailableError,
+    StorageDeleteIncompleteError,
     StorageKeyPendingError,
 )
 from app.services.storage_runtime.quota_keys import ManagedKey
 from app.services.storage_runtime.quota_ledger import Reservation, reserve_write
+from app.services.storage_runtime.quota_s3 import ManagedS3StorageBackend
 from managed_storage_fixtures import DRAFT, REPORT, StorageWorld, quota_world
-from s3_wire_server import Gate, PutFault
+from runtime_storage_fixtures import figures
+from s3_wire_server import DeleteFault, Gate, PutFault
 
 __all__ = ["deletion_scenario", "quota_world"]
 
@@ -252,3 +258,132 @@ async def test_a_move_whose_copy_may_have_landed_reports_nothing_and_loses_nothi
 
     assert (world.stored(report), world.stored(draft), await world.usage(agent)) == (b"r" * 100, b"d" * 300, 600)
     assert (await world.revisions(agent), world.invalidated) == ([], [])
+
+
+class ImpatientBackend(ManagedS3StorageBackend):
+    """The production managed backend with a read timeout short enough for a test to wait out."""
+
+    @override
+    def _endpoint_config(self, retries: Mapping[str, int | str] | None = None) -> Config:
+        return cast("Config", super()._endpoint_config(retries).merge(Config(read_timeout=0.3)))
+
+
+async def test_a_write_in_flight_is_reported_apart_from_one_whose_outcome_is_unknown(quota_world: StorageWorld):
+    world = quota_world
+    world.scale(LIMIT, CEILING)
+    agent = await world.agent()
+    settled, flying, lost = (world.key(agent, name) for name in ("settled.bin", "flying.bin", "lost.bin"))
+    await world.backend.write_bytes(settled, b"s" * 100)
+    world.s3.state.put_faults[lost] = "reject_500"
+    with pytest.raises(StorageKeyPendingError):
+        await world.backend.write_bytes(lost, b"l" * 150)
+    gate = world.s3.state.gates[flying] = Gate()
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(world.backend.write_bytes, flying, b"f" * 200)
+        try:
+            assert await anyio.to_thread.run_sync(gate.arrived.wait, 10)
+            in_flight = figures(charged_bytes=450, pending_keys=1, pending_bytes=200, unknown_keys=1, unknown_bytes=150)
+            assert await world.charges(agent) == in_flight
+        finally:
+            gate.release.set()
+    assert await world.charges(agent) == figures(charged_bytes=450, unknown_keys=1, unknown_bytes=150)
+
+
+@pytest.mark.parametrize("fault", ["reject_500", "apply_then_500"])
+@pytest.mark.parametrize(("before", "after"), [(300, 100), (200, 200), (100, 250)], ids=["smaller", "same", "larger"])
+async def test_an_overwrite_that_may_have_landed_is_charged_at_the_larger_of_the_old_and_new_size(
+    quota_world: StorageWorld, before: int, after: int, fault: PutFault
+):
+    world = quota_world
+    world.scale(LIMIT, CEILING)
+    agent = await world.agent()
+    key = world.key(agent)
+    await world.backend.write_bytes(key, b"o" * before)
+    assert await world.charges(agent) == figures(charged_bytes=before)
+    world.s3.state.put_faults[key] = fault
+    with pytest.raises(StorageKeyPendingError):
+        await world.backend.write_bytes(key, b"n" * after)
+    charged = max(before, after)
+    assert await world.charges(agent) == figures(charged_bytes=charged, unknown_keys=1, unknown_bytes=charged)
+
+
+async def test_a_write_that_times_out_stays_unknown_while_a_lookup_finds_nothing(quota_world: StorageWorld):
+    world = quota_world
+    world.scale(LIMIT, CEILING)
+    agent = await world.agent()
+    key = world.key(agent)
+    impatient = ImpatientBackend(
+        bucket="bucket", prefix="", endpoint_url=world.s3.endpoint, access_key_id="key", secret_access_key="secret"
+    )
+    gate = world.s3.state.gates[key] = Gate()
+    try:
+        with pytest.raises(StorageKeyPendingError):
+            await impatient.write_bytes(key, b"a" * 300)
+        assert world.stored(key) is None
+        assert await world.charges(agent) == figures(charged_bytes=300, unknown_keys=1, unknown_bytes=300)
+    finally:
+        gate.release.set()
+        impatient.lane.close()
+
+
+async def test_a_partial_delete_reports_only_the_keys_whose_outcome_is_unknown(quota_world: StorageWorld):
+    world = quota_world
+    world.scale(LIMIT, CEILING)
+    agent = await world.agent()
+    confirmed, kept, gone = (world.key(agent, name) for name in ("confirmed", "kept", "gone"))
+    for key in (confirmed, kept, gone):
+        await world.backend.write_bytes(key, b"x" * 200)
+    world.s3.state.delete_faults[kept] = "reject_500"
+    world.s3.state.delete_faults[gone] = "apply_then_500"
+    await world.backend.delete(confirmed)
+    for key in (kept, gone):
+        with pytest.raises(StorageKeyPendingError):
+            await world.backend.delete(key)
+    assert await world.charges(agent) == figures(charged_bytes=400, unknown_keys=2, unknown_bytes=400)
+
+
+async def test_a_tree_delete_leaves_a_refused_key_settled_and_a_held_key_in_flight(quota_world: StorageWorld):
+    world = quota_world
+    world.scale(LIMIT, CEILING)
+    agent = await world.agent()
+    keys = [world.key(agent, f"tree/{number}") for number in range(4)]
+    for key in keys:
+        await world.backend.write_bytes(key, b"x" * 100)
+    world.s3.state.refused_deletes.add(keys[1])
+    held = await reserve_write(ManagedKey(agent, "tree/2"), 300, "0" * 32)
+    assert isinstance(held, Reservation)
+    with pytest.raises(StorageDeleteIncompleteError):
+        await world.backend.delete_tree(f"{agent}/tree")
+    assert set(world.s3.state.objects) == {keys[1], keys[2]}
+    assert await world.charges(agent) == figures(charged_bytes=400, pending_keys=1, pending_bytes=300)
+
+
+@pytest.mark.parametrize(("fault", "unresolved"), [("reject_500", 1), (None, 0)], ids=["unresolved", "confirmed"])
+async def test_a_delete_of_a_key_never_written_is_a_zero_byte_key_only_while_it_is_unresolved(
+    quota_world: StorageWorld, fault: DeleteFault | None, unresolved: int
+):
+    world = quota_world
+    world.scale(LIMIT, CEILING)
+    agent = await world.agent()
+    key = world.key(agent, "never-written.bin")
+    if fault is None:
+        await world.backend.delete(key)
+    else:
+        world.s3.state.delete_faults[key] = fault
+        with pytest.raises(StorageKeyPendingError):
+            await world.backend.delete(key)
+    assert await world.charges(agent) == figures(unknown_keys=unresolved)
+
+
+async def test_the_company_runtime_inventory_shows_what_the_provider_never_confirmed(quota_world: StorageWorld):
+    world = quota_world
+    world.scale(LIMIT, CEILING)
+    agent = await world.agent()
+    key = world.key(agent)
+    await world.backend.write_bytes(key, b"o" * 300)
+    world.s3.state.put_faults[key] = "apply_then_drop"
+    with pytest.raises(StorageKeyPendingError):
+        await world.backend.write_bytes(key, b"n" * 100)
+    shown = figures(charged_bytes=300, unknown_keys=1, unknown_bytes=300)
+    assert await world.charges(agent) == shown
+    assert await world.inventory(agent) == shown
