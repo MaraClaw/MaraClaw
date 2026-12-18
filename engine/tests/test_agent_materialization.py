@@ -10,16 +10,30 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from typing import override
+from typing import cast, override
 from unittest.mock import AsyncMock
 
 import pytest
+from pywhales import DockerClient
+from tests.skill_replacement_fixtures import (
+    NEW,
+    OLD,
+    World,
+    interrupt_replacement,
+    make_world,
+    replacement,
+    save_as_editor,
+    settled_version,
+    tree,
+)
 
 from app.dao.workspace_mirror_entry_dao import workspace_mirror_entry_dao
+from app.records.agent import AgentRecord
 from app.services import agent_manager as module, agent_materialize, workspace_mirror_sides
-from app.services.agent_manager import AgentManager
+from app.services.agent_manager import AgentManager, _GuestModels
 from app.services.storage_runtime.base import MaterializedFile, StorageBackend, StorageEntry
 from app.services.storage_runtime.local import LocalStorageBackend
+from app.services.storage_runtime.skill_journal import journal_dir, unfinished_skill_folders
 from app.services.workspace_mirror_local import MARKER, complete_generation, read_or_create_generation
 from sqlite_guest_fixtures import running_sqlite_guest
 
@@ -374,3 +388,263 @@ async def test_a_start_pull_with_no_durable_store_never_scans(tmp_path: Path, mo
     await agent_materialize.pull_durable_state(uuid.uuid4(), agent_dir)
 
     assert not (agent_dir / MARKER).exists()
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["storage-beside-the-guest", "storage-is-the-guest"])
+@pytest.mark.parametrize(("event", "when"), [(1, "before"), (1, "after"), (3, "after")])
+async def test_a_start_settles_an_interrupted_skill_replacement_before_the_guest_reads_its_tree(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, shared: bool, event: int, when: str
+) -> None:
+    # Given local storage, or storage with the mirror off, and a replacement whose process stopped part way.
+    world = await make_world(monkeypatch, tmp_path, shared=shared)
+    await interrupt_replacement(world, event, when)
+
+    # When the guest starts and its directory is materialized.
+    _ = await AgentManager.__new__(AgentManager)._materialize_agent_dir(world.agent_id)
+
+    # Then the guest holds one whole version, exactly as storage does, and nothing is left to settle.
+    expected = settled_version(event, when)
+    assert tree(world.guest) == expected
+    assert tree(world.durable) == expected
+    assert not unfinished_skill_folders(world.ws)
+
+
+async def test_a_start_leaves_the_folder_of_a_blocked_replacement_alone_and_materializes_the_rest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given a stopped replacement, an editor who rewrote one of its files in storage, and an unrelated stored file.
+    world = await make_world(monkeypatch, tmp_path)
+    await interrupt_replacement(world, 1, "after")
+    edit = b"changed by a teammate\n"
+    await world.storage.write_bytes(f"{world.agent_id}/skills/reporting/SKILL.md", edit)
+    await world.storage.write_text(f"{world.agent_id}/soul.md", "soul")
+
+    # When the guest starts and its directory is materialized.
+    _ = await AgentManager.__new__(AgentManager)._materialize_agent_dir(world.agent_id)
+
+    # Then the guest never consumes that folder and the edit survives, but everything else arrives.
+    assert tree(world.guest) == OLD
+    assert (world.durable / "SKILL.md").read_bytes() == edit
+    assert (world.ws / "soul.md").read_text() == "soul"
+    assert unfinished_skill_folders(world.ws) == {"reporting"}
+
+
+async def _start(world: World, how: str) -> None:
+    """Start the guest by one of the two paths that read its tree: the pull before it, and the materialization."""
+    if how == "pull":
+        await agent_materialize.pull_durable_state(world.agent_id, world.ws)
+    else:
+        _ = await AgentManager.__new__(AgentManager)._materialize_agent_dir(world.agent_id)
+
+
+@pytest.mark.parametrize("how", ["pull", "materialize"])
+async def test_a_start_is_refused_while_a_blocked_replacement_left_the_guests_own_files_half_changed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, how: str
+) -> None:
+    # Given storage that is the guest's own tree, a replacement that stopped after its second change, and an editor who
+    # then deleted SKILL.md: the folder holds old and new files, and nothing may be overwritten to settle it.
+    world = await make_world(monkeypatch, tmp_path, shared=True)
+    await interrupt_replacement(world, 1, "after")
+    (world.guest / "SKILL.md").unlink()
+    half_changed = tree(world.guest)
+    assert half_changed == {"scripts/old.py": OLD["scripts/old.py"], "scripts/report.py": NEW["scripts/report.py"]}
+
+    # When the guest starts.
+    with pytest.raises(agent_materialize.WorkspaceRestoreError, match="reporting"):
+        await _start(world, how)
+
+    # Then the start is refused, and the files, the editor's deletion and the evidence are exactly as they were.
+    assert tree(world.guest) == half_changed
+    assert unfinished_skill_folders(world.ws) == {"reporting"}
+
+
+async def test_a_refused_start_goes_on_once_the_blocked_replacement_can_be_settled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given a start refused for a half changed folder of the guest's own tree.
+    world = await make_world(monkeypatch, tmp_path, shared=True)
+    await interrupt_replacement(world, 1, "after")
+    (world.guest / "SKILL.md").unlink()
+    with pytest.raises(agent_materialize.WorkspaceRestoreError):
+        await _start(world, "materialize")
+
+    # When the editor saves SKILL.md again, with the bytes the replacement was to write, and the guest starts again.
+    save_as_editor(world.guest / "SKILL.md", NEW["SKILL.md"])
+    await _start(world, "materialize")
+
+    # Then the replacement was finished around the editor's file, and nothing is left to settle.
+    assert tree(world.guest) == NEW
+    assert not unfinished_skill_folders(world.ws)
+
+
+@pytest.mark.parametrize("how", ["pull", "materialize"])
+async def test_a_start_is_refused_while_the_plan_of_a_replacement_in_the_guests_own_files_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, how: str
+) -> None:
+    # Given storage that is the guest's own tree, a replacement that stopped part way, and a plan that the journal
+    # can no longer read.
+    world = await make_world(monkeypatch, tmp_path, shared=True)
+    await interrupt_replacement(world, 1, "after")
+    plan = journal_dir(world.ws, "reporting") / "plan.json"
+    _ = plan.write_text("{")
+    half_changed = tree(world.guest)
+
+    # When the guest starts.
+    with pytest.raises(agent_materialize.WorkspaceRestoreError, match="reporting"):
+        await _start(world, how)
+
+    # Then the start is refused, since nothing says the guest's files are whole, and the journal is left as it was.
+    assert tree(world.guest) == half_changed
+    assert plan.read_text() == "{"
+    assert unfinished_skill_folders(world.ws) == {"reporting"}
+
+
+async def test_a_start_pull_goes_on_while_a_blocked_replacement_leaves_the_guests_files_whole(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given storage beside the guest's tree, a stopped replacement, and an editor who rewrote one of its files there.
+    world = await make_world(monkeypatch, tmp_path)
+    await interrupt_replacement(world, 1, "after")
+    edit = b"changed by a teammate\n"
+    await world.storage.write_bytes(f"{world.agent_id}/skills/reporting/SKILL.md", edit)
+
+    # When the guest's start pulls durable state.
+    await _start(world, "pull")
+
+    # Then the guest keeps its whole old skill, the edit survives in storage, and the folder is still unsettled.
+    assert tree(world.guest) == OLD
+    assert (world.durable / "SKILL.md").read_bytes() == edit
+    assert unfinished_skill_folders(world.ws) == {"reporting"}
+
+
+async def test_a_start_with_the_mirror_on_keeps_even_the_unmirrored_files_of_a_blocked_folder_out_of_the_guest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given a mirror over the durable store, and a replacement whose new folder holds a file the mirror does not own,
+    # stopped right after that file was written.
+    world = await make_world(monkeypatch, tmp_path)
+    monkeypatch.setattr(agent_materialize, "durable_store", lambda: world.storage)
+    await interrupt_replacement(
+        world, 3, "after", [*replacement(), {"path": "references/.cache", "content": "new cache\n"}]
+    )
+
+    # And an editor who then rewrote SKILL.md in storage, so the replacement can neither finish nor be undone.
+    edit = b"changed by a teammate\n"
+    await world.storage.write_bytes(f"{world.agent_id}/skills/reporting/SKILL.md", edit)
+
+    # When the guest starts and its directory is materialized.
+    await _start(world, "materialize")
+
+    # Then the guest never consumes any of that folder, the unmirrored file included, and the edit survives.
+    assert (world.durable / "references" / ".cache").read_bytes() == b"new cache\n"
+    assert tree(world.guest) == OLD
+    assert (world.durable / "SKILL.md").read_bytes() == edit
+    assert unfinished_skill_folders(world.ws) == {"reporting"}
+
+
+def _keeping_manager(monkeypatch: pytest.MonkeyPatch) -> tuple[AgentManager, list[str]]:
+    """A manager whose two steps after the skill gate only record themselves, for a start that keeps the guest's state."""
+    manager = AgentManager.__new__(AgentManager)
+    steps: list[str] = []
+
+    def install_config(_agent: AgentRecord, _models: _GuestModels, _agent_dir: Path) -> None:
+        steps.append("install config")
+
+    def prepare_state(
+        _agent: AgentRecord, _models: _GuestModels, agent_dir: Path
+    ) -> tuple[Path, dict[str, str], list[tuple[str, str, str]]]:
+        steps.append("prepare state")
+        return agent_dir, {}, []
+
+    monkeypatch.setattr(manager, "_install_guest_config", install_config)
+    monkeypatch.setattr(manager, "_prepare_guest_state", prepare_state)
+    return manager, steps
+
+
+async def _keep_state(manager: AgentManager, world: World) -> None:
+    """The state step of a start that does not rehydrate, as an OpenClaw upgrade or an environment restart runs it."""
+    agent = AgentRecord(id=world.agent_id, name="Keeping", creator_id=uuid.uuid4())
+    _ = await manager._apply_guest_state(
+        agent,
+        _GuestModels(primary=None, fallback=None),
+        rehydrate=False,
+        client=cast("DockerClient", object()),
+        guest_image="openclaw:kept",
+    )
+
+
+@pytest.mark.parametrize("edited", [False, True], ids=["settleable", "blocked"])
+async def test_a_start_that_keeps_the_guests_state_is_refused_while_a_replacement_left_its_own_files_half_changed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, edited: bool
+) -> None:
+    # Given storage that is the guest's own tree, and a replacement that stopped after its second change: the folder
+    # holds old and new files, whether or not an editor deleted SKILL.md since.
+    world = await make_world(monkeypatch, tmp_path, shared=True)
+    await interrupt_replacement(world, 1, "after")
+    if edited:
+        (world.guest / "SKILL.md").unlink()
+    half_changed = tree(world.guest)
+    journal = tree(journal_dir(world.ws, "reporting"))
+    manager, steps = _keeping_manager(monkeypatch)
+
+    # When the guest is restarted on its state as it is.
+    with pytest.raises(agent_materialize.WorkspaceRestoreError, match="reporting"):
+        await _keep_state(manager, world)
+
+    # Then the start is refused before any state is written, and nothing was settled: the files and the journal are
+    # exactly as they were.
+    assert steps == []
+    assert tree(world.guest) == half_changed
+    assert tree(journal_dir(world.ws, "reporting")) == journal
+    assert unfinished_skill_folders(world.ws) == {"reporting"}
+
+
+async def test_a_start_that_keeps_the_guests_state_goes_on_while_a_replacement_leaves_its_own_files_whole(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given storage beside the guest's tree and a replacement that stopped after its second change.
+    world = await make_world(monkeypatch, tmp_path)
+    await interrupt_replacement(world, 1, "after")
+    manager, steps = _keeping_manager(monkeypatch)
+
+    # When the guest is restarted on its state as it is.
+    await _keep_state(manager, world)
+
+    # Then its state is applied as before, the guest's folder is the whole old skill, and the journal still waits.
+    assert steps == ["install config", "prepare state"]
+    assert tree(world.guest) == OLD
+    assert unfinished_skill_folders(world.ws) == {"reporting"}
+
+
+async def test_a_refused_start_that_keeps_the_guests_state_goes_on_once_the_journal_is_removed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given a start refused for a half changed folder of the guest's own tree.
+    world = await make_world(monkeypatch, tmp_path, shared=True)
+    await interrupt_replacement(world, 1, "after")
+    manager, steps = _keeping_manager(monkeypatch)
+    with pytest.raises(agent_materialize.WorkspaceRestoreError):
+        await _keep_state(manager, world)
+
+    # When a person gives the plan up by removing the folder's journal, and the guest is restarted again.
+    shutil.rmtree(journal_dir(world.ws, "reporting"))
+    await _keep_state(manager, world)
+
+    # Then the state is applied.
+    assert steps == ["install config", "prepare state"]
+
+
+async def test_pulling_durable_state_settles_an_interrupted_replacement_even_when_there_is_no_mirror(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given a replacement that stopped after every remote change, and a start with no durable store to pull from.
+    world = await make_world(monkeypatch, tmp_path)
+    await interrupt_replacement(world, 3, "after")
+    assert agent_materialize.durable_store() is None
+
+    # When the start pulls durable state.
+    await agent_materialize.pull_durable_state(world.agent_id, world.ws)
+
+    # Then the interrupted replacement is already settled, with one whole version in storage.
+    assert tree(world.durable) == settled_version(3, "after")
+    assert not unfinished_skill_folders(world.ws)
