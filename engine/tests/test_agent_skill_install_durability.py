@@ -674,3 +674,82 @@ async def test_settling_a_replacement_of_many_large_files_never_holds_more_than_
     assert unsettled == frozenset()
     assert tree(world.durable) == old
     assert peak < count * size // 4, f"settling held {peak} bytes at once"
+
+
+async def test_success_is_reported_only_after_the_new_skill_is_published_and_its_context_invalidated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given an old skill, a cached index, and a spy on the invalidation of the skills context.
+    from app.services.storage_runtime import skill_replacement
+
+    world = await _world(monkeypatch, tmp_path)
+    observed = await _cached_index(monkeypatch, world.agent_id)
+    invalidate = skill_replacement.invalidate_for_workspace_paths
+    seen: list[tuple[dict[str, bytes], dict[str, bytes]]] = []
+
+    async def spy(agent_id: uuid.UUID, *paths: str) -> None:
+        seen.append((tree(world.durable), tree(world.guest)))
+        await invalidate(agent_id, *paths)
+
+    monkeypatch.setattr(skill_replacement, "invalidate_for_workspace_paths", spy)
+
+    # When the skill is replaced.
+    result = await clawhub._install_skill(world.agent_id, world.ws, {"source": "reporting"})
+
+    # Then the invalidation ran once both copies were complete, before success was reported.
+    assert result.startswith("✅")
+    assert seen == [(NEW, NEW)]
+    assert await _cache_version(world.agent_id) != observed
+    assert not _unfinished(world.ws)
+
+
+async def test_a_failed_invalidation_is_not_success_and_the_next_start_finishes_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given a published install whose invalidation of the skills context fails.
+    from app.services.storage_runtime import skill_replacement
+
+    world = await _world(monkeypatch, tmp_path)
+    observed = await _cached_index(monkeypatch, world.agent_id)
+    invalidate = skill_replacement.invalidate_for_workspace_paths
+    failing = AsyncMock(side_effect=ConnectionError("cache unavailable"))
+    monkeypatch.setattr(skill_replacement, "invalidate_for_workspace_paths", failing)
+
+    # When the tool installs the skill.
+    result = await clawhub._install_skill(world.agent_id, world.ws, {"source": "reporting"})
+
+    # Then it does not claim success, the new version stays published, and the journal waits for the invalidation.
+    assert result.startswith("❌")
+    assert tree(world.durable) == NEW
+    assert tree(world.guest) == NEW
+    assert _unfinished(world.ws) == {"reporting"}
+    assert await _cache_version(world.agent_id) == observed
+
+    # When the cache is back and the next start recovers.
+    monkeypatch.setattr(skill_replacement, "invalidate_for_workspace_paths", invalidate)
+    await _restart(world.agent_id)
+
+    # Then the context is invalidated once and the journal is released with the new version in place.
+    assert not _unfinished(world.ws)
+    assert await _cache_version(world.agent_id) != observed
+    assert tree(world.guest) == NEW
+
+
+async def test_an_install_refuses_while_another_replacement_of_the_folder_is_running(
+    monkeypatch: pytest.MonkeyPatch, storage: LocalStorageBackend, tmp_path: Path
+) -> None:
+    # Given a live replacement of the same folder that holds its journal.
+    from app.services.storage_runtime.skill_journal import folder_guard
+
+    agent_id = uuid.uuid4()
+    ws = tmp_path / "live" / str(agent_id)
+    await _seed(storage, agent_id, ws)
+    before = _tree(ws / "skills" / "reporting")
+
+    # When another install of that folder is asked for.
+    async with folder_guard(ws, "reporting"):
+        result = await clawhub._install_skill(agent_id, ws, {"source": "reporting"})
+
+    # Then it is blocked, not failed, and nothing changed.
+    assert result.startswith("❌ Install blocked")
+    assert _tree(ws / "skills" / "reporting") == before
