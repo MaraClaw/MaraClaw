@@ -1,4 +1,4 @@
-"""Who the OKR agent tracks: each person once, the live agents it is linked to, and who already has an objective."""
+"""Who the OKR agent tracks in a company: each person and each live agent once, and who already has an objective."""
 
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
@@ -22,18 +22,20 @@ class TrackedPerson:
     provider_name: str | None
 
 
-async def tracked_people(okr_agent_id: UUID) -> list[TrackedPerson]:
-    """The OKR agent's active tracked people, one entry per person however many member rows they have.
+async def tracked_people(okr_agent_id: UUID, tenant_id: UUID) -> list[TrackedPerson]:
+    """The OKR agent's active tracked people of the company, one entry per person however many rows name them.
 
-    Rows sharing an external id are one person, and the row linked to a platform user wins; rows sharing a platform
-    user are one person too.
+    A member several relationships name is one person; so are rows sharing an external id (the row linked to a
+    platform user wins) and rows sharing a platform user. A relationship that names a member of another company
+    tracks no one. `app.dao.okr_gap_preview` repeats these rules in SQL: change them together.
     """
-    rows: list[TrackedPerson] = []
+    rows: dict[UUID, TrackedPerson] = {}
     for relationship in await agent_relationship_dao.list_for_agent_with_members_and_providers(okr_agent_id):
         member = relationship.member
-        if member is None or member.status != "active":
+        if member is None or member.tenant_id != tenant_id or member.status != "active":
             continue
-        rows.append(
+        _ = rows.setdefault(
+            member.id,
             TrackedPerson(
                 member.id,
                 member.name,
@@ -41,11 +43,11 @@ async def tracked_people(okr_agent_id: UUID) -> list[TrackedPerson]:
                 member.external_id,
                 member.avatar_url,
                 relationship.provider_name,
-            )
+            ),
         )
     best_by_external_id: dict[str, TrackedPerson] = {}
     unkeyed: list[TrackedPerson] = []
-    for person in rows:
+    for person in rows.values():
         if person.external_id in (None, ""):
             unkeyed.append(person)
             continue
@@ -68,8 +70,12 @@ def is_covered(person: TrackedPerson, covered_owner_ids: Collection[UUID]) -> bo
     return person.id in covered_owner_ids or (person.user_id is not None and person.user_id in covered_owner_ids)
 
 
-async def tracked_agents(okr_agent_id: UUID) -> Sequence[AgentRecord]:
-    """The agents the OKR agent tracks that are neither system agents nor stopped or failed."""
-    return await agent_agent_relationship_dao.list_target_agents(
+async def tracked_agents(okr_agent_id: UUID, tenant_id: UUID) -> Sequence[AgentRecord]:
+    """The agents of the company the OKR agent tracks that are neither system agents nor stopped or failed, each once.
+
+    A relationship that names an agent of another company tracks no one.
+    """
+    agents = await agent_agent_relationship_dao.list_target_agents(
         okr_agent_id, exclude_system=True, exclude_statuses=UNTRACKED_AGENT_STATUSES
     )
+    return list({agent.id: agent for agent in agents if agent.tenant_id == tenant_id}.values())

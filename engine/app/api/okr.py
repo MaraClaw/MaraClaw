@@ -972,7 +972,7 @@ async def members_without_okr(user: UserRecord = Depends(get_current_user)) -> M
     members_without_okr: list[MemberWithoutOkr] = []
 
     if okr_agent_id_val:
-        for person in await tracked_people(okr_agent_id_val):
+        for person in await tracked_people(okr_agent_id_val, _require_tenant_id(user)):
             if person.user_id is not None:
                 tracked_user_ids.append(str(person.user_id))
             if not is_covered(person, covered_ids):
@@ -988,7 +988,7 @@ async def members_without_okr(user: UserRecord = Depends(get_current_user)) -> M
                     }
                 )
 
-        for agent in await tracked_agents(okr_agent_id_val):
+        for agent in await tracked_agents(okr_agent_id_val, _require_tenant_id(user)):
             tracked_agent_ids.append(str(agent.id))
             if agent.id not in covered_ids:
                 members_without_okr.append(
