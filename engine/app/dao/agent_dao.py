@@ -21,6 +21,7 @@ from app.dao.agent_billing_gate import (
     work_allowed,
 )
 from app.dao.agent_deletion_sql import AGENT_DELETE_CLEANUP_SQL
+from app.dao.agent_workspace_usage_dao import ASKED_FIRST_SQL, NOT_ORDINARY_SQL
 from app.dao.base import BaseDAO
 from app.dao.company_transfer_cleanup_dao import transfer_pending_sql
 from app.dao.deletion_cleanup import execute_cleanup
@@ -689,20 +690,44 @@ class AgentDAO(BaseDAO[AgentRecord]):
             )
             return [AgentRecord.from_row(row) for row in rows]
 
-    async def list_workspace_quota_priority_page(self, after_id: UUID | None, limit: int) -> Sequence[AgentRecord]:
-        """Keyset page, by id, of the quota candidates whose usage row asks to be measured first.
+    async def list_workspace_quota_priority_page(
+        self, after_id: UUID | None, limit: int, pass_started: datetime
+    ) -> Sequence[AgentRecord]:
+        """Keyset page, by id, of the quota candidates a pass that began at ``pass_started`` measures first.
 
-        An agent is asked for by a failed directory walk (``walk_failed_at``) or by a request path that handed its
-        re-measure to the worker (``remeasure_requested_at``).
+        An agent is asked for by a request path that handed its re-measure to the worker after its latest failed walk
+        started, or by a failed walk whose stored wait is over (``ASKED_FIRST_SQL``). An agent still waiting is on
+        neither this page nor ``list_workspace_quota_due_page``. The condition is part of the statement, so a page never
+        fills with agents that are not due and the cursor always reaches a later one.
         """
         async with self.session() as db:
             rows = await db.fetchall(
                 f"SELECT {self._select_list()} FROM agents "
                 "WHERE tenant_id IS NOT NULL AND is_system IS NOT TRUE "
                 "AND EXISTS (SELECT 1 FROM agent_workspace_usage usage WHERE usage.agent_id = agents.id "
-                "AND (usage.walk_failed_at IS NOT NULL OR usage.remeasure_requested_at IS NOT NULL)) "
+                f"AND ({ASKED_FIRST_SQL})) "
                 "AND id >= %(start)s AND id IS DISTINCT FROM %(after_id)s ORDER BY id LIMIT %(limit)s",
-                {"start": after_id or NIL, "after_id": after_id, "limit": limit},
+                {"start": after_id or NIL, "after_id": after_id, "pass_started": pass_started, "limit": limit},
+            )
+            return [AgentRecord.from_row(row) for row in rows]
+
+    async def list_workspace_quota_due_page(
+        self, after_id: UUID | None, limit: int, pass_started: datetime
+    ) -> Sequence[AgentRecord]:
+        """Keyset page, by id, of the quota candidates a pass that began at ``pass_started`` measures in id order.
+
+        Candidates whose usage row holds no failed walk or request and was not measured since the pass began, or that
+        have no row (``NOT_ORDINARY_SQL``). The agents ``list_workspace_quota_priority_page`` owns and the ones still
+        waiting out a failed walk are left out by the statement before the page is cut.
+        """
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT {self._select_list()} FROM agents "
+                "WHERE tenant_id IS NOT NULL AND is_system IS NOT TRUE "
+                "AND NOT EXISTS (SELECT 1 FROM agent_workspace_usage usage WHERE usage.agent_id = agents.id "
+                f"AND ({NOT_ORDINARY_SQL})) "
+                "AND id >= %(start)s AND id IS DISTINCT FROM %(after_id)s ORDER BY id LIMIT %(limit)s",
+                {"start": after_id or NIL, "after_id": after_id, "pass_started": pass_started, "limit": limit},
             )
             return [AgentRecord.from_row(row) for row in rows]
 

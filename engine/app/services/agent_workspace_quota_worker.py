@@ -1,7 +1,8 @@
 """Periodic measurement of every tier-governed agent's workspace disk usage (``agent_workspace_quota``)."""
 
 from collections import deque
-from collections.abc import Awaitable, Callable, Sequence, Set as AbstractSet
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import UTC, datetime
 from math import ceil
 from typing import Final
 from uuid import UUID
@@ -34,7 +35,7 @@ PAGE_READ_SECONDS: Final = 60.0
 AGENT_DATABASE_SECONDS: Final = 60.0
 AGENT_SECONDS: Final = WALK_DEADLINE_SECONDS + LAYER_INSPECT_TIMEOUT_SECONDS + AGENT_DATABASE_SECONDS
 
-type PageReader = Callable[[UUID | None, int], Awaitable[Sequence[AgentRecord]]]
+type PageReader = Callable[[UUID | None, int, datetime], Awaitable[Sequence[AgentRecord]]]
 
 
 def progress_budget_seconds() -> float:
@@ -49,10 +50,13 @@ def progress_budget_seconds() -> float:
 
 
 async def start_agent_workspace_quota_worker() -> None:
-    """Measure every agent, then sleep the interval; beat after every completed page.
+    """Measure the agents that are due, then sleep the interval; beat after every completed page.
 
-    A pass first pages the agents whose usage row asks to be measured first (a failed directory walk, or a request
-    path that handed its re-measure over), then every other agent in id order. Up to
+    A pass reads two sweeps against the instant it began. The first pages the agents asked for first: a request path
+    handed their re-measure over after their latest failed walk started, or the wait their failed walks stored is over.
+    The second pages every other agent in id order, except those a failed walk or a request still marks and those
+    already measured since the pass began, so no agent is measured twice in a pass and no id is kept between pages. An
+    agent still waiting out a failed walk is on neither (``agent_workspace_usage_dao.py`` owns the schedule). Up to
     ``AGENT_WORKSPACE_QUOTA_CONCURRENCY`` agents of a page are measured at once. One agent's failure is logged and the pass
     continues, and its page still beats. A database error reading a page is retried in place with capped backoff,
     resumes from the same cursor and never beats. Each pass shares one ``LayerReads``, so a stalled Docker daemon costs
@@ -62,33 +66,30 @@ async def start_agent_workspace_quota_worker() -> None:
     new_trace_id()
     while True:
         layers = LayerReads()
-        first = await _sweep(agent_dao.list_workspace_quota_priority_page, layers, progress.beat, skip=frozenset())
-        _ = await _sweep(agent_dao.list_workspace_quota_page, layers, progress.beat, skip=first)
+        started = datetime.now(UTC)
+        await _sweep(agent_dao.list_workspace_quota_priority_page, started, layers, progress.beat)
+        await _sweep(agent_dao.list_workspace_quota_due_page, started, layers, progress.beat)
         await sleep(get_settings().AGENT_WORKSPACE_QUOTA_INTERVAL_SECONDS)
         new_trace_id()
 
 
-async def _sweep(
-    read: PageReader, layers: LayerReads, beat: Callable[[], None], *, skip: AbstractSet[UUID]
-) -> set[UUID]:
-    """Measure every agent ``read`` pages except ``skip``, a page at a time; returns the ids it paged."""
-    paged: set[UUID] = set()
+async def _sweep(read: PageReader, started: datetime, layers: LayerReads, beat: Callable[[], None]) -> None:
+    """Measure every agent ``read`` pages for the pass that began at ``started``, one page at a time."""
     cursor: UUID | None = None
     while True:
-        page = await _read_page(read, cursor)
-        await _measure_page([agent for agent in page if agent.id not in skip], layers)
+        page = await _read_page(read, cursor, started)
+        await _measure_page(page, layers)
         beat()
-        paged.update(agent.id for agent in page)
         if len(page) < PAGE_SIZE:
-            return paged
+            return
         cursor = page[-1].id
 
 
-async def _read_page(read: PageReader, cursor: UUID | None) -> Sequence[AgentRecord]:
+async def _read_page(read: PageReader, cursor: UUID | None, started: datetime) -> Sequence[AgentRecord]:
     failures = 0
     while True:
         try:
-            return await read(cursor, PAGE_SIZE)
+            return await read(cursor, PAGE_SIZE, started)
         except (DbError, PsycopgError, OSError) as exc:
             logger.warning("[WorkspaceQuota] listing agents failed; will retry: {}", type(exc).__name__)
             await sleep(capped_backoff(failures, base_seconds=DB_RETRY_BASE_SECONDS, cap_seconds=DB_RETRY_CAP_SECONDS))

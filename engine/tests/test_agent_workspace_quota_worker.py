@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta, tzinfo
 from uuid import UUID, uuid4
 
 import pytest
@@ -11,7 +12,7 @@ from app.db.errors import DbError
 from app.records.agent import AgentRecord
 from app.services import agent_workspace_quota_worker as worker
 from app.services.agent_workspace_quota import LAYER_INSPECT_TIMEOUT_SECONDS, WALK_DEADLINE_SECONDS, LayerReads
-from worker_progress_fixtures import WorkerHTTP, worker_http
+from worker_progress_fixtures import Pacing, WorkerHTTP, worker_http
 
 __all__ = ["worker_http"]
 
@@ -45,22 +46,51 @@ class Directory:
         self.priority: list[AgentRecord] = priority or []
         self.priority_failures: list[Exception] = priority_failures or []
         self.priority_cursors: list[UUID | None] = []
+        self.pass_starts: list[datetime] = []
 
-    async def list_workspace_quota_priority_page(self, after_id: UUID | None, limit: int) -> list[AgentRecord]:
+    async def list_workspace_quota_priority_page(
+        self, after_id: UUID | None, limit: int, pass_started: datetime
+    ) -> list[AgentRecord]:
         self.priority_cursors.append(after_id)
+        self.pass_starts.append(pass_started)
         if self.priority_failures:
             raise self.priority_failures.pop(0)
         return [agent for agent in self.priority if after_id is None or agent.id > after_id][:limit]
 
-    async def list_workspace_quota_page(self, after_id: UUID | None, limit: int) -> list[AgentRecord]:
+    async def list_workspace_quota_due_page(
+        self, after_id: UUID | None, limit: int, pass_started: datetime
+    ) -> list[AgentRecord]:
         self.cursors.append(after_id)
+        self.pass_starts.append(pass_started)
         if self.failures and len(self.cursors) > self.healthy:
             raise self.failures.pop(0)
-        return [agent for agent in self.agents if after_id is None or agent.id > after_id][:limit]
+        asked = {agent.id for agent in self.priority}
+        others = [agent for agent in self.agents if agent.id not in asked]
+        return [agent for agent in others if after_id is None or agent.id > after_id][:limit]
+
+
+T0 = datetime(2026, 12, 1, tzinfo=UTC)
+
+
+class Instants:
+    """Stands in for ``datetime`` in the worker module: the application clock is the paced clock counted from ``T0``."""
+
+    def __init__(self, pacing: Pacing) -> None:
+        self.pacing: Pacing = pacing
+
+    def now(self, _tz: tzinfo | None = None) -> datetime:
+        return T0 + timedelta(seconds=self.pacing.now)
 
 
 @pytest.fixture
-def sleeps(monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP) -> list[float]:
+def clock(monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP) -> Instants:
+    instants = Instants(worker_http.pacing)
+    monkeypatch.setattr(worker, "datetime", instants)
+    return instants
+
+
+@pytest.fixture
+def sleeps(monkeypatch: pytest.MonkeyPatch, worker_http: WorkerHTTP, clock: Instants) -> list[float]:
     recorded: list[float] = []
 
     async def paced(seconds: float) -> None:
@@ -251,6 +281,7 @@ async def test_database_errors_back_off_without_beating_and_resume_from_the_same
         get_settings().AGENT_WORKSPACE_QUOTA_INTERVAL_SECONDS,
     ]
     assert directory.cursors == [None, None, None]
+    assert len(set(directory.pass_starts)) == 1
     assert measured == [agents[0].id]
     assert worker.DB_RETRY_CAP_SECONDS < worker.PAGE_READ_SECONDS
 
@@ -391,7 +422,7 @@ async def test_agents_asked_for_first_are_measured_before_the_rest_once_each_and
     # Then they were measured first, the rest followed in id order without repeating them, and every page beat.
     assert measured == [agents[1].id, agents[3].id, agents[0].id, agents[2].id, agents[4].id]
     assert directory.priority_cursors == [None, agents[3].id]
-    assert directory.cursors == [None, agents[1].id, agents[3].id]
+    assert directory.cursors == [None, agents[2].id]
     assert all(layers is seen[0] for layers in seen)
     worker_http.pacing.now += worker.progress_budget_seconds() - 1
     await worker_http.ready(expected=True)

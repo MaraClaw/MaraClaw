@@ -1,7 +1,7 @@
 """Per-agent workspace usage rows and the measurement policy against live PostgreSQL (``MARACLAW_TEST_POSTGRES_DSN``)."""
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from itertools import permutations
 from pathlib import Path
@@ -95,6 +95,7 @@ T0 = datetime(2026, 12, 1, 8, 0, tzinfo=UTC)
 # interval, doubling, then flat at six hours.
 RETRY_WAITS = (600, 1200, 2400, 4800, 9600, 19200, 21600, 21600)
 
+type PageRead = Callable[[UUID | None, int, datetime], Awaitable[Sequence[AgentRecord]]]
 type Arrival = Callable[[], Awaitable[AgentWorkspaceUsageRecord | None]]
 type Settled = tuple[datetime | None, int, datetime | None, int, datetime | None, datetime | None]
 
@@ -115,6 +116,17 @@ def _wait(row: AgentWorkspaceUsageRecord | None) -> float:
     assert row.walk_failed_at is not None
     assert row.walk_retry_at is not None
     return (row.walk_retry_at - row.walk_failed_at).total_seconds()
+
+
+async def _listed(read: PageRead, since: datetime, limit: int = 2) -> list[UUID]:
+    """Every agent a sweep lists for a pass that began at ``since``, following its cursor from page to page."""
+    seen: list[UUID] = []
+    cursor: UUID | None = None
+    while page := await read(cursor, limit, since):
+        assert len(page) <= limit
+        seen.extend(agent.id for agent in page)
+        cursor = page[-1].id
+    return seen
 
 
 def _arrivals(agent_id: UUID) -> dict[str, Arrival]:
@@ -379,13 +391,7 @@ async def test_priority_pages_hold_only_the_agents_asked_for_in_id_order_and_nev
     _ = await dao.record_walk_failure(system, limit_bytes=PRO_LIMIT, started=now)
 
     async def listed(limit: int) -> list[UUID]:
-        seen: list[UUID] = []
-        cursor: UUID | None = None
-        while page := await agent_dao.list_workspace_quota_priority_page(cursor, limit):
-            assert len(page) <= limit
-            seen.extend(agent.id for agent in page)
-            cursor = page[-1].id
-        return seen
+        return await _listed(agent_dao.list_workspace_quota_priority_page, now + timedelta(hours=1), limit)
 
     assert await listed(1) == sorted([agents[1], agents[2]])
     assert await listed(5) == sorted([agents[1], agents[2]])
@@ -393,6 +399,124 @@ async def test_priority_pages_hold_only_the_agents_asked_for_in_id_order_and_nev
         agents[1], dir_bytes=GIB, layer_bytes=0, limit_bytes=PRO_LIMIT, started=now + timedelta(seconds=2)
     )
     assert await listed(5) == [agents[2]]
+
+
+async def test_the_pages_list_the_asked_the_waiting_and_the_ordinary_agents_by_the_instant_the_pass_began(
+    deletion_scenario: DeletionScenario,
+):
+    # Given one agent in each state around a pass that begins 100 s after the first failed walks.
+    scenario = deletion_scenario
+    dao = agent_workspace_usage_dao
+    roles = ("waiting", "due", "asked", "fresh", "spent", "healthy", "unmeasured", "measured_by_this_pass")
+    ids = {role: await scenario.agent("owner", role) for role in roles}
+    _ = await dao.record_walk_failure(ids["waiting"], limit_bytes=PRO_LIMIT, started=_at(0))
+    _ = await dao.record_walk_failure(ids["due"], limit_bytes=PRO_LIMIT, started=_at(-700))
+    _ = await _record(ids["asked"], dir_bytes=GIB, layer_bytes=0, limit_bytes=PRO_LIMIT, started=_at(-10))
+    _ = await dao.request_remeasure(ids["asked"], requested=_at(1))
+    _ = await dao.record_walk_failure(ids["fresh"], limit_bytes=PRO_LIMIT, started=_at(0))
+    _ = await dao.request_remeasure(ids["fresh"], requested=_at(1))
+    _ = await _record(ids["spent"], dir_bytes=GIB, layer_bytes=0, limit_bytes=PRO_LIMIT, started=_at(-20))
+    _ = await dao.request_remeasure(ids["spent"], requested=_at(-5))
+    _ = await dao.record_walk_failure(ids["spent"], limit_bytes=PRO_LIMIT, started=_at(0))
+    _ = await _record(ids["healthy"], dir_bytes=GIB, layer_bytes=0, limit_bytes=PRO_LIMIT, started=_at(-300))
+    _ = await _record(
+        ids["measured_by_this_pass"], dir_bytes=GIB, layer_bytes=0, limit_bytes=PRO_LIMIT, started=_at(100)
+    )
+
+    def named(*wanted: str) -> list[UUID]:
+        return sorted(ids[role] for role in wanted)
+
+    priority, due = agent_dao.list_workspace_quota_priority_page, agent_dao.list_workspace_quota_due_page
+    # Then a wait that is over or a request newer than the last failed walk asks for the agent; a wait still running
+    # or an answered request defers it; only an agent with nothing pending that this pass has not measured is ordinary.
+    assert await _listed(priority, _at(100)) == named("due", "asked", "fresh")
+    assert await _listed(due, _at(100)) == named("healthy", "unmeasured")
+    # And ten minutes after the first failed walks every wait is over, and the agent measured at 100 s is ordinary again.
+    assert await _listed(priority, _at(600)) == named("waiting", "due", "asked", "fresh", "spent")
+    assert await _listed(due, _at(600)) == named("healthy", "unmeasured", "measured_by_this_pass")
+
+
+async def test_a_fresh_request_bypasses_the_wait_once_and_the_same_request_never_asks_again_each_pass(
+    deletion_scenario: DeletionScenario,
+):
+    agent = await _tiered_agent(deletion_scenario)
+    dao = agent_workspace_usage_dao
+
+    async def asked(at: float) -> bool:
+        return agent.id in await _listed(agent_dao.list_workspace_quota_priority_page, _at(at))
+
+    # Given an agent whose first failed walk, at 0 s, keeps it waiting until 600 s.
+    _ = await dao.record_walk_failure(agent.id, limit_bytes=PRO_LIMIT, started=_at(0))
+    assert not await asked(300)
+    # When a request is made at 310 s, the next pass asks for it at once.
+    _ = await dao.request_remeasure(agent.id, requested=_at(310))
+    assert await asked(320)
+    # And when that attempt fails too, the request is answered and only the schedule decides from then on.
+    second = await dao.record_walk_failure(agent.id, limit_bytes=PRO_LIMIT, started=_at(320))
+    assert _wait(second) == RETRY_WAITS[1]
+    assert [await asked(at) for at in (330, 900, 1519)] == [False, False, False]
+    assert await asked(1520)
+
+
+async def test_a_request_made_while_a_walk_runs_stays_asked_when_that_walk_fails_until_a_measurement_answers_it(
+    deletion_scenario: DeletionScenario,
+):
+    agent = await _tiered_agent(deletion_scenario)
+    dao = agent_workspace_usage_dao
+
+    async def asked(at: float) -> bool:
+        return agent.id in await _listed(agent_dao.list_workspace_quota_priority_page, _at(at))
+
+    # Given a failed walk at 0 s and a walk that started at 1520 s, which a request at 1600 s finds still running.
+    _ = await dao.record_walk_failure(agent.id, limit_bytes=PRO_LIMIT, started=_at(0))
+    _ = await dao.request_remeasure(agent.id, requested=_at(1600))
+    # When that walk fails and lands after the request.
+    late = await dao.record_walk_failure(agent.id, limit_bytes=PRO_LIMIT, started=_at(1520))
+    # Then the request is newer than the walk that failed, so the next pass asks for the agent despite the wait.
+    assert _wait(late) == RETRY_WAITS[1]
+    assert await asked(1601)
+    # And a measurement that started before the request does not answer it, while one that started after does.
+    before = await _record(agent.id, dir_bytes=GIB, layer_bytes=0, limit_bytes=PRO_LIMIT, started=_at(1550))
+    assert (before.walk_failed_at, before.remeasure_requested_at) == (None, _at(1600))
+    assert await asked(1601)
+    after = await _record(agent.id, dir_bytes=GIB, layer_bytes=0, limit_bytes=PRO_LIMIT, started=_at(1650))
+    assert (after.walk_failed_at, after.remeasure_requested_at) == (None, None)
+    assert not await asked(1700)
+    assert agent.id in await _listed(agent_dao.list_workspace_quota_due_page, _at(1700))
+
+
+async def test_a_full_page_of_deferred_agents_cannot_hide_a_later_eligible_agent_on_either_page(
+    deletion_scenario: DeletionScenario,
+):
+    # Given four agents still waiting at the lowest ids, two asked ones and two ordinary ones above them.
+    scenario = deletion_scenario
+    dao = agent_workspace_usage_dao
+    ids = sorted([await scenario.agent("owner", f"Agent {number}") for number in range(8)])
+    waiting, asked, ordinary = ids[:4], ids[4:6], ids[6:]
+    for agent_id in waiting:
+        _ = await dao.record_walk_failure(agent_id, limit_bytes=PRO_LIMIT, started=_at(0))
+    _ = await dao.record_walk_failure(asked[0], limit_bytes=PRO_LIMIT, started=_at(-700))
+    _ = await _record(asked[1], dir_bytes=GIB, layer_bytes=0, limit_bytes=PRO_LIMIT, started=_at(-10))
+    _ = await dao.request_remeasure(asked[1], requested=_at(1))
+    # And agents no sweep may take, whatever their rows say: system agents and agents with no organization.
+    system = await scenario.agent("owner", "System", is_system=True)
+    unaffiliated = await scenario.agent("owner", "Unaffiliated")
+    await scenario.db.execute("UPDATE agents SET tenant_id = NULL WHERE id = %(id)s", {"id": unaffiliated})
+    _ = await dao.record_walk_failure(system, limit_bytes=PRO_LIMIT, started=_at(-700))
+    _ = await dao.record_walk_failure(unaffiliated, limit_bytes=PRO_LIMIT, started=_at(-700))
+    _ = await scenario.agent("owner", "Quiet system", is_system=True)
+    quiet = await scenario.agent("owner", "Quiet unaffiliated")
+    await scenario.db.execute("UPDATE agents SET tenant_id = NULL WHERE id = %(id)s", {"id": quiet})
+    priority, due = agent_dao.list_workspace_quota_priority_page, agent_dao.list_workspace_quota_due_page
+    # When each sweep reads its first page of two, eligibility has already been applied before the page was cut.
+    first_asked = await priority(None, 2, _at(100))
+    first_ordinary = await due(None, 2, _at(100))
+    assert [agent.id for agent in first_asked] == asked
+    assert [agent.id for agent in first_ordinary] == ordinary
+    # Then every page size walks the same agents in id order, none of the others.
+    for limit in (1, 2, 5):
+        assert await _listed(priority, _at(100), limit) == asked
+        assert await _listed(due, _at(100), limit) == ordinary
 
 
 async def test_measurements_that_land_in_any_order_leave_the_one_that_started_last(
@@ -477,7 +601,7 @@ async def test_a_pass_measures_the_agents_asked_for_first_once_each_and_clears_w
     await set_tenant_tier(scenario.db, scenario.tenant_id, OrganizationPlanId.PRO)
     ids = sorted([await scenario.agent("owner", f"Agent {number}") for number in range(4)])
     failed, handed_over = ids[3], ids[2]
-    early = datetime.now(UTC) - timedelta(seconds=60)
+    early = datetime.now(UTC) - timedelta(hours=1)
     _ = await dao.record_walk_failure(failed, limit_bytes=PRO_LIMIT, started=early)
     _ = await _record(handed_over, dir_bytes=4 * GIB, layer_bytes=0, limit_bytes=PRO_LIMIT, started=early)
     _ = await dao.request_remeasure(handed_over, requested=early + timedelta(seconds=1))

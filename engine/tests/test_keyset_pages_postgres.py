@@ -1,7 +1,8 @@
 """Exercise the production keyset queries on the plan psycopg can reuse across pages."""
 
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from uuid import MAX, UUID
 
 import pytest
@@ -23,6 +24,9 @@ receipt_database = shared_fixtures.receipt_database
 pooled_database = shared_fixtures.pooled_database
 
 _AFTER_ID = UUID(int=1800)
+_PASS_STARTED = datetime(2026, 12, 1, 8, 0, tzinfo=UTC)
+
+type Pages = Callable[[UUID | None, int], Awaitable[Sequence[AgentRecord]]]
 
 
 async def _assert_seek[T](db: ReceiptDatabase, call: Callable[[], Awaitable[T]], index: str, bound: str) -> T:
@@ -68,23 +72,33 @@ async def test_skill_sweep_pages_include_the_lowest_uuid_and_seek_by_primary_key
     assert page == [UUID(int=1801), UUID(int=1802)]
 
 
+async def _assert_page_seeks(db: ReceiptDatabase, method: Pages) -> None:
+    first = await _assert_seek(db, lambda: method(None, 2), "agents_pkey", "id >=")
+    page = await _assert_seek(db, lambda: method(_AFTER_ID, 2), "agents_pkey", "id >=")
+    assert [record.id for record in first] == [UUID(int=0), UUID(int=1)]
+    assert [record.id for record in page] == [UUID(int=1801), UUID(int=1802)]
+
+
 @pytest.mark.parametrize(
     "method",
     [
         agent_dao.list_workspace_quota_page,
-        agent_dao.list_workspace_quota_priority_page,
+        partial(agent_dao.list_workspace_quota_priority_page, pass_started=_PASS_STARTED),
         agent_dao.list_workspace_mirror_page,
     ],
     ids=["quota", "quota-priority", "mirror"],
 )
-async def test_workspace_pages_keep_the_uuid_seek_in_a_generic_plan(
-    roster: ReceiptDatabase,
-    method: Callable[[UUID | None, int], Awaitable[Sequence[AgentRecord]]],
-) -> None:
-    first = await _assert_seek(roster, lambda: method(None, 2), "agents_pkey", "id >=")
-    page = await _assert_seek(roster, lambda: method(_AFTER_ID, 2), "agents_pkey", "id >=")
-    assert [record.id for record in first] == [UUID(int=0), UUID(int=1)]
-    assert [record.id for record in page] == [UUID(int=1801), UUID(int=1802)]
+async def test_workspace_pages_keep_the_uuid_seek_in_a_generic_plan(roster: ReceiptDatabase, method: Pages) -> None:
+    await _assert_page_seeks(roster, method)
+
+
+async def test_the_ordinary_quota_page_keeps_the_uuid_seek_in_a_generic_plan(roster: ReceiptDatabase) -> None:
+    # Given every agent of the roster with its asked-for re-measure answered, so a pass finds each one ordinary.
+    async with transaction(roster.first):
+        await roster.first.execute("UPDATE agent_workspace_usage SET remeasure_requested_at = NULL")
+        await roster.first.execute("ANALYZE agent_workspace_usage")
+    # When the ordinary page is read, the seek is still on the primary key.
+    await _assert_page_seeks(roster, partial(agent_dao.list_workspace_quota_due_page, pass_started=_PASS_STARTED))
 
 
 async def test_reply_binding_page_seeks_to_the_next_agent_group(roster: ReceiptDatabase) -> None:
