@@ -48,6 +48,7 @@ from guest_config_fakes import (
     stored_profiles,
     write_auth_store,
 )
+from skill_replacement_fixtures import NEW, interrupt_replacement, make_world, tree
 
 env = start_fixtures.env
 
@@ -99,6 +100,31 @@ async def test_stopped_guest_resumes_same_id(env):
     assert result == "old"
     assert docker.starts == ["old"]
     assert docker.runs == docker.removed == []
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_resume_never_starts_a_stopped_guest_on_a_half_replaced_skill(env, tmp_path, monkeypatch, conflict):
+    # Given a stopped guest whose mounted directory was being updated when the installer died.
+    manager, docker, agent = env
+    world = await make_world(monkeypatch, tmp_path, shared=True)
+    agent.id = world.agent_id
+    docker.add(agent, status="exited")
+    monkeypatch.setattr(manager, "_agent_dir", lambda _id: world.ws)
+    await interrupt_replacement(world, 1, "after")
+
+    # When an editor has removed the entry point, the start must leave that deletion alone.
+    if conflict:
+        (world.guest / "SKILL.md").unlink()
+        with pytest.raises(GuestStartPreflightError) as refusal:
+            await manager.start_container(agent)
+        assert refusal.value.code == "runtime_failed"
+        assert not (world.guest / "SKILL.md").exists()
+        assert docker.starts == []
+    else:
+        # Otherwise the same container resumes with all the new files, and none of the old ones.
+        assert await manager.start_container(agent) == "old"
+        assert tree(world.guest) == NEW
+        assert docker.starts == ["old"]
 
 
 @pytest.mark.parametrize("status", ["running", "exited"])
