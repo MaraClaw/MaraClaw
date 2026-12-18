@@ -11,7 +11,7 @@ from binascii import Error as Base64Error
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import ClassVar, Final
+from typing import ClassVar, Final, Self
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -30,6 +30,7 @@ from app.dao.agent_resource_pressure_episode_dao import (
 from app.records.agent_resource_pressure_episode import PressureResource
 from app.records.organization_plan import OrganizationPlan, OrganizationPlanId
 from app.schemas.agent_resource_pressure import (
+    MAX_CURSOR_LENGTH,
     ResourcePressureEpisodeCounts,
     ResourcePressureEpisodeOut,
     ResourcePressureEpisodePage,
@@ -39,7 +40,6 @@ from app.services.organization_plans import ORGANIZATION_PLANS, plan_for
 
 DEFAULT_PAGE_SIZE: Final = 50
 MAX_PAGE_SIZE: Final = 200
-MAX_CURSOR_LENGTH: Final = 512
 EXPORT_PAGE_SIZE: Final = 500
 TIERS: Final = tuple(plan.id for plan in ORGANIZATION_PLANS)
 CSV_COLUMNS: Final = (
@@ -162,18 +162,21 @@ async def tenant_summaries(filters: EpisodeFilters) -> list[ResourcePressureTena
     return [tenant_summary(row, demands.get((row.tenant_id, row.tier), ()), threshold) for row in aggregates]
 
 
-class EpisodeCursor(BaseModel):
+class PageCursor(BaseModel):
+    """An opaque keyset position: versioned JSON in unpadded base64url. A subclass adds its sort-key fields.
+
+    Fields are required and extras refused, so the cursor of one page kind never decodes as another's.
+    """
+
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
 
     version: int = Field(strict=True, ge=1, le=1)
-    started_at: AwareDatetime
-    id: UUID
 
     def encode(self) -> str:
         return urlsafe_b64encode(self.model_dump_json().encode()).decode().rstrip("=")
 
     @classmethod
-    def decode(cls, value: str) -> EpisodeCursor:
+    def decode(cls, value: str) -> Self:
         if not value or len(value) > MAX_CURSOR_LENGTH:
             raise HTTPException(status_code=400, detail="Invalid cursor")
         try:
@@ -181,6 +184,11 @@ class EpisodeCursor(BaseModel):
             return cls.model_validate_json(raw, strict=True)
         except (Base64Error, ValueError) as exc:
             raise HTTPException(status_code=400, detail="Invalid cursor") from exc
+
+
+class EpisodeCursor(PageCursor):
+    started_at: AwareDatetime
+    id: UUID
 
 
 def _episode_out(listing: EpisodeListing) -> ResourcePressureEpisodeOut:

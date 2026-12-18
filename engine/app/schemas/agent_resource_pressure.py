@@ -1,7 +1,7 @@
 """Platform-admin responses for agent resource-pressure episodes (tier-upsell evidence)."""
 
 from datetime import datetime
-from typing import ClassVar
+from typing import ClassVar, Final
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.core.json_types import JsonObject
 from app.records.agent_resource_pressure_episode import PressureKind, PressureResource
 from app.records.organization_plan import OrganizationPlanId
+
+MAX_CURSOR_LENGTH: Final = 512
 
 
 class ResourcePressureEpisodeCounts(BaseModel):
