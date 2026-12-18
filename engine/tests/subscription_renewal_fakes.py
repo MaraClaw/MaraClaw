@@ -1,20 +1,23 @@
-"""Fakes for the subscription renewal and single-flight refresh tests: Redis, a recording logger, a progress record."""
+"""Fakes for the subscription renewal and single-flight refresh tests: Redis, the refresh wait's clock, a recording
+logger, a progress record."""
 
 from __future__ import annotations
 
-from collections.abc import Generator
+import asyncio
+from collections.abc import Awaitable, Callable, Coroutine, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from types import ModuleType
+from typing import Literal, assert_never
 from uuid import UUID, uuid4
 
 import pytest
-from redis.exceptions import RedisError
 
 from app.config import get_settings
 from app.core.security import encrypt_data
 from app.records.llm import LLMModelRecord, SubscriptionRenewalCandidate
+from app.records.user import UserRecord
 from app.services import (
     chatgpt_oauth,
     chatgpt_subscription,
@@ -54,21 +57,28 @@ class Kit:
     module: ModuleType
     auth_kind: str
 
-    def authorized(self, access: str) -> object:
+    def tokens(self, access: str) -> grok_oauth.GrokOAuthTokens | chatgpt_oauth.ChatGPTOAuthTokens:
+        """What a successful sign-in or refresh hands back: the access token and the refresh token ``rotated``."""
         if self.module is grok_subscription:
-            return grok_oauth.TokenPoll(
-                status="authorized",
-                tokens=grok_oauth.GrokOAuthTokens(access, "rotated", 3600, "Bearer", ""),
-            )
-        return chatgpt_oauth.TokenPoll(
-            status="authorized",
-            tokens=chatgpt_oauth.ChatGPTOAuthTokens(access, "rotated", 3600, "Bearer", "", "", "acct"),
-        )
+            return grok_oauth.GrokOAuthTokens(access, "rotated", 3600, "Bearer", "")
+        return chatgpt_oauth.ChatGPTOAuthTokens(access, "rotated", 3600, "Bearer", "", "", "acct")
+
+    def authorized(self, access: str) -> object:
+        tokens = self.tokens(access)
+        if isinstance(tokens, grok_oauth.GrokOAuthTokens):
+            return grok_oauth.TokenPoll(status="authorized", tokens=tokens)
+        return chatgpt_oauth.TokenPoll(status="authorized", tokens=tokens)
 
     def refused(self) -> object:
         if self.module is grok_subscription:
             return grok_oauth.TokenPoll(status="expired", error="expired", terminal=True)
         return chatgpt_oauth.TokenPoll(status="expired", error="expired", terminal=True)
+
+    def admin_refresh(self) -> Callable[[UserRecord, UUID], Coroutine[object, object, object]]:
+        """The admin route's refresh of this provider's row."""
+        if self.module is grok_subscription:
+            return grok_subscription.refresh_grok_subscription_for_admin
+        return chatgpt_subscription.refresh_chatgpt_subscription_for_admin
 
 
 GROK = Kit(grok_subscription, "grok_subscription")
@@ -91,8 +101,46 @@ def stored_row(kit: Kit, *, refresh: str = "old-refresh") -> LLMModelRecord:
     )
 
 
+type Move = Literal["company", "provider"]
+
+
+def moved(row: LLMModelRecord, how: Move) -> LLMModelRecord:
+    """The row after it became another company's login (``company``) or another provider's (``provider``)."""
+    match how:
+        case "company":
+            return replace(row, tenant_id=uuid4())
+        case "provider":
+            return replace(row, auth_kind=CHATGPT.auth_kind if row.auth_kind == GROK.auth_kind else GROK.auth_kind)
+        case _:
+            assert_never(how)
+
+
+class Clock:
+    """The refresh wait's clock: a sleep records itself, wakes whoever waits for it and, if asked, moves time."""
+
+    MOST_WAITS = 20_000
+
+    def __init__(self) -> None:
+        self.now: float = 0.0
+        self.advance: bool = False
+        self.sleeps: list[float] = []
+        self.waiting: asyncio.Event = asyncio.Event()
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        assert len(self.sleeps) <= self.MOST_WAITS, "waited for an attempt that never ends"
+        if self.advance:
+            self.now += seconds
+        self.waiting.set()
+        await asyncio.sleep(0)
+
+
 class FakeRedis:
-    """The Redis commands the refresh lock and the block flag use, with a switch that fails every command."""
+    """The Redis commands the renewal's block flag uses, with a switch that fails every command and two hooks around a
+    flag lookup: other callers work while it is in flight, and Redis is gone once it answered."""
 
     def __init__(self) -> None:
         self.values: dict[str, str] = {}
@@ -101,6 +149,8 @@ class FakeRedis:
         self.fail: Exception | None = None
         # A value another process writes the instant after a ``get`` finds the key missing.
         self.taken_after_miss: str | None = None
+        self.meanwhile: Callable[[], Awaitable[None]] | None = None
+        self.lost_after_get: Exception | None = None
 
     def _run(self, command: str) -> None:
         self.commands.append(command)
@@ -119,21 +169,18 @@ class FakeRedis:
 
     async def get(self, key: str) -> str | None:
         self._run("get")
+        if self.meanwhile is not None:
+            await self.meanwhile()
         value = self.values.get(key)
         if value is None and self.taken_after_miss is not None:
             self.values[key] = self.taken_after_miss
+        if self.lost_after_get is not None:
+            self.fail = self.lost_after_get
         return value
 
     async def delete(self, key: str) -> int:
         self._run("delete")
         return int(self.values.pop(key, None) is not None)
-
-    async def eval(self, script: str, numkeys: int, key: str, token: str) -> int:
-        self._run("eval")
-        if self.values.get(key) == token:
-            del self.values[key]
-            return 1
-        return 0
 
 
 @dataclass(slots=True)
@@ -185,22 +232,20 @@ class RecordingProgress:
 
 @pytest.fixture
 def redis(monkeypatch: pytest.MonkeyPatch) -> FakeRedis:
-    """One Redis behind both the refresh lock and the renewal block flag."""
+    """The Redis behind the renewal block flag."""
     fake = FakeRedis()
 
     async def get_redis() -> FakeRedis:
         return fake
 
-    monkeypatch.setattr(subscription_refresh_lock, "get_redis", get_redis)
     monkeypatch.setattr(subscription_renewal, "get_redis", get_redis)
     return fake
 
 
 @pytest.fixture
-def unreachable_redis(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pins a test that refreshes a login to no Redis: the lock fails open, whatever the environment has."""
-
-    async def get_redis() -> FakeRedis:
-        raise RedisError("unreachable")
-
-    monkeypatch.setattr(subscription_refresh_lock, "get_redis", get_redis)
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    """The clock of a refresh's wait for a peer: nothing sleeps, time moves only when a test says so."""
+    fake = Clock()
+    monkeypatch.setattr(subscription_refresh_lock, "sleep", fake.sleep)
+    monkeypatch.setattr(subscription_refresh_lock, "monotonic", fake.monotonic)
+    return fake

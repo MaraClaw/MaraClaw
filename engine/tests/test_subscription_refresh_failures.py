@@ -11,9 +11,7 @@ import pytest
 from app.core.json_types import JsonObject
 from app.services import chatgpt_oauth, grok_oauth
 from app.services.subscription_boundaries import SubscriptionRefreshError
-from subscription_renewal_fakes import CHATGPT, GROK, Kit, stored_row, unreachable_redis
-
-__all__ = ["unreachable_redis"]
+from subscription_renewal_fakes import CHATGPT, GROK, Kit, stored_row
 
 # (status, body, terminal): the provider ends the grant for good, or the failure may pass.
 CLASSIFIED = [
@@ -96,7 +94,6 @@ def test_a_successful_token_response_is_not_terminal(oauth: ModuleType) -> None:
     assert poll.terminal is False
 
 
-@pytest.mark.usefixtures("unreachable_redis")
 @pytest.mark.parametrize("kit", [pytest.param(GROK, id="grok"), pytest.param(CHATGPT, id="chatgpt")])
 @pytest.mark.parametrize(("status", "body", "terminal"), CLASSIFIED)
 async def test_a_refused_refresh_is_a_409_that_says_whether_retrying_can_help(
@@ -116,7 +113,6 @@ async def test_a_refused_refresh_is_a_409_that_says_whether_retrying_can_help(
     assert len(transport.calls) == 1
 
 
-@pytest.mark.usefixtures("unreachable_redis")
 @pytest.mark.parametrize(
     ("kit", "detail"),
     [
@@ -140,7 +136,6 @@ async def test_a_row_without_a_refresh_token_is_terminal_and_never_reaches_the_p
     assert transport.calls == []
 
 
-@pytest.mark.usefixtures("unreachable_redis")
 @pytest.mark.parametrize(
     ("kit", "body", "detail"),
     [
