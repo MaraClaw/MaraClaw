@@ -256,7 +256,7 @@ full schema, were `args` strings missing the `}` that closes `sources`. The gues
 `knowledge-soul.md` and `tavily-soul.md` give the matching guidance. The config fingerprint prefix
 is `native-gateway-rpc-v4`; a different fingerprint rewrites the file.
 
-OpenClaw 2026.12.12 can expose up to eight priority Knowledge tools directly, depending on the
+OpenClaw 2026.12.14 can expose up to eight priority Knowledge tools directly, depending on the
 space other plugins use. Keep the explicit exclusions above: a tool in the model's list must be
 called by name, not through `dispatch_action`. The [guest memory test](../tests/test_openclaw_native_memory.py)
 checks that the model sees both the save and search tools and can use them across separate sessions.
