@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { archivedTenantId, createHarness, expect, originalSearch } from './upgrade-signals-harness.browser.mjs'
+import { runPageScenarios } from './upgrade-signals-pages-scenarios.mjs'
 import { agentId, csvBody, otherTenantId, tenantId } from './resource-pressure-fixtures.ts'
 
 const harness = await createHarness({ match: process.env.UPGRADE_SIGNALS_MATCH })
@@ -24,6 +25,8 @@ try {
       await expect(page.getByRole('link', { name: /^Open / })).toHaveCount(2)
       await expect(page.getByRole('heading', { name: /^Episodes for / })).toHaveCount(0)
       assert.equal(state.requests.some((request) => request.path.endsWith('/episodes')), false)
+      // The shell mounts twice while the session settles, so the same read may repeat: only the distinct reads count.
+      assert.deepEqual([...new Set(pressureRequests(state).map((request) => JSON.stringify([request.path.split('/').slice(-2).join('/'), request.params])))].map((read) => JSON.parse(read)), [['summary/page', { ...expectedFilters, limit: '20' }]])
       const card = link.locator('..')
       assert.deepEqual(await card.locator('dt').allTextContents(), ['Current tier', 'Suggested tier', 'Memory episodes', 'CPU episodes', 'Workspace disk episodes', 'Managed storage episodes', 'OOM kills', 'Time under pressure', 'Peak usage', 'Agents affected', 'Last seen'])
       assert.deepEqual((await card.locator('dd').allTextContents()).slice(0, 10), ['PRO', 'MAX', '4', '1', '0', '2', '1', '2h 5m', '97.3%', '3'])
@@ -154,7 +157,7 @@ try {
       await expect(companyPicker(page).locator('option:checked')).toHaveText('Initech')
       assert.deepEqual(await optionTexts(page), ['All companies', 'Initech', 'Acme Corp', 'Globex'])
       assert.deepEqual([...new Set(state.requests.filter((request) => request.path.startsWith('/api/tenants/')).map((request) => request.path))], [`/api/tenants/${archivedTenantId}`])
-      assert.equal(pressureRequests(state).find((request) => request.path.endsWith('/summary')).params.tenant_id, archivedTenantId)
+      assert.equal(pressureRequests(state).find((request) => request.path.endsWith('/summary/page')).params.tenant_id, archivedTenantId)
       await page.getByLabel('Search companies by name', { exact: true }).fill('glob')
       await expect(companyPicker(page).locator('option')).toHaveText(['All companies', 'Initech', 'Globex'])
       await companyPicker(page).selectOption(otherTenantId)
@@ -174,13 +177,16 @@ try {
       await expect(page.getByRole('link', { name: 'Open Globex', exact: true })).toBeVisible()
       await expect(companyPicker(page).locator('option:checked')).toHaveText('All companies')
       assert.equal(state.requests.some((request) => request.path.startsWith('/api/tenants/')), false)
-      assert.equal('tenant_id' in pressureRequests(state).find((request) => request.path.endsWith('/summary')).params, false)
+      assert.equal('tenant_id' in pressureRequests(state).find((request) => request.path.endsWith('/summary/page')).params, false)
     })
 
     await harness.scenario({ name: 'invalid company deep link sends no pressure reads', path: 'upgrade-signals/not-a-uuid' }, async (page, state) => {
       await expect(page.getByRole('alert')).toHaveText('That company was not found.')
       assert.deepEqual(pressureRequests(state), [])
     })
+  }
+  if (!process.argv.includes('--baseline')) {
+    await runPageScenarios(harness)
   }
   completed = true
 } finally { await harness.close(completed) }
