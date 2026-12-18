@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 
 import httpx
@@ -18,7 +18,12 @@ from app.core.json_types import (
     json_object_from,
     json_value_from_response,
 )
-from app.services.oauth_errors import REFRESH_TOKEN_ERRORS, is_terminal_grant_error, token_error_code
+from app.services.oauth_errors import (
+    REFRESH_TOKEN_ERRORS,
+    answer_leaves_grant_unknown,
+    is_terminal_grant_error,
+    token_error_code,
+)
 
 OPENAI_OAUTH_ISSUER = "https://auth.openai.com"
 OPENAI_TOKEN_URL = f"{OPENAI_OAUTH_ISSUER}/oauth/token"
@@ -61,12 +66,16 @@ class ChatGPTOAuthTokens:
 
 @dataclass(frozen=True, slots=True)
 class TokenPoll:
-    """Outcome of one code exchange or refresh call; ``terminal`` means the grant is dead, so retrying is futile."""
+    """Outcome of one code exchange or refresh call; ``terminal`` means the grant is dead, so retrying is futile.
+
+    ``outcome_unknown``: the answer does not say whether the provider spent the refresh token it was sent.
+    """
 
     status: Literal["authorized", "expired", "denied", "error"]
     tokens: ChatGPTOAuthTokens | None = None
     error: str | None = None
     terminal: bool = False
+    outcome_unknown: bool = False
 
 
 class HttpxChatGPTOAuthTransport:
@@ -154,6 +163,13 @@ def parse_token_payload(payload: JsonObject) -> ChatGPTOAuthTokens:
 
 def interpret_token_response(status: int, payload: JsonObject) -> TokenPoll:
     """Map the provider response without returning provider prose or credentials."""
+    poll = _classify_token_response(status, payload)
+    if answer_leaves_grant_unknown(status, got_tokens=poll.tokens is not None):
+        return replace(poll, outcome_unknown=True)
+    return poll
+
+
+def _classify_token_response(status: int, payload: JsonObject) -> TokenPoll:
     if 200 <= status < 300:
         try:
             return TokenPoll(status="authorized", tokens=parse_token_payload(payload))
