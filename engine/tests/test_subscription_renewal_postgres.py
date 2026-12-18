@@ -21,6 +21,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException
+from redis.exceptions import RedisError
 from tests.test_company_model_slots_postgres import (
     FAIL_AFTER_SECONDS,
     AgentSeed,
@@ -42,7 +43,7 @@ from app.scripts import bootstrap_db
 from app.services import subscription_renewal as renewal
 from app.services.subscription_boundaries import SubscriptionRefreshError
 from refresh_attempt_fakes import Provider, kit
-from subscription_renewal_fakes import GROK, NOW, STALE, Clock, Kit, clock, redis, stored_row
+from subscription_renewal_fakes import GROK, NOW, STALE, Clock, FakeRedis, Kit, clock, redis, stored_row
 
 __all__ = ["clock", "kit", "pushes", "redis", "slots_db"]
 
@@ -539,4 +540,57 @@ async def test_a_revoked_admin_is_refused_before_the_provider_is_asked(
     # Then the claim itself is refused under the fresh authority: no attempt was made and the provider was not asked.
     assert refused.value.status_code == 403
     assert idp.presented == []
+    assert await attempts(slots_db) == {}
+
+
+async def test_the_renewal_pass_contends_with_a_live_admin_refresh_after_redis_is_lost(
+    kit: Kit, slots_db: SlotsDatabase, idp: Provider, redis: FakeRedis, clock: Clock, pushes: list[str]
+) -> None:
+    # Given a stale company login that an admin is refreshing (their provider call is open), and a Redis that is lost
+    # right after the pass looked up the block flag.
+    login = await stored_login(slots_db, kit, "pass-vs-admin")
+    idp.gate = asyncio.Event()
+    admin = asyncio.create_task(kit.admin_refresh()(login.admin, login.model_id))
+    redis.lost_after_get = RedisError("gone")
+
+    # When the public pass reaches the login while the admin is at the provider, waits for them, and their call answers.
+    async with asyncio.timeout(FAIL_AFTER_SECONDS):
+        await idp.entered.wait()
+        sweep = asyncio.create_task(renewal.run_renewal_pass(renewal.RenewalMemory(), clock=lambda: NOW))
+        await clock.waiting.wait()
+        idp.gate.set()
+        result, _ = await asyncio.gather(sweep, admin)
+
+    # Then the provider was asked once, the pass counts the login renewed, Redis was asked the flag and nothing else, and
+    # the stored login is the admin's write with its attempt settled.
+    assert idp.presented == ["old-refresh"]
+    assert result == renewal.RenewalPass(renewed=1)
+    assert redis.commands == ["get"]
+    refreshed = await stored(login.model_id)
+    assert decrypt_data(refreshed.api_key_encrypted, get_settings().SECRET_KEY) == "fresh-access"
+    assert await attempts(slots_db) == {}
+
+
+async def test_a_login_an_admin_refreshed_after_the_listing_is_not_refreshed_again(
+    kit: Kit, slots_db: SlotsDatabase, idp: Provider, redis: FakeRedis, clock: Clock, pushes: list[str]
+) -> None:
+    # Given a stale company login, and an admin who refreshes it while the pass looks up the block flag, after the pass
+    # listed it as due.
+    login = await stored_login(slots_db, kit, "stale-listing")
+    written: list[LLMModelRecord] = []
+
+    async def admin_refreshes() -> None:
+        _ = await kit.admin_refresh()(login.admin, login.model_id)
+        written.append(await stored(login.model_id))
+
+    redis.meanwhile = admin_refreshes
+
+    # When the public pass runs.
+    result = await renewal.run_renewal_pass(renewal.RenewalMemory(), clock=lambda: NOW)
+
+    # Then the admin's refresh was the only call to the provider and the only write: the pass counts the login renewed
+    # without presenting the new refresh token or writing the row again.
+    assert idp.presented == ["old-refresh"]
+    assert result == renewal.RenewalPass(renewed=1)
+    assert await stored(login.model_id) == written[0]
     assert await attempts(slots_db) == {}
