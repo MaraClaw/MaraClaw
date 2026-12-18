@@ -5,7 +5,7 @@ import httpx
 from app.core.json_types import json_as_str, json_object_from_response
 from app.core.logging import logger
 from app.core.outbound_transport import public_http_client
-from app.services.channels.media_limits import read_capped
+from app.services.channels.media_limits import MediaBudget, read_capped
 
 
 async def get_media_download_url(access_token: str, download_code: str, robot_code: str) -> str | None:
@@ -29,13 +29,13 @@ async def get_media_download_url(access_token: str, download_code: str, robot_co
     return None
 
 
-async def download_file(url: str, max_bytes: int) -> bytes | None:
+async def download_file(url: str, max_bytes: int, budget: MediaBudget | None = None) -> bytes | None:
     try:
         async with (
             public_http_client(timeout=60, follow_redirects=True) as client,
             client.stream("GET", url) as response,
         ):
-            return await read_capped(response, max_bytes)
+            return await read_capped(response, max_bytes, budget)
     except httpx.HTTPStatusError as error:
         if error.response.is_server_error:
             raise
