@@ -1,7 +1,9 @@
 """Per-agent workspace usage rows and the measurement policy against live PostgreSQL (``MARACLAW_TEST_POSTGRES_DSN``)."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from itertools import permutations
 from pathlib import Path
 from uuid import UUID
 
@@ -86,6 +88,57 @@ async def _alerts(scenario: DeletionScenario) -> list[dict[str, object]]:
         dict(row)
         for row in await scenario.rows("SELECT user_id, agent_id, type, ref_id, title, body FROM notifications")
     ]
+
+
+T0 = datetime(2026, 12, 1, 8, 0, tzinfo=UTC)
+# Seconds a row waits after its first, second, ... failed walk before the worker walks it again: one default pass
+# interval, doubling, then flat at six hours.
+RETRY_WAITS = (600, 1200, 2400, 4800, 9600, 19200, 21600, 21600)
+
+type Arrival = Callable[[], Awaitable[AgentWorkspaceUsageRecord | None]]
+type Settled = tuple[datetime | None, int, datetime | None, int, datetime | None, datetime | None]
+
+
+def _at(seconds: float) -> datetime:
+    return T0 + timedelta(seconds=seconds)
+
+
+# What a success that started at 10 s, a request made at 15 s and a walk that started at 20 s and failed leave on the
+# row of an agent measured at 1 s, in whatever order they land: the success is the latest measurement, the failure is
+# the latest failed walk and it answers the request.
+SETTLED: Settled = (_at(10), 2 * GIB, _at(20), 1, _at(620), _at(15))
+
+
+def _wait(row: AgentWorkspaceUsageRecord | None) -> float:
+    """Seconds the row waits after its latest failed walk before it is due again."""
+    assert row is not None
+    assert row.walk_failed_at is not None
+    assert row.walk_retry_at is not None
+    return (row.walk_retry_at - row.walk_failed_at).total_seconds()
+
+
+def _arrivals(agent_id: UUID) -> dict[str, Arrival]:
+    dao = agent_workspace_usage_dao
+    return {
+        "success": lambda: dao.record_measurement(
+            agent_id, dir_bytes=2 * GIB, layer_bytes=0, limit_bytes=PRO_LIMIT, started=_at(10)
+        ),
+        "request": lambda: dao.request_remeasure(agent_id, requested=_at(15)),
+        "failure": lambda: dao.record_walk_failure(agent_id, limit_bytes=PRO_LIMIT, started=_at(20)),
+    }
+
+
+async def _settled(agent_id: UUID) -> Settled:
+    row = await agent_workspace_usage_dao.get(agent_id)
+    assert row is not None
+    return (
+        row.measured_at,
+        row.dir_bytes,
+        row.walk_failed_at,
+        row.walk_failures,
+        row.walk_retry_at,
+        row.remeasure_requested_at,
+    )
 
 
 async def test_over_since_marks_the_overage_window_and_clears_when_back_under(deletion_scenario: DeletionScenario):
@@ -206,6 +259,82 @@ async def test_a_failed_walk_that_started_before_a_stored_measurement_or_failure
     later = await dao.record_walk_failure(agent.id, limit_bytes=PRO_LIMIT, started=failed_at + timedelta(seconds=1))
     assert later is not None
     assert later.walk_failed_at == failed_at + timedelta(seconds=1)
+
+
+@pytest.mark.parametrize("measured", [False, True], ids=["never-measured", "measured"])
+async def test_each_failed_walk_waits_twice_as_long_as_the_one_before_up_to_a_cap(
+    deletion_scenario: DeletionScenario, measured: bool
+):
+    # Given an agent that was never measured, or one measured an hour before its first failed walk.
+    agent = await _tiered_agent(deletion_scenario)
+    dao = agent_workspace_usage_dao
+    if measured:
+        _ = await _record(agent.id, dir_bytes=GIB, layer_bytes=0, limit_bytes=PRO_LIMIT, started=_at(-3600))
+    # When its walks keep failing.
+    failures = [
+        await dao.record_walk_failure(agent.id, limit_bytes=PRO_LIMIT, started=_at(60 * number))
+        for number in range(len(RETRY_WAITS))
+    ]
+    # Then each failure counts and the wait doubles from ten minutes to the six-hour cap and stays there.
+    assert [failure.walk_failures if failure else None for failure in failures] == list(range(1, len(RETRY_WAITS) + 1))
+    assert [_wait(failure) for failure in failures] == list(RETRY_WAITS)
+    last = failures[-1]
+    assert last is not None
+    assert (last.measured_at is not None) is measured
+    # And the first measurement that starts after the last failed walk ends the schedule, so the next failure restarts it.
+    ended = 60 * len(RETRY_WAITS)
+    healed = await _record(agent.id, dir_bytes=GIB, layer_bytes=0, limit_bytes=PRO_LIMIT, started=_at(ended))
+    assert (healed.walk_failed_at, healed.walk_failures, healed.walk_retry_at) == (None, 0, None)
+    restarted = await dao.record_walk_failure(agent.id, limit_bytes=PRO_LIMIT, started=_at(ended + 1))
+    assert restarted is not None
+    assert (restarted.walk_failures, _wait(restarted)) == (1, RETRY_WAITS[0])
+
+
+async def test_a_late_failed_walk_neither_postpones_a_newer_success_nor_counts_toward_the_schedule(
+    deletion_scenario: DeletionScenario,
+):
+    agent = await _tiered_agent(deletion_scenario)
+    dao = agent_workspace_usage_dao
+    _ = await dao.record_walk_failure(agent.id, limit_bytes=PRO_LIMIT, started=_at(20))
+    _ = await _record(agent.id, dir_bytes=GIB, layer_bytes=0, limit_bytes=PRO_LIMIT, started=_at(30))
+
+    # The walk that started at 25 s, before that success, lands after it.
+    assert await dao.record_walk_failure(agent.id, limit_bytes=PRO_LIMIT, started=_at(25)) is None
+
+    row = await dao.get(agent.id)
+    assert row is not None
+    assert (row.measured_at, row.walk_failed_at, row.walk_failures, row.walk_retry_at) == (_at(30), None, 0, None)
+    following = await dao.record_walk_failure(agent.id, limit_bytes=PRO_LIMIT, started=_at(40))
+    assert following is not None
+    assert (following.walk_failures, _wait(following)) == (1, RETRY_WAITS[0])
+
+
+@pytest.mark.parametrize("order", list(permutations(("success", "request", "failure"))), ids="-".join)
+async def test_a_success_a_request_and_a_failed_walk_leave_the_same_row_in_whatever_order_they_land(
+    deletion_scenario: DeletionScenario, order: tuple[str, ...]
+):
+    agent = await _tiered_agent(deletion_scenario)
+    _ = await _record(agent.id, dir_bytes=GIB, layer_bytes=0, limit_bytes=PRO_LIMIT, started=_at(1))
+    arrivals = _arrivals(agent.id)
+
+    for event in order:
+        _ = await arrivals[event]()
+
+    assert await _settled(agent.id) == SETTLED
+
+
+async def test_a_success_a_request_and_a_failed_walk_racing_each_other_settle_every_agent_the_same_way(
+    deletion_scenario: DeletionScenario,
+):
+    scenario = deletion_scenario
+    agents = [await _tiered_agent(scenario) for _ in range(8)]
+    for agent in agents:
+        _ = await _record(agent.id, dir_bytes=GIB, layer_bytes=0, limit_bytes=PRO_LIMIT, started=_at(1))
+    arrivals = [arrival for agent in agents for arrival in _arrivals(agent.id).values()]
+
+    _ = await asyncio.gather(*(arrival() for arrival in arrivals))
+
+    assert [await _settled(agent.id) for agent in agents] == [SETTLED] * len(agents)
 
 
 async def test_a_remeasure_request_is_cleared_only_by_a_measurement_that_started_at_or_after_it(
@@ -446,6 +575,24 @@ async def test_rows_belong_to_an_agent_and_keep_sizes_sane(
             "INSERT INTO agent_workspace_usage (agent_id, dir_bytes, layer_bytes, limit_bytes, measured_at) "
             "VALUES (%(agent)s, %(dir)s, %(layer)s, %(limit)s, now())",
             {"agent": agent_id, "dir": dir_bytes, "layer": layer_bytes, "limit": limit_bytes},
+        )
+
+
+@pytest.mark.parametrize(
+    ("failed_at", "failures", "retry_at"),
+    [(T0, 0, T0), (T0, 1, None), (None, 1, None), (None, 0, T0), (None, -1, None)],
+    ids=["no-count", "no-retry-time", "count-alone", "retry-time-alone", "negative-count"],
+)
+async def test_a_failed_walk_is_stored_with_its_count_and_retry_time_or_not_at_all(
+    deletion_scenario: DeletionScenario, failed_at: datetime | None, failures: int, retry_at: datetime | None
+):
+    agent_id = await deletion_scenario.agent("owner")
+
+    with pytest.raises(CheckViolationError):
+        await deletion_scenario.db.execute(
+            "INSERT INTO agent_workspace_usage (agent_id, dir_bytes, layer_bytes, limit_bytes, walk_failed_at, "
+            "walk_failures, walk_retry_at) VALUES (%(agent)s, 0, 0, 1, %(failed)s, %(failures)s, %(retry)s)",
+            {"agent": agent_id, "failed": failed_at, "failures": failures, "retry": retry_at},
         )
 
 
