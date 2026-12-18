@@ -6607,7 +6607,7 @@
                 "type": "null"
               }
             ],
-            "description": "The managed-storage charge split by unresolved keys; null unless the deployment meters agent keys (STORAGE_BACKEND s3 or gcs)."
+            "description": "The managed-storage charge split by unresolved keys; null unless the deployment meters agent keys (STORAGE_BACKEND s3, cloudflare-r2 or gcs)."
           },
           "name": {
             "title": "Name",

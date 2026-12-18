@@ -134,7 +134,7 @@ class CompanyRuntimeAgentOut(BaseModel):
     workspace: CompanyRuntimeWorkspaceOut | None
     managed_storage: CompanyRuntimeManagedStorageOut | None = Field(
         description="The managed-storage charge split by unresolved keys; null unless the deployment meters agent "
-        "keys (STORAGE_BACKEND s3 or gcs)."
+        "keys (STORAGE_BACKEND s3, cloudflare-r2 or gcs)."
     )
     blocking_codes: tuple[AgentWorkBlockCode, ...]
     observation: CompanyRuntimeObservationOut

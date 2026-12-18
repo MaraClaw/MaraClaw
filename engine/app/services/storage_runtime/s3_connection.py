@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final, NotRequired, Protocol, TypedDict, TypeIs, Unpack
+from typing import TYPE_CHECKING, ClassVar, Final, NotRequired, Protocol, TypedDict, TypeIs, Unpack
 
 if TYPE_CHECKING:
     from botocore.config import Config
@@ -109,6 +109,10 @@ def response_version_id(response: Mapping[str, object]) -> str:
 
 
 class S3Connection(StorageBackend):
+    # Whether the provider compares the ETag a `DeleteObjects` key carries as it deletes. One that ignores it sets this
+    # to False: the plain backend then refuses a conditional batch delete, and the metered one checks each key itself.
+    supports_delete_etags: ClassVar[bool] = True
+
     def __init__(
         self,
         *,

@@ -11,7 +11,7 @@ from urllib.parse import quote
 import httpx
 from botocore.exceptions import ClientError, ConnectTimeoutError, EndpointConnectionError
 
-from app.config import Settings, get_settings
+from app.config import Settings, StorageBackendType, get_settings
 from app.core.json_types import JsonObject, JsonValue, is_json_object, json_object_from_response
 from app.services.storage_runtime.gcs_auth import GCSAuth
 from app.services.storage_runtime.gcs_transport import GCSTransport
@@ -220,7 +220,7 @@ def apply(transport: BucketTransport, bucket: str, prefix: str, days: int) -> in
 
 
 def _unsupported(settings: Settings) -> str | None:
-    if (settings.STORAGE_BACKEND or "local").strip().lower() != "gcs":
+    if StorageBackendType(settings.STORAGE_BACKEND) is not StorageBackendType.GCS:
         return "STORAGE_BACKEND is not gcs, so there is no bucket to manage"
     if not settings.GCS_BUCKET:
         return "GCS_BUCKET is empty"

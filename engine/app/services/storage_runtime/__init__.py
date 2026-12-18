@@ -28,6 +28,7 @@ from app.services.storage_runtime.facade import (
 from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.storage_runtime.gcs import GCSStorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
+from app.services.storage_runtime.r2 import R2StorageBackend
 from app.services.storage_runtime.s3 import S3StorageBackend
 from app.services.storage_runtime.utils import agent_storage_prefix, normalize_storage_key, tenant_storage_prefix
 
@@ -37,6 +38,7 @@ __all__ = [
     "FallbackStorageBackend",
     "GCSStorageBackend",
     "LocalStorageBackend",
+    "R2StorageBackend",
     "S3StorageBackend",
     "StorageBackend",
     "StorageConditionalRaceError",

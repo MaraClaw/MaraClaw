@@ -302,7 +302,16 @@ async def test_managed_storage_is_read_for_the_displayed_agents_only_and_names_n
 
 @pytest.mark.parametrize(
     ("backend", "metered"),
-    [("s3", True), (" S3 ", True), ("gcs", True), ("GCS", True), ("local", False), ("", False), ("azure", False)],
+    [
+        ("s3", True),
+        (" S3 ", True),
+        ("gcs", True),
+        ("GCS", True),
+        ("cloudflare-r2", True),
+        ("local", False),
+        ("", False),
+        ("azure", False),
+    ],
 )
 async def test_managed_storage_is_null_unless_the_configured_backend_meters_agent_keys(
     client, inventory, monkeypatch, backend, metered

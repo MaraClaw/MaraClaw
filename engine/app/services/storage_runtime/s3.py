@@ -6,13 +6,14 @@ from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from functools import partial
 from itertools import batched
 from pathlib import Path
-from typing import BinaryIO, override
+from typing import BinaryIO, ClassVar, override
 
 from botocore.exceptions import ClientError
 
 from app.core.json_types import json_as_int
 from app.services.storage_runtime.base import (
     BATCH_KEY_LIMIT,
+    AtomicCreateUnsupportedError,
     ConditionalWriteResult,
     DownloadedObject,
     MaterializedFile,
@@ -56,6 +57,10 @@ _LAST_CODE_POINT = "\U0010ffff"
 
 
 class S3StorageBackend(S3CopyBackend):
+    # A signed URL on the endpoint's own host is rewritten to MinIO's path form (`presign_download_url`). A provider
+    # whose signed URL is already the address to fetch, such as R2, sets this to False.
+    rewrite_presigned_endpoint: ClassVar[bool] = True
+
     @override
     async def exists(self, key: str) -> bool:
         return await self._object_exists(key)
@@ -315,8 +320,12 @@ class S3StorageBackend(S3CopyBackend):
 
         The provider compares that ETag as it deletes, so a key that changed since the listing comes back refused and
         stays. A version whose ETag no object here can have (none, or another store's) matches no object and is left
-        alone without a request; keys the provider does not answer for raise.
+        alone without a request; keys the provider does not answer for raise. A provider that compares no ETag
+        (``supports_delete_etags`` false) cannot hold a delete to its version, so a call with any version raises
+        ``AtomicCreateUnsupportedError`` before the first request.
         """
+        if versions and not self.supports_delete_etags:
+            raise AtomicCreateUnsupportedError("an endpoint whose DeleteObjects ignores ETags", versions[0].key)
         client = self._client_or_raise()
         results: dict[str, ConditionalWriteResult] = {}
         unconfirmed: list[str] = []
@@ -427,7 +436,7 @@ class S3StorageBackend(S3CopyBackend):
                 ExpiresIn=self.presign_ttl_seconds if expires_in_seconds is None else expires_in_seconds,
             )
         )
-        if url and self.endpoint_url not in (None, ""):
+        if url and self.rewrite_presigned_endpoint and self.endpoint_url not in (None, ""):
             from urllib.parse import urlparse, urlunparse
 
             parsed_url = urlparse(url)
