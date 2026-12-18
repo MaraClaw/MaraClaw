@@ -1,8 +1,8 @@
 # Agent state snapshots
 
-In S3 or GCS storage mode the [workspace mirror](workspace-mirror.md) keeps a fixed set of guest paths in durable storage. Everything else OpenClaw keeps in the agent directory (`<STORAGE_LOCAL_ROOT or AGENT_DATA_DIR>/<agent id>`, bind-mounted at `/home/node/custom-state`) exists only on the host disk: the sessions and their history, the Knowledge vault, auth profiles and client credentials, the gateway token and `openclaw.json`. State snapshots keep one current recovery point of that state in S3 (or GCS), so a start on a new, empty host directory comes back with the same sessions, Knowledge and credentials.
+In S3, GCS or R2 storage mode the [workspace mirror](workspace-mirror.md) keeps a fixed set of guest paths in durable storage. Everything else OpenClaw keeps in the agent directory (`<STORAGE_LOCAL_ROOT or AGENT_DATA_DIR>/<agent id>`, bind-mounted at `/home/node/custom-state`) exists only on the host disk: the sessions and their history, the Knowledge vault, auth profiles and client credentials, the gateway token and `openclaw.json`. State snapshots keep one current recovery point of that state in S3, GCS or R2, so a start on a new, empty host directory comes back with the same sessions, Knowledge and credentials.
 
-They run only in S3 or GCS mode with `AGENT_STATE_SNAPSHOT_ENABLED` and `WORKSPACE_MIRROR_ENABLED` both on (`snapshot_store()` is the mirror's `durable_store()`). There is no table: the object keys carry everything.
+They run only in S3, GCS or R2 mode with `AGENT_STATE_SNAPSHOT_ENABLED` and `WORKSPACE_MIRROR_ENABLED` both on (`snapshot_store()` is the mirror's `durable_store()`). There is no table: the object keys carry everything.
 
 Code: `app/services/agent_state_snapshot.py` (keys, digest and walk bound, locks, one-off containers, prefix delete), `agent_state_snapshot_archive.py` (backup report and archive checks), `agent_state_snapshot_tracker.py` (what the worker remembers: last published snapshot, lag, failure backoff), `agent_state_snapshot_backup.py` (a backup's scratch directory and container), `agent_state_snapshot_worker.py` (the `agent_state_snapshot` loop), `agent_state_snapshot_restore.py` (restore at start) and `host_disk_headroom.py` / `host_disk_ledger.py` (shared [disk reservations](#host-disk-headroom)).
 
@@ -37,7 +37,7 @@ An agent "has OpenClaw state" when `agents/main/agent/openclaw-agent.sqlite` or 
 
 ## Keys
 
-`<S3_PREFIX>/state-snapshots/<agent id>/<YYYYMMDDTHHMMSSffffff>Z_<digest>_<tenant id or none>.tar.gz` (`<GCS_PREFIX>/state-snapshots/...` under `gcs`), where the digest is 16 hex characters and `none` stands for an agent without a tenant. A held snapshot has an empty `<key>.held` object beside it. UUIDs are lowercase. Anything under the prefix that does not parse is ignored by restore and never pruned.
+`<S3_PREFIX>/state-snapshots/<agent id>/<YYYYMMDDTHHMMSSffffff>Z_<digest>_<tenant id or none>.tar.gz` (`<GCS_PREFIX>/state-snapshots/...` under `gcs`, `<R2_PREFIX>/state-snapshots/...` under `cloudflare-r2`), where the digest is 16 hex characters and `none` stands for an agent without a tenant. A held snapshot has an empty `<key>.held` object beside it. UUIDs are lowercase. Anything under the prefix that does not parse is ignored by restore and never pruned.
 
 The first segment is not a UUID, so the managed S3 quota passes these keys through unmetered ([managed-storage-quota.md](managed-storage-quota.md#scope)).
 
@@ -88,7 +88,7 @@ Bulk snapshot file work runs on `guest_io.GUEST_IO_LANE`, separate from Docker c
 
 ## Deletion and company transfer
 
-Both delete the agent's whole `state-snapshots/<agent id>/` prefix whenever the storage backend has an S3 or GCS primary, whatever `AGENT_STATE_SNAPSHOT_ENABLED` and `WORKSPACE_MIRROR_ENABLED` say, under the snapshot flock taken without waiting.
+Both delete the agent's whole `state-snapshots/<agent id>/` prefix whenever the storage backend has an S3, GCS or R2 primary, whatever `AGENT_STATE_SNAPSHOT_ENABLED` and `WORKSPACE_MIRROR_ENABLED` say, under the snapshot flock taken without waiting.
 
 - [Deletion cleanup](../app/services/agent_deletion_cleanup.py) deletes it after publishing the deletion archive, still under the setup lock. A busy flock or a storage error leaves the job pending with the error recorded, and the outbox retries it; the job completes only after the delete.
 - [Company-transfer cleanup](../app/services/company_transfer_cleanup.py) deletes it after the credential scrub. A busy flock defers the cleanup for 30 seconds without spending an attempt, a storage error records `snapshot_delete_failed` and backs off before the next attempt, and cleanup stays pending either way. The worker later snapshots the scrubbed state under the new tenant. Keys of the old tenant would never be restored anyway, because a restore requires the agent's current tenant.
@@ -97,17 +97,17 @@ The delete removes current objects only. On a versioned bucket the noncurrent ve
 
 ## Security
 
-Archives contain secrets: auth profiles, client credentials, the gateway token and `openclaw.json`. The engine does no client-side encryption. The bucket must have default encryption (SSE-S3 or SSE-KMS) and a private bucket policy (Block Public Access on, access for the engine's principal only). On GCS objects are encrypted at rest by default; keep the bucket private (public access prevention, access for the engine's principal only). Work directories are created 0700 under `<agents root>/_state_snapshots/` and normally removed after each backup or restore. If the guest I/O lane closes or stays full for 30 seconds during cleanup, the engine logs the leftover tree for the next sweep.
+Archives contain secrets: auth profiles, client credentials, the gateway token and `openclaw.json`. The engine does no client-side encryption. The bucket must have default encryption (SSE-S3 or SSE-KMS) and a private bucket policy (Block Public Access on, access for the engine's principal only). On GCS objects are encrypted at rest by default; keep the bucket private (public access prevention, access for the engine's principal only). R2 encrypts every object at rest too; keep its bucket private (no custom domain or `r2.dev` subdomain, access for the engine's token only) ([cloudflare-r2-storage.md](cloudflare-r2-storage.md#mirror-fallback-and-snapshots)). Work directories are created 0700 under `<agents root>/_state_snapshots/` and normally removed after each backup or restore. If the guest I/O lane closes or stays full for 30 seconds during cleanup, the engine logs the leftover tree for the next sweep.
 
 ## Lifecycle rule
 
-`python -m scripts.s3_lifecycle --apply` also puts the rule `maraclaw-state-snapshot-noncurrent-versions`: filter prefix `<S3_PREFIX>/state-snapshots/`, noncurrent versions expire after 1 day and expired delete markers are removed. It overlaps the agent rule `maraclaw-agent-noncurrent-versions` when that covers the whole prefix; when two expiration policies overlap, S3 honours the shorter one ([AWS: lifecycle conflicts](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-conflicts.html)), so superseded snapshots live one day. With versioning Enabled or Suspended, `--check` fails unless an enabled rule expires every noncurrent version under `state-snapshots/` within a day. Options, exit codes and IAM: [managed-storage-quota.md](managed-storage-quota.md#scope). The script is S3 only: on GCS it exits 2, and `python -m scripts.gcs_lifecycle --apply` adds the matching 1 day rule for `<GCS_PREFIX>/state-snapshots/` ([gcs-storage.md](gcs-storage.md#noncurrent-versions-soft-delete-and-retention)).
+`python -m scripts.s3_lifecycle --apply` also puts the rule `maraclaw-state-snapshot-noncurrent-versions`: filter prefix `<S3_PREFIX>/state-snapshots/`, noncurrent versions expire after 1 day and expired delete markers are removed. It overlaps the agent rule `maraclaw-agent-noncurrent-versions` when that covers the whole prefix; when two expiration policies overlap, S3 honours the shorter one ([AWS: lifecycle conflicts](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-conflicts.html)), so superseded snapshots live one day. With versioning Enabled or Suspended, `--check` fails unless an enabled rule expires every noncurrent version under `state-snapshots/` within a day. Options, exit codes and IAM: [managed-storage-quota.md](managed-storage-quota.md#scope). The script is S3 only: on GCS it exits 2, and `python -m scripts.gcs_lifecycle --apply` adds the matching 1 day rule for `<GCS_PREFIX>/state-snapshots/` ([gcs-storage.md](gcs-storage.md#noncurrent-versions-soft-delete-and-retention)). R2 has no such rule, so neither script applies ([cloudflare-r2-storage.md](cloudflare-r2-storage.md#retention-lifecycle-and-locks)).
 
 ## Settings
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `AGENT_STATE_SNAPSHOT_ENABLED` | `true` | Turns the worker loop and the restore on. They also need S3 or GCS storage and `WORKSPACE_MIRROR_ENABLED`. Deletion and transfer delete the prefix regardless. |
+| `AGENT_STATE_SNAPSHOT_ENABLED` | `true` | Turns the worker loop and the restore on. They also need S3, GCS or R2 storage and `WORKSPACE_MIRROR_ENABLED`. Deletion and transfer delete the prefix regardless. |
 | `AGENT_STATE_SNAPSHOT_INTERVAL_SECONDS` | `600` | Seconds to pause between scans, 60 to 86400. Does not set how often each tier backs up. |
 | `AGENT_STATE_SNAPSHOT_MAX_BYTES` | `1073741824` (1 GiB) | Largest archive published or restored, 1 MiB to 16 GiB. |
 | `HOST_DISK_HEADROOM_BYTES` | `1073741824` (1 GiB) | Free bytes to keep on each destination volume above outstanding [reservations](#host-disk-headroom). 0 disables disk admission. |
