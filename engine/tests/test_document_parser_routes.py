@@ -26,6 +26,7 @@ from app.config import get_settings
 from app.core.domain.documents import DocumentOcrState, DocumentScope, DocumentType
 from app.dao.document_ocr_job_dao import document_ocr_job_dao
 from app.records.document_ocr_job import (
+    OWNER_OUTSTANDING_LIMIT,
     DocumentOcrAdmission,
     DocumentOcrOccupied,
     DocumentOcrOutput,
@@ -293,6 +294,47 @@ async def test_chat_upload_when_scanned_pdf_cannot_be_queued_then_keeps_original
     assert result["extracted_text"].startswith("[PDF text extraction failed]")
     assert await storage.read_bytes(f"{agent_id}/workspace/uploads/scan.pdf") == data
     assert ocr_jobs.queued == []
+
+
+async def test_chat_upload_when_the_scan_is_already_queued_then_says_ocr_is_running_and_adds_no_job(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs
+) -> None:
+    storage = LocalStorageBackend(str(tmp_path))
+    agent_id = uuid.uuid4()
+    data = _fixture("scanned.pdf")
+    _bind_storage(monkeypatch, storage, tmp_path)
+    monkeypatch.setattr(upload_api, "check_agent_access", _allow_access)
+    ocr_jobs.admission = DocumentOcrAdmission.ACTIVE
+
+    upload: Any = MemoryUpload("scan.pdf", data)
+    result = await upload_api.upload_file(file=upload, agent_id=str(agent_id), current_user=make_user())
+
+    assert await storage.read_bytes(f"{agent_id}/workspace/uploads/scan.pdf") == data
+    assert "workspace/uploads/scan.md" in result["extracted_text"]
+    assert (ocr_jobs.queued, len(ocr_jobs.attempts)) == ([], 1)
+
+
+async def test_chat_upload_when_the_owner_is_at_capacity_then_keeps_the_original_and_promises_no_sidecar(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ocr_jobs: OcrJobs
+) -> None:
+    storage = LocalStorageBackend(str(tmp_path))
+    agent_id = uuid.uuid4()
+    data = _fixture("scanned.pdf")
+    _bind_storage(monkeypatch, storage, tmp_path)
+    monkeypatch.setattr(upload_api, "check_agent_access", _allow_access)
+    ocr_jobs.admission = DocumentOcrAdmission.CAPACITY
+
+    upload: Any = MemoryUpload("scan.pdf", data)
+    result = await upload_api.upload_file(file=upload, agent_id=str(agent_id), current_user=make_user())
+
+    text = result["extracted_text"]
+    assert result["workspace_path"] == "workspace/uploads/scan.pdf"
+    assert await storage.read_bytes(f"{agent_id}/workspace/uploads/scan.pdf") == data
+    assert (ocr_jobs.queued, len(ocr_jobs.attempts)) == ([], 1)
+    assert text.startswith("[")
+    assert text.endswith("]")
+    assert "scan.md" not in text
+    assert str(OWNER_OUTSTANDING_LIMIT) in text
 
 
 async def test_chat_upload_when_storage_backed_then_retains_original(

@@ -11,7 +11,9 @@ from fastapi import FastAPI, HTTPException
 from agent_deletion_fixtures import deletion_scenario
 from app.api import upload
 from app.core.security import get_current_user
+from app.dao.document_ocr_job_dao import document_ocr_job_dao
 from app.db.session import get_connection
+from app.records.document_ocr_job import OWNER_OUTSTANDING_LIMIT, DocumentOcrAdmission
 from app.services.storage_runtime.base import ConditionalWriteResult, WriteCondition
 from app.services.storage_runtime.fallback import FallbackStorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
@@ -19,6 +21,7 @@ from app.services.storage_runtime.upload_source import UploadSource
 from broadcast_email_persistence_fixtures import PersistenceDB, broadcast_db
 from broadcast_job_fixtures import admin, agent
 from chat_upload_ocr_postgres import SCAN, test_scanned_pdf_chat_upload_queues_one_ocr_job_for_the_saved_original
+from document_ocr_fixtures import new_job
 from managed_storage_fixtures import StorageWorld, quota_world
 from openclaw_update_gate_fixtures import open_guest_write_gate
 
@@ -224,6 +227,83 @@ async def test_lost_receipt_rolls_back_ocr_enqueue(
     assert "OCR is running" in recovered.json()["extracted_text"]
     assert await broadcast_db.admin.fetchval("SELECT count(*) FROM document_ocr_jobs") == 1
     assert [f.name for f in chat.directory.iterdir()] == ["scan.pdf"]
+
+
+async def queue_other_scans(agent_id: UUID, count: int) -> None:
+    """Fill the agent's OCR queue with ``count`` scans of other files."""
+    for index in range(count):
+        scan = new_job(agent_id=agent_id, storage_key=f"{agent_id}/queued/{index}.pdf")
+        assert await document_ocr_job_dao.enqueue(scan) == DocumentOcrAdmission.ADMITTED
+
+
+async def free_a_slot(db: PersistenceDB) -> None:
+    """Settle the oldest queued scan, as a worker that gave up on it would."""
+    await db.admin.execute(
+        "UPDATE document_ocr_jobs SET state = 'failed', settled_at = now() "
+        "WHERE id = (SELECT id FROM document_ocr_jobs WHERE state = 'pending' ORDER BY created_at LIMIT 1)"
+    )
+
+
+async def outstanding(db: PersistenceDB) -> int:
+    count = await db.admin.fetchval("SELECT count(*) FROM document_ocr_jobs WHERE state IN ('pending', 'running')")
+    assert isinstance(count, int)
+    return count
+
+
+async def test_repeat_uploads_at_capacity_keep_every_original_and_queue_nothing_until_a_slot_frees_up(
+    chat: Chat, broadcast_db: PersistenceDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an agent one scan short of its limit, and a parser that finds every upload scanned.
+    monkeypatch.setattr(upload, "extract_text_async", AsyncMock(return_value=None))
+    await queue_other_scans(chat.agent_id, OWNER_OUTSTANDING_LIMIT - 1)
+    # When the same scan is uploaded three times, each upload a request of its own.
+    notices = [(await chat.send("scan.pdf", fresh=True)).json()["extracted_text"] for _ in range(3)]
+    # Then the first took the last slot and the other two were refused, with a notice that promises no sidecar.
+    assert "workspace/uploads/scan.md" in notices[0]
+    assert all(".md" not in notice and str(OWNER_OUTSTANDING_LIMIT) in notice for notice in notices[1:])
+    assert await outstanding(broadcast_db) == OWNER_OUTSTANDING_LIMIT
+    # And every original was kept.
+    assert sorted(f.name for f in chat.directory.iterdir()) == ["scan.pdf", "scan_1.pdf", "scan_2.pdf"]
+    # And once a slot frees up, the next upload is queued again.
+    await free_a_slot(broadcast_db)
+    later = (await chat.send("scan.pdf", fresh=True)).json()["extracted_text"]
+    assert "workspace/uploads/scan_3.md" in later
+    assert await outstanding(broadcast_db) == OWNER_OUTSTANDING_LIMIT
+
+
+async def test_a_replayed_upload_returns_its_capacity_notice_and_adds_no_job_after_a_slot_frees_up(
+    chat: Chat, broadcast_db: PersistenceDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an agent at its limit, and an upload refused for it.
+    monkeypatch.setattr(upload, "extract_text_async", AsyncMock(return_value=None))
+    await queue_other_scans(chat.agent_id, OWNER_OUTSTANDING_LIMIT)
+    first = await chat.send("scan.pdf")
+    assert first.status_code == 200
+    assert str(OWNER_OUTSTANDING_LIMIT) in first.json()["extracted_text"]
+    # When a slot frees up and the response that was lost is asked for again.
+    await free_a_slot(broadcast_db)
+    replay = await chat.send("scan.pdf")
+    # Then the notice is the one stored, and no job was added for it.
+    assert replay.json() == first.json()
+    assert await outstanding(broadcast_db) == OWNER_OUTSTANDING_LIMIT - 1
+    assert [f.name for f in chat.directory.iterdir()] == ["scan.pdf"]
+
+
+async def test_a_lost_receipt_gives_the_last_slot_back(
+    chat: Chat, broadcast_db: PersistenceDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an agent one scan short of its limit, and an upload whose receipt is lost after it took the last slot.
+    monkeypatch.setattr(upload, "extract_text_async", AsyncMock(return_value=None))
+    await queue_other_scans(chat.agent_id, OWNER_OUTSTANDING_LIMIT - 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(upload.chat_upload_dao, "complete", AsyncMock(side_effect=TimeoutError))
+        with pytest.raises(TimeoutError):
+            _ = await chat.send("scan.pdf")
+    # Then the slot was rolled back with the receipt, and the retry takes it.
+    assert await outstanding(broadcast_db) == OWNER_OUTSTANDING_LIMIT - 1
+    recovered = await chat.send("scan.pdf")
+    assert "workspace/uploads/scan.md" in recovered.json()["extracted_text"]
+    assert await outstanding(broadcast_db) == OWNER_OUTSTANDING_LIMIT
 
 
 @pytest.mark.parametrize("replaced", [False, True])
