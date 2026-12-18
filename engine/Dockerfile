@@ -3,7 +3,7 @@
 # Linux docker CLI for pywhales (host binaries are the wrong OS).
 FROM docker:29.10.2-cli AS dockercli
 
-FROM node:26.15.0-trixie-slim AS whatsapp
+FROM node:26.15.1-trixie-slim AS whatsapp
 WORKDIR /bridge
 COPY connectors/whatsapp/package.json connectors/whatsapp/package-lock.json ./
 RUN npm ci
@@ -145,7 +145,7 @@ COPY --from=zalo_personal --chown=maraclaw:maraclaw /bridge/node_modules/ /app/c
 COPY --from=zalo_bot --chown=maraclaw:maraclaw /bridge/package.json /app/connectors/zalo_bot/package.json
 COPY --from=zalo_bot --chown=maraclaw:maraclaw /bridge/dist/src/ /app/connectors/zalo_bot/dist/src/
 COPY --from=zalo_bot --chown=maraclaw:maraclaw /bridge/dist/vendor/ /app/connectors/zalo_bot/dist/vendor/
-RUN test "$(node --version)" = "v26.15.0"
+RUN test "$(node --version)" = "v26.15.1"
 
 # Prove docling converts in this image, offline from the baked weights (not host-only).
 RUN python /app/scripts/verify_docling.py
