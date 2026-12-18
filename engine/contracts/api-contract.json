@@ -9263,6 +9263,33 @@
         "title": "ForgotPasswordResponse",
         "type": "object"
       },
+      "GapPreviewMember": {
+        "properties": {
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "user",
+              "agent"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "display_name"
+        ],
+        "title": "GapPreviewMember",
+        "type": "object"
+      },
       "GatewayReportRequest": {
         "properties": {
           "message_id": {
@@ -13564,6 +13591,40 @@
         "title": "ObjectiveUpdate",
         "type": "object"
       },
+      "OkrGapPreviewOut": {
+        "description": "How many tracked people and agents have no objective this period, and the first few of them.\n\n``total`` is the whole audience, never the length of ``members_without_okr``, which holds at most\n``GAP_PREVIEW_LIMIT`` entries. Unlike ``MembersWithoutOkrResponse`` it carries no tracked ids and no channel\nwarnings.",
+        "properties": {
+          "last_outreach_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OutreachError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "members_without_okr": {
+            "items": {
+              "$ref": "#/components/schemas/GapPreviewMember"
+            },
+            "maxItems": 20,
+            "title": "Members Without Okr",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "members_without_okr",
+          "last_outreach_error"
+        ],
+        "title": "OkrGapPreviewOut",
+        "type": "object"
+      },
       "OnboardedEvent": {
         "additionalProperties": false,
         "properties": {
@@ -15017,6 +15078,29 @@
           "MAX",
           "ULTRA"
         ]
+      },
+      "OutreachError": {
+        "properties": {
+          "is_read": {
+            "title": "Is Read",
+            "type": "boolean"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "timestamp": {
+            "title": "Timestamp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "timestamp",
+          "is_read"
+        ],
+        "title": "OutreachError",
+        "type": "object"
       },
       "OwnershipTransferRequest": {
         "additionalProperties": false,
@@ -44554,6 +44638,33 @@
         ]
       }
     },
+    "/api/okr/members-without-okr/preview": {
+      "get": {
+        "description": "The reports panel's compact read: how many tracked people and agents have no OKRs this period, and the first few.\n\nIt describes the audience `members_without_okr` lists, without its tracked ids, roster or channel warnings, and\nthe audience the nudge queues is not limited to the names shown here.",
+        "operationId": "get_2f6170692f6f6b722f6d656d626572732d776974686f75742d6f6b722f70726576696577",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkrGapPreviewOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Members Without Okr Preview",
+        "tags": [
+          "okr"
+        ]
+      }
+    },
     "/api/okr/objectives": {
       "get": {
         "description": "List all Objectives for the current tenant within a period.\n\nIf period_start / period_end are not supplied, defaults to the current\nOKR period computed from the tenant's OKR settings.\nIncludes owner_name resolved from User.display_name or Agent.name.",
@@ -51949,6 +52060,7 @@
       "ObjectiveOut",
       "ObjectivePageOut",
       "ObjectiveUpdate",
+      "OkrGapPreviewOut",
       "OnboardingStartRequest",
       "OrgAdminCreateRequest",
       "OrgAdminCreateResponse",
@@ -52272,6 +52384,7 @@
       "FocusUpsertBody",
       "ForgotPasswordRequest",
       "ForgotPasswordResponse",
+      "GapPreviewMember",
       "GoogleChatChannelPayload",
       "HTTPValidationError",
       "HandoverRequest",
@@ -52346,6 +52459,7 @@
       "ObjectiveOut",
       "ObjectivePageOut",
       "ObjectiveUpdate",
+      "OkrGapPreviewOut",
       "OnboardedEvent",
       "OnboardingRejectionReason",
       "OnboardingStartRequest",
@@ -52390,6 +52504,7 @@
       "OrganizationPlansResponse",
       "OrganizationStorageLimitBytes",
       "OrganizationWorkspaceDiskBytes",
+      "OutreachError",
       "OwnershipTransferRequest",
       "OwnershipTransferResponse",
       "PatchSessionIn",

@@ -925,6 +925,15 @@ export type ObjectivePageOut = z.infer<typeof ObjectivePageOutSchema>;
 export const ObjectiveUpdateSchema = z.looseObject({ ["description"]: z.union([z.string(), z.null()]).optional(), ["status"]: z.union([z.string(), z.null()]).optional(), ["title"]: z.union([z.string(), z.null()]).optional() });
 export type ObjectiveUpdate = z.infer<typeof ObjectiveUpdateSchema>;
 
+export const OutreachErrorSchema = z.looseObject({ ["is_read"]: z.boolean(), ["message"]: z.string(), ["timestamp"]: z.string() });
+export type OutreachError = z.infer<typeof OutreachErrorSchema>;
+
+export const GapPreviewMemberSchema = z.looseObject({ ["display_name"]: z.string(), ["id"]: z.string(), ["type"]: z.intersection(z.union([z.literal("user"), z.literal("agent")]), z.string()) });
+export type GapPreviewMember = z.infer<typeof GapPreviewMemberSchema>;
+
+export const OkrGapPreviewOutSchema = z.looseObject({ ["last_outreach_error"]: z.union([OutreachErrorSchema, z.null()]), ["members_without_okr"]: z.array(GapPreviewMemberSchema).max(20), ["total"]: z.number().refine(Number.isInteger) });
+export type OkrGapPreviewOut = z.infer<typeof OkrGapPreviewOutSchema>;
+
 export const OnboardingStartRequestSchema = z.looseObject({ ["entry_mode"]: z.string().regex(new RegExp("^(create|join)$", "u")).optional() });
 export type OnboardingStartRequest = z.infer<typeof OnboardingStartRequestSchema>;
 
