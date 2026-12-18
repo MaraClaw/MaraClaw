@@ -61,3 +61,31 @@ class StorageUsageRecord:
     agent_id: UUID
     charged_bytes: int
     largest_object_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class StorageBreakdownRecord:
+    """What one agent's storage charge is made of: a projection of its ledger rows, not a row.
+
+    ``pending_*`` covers the keys whose provider call is unresolved while its outcome is still expected and
+    ``unknown_*`` the keys marked ``outcome_unknown``, so no key is in both. A key counts at the larger of its
+    committed and reserved bytes, which is zero for a delete of a key that was never written.
+    """
+
+    agent_id: UUID
+    charged_bytes: int
+    pending_keys: int
+    pending_bytes: int
+    unknown_keys: int
+    unknown_bytes: int
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, object]) -> StorageBreakdownRecord:
+        return cls(
+            agent_id=uuid_from_row(row["agent_id"]),
+            charged_bytes=int_from_row(row["charged_bytes"]),
+            pending_keys=int_from_row(row["pending_keys"]),
+            pending_bytes=int_from_row(row["pending_bytes"]),
+            unknown_keys=int_from_row(row["unknown_keys"]),
+            unknown_bytes=int_from_row(row["unknown_bytes"]),
+        )
