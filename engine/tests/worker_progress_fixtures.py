@@ -12,6 +12,7 @@ from app.runtime.tasks import OwnedTasks
 RECOVERY_PASSES: Final = {
     "invitation_email": "app.services.invitation_email_worker.run_pass",
     "discord_intake": "app.services.channels.discord_intake.run_pass",
+    "dingtalk_intake": "app.services.channels.dingtalk_intake.run_pass",
     "wecom_kf": "app.services.channels.wecom_kf_worker.run_pass",
     "chat_goal": "app.services.chat_goal_worker.run_pass",
     "okr_outreach": "app.services.okr_outreach_worker.run_pass",
