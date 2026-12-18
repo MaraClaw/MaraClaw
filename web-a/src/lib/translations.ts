@@ -1484,6 +1484,7 @@ export const vietnamese = {
   'No episodes match these filters.': 'Không có đợt nào khớp với bộ lọc này.',
   'Could not load episodes. Check your connection and try again.': 'Không tải được các đợt. Kiểm tra kết nối rồi thử lại.',
   'Episode pages': 'Phân trang các đợt',
+  'Company pages': 'Phân trang các công ty',
   'Preparing CSV…': 'Đang chuẩn bị tệp CSV…',
   'CSV download started. Check your browser downloads.': 'Đã bắt đầu tải CSV. Kiểm tra mục tải xuống của trình duyệt.',
   'Could not export the CSV. Try again.': 'Không xuất được tệp CSV. Hãy thử lại.',

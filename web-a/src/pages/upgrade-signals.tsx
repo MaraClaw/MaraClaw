@@ -9,7 +9,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
-import { resourcePressureSummaryOptions } from '@/hooks/resource-pressure-options'
+import { resourcePressureSummaryPageOptions } from '@/hooks/resource-pressure-options'
 import { useTranslation } from '@/hooks/use-translation'
 import { OrganizationPlanIdValues, PressureResourceValues } from '@/lib/engine-contracts.generated'
 import { ApiError } from '@/lib/http'
@@ -25,14 +25,26 @@ import {
   writeUpgradeSignalsForm,
   type UpgradeSignalsForm,
 } from '@/pages/upgrade-signals-filters'
+import {
+  readUpgradeSignalsPaging,
+  upgradeSignalsHistoryState,
+  upgradeSignalsPageAfter,
+  upgradeSignalsPageBefore,
+  upgradeSignalsPageNumber,
+  writeUpgradeSignalsCursor,
+  type UpgradeSignalsPaging,
+} from '@/pages/upgrade-signals-paging'
 
 const buttonClass = 'h-auto min-h-11 max-w-full whitespace-normal'
+const pageButtonClass = `${buttonClass} aria-disabled:pointer-events-none aria-disabled:opacity-50`
 
 export function UpgradeSignalsPage() {
   const { t } = useTranslation()
   const [params, setParams] = useSearchParams()
   const applied = useMemo(() => readUpgradeSignalsForm(params), [params])
   const query = useMemo(() => upgradeSignalsQuery(applied), [applied])
+  const { state } = useLocation()
+  const paging = useMemo(() => readUpgradeSignalsPaging(params, state), [params, state])
 
   return (
     <div className="mx-auto flex w-full max-w-6xl flex-col gap-6">
@@ -47,7 +59,15 @@ export function UpgradeSignalsPage() {
 
       {query.filters === null
         ? null
-        : <UpgradeSignalsResults key={JSON.stringify(query.filters)} filters={query.filters} filtered={hasUpgradeSignalsFilters(applied)} />}
+        : (
+          <UpgradeSignalsResults
+            key={JSON.stringify(query.filters)}
+            filters={query.filters}
+            filtered={hasUpgradeSignalsFilters(applied)}
+            paging={paging}
+            onPage={(next) => setParams(writeUpgradeSignalsCursor(params, next.cursor), { state: upgradeSignalsHistoryState(next) })}
+          />
+        )}
     </div>
   )
 }
@@ -146,13 +166,19 @@ function UpgradeSignalsFilters({ applied, onApply }: {
   )
 }
 
-function UpgradeSignalsResults({ filters, filtered }: { readonly filters: ResourcePressureFilters; readonly filtered: boolean }) {
+function UpgradeSignalsResults({ filters, filtered, paging, onPage }: {
+  readonly filters: ResourcePressureFilters
+  readonly filtered: boolean
+  readonly paging: UpgradeSignalsPaging
+  readonly onPage: (paging: UpgradeSignalsPaging) => void
+}) {
   const { t, number } = useTranslation()
-  const { search } = useLocation()
+  const { search, state } = useLocation()
   const id = useId()
-  const summary = useQuery(resourcePressureSummaryOptions(filters))
+  const summary = useQuery(resourcePressureSummaryPageOptions(filters, paging.cursor))
   const loadError = summary.error instanceof ApiError ? summary.error.message : t('Could not load upgrade signals. Check your connection and try again.')
-  const rows = summary.data
+  const nextCursor = summary.data?.next_cursor ?? null
+  const pageNumber = upgradeSignalsPageNumber(paging)
 
   return (
     <section aria-labelledby={`${id}-title`} aria-busy={summary.isFetching} className="flex min-w-0 flex-col gap-4">
@@ -160,9 +186,9 @@ function UpgradeSignalsResults({ filters, filtered }: { readonly filters: Resour
         <div className="flex min-w-0 flex-col gap-1">
           <h2 id={`${id}-title`} className="font-display text-lg font-semibold">{t('Summary by company')}</h2>
           <p role="status" className="text-sm text-muted-foreground">
-            {rows ? t('Companies: {count}. With a suggested upgrade: {suggested}.', {
-              count: number(rows.length),
-              suggested: number(rows.filter((row) => row.suggested_tier !== null).length),
+            {summary.data ? t('Companies: {count}. With a suggested upgrade: {suggested}.', {
+              count: number(summary.data.total_companies),
+              suggested: number(summary.data.total_upgrades),
             }) : ''}
           </p>
         </div>
@@ -180,20 +206,33 @@ function UpgradeSignalsResults({ filters, filtered }: { readonly filters: Resour
           <p className="text-sm text-destructive">{loadError}</p>
           <Button type="button" variant="outline" className={buttonClass} onClick={() => void summary.refetch()}>{t('Try again')}</Button>
         </CardContent></Card>
-      ) : summary.data.length === 0 ? (
+      ) : summary.data.items.length === 0 ? (
         <Card><CardContent className="flex flex-col gap-2">
           <p role="status">{t('No resource pressure recorded in this period')}</p>
           {filtered ? <p className="text-sm text-muted-foreground">{t('Widen the dates or clear the filters to see more.')}</p> : null}
         </CardContent></Card>
       ) : (
         <ul className="grid gap-4">
-          {summary.data.map((entry) => (
+          {summary.data.items.map((entry) => (
             <li key={entry.tenant_id}>
-              <UpgradeSignalsCompanySummary entry={entry} to={`/upgrade-signals/${entry.tenant_id}${search}`} />
+              <UpgradeSignalsCompanySummary entry={entry} to={`/upgrade-signals/${entry.tenant_id}${search}`} state={state} />
             </li>
           ))}
         </ul>
       )}
+
+      {paging.cursor !== null || nextCursor !== null ? (
+        <nav aria-label={t('Company pages')} className="flex flex-wrap items-center gap-3">
+          {/* Inactive paging controls stay focusable so keyboard focus survives page changes. */}
+          <Button type="button" variant="outline" className={pageButtonClass} aria-disabled={paging.cursor === null} onClick={() => {
+            if (paging.cursor !== null) onPage(upgradeSignalsPageBefore(paging))
+          }}>{t('Back')}</Button>
+          <Button type="button" variant="outline" className={pageButtonClass} aria-disabled={!summary.isSuccess || summary.isFetching || nextCursor === null} onClick={() => {
+            if (summary.isSuccess && !summary.isFetching && nextCursor) onPage(upgradeSignalsPageAfter(paging, nextCursor))
+          }}>{t('Next')}</Button>
+          {pageNumber === null ? null : <p className="text-sm text-muted-foreground">{t('Page {page}', { page: number(pageNumber) })}</p>}
+        </nav>
+      ) : null}
     </section>
   )
 }
