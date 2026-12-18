@@ -7,13 +7,15 @@ import dingtalk_stream
 import pytest
 
 from app.api import dingtalk
+from app.services import dingtalk_stream as stream_service
 from app.services.channels.dingtalk_stream_transport import DingTalkTransport
 from app.services.dingtalk_stream import DingTalkStreamManager
 from stream_source_fixtures import connection_config
 
 
+@pytest.mark.parametrize("kind", ["text", "picture"])
 @pytest.mark.parametrize("cancel_sdk", [False, True])
-async def test_sdk_burst_racing_shutdown_never_starts_pending_application_work(monkeypatch, cancel_sdk):
+async def test_sdk_burst_racing_shutdown_never_starts_pending_application_work(monkeypatch, cancel_sdk, kind):
     manager, agent_id = DingTalkStreamManager(), uuid4()
     connection_config(monkeypatch, agent_id, "dingtalk")
     refused = threading.Event()
@@ -21,6 +23,9 @@ async def test_sdk_burst_racing_shutdown_never_starts_pending_application_work(m
 
     async def accept(**kwargs):
         entered.append(kwargs)
+
+    async def admit(event, descriptor):
+        entered.append((event, descriptor))
 
     async def send(payload):
         acknowledgements.append(json.loads(payload)["code"])
@@ -38,7 +43,14 @@ async def test_sdk_burst_racing_shutdown_never_starts_pending_application_work(m
                         {
                             "type": "CALLBACK",
                             "headers": {"topic": dingtalk_stream.ChatbotMessage.TOPIC, "messageId": str(index)},
-                            "data": json.dumps({"msgtype": "text", "msgId": str(index), "text": {"content": "hello"}}),
+                            "data": json.dumps(
+                                {
+                                    "msgtype": kind,
+                                    "msgId": str(index),
+                                    "text": {"content": "hello"},
+                                    "content": {"downloadCode": "download"},
+                                }
+                            ),
                         }
                     )
                 )
@@ -56,6 +68,7 @@ async def test_sdk_burst_racing_shutdown_never_starts_pending_application_work(m
             stop.set()
 
     monkeypatch.setattr(dingtalk, "process_dingtalk_message", accept)
+    monkeypatch.setattr(stream_service, "admit_dingtalk_media", admit)
     monkeypatch.setattr(DingTalkTransport, "run", lambda self, client: start(client))
     try:
         await manager.start_client(agent_id, "app", "secret")
