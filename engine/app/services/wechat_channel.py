@@ -25,7 +25,7 @@ from app.core.json_types import (
 )
 from app.core.logging import logger
 from app.dao.channel_config_dao import channel_config_dao
-from app.records.wechat_poll import WECHAT_CONTEXT_CACHE_KEY, WeChatPollState
+from app.records.wechat_poll import WECHAT_CONTEXT_CACHE_KEY, WeChatPollState, WeChatRejectionReason
 from app.runtime.tasks import jittered_backoff
 from app.services.agent_tool_exec.delivery_target import ensure_lease_held
 from app.services.service_contracts import WeChatContextEntry
@@ -206,6 +206,20 @@ async def remember_wechat_context(
         return
     if not await channel_config_dao.rewrite_context(poll, edit=add_sender):
         raise WeChatLoginChangedError
+
+
+async def reject_wechat_message(poll: WeChatPollState, *, event_key: str, reason: WeChatRejectionReason) -> None:
+    """Make durable that a message of ``poll``'s page can never be accepted, so the page can settle.
+
+    Raises ``WeChatLoginChangedError`` once a relink or a deletion has replaced that login.
+    """
+    if not await channel_config_dao.reject_message(poll, event_key=event_key, reason=reason):
+        raise WeChatLoginChangedError
+
+
+async def is_wechat_rejection_replay(poll: WeChatPollState, *, event_key: str) -> bool:
+    """Whether ``poll``'s login already made this message's rejection durable, so its page is being replayed."""
+    return await channel_config_dao.is_message_rejected(poll, event_key=event_key)
 
 
 def _extract_wechat_text(item_list: list[WeChatMessageItem] | None) -> str:

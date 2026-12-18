@@ -47,7 +47,21 @@ def intake(monkeypatch, tmp_path):
     return poll, wire, replay, accept, context
 
 
-def message(kind=4, key_encoding="raw", count=1, caption="", url=""):
+@pytest.fixture
+def seen_before(monkeypatch):
+    stand_in = AsyncMock(return_value=False)
+    monkeypatch.setattr(wechat_channel, "is_wechat_rejection_replay", stand_in)
+    return stand_in
+
+
+@pytest.fixture
+def rejections(monkeypatch, seen_before):
+    rejected = AsyncMock()
+    monkeypatch.setattr(wechat_channel, "reject_wechat_message", rejected)
+    return rejected
+
+
+def message(kind=4, key_encoding="raw", count=1, caption="", url="", defect=""):
     key = b"0123456789abcdef"
     key_base64 = base64.b64encode(key.hex().encode() if key_encoding == "hex" else key).decode()
     cdn: JsonObject = {"encrypt_query_param": "signed+query/secret", "aes_key": key_base64}
@@ -62,6 +76,24 @@ def message(kind=4, key_encoding="raw", count=1, caption="", url=""):
         cdn["aes_key"] = "invalid-base64"
     if key_encoding == "plain":
         cdn.pop("aes_key")
+    if defect == "no_cdn_reference":
+        cdn.pop("encrypt_query_param")
+    if defect == "media_not_an_object":
+        descriptor["media"] = "garbage"
+    if defect == "hex_key_too_short":
+        descriptor["aeskey"] = "0a" * 8
+    if defect == "hex_key_not_hex":
+        descriptor["aeskey"] = "z" * 32
+    if defect == "hex_key_not_string":
+        descriptor["aeskey"] = 42
+    if defect == "base64_key_not_string":
+        cdn["aes_key"] = ["not", "a", "key"]
+    if defect == "base64_key_malformed":
+        cdn["aes_key"] = "invalid-base64"
+    if defect == "base64_key_too_short":
+        cdn["aes_key"] = base64.b64encode(key[:-1]).decode()
+    if defect == "base64_key_too_long":
+        cdn["aes_key"] = base64.b64encode(key + b"0").decode()
     items = [{"type": kind, field: descriptor} for _ in range(count)]
     if caption:
         items.insert(0, {"type": 1, "text_item": {"text": caption}})
@@ -78,7 +110,7 @@ def message(kind=4, key_encoding="raw", count=1, caption="", url=""):
     ("kind", "encoding"), [(2, "raw"), (2, "image_override"), (2, "plain"), (4, "raw"), (4, "hex"), (5, "hex")]
 )
 @pytest.mark.parametrize("caption", ["", "review this"])
-async def test_ilink_processor_stores_decrypted_refs_without_credentials(intake, kind, encoding, caption):
+async def test_ilink_processor_stores_decrypted_refs_without_credentials(intake, seen_before, kind, encoding, caption):
     poll, wire, replay, accept, _ = intake
     plaintext = b"original-office-image-video"
     wire.payload = (
@@ -99,6 +131,7 @@ async def test_ilink_processor_stores_decrypted_refs_without_credentials(intake,
     assert wire.requests[0].url.host == "novac2c.cdn.weixin.qq.com"
     assert wire.requests[0].url.params["encrypted_query_param"] == "signed+query/secret"
     assert "authorization" not in wire.requests[0].headers
+    seen_before.assert_not_awaited()
 
 
 @pytest.mark.parametrize("gate", ["replay", "authorization", "missing_context", "missing_token"])
@@ -171,11 +204,25 @@ async def test_ilink_full_url_is_pinned_to_provider_origin(intake, url):
     accept.assert_not_awaited()
 
 
-@pytest.mark.parametrize("failure", ["redirect", "provider", "crypto", "storage"])
-async def test_ilink_provider_crypto_and_storage_failures_propagate(intake, monkeypatch, failure):
+@pytest.mark.parametrize("failure", ["unreachable", "redirect", "provider", "crypto", "storage"])
+async def test_ilink_provider_crypto_and_storage_failures_propagate_and_are_never_rejected(
+    intake, rejections, monkeypatch, failure
+):
     poll, wire, _, accept, _ = intake
     wire.payload = AES.new(b"0123456789abcdef", AES.MODE_ECB).encrypt(pad(b"payload", 16))
     expected = HTTPException
+    if failure == "unreachable":
+
+        def unreachable(request):
+            wire.requests.append(request)
+            raise httpx.ConnectError("cdn unreachable", request=request)
+
+        monkeypatch.setattr(
+            wechat_media,
+            "public_http_client",
+            lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(unreachable)),
+        )
+        expected = httpx.ConnectError
     if failure == "redirect":
         wire.status, wire.headers, expected = 302, {"Location": "https://attacker.example/steal"}, httpx.HTTPStatusError
     if failure == "provider":
@@ -190,6 +237,7 @@ async def test_ilink_provider_crypto_and_storage_failures_propagate(intake, monk
         await wechat_message_processor.process_wechat_message(poll.agent_id, message(), poll)
     assert len(wire.requests) == 1
     accept.assert_not_awaited()
+    rejections.assert_not_awaited()
 
 
 @pytest.mark.parametrize("overflow", [False, True])
@@ -265,3 +313,140 @@ async def test_poll_cursor_commits_only_after_media_storage(intake, monkeypatch,
     else:
         record.assert_awaited_once_with(poll, cursor="next")
         assert accept.await_args.args[0].attachments
+
+
+MALFORMED = [
+    pytest.param({"kind": 4, "defect": "no_cdn_reference"}, "invalid_descriptor", id="no-cdn-reference"),
+    pytest.param({"kind": 2, "defect": "media_not_an_object"}, "invalid_descriptor", id="media-not-an-object"),
+    pytest.param({"kind": 2, "defect": "hex_key_too_short"}, "invalid_key", id="image-hex-key-too-short"),
+    pytest.param({"kind": 2, "defect": "hex_key_not_hex"}, "invalid_key", id="image-hex-key-not-hex"),
+    pytest.param({"kind": 2, "defect": "hex_key_not_string"}, "invalid_key", id="image-hex-key-not-string"),
+    pytest.param({"kind": 2, "defect": "base64_key_not_string"}, "invalid_key", id="image-base64-key-not-string"),
+    pytest.param({"kind": 4, "defect": "base64_key_malformed"}, "invalid_key", id="base64-key-malformed"),
+    pytest.param({"kind": 5, "defect": "base64_key_too_short"}, "invalid_key", id="base64-key-too-short"),
+    pytest.param({"kind": 4, "defect": "base64_key_too_long"}, "invalid_key", id="base64-key-too-long"),
+    pytest.param({"kind": 4, "key_encoding": "plain"}, "invalid_key", id="file-without-a-key"),
+    pytest.param({"kind": 5, "key_encoding": "plain"}, "invalid_key", id="video-without-a-key"),
+]
+
+
+@pytest.mark.parametrize(("shape", "reason"), MALFORMED)
+@pytest.mark.parametrize("caption", ["", "review this"])
+async def test_ilink_a_permanently_malformed_message_is_identified_then_rejected_once_without_a_fetch(
+    intake, rejections, seen_before, shape, reason, caption
+):
+    poll, wire, replay, accept, context = intake
+    steps = Mock()
+    for name, step in (("gate", replay), ("seen_before", seen_before), ("context", context), ("reject", rejections)):
+        steps.attach_mock(step, name)
+    await wechat_message_processor.process_wechat_message(poll.agent_id, message(caption=caption, **shape), poll)
+    assert [call[0] for call in steps.mock_calls] == ["gate", "seen_before", "context", "reject"]
+    seen_before.assert_awaited_once_with(poll, event_key="bot-app:session:poll-1")
+    rejections.assert_awaited_once_with(poll, event_key="bot-app:session:poll-1", reason=reason)
+    native = replay.await_args.args[0]
+    assert native.event_key == "bot-app:session:poll-1"
+    assert native.fingerprint() != replace(native, kind="text", media_ids=()).fingerprint()
+    assert wire.requests == []
+    accept.assert_not_awaited()
+
+
+async def test_ilink_a_message_whose_rejection_is_already_stored_is_a_replay_that_writes_nothing(
+    intake, rejections, seen_before
+):
+    poll, wire, replay, accept, context = intake
+    seen_before.return_value = True
+    await wechat_message_processor.process_wechat_message(poll.agent_id, message(2, defect="hex_key_too_short"), poll)
+    replay.assert_awaited_once()
+    seen_before.assert_awaited_once_with(poll, event_key="bot-app:session:poll-1")
+    context.assert_not_awaited()
+    rejections.assert_not_awaited()
+    accept.assert_not_awaited()
+    assert wire.requests == []
+
+
+async def test_ilink_one_malformed_item_rejects_the_whole_message_so_no_partial_turn_is_accepted(intake, rejections):
+    poll, wire, _, accept, _ = intake
+    raw = message(4, caption="review this")
+    raw["item_list"].append(message(2, defect="hex_key_too_short")["item_list"][0])
+    await wechat_message_processor.process_wechat_message(poll.agent_id, raw, poll)
+    rejections.assert_awaited_once_with(poll, event_key="bot-app:session:poll-1", reason="invalid_key")
+    assert wire.requests == []
+    accept.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "gate",
+    [
+        "unlinked",
+        "forbidden",
+        "login_changed",
+        "conflict",
+        "no_message_id",
+        "no_context_token",
+        "own_message",
+        "no_token",
+    ],
+)
+async def test_ilink_a_malformed_message_is_rejected_only_where_a_valid_one_would_be_accepted(
+    intake, rejections, seen_before, gate
+):
+    poll, wire, replay, accept, context = intake
+    raw, expected = message(2, defect="hex_key_too_short"), None
+    if gate == "unlinked":
+        replay.side_effect = ChannelUserResolutionError("unlinked")
+    if gate == "forbidden":
+        replay.side_effect, expected = HTTPException(403, "revoked"), HTTPException
+    if gate == "login_changed":
+        replay.side_effect = submissions.ChannelLoginChangedError()
+        expected = wechat_channel.WeChatLoginChangedError
+    if gate == "conflict":
+        replay.side_effect = submissions.ChannelEventConflictError(poll.config_id, "wechat", "event")
+        expected = submissions.ChannelEventConflictError
+    if gate == "no_message_id":
+        raw["message_id"] = ""
+    if gate == "no_context_token":
+        raw.pop("context_token")
+    if gate == "own_message":
+        raw["from_user_id"] = poll.app_id
+    if gate == "no_token":
+        poll = replace(poll, token="")
+    if expected is None:
+        await wechat_message_processor.process_wechat_message(poll.agent_id, raw, poll)
+    else:
+        with pytest.raises(expected):
+            await wechat_message_processor.process_wechat_message(poll.agent_id, raw, poll)
+    seen_before.assert_not_awaited()
+    rejections.assert_not_awaited()
+    context.assert_not_awaited()
+    accept.assert_not_awaited()
+    assert wire.requests == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [wechat_channel.WeChatLoginChangedError(), OSError("database unavailable")],
+    ids=["relink", "database"],
+)
+async def test_ilink_a_rejection_that_cannot_be_stored_propagates_so_the_page_is_not_settled(
+    intake, rejections, failure
+):
+    poll, wire, _, accept, _ = intake
+    rejections.side_effect = failure
+    with pytest.raises(type(failure)):
+        await wechat_message_processor.process_wechat_message(
+            poll.agent_id, message(2, defect="hex_key_too_short"), poll
+        )
+    assert wire.requests == []
+    accept.assert_not_awaited()
+
+
+async def test_ilink_a_rejection_and_its_log_line_carry_no_token_url_key_or_text(intake, rejections, monkeypatch):
+    poll, *_ = intake
+    logs = Mock()
+    monkeypatch.setattr(wechat_message_processor, "logger", logs)
+    raw = message(2, defect="hex_key_too_short", caption="private caption")
+    await wechat_message_processor.process_wechat_message(poll.agent_id, raw, poll)
+    recorded = repr(rejections.await_args_list) + repr(logs.mock_calls)
+    logs.warning.assert_called_once()
+    for secret in ("bot-secret", "reply-secret", "signed+query/secret", "0a0a0a0a", "private caption"):
+        assert secret not in recorded
