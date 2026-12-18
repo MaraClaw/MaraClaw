@@ -11,8 +11,21 @@ from unittest.mock import AsyncMock
 
 import pytest
 from tests.skill_http_fakes import GitHubTree, WireReply, WireRequest, WireServer, json_reply, skill_pools, zip_bytes
+from tests.skill_replacement_fixtures import (
+    EVENTS,
+    STORAGE_EVENTS,
+    World,
+    behind_legacy_fallback,
+    boundaries,
+    boundary_ids,
+    interrupt_replacement,
+    make_world,
+    settled_version,
+    tree,
+)
 from tests.test_redis_cache import FakeRedis
 
+from agent_deletion_fixtures import deletion_scenario
 from app.api import files as files_api, skills
 from app.core import redis_cache
 from app.services import agent_context, agent_context_cache, agent_manager, agent_tools, skill_provider, skill_transport
@@ -23,6 +36,9 @@ from app.services.skill_transport import SkillDownloadRefused
 from app.services.storage_runtime import facade
 from app.services.storage_runtime.base import ConditionalWriteResult, StorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
+from managed_storage_fixtures import quota_world
+
+__all__ = ["deletion_scenario", "quota_world"]
 
 SKILL = "---\nname: reporting\ndescription: Generate reports\n---\n# Reporting\n"
 FILES: list[SkillFilePayload] = [
@@ -339,3 +355,103 @@ async def test_refused_workspace_import_writes_nothing(
     assert raised.value.status_code == status
     authority.assert_not_awaited()
     assert _tree(durable) == before
+
+
+async def _world(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, shared: bool = False, promote: bool | None = None
+) -> World:
+    world = await make_world(monkeypatch, tmp_path, shared=shared)
+    if promote is not None:
+        _ = behind_legacy_fallback(monkeypatch, world, promote=promote)
+    _fetchers(monkeypatch)
+    return world
+
+
+async def _restart(agent_id: uuid.UUID) -> None:
+    """A start of the guest on an engine that remembers nothing: the only inputs are the directories and storage."""
+    await agent_manager.AgentManager.__new__(agent_manager.AgentManager)._materialize_agent_dir(agent_id)
+
+
+async def _cached_index(monkeypatch: pytest.MonkeyPatch, agent_id: uuid.UUID) -> str:
+    client = FakeRedis()
+    monkeypatch.setattr(agent_context_cache, "_ttl", lambda: 60)
+    monkeypatch.setattr(agent_context_cache, "get_cache_redis", AsyncMock(return_value=client))
+    monkeypatch.setattr(redis_cache, "_client", AsyncMock(return_value=client))
+    _, observed = await agent_context_cache.read_cached_text(agent_id, "skills")
+    await agent_context_cache.set_cached_text(agent_id, "skills", "cached-index", observed_ver=observed)
+    return observed
+
+
+async def _cache_version(agent_id: uuid.UUID) -> str:
+    return (await agent_context_cache.read_cached_text(agent_id, "skills"))[1]
+
+
+def _unfinished(ws: Path) -> frozenset[str]:
+    from app.services.storage_runtime.skill_journal import unfinished_skill_folders
+
+    return unfinished_skill_folders(ws)
+
+
+async def _settle(ws: Path) -> frozenset[str]:
+    from app.services.storage_runtime.skill_replacement import settle_skill_replacements
+
+    return await settle_skill_replacements(ws)
+
+
+def _journal(ws: Path) -> Path:
+    from app.services.storage_runtime.skill_journal import journal_dir
+
+    return journal_dir(ws, "reporting")
+
+
+@pytest.mark.parametrize(("event", "when"), boundaries(EVENTS), ids=boundary_ids(EVENTS))
+async def test_a_restart_after_a_stop_at_any_boundary_finds_one_complete_version(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, event: int, when: str
+) -> None:
+    # Given an old skill and an install whose process stops at one boundary of its work, then a cached skills index.
+    world = await _world(monkeypatch, tmp_path)
+    await interrupt_replacement(world, event, when)
+    observed = await _cached_index(monkeypatch, world.agent_id)
+
+    # When the engine restarts with nothing in memory and the guest starts.
+    await _restart(world.agent_id)
+
+    # Then durable storage and the guest hold the same complete version: the old one while everything the engine
+    # changed is provably its own, the new one once it was published or once a write may have landed unrecorded.
+    expected = settled_version(event, when)
+    assert tree(world.durable) == expected
+    assert tree(world.guest) == expected
+
+    # And the journal is released, the cached index was invalidated, and recovering again changes nothing.
+    assert not _unfinished(world.ws)
+    assert not _journal(world.ws).exists()
+    assert await _cache_version(world.agent_id) != observed
+    world.killer.counting = True
+    done = list(world.killer.events)
+    await _restart(world.agent_id)
+    assert world.killer.events == done
+    assert tree(world.guest) == expected
+
+
+@pytest.mark.parametrize(("event", "when"), boundaries(STORAGE_EVENTS), ids=boundary_ids(STORAGE_EVENTS))
+async def test_a_stop_while_storage_is_the_guest_tree_leaves_one_complete_version(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, event: int, when: str
+) -> None:
+    # Given local storage that is also the guest's directory, so its writes are the guest's files.
+    world = await _world(monkeypatch, tmp_path, shared=True)
+    await interrupt_replacement(world, event, when)
+
+    # When the engine restarts and the guest starts.
+    await _restart(world.agent_id)
+
+    # Then the guest holds one complete version, the same one the other layout ends in, and nothing is left to settle.
+    expected = settled_version(event, when)
+    assert tree(world.guest) == expected
+    assert not _unfinished(world.ws)
+    done = list(world.killer.events)
+    world.killer.counting = True
+    await _restart(world.agent_id)
+    assert world.killer.events == done
+
+
+EDIT = b"changed by a teammate\n"
