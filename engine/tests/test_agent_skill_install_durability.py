@@ -24,6 +24,7 @@ from tests.skill_replacement_fixtures import (
     boundary_ids,
     interrupt_replacement,
     make_world,
+    save_as_editor,
     settled_version,
     tree,
 )
@@ -753,3 +754,136 @@ async def test_an_install_refuses_while_another_replacement_of_the_folder_is_run
     # Then it is blocked, not failed, and nothing changed.
     assert result.startswith("❌ Install blocked")
     assert _tree(ws / "skills" / "reporting") == before
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+async def test_an_editor_who_saved_the_new_bytes_during_the_stop_is_kept_and_the_install_finishes_around_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, when: str
+) -> None:
+    # Given a stop around the first write, and an editor who then saves exactly the bytes the install would write.
+    world = await _world(monkeypatch, tmp_path)
+    await interrupt_replacement(world, 0, when)
+    save_as_editor(world.durable / "SKILL.md", NEW["SKILL.md"])
+
+    # When the engine restarts and the guest starts.
+    stopped = len(world.killer.events)
+    world.killer.counting = True
+    await _restart(world.agent_id)
+
+    # Then nothing proves who wrote that object, so the engine never touches it, and finishes the rest of the install.
+    recovery = world.killer.events[stopped:]
+    assert not any(label.endswith("SKILL.md") for label in recovery)
+    assert recovery == [
+        "create scripts/report.py",
+        "create references/schema.json",
+        "delete scripts/old.py",
+        "rename aside",
+        "publish",
+    ]
+    assert tree(world.durable) == NEW
+    assert tree(world.guest) == NEW
+    assert not _unfinished(world.ws)
+
+
+async def test_only_the_recorded_version_proves_the_engine_wrote_an_object_not_its_bytes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given a stop after the first write was recorded with the version it produced, and an editor who then saves the
+    # very same bytes again, which makes a different version.
+    world = await _world(monkeypatch, tmp_path)
+    await interrupt_replacement(world, 1, "before")
+    save_as_editor(world.durable / "SKILL.md", NEW["SKILL.md"])
+
+    # When the engine restarts and the guest starts.
+    stopped = len(world.killer.events)
+    world.killer.counting = True
+    await _restart(world.agent_id)
+
+    # Then the object is not taken for the engine's own, so it is neither put back to the old bytes nor rewritten.
+    assert not any(label.endswith("SKILL.md") for label in world.killer.events[stopped:])
+    assert tree(world.durable) == NEW
+    assert tree(world.guest) == NEW
+    assert not _unfinished(world.ws)
+
+
+async def test_a_new_object_deleted_after_the_stop_blocks_publication(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given a stop right after the first write returned, and an editor who then deletes that object.
+    world = await _world(monkeypatch, tmp_path)
+    await interrupt_replacement(world, 0, "after")
+    (world.durable / "SKILL.md").unlink()
+
+    # When the engine restarts and the guest starts.
+    await _restart(world.agent_id)
+
+    # Then the folder stays unpublished with the evidence kept, the deletion stands, and the guest keeps its skill.
+    assert _unfinished(world.ws) == {"reporting"}
+    assert "SKILL.md" in (_journal(world.ws) / "blocked.json").read_text()
+    assert not (world.durable / "SKILL.md").exists()
+    assert (world.durable / "scripts" / "old.py").read_bytes() == OLD["scripts/old.py"]
+    assert tree(world.guest) == OLD
+    result = await clawhub._install_skill(world.agent_id, world.ws, {"source": "reporting"})
+    assert result.startswith("❌ Install blocked")
+
+
+async def test_a_removed_file_that_someone_created_again_is_not_overwritten_by_the_rollback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given a stop after every storage change, and an editor who then creates the removed file again with new bytes.
+    world = await _world(monkeypatch, tmp_path)
+    await interrupt_replacement(world, 4, "before")
+    mine = b"an editor's own old.py\n"
+    await world.storage.write_bytes(f"{world.agent_id}/skills/reporting/scripts/old.py", mine)
+
+    # When the engine restarts and the guest starts.
+    await _restart(world.agent_id)
+
+    # Then that file stays as the editor wrote it and blocks publication; every other change was put back.
+    assert tree(world.durable) == {**OLD, "scripts/old.py": mine}
+    assert tree(world.guest) == OLD
+    assert _unfinished(world.ws) == {"reporting"}
+    assert "scripts/old.py" in (_journal(world.ws) / "blocked.json").read_text()
+
+
+async def test_a_local_edit_made_while_the_remote_files_change_is_never_swapped_away(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given an install whose guest folder is edited inside the guest right after its first remote write.
+    world = await _world(monkeypatch, tmp_path)
+    edited = b"edited in the guest\n"
+
+    async def edit_in_the_guest(when: str, label: str) -> None:
+        if (when, label) == ("after", "put SKILL.md"):
+            _ = (world.guest / "SKILL.md").write_bytes(edited)
+
+    world.killer.hook, world.killer.counting = edit_in_the_guest, True
+
+    # When the install runs to the point of publishing the guest folder.
+    result = await clawhub._install_skill(world.agent_id, world.ws, {"source": "reporting"})
+
+    # Then the folder is not swapped away: the install fails, the remote files are back, and the edit is still there.
+    assert result.startswith("❌ Install failed")
+    assert "skills/reporting" in result
+    assert tree(world.guest) == {**OLD, "SKILL.md": edited}
+    assert tree(world.durable) == OLD
+    assert not _unfinished(world.ws)
+
+
+async def test_a_local_edit_made_during_the_outage_keeps_the_guest_folder_and_blocks_the_unproven_write(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given a stop right after the first write returned, and an edit inside the guest before the engine is back.
+    world = await _world(monkeypatch, tmp_path)
+    await interrupt_replacement(world, 0, "after")
+    edited = b"edited in the guest\n"
+    _ = (world.guest / "SKILL.md").write_bytes(edited)
+
+    # When the engine repairs the folder.
+    unsettled = await _settle(world.ws)
+
+    # Then it will not finish the install over the edit: the guest keeps its folder and the journal keeps the evidence.
+    assert unsettled == {"reporting"}
+    assert tree(world.guest) == {**OLD, "SKILL.md": edited}
+    assert "skills/reporting" in (_journal(world.ws) / "blocked.json").read_text()
+    assert (world.durable / "scripts" / "old.py").read_bytes() == OLD["scripts/old.py"]
