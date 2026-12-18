@@ -1,9 +1,15 @@
 import { z } from 'zod'
 
+import { DepartmentOptionsPageOutSchema } from './engine-contracts.generated.ts'
 import { apiRequest } from './http.ts'
 
+const OPTIONS_PAGE_SIZE = 20
 const departmentSchema = z.object({ id: z.string(), name: z.string() })
 const optionsSchema = z.object({ departments: z.array(departmentSchema.readonly()).readonly() })
+const departmentOptionSchema = z.object({ id: z.string().min(1), name: z.string().min(1) })
+const optionsPageSchema = DepartmentOptionsPageOutSchema.strip().extend({
+  items: z.array(departmentOptionSchema.readonly()).max(OPTIONS_PAGE_SIZE).readonly(),
+}).readonly()
 const departmentMemberSchema = z.object({
   membership_id: z.uuid(),
   display_name: z.string().nullable(),
@@ -24,11 +30,21 @@ export const orgDepartmentNameSchema = z.string().trim()
   .brand<'OrgDepartmentName'>()
 
 export type OrgDepartment = Readonly<z.infer<typeof departmentSchema>>
+export type OrgDepartmentOptionsPage = z.infer<typeof optionsPageSchema>
 type OrgDepartmentName = z.infer<typeof orgDepartmentNameSchema>
 
 export async function listOrgDepartments(signal: AbortSignal): Promise<readonly OrgDepartment[]> {
   const response = await apiRequest('/api/departments/options', { schema: optionsSchema, signal })
   return response.departments
+}
+
+/** One page of the own-tenant department names, optionally narrowed by `search`; the cursor is the engine's opaque position. */
+export async function listOrgDepartmentOptionsPage(search: string, cursor: string | null, signal: AbortSignal) {
+  const params = new URLSearchParams({ limit: String(OPTIONS_PAGE_SIZE) })
+  const term = search.trim()
+  if (term !== '') params.set('search', term)
+  if (cursor !== null) params.set('cursor', cursor)
+  return apiRequest(`/api/departments/options/page?${params}`, { schema: optionsPageSchema, signal })
 }
 
 export async function listOrgDepartmentMembersPage(departmentId: string, cursor: string | null, signal: AbortSignal) {
