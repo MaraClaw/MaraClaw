@@ -1,10 +1,13 @@
-from contextlib import nullcontext
+import asyncio
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
+from httpx import Response
 
 from app.api import enterprise, notification, tenant_email
 from app.core.domain.users import UserRole
@@ -27,6 +30,7 @@ class SMTPAdmin:
     tenants: dict[UUID, TenantRecord]
     saved: dict[UUID, JsonObject] = field(default_factory=dict)
     audits: list[dict[str, object]] = field(default_factory=list)
+    connections: int = 0  # transactions the admin service holds open right now; their row locks go with them
 
     def configure_maraclaw(self) -> UUID:
         tenant = next(row for row in self.tenants.values() if row.slug == "maraclaw")
@@ -64,7 +68,15 @@ def smtp_admin(monkeypatch: pytest.MonkeyPatch) -> SMTPAdmin:
     async def audit(**kwargs: object) -> None:
         state.audits.append(kwargs)
 
-    monkeypatch.setattr(tenant_email_admin, "connection_ctx", lambda: nullcontext())
+    @asynccontextmanager
+    async def connection() -> AsyncGenerator[None]:
+        state.connections += 1
+        try:
+            yield
+        finally:
+            state.connections -= 1
+
+    monkeypatch.setattr(tenant_email_admin, "connection_ctx", connection)
     monkeypatch.setattr(tenant_email_admin, "lock_tenants", AsyncMock())
     monkeypatch.setattr(tenant_email_admin, "lock_user", AsyncMock())
     monkeypatch.setattr(
@@ -82,3 +94,39 @@ def smtp_admin(monkeypatch: pytest.MonkeyPatch) -> SMTPAdmin:
     monkeypatch.setattr(tenant_email_admin, "write_admin_audit", audit)
     monkeypatch.setattr(tenant_email_admin, "resolve_public_addresses", AsyncMock(return_value=("8.8.8.8",)))
     return state
+
+
+class HeldResolver:
+    """A DNS lookup that parks until the test releases it, noting the host it was asked for and what `observe` saw."""
+
+    def __init__(self, observe: Callable[[], object] | None = None) -> None:
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.asked: list[tuple[str, int]] = []
+        self.observed: list[object] = []
+        self._observe = observe
+
+    async def __call__(self, host: str, port: int) -> tuple[str, ...]:
+        self.asked.append((host, port))
+        if self._observe is not None:
+            self.observed.append(self._observe())
+        self.entered.set()
+        await self.release.wait()
+        return ("8.8.8.8",)
+
+
+async def during_dns(
+    resolver: HeldResolver, request: Awaitable[Response], while_parked: Callable[[], Awaitable[object]]
+) -> Response:
+    """Send `request`, run `while_parked` once its lookup is outstanding, then let the lookup finish.
+
+    The lookup is released and the request awaited even when `while_parked` fails, so no task outlives the test.
+    """
+    task = asyncio.ensure_future(request)
+    try:
+        await asyncio.wait_for(resolver.entered.wait(), 5)
+        _ = await asyncio.wait_for(while_parked(), 10)
+    finally:
+        resolver.release.set()
+        _ = await asyncio.wait({task}, timeout=5)
+    return task.result()
