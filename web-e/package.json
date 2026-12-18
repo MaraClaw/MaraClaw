@@ -1,7 +1,7 @@
 {
   "name": "web-e",
   "private": true,
-  "version": "1.1.90",
+  "version": "1.1.195",
   "type": "module",
   "engines": {
     "node": ">=26.15.0"
@@ -45,7 +45,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@playwright/test": "^1.66.0",
+    "@playwright/test": "^1.66.1",
     "@tailwindcss/vite": "^4.3.5",
     "@tsconfig/node26": "^26.0.2",
     "@types/node": "^26.6.12",
