@@ -5,7 +5,6 @@ import { apiRequest } from './http.ts'
 
 const OPTIONS_PAGE_SIZE = 20
 const departmentSchema = z.object({ id: z.string(), name: z.string() })
-const optionsSchema = z.object({ departments: z.array(departmentSchema.readonly()).readonly() })
 const departmentOptionSchema = z.object({ id: z.string().min(1), name: z.string().min(1) })
 const optionsPageSchema = DepartmentOptionsPageOutSchema.strip().extend({
   items: z.array(departmentOptionSchema.readonly()).max(OPTIONS_PAGE_SIZE).readonly(),
@@ -32,11 +31,6 @@ export const orgDepartmentNameSchema = z.string().trim()
 export type OrgDepartment = Readonly<z.infer<typeof departmentSchema>>
 export type OrgDepartmentOptionsPage = z.infer<typeof optionsPageSchema>
 type OrgDepartmentName = z.infer<typeof orgDepartmentNameSchema>
-
-export async function listOrgDepartments(signal: AbortSignal): Promise<readonly OrgDepartment[]> {
-  const response = await apiRequest('/api/departments/options', { schema: optionsSchema, signal })
-  return response.departments
-}
 
 /** One page of the own-tenant department names, optionally narrowed by `search`; the cursor is the engine's opaque position. */
 export async function listOrgDepartmentOptionsPage(search: string, cursor: string | null, signal: AbortSignal) {
