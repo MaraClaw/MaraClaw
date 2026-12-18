@@ -501,3 +501,71 @@ async def test_s3_rollback_recognizes_its_own_rewrite_and_preserves_the_edit_tha
     assert await quota_world.usage(agent) == len(OLD["SKILL.md"]) + len(EDIT)
     assert tree(folder) == OLD
     assert not _journal(ws).exists()
+
+
+@pytest.mark.parametrize(("event", "when"), boundaries(EVENTS), ids=boundary_ids(EVENTS))
+async def test_an_edit_made_after_the_stop_is_never_overwritten(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, event: int, when: str
+) -> None:
+    # Given an install that stopped at one boundary, and a teammate who then edits SKILL.md in durable storage.
+    world = await _world(monkeypatch, tmp_path)
+    await interrupt_replacement(world, event, when)
+    published = (event, when) == (EVENTS - 1, "after")
+    await world.storage.write_bytes(f"{world.agent_id}/skills/reporting/SKILL.md", EDIT)
+
+    # When the engine restarts and the guest starts.
+    await _restart(world.agent_id)
+
+    # Then the edit stays, and publication is blocked unless the new folder had already been published.
+    assert (world.durable / "SKILL.md").read_bytes() == EDIT
+    if published:
+        assert not _unfinished(world.ws)
+        assert tree(world.guest) == tree(world.durable)
+        return
+    assert _unfinished(world.ws) == {"reporting"}
+    assert "SKILL.md" in (_journal(world.ws) / "blocked.json").read_text()
+    # Everything the journal proves the engine wrote was put back; a write whose record was missing stays as found.
+    kept = {path: data for path, data in OLD.items() if path != "SKILL.md"}
+    if when == "after":
+        match event:
+            case 1:
+                kept["scripts/report.py"] = NEW["scripts/report.py"]
+            case 2:
+                kept["references/schema.json"] = NEW["references/schema.json"]
+            case 3:
+                _ = kept.pop("scripts/old.py")
+            case _:
+                pass
+    assert {path: data for path, data in tree(world.durable).items() if path != "SKILL.md"} == kept
+    # The guest keeps the version it had, and a new install is refused, saying so differently from a failed download.
+    assert tree(world.guest) == OLD
+    result = await clawhub._install_skill(world.agent_id, world.ws, {"source": "reporting"})
+    assert result.startswith("❌ Install blocked")
+    assert (world.durable / "SKILL.md").read_bytes() == EDIT
+
+
+async def test_an_editor_racing_the_install_keeps_their_edit_and_the_install_backs_out(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given an editor who saves SKILL.md just before the installer replaces it.
+    world = await _world(monkeypatch, tmp_path)
+    key = f"{world.agent_id}/skills/reporting/SKILL.md"
+
+    async def edit(when: str, label: str) -> None:
+        if (when, label) == ("before", "put SKILL.md"):
+            await LocalStorageBackend.write_bytes(world.storage, key, EDIT)
+
+    world.killer.hook, world.killer.counting = edit, True
+
+    # When the install runs.
+    result = await clawhub._install_skill(world.agent_id, world.ws, {"source": "reporting"})
+
+    # Then it reports the changed file, put everything else back, and left the edit alone.
+    assert result.startswith("❌ Install failed")
+    assert "SKILL.md" in result
+    assert (world.durable / "SKILL.md").read_bytes() == EDIT
+    assert {path: data for path, data in tree(world.durable).items() if path != "SKILL.md"} == {
+        path: data for path, data in OLD.items() if path != "SKILL.md"
+    }
+    assert tree(world.guest) == OLD
+    assert not _unfinished(world.ws)
