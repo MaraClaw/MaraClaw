@@ -246,20 +246,29 @@ A fact one user's turn saves is visible to every other user of the same agent. R
 keyword search (SQLite FTS5); no embedding service is involved. Native `web_search` and
 `web_fetch` are denied and disabled: agents use the Tavily skills, which call the engine's
 Tavily proxy, and pass the pages they fetched to `deep_research` as documents.
-`tools.toolSearch.exclude` keeps `knowledge_remember`, `knowledge_grep`, `knowledge_lookup`,
-`knowledge_record` and `deep_research` directly visible while Tool Search still defers other
-schemas: with every Knowledge tool deferred, a live turn saved "remember this" to `MEMORY.md`,
-which Knowledge never reads; with `deep_research` deferred, a live turn had to build its nested
-`request` inside `dispatch_action`'s open `args`. All six calls put `budget` inside `sources` (the
-first also put `sources` beside `request`); the last three, sent after `tool_describe` returned the
-full schema, were `args` strings missing the `}` that closes `sources`. The guest image's
-`knowledge-soul.md` and `tavily-soul.md` give the matching guidance. The config fingerprint prefix
-is `native-gateway-rpc-v4`; a different fingerprint rewrites the file.
+
+The generated config sets `tools.codeMode` to `{"enabled": true, "executor": "quickjs"}` for tool-capable embedded
+runs ([policy](guest-containers.md#ports-and-durable-failures)). The model sends JavaScript to `exec`, uses `wait` for
+suspended runs, and calls `knowledge_remember`, `knowledge_grep`, `knowledge_lookup`, `knowledge_record` and
+`deep_research` as async globals; `catalog.search(...)` handles discovery, MCP tools sit under the `MCP` namespace and
+tool denials and visibility still apply. The opt-in [guest memory test](../tests/test_openclaw_native_memory.py) runs a
+disposable guest with the generated config and a scripted model. It checks that `exec` takes `code` and `wait` takes
+`runId`, and that a second user of the same agent can recall a fact saved through `exec` without seeing the first
+user's conversation. Its second case sets `tools.codeMode` to `false` and
+finds `knowledge_remember` and `knowledge_grep` listed by name.
+
+`tools.toolSearch.exclude` keeps those five tools listed by name for runs that use Tool Search, which still defers
+other schemas; Code Mode does not use it. Observed on that surface: with every Knowledge tool deferred, a live turn
+saved "remember this" to `MEMORY.md`, which Knowledge never reads; with `deep_research` deferred, a live turn had to
+build its nested `request` inside `dispatch_action`'s open `args`. All six calls put `budget` inside `sources` (the
+first also put `sources` beside `request`); the last three, sent after `tool_describe` returned the full schema, were
+`args` strings missing the `}` that closes `sources`. The guest image's `knowledge-soul.md` and `tavily-soul.md` give
+the matching Tool Search guidance. The config fingerprint prefix is `native-gateway-rpc-v4`; a different fingerprint
+rewrites the file.
 
 OpenClaw 2026.12.14 can expose up to eight priority Knowledge tools directly, depending on the
-space other plugins use. Keep the explicit exclusions above: a tool in the model's list must be
-called by name, not through `dispatch_action`. The [guest memory test](../tests/test_openclaw_native_memory.py)
-checks that the model sees both the save and search tools and can use them across separate sessions.
+space other plugins use. On the Tool Search surface keep the explicit exclusions above: a tool in the model's list
+must be called by name, not through `dispatch_action`.
 
 The `hook:maraclaw` segment is an opaque, preserved transcript namespace, not a
 requirement to use the retired HTTP hook transport. Native `agent` requests pass
@@ -481,7 +490,8 @@ the entry Tool Search lists the tool and `dispatch_action` creates an `agent:mai
 the tool is not listed, `tool_describe` and `dispatch_action` answer `Unknown tool id: sessions_create`, no session
 is created, and the engine's own turn (the `sessions.create` RPC above) still opens its session. Not shown: a real
 model reading `/new` with the deny in place, because the lab used a mock provider. The deny does not govern `exec`
-running the `openclaw` CLI.
+running the `openclaw` CLI. That lab ran through Tool Search and `dispatch_action`; `tools.deny` still applies under
+Code Mode.
 
 Re-run on OpenClaw 2026.12.3 (2026-12-05; same lab shape as above: guest image `arm64-openclaw:2026.12.3` next to a
 2026.12.1 control, the real adapter and a mock provider, one run each). 59 slash-command strings (`/new`, ` /RESET x`,
