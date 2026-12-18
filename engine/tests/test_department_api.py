@@ -22,6 +22,7 @@ from app.records.user import UserRecord
 from app.schemas.department import AssignmentOut, DepartmentMemberOut
 from app.services import org_departments
 from app.services.page_cursor import encode_cursor
+from department_page_fixtures import memory_pages, seed_departments, walk
 
 
 @asynccontextmanager
@@ -417,3 +418,18 @@ def test_roster_page_for_a_department_removed_after_resolution_is_not_found(dire
 
     assert response.status_code == 404
     assert response.json() == {"detail": "Department not found"}
+
+
+@pytest.mark.parametrize("path", ["/api/departments/page", "/api/departments/options/page"])
+def test_directory_pages_keep_companies_apart_even_when_names_and_sort_keys_are_equal(directory, monkeypatch, path):
+    client, actor, *_, rows = directory
+    seed_departments(rows, actor.tenant_id, "Ops", "ops")
+    foreign = seed_departments(rows, uuid4(), "Ops", "Sales")
+    memory_pages(monkeypatch, rows)
+
+    pages = walk(client, path, limit=1)
+
+    ids = [item["id"] for page in pages for item in page["items"]]
+    assert len(ids) == len(set(ids)) == 4
+    assert set(ids) == {str(row.id) for row in rows.values() if row.tenant_id == actor.tenant_id}
+    assert not set(ids) & {str(row.id) for row in foreign}
