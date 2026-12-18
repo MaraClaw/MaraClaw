@@ -139,3 +139,23 @@ async def merge_state(store: DepartmentStore) -> tuple[list[Row], list[Row], lis
         ),
         await store.db.fetchall("SELECT id FROM admin_audit_logs ORDER BY id"),
     )
+
+
+async def read_directory_pages(
+    store: DepartmentStore, count: int, cursor: str | None = None
+) -> tuple[list[str], str | None]:
+    """The ids on the next ``count`` one-department pages of the company's directory, and the cursor after them."""
+    ids: list[str] = []
+    async with merge_client(store) as client:
+        for _ in range(count):
+            response = await client.get(
+                "/api/departments/page",
+                params={"tenant_id": str(store.tenant), "limit": 1, **({} if cursor is None else {"cursor": cursor})},
+            )
+            assert response.status_code == 200, response.text
+            page = response.json()
+            ids.append(page["items"][0]["id"])
+            next_cursor = page["next_cursor"]
+            assert next_cursor is None or isinstance(next_cursor, str)
+            cursor = next_cursor
+    return ids, cursor
