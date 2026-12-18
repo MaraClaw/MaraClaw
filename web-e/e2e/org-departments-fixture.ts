@@ -5,7 +5,8 @@ import {
   originalCompany, originalToken, originalUser, prepareWorkspace, replacementCompany, replacementToken, replacementUser,
 } from './session-fencing-fixture'
 
-export const orgDepartment = { id: '9ddf213c-41cf-4bce-ad6d-363c2612e750', name: 'Engineering' }
+type Department = { id: string, name: string }
+export const orgDepartment: Department = { id: '9ddf213c-41cf-4bce-ad6d-363c2612e750', name: 'Engineering' }
 export const siblingDepartment = { id: '8020bd61-452d-42cf-9695-5752abc129a2', name: 'Customer experience and business operations' }
 export const directoryPath = '/app/directory?tab=departments'
 export const orgMembers = [
@@ -22,6 +23,43 @@ export function longRoster(count: number): Roster {
     membership_id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
     display_name: `Member ${String(index + 1).padStart(3, '0')}`,
   }))
+}
+
+/** `count` departments named Team 001, Team 002, ... so a page of the options list reads as a run such as Team 001 to Team 018. */
+export function manyDepartments(count: number): Department[] {
+  return Array.from({ length: count }, (_, index) => ({
+    id: `00000000-0000-4000-9000-${String(index + 1).padStart(12, '0')}`,
+    name: `Team ${String(index + 1).padStart(3, '0')}`,
+  }))
+}
+
+export const optionsPageSize = 20
+
+/** The query string the client sends for one options page; the fake's position is `<offset>:<search>`. */
+export function optionsRequest(search = '', offset?: number) {
+  const params = new URLSearchParams({ limit: String(optionsPageSize) })
+  if (search !== '') params.set('search', search)
+  if (offset !== undefined) params.set('cursor', `${offset}:${search}`)
+  return `?${params}`
+}
+
+/**
+ * The engine's page of department names in list order: `search` is a case-insensitive substring of the name, a
+ * position only continues the search that issued it, and nothing else may be sent (no tenant). `null` is the
+ * engine's refusal of a bad request.
+ */
+export function optionsPage(departments: readonly Department[], url: URL) {
+  const extra = [...url.searchParams.keys()].filter((key) => !['limit', 'search', 'cursor'].includes(key))
+  const search = url.searchParams.get('search')
+  const cursor = url.searchParams.get('cursor')
+  if (extra.length > 0 || url.searchParams.get('limit') !== String(optionsPageSize)) return null
+  if (search !== null && (search === '' || search !== search.trim())) return null
+  const match = cursor === null ? null : /^(\d+):(.*)$/.exec(cursor)
+  if (cursor !== null && (match === null || match[2] !== (search ?? ''))) return null
+  const start = match === null ? 0 : Number(match[1])
+  const found = departments.filter((department) => department.name.toLowerCase().includes((search ?? '').toLowerCase()))
+  const end = start + optionsPageSize
+  return { items: found.slice(start, end), next_cursor: end < found.length ? `${end}:${search ?? ''}` : null }
 }
 
 /** The request path the client sends for one roster page; the fake's position is `<department id>:<offset>`. */
@@ -47,6 +85,12 @@ export async function prepareOrgDepartments(page: Page, role = 'member', switchT
   const state = {
     departments: [orgDepartment, siblingDepartment],
     optionsRequests: 0,
+    /** The query strings of the option pages read, in browser order. */
+    optionPages: [] as string[],
+    /** Reads of the unpaged options route, which no screen may make. */
+    unpagedRequests: 0,
+    /** Option page requests the engine would refuse. */
+    refusedOptionPages: [] as string[],
     privilegedRequests: 0,
     patches,
     rosterRequests,
@@ -70,11 +114,18 @@ export async function prepareOrgDepartments(page: Page, role = 'member', switchT
         await route.fulfill({ status: 403, json: { detail: 'Privileged department list' } })
         return
       case '/api/departments/options':
-        expect(request.method()).toBe('GET')
-        expect(url.search).toBe('')
-        state.optionsRequests++
-        await route.fulfill({ json: { departments: state.departments } })
+        state.unpagedRequests++
+        await route.fulfill({ status: 500, json: { detail: 'Screens must read department option pages' } })
         return
+      case '/api/departments/options/page': {
+        expect(request.method()).toBe('GET')
+        state.optionsRequests++
+        state.optionPages.push(url.search)
+        const body = optionsPage(state.departments, url)
+        if (body === null) state.refusedOptionPages.push(url.search)
+        await route.fulfill(body === null ? { status: 400, json: { detail: 'Invalid department options request' } } : { json: body })
+        return
+      }
       case `/api/departments/${orgDepartment.id}/members/page`:
       case `/api/departments/${siblingDepartment.id}/members/page`: {
         expect(request.method()).toBe('GET')
@@ -92,20 +143,20 @@ export async function prepareOrgDepartments(page: Page, role = 'member', switchT
         state.rosterRequests.push(url.pathname + url.search)
         await route.fulfill({ status: 500, json: { detail: 'The card must read roster pages' } })
         return
-      case `/api/departments/${orgDepartment.id}`: {
+      default: {
+        const id = /^\/api\/departments\/([^/]+)$/.exec(url.pathname)?.[1]
+        const renamed = state.departments.find((department) => department.id === id)
+        if (renamed === undefined) return route.fallback()
         expect(request.method()).toBe('PATCH')
         expect(role).toBe('org_admin')
         const patch = z.object({ name: z.string() }).strict().parse(request.postDataJSON())
         state.patches.push(patch)
-        const updated = { ...orgDepartment, name: patch.name }
+        const updated = { ...renamed, name: patch.name }
         state.departments = state.departments.map((department) => department.id === updated.id ? updated : department)
         await route.fulfill({ json: {
           ...updated, tenant_id: originalCompany.id, created_at: '2026-10-18T00:00:00Z',
         } })
-        return
       }
-      default:
-        await route.fallback()
     }
   })
   return state

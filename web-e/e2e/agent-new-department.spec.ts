@@ -293,9 +293,9 @@ test('keeps private and company creation available while department options load
   await prepareOrgDepartments(page)
   const writes = await captureWrites(page)
   const release = Promise.withResolvers<void>()
-  await page.route('**/api/departments/options', async (route) => {
+  await page.route('**/api/departments/options/page**', async (route) => {
     await release.promise
-    await route.fulfill({ json: { departments: [orgDepartment] } })
+    await route.fulfill({ json: { items: [orgDepartment], next_cursor: null } })
   })
   await page.goto(newAgentPath)
   await page.getByLabel('Name', { exact: true }).fill(delayedAgent.name)
@@ -318,8 +318,8 @@ test('keeps private and company creation available while department options load
 test('offers an explicit retry after option errors and recovers the selector', async ({ page }) => {
   await prepareOrgDepartments(page)
   let recovered = false
-  await page.route('**/api/departments/options', (route) => route.fulfill(recovered
-    ? { json: { departments: [orgDepartment] } }
+  await page.route('**/api/departments/options/page**', (route) => route.fulfill(recovered
+    ? { json: { items: [orgDepartment], next_cursor: null } }
     : { status: 503, json: { detail: 'Options temporarily unavailable' } }))
   await page.goto(newAgentPath)
   await page.getByLabel('Name', { exact: true }).fill(delayedAgent.name)
@@ -344,11 +344,11 @@ test('cleans up a successful department retry that never received focus without 
   let retryStarted = false
   const requested = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
-  await page.route('**/api/departments/options', async (route) => {
+  await page.route('**/api/departments/options/page**', async (route) => {
     if (!retryStarted) return route.fulfill({ status: 503, json: { detail: 'Options temporarily unavailable' } })
     requested.resolve()
     await release.promise
-    await route.fulfill({ json: { departments: [orgDepartment] } })
+    await route.fulfill({ json: { items: [orgDepartment], next_cursor: null } })
   })
   await page.goto(newAgentPath)
   await page.getByLabel('Visibility').selectOption('department')
@@ -375,13 +375,13 @@ for (const outcome of ['success', 'repeated failure', 'focus moved', 'visibility
     let retryStarted = false
     let retryRequests = 0
     let release = Promise.withResolvers<void>()
-    await page.route('**/api/departments/options', async (route) => {
+    await page.route('**/api/departments/options/page**', async (route) => {
       if (retryStarted) {
         retryRequests++
         await release.promise
       }
       await route.fulfill(retryStarted && outcome !== 'repeated failure'
-        ? { json: { departments: [orgDepartment] } }
+        ? { json: { items: [orgDepartment], next_cursor: null } }
         : { status: 503, json: { detail: 'Options temporarily unavailable' } })
     })
     await page.goto(newAgentPath)
