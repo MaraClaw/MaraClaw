@@ -42,6 +42,8 @@ from app.services.storage_runtime.quota_errors import (
     StorageKeyPendingError,
     StorageQuotaExceededError,
 )
+from app.services.storage_runtime.skill_journal import skill_folder_of, unfinished_skill_folders
+from app.services.storage_runtime.skill_replacement import settle_skill_replacements
 from app.services.workspace_mirror_local import complete_generation, read_or_create_generation, unsettled
 from app.services.workspace_mirror_ops import Done, FrozenPathError, Outcome, PathWork, refusal, run
 from app.services.workspace_mirror_plan import (
@@ -258,6 +260,11 @@ async def _reconcile(
     stale = {rel for rel, entry in sides.manifest.items() if entry.generation != generation or not in_scope(rel)}
     now_ns = _wall_clock_ns()
     frozen = await frozen_paths(agent_dir, sides, paths)
+    # A skill folder whose replacement is unfinished is neither side's change: its files are never pulled, pushed or deleted.
+    unfinished = await anyio.to_thread.run_sync(unfinished_skill_folders, agent_dir)
+    for rel in paths:
+        if skill_folder_of(rel) in unfinished:
+            frozen[rel] = "skill replacement unfinished"
     actions = plan(sides, paths, frozen, now_ns)
     report.frozen = len(frozen)
     report.refused = sum(1 for rel in frozen if sides.refused(rel))
@@ -368,6 +375,9 @@ async def reconcile_agent(
 ) -> ReconcileReport:
     """One pass over every in-scope path of one agent. Takes no locks: the caller holds them.
 
+    The pass first settles any interrupted replacement of a skill folder (the journals live apart from the guest tree);
+    a folder that stays unsettled is frozen out of the pass, so its half-written files are never taken for changes.
+
     A PULL_ONLY pass restoring a directory whose generation never finished a pass raises unless it finishes now,
     so a start never boots a partly restored guest; the files it did pull keep their rows for the next try.
 
@@ -385,6 +395,8 @@ async def reconcile_agent(
     """
     report = ReconcileReport()
     try:
+        # Replacements of skill folders that an earlier process left are finished or undone before anything is compared.
+        _ = await settle_skill_replacements(agent_dir)
         await _reconcile(agent_id, agent_dir, store, mode, budget_seconds, report, listings)
     except Exception as exc:
         raise MirrorReconcileError(
