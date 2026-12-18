@@ -15,7 +15,14 @@ from fastapi.routing import APIRoute
 from app.api import admin_resource_pressure as api
 from app.core.domain.users import UserRole
 from app.core.security import get_current_user
-from app.dao.agent_resource_pressure_episode_dao import EpisodeFilters, EpisodeListing, EpisodePosition
+from app.dao.agent_resource_pressure_episode_dao import (
+    EpisodeFilters,
+    EpisodeListing,
+    EpisodePosition,
+    TenantPosition,
+    TenantPressureAggregate,
+    TenantResourcePeak,
+)
 from app.records.agent_resource_pressure_episode import (
     AgentResourcePressureEpisodeRecord,
     PressureKind,
@@ -26,9 +33,13 @@ from app.records.user import UserRecord
 from app.schemas.agent_resource_pressure import (
     ResourcePressureEpisodeCounts,
     ResourcePressureEpisodePage,
+    ResourcePressureSummaryPage,
     ResourcePressureTenantSummary,
 )
-from app.services import agent_resource_pressure_report as report
+from app.services import (
+    agent_resource_pressure_report as report,
+    agent_resource_pressure_summary_page as summary_page,
+)
 
 BASE = "/api/admin/resource-pressure"
 NOW = datetime(2026, 11, 13, 12, 0, tzinfo=UTC)
@@ -287,7 +298,7 @@ async def test_the_csv_export_streams_a_header_and_the_matching_rows_as_an_attac
     assert store.calls[0][0] == EpisodeFilters(tier=OrganizationPlanId.MAX, open_only=True)
 
 
-def test_the_three_routes_are_admin_tagged_and_published_under_the_api_prefix():
+def test_the_routes_are_admin_tagged_and_published_under_the_api_prefix():
     from app import main
 
     routes = [route for route in (*api.router.routes, *api.export_router.routes) if isinstance(route, APIRoute)]
@@ -296,10 +307,143 @@ def test_the_three_routes_are_admin_tagged_and_published_under_the_api_prefix():
         "/admin/resource-pressure/episodes",
         "/admin/resource-pressure/export.csv",
         "/admin/resource-pressure/summary",
+        "/admin/resource-pressure/summary/page",
     ]
     assert all(route.tags == ["admin"] for route in routes)
     assert {path for path in main.app.openapi()["paths"] if path.startswith(BASE)} == {
         f"{BASE}/summary",
+        f"{BASE}/summary/page",
         f"{BASE}/episodes",
         f"{BASE}/export.csv",
     }
+
+
+def _row(tenant_id: UUID, name: str, seen: datetime) -> TenantPressureAggregate:
+    return TenantPressureAggregate(
+        tenant_id=tenant_id,
+        tenant_name=name,
+        tier=OrganizationPlanId.PRO,
+        episode_counts={
+            PressureResource.MEMORY: 2,
+            PressureResource.CPU: 0,
+            PressureResource.WORKSPACE_DISK: 0,
+            PressureResource.MANAGED_STORAGE: 0,
+        },
+        oom_count=0,
+        pressure_seconds=600,
+        max_peak_ratio=0.95,
+        agents_affected=1,
+        last_seen_at=seen,
+    )
+
+
+class Companies:
+    """The DAO's summary reads over fixed rows, enough to see the page's JSON and nothing of its paging."""
+
+    def __init__(self, rows: list[TenantPressureAggregate], peaks: list[TenantResourcePeak]) -> None:
+        self.rows: list[TenantPressureAggregate] = rows
+        self.peaks: list[TenantResourcePeak] = peaks
+
+    async def tenant_aggregates(
+        self, _filters: EpisodeFilters, *, after: TenantPosition | None = None, limit: int | None = None
+    ) -> list[TenantPressureAggregate]:
+        assert after is None
+        return self.rows[:limit]
+
+    async def tenant_count(self, _filters: EpisodeFilters) -> int:
+        return len(self.rows)
+
+    async def current_tier_peaks(self, _filters: EpisodeFilters) -> list[TenantResourcePeak]:
+        return self.peaks
+
+
+async def test_the_summary_page_passes_every_filter_the_limit_and_the_cursor_through(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    tenant_id = uuid4()
+    envelope = ResourcePressureSummaryPage(items=(_summary(),), next_cursor="next", total_companies=9, total_upgrades=4)
+    pages = AsyncMock(return_value=envelope)
+    monkeypatch.setattr(api, "tenant_summary_page", pages)
+
+    response = await client.get(
+        BASE + "/summary/page",
+        params={
+            "since": "2026-11-01T00:00:00Z",
+            "until": "2026-11-13T00:00:00+00:00",
+            "tier": "pro",
+            "resource": "workspace_disk",
+            "tenant_id": str(tenant_id),
+            "limit": "7",
+            "cursor": "abc",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["next_cursor"], body["total_companies"], body["total_upgrades"]) == ("next", 9, 4)
+    assert [item["suggested_tier"] for item in body["items"]] == ["max"]
+    pages.assert_awaited_once_with(
+        EpisodeFilters(
+            since=datetime(2026, 11, 1, tzinfo=UTC),
+            until=datetime(2026, 11, 13, tzinfo=UTC),
+            tier=OrganizationPlanId.PRO,
+            resource=PressureResource.WORKSPACE_DISK,
+            tenant_id=tenant_id,
+        ),
+        cursor="abc",
+        limit=7,
+    )
+
+
+async def test_the_summary_page_defaults_to_twenty_unfiltered_and_bounds_the_limit(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    empty = ResourcePressureSummaryPage(items=(), next_cursor=None, total_companies=0, total_upgrades=0)
+    pages = AsyncMock(return_value=empty)
+    monkeypatch.setattr(api, "tenant_summary_page", pages)
+
+    assert (await client.get(BASE + "/summary/page")).status_code == 200
+    pages.assert_awaited_once_with(EpisodeFilters(), cursor=None, limit=20)
+    for limit in ("0", "101", "-1", "ten"):
+        assert (await client.get(BASE + "/summary/page", params={"limit": limit})).status_code == 422
+    assert (await client.get(BASE + "/summary/page", params={"limit": "100"})).status_code == 200
+
+
+async def test_the_summary_page_refuses_a_bad_window_or_filter_before_any_read(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    pages = AsyncMock()
+    monkeypatch.setattr(api, "tenant_summary_page", pages)
+
+    inverted = await client.get(
+        BASE + "/summary/page", params={"since": "2026-11-02T00:00:00Z", "until": "2026-11-01T00:00:00Z"}
+    )
+    malformed = [
+        await client.get(BASE + "/summary/page", params=params)
+        for params in ({"tier": "platinum"}, {"resource": "network"}, {"tenant_id": "nope"}, {"since": "yesterday"})
+    ]
+
+    assert (inverted.status_code, inverted.json()) == (400, {"detail": "until must be after since"})
+    assert [response.status_code for response in malformed] == [422] * 4
+    pages.assert_not_awaited()
+
+
+async def test_the_real_summary_page_serializes_cards_with_totals_and_refuses_an_episode_cursor(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    acme, beta = _row(UUID(int=1), "Acme", NOW), _row(UUID(int=2), "Beta", NOW - timedelta(minutes=1))
+    peaks = [TenantResourcePeak(acme.tenant_id, OrganizationPlanId.PRO, PressureResource.MEMORY, 2_000_000_000, False)]
+    monkeypatch.setattr(summary_page, "agent_resource_pressure_episode_dao", Companies([acme, beta], peaks))
+    episode_cursor = report.EpisodeCursor(version=1, started_at=NOW, id=uuid4()).encode()
+
+    page = await client.get(BASE + "/summary/page", params={"limit": "1"})
+    foreign = await client.get(BASE + "/summary/page", params={"cursor": episode_cursor})
+
+    assert page.status_code == 200
+    body = page.json()
+    assert set(body) == {"items", "next_cursor", "total_companies", "total_upgrades"}
+    assert [(item["tenant_name"], item["suggested_tier"]) for item in body["items"]] == [("Acme", "max")]
+    assert (body["total_companies"], body["total_upgrades"]) == (2, 1)
+    assert isinstance(body["next_cursor"], str)
+    assert 0 < len(body["next_cursor"]) <= 512
+    assert (foreign.status_code, foreign.json()) == (400, {"detail": "Invalid cursor"})

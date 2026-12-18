@@ -14,13 +14,22 @@ from app.dao.agent_resource_pressure_episode_dao import EpisodeFilters
 from app.records.agent_resource_pressure_episode import PressureKind, PressureResource
 from app.records.organization_plan import OrganizationPlanId
 from app.records.user import UserRecord
-from app.schemas.agent_resource_pressure import ResourcePressureEpisodePage, ResourcePressureTenantSummary
+from app.schemas.agent_resource_pressure import (
+    ResourcePressureEpisodePage,
+    ResourcePressureSummaryPage,
+    ResourcePressureTenantSummary,
+)
 from app.services.agent_resource_pressure_report import (
     DEFAULT_PAGE_SIZE,
     MAX_PAGE_SIZE,
     episode_page,
     stream_episodes_csv,
     tenant_summaries,
+)
+from app.services.agent_resource_pressure_summary_page import (
+    DEFAULT_SUMMARY_PAGE_SIZE,
+    MAX_SUMMARY_PAGE_SIZE,
+    tenant_summary_page,
 )
 
 router = APIRouter(prefix="/admin/resource-pressure", tags=["admin"])
@@ -77,6 +86,17 @@ async def get_resource_pressure_summary(
 ) -> list[ResourcePressureTenantSummary]:
     del current_user
     return await tenant_summaries(filters)
+
+
+@router.get("/summary/page", response_model=ResourcePressureSummaryPage)
+async def get_resource_pressure_summary_page(
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
+    filters: EpisodeFilters = Depends(summary_filters),
+    limit: int = Query(default=DEFAULT_SUMMARY_PAGE_SIZE, ge=1, le=MAX_SUMMARY_PAGE_SIZE),
+    cursor: str | None = Query(default=None),
+) -> ResourcePressureSummaryPage:
+    del current_user
+    return await tenant_summary_page(filters, cursor=cursor, limit=limit)
 
 
 @router.get("/episodes", response_model=ResourcePressureEpisodePage)
