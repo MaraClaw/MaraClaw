@@ -179,9 +179,15 @@ async def _put_sidecar(storage: StorageBackend, claim: DocumentOcrJobRecord, key
     """Whether ``key`` holds the payload after this: written now, or left by an earlier run of this same job.
 
     A taken name that holds exactly the payload is the job's own earlier write, whose settlement was lost, so it counts.
-    Any other content is somebody's file and is never overwritten.
+    Any other content is somebody's file and is never overwritten. The lease is renewed right before each write attempt,
+    because the refusal and the read of what holds a name can both wait: a worker that lost the job meanwhile raises
+    ``_LeaseLostError`` and writes nothing more.
     """
     for _ in range(2):  # A name that frees up between the refusal and the read is asked for once more.
+        if not await document_ocr_job_dao.renew_lease(
+            claim, lease_seconds=get_settings().DOCUMENT_OCR_LEASE_SECONDS, now=datetime.now(UTC)
+        ):
+            raise _LeaseLostError
         if (await storage.create_bytes_if_absent(key, payload, content_type=SIDECAR_CONTENT_TYPE)).ok:
             logger.info("[DocumentOcr] Sidecar written job_id={} bytes={}", claim.id, len(payload))
             return True
@@ -198,7 +204,7 @@ async def _put_sidecar(storage: StorageBackend, claim: DocumentOcrJobRecord, key
 
 
 async def _publish(storage: StorageBackend, claim: DocumentOcrJobRecord, markdown: str) -> DocumentOcrPublication:
-    """Write the sidecar inside the guest write gate, with the lease renewed for it; what the job now published.
+    """Write the sidecar inside the guest write gate, renewing the lease before each attempt; what the job published.
 
     The output is the first candidate that holds the payload, with the digest and size of the bytes it holds. Names
     that hold anything else are left alone, and none holding the payload means the job published nothing.
@@ -206,11 +212,6 @@ async def _publish(storage: StorageBackend, claim: DocumentOcrJobRecord, markdow
     payload = markdown.encode("utf-8")
     digest = await anyio.to_thread.run_sync(_sha256_hex, payload)
     async with _write_section(claim):
-        settings = get_settings()
-        if not await document_ocr_job_dao.renew_lease(
-            claim, lease_seconds=settings.DOCUMENT_OCR_LEASE_SECONDS, now=datetime.now(UTC)
-        ):
-            raise _LeaseLostError
         for key in claim.sidecar_keys:
             if await _put_sidecar(storage, claim, key, payload):
                 return DocumentOcrOutput(key=key, sha256=digest, size_bytes=len(payload))
