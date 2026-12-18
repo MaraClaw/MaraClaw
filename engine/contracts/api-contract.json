@@ -6598,6 +6598,17 @@
             "title": "Creator Id",
             "type": "string"
           },
+          "managed_storage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CompanyRuntimeManagedStorageOut"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The managed-storage charge split by unresolved keys; null unless the deployment meters agent keys (STORAGE_BACKEND s3 or gcs)."
+          },
           "name": {
             "title": "Name",
             "type": "string"
@@ -6664,10 +6675,49 @@
           "start",
           "upgrade_in_progress",
           "workspace",
+          "managed_storage",
           "blocking_codes",
           "observation"
         ],
         "title": "CompanyRuntimeAgentOut",
+        "type": "object"
+      },
+      "CompanyRuntimeManagedStorageOut": {
+        "properties": {
+          "charged_bytes": {
+            "description": "What the agent is charged in managed storage: every key at the larger of its committed and reserved size, a key with an unresolved provider call included.",
+            "title": "Charged Bytes",
+            "type": "integer"
+          },
+          "pending_bytes": {
+            "description": "What those keys are charged; a delete of a key never written holds zero.",
+            "title": "Pending Bytes",
+            "type": "integer"
+          },
+          "pending_keys": {
+            "description": "Keys with an unresolved provider call that is still expected to answer, a delete included.",
+            "title": "Pending Keys",
+            "type": "integer"
+          },
+          "unknown_bytes": {
+            "description": "What those keys are charged.",
+            "title": "Unknown Bytes",
+            "type": "integer"
+          },
+          "unknown_keys": {
+            "description": "Keys whose provider call may or may not have applied; each keeps its charge and stays blocked.",
+            "title": "Unknown Keys",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "charged_bytes",
+          "pending_keys",
+          "pending_bytes",
+          "unknown_keys",
+          "unknown_bytes"
+        ],
+        "title": "CompanyRuntimeManagedStorageOut",
         "type": "object"
       },
       "CompanyRuntimeObservationOut": {
@@ -52764,6 +52814,7 @@
       "CompanyReportOut",
       "CompanyReportRegenerate",
       "CompanyRuntimeAgentOut",
+      "CompanyRuntimeManagedStorageOut",
       "CompanyRuntimeObservationOut",
       "CompanyRuntimePageOut",
       "CompanyRuntimeWorkspaceOut",
