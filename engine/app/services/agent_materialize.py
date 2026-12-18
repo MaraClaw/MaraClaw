@@ -29,6 +29,10 @@ async def pull_durable_state(agent_id: UUID, agent_dir: Path) -> None:
 
     The caller holds the exclusive per-agent setup lock, so no lock is taken here. The pass only pulls: it writes
     nothing to storage and charges no quota. Local mode, and S3 with the mirror disabled, do nothing.
+
+    The pass is one, within its budget, and keeps no scan for a later one. A walk of the guest tree that stops at its
+    entry or time bound compares nothing, so it counts as unfinished: with no finished generation behind the directory
+    the start is refused rather than booted on a restore that never reached the end of the tree.
     """
     store = durable_store()
     if store is None:
