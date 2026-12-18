@@ -277,7 +277,7 @@ export function TenantUsers({
             <ul className="grid items-start gap-3 sm:grid-cols-2" aria-label={t('Departments')}>
               {departments.data.departments.map((department) => (
                 <li key={department.id} className="min-w-0">
-                  <DepartmentCard department={department} departments={departments.data.departments} tenantId={tenantId} onDeleted={() => setFocus('name')} />
+                  <DepartmentCard department={department} tenantId={tenantId} onDeleted={() => setFocus('name')} />
                 </li>
               ))}
             </ul>

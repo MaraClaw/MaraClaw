@@ -24,9 +24,8 @@ const schema = z.object({
 })
 type FormValues = z.infer<typeof schema>
 
-export function DepartmentCard({ department, departments, tenantId, onDeleted }: {
+export function DepartmentCard({ department, tenantId, onDeleted }: {
   readonly department: Department
-  readonly departments: readonly Department[]
   readonly tenantId: string
   readonly onDeleted: () => void
 }) {
@@ -126,7 +125,7 @@ export function DepartmentCard({ department, departments, tenantId, onDeleted }:
   return (
     <Card className="min-w-0 gap-3 rounded-xl py-4 shadow-none">
       <CardContent className="px-4">
-        {merging ? <DepartmentMerge department={department} departments={departments} tenantId={tenantId} onCancel={() => setMerging(false)} onMerged={onDeleted} /> : confirming ? (
+        {merging ? <DepartmentMerge department={department} tenantId={tenantId} onCancel={() => setMerging(false)} onMerged={onDeleted} /> : confirming ? (
           <fieldset
             aria-labelledby={`${formId}-delete-title`}
             aria-describedby={`${formId}-delete-consequence`}
