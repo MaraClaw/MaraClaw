@@ -13,7 +13,10 @@ import pytest
 from tests.skill_http_fakes import GitHubTree, WireReply, WireRequest, WireServer, json_reply, skill_pools, zip_bytes
 from tests.skill_replacement_fixtures import (
     EVENTS,
+    NEW,
+    OLD,
     STORAGE_EVENTS,
+    ProcessDied,
     World,
     behind_legacy_fallback,
     boundaries,
@@ -34,9 +37,11 @@ from app.services.skill_archive import fetch_clawhub_skill_archive
 from app.services.skill_provider import SkillFilePayload, fetch_clawhub_skill_meta, fetch_github_directory
 from app.services.skill_transport import SkillDownloadRefused
 from app.services.storage_runtime import facade
-from app.services.storage_runtime.base import ConditionalWriteResult, StorageBackend
+from app.services.storage_runtime.base import ConditionalWriteResult, StorageBackend, WriteCondition
 from app.services.storage_runtime.local import LocalStorageBackend
-from managed_storage_fixtures import quota_world
+from app.services.storage_runtime.skill_journal import SkillFilesConflictError
+from app.services.storage_runtime.skill_replacement import replace_skill_folder
+from managed_storage_fixtures import StorageWorld, quota_world
 
 __all__ = ["deletion_scenario", "quota_world"]
 
@@ -455,3 +460,44 @@ async def test_a_stop_while_storage_is_the_guest_tree_leaves_one_complete_versio
 
 
 EDIT = b"changed by a teammate\n"
+
+
+@pytest.mark.parametrize("interrupted", [False, True], ids=["live", "restart"])
+async def test_s3_rollback_recognizes_its_own_rewrite_and_preserves_the_edit_that_refused_the_next(
+    quota_world: StorageWorld, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted: bool
+) -> None:
+    # Given a managed S3 folder and a teammate who edits the second file after the first rewrite.
+    agent = await quota_world.agent()
+    ws = tmp_path / str(agent)
+    folder = ws / "skills" / "reporting"
+    store = quota_world.backend
+    monkeypatch.setattr(agent_context_cache, "_ttl", lambda: 0)
+    await _seed(store, agent, ws)
+    entry = quota_world.key(agent, "skills/reporting/SKILL.md")
+    script = quota_world.key(agent, "skills/reporting/scripts/old.py")
+    write = store.write_bytes_if_match
+
+    async def race(
+        key: str, data: bytes, *, condition: WriteCondition | None = None, content_type: str | None = None
+    ) -> ConditionalWriteResult:
+        if key == script:
+            await store.write_bytes(script, EDIT)
+        if interrupted and key == entry and data == OLD["SKILL.md"]:
+            raise ProcessDied("before rollback")
+        return await write(key, data, condition=condition, content_type=content_type)
+
+    # When S3 refuses the stale write, the rollback runs either immediately or on the next start.
+    with monkeypatch.context() as during:
+        during.setattr(store, "write_bytes_if_match", race)
+        with pytest.raises(ProcessDied if interrupted else SkillFilesConflictError):
+            await replace_skill_folder(store, agent, folder, {"SKILL.md": NEW["SKILL.md"], "scripts/old.py": b"new"})
+    assert not await _settle(ws)
+    assert not await _settle(ws)
+
+    # Then the recorded S3 version was rolled back exactly once; the edit and its charge remain.
+    assert quota_world.stored(entry) == OLD["SKILL.md"]
+    assert quota_world.stored(script) == EDIT
+    assert quota_world.s3.state.count("PUT", entry) == 3
+    assert await quota_world.usage(agent) == len(OLD["SKILL.md"]) + len(EDIT)
+    assert tree(folder) == OLD
+    assert not _journal(ws).exists()
