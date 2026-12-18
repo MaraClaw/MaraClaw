@@ -14,7 +14,7 @@ from app.dao.channel_credentials import channel_credentials
 from app.db.types import as_jsonb
 from app.records.channel_authority import ChannelStreamAuthority, LoadedChannelStream
 from app.records.channel_config import ChannelConfigRecord
-from app.records.wechat_poll import WECHAT_CONTEXT_CACHE_KEY, WeChatPollState
+from app.records.wechat_poll import WECHAT_CONTEXT_CACHE_KEY, WeChatPollState, WeChatRejectionReason
 
 _COLUMNS = (
     "id",
@@ -327,6 +327,36 @@ class ChannelConfigDAO(BaseDAO[ChannelConfigRecord]):
                 },
             )
         return True
+
+    async def reject_message(self, poll: WeChatPollState, *, event_key: str, reason: WeChatRejectionReason) -> bool:
+        """Record that a message of ``poll``'s page can never be accepted; False once its login no longer owns the row.
+
+        One row per message and login generation, so rejecting a replayed message again changes nothing and still
+        answers True. The ownership check holds the row, so a relink or a deletion cannot land between it and the insert.
+        """
+        async with self.session() as db:
+            owned = await db.fetchval(
+                "WITH owner AS (SELECT id FROM channel_configs "
+                "WHERE id = %(id)s AND login_generation = %(generation)s FOR SHARE), "
+                "saved AS (INSERT INTO wechat_message_rejections (config_id, login_generation, event_key, reason) "
+                "SELECT id, %(generation)s, %(event)s, %(reason)s FROM owner ON CONFLICT DO NOTHING) "
+                "SELECT EXISTS (SELECT 1 FROM owner)",
+                {"id": poll.config_id, "generation": poll.login_generation, "event": event_key, "reason": reason.value},
+            )
+        return owned is True
+
+    async def is_message_rejected(self, poll: WeChatPollState, *, event_key: str) -> bool:
+        """Whether ``poll``'s login already stored this message's rejection, so a redelivery of it is a replay.
+
+        A plain read of the row ``reject_message`` writes: a replaced login finds only the rows of its own generation.
+        """
+        async with self.session() as db:
+            stored = await db.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM wechat_message_rejections "
+                "WHERE config_id = %(id)s AND login_generation = %(generation)s AND event_key = %(event)s)",
+                {"id": poll.config_id, "generation": poll.login_generation, "event": event_key},
+            )
+        return stored is True
 
 
 channel_config_dao = ChannelConfigDAO()

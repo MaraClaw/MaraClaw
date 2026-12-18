@@ -1942,6 +1942,19 @@ END $$;
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_channel_configs_agent_id ON channel_configs (agent_id)$ddl$);
 
+-- Messages of a WeChat poll page whose media can never be fetched, one row per message and login generation, so a
+-- replayed page rejects each once and the poll cursor can move past it. A row holds the message identity and a reason
+-- code, never a token, URL, key or body. A relink writes a new generation, so a replaced login never suppresses the
+-- new one's messages, and deleting the channel removes its rows.
+CREATE TABLE IF NOT EXISTS wechat_message_rejections (
+    config_id UUID NOT NULL REFERENCES channel_configs(id) ON DELETE CASCADE,
+    login_generation TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    reason TEXT NOT NULL CHECK (reason IN ('invalid_descriptor', 'invalid_key')),
+    rejected_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (config_id, login_generation, event_key)
+);
+
 CREATE TABLE IF NOT EXISTS wecom_kf_cursors (
     channel_config_id UUID NOT NULL REFERENCES channel_configs(id) ON DELETE CASCADE,
     corp_id TEXT NOT NULL,
