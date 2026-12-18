@@ -1122,11 +1122,16 @@ CREATE TABLE IF NOT EXISTS agent_daily_message_usage (
 
 -- Last measured host workspace directory plus guest writable-layer bytes per agent (agents of organizations only).
 -- over_since is set while the measurement exceeds limit_bytes and blocks new human work; notified_at records the one
--- in-app alert of that overage. walk_failed_at is the start of the latest attempt whose directory walk passed its
--- deadline, and remeasure_requested_at the moment a request path handed its re-measure to the worker; either makes the
--- next pass measure the agent first, and the first stored measurement that started at or after it clears it. A failed
--- walk never changes the stored sizes or over_since; for an agent never measured it leaves a row with NULL measured_at
--- whose zero sizes are placeholders.
+-- in-app alert of that overage. A failed walk never changes the stored sizes or over_since; for an agent never
+-- measured it leaves a row with NULL measured_at whose zero sizes are placeholders.
+-- walk_failed_at is the start of the latest attempt whose directory walk passed its deadline, walk_failures how many
+-- walks in a row failed and walk_retry_at the earliest instant the worker walks the agent again: ten minutes after the
+-- first failed walk started, twice as long after each further one, six hours at most (agent_workspace_usage_dao.py owns
+-- the schedule). The three are set together and cleared together by the first stored measurement that started at or
+-- after walk_failed_at, so a restart never shortens a wait. remeasure_requested_at is the moment a request path handed
+-- its re-measure to the worker; the first stored measurement that started at or after it clears it. The next pass
+-- measures an agent first when its wait is over or a request is newer than its latest failed walk; a request that walk
+-- started at or after has had its one attempt and does not skip the wait again.
 CREATE TABLE IF NOT EXISTS agent_workspace_usage (
     agent_id UUID PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
     dir_bytes BIGINT NOT NULL CHECK (dir_bytes >= 0),
@@ -1136,10 +1141,16 @@ CREATE TABLE IF NOT EXISTS agent_workspace_usage (
     over_since TIMESTAMPTZ,
     notified_at TIMESTAMPTZ,
     walk_failed_at TIMESTAMPTZ,
-    remeasure_requested_at TIMESTAMPTZ
+    remeasure_requested_at TIMESTAMPTZ,
+    walk_failures INTEGER NOT NULL DEFAULT 0 CHECK (walk_failures >= 0),
+    walk_retry_at TIMESTAMPTZ,
+    CONSTRAINT ck_agent_workspace_usage_walk_failure CHECK (
+        (walk_failed_at IS NULL) = (walk_failures = 0) AND (walk_failed_at IS NULL) = (walk_retry_at IS NULL)
+    )
 );
 
--- Explicit legacy upgrade: failed walks can create a row before the first measurement.
+-- Explicit legacy upgrade: failed walks can create a row before the first measurement, and a failed walk stored before
+-- the retry columns existed counts as the first failure, due at once.
 DO $$ BEGIN
     IF EXISTS (
         SELECT 1 FROM pg_attribute
@@ -1157,6 +1168,18 @@ DO $$ BEGIN
         WHERE attrelid = 'agent_workspace_usage'::regclass AND attname = 'remeasure_requested_at'
     ) THEN
         ALTER TABLE agent_workspace_usage ADD COLUMN remeasure_requested_at TIMESTAMPTZ;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute WHERE attrelid = 'agent_workspace_usage'::regclass AND attname = 'walk_failures'
+    ) THEN
+        ALTER TABLE agent_workspace_usage
+            ADD COLUMN walk_failures INTEGER NOT NULL DEFAULT 0 CHECK (walk_failures >= 0),
+            ADD COLUMN walk_retry_at TIMESTAMPTZ;
+        UPDATE agent_workspace_usage SET walk_failures = 1, walk_retry_at = walk_failed_at
+        WHERE walk_failed_at IS NOT NULL;
+        ALTER TABLE agent_workspace_usage ADD CONSTRAINT ck_agent_workspace_usage_walk_failure CHECK (
+            (walk_failed_at IS NULL) = (walk_failures = 0) AND (walk_failed_at IS NULL) = (walk_retry_at IS NULL)
+        );
     END IF;
 END $$;
 
