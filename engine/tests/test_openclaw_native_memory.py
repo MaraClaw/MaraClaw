@@ -1,4 +1,7 @@
-"""Opt-in proof that engine-written guest config, the image's Knowledge memory and the engine adapter work together."""
+"""Opt-in proof that engine-written guest config, the image's Knowledge memory and the engine adapter work together.
+
+The generated config reaches Knowledge through Code Mode (`exec` and `wait`); a config that opts out keeps direct tools.
+"""
 
 import json
 import os
@@ -26,7 +29,8 @@ _FAKE_PROVIDER: JsonObject = {
 }
 
 # Runs inside the guest after the image entrypoint started the gateway: serves a scripted OpenAI-compatible model on
-# loopback and drives turns through the engine-staged adapter, the way the engine does.
+# loopback and drives turns through the engine-staged adapter, the way the engine does. argv[2] says how the model
+# reaches Knowledge: `code-mode` (JavaScript for the `exec` tool) or `direct` (the tool calls themselves).
 _DRIVER = r"""
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -45,6 +49,14 @@ function currentTurnText(messages) {
   return JSON.stringify(messages.slice(start));
 }
 
+// Under Code Mode a tool is an async global of the program sent to `exec`, and the model reads its `return`.
+const codeMode = process.argv[2] === "code-mode";
+function toolCall(name, args) {
+  return codeMode
+    ? { tool: "exec", args: { title: "Call " + name, code: "return await " + name + "(" + JSON.stringify(args) + ");", awaitResults: true } }
+    : { tool: name, args };
+}
+
 const server = createServer((req, res) => {
   const chunks = [];
   req.on("data", chunk => chunks.push(chunk));
@@ -57,16 +69,21 @@ const server = createServer((req, res) => {
       toolResults.push({ turn, content: typeof last.content === "string" ? last.content : JSON.stringify(last.content) });
       reply = { content: "proof-final" };
     } else if (user.includes("remember-marker")) {
-      reply = { tool: "knowledge_remember", args: { requestId: randomUUID(),
+      reply = toolCall("knowledge_remember", { requestId: randomUUID(),
         attribution: "proof user A", excerpt: "User A: we chose option zircon-B because it ships sooner.",
-        items: [{ text: "Chose option zircon-B because it ships sooner.", kind: "decision" }] } };
+        items: [{ text: "Chose option zircon-B because it ships sooner.", kind: "decision" }] });
     } else if (user.includes("grep-marker")) {
-      reply = { tool: "knowledge_grep", args: { query: "zircon" } };
+      reply = toolCall("knowledge_grep", { query: "zircon" });
     } else {
       reply = { content: "proof-plain" };
     }
-    requests.push({ turn, sawRemember: JSON.stringify(body.messages).includes("remember-marker"),
-      advertised: reply.tool && body.tools?.some(tool => tool.function?.name === reply.tool) });
+    const advertised = (body.tools ?? []).map(tool => tool.function).filter(Boolean);
+    const fields = name => Object.keys(advertised.find(tool => tool.name === name)?.parameters?.properties ?? {});
+    const names = advertised.map(tool => tool.name).sort();
+    requests.push({ turn, sawRemember: JSON.stringify(body.messages).includes("remember-marker"), tools: names,
+      advertised: reply.tool && names.includes(reply.tool),
+      codeMode: fields("exec").includes("code") && fields("wait").includes("runId"),
+      knowledge: ["knowledge_grep", "knowledge_remember"].filter(name => names.includes(name)) });
     const base = { id: "chatcmpl-proof", created: 1, model: body.model };
     const call = reply.tool && { id: "call_" + requests.length, type: "function",
       function: { name: reply.tool, arguments: JSON.stringify(reply.args) } };
@@ -141,8 +158,9 @@ def _docker(docker: str, *args: str, timeout: float) -> subprocess.CompletedProc
 
 
 @pytest.mark.skipif(os.environ.get("OPENCLAW_NATIVE_RUNTIME_TEST") != "1", reason="opt-in disposable Docker proof")
+@pytest.mark.parametrize("code_mode", [True, False], ids=["generated-code-mode", "explicit-direct-tools"])
 def test_guest_knowledge_memory_is_shared_by_an_agents_users_through_the_engine_adapter(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, code_mode: bool
 ) -> None:
     # Given
     if sys.platform == "linux" and os.getuid() != 1000:
@@ -165,6 +183,8 @@ def test_guest_knowledge_memory_is_shared_by_an_agents_users_through_the_engine_
     defaults["modelPolicy"] = {"allow": [_FAKE_MODEL]}
     generated["agents"] = {"defaults": defaults}
     generated["models"] = {"mode": "merge", "providers": {"fake": _FAKE_PROVIDER}}
+    if not code_mode:  # The generated default stays untouched above; only this case opts out, for every model.
+        generated["tools"] = {**json_object_from(generated["tools"]), "codeMode": False}
     _ = config_path.write_text(json.dumps(preserve_guest_resources(config_path, generated), indent=2), encoding="utf-8")
     proof = tmp_path / "proof"
     proof.mkdir(mode=0o755)
@@ -186,7 +206,8 @@ def test_guest_knowledge_memory_is_shared_by_an_agents_users_through_the_engine_
             image, timeout=120,
         )  # fmt: skip
         assert started.returncode == 0, started.stderr
-        result = _docker(docker, "exec", name, "node", "/proof/driver.mjs", timeout=600)
+        surface = "code-mode" if code_mode else "direct"
+        result = _docker(docker, "exec", name, "node", "/proof/driver.mjs", surface, timeout=600)
     finally:
         removed = _docker(docker, "rm", "--force", name, timeout=120)
 
@@ -194,6 +215,14 @@ def test_guest_knowledge_memory_is_shared_by_an_agents_users_through_the_engine_
     assert removed.returncode == 0, removed.stderr
     assert result.returncode == 0, result.stdout + result.stderr
     evidence = json_loads_object(result.stdout.strip().splitlines()[-1])
+    requests = _objects(evidence["requests"])
+    assert requests, "the fake model received no request"
+    assert [item["codeMode"] for item in requests] == [code_mode] * len(requests), [
+        (item["turn"], item["tools"]) for item in requests
+    ]
+    assert [item["advertised"] for item in requests if "advertised" in item] == [True, True], requests
+    if not code_mode:
+        assert all(item["knowledge"] == ["knowledge_grep", "knowledge_remember"] for item in requests), requests
     turns = _objects(evidence["turns"])
     outcomes = [json_object_from(item["outcome"]) for item in turns]
     assert [item["code"] for item in turns] == [0, 0, 0], turns
@@ -201,8 +230,6 @@ def test_guest_knowledge_memory_is_shared_by_an_agents_users_through_the_engine_
     assert [item["text"] for item in outcomes] == ["proof-final", "proof-final", "proof-plain"]
     tool_results = {item["turn"]: str(item["content"]) for item in _objects(evidence["toolResults"])}
     assert "zircon-B" in tool_results[2], tool_results
-    requests = _objects(evidence["requests"])
-    assert [item["advertised"] for item in requests if "advertised" in item] == [True, True], requests
     assert not any(item["sawRemember"] for item in requests if item["turn"] == 2), "user B saw user A's conversation"
     assert all(item["sawRemember"] for item in requests if item["turn"] == 3), "user A lost their conversation"
     stored = json_loads_object(config_path.read_bytes())
