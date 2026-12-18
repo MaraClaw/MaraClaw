@@ -488,7 +488,7 @@ visible to eligible admins, with no organization picker.
 | `GET` | `/api/enterprise/tenant-email` | Query: `tenant_id?` | **200** `TenantEmailOut`: saved fields below plus `has_password: boolean`, `effective_source: "tenant" \| "none"`. Never returns `password` or ciphertext. |
 | `PUT` | `/api/enterprise/tenant-email` | Query: `tenant_id?`; JSON `TenantEmailUpdate` below | **200** `TenantEmailOut`. Replaces non-password fields; omitted fields take their defaults. An omitted password preserves the saved secret. |
 | `DELETE` | `/api/enterprise/tenant-email` | Query: `tenant_id?` | **204**, no body. Removes the saved configuration. |
-| `POST` | `/api/enterprise/tenant-email/test` | Query: `tenant_id?`; no request body | **200** `{ message: "Test email sent to your administrator email address" }`. Tests the saved configuration, even when disabled, and sends only to the caller's own administrator email. No arbitrary recipient or unsaved SMTP settings. |
+| `POST` | `/api/enterprise/tenant-email/test` | Query: `tenant_id?`; no request body | **200** `{ message: "Test email sent to your administrator email address" }`. Tests the saved configuration, even when disabled, and sends only to the caller's own administrator email. No arbitrary recipient or unsaved SMTP settings. **503** `SMTP test capacity is full. Try again later.` with `Retry-After`: the dedicated test lane (4 running, 4 waiting) is full or closed and nothing was started. **502**: the message began to leave and the relay gave no verdict, so it may still arrive and is never resent automatically. |
 
 `TenantEmailUpdate` accepts these fields; extra fields are forbidden:
 
@@ -511,7 +511,12 @@ Disabling or deleting the configuration stops tenant email delivery. Invitations
 and broadcast email require that tenant's own enabled SMTP; another
 organization is never a fallback. A test requires a saved
 host and sender and an administrator email address; missing prerequisites or an
-SMTP test failure return **400**. Testing does not enable delivery.
+SMTP test failure return **400** (`SMTP test failed. Check the saved host, port, TLS mode and credentials.` for the
+failure). A save or test resolves its host before it takes any lock, then checks the
+administrator, saved settings, recipient, host and port again under the locks: a revoked
+administrator returns **403**, a host or port that changed meanwhile returns **409**, and
+nothing is written, audited or sent. The test email is sent only after its audit entry
+commits. Testing does not enable delivery.
 
 #### System email & settings
 
