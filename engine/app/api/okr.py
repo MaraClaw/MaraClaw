@@ -943,6 +943,20 @@ async def list_reports(
 # ─── P4 Onboarding Endpoints ──────────────────────────────────────────────────
 
 
+async def _last_outreach_error(user: UserRecord, okr_agent_id: uuid.UUID | None) -> OutreachError | None:
+    """The latest unresolved nudge failure the OKR Agent left for this user, if any."""
+    if okr_agent_id is None:
+        return None
+    notif = await notification_dao.latest_system_task_failed(user_id=user.id, ref_id=okr_agent_id)
+    if notif is None:
+        return None
+    return {
+        "message": notif.body,
+        "timestamp": notif.created_at.isoformat() if notif.created_at else "",
+        "is_read": notif.is_read,
+    }
+
+
 @router.get("/members-without-okr", response_model=None)
 async def members_without_okr(user: UserRecord = Depends(get_current_user)) -> MembersWithoutOkrResponse:
     """Return tracked members (those in OKR Agent's relationship list) who lack
@@ -1038,15 +1052,7 @@ async def members_without_okr(user: UserRecord = Depends(get_current_user)) -> M
                     }
                 )
 
-    last_outreach_error: OutreachError | None = None
-    if okr_agent_id_val:
-        notif = await notification_dao.latest_system_task_failed(user_id=user.id, ref_id=okr_agent_id_val)
-        if notif:
-            last_outreach_error = {
-                "message": notif.body,
-                "timestamp": notif.created_at.isoformat() if notif.created_at else "",
-                "is_read": notif.is_read,
-            }
+    last_outreach_error = await _last_outreach_error(user, okr_agent_id_val)
 
     channel_warnings: list[ChannelWarning] = []
     if okr_agent_id_val and members_without_okr:
