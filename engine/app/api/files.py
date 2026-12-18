@@ -108,6 +108,7 @@ from app.services.storage_runtime.skill_install import (
     SkillFilesInvalidError,
     write_skill_files,
 )
+from app.services.storage_runtime.skill_journal import SkillReplacementBlockedError, import_exclusion
 from app.services.workspace_collaboration import (
     acquire_edit_lock,
     content_hash,
@@ -1251,15 +1252,18 @@ async def _write_skill_files(agent_id: uuid.UUID, folder_name: str, files: list[
     """Write every file of the import or none of them (`write_skill_files` undoes a partial import)."""
     from app.api.background_tasks import schedule_background_task
     from app.services.agent_context_cache import invalidate_for_workspace_paths
+    from app.services.workspace_mirror import agent_state_dir
 
     keys = _skill_file_keys(agent_id, folder_name, (path for path, _content in files))
     payload = [(key, content.encode("utf-8")) for key, (_path, content) in zip(keys, files, strict=True)]
     folder = _agent_storage_key(agent_id, f"skills/{folder_name}")
     try:
-        _ = await write_skill_files(get_storage_backend(), payload, folder=folder)
+        # A replacement of this folder, running or unfinished, owns it: the import waits for the repair, not races it.
+        async with import_exclusion(agent_state_dir(agent_id), folder_name):
+            _ = await write_skill_files(get_storage_backend(), payload, folder=folder)
     except SkillFilesInvalidError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
-    except SkillFilesConflictError as error:
+    except (SkillFilesConflictError, SkillReplacementBlockedError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     schedule_background_task(
         invalidate_for_workspace_paths(agent_id, f"skills/{folder_name}"), "invalidate workspace context"
