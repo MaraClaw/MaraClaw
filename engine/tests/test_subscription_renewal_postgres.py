@@ -14,12 +14,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 from tests.test_company_model_slots_postgres import (
+    FAIL_AFTER_SECONDS,
     AgentSeed,
     SlotsDatabase,
     build_company,
@@ -27,14 +30,19 @@ from tests.test_company_model_slots_postgres import (
     slots_db,
 )
 
+from app.config import get_settings
 from app.core.json_types import uuid_from_row
+from app.core.security import decrypt_data
 from app.dao.llm_dao import llm_model_dao
+from app.db.errors import DbError
 from app.db.session import connection_ctx, transaction
 from app.records.llm import LLMModelRecord, RefreshClaim, RefreshFence, RefreshState, SubscriptionRenewalCandidate
 from app.records.user import UserRecord
 from app.scripts import bootstrap_db
+from app.services import subscription_renewal as renewal
+from app.services.subscription_boundaries import SubscriptionRefreshError
 from refresh_attempt_fakes import Provider, kit
-from subscription_renewal_fakes import GROK, STALE, Kit, clock, redis, stored_row
+from subscription_renewal_fakes import GROK, NOW, STALE, Clock, Kit, clock, redis, stored_row
 
 __all__ = ["clock", "kit", "pushes", "redis", "slots_db"]
 
@@ -383,3 +391,152 @@ async def test_a_baseline_rerun_keeps_the_attempts_and_their_rules(slots_db: Slo
         )
     assert rules is not None
     assert (rules["keys"], rules["cascades"]) == (1, 1)
+
+
+async def test_an_admin_refresh_and_the_renewal_loop_make_one_provider_call(
+    kit: Kit, slots_db: SlotsDatabase, idp: Provider, clock: Clock, pushes: list[str]
+) -> None:
+    # Given a stale company login, and the renewal loop and an admin both about to refresh it.
+    login = await stored_login(slots_db, kit, "race")
+    due = (await candidates())[login.model_id]
+    idp.gate = asyncio.Event()
+
+    # When the loop is at the provider, the admin refreshes meanwhile, and then the provider answers.
+    loop = asyncio.create_task(renewal._renew(due, NOW))
+    async with asyncio.timeout(FAIL_AFTER_SECONDS):
+        await idp.entered.wait()
+        admin = asyncio.create_task(kit.admin_refresh()(login.admin, login.model_id))
+        await clock.waiting.wait()
+        idp.gate.set()
+        outcome, _answer = await asyncio.gather(loop, admin)
+
+    # Then the provider was asked once, the answer is the one stored write, and the attempt is settled.
+    assert idp.presented == ["old-refresh"]
+    assert outcome == "renewed"
+    refreshed = await stored(login.model_id)
+    assert refreshed.token_expires_at is not None
+    assert refreshed.token_expires_at > STALE
+    assert decrypt_data(refreshed.api_key_encrypted, get_settings().SECRET_KEY) == "fresh-access"
+    assert await attempts(slots_db) == {}
+
+
+async def test_a_provider_answer_whose_write_fails_is_never_replayed_until_a_new_sign_in(
+    kit: Kit,
+    slots_db: SlotsDatabase,
+    idp: Provider,
+    clock: Clock,
+    pushes: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a stale login, a provider that answers, and a token write that fails afterwards.
+    login = await stored_login(slots_db, kit, "write-fails")
+    snapshot = await stored(login.model_id)
+
+    async def failing(*, db_obj: LLMModelRecord, obj_in: Mapping[str, object]) -> LLMModelRecord:
+        raise DbError("write down")
+
+    # When the row is refreshed.
+    with monkeypatch.context() as patch:
+        patch.setattr(llm_model_dao, "update", failing)
+        with pytest.raises(DbError):
+            _ = await kit.module.refresh_subscription_model(snapshot)
+
+    # Then the stored login is untouched and its attempt stays on record, over.
+    assert await stored(login.model_id) == snapshot
+    held = await attempts(slots_db)
+    assert set(held) == {login.model_id}
+    assert held[login.model_id][1] is True
+
+    # And the spent refresh token is not replayed: the next caller is told to sign in again, the provider is not asked.
+    with pytest.raises(SubscriptionRefreshError) as again:
+        _ = await kit.module.refresh_subscription_model(snapshot)
+    assert again.value.terminal is True
+    assert idp.presented == ["old-refresh"]
+
+    # And a new sign-in ends the attempt, so the row refreshes again, on the refresh token of that sign-in.
+    signed_in = await kit.module.persist_subscription_tokens(login.tenant_id, kit.tokens("login-access"))
+    assert await attempts(slots_db) == {}
+    _ = await kit.module.refresh_subscription_model(signed_in)
+    assert idp.presented == ["old-refresh", "rotated"]
+
+
+@pytest.mark.parametrize("change", ["a-new-sign-in", "a-delete"])
+async def test_a_refresh_that_lost_its_row_writes_nothing_and_guests_keep_the_committed_login(
+    kit: Kit, slots_db: SlotsDatabase, idp: Provider, clock: Clock, pushes: list[str], change: str
+) -> None:
+    # Given an engine-side refresh (a guest start) that is at the provider.
+    login = await stored_login(slots_db, kit, "lost-row")
+    snapshot = await stored(login.model_id)
+    idp.gate = asyncio.Event()
+    guest = asyncio.create_task(kit.module.ensure_fresh_access_token(snapshot))
+    async with asyncio.timeout(FAIL_AFTER_SECONDS):
+        await idp.entered.wait()
+
+    # When an admin connects the login again, or deletes it, before the provider answers.
+    if change == "a-new-sign-in":
+        _ = await kit.module.persist_subscription_tokens(login.tenant_id, kit.tokens("login-access"))
+    else:
+        async with transaction(slots_db.first):
+            await slots_db.first.execute("DELETE FROM llm_models WHERE id = %(id)s", {"id": login.model_id})
+    idp.gate.set()
+    async with asyncio.timeout(FAIL_AFTER_SECONDS):
+        got = await guest
+
+    # Then the provider's answer reached no row: the guest holds the committed login (the snapshot when the row is
+    # gone), and no attempt is left behind.
+    assert idp.presented == ["old-refresh"]
+    assert await attempts(slots_db) == {}
+    if change == "a-new-sign-in":
+        committed = await stored(login.model_id)
+        assert got == committed
+        assert decrypt_data(committed.api_key_encrypted, get_settings().SECRET_KEY) == "login-access"
+    else:
+        assert got == snapshot
+
+
+async def test_an_unresolved_attempt_holds_up_no_other_company(
+    kit: Kit, slots_db: SlotsDatabase, idp: Provider, clock: Clock, pushes: list[str]
+) -> None:
+    # Given one company whose refresh was cut off after the provider may have spent its token, and another with a
+    # stale login.
+    stuck = await stored_login(slots_db, kit, "stuck")
+    other = await stored_login(slots_db, kit, "other")
+    cut_off = fence_of(await claim(stuck.model_id))
+    await llm_model_dao.abandon_refresh(cut_off)
+    stuck_row, other_row = await stored(stuck.model_id), await stored(other.model_id)
+
+    # When both are refreshed at once.
+    refused, refreshed = await asyncio.gather(
+        kit.module.refresh_subscription_model(stuck_row),
+        kit.module.refresh_subscription_model(other_row),
+        return_exceptions=True,
+    )
+
+    # Then the first is told to sign in again without the provider being asked, and the second refreshed on its own.
+    assert isinstance(refused, SubscriptionRefreshError)
+    assert refused.terminal is True
+    assert isinstance(refreshed, LLMModelRecord)
+    assert refreshed.id == other.model_id
+    assert idp.presented == ["old-refresh"]
+    assert await attempts(slots_db) == {stuck.model_id: (cut_off.token, True)}
+
+
+async def test_a_revoked_admin_is_refused_before_the_provider_is_asked(
+    kit: Kit, slots_db: SlotsDatabase, idp: Provider, clock: Clock
+) -> None:
+    # Given an org admin whose identity was deactivated, and a stale login of their company.
+    login = await stored_login(slots_db, kit, "revoked")
+    snapshot = await stored(login.model_id)
+    async with transaction(slots_db.first):
+        await slots_db.first.execute(
+            "UPDATE identities SET is_active = FALSE WHERE id = %(id)s", {"id": login.admin.identity_id}
+        )
+
+    # When they refresh it.
+    with pytest.raises(HTTPException) as refused:
+        _ = await kit.module.refresh_subscription_model(snapshot, actor=login.admin)
+
+    # Then the claim itself is refused under the fresh authority: no attempt was made and the provider was not asked.
+    assert refused.value.status_code == 403
+    assert idp.presented == []
+    assert await attempts(slots_db) == {}
