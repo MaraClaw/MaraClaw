@@ -28,6 +28,7 @@ Tool execution dispatch helpers live here. This package is the split-out registr
 - Put new execution handlers here and register them; do not add duplicate dispatch branches.
 - Register in `_agent_tool_exec_<family>.py` (side-effect imported from `agent_tools.py`). Put implementation in the unprefixed family module (`workspace_*.py`, `feishu_*.py`, …).
 - `_agent_tool_exec_leftover.py` registers clawbook / publish / clawhub / email / tasks / images / code / channel send / MCP discover-import / OKR / deploy. `dispatcher.py` resolves registered handlers, otherwise executes MCP tools; there are no duplicate builtin fallbacks. New work: add `@register` here; do not grow the leftover file or the facade.
+- `clawhub.py` `_install_skill` installs through `storage_runtime.skill_install.install_agent_skill(..., agent_dir=ws)` and reports success only after the skill is published and its context invalidated. `❌ Install blocked: ...` (a `SkillReplacementBlockedError`: the folder is held or an earlier replacement of it is unsettled, the old skill stays) is not `❌ Install failed: ...` (a refused download, an invalid payload, a conflict).
 - Keep tool catalog metadata in `app/services/tool_definitions/` (seed) and `app/services/agent_tools_definitions/` (OpenAI shapes).
 - Avoid importing route modules or FastAPI dependencies here; handlers should stay service-layer code.
 
