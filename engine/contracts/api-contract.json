@@ -8191,6 +8191,37 @@
         "title": "DepartmentOptionsOut",
         "type": "object"
       },
+      "DepartmentOptionsPageOut": {
+        "description": "One page of own-company names; ``next_cursor`` is present only when more departments follow.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DepartmentOptionOut"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "DepartmentOptionsPageOut",
+        "type": "object"
+      },
       "DepartmentOut": {
         "properties": {
           "created_at": {
@@ -8262,6 +8293,37 @@
           "departments"
         ],
         "title": "DepartmentsOut",
+        "type": "object"
+      },
+      "DepartmentsPageOut": {
+        "description": "One page of the administrator's directory; ``next_cursor`` is present only when more departments follow.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DepartmentOut"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "DepartmentsPageOut",
         "type": "object"
       },
       "DingTalkChannelPayload": {
@@ -39164,6 +39226,193 @@
         ]
       }
     },
+    "/api/departments/options/page": {
+      "get": {
+        "description": "Own-company ids and names for any signed-in user; ``GET /departments/options`` keeps the unpaged list.",
+        "operationId": "get_2f6170692f6465706172746d656e74732f6f7074696f6e732f70616765",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "search",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 100,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DepartmentOptionsPageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Department Options Page",
+        "tags": [
+          "departments"
+        ]
+      }
+    },
+    "/api/departments/page": {
+      "get": {
+        "description": "The administrator's directory one bounded page at a time; ``GET /departments`` keeps the unpaged list.",
+        "operationId": "get_2f6170692f6465706172746d656e74732f70616765",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "tenant_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tenant Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "search",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 100,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DepartmentsPageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Departments Page",
+        "tags": [
+          "departments"
+        ]
+      }
+    },
     "/api/departments/{department_id}": {
       "delete": {
         "operationId": "delete_2f6170692f6465706172746d656e74732f7b6465706172746d656e745f69647d",
@@ -51628,9 +51877,11 @@
       "DepartmentMergePreviewOut",
       "DepartmentMergeRequest",
       "DepartmentOptionsOut",
+      "DepartmentOptionsPageOut",
       "DepartmentOut",
       "DepartmentUpdate",
       "DepartmentsOut",
+      "DepartmentsPageOut",
       "DingTalkChannelPayload",
       "DiscordChannelPayload",
       "EmailConnectionResult",
@@ -51999,9 +52250,11 @@
       "DepartmentMergeRequest",
       "DepartmentOptionOut",
       "DepartmentOptionsOut",
+      "DepartmentOptionsPageOut",
       "DepartmentOut",
       "DepartmentUpdate",
       "DepartmentsOut",
+      "DepartmentsPageOut",
       "DingTalkChannelPayload",
       "DingTalkExtraConfig",
       "DiscordChannelPayload",

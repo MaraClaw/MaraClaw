@@ -647,11 +647,17 @@ export type DepartmentOptionOut = z.infer<typeof DepartmentOptionOutSchema>;
 export const DepartmentOptionsOutSchema = z.looseObject({ ["departments"]: z.array(DepartmentOptionOutSchema) });
 export type DepartmentOptionsOut = z.infer<typeof DepartmentOptionsOutSchema>;
 
+export const DepartmentOptionsPageOutSchema = z.looseObject({ ["items"]: z.array(DepartmentOptionOutSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 1024), z.null()]) });
+export type DepartmentOptionsPageOut = z.infer<typeof DepartmentOptionsPageOutSchema>;
+
 export const DepartmentUpdateSchema = z.looseObject({ ["description"]: z.string().optional(), ["name"]: z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 100) });
 export type DepartmentUpdate = z.infer<typeof DepartmentUpdateSchema>;
 
 export const DepartmentsOutSchema = z.looseObject({ ["departments"]: z.array(DepartmentOutSchema) });
 export type DepartmentsOut = z.infer<typeof DepartmentsOutSchema>;
+
+export const DepartmentsPageOutSchema = z.looseObject({ ["items"]: z.array(DepartmentOutSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 1024), z.null()]) });
+export type DepartmentsPageOut = z.infer<typeof DepartmentsPageOutSchema>;
 
 export const DingTalkExtraConfigSchema = z.looseObject({ ["agent_id"]: z.string().optional(), ["connection_mode"]: z.string().optional() });
 export type DingTalkExtraConfig = z.infer<typeof DingTalkExtraConfigSchema>;
