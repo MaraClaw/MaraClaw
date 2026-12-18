@@ -31,7 +31,7 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "framer-motion": "^15.0.3",
-    "libphonenumber-js": "^1.13.18",
+    "libphonenumber-js": "^1.13.19",
     "lru-cache": "^11.6.0",
     "lucide-react": "^1.93.0",
     "qrcode.react": "4.2.0",
