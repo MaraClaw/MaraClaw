@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shutil
+import tracemalloc
 import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -37,7 +38,7 @@ from app.services.skill_archive import fetch_clawhub_skill_archive
 from app.services.skill_provider import SkillFilePayload, fetch_clawhub_skill_meta, fetch_github_directory
 from app.services.skill_transport import SkillDownloadRefused
 from app.services.storage_runtime import facade
-from app.services.storage_runtime.base import ConditionalWriteResult, StorageBackend, WriteCondition
+from app.services.storage_runtime.base import ConditionalWriteResult, StorageBackend, StorageSnapshot, WriteCondition
 from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.storage_runtime.skill_journal import SkillFilesConflictError
 from app.services.storage_runtime.skill_replacement import replace_skill_folder
@@ -569,3 +570,107 @@ async def test_an_editor_racing_the_install_keeps_their_edit_and_the_install_bac
     }
     assert tree(world.guest) == OLD
     assert not _unfinished(world.ws)
+
+
+async def test_the_previous_bytes_are_in_the_journal_before_the_first_remote_change(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given an install that stops at the instant before its first remote change.
+    world = await _world(monkeypatch, tmp_path)
+    await interrupt_replacement(world, 0, "before")
+
+    # Then everything that change could destroy is already on disk, outside both copies of the skill.
+    journal = _journal(world.ws)
+    kept = {file.read_bytes() for file in journal.rglob("*") if file.is_file()}
+    assert set(OLD.values()) <= kept
+    assert not journal.is_relative_to(world.ws)
+    assert not journal.is_relative_to(Path(world.storage.root) / str(world.agent_id))
+
+
+async def test_the_previous_tree_is_read_one_bounded_object_at_a_time(
+    monkeypatch: pytest.MonkeyPatch, storage: LocalStorageBackend, tmp_path: Path
+) -> None:
+    # Given an old skill of many files, and a store that refuses any whole-object read.
+    agent_id = uuid.uuid4()
+    ws = tmp_path / "live" / str(agent_id)
+    await _seed(storage, agent_id, ws)
+    for number in range(8):
+        await storage.write_text(f"{agent_id}/skills/reporting/references/old-{number}.md", f"old {number}")
+    limits: list[int] = []
+    snapshot = storage.read_snapshot_bounded
+
+    async def bounded(key: str, max_bytes: int) -> StorageSnapshot:
+        limits.append(max_bytes)
+        return await snapshot(key, max_bytes)
+
+    async def whole(key: str) -> bytes:
+        raise AssertionError(f"{key} was read whole")
+
+    monkeypatch.setattr(storage, "read_snapshot_bounded", bounded)
+    monkeypatch.setattr(storage, "read_bytes", whole)
+
+    # When the skill is replaced.
+    result = await clawhub._install_skill(agent_id, ws, {"source": "reporting"})
+
+    # Then every read of the previous tree was bounded by the size limit of one skill file.
+    assert result.startswith("✅")
+    assert limits
+    assert max(limits) <= skill_provider.MAX_SKILL_SIZE
+
+
+async def test_a_previous_file_too_large_to_back_up_refuses_the_replacement(
+    storage: LocalStorageBackend, tmp_path: Path
+) -> None:
+    # Given an old skill folder that holds a file no journal backup could keep within the bound.
+    agent_id = uuid.uuid4()
+    ws = tmp_path / "live" / str(agent_id)
+    await _seed(storage, agent_id, ws)
+    await storage.write_bytes(
+        f"{agent_id}/skills/reporting/references/dump.bin", b"x" * (skill_provider.MAX_SKILL_SIZE + 1)
+    )
+    before = _tree(Path(storage.root) / str(agent_id) / "skills" / "reporting")
+
+    # When the skill is replaced.
+    result = await clawhub._install_skill(agent_id, ws, {"source": "reporting"})
+
+    # Then it is refused before anything changes, and nothing is left unfinished.
+    assert result.startswith("❌ Install failed")
+    assert "dump.bin" in result
+    assert _tree(Path(storage.root) / str(agent_id) / "skills" / "reporting") == before
+    assert not _unfinished(ws)
+
+
+async def test_settling_a_replacement_of_many_large_files_never_holds_more_than_a_few_of_them(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Given an old skill of many large files, and an install that rewrote every one of them before its process stopped.
+    world = await _world(monkeypatch, tmp_path)
+    count, size = 40, 100_000
+    for number in range(count):
+        part = f"references/part-{number}.bin"
+        await world.storage.write_bytes(f"{world.agent_id}/skills/reporting/{part}", bytes([number]) * size)
+        (world.guest / part).parent.mkdir(parents=True, exist_ok=True)
+        _ = (world.guest / part).write_bytes(bytes([number]) * size)
+    old = tree(world.guest)
+    files = {
+        "SKILL.md": NEW["SKILL.md"],
+        "scripts/old.py": b"new script",
+        **{f"references/part-{number}.bin": bytes([255 - number]) * size for number in range(count)},
+    }
+    world.killer.die_at, world.killer.counting = (len(files), "before"), True
+    with pytest.raises(ProcessDied):
+        await replace_skill_folder(world.storage, world.agent_id, world.guest, files)
+    world.killer.restore()
+
+    # When the engine settles it, and the memory that takes is measured.
+    tracemalloc.start()
+    try:
+        unsettled = await _settle(world.ws)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    # Then every file is back as it was, and the engine never held more than a quarter of their bytes at once.
+    assert unsettled == frozenset()
+    assert tree(world.durable) == old
+    assert peak < count * size // 4, f"settling held {peak} bytes at once"
