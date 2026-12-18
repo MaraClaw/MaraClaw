@@ -11,6 +11,7 @@ from app.records.agent_resource_pressure_episode import PressureKind, PressureRe
 from app.records.organization_plan import OrganizationPlanId
 
 MAX_CURSOR_LENGTH: Final = 512
+MAX_TICKET_LENGTH: Final = 128
 
 
 class ResourcePressureEpisodeCounts(BaseModel):
@@ -81,3 +82,12 @@ class ResourcePressureSummaryPage(BaseModel):
     total_upgrades: int = Field(
         ge=0, description="Of those, the organizations whose suggested_tier is set, whichever page their card is on."
     )
+
+
+class ResourcePressureExportOut(BaseModel):
+    """A single-use download ticket for the CSV of the filters it was issued with."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
+
+    ticket: str = Field(min_length=1, max_length=MAX_TICKET_LENGTH)
+    expires_in: int = Field(gt=0, description="Seconds the ticket stays redeemable.")
