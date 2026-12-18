@@ -30,7 +30,8 @@ Scope: auth/theme/translation context lifetimes, session-fenced query adapters, 
 - `use-invitation-link.ts`, `use-invitation-preview.ts`, `use-joined-workspace.ts`, `use-transfer-funnel.ts`: invitation code intake, preview, joined-workspace entry and transfer quote/choice/payment state.
 - `use-chat-history.ts`, `use-chat-scroll.ts`: cursor-paged chat history, measured transcript windowing, pinned rows and scroll anchoring.
 - `use-agent-expiry.ts`, `use-agent-lifecycle.ts`, `use-agent-setup.ts`: expiry timer, lifecycle status/MCP retry and setup status/retry.
-- `use-debounced-value.ts`: `useDebouncedValue(value)` and `SEARCH_DEBOUNCE_MS` (300 ms); a string once it has held still, an empty string at once. The ClawHub search (`pages/app/agent-skills.tsx`) and the People search (`pages/app/directory.tsx`) both use it; the input always shows what was typed.
+- `use-debounced-value.ts`: `useDebouncedValue(value)` and `SEARCH_DEBOUNCE_MS` (300 ms); a string once it has held still, an empty string at once. The ClawHub search (`pages/app/agent-skills.tsx`), the People search (`pages/app/directory.tsx`) and the two org department searches (`components/org-departments.tsx`, `use-org-department-choices.ts`) use it; the input always shows what was typed.
+- `use-org-department-choices.ts`: `useOrgDepartmentChoices(enabled)`; the agent-creation department choices: a debounced search over `orgDepartmentOptionsQuery`, `listed` (what the search lists), `options` (`listed` plus the chosen department when the search does not list it), `unavailable` (nothing chosen and nothing listed) and `select(id)`.
 - `use-notification-selection.ts`: selected loaded notification rows per owner/view/category.
 - `use-openclaw-update.ts`: `useOpenClawUpdate`; update query, scoped upgrade-mutation count and work gate.
 - `use-theme.ts`: `Theme`, `ResolvedTheme`, `ThemeContext`, `useTheme`; theme contract and required-provider access.
