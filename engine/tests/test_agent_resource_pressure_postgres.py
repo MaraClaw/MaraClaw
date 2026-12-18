@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,9 +18,12 @@ from app.dao.agent_dao import agent_dao
 from app.dao.agent_resource_pressure_episode_dao import (
     EpisodeFilters,
     EpisodePosition,
+    TenantPosition,
+    TenantPressureAggregate,
     agent_resource_pressure_episode_dao as dao,
 )
 from app.dao.tenant_dao import tenant_dao
+from app.db.connection import DbConnection, Params, Row
 from app.db.errors import CheckViolationError, UniqueViolationError
 from app.records.agent_resource_pressure_episode import (
     AgentResourcePressureEpisodeRecord,
@@ -31,10 +35,12 @@ from app.schemas.admin_companies import CompanyTierChangeRequest
 from app.services import (
     agent_resource_pressure as pressure,
     agent_resource_pressure_report as report,
+    agent_resource_pressure_summary_page as summary_page,
     agent_workspace_quota as quota,
     organization_tier_changes as tier_changes,
 )
 from app.services.agent_resource_pressure_docker import GuestInspection, GuestStats
+from resource_pressure_page_fixtures import MAX_WALK_PAGES, walk_summary
 from tier_limit_fixtures import set_tenant_tier
 
 __all__ = ["deletion_scenario"]
@@ -492,18 +498,18 @@ async def test_aggregates_count_per_resource_and_organization_most_recent_first(
     assert home.last_seen_at == T0 + timedelta(hours=4, minutes=20)
 
 
-@pytest.mark.parametrize(
-    ("filters", "expected_resources"),
-    [
-        (EpisodeFilters(since=T0 + timedelta(hours=1), until=T0 + timedelta(hours=3)), ["memory", "cpu"]),
-        (EpisodeFilters(until=T0 + timedelta(hours=1)), ["memory"]),
-        (EpisodeFilters(tier=MAX), ["workspace_disk"]),
-        (EpisodeFilters(resource=CPU), ["cpu"]),
-        (EpisodeFilters(kind=PressureKind.OOM_KILL), ["memory"]),
-        (EpisodeFilters(open_only=True), ["memory", "managed_storage"]),
-    ],
-    ids=["window", "until-exclusive", "tier", "resource", "kind", "open-only"],
-)
+_FILTER_CASES = [
+    (EpisodeFilters(since=T0 + timedelta(hours=1), until=T0 + timedelta(hours=3)), ["memory", "cpu"]),
+    (EpisodeFilters(until=T0 + timedelta(hours=1)), ["memory"]),
+    (EpisodeFilters(tier=MAX), ["workspace_disk"]),
+    (EpisodeFilters(resource=CPU), ["cpu"]),
+    (EpisodeFilters(kind=PressureKind.OOM_KILL), ["memory"]),
+    (EpisodeFilters(open_only=True), ["memory", "managed_storage"]),
+]
+_FILTER_IDS = ["window", "until-exclusive", "tier", "resource", "kind", "open-only"]
+
+
+@pytest.mark.parametrize(("filters", "expected_resources"), _FILTER_CASES, ids=_FILTER_IDS)
 async def test_every_filter_narrows_the_listing_the_aggregates_and_the_peaks_alike(
     deletion_scenario: DeletionScenario, filters: EpisodeFilters, expected_resources: list[str]
 ):
@@ -873,3 +879,206 @@ async def test_tier_preview_reads_real_capacity_owner_usage_and_running_guests_w
     assert preview.guest_observation_available is True
     assert (await tenant_dao.tiers_for([scenario.tenant_id]))[scenario.tenant_id] is OrganizationPlanId.ULTRA
     assert scenario.runtime_calls == []
+
+
+@dataclass(frozen=True, slots=True)
+class Read:
+    sql: str
+    rows: int
+
+
+@pytest.fixture
+def reads(monkeypatch: pytest.MonkeyPatch) -> list[Read]:
+    """Every statement answered through ``fetchall`` or ``fetchone``, with the number of rows it handed back."""
+    log: list[Read] = []
+    fetchall, fetchone = DbConnection.fetchall, DbConnection.fetchone
+
+    async def all_rows(db: DbConnection, query: str, params: Params = None) -> list[Row]:
+        rows = await fetchall(db, query, params)
+        log.append(Read(query, len(rows)))
+        return rows
+
+    async def one_row(db: DbConnection, query: str, params: Params = None) -> Row | None:
+        row = await fetchone(db, query, params)
+        log.append(Read(query, int(row is not None)))
+        return row
+
+    monkeypatch.setattr(DbConnection, "fetchall", all_rows)
+    monkeypatch.setattr(DbConnection, "fetchone", one_row)
+    return log
+
+
+async def _companies(scenario: DeletionScenario, count: int, *, episodes: int = 1) -> list[UUID]:
+    """``count`` pro organizations of ended memory episodes; companies come in pairs last seen at one instant.
+
+    Every third organization peaked past its tier's threshold, in its oldest episode: a card must read past the
+    newest ones to see it.
+    """
+    tenants: list[UUID] = []
+    for index in range(count):
+        tenant = await tenant_dao.create(obj_in={"name": f"Co {index:02d}", "slug": f"co-{index:02d}", "tier": PRO})
+        seen = T0 + timedelta(hours=index // 2)
+        for sample in range(episodes):
+            started = seen - timedelta(minutes=10 * (episodes - sample))
+            ended = seen if sample == episodes - 1 else started + timedelta(minutes=5)
+            peak = int(1.9 * GIB) if index % 3 == 0 and sample == 0 else GIB
+            _ = await _insert(
+                scenario,
+                tenant.id,
+                None,
+                started_at=started,
+                last_seen_at=ended,
+                ended_at=ended,
+                peak_value=peak,
+                peak_ratio=peak / (2 * GIB),
+            )
+        tenants.append(tenant.id)
+    return tenants
+
+
+async def test_summary_pages_follow_last_activity_then_tenant_id_and_cover_every_organization_once(
+    deletion_scenario: DeletionScenario,
+):
+    scenario = deletion_scenario
+    _ = await _companies(scenario, 7)
+    everything = await dao.tenant_aggregates(EpisodeFilters())
+
+    walked: list[TenantPressureAggregate] = []
+    after: TenantPosition | None = None
+    for _ in range(MAX_WALK_PAGES):
+        page = await dao.tenant_aggregates(EpisodeFilters(), after=after, limit=2)
+        if not page:
+            break
+        assert len(page) <= 2
+        walked.extend(page)
+        after = TenantPosition(page[-1].last_seen_at, page[-1].tenant_id)
+    else:
+        pytest.fail("the walk never ran out of organizations")
+
+    assert walked == everything
+    assert len({row.tenant_id for row in walked}) == len(walked) == 7
+    keys = [(row.last_seen_at, row.tenant_id) for row in walked]
+    assert keys == sorted(keys, key=lambda key: (-key[0].timestamp(), key[1]))
+    assert len({row.last_seen_at for row in walked}) == 4
+
+
+async def test_a_limit_without_a_position_keeps_the_newest_organizations(deletion_scenario: DeletionScenario):
+    scenario = deletion_scenario
+    _ = await _companies(scenario, 5)
+    everything = await dao.tenant_aggregates(EpisodeFilters())
+
+    assert await dao.tenant_aggregates(EpisodeFilters(), limit=3) == everything[:3]
+    assert (
+        await dao.tenant_aggregates(
+            EpisodeFilters(), after=TenantPosition(T0 - timedelta(days=1), UUID(int=0)), limit=3
+        )
+        == []
+    )
+
+
+async def test_current_tier_peaks_read_only_episodes_recorded_under_the_organizations_current_tier(
+    deletion_scenario: DeletionScenario,
+):
+    scenario = deletion_scenario
+    await set_tenant_tier(scenario.db, scenario.tenant_id, PRO)
+    _ = await _seed_report(scenario)
+
+    peaks = await dao.current_tier_peaks(EpisodeFilters())
+
+    assert sorted(
+        (peak.tenant_id, peak.tier.value, peak.resource.value, peak.peak_value, peak.oom) for peak in peaks
+    ) == [
+        (scenario.tenant_id, "pro", "cpu", 950, False),
+        (scenario.tenant_id, "pro", "memory", 2 * GIB, True),
+    ]
+    assert len(await dao.tenant_resource_peaks(EpisodeFilters())) == 4
+
+
+@pytest.mark.parametrize(("filters", "expected_resources"), _FILTER_CASES, ids=_FILTER_IDS)
+async def test_every_filter_narrows_the_company_count_and_the_current_tier_peaks_alike(
+    deletion_scenario: DeletionScenario, filters: EpisodeFilters, expected_resources: list[str]
+):
+    scenario = deletion_scenario
+    await set_tenant_tier(scenario.db, scenario.tenant_id, PRO)
+    _ = await _seed_report(scenario)
+
+    aggregates = await dao.tenant_aggregates(filters)
+    tiers = {row.tenant_id: row.tier for row in aggregates}
+    expected = [peak for peak in await dao.tenant_resource_peaks(filters) if tiers[peak.tenant_id] is peak.tier]
+
+    assert (
+        await dao.tenant_count(filters)
+        == len(aggregates)
+        == len({item.episode.tenant_id for item in await dao.list_page(filters, after=None, limit=100)})
+    )
+    assert sorted(await dao.current_tier_peaks(filters), key=repr) == sorted(expected, key=repr)
+    assert {peak.resource.value for peak in expected} <= set(expected_resources)
+
+
+async def test_a_company_whose_episodes_span_several_detail_pages_is_counted_whole(deletion_scenario: DeletionScenario):
+    scenario = deletion_scenario
+    (tenant,) = await _companies(scenario, 1, episodes=7)
+    filters = EpisodeFilters(tenant_id=tenant)
+
+    detail_pages = 0
+    after: EpisodePosition | None = None
+    for _ in range(MAX_WALK_PAGES):
+        page = await dao.list_page(filters, after=after, limit=2)
+        if not page:
+            break
+        detail_pages += 1
+        after = EpisodePosition(page[-1].episode.started_at, page[-1].episode.id)
+    else:
+        pytest.fail("the detail pages never ran out")
+    (row,) = await dao.tenant_aggregates(filters, limit=1)
+    (peak,) = await dao.current_tier_peaks(filters)
+
+    assert detail_pages == 4
+    assert row.episode_counts[MEMORY] == 7
+    assert row.pressure_seconds == 6 * 5 * 60 + 10 * 60
+    assert (peak.resource, peak.peak_value, peak.oom) == (MEMORY, int(1.9 * GIB), False)
+
+
+@pytest.mark.parametrize("limit", [1, 2, 4, 20])
+@pytest.mark.parametrize(
+    "filters",
+    [EpisodeFilters(), EpisodeFilters(resource=MEMORY), EpisodeFilters(since=T0 + timedelta(hours=2))],
+    ids=["unfiltered", "resource", "since"],
+)
+async def test_walking_every_summary_page_matches_the_unpaged_report_and_its_totals(
+    deletion_scenario: DeletionScenario, filters: EpisodeFilters, limit: int
+):
+    scenario = deletion_scenario
+    await set_tenant_tier(scenario.db, scenario.tenant_id, PRO)
+    _ = await _seed_report(scenario)
+    _ = await _companies(scenario, 9, episodes=3)
+    unpaged = await report.tenant_summaries(filters)
+    upgrades = sum(card.suggested_tier is not None for card in unpaged)
+
+    pages = await walk_summary(filters, limit)
+
+    assert all(len(page.items) <= limit for page in pages)
+    assert {(page.total_companies, page.total_upgrades) for page in pages} == {(len(unpaged), upgrades)}
+    assert [card for page in pages for card in page.items] == unpaged
+    assert len(pages) == max(1, -(-len(unpaged) // limit))
+    assert upgrades > 0
+
+
+async def test_a_summary_page_reads_three_statements_whose_rows_do_not_grow_with_the_episodes(
+    deletion_scenario: DeletionScenario, reads: list[Read]
+):
+    scenario = deletion_scenario
+    tenants = await _companies(scenario, 6)
+    reads.clear()
+    thin = await summary_page.tenant_summary_page(EpisodeFilters(), cursor=None, limit=3)
+    thin_rows = sorted(read.rows for read in reads)
+    for tenant in tenants:
+        for sample in range(30):
+            started = T0 - timedelta(days=1, minutes=sample)
+            _ = await _insert(scenario, tenant, None, started_at=started, last_seen_at=started, ended_at=started)
+    reads.clear()
+
+    fat = await summary_page.tenant_summary_page(EpisodeFilters(), cursor=None, limit=3)
+
+    assert [item.tenant_name for item in fat.items] == [item.tenant_name for item in thin.items]
+    assert sorted(read.rows for read in reads) == thin_rows == [1, 4, 6]
