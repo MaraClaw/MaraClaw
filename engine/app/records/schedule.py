@@ -34,6 +34,8 @@ class AgentScheduleRecord:
     lease_token: UUID | None = None
     lease_expires_at: datetime | None = None
     pending_started_at: datetime | None = None
+    pending_start_count: int | None = None
+    pending_start_lease: UUID | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, object]) -> AgentScheduleRecord:
@@ -62,4 +64,10 @@ class AgentScheduleRecord:
             lease_token=uuid_from_row(row["lease_token"]) if row.get("lease_token") is not None else None,
             lease_expires_at=datetime_from_row(row.get("lease_expires_at")),
             pending_started_at=datetime_from_row(row.get("pending_started_at")),
+            pending_start_count=(
+                int_from_row(row["pending_start_count"]) if row.get("pending_start_count") is not None else None
+            ),
+            pending_start_lease=(
+                uuid_from_row(row["pending_start_lease"]) if row.get("pending_start_lease") is not None else None
+            ),
         )
