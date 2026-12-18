@@ -852,6 +852,7 @@ export const vietnamese = {
   'departments for {name}': 'phòng ban của {name}',
   'Saving departments…': 'Đang lưu phòng ban…',
   'Loading departments…': 'Đang tải phòng ban…',
+  '{count} selected outside the departments shown': 'Đã chọn {count} phòng ban ngoài danh sách đang hiển thị',
   'Departments unavailable': 'Chưa dùng được phòng ban',
   '{count} selected': 'Đã chọn {count}',
   'Unassigned': 'Chưa thuộc phòng ban',

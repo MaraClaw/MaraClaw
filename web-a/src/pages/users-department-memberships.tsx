@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { useTranslation } from '@/hooks/use-translation'
 import type { Department } from '@/lib/departments-api'
+import { outsideChoices, toggleDepartment } from './users-department-selection'
 
 export function DepartmentMemberships({
   name,
@@ -28,7 +29,8 @@ export function DepartmentMemberships({
 }) {
   const { t, number } = useTranslation()
   const id = useId()
-  const description = `${id}-hint ${id}-status`
+  const description = `${id}-hint ${id}-outside ${id}-status`
+  const outside = outsideChoices(departmentIds, departments)
 
   return (
     <fieldset
@@ -58,9 +60,7 @@ export function DepartmentMemberships({
                 className="size-4 shrink-0 accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                 aria-invalid={error ? true : undefined}
                 aria-describedby={description}
-                onChange={(event) => onChange(event.target.checked
-                  ? [...departmentIds, department.id]
-                  : departmentIds.filter((departmentId) => departmentId !== department.id))}
+                onChange={(event) => onChange(toggleDepartment(departmentIds, department.id, event.target.checked))}
               />
               <span className="min-w-0 leading-snug wrap-anywhere">{department.name}</span>
             </Label>
@@ -77,6 +77,11 @@ export function DepartmentMemberships({
       >
         {t('Clear all')}<span className="sr-only"> {t('departments for {name}', { name })}</span>
       </Button>
+      {available && outside > 0 ? (
+        <p id={`${id}-outside`} className="text-xs text-muted-foreground">
+          {t('{count} selected outside the departments shown', { count: number(outside) })}
+        </p>
+      ) : null}
       <p id={`${id}-status`} role="status" className="text-xs text-muted-foreground">
         {saving ? t('Saving departments…') : loading ? t('Loading departments…') : !available ? t('Departments unavailable')
           : departmentIds.length ? t('{count} selected', { count: number(departmentIds.length) }) : t('Unassigned')}
