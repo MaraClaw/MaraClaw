@@ -382,6 +382,7 @@ quota_max_agents, quota_agent_ttl_hours, agents_count, effective_max_agents, cre
 | Method | Path | Request | Response / notes |
 |--------|------|---------|------------------|
 | `GET` | `/api/departments` | Query: `tenant_id?` | `{ departments }` only. |
+| `GET` | `/api/departments/page` | Query: `tenant_id?`, `limit` (1–100, default 20), `search?` (≤100 characters; literal case-insensitive fragment of the name), `cursor?` (≤1024 characters) | `{ items, next_cursor }`: the `GET /api/departments` rows ordered by lowered name, then id. `next_cursor` is null on the last page, else an opaque non-empty token for this organization and search; a malformed or foreign cursor returns **400**; an out-of-range `limit`, an over-long `search` or `cursor`, or a `search` containing NUL returns **422**. |
 | `GET` | `/api/departments/assignments` | Query: `tenant_id?`, repeated `user_id` (1–100 UUIDs) | Array of `{ user_id, tenant_id, department_id }` rows for the requested users in the selected tenant, ordered by user then department UUID. Unknown or foreign user IDs produce no rows; more than 100 IDs returns **422**. |
 | `POST` | `/api/departments` | `{ name }` | **201** department. Names are trimmed; duplicate case-insensitive name → **409**. |
 | `PATCH` | `/api/departments/{department_id}` | `{ name }` | Rename without changing membership rows. |
