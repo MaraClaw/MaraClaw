@@ -218,6 +218,16 @@ and skips the message before any context cache write, media download or acceptan
 Storage, database, Redis and provider HTTP failures still propagate: the batch is fetched again from the old cursor
 and the receipts dedupe the messages already accepted.
 
+A message whose media descriptor or key is permanently malformed (no CDN reference, an AES key that is not 16 bytes)
+can never be fetched on any redelivery either, so it is rejected once instead of failing the batch: after the replay
+check and the context write, `reject_wechat_message` stores one `wechat_message_rejections` row for the channel, the
+login generation and the message (a reason code, never a token, URL, key or text), and the batch goes on. Nothing of
+that message is fetched, accepted or queued, and it gets no receipt. A replayed batch (a crash after the row was stored
+and before the cursor was) finds the row before it writes anything for that message and skips it like an accepted one:
+no second row and no reply context, so the token of the rejected message cannot replace the newer one of a message that
+followed it in the batch. A relink or a deletion that replaced the login drops the batch like any other write. A failed
+download, a decryption failure, a quota refusal and a database error are never rejections: they keep the cursor.
+
 Each WeChat account keeps its own poll loop and cursor, and every loop shares one HTTP client that is built on first use
 on the running event loop (a client of another loop is dropped unclosed, never reused) and closed by `stop_all`, which lets go of
 it before it awaits anything and again once its pollers stopped (`stop_client` leaves it open; it has no connection cap, because each account holds a long
