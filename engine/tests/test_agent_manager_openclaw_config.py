@@ -190,7 +190,7 @@ def test_generate_openclaw_config_confines_session_tools_to_the_current_conversa
                 {"source": "openclaw", "name": "deep_research"},
             ]
         },
-        "codeMode": False,
+        "codeMode": {"enabled": True, "executor": "quickjs"},
     }
 
 

@@ -200,7 +200,7 @@ def test_unset_experiments_keep_original_generated_json_bytes(monkeypatch):
                     {"source": "openclaw", "name": "deep_research"},
                 ]
             },
-            "codeMode": False,
+            "codeMode": {"enabled": True, "executor": "quickjs"},
         },
     }
     assert json.dumps(actual, indent=2).encode() == json.dumps(expected, indent=2).encode()

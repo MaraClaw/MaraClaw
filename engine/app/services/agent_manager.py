@@ -867,7 +867,7 @@ class AgentManager:
         # skill_library is denied beside skill_workshop: OpenClaw 2026.12.6 split that tool in two, and its startup
         # migration adds skill_library to tools.deny once, when it finds skill_workshop denied. The guest config writer
         # drops the guest's tools block on every rewrite and the gateway never adds the entry again, so without it here
-        # the model reaches skill_library through tool_search and dispatch_action (2026.12.5 offers the tool as well).
+        # the model can still call skill_library (2026.12.5 offers the tool as well).
         config["tools"] = {
             "deny": ["web_search", "web_fetch", "skill_workshop", "automations", "sessions_create", "skill_library"],
             "web": {
@@ -880,7 +880,7 @@ class AgentManager:
             },
             # Agents shared across users keep one private conversation per user: session tools see only their own.
             "sessions": {"visibility": "self"},
-            # Tool Search defers plugin tool schemas by default. With Knowledge's save and recall tools deferred, agents
+            # These exclusions apply only to runs using Tool Search instead of Code Mode. With Knowledge deferred, agents
             # wrote "remember this" requests to MEMORY.md, which Knowledge never reads, so these four stay visible.
             # deep_research stays visible too, so the model sees its full nested schema and can call it directly instead
             # of building `request` inside dispatch_action's open `args`. In a live run all six dispatch_action calls
@@ -898,9 +898,8 @@ class AgentManager:
                     )
                 ]
             },
-            # Code Mode defaults to auto for models whose catalog entry prefers it and ignores `toolSearch.exclude`, which
-            # would hide those tools again; the Tavily skills also assume Tool Search plus `exec`.
-            "codeMode": False,
+            # Use QuickJS for shared agents. Code Mode exposes permitted tools as JavaScript calls inside `exec`.
+            "codeMode": {"enabled": True, "executor": "quickjs"},
         }
 
         return config
