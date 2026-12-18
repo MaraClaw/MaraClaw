@@ -1196,6 +1196,9 @@ export type ResourcePressureEpisodeCounts = z.infer<typeof ResourcePressureEpiso
 export const ResourcePressureTenantSummarySchema = z.looseObject({ ["agents_affected"]: z.number().refine(Number.isInteger), ["current_tier"]: OrganizationPlanIdSchema, ["episode_counts"]: ResourcePressureEpisodeCountsSchema, ["last_seen_at"]: z.iso.datetime({ offset: true, local: true }), ["max_peak_ratio"]: z.number(), ["oom_count"]: z.number().refine(Number.isInteger), ["pressure_seconds"]: z.number().refine(Number.isInteger), ["suggested_tier"]: z.union([OrganizationPlanIdSchema, z.null()]), ["tenant_id"]: z.guid(), ["tenant_name"]: z.string() });
 export type ResourcePressureTenantSummary = z.infer<typeof ResourcePressureTenantSummarySchema>;
 
+export const ResourcePressureSummaryPageSchema = z.looseObject({ ["items"]: z.array(ResourcePressureTenantSummarySchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 512), z.null()]), ["total_companies"]: z.number().min(0).refine(Number.isInteger), ["total_upgrades"]: z.number().min(0).refine(Number.isInteger) });
+export type ResourcePressureSummaryPage = z.infer<typeof ResourcePressureSummaryPageSchema>;
+
 export const RestoreSelectedRequestSchema = z.looseObject({ ["ids"]: z.array(z.guid()).min(1).max(200) });
 export type RestoreSelectedRequest = z.infer<typeof RestoreSelectedRequestSchema>;
 

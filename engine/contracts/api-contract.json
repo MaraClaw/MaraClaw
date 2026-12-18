@@ -16835,6 +16835,51 @@
         "title": "ResourcePressureEpisodePage",
         "type": "object"
       },
+      "ResourcePressureSummaryPage": {
+        "description": "Cards for one page of organizations, newest activity first, and totals over every organization the filters match.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ResourcePressureTenantSummary"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "total_companies": {
+            "description": "Organizations with episodes under the filters, across all pages.",
+            "minimum": 0.0,
+            "title": "Total Companies",
+            "type": "integer"
+          },
+          "total_upgrades": {
+            "description": "Of those, the organizations whose suggested_tier is set, whichever page their card is on.",
+            "minimum": 0.0,
+            "title": "Total Upgrades",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor",
+          "total_companies",
+          "total_upgrades"
+        ],
+        "title": "ResourcePressureSummaryPage",
+        "type": "object"
+      },
       "ResourcePressureTenantSummary": {
         "properties": {
           "agents_affected": {
@@ -24856,6 +24901,161 @@
           }
         ],
         "summary": "Get Resource Pressure Summary",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/resource-pressure/summary/page": {
+      "get": {
+        "operationId": "get_2f6170692f61646d696e2f7265736f757263652d70726573737572652f73756d6d6172792f70616765",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "description": "Episodes that started at or after this instant.",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Episodes that started at or after this instant.",
+              "title": "Since"
+            }
+          },
+          {
+            "description": "Episodes that started before this instant.",
+            "in": "query",
+            "name": "until",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Episodes that started before this instant.",
+              "title": "Until"
+            }
+          },
+          {
+            "description": "Tier recorded when the episode opened.",
+            "in": "query",
+            "name": "tier",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/OrganizationPlanId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Tier recorded when the episode opened.",
+              "title": "Tier"
+            }
+          },
+          {
+            "in": "query",
+            "name": "resource",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/PressureResource"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Resource"
+            }
+          },
+          {
+            "in": "query",
+            "name": "tenant_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tenant Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePressureSummaryPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Resource Pressure Summary Page",
         "tags": [
           "admin"
         ]
@@ -52123,6 +52323,7 @@
       "ResetPasswordRequest",
       "ResetPasswordResponse",
       "ResourcePressureEpisodePage",
+      "ResourcePressureSummaryPage",
       "ResourcePressureTenantSummary",
       "RestoreSelectedRequest",
       "ReviewPage",
@@ -52545,6 +52746,7 @@
       "ResourcePressureEpisodeCounts",
       "ResourcePressureEpisodeOut",
       "ResourcePressureEpisodePage",
+      "ResourcePressureSummaryPage",
       "ResourcePressureTenantSummary",
       "RestoreSelectedRequest",
       "ReviewPage",
