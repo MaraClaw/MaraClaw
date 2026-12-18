@@ -103,6 +103,23 @@ class CompanyRuntimeWorkspaceOut(BaseModel):
     )
 
 
+class CompanyRuntimeManagedStorageOut(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
+
+    charged_bytes: int = Field(
+        description="What the agent is charged in managed storage: every key at the larger of its committed and "
+        "reserved size, a key with an unresolved provider call included."
+    )
+    pending_keys: int = Field(
+        description="Keys with an unresolved provider call that is still expected to answer, a delete included."
+    )
+    pending_bytes: int = Field(description="What those keys are charged; a delete of a key never written holds zero.")
+    unknown_keys: int = Field(
+        description="Keys whose provider call may or may not have applied; each keeps its charge and stays blocked."
+    )
+    unknown_bytes: int = Field(description="What those keys are charged.")
+
+
 class CompanyRuntimeAgentOut(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
 
@@ -115,6 +132,10 @@ class CompanyRuntimeAgentOut(BaseModel):
     start: AgentLifecycleStartOut | None
     upgrade_in_progress: bool
     workspace: CompanyRuntimeWorkspaceOut | None
+    managed_storage: CompanyRuntimeManagedStorageOut | None = Field(
+        description="The managed-storage charge split by unresolved keys; null unless the deployment meters agent "
+        "keys (STORAGE_BACKEND s3 or gcs)."
+    )
     blocking_codes: tuple[AgentWorkBlockCode, ...]
     observation: CompanyRuntimeObservationOut
 
