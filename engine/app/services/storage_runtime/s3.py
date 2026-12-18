@@ -6,7 +6,7 @@ from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from functools import partial
 from itertools import batched
 from pathlib import Path
-from typing import BinaryIO, override
+from typing import BinaryIO, ClassVar, override
 
 from botocore.exceptions import ClientError
 
@@ -57,6 +57,10 @@ _LAST_CODE_POINT = "\U0010ffff"
 
 
 class S3StorageBackend(S3CopyBackend):
+    # A signed URL on the endpoint's own host is rewritten to MinIO's path form (`presign_download_url`). A provider
+    # whose signed URL is already the address to fetch, such as R2, sets this to False.
+    rewrite_presigned_endpoint: ClassVar[bool] = True
+
     @override
     async def exists(self, key: str) -> bool:
         return await self._object_exists(key)
@@ -432,7 +436,7 @@ class S3StorageBackend(S3CopyBackend):
                 ExpiresIn=self.presign_ttl_seconds if expires_in_seconds is None else expires_in_seconds,
             )
         )
-        if url and self.endpoint_url not in (None, ""):
+        if url and self.rewrite_presigned_endpoint and self.endpoint_url not in (None, ""):
             from urllib.parse import urlparse, urlunparse
 
             parsed_url = urlparse(url)
