@@ -1190,6 +1190,9 @@ export type ResourcePressureEpisodeOut = z.infer<typeof ResourcePressureEpisodeO
 export const ResourcePressureEpisodePageSchema = z.looseObject({ ["items"]: z.array(ResourcePressureEpisodeOutSchema), ["next_cursor"]: z.union([z.string(), z.null()]) });
 export type ResourcePressureEpisodePage = z.infer<typeof ResourcePressureEpisodePageSchema>;
 
+export const ResourcePressureExportOutSchema = z.strictObject({ ["expires_in"]: z.number().gt(0).refine(Number.isInteger), ["ticket"]: z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 128) });
+export type ResourcePressureExportOut = z.infer<typeof ResourcePressureExportOutSchema>;
+
 export const ResourcePressureEpisodeCountsSchema = z.looseObject({ ["cpu"]: z.number().refine(Number.isInteger), ["managed_storage"]: z.number().refine(Number.isInteger), ["memory"]: z.number().refine(Number.isInteger), ["workspace_disk"]: z.number().refine(Number.isInteger) });
 export type ResourcePressureEpisodeCounts = z.infer<typeof ResourcePressureEpisodeCountsSchema>;
 

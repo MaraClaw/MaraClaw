@@ -16835,6 +16835,30 @@
         "title": "ResourcePressureEpisodePage",
         "type": "object"
       },
+      "ResourcePressureExportOut": {
+        "additionalProperties": false,
+        "description": "A single-use download ticket for the CSV of the filters it was issued with.",
+        "properties": {
+          "expires_in": {
+            "description": "Seconds the ticket stays redeemable.",
+            "exclusiveMinimum": 0.0,
+            "title": "Expires In",
+            "type": "integer"
+          },
+          "ticket": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Ticket",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket",
+          "expires_in"
+        ],
+        "title": "ResourcePressureExportOut",
+        "type": "object"
+      },
       "ResourcePressureSummaryPage": {
         "description": "Cards for one page of organizations, newest activity first, and totals over every organization the filters match.",
         "properties": {
@@ -24407,6 +24431,51 @@
         ]
       }
     },
+    "/api/admin/resource-pressure/download": {
+      "get": {
+        "description": "Spend a ticket, check its administrator again, then stream the CSV of the filters it captured and no others.",
+        "operationId": "get_2f6170692f61646d696e2f7265736f757263652d70726573737572652f646f776e6c6f6164",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "ticket",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Ticket",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "CSV of the matching episodes, newest first."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Download Resource Pressure Episodes",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
     "/api/admin/resource-pressure/episodes": {
       "get": {
         "operationId": "get_2f6170692f61646d696e2f7265736f757263652d70726573737572652f657069736f646573",
@@ -24600,6 +24669,177 @@
           }
         ],
         "summary": "List Resource Pressure Episodes",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/resource-pressure/export-ticket": {
+      "post": {
+        "description": "Mint a single-use ticket for the CSV of these filters; the browser downloads it without a token in the URL.",
+        "operationId": "post_2f6170692f61646d696e2f7265736f757263652d70726573737572652f6578706f72742d7469636b6574",
+        "parameters": [
+          {
+            "description": "Episodes that started at or after this instant.",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Episodes that started at or after this instant.",
+              "title": "Since"
+            }
+          },
+          {
+            "description": "Episodes that started before this instant.",
+            "in": "query",
+            "name": "until",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Episodes that started before this instant.",
+              "title": "Until"
+            }
+          },
+          {
+            "description": "Tier recorded when the episode opened.",
+            "in": "query",
+            "name": "tier",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/OrganizationPlanId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Tier recorded when the episode opened.",
+              "title": "Tier"
+            }
+          },
+          {
+            "in": "query",
+            "name": "resource",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/PressureResource"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Resource"
+            }
+          },
+          {
+            "in": "query",
+            "name": "tenant_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tenant Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "agent_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Agent Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/PressureKind"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "open_only",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Open Only",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePressureExportOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Issue Resource Pressure Export Ticket",
         "tags": [
           "admin"
         ]
@@ -52323,6 +52563,7 @@
       "ResetPasswordRequest",
       "ResetPasswordResponse",
       "ResourcePressureEpisodePage",
+      "ResourcePressureExportOut",
       "ResourcePressureSummaryPage",
       "ResourcePressureTenantSummary",
       "RestoreSelectedRequest",
@@ -52746,6 +52987,7 @@
       "ResourcePressureEpisodeCounts",
       "ResourcePressureEpisodeOut",
       "ResourcePressureEpisodePage",
+      "ResourcePressureExportOut",
       "ResourcePressureSummaryPage",
       "ResourcePressureTenantSummary",
       "RestoreSelectedRequest",
