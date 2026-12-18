@@ -2,10 +2,10 @@
 // --baseline captures the unchanged summary before implementation; no live APIs are used.
 // Optional UPGRADE_SIGNALS_MATCH selects scenario names by regular expression.
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
 import { archivedTenantId, createHarness, expect, originalSearch } from './upgrade-signals-harness.browser.mjs'
+import { assertTicketDownload, downloadCsv, runExportScenarios } from './upgrade-signals-export-scenarios.mjs'
 import { runPageScenarios } from './upgrade-signals-pages-scenarios.mjs'
-import { agentId, csvBody, otherTenantId, tenantId } from './resource-pressure-fixtures.ts'
+import { agentId, otherTenantId, tenantId } from './resource-pressure-fixtures.ts'
 
 const harness = await createHarness({ match: process.env.UPGRADE_SIGNALS_MATCH })
 const detailPath = `upgrade-signals/${tenantId}${originalSearch}`
@@ -91,13 +91,8 @@ try {
       await page.getByRole('button', { name: 'Apply filters', exact: true }).click()
       await expect(page.getByText('Filtered assistant', { exact: true })).toBeVisible()
       await expect(page.getByText('Page 1', { exact: true })).toBeVisible()
-      const downloadReady = page.waitForEvent('download')
-      await page.getByRole('button', { name: 'Download CSV for Acme Corp', exact: true }).click()
-      const download = await downloadReady
-      assert.equal(download.suggestedFilename(), 'resource-pressure-episodes.csv')
-      assert.equal(await readFile(await download.path(), 'utf8'), csvBody)
-      const csv = state.requests.find((request) => request.path.endsWith('/export.csv'))
-      assert.deepEqual(csv.params, { ...expectedFilters, tenant_id: tenantId, agent_id: agentId, kind: 'threshold', open_only: 'true' })
+      const download = await downloadCsv(page, 'Download CSV for Acme Corp')
+      assertTicketDownload(state, download, { ...expectedFilters, tenant_id: tenantId, agent_id: agentId, kind: 'threshold', open_only: 'true' })
       await page.getByRole('button', { name: 'Clear filters', exact: true }).click()
       await expect(page.getByText('Sales assistant', { exact: true })).toBeVisible()
       await expect(page.getByLabel('Agent ID', { exact: true })).toHaveValue('')
@@ -107,11 +102,8 @@ try {
 
     await harness.scenario({ name: 'summary CSV retains current filters' }, async (page, state) => {
       await expect(page.getByRole('link', { name: 'Open Acme Corp', exact: true })).toBeVisible()
-      const downloadReady = page.waitForEvent('download')
-      await page.getByRole('button', { name: 'Download CSV', exact: true }).click()
-      const download = await downloadReady
-      assert.equal(await readFile(await download.path(), 'utf8'), csvBody)
-      assert.deepEqual(state.requests.find((request) => request.path.endsWith('/export.csv')).params, expectedFilters)
+      const download = await downloadCsv(page, 'Download CSV')
+      assertTicketDownload(state, download, expectedFilters)
     })
 
     for (const mobile of [false, true]) for (const scheme of ['light', 'dark']) {
@@ -187,6 +179,7 @@ try {
   }
   if (!process.argv.includes('--baseline')) {
     await runPageScenarios(harness)
+    await runExportScenarios(harness)
   }
   completed = true
 } finally { await harness.close(completed) }
