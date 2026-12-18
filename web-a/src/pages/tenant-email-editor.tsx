@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button'
 import { useSessionCurrent } from '@/hooks/use-auth'
 import { useSessionMutation } from '@/hooks/use-session-mutation'
 import { ApiError } from '@/lib/http'
-import { fetchTenantEmail, resetTenantEmail, sendTenantEmailTest, updateTenantEmail, type TenantEmail, type TenantEmailInput } from '@/lib/tenant-email-api'
+import { fetchTenantEmail, resetTenantEmail, sendTenantEmailTest, TenantEmailTestBusyError, TenantEmailTestUnconfirmedError, updateTenantEmail, type TenantEmail, type TenantEmailInput } from '@/lib/tenant-email-api'
 import { TenantEmailFields } from './tenant-email-fields'
 import { tenantEmailDraftSchema, tenantEmailToDraft, type TenantEmailDraft } from './tenant-email-form'
 import { useTranslation } from '@/hooks/use-translation'
@@ -37,7 +37,7 @@ export function TenantEmailEditor({ tenantId, saved, recipient }: Props) {
   }
   function finish() { submitting.current = false }
   function fail(error: Error) {
-    if (active.current) setFailure(error instanceof ApiError ? error.message : message('Could not confirm the SMTP operation. Your draft is unchanged. Check the connection and try again.'))
+    if (active.current) setFailure(error instanceof TenantEmailTestBusyError || error instanceof TenantEmailTestUnconfirmedError ? message(error.key) : error instanceof ApiError ? error.message : message('Could not confirm the SMTP operation. Your draft is unchanged. Check the connection and try again.'))
   }
   const saving = useSessionMutation({
     mutationFn: () => {
