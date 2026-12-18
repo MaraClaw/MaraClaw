@@ -1,8 +1,20 @@
 import { hashKey, queryOptions } from '@tanstack/react-query'
 
-import { groupDepartmentAssignments, listDepartmentAssignments } from '../lib/departments-api.ts'
+import { groupDepartmentAssignments, listDepartmentAssignments, listDepartmentsPage } from '../lib/departments-api.ts'
 
 export const departmentDirectoryKey = (tenantId: string) => ['admin-departments', tenantId] as const
+
+export const departmentPagesKey = (tenantId: string) => [...departmentDirectoryKey(tenantId), 'page'] as const
+
+export const departmentPageKey = (tenantId: string, search: string, cursor: string | null) =>
+  [...departmentPagesKey(tenantId), search, cursor] as const
+
+export function departmentPageOptions(tenantId: string, search: string, cursor: string | null) {
+  return queryOptions({
+    queryKey: departmentPageKey(tenantId, search, cursor),
+    queryFn: ({ signal }) => listDepartmentsPage({ tenantId, search, cursor }, signal),
+  })
+}
 
 export const departmentAssignmentsKey = (tenantId: string) => [...departmentDirectoryKey(tenantId), 'assignments'] as const
 
