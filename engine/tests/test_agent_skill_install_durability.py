@@ -951,3 +951,137 @@ async def test_a_stop_while_the_journal_is_released_never_undoes_or_holds_back_t
             break
         removals += 1
     assert removals > 0
+
+
+PROMOTION = pytest.mark.parametrize("promote", [True, False], ids=["promoting", "not-promoting"])
+
+
+@PROMOTION
+async def test_behind_the_legacy_fallback_an_install_replaces_the_folder_in_storage_and_in_the_guest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, promote: bool
+) -> None:
+    # Given the durable store with the guest's own tree behind it as its legacy fallback, as an S3 deployment has it.
+    world = await _world(monkeypatch, tmp_path, promote=promote)
+
+    # When a replacement that removes one of the old files is installed.
+    await install_agent_skill(world.agent_id, world.guest, replacement())
+
+    # Then storage and the guest hold the new skill, and nothing is left to settle.
+    assert tree(world.durable) == NEW
+    assert tree(world.guest) == NEW
+    assert not _unfinished(world.ws)
+
+
+@PROMOTION
+async def test_behind_the_legacy_fallback_the_guests_own_files_stay_as_they_are_until_the_folder_is_swapped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, promote: bool
+) -> None:
+    # Given the same layout, and an install that stops after its last change in storage, before the swap.
+    world = await _world(monkeypatch, tmp_path, promote=promote)
+    await interrupt_replacement(world, STORAGE_EVENTS, "before")
+
+    # Then storage holds the new skill, and not one file of the guest's own tree changed, the removed one included.
+    assert tree(world.durable) == NEW
+    assert tree(world.guest) == OLD
+
+
+@PROMOTION
+@pytest.mark.parametrize(("event", "when"), boundaries(EVENTS), ids=boundary_ids(EVENTS))
+async def test_behind_the_legacy_fallback_a_restart_after_a_stop_at_any_boundary_finds_one_complete_version(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, promote: bool, event: int, when: str
+) -> None:
+    # Given the durable store with the guest's own tree behind it, and an install whose process stops at one boundary.
+    world = await _world(monkeypatch, tmp_path, promote=promote)
+    await interrupt_replacement(world, event, when)
+
+    # When the engine restarts with nothing in memory and the guest starts.
+    await _restart(world.agent_id)
+
+    # Then storage and the guest hold the same complete version, as they do without the fallback.
+    expected = settled_version(event, when)
+    assert tree(world.durable) == expected
+    assert tree(world.guest) == expected
+    assert not _unfinished(world.ws)
+
+
+@PROMOTION
+@pytest.mark.parametrize(("event", "when"), [(1, "after"), (3, "after")], ids=["after-1", "after-3"])
+async def test_behind_the_legacy_fallback_a_mirror_pass_settles_a_stopped_replacement_the_way_a_start_does(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, promote: bool, event: int, when: str
+) -> None:
+    # Given a replacement that stopped part way, one that is undone and one that is finished.
+    world = await _world(monkeypatch, tmp_path, promote=promote)
+    await interrupt_replacement(world, event, when)
+
+    # When the first step of a mirror pass settles the agent's skills.
+    unsettled = await _settle(world.ws)
+
+    # Then the one complete version is there, in storage and in the guest.
+    expected = settled_version(event, when)
+    assert unsettled == frozenset()
+    assert tree(world.durable) == expected
+    assert tree(world.guest) == expected
+    assert not _unfinished(world.ws)
+
+
+@PROMOTION
+async def test_behind_the_legacy_fallback_a_file_only_the_guest_holds_does_not_block_a_new_file_at_its_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, promote: bool
+) -> None:
+    # Given a file at a path the new skill creates that only the guest's tree holds, not yet in storage.
+    world = await _world(monkeypatch, tmp_path, promote=promote)
+    _ = (world.guest / "scripts" / "report.py").write_text("print('written by the guest')\n")
+
+    # When the replacement is installed.
+    await install_agent_skill(world.agent_id, world.guest, replacement())
+
+    # Then the folder is replaced as a whole: the guest's file went with the old folder.
+    assert tree(world.durable) == NEW
+    assert tree(world.guest) == NEW
+
+
+@PROMOTION
+@pytest.mark.parametrize("when", ["before", "after"], ids=["before-the-swap", "folder-set-aside"])
+async def test_behind_the_legacy_fallback_a_file_only_the_guest_holds_is_still_there_after_a_rollback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, promote: bool, when: str
+) -> None:
+    # Given a file only the guest's tree holds, and an install that stopped after its last change in storage, just
+    # before the guest's folder was set aside or just after.
+    world = await _world(monkeypatch, tmp_path, promote=promote)
+    _ = (world.guest / "notes.md").write_text("written by the guest\n")
+    await interrupt_replacement(world, STORAGE_EVENTS, when)
+
+    # When the next settle undoes the replacement.
+    unsettled = await _settle(world.ws)
+
+    # Then storage is the old skill again, and the guest has its own folder back, its own file included.
+    assert unsettled == frozenset()
+    assert tree(world.durable) == OLD
+    assert tree(world.guest) == {**OLD, "notes.md": b"written by the guest\n"}
+
+
+@PROMOTION
+async def test_behind_the_legacy_fallback_an_editor_racing_the_install_keeps_their_edit_and_the_guest_is_untouched(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, promote: bool
+) -> None:
+    # Given an editor who saves SKILL.md in storage just before the installer replaces it.
+    world = await _world(monkeypatch, tmp_path, promote=promote)
+    key = f"{world.agent_id}/skills/reporting/SKILL.md"
+
+    async def edit(when: str, label: str) -> None:
+        if (when, label) == ("before", "put SKILL.md"):
+            await LocalStorageBackend.write_bytes(world.storage, key, EDIT)
+
+    world.killer.hook, world.killer.counting = edit, True
+
+    # When the install runs.
+    result = await clawhub._install_skill(world.agent_id, world.ws, {"source": "reporting"})
+
+    # Then it fails, the edit stays, everything else in storage is as it was, and so is the guest's tree.
+    assert result.startswith("❌ Install failed")
+    assert (world.durable / "SKILL.md").read_bytes() == EDIT
+    assert {path: data for path, data in tree(world.durable).items() if path != "SKILL.md"} == {
+        path: data for path, data in OLD.items() if path != "SKILL.md"
+    }
+    assert tree(world.guest) == OLD
+    assert not _unfinished(world.ws)
