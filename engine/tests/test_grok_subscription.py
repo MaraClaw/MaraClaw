@@ -10,9 +10,11 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import HTTPException
+from tests.test_enterprise_transaction_boundaries import owned_pool
 
 from app.api import enterprise as enterprise_api
 from app.core.domain.users import UserRole
+from app.db.errors import DbError
 from app.records.llm import LLMModelRecord
 from app.records.user import UserRecord
 from app.services import enterprise_llm as pool, grok_oauth, grok_subscription as handoff
@@ -21,6 +23,11 @@ from app.services.grok_oauth import (
     XAI_TOKEN_URL,
     set_grok_oauth_transport,
 )
+from app.services.subscription_boundaries import SubscriptionRefreshError
+from refresh_attempt_fakes import Database, database
+from subscription_renewal_fakes import Clock, clock
+
+__all__ = ["clock", "database", "owned_pool"]
 
 _NOW = datetime.now(UTC)
 _TENANT = uuid.uuid4()
@@ -484,3 +491,39 @@ async def test_status_stays_pending_until_xai_authorizes():
     assert pending.status == "pending"
     assert pending.user_code == "ABCD-EFGH"
     _assert_no_secrets(pending.model_dump())
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("owned_pool")
+async def test_a_refresh_whose_token_write_fails_is_never_replayed(
+    monkeypatch: pytest.MonkeyPatch, database: Database, clock: Clock
+) -> None:
+    # Given a stored login, the real token client answering the refresh, and a token write that fails afterwards.
+    transport = FakeXaiTransport()
+    set_grok_oauth_transport(transport)
+    existing = database.add(
+        _model(token_expires_at=_NOW - timedelta(minutes=1), refresh_token_encrypted="enc-refresh-old")
+    )
+    monkeypatch.setattr(handoff, "decrypt_data", lambda value, _key: "xai-refresh-LIVE")
+    monkeypatch.setattr(handoff, "encrypt_data", lambda value, _key: f"enc:{value}")
+    monkeypatch.setattr(handoff, "activate_pool_model_for_tenant", AsyncMock())
+
+    async def update(**_changes: object) -> None:
+        raise DbError("write down")
+
+    monkeypatch.setattr(handoff.llm_model_dao, "update", update)
+
+    # When the subscription refreshes, and the next caller then refreshes it too.
+    with pytest.raises(DbError):
+        _ = await handoff.refresh_subscription_model(existing)
+    with pytest.raises(SubscriptionRefreshError) as again:
+        _ = await handoff.refresh_subscription_model(existing)
+
+    # Then the provider was asked once: the failed write left the claim on record (the two roll back together) and
+    # over, so the second caller is told to sign in again instead of presenting the spent refresh token.
+    refreshes = [
+        call for call in transport.calls if call[0] == XAI_TOKEN_URL and call[1].get("grant_type") == "refresh_token"
+    ]
+    assert len(refreshes) == 1
+    assert again.value.terminal is True
+    assert database.attempts[existing.id].lease_until <= clock.now
