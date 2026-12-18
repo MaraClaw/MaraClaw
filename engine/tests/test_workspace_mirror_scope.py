@@ -5,7 +5,10 @@ from pathlib import Path
 import pytest
 
 from app.services.workspace_mirror_scope import (
+    MAX_ENTRIES,
     GuestPathError,
+    LocalScan,
+    ScanReplacedError,
     WalkLimitError,
     case_collisions,
     in_scope,
@@ -329,3 +332,290 @@ def test_walk_local_refuses_trees_nested_beyond_its_depth_bound(tmp_path: Path):
     assert walk_local(shallow, deadline_seconds=30) == []
     with pytest.raises(WalkLimitError):
         _ = walk_local(deep, deadline_seconds=30)
+
+
+def _open_fds() -> int:
+    """The file descriptors this process holds, the listing's own included: only differences mean anything."""
+    return len(list(Path("/dev/fd").iterdir()))
+
+
+def _flat_agent(tmp_path: Path, count: int) -> Path:
+    agent = tmp_path / "agent"
+    (agent / "workspace").mkdir(parents=True)
+    for number in range(count):
+        _ = (agent / "workspace" / f"f{number:05d}.txt").write_bytes(b"x")
+    return agent
+
+
+def _pauses(scan: LocalScan, *, max_entries: int) -> list[int]:
+    """How many files the scan holds at each pause, until it reaches the end of the tree."""
+    found: list[int] = []
+    for _ in range(100):
+        if scan.advance(deadline_seconds=30, max_entries=max_entries):
+            return found
+        found.append(len(scan.result()))
+    raise AssertionError("the scan never reached the end of the tree")
+
+
+def test_a_scan_goes_on_inside_one_oversized_directory(tmp_path: Path):
+    scan = LocalScan(_flat_agent(tmp_path, 25))
+
+    # The agent directory's own entry counts too, so the pauses hold nine files, then nineteen.
+    assert _pauses(scan, max_entries=10) == [9, 19]
+    assert [file.rel for file in scan.result()] == [f"workspace/f{number:05d}.txt" for number in range(25)]
+    assert (scan.passes, scan.open_directories) == (3, 0)
+
+
+def test_a_flat_tree_over_the_pass_bound_is_listed_in_two_passes_without_lifting_the_bound(tmp_path: Path):
+    agent = _flat_agent(tmp_path, MAX_ENTRIES + 500)
+    scan = LocalScan(agent)
+
+    assert not scan.advance(deadline_seconds=60)
+    # The agent directory's own entry counts too.
+    assert len(scan.result()) == MAX_ENTRIES - 1
+    assert scan.advance(deadline_seconds=60)
+    assert len(scan.result()) == MAX_ENTRIES + 500
+    with pytest.raises(WalkLimitError):
+        _ = walk_local(agent, deadline_seconds=60)
+
+
+def test_a_spent_deadline_still_moves_the_scan_on(tmp_path: Path):
+    scan = LocalScan(_flat_agent(tmp_path, 6))
+
+    for _ in range(20):
+        if scan.advance(deadline_seconds=0):
+            break
+
+    assert (len(scan.result()), scan.open_directories) == (6, 0)
+    assert 1 < scan.passes <= 10
+
+
+@pytest.mark.parametrize("replacement", ["a new directory", "a symlink", "nothing"])
+def test_a_scan_does_not_go_on_in_a_directory_that_was_replaced_or_removed(tmp_path: Path, replacement: str):
+    agent = _flat_agent(tmp_path, 30)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _ = (outside / "secret.txt").write_text("secret")
+    before = _open_fds()
+    scan = LocalScan(agent)
+    assert not scan.advance(deadline_seconds=30, max_entries=10)
+    assert scan.open_directories == 2
+    (agent / "workspace").rename(agent / "workspace.old")
+    if replacement == "a symlink":
+        (agent / "workspace").symlink_to(outside, target_is_directory=True)
+    elif replacement == "a new directory":
+        (agent / "workspace").mkdir()
+
+    with pytest.raises(ScanReplacedError):
+        _ = scan.advance(deadline_seconds=30, max_entries=10)
+
+    assert (scan.open_directories, _open_fds()) == (0, before)
+
+
+def test_a_tree_nested_beyond_the_depth_bound_is_unsafe_and_not_resumable(tmp_path: Path):
+    deep = tmp_path / "deep"
+    (deep / "workspace" / "/".join(["d"] * 70)).mkdir(parents=True)
+    before = _open_fds()
+    scan = LocalScan(deep)
+
+    with pytest.raises(WalkLimitError):
+        _ = scan.advance(deadline_seconds=30)
+
+    assert (scan.open_directories, _open_fds()) == (0, before)
+
+
+def test_closing_a_paused_scan_releases_every_directory_and_may_be_repeated(tmp_path: Path):
+    agent = _flat_agent(tmp_path, 25)
+    before = _open_fds()
+    scan = LocalScan(agent)
+    assert not scan.advance(deadline_seconds=30, max_entries=10)
+    assert _open_fds() > before
+
+    scan.close()
+    scan.close()
+
+    assert (scan.open_directories, _open_fds()) == (0, before)
+
+
+def _directories_agent(tmp_path: Path, *, directories: int = 3, files: int = 8) -> Path:
+    """An agent whose `workspace/` holds `directories` directories of `files` plain files each."""
+    agent = tmp_path / "agent"
+    for number in range(directories):
+        (agent / "workspace" / f"d{number}").mkdir(parents=True)
+        for index in range(files):
+            _ = (agent / "workspace" / f"d{number}" / f"f{index}").write_bytes(b"x")
+    return agent
+
+
+def _read_directory(scan: LocalScan, agent: Path, *, files: int) -> Path:
+    """The one directory below `workspace/` whose files a paused scan holds in full."""
+    held = [file.rel for file in scan.result()]
+    whole = [
+        directory
+        for directory in sorted((agent / "workspace").iterdir())
+        if sum(rel.startswith(f"workspace/{directory.name}/") for rel in held) == files
+    ]
+    assert len(whole) == 1
+    return whole[0]
+
+
+@pytest.mark.parametrize("replacement", ["a new directory", "a symlink", "nothing"])
+def test_a_scan_does_not_complete_over_a_directory_it_read_that_was_replaced_meanwhile(
+    tmp_path: Path, replacement: str
+):
+    agent = _directories_agent(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _ = (outside / "secret.txt").write_text("secret")
+    before = _open_fds()
+    scan = LocalScan(agent)
+    assert not scan.advance(deadline_seconds=30, max_entries=15)
+    read = _read_directory(scan, agent, files=8)
+    read.rename(agent / "away")
+    if replacement == "a symlink":
+        read.symlink_to(outside, target_is_directory=True)
+    elif replacement == "a new directory":
+        read.mkdir()
+        _ = (read / "NEW.txt").write_text("new")
+
+    with pytest.raises(ScanReplacedError):
+        _ = scan.advance(deadline_seconds=30, max_entries=100)
+
+    assert (scan.open_directories, _open_fds()) == (0, before)
+
+
+@pytest.mark.parametrize("replaced", ["a read directory with one below it", "the one below it"])
+def test_a_scan_does_not_complete_over_a_replaced_directory_of_a_nested_tree(tmp_path: Path, replaced: str):
+    agent = tmp_path / "agent"
+    for number in range(3):
+        base = agent / "workspace" / f"d{number}"
+        (base / "inner").mkdir(parents=True)
+        for index in range(4):
+            _ = (base / f"f{index}").write_bytes(b"x")
+            _ = (base / "inner" / f"g{index}").write_bytes(b"x")
+    before = _open_fds()
+    scan = LocalScan(agent)
+    assert not scan.advance(deadline_seconds=30, max_entries=15)
+    read = _read_directory(scan, agent, files=8)
+    target = read if replaced == "a read directory with one below it" else read / "inner"
+    target.rename(agent / "away")
+    target.mkdir()
+
+    with pytest.raises(ScanReplacedError):
+        _ = scan.advance(deadline_seconds=30, max_entries=100)
+
+    assert (scan.open_directories, _open_fds()) == (0, before)
+
+
+def test_a_scan_goes_on_when_only_the_files_of_a_directory_it_read_changed(tmp_path: Path):
+    agent = _directories_agent(tmp_path)
+    scan = LocalScan(agent)
+    assert not scan.advance(deadline_seconds=30, max_entries=15)
+    read = _read_directory(scan, agent, files=8)
+    (read / "f0").unlink()
+    _ = (read / "added").write_bytes(b"x")
+
+    assert scan.advance(deadline_seconds=30, max_entries=100)
+
+    held = {file.rel for file in scan.result()}
+    assert scan.open_directories == 0
+    for other in (directory for directory in (agent / "workspace").iterdir() if directory != read):
+        assert {f"workspace/{other.name}/f{index}" for index in range(8)} <= held
+
+
+def _counting_opens(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count every `os.open` from now on, passing each to the real call; the list holds the one number."""
+    real, calls = os.open, [0]
+
+    def counting(path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        calls[0] += 1
+        return real(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", counting)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("deadline_seconds", "max_entries", "allowed"), [(30, 10, 10), (0, 1000, 1)], ids=["entry bound", "spent deadline"]
+)
+def test_opening_empty_directories_counts_toward_what_one_pass_may_do(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deadline_seconds: float, max_entries: int, allowed: int
+):
+    agent = tmp_path / "agent"
+    for number in range(40):
+        (agent / "workspace" / f"e{number:02d}").mkdir(parents=True)
+    opens = _counting_opens(monkeypatch)
+    scan = LocalScan(agent)
+
+    for _ in range(500):
+        before = opens[0]
+        done = scan.advance(deadline_seconds=deadline_seconds, max_entries=max_entries)
+        # Beside the directories a pass may open, it opens the agent directory itself once to check the others.
+        assert opens[0] - before <= allowed + 1
+        if done:
+            break
+    else:
+        raise AssertionError("the scan never reached the end of the tree")
+
+    assert scan.open_directories == 0
+
+
+def test_a_stable_tree_past_a_hundred_thousand_entries_completes_in_bounded_passes_by_default(tmp_path: Path):
+    files = 5 * MAX_ENTRIES + 500
+    workspace = tmp_path / "agent" / "workspace"
+    workspace.mkdir(parents=True)
+    for number in range(files):
+        os.close(os.open(workspace / f"f{number:06d}.txt", os.O_CREAT | os.O_WRONLY))
+    scan = LocalScan(tmp_path / "agent")
+
+    held: list[int] = []
+    while not scan.advance(deadline_seconds=120):
+        held.append(len(scan.result()))
+
+    # Every pass takes its bound's worth of entries, the agent directory's own among them, and no more.
+    assert held == [MAX_ENTRIES * passes - 1 for passes in range(1, 6)]
+    assert (len(scan.result()), scan.passes, scan.open_directories) == (files, 6, 0)
+
+
+def test_a_scan_paused_while_it_verifies_does_not_complete_over_a_directory_replaced_meanwhile(tmp_path: Path):
+    agent = _directories_agent(tmp_path)
+    before = _open_fds()
+    scan = LocalScan(agent)
+    assert not scan.advance(deadline_seconds=30, max_entries=15)
+    # The tree has 28 entries: this pass lists the other 13, and its last unit opens `workspace` to verify below it.
+    assert not scan.advance(deadline_seconds=30, max_entries=14)
+    assert scan.open_directories == 2
+    (agent / "workspace").rename(agent / "away")
+    (agent / "workspace").mkdir()
+
+    with pytest.raises(ScanReplacedError):
+        _ = scan.advance(deadline_seconds=30, max_entries=100)
+
+    assert (scan.open_directories, _open_fds()) == (0, before)
+
+
+@pytest.mark.parametrize("replacement", ["a new directory", "nothing"])
+def test_a_scan_does_not_complete_over_an_agent_directory_replaced_while_it_read_the_last_of_the_tree(
+    tmp_path: Path, replacement: str
+):
+    agent = _directories_agent(tmp_path, directories=1)
+    met: list[str] = []
+
+    def include(rel: str) -> bool:
+        met.append(rel)
+        if len(met) == 8:
+            agent.rename(tmp_path / "away")
+            if replacement == "a new directory":
+                # The tree below is the very one that was read; only the agent directory itself is another.
+                agent.mkdir()
+                (tmp_path / "away" / "workspace").rename(agent / "workspace")
+        return in_scope(rel)
+
+    before = _open_fds()
+    scan = LocalScan(agent, include=include)
+    assert not scan.advance(deadline_seconds=30, max_entries=5)
+
+    with pytest.raises(ScanReplacedError):
+        _ = scan.advance(deadline_seconds=30, max_entries=100)
+
+    assert (len(met), scan.open_directories, _open_fds()) == (8, 0, before)
