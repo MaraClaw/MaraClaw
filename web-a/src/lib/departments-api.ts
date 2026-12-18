@@ -17,10 +17,6 @@ const assignmentSchema = z.object({
   department_id: z.string(),
 })
 
-const departmentsSchema = z.object({
-  departments: z.array(departmentSchema).readonly(),
-}).readonly()
-
 export const departmentsPageLimit = 20
 
 const departmentsPageSchema = DepartmentsPageOutSchema.strip().extend({
@@ -49,7 +45,6 @@ const deletionPreviewSchema = z.object({
   agent_grant_count: z.number().int().nonnegative(),
 }).readonly()
 
-export type DepartmentsResponse = z.infer<typeof departmentsSchema>
 export type DepartmentsPage = z.infer<typeof departmentsPageSchema>
 export type DepartmentsPageRequest = { readonly tenantId: string; readonly search: string; readonly cursor: string | null }
 export type DepartmentAssignments = z.infer<typeof departmentAssignmentsSchema>
@@ -88,11 +83,6 @@ export function groupDepartmentAssignments(assignments: DepartmentAssignments): 
     grouped.set(assignment.user_id, [...grouped.get(assignment.user_id) ?? [], assignment.department_id])
   }
   return grouped
-}
-
-export async function listDepartments(tenantId: string, signal?: AbortSignal) {
-  const query = new URLSearchParams({ tenant_id: tenantId })
-  return apiRequest(`/api/departments?${query}`, { schema: departmentsSchema, signal })
 }
 
 export async function listDepartmentsPage(request: DepartmentsPageRequest, signal?: AbortSignal) {
