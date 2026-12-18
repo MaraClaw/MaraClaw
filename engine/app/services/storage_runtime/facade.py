@@ -29,6 +29,15 @@ def get_storage_backend() -> StorageBackend:
         return _storage_backend
 
 
+def managed_storage_selected() -> bool:
+    """Whether the settings select a backend whose agent keys the quota ledger meters (``s3`` or ``gcs``).
+
+    It reads the settings alone, so no backend is built and no provider is reached, which ``get_storage_backend()``
+    cannot promise (a GCS backend with no bucket refuses to build).
+    """
+    return _configured_backend(get_settings()) in ("s3", "gcs")
+
+
 def _new_storage_backend() -> StorageBackend:
     settings = get_settings()
     local_root = settings.STORAGE_LOCAL_ROOT or settings.AGENT_DATA_DIR
@@ -44,8 +53,12 @@ def _new_storage_backend() -> StorageBackend:
     return primary
 
 
+def _configured_backend(settings: Settings) -> str:
+    return (settings.STORAGE_BACKEND or "local").strip().lower()
+
+
 def _new_remote_backend(settings: Settings) -> ManagedS3StorageBackend | None:
-    match (settings.STORAGE_BACKEND or "local").strip().lower():
+    match _configured_backend(settings):
         case "s3":
             return ManagedS3StorageBackend(
                 bucket=settings.S3_BUCKET,
