@@ -1,5 +1,5 @@
 from datetime import timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import httpx
@@ -13,7 +13,8 @@ from app.dao.schedule_dao import AgentScheduleDAO, agent_schedule_dao
 from app.dao.user_dao import user_dao
 from app.db.session import connection_ctx
 from app.records.schedule import AgentScheduleRecord
-from app.services import scheduler
+from app.records.schedule_start import StartVerdict
+from app.services import schedule_lease, scheduler
 from app.services.llm.background_guard import BackgroundCallOutcome
 from schedule_notification_postgres_fixtures import live_schedule, notifiable_schedule
 from test_schedule_dao import NOW, _next_run
@@ -186,3 +187,58 @@ async def test_live_api_roundtrips_preference_and_null_rejection(
     persisted = await agent_schedule_dao.get(notifiable_schedule.id)
     assert persisted is not None
     assert persisted.notify_on_failure is preference
+
+
+async def test_live_exhaustion_alerts_once_after_a_failed_settlement_without_calling_the_model(
+    notifiable_schedule: AgentScheduleRecord, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given an occurrence whose first two owners started it and were lost, and a third whose alert cannot be written.
+    model = AsyncMock(return_value=BackgroundCallOutcome("failure", "PRIVATE_REPLY"))
+    monkeypatch.setattr("app.services.llm.call_agent_llm_with_tools", model)
+    no_recompute = Mock(side_effect=AssertionError("Recoveries must not recompute the cron"))
+    restarted = AgentScheduleDAO()
+    (first,) = await agent_schedule_dao.claim_due(NOW, _next_run)
+    assert first.lease_token is not None
+    assert await agent_schedule_dao.start_occurrence(first.id, first.lease_token, NOW) is StartVerdict.STARTED
+    recovery_at = NOW + timedelta(minutes=5)
+    (second,) = await restarted.claim_due(recovery_at, no_recompute)
+    assert second.lease_token is not None
+    assert await restarted.start_occurrence(second.id, second.lease_token, recovery_at) is StartVerdict.STARTED
+    (third,) = await restarted.claim_due(NOW + timedelta(minutes=10), no_recompute)
+    async with connection_ctx() as db:
+        await db.execute(
+            "CREATE FUNCTION reject_schedule_alert() RETURNS trigger LANGUAGE plpgsql AS $$ "
+            "BEGIN RAISE EXCEPTION 'notification unavailable'; END $$"
+        )
+        await db.execute(
+            "CREATE TRIGGER reject_schedule_alert BEFORE INSERT ON notifications "
+            "FOR EACH ROW EXECUTE FUNCTION reject_schedule_alert()"
+        )
+    # When the settlement fails, then nothing of it commits: no history, no alert, and the spent budget stays put.
+    await scheduler._execute_periodic_schedule(third)
+    interrupted = await agent_schedule_dao.get(first.id)
+    assert interrupted is not None
+    assert (interrupted.pending_due_at, interrupted.lease_token) == (third.pending_due_at, third.lease_token)
+    assert (interrupted.pending_start_count, interrupted.pending_start_lease) == (2, second.lease_token)
+    assert await agent_activity_log_dao.list_schedule_history(first.agent_id, first.id) == []
+    assert await notification_dao.list_for_user(first.created_by) == []
+    # And a restarted worker settles it once, with the alert, without a third start.
+    async with connection_ctx() as db:
+        await db.execute("DROP TRIGGER reject_schedule_alert ON notifications")
+        await db.execute(
+            "UPDATE agent_schedules SET lease_expires_at = %(expired)s WHERE id = %(id)s",
+            {"id": first.id, "expired": NOW - timedelta(seconds=1)},
+        )
+    (fourth,) = await restarted.claim_due(NOW, no_recompute)
+    await scheduler._execute_periodic_schedule(fourth)
+    model.assert_not_awaited()
+    (alert,) = await notification_dao.list_for_user(first.created_by)
+    assert alert.type is NotificationKind.SYSTEM_ALERT
+    assert alert.ref_id == first.id
+    (entry,) = await agent_activity_log_dao.list_schedule_history(first.agent_id, first.id)
+    assert entry.detail_json["status"] == "failure"
+    assert entry.detail_json["error"] == schedule_lease.SCHEDULE_RESTARTS_EXHAUSTED_ERROR
+    settled = await agent_schedule_dao.get(first.id)
+    assert settled is not None
+    assert (settled.pending_due_at, settled.pending_start_count, settled.pending_start_lease) == (None, None, None)
+    assert settled.run_count == first.run_count + 1
