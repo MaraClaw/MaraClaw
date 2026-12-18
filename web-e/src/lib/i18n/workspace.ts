@@ -119,6 +119,7 @@ export const workspace = {
   'Wait for departments to load.': 'Đợi tải xong danh sách phòng ban.',
   'Retry departments or change visibility.': 'Thử tải lại phòng ban hoặc thay đổi phạm vi chia sẻ.',
   'Choose another visibility to continue.': 'Chọn phạm vi chia sẻ khác để tiếp tục.',
+  'Change or clear the search to continue.': 'Thay đổi hoặc xóa từ khóa tìm kiếm để tiếp tục.',
   'Unable to load agent templates. Try again.': 'Không thể tải mẫu trợ lý. Hãy thử lại.',
   'Unable to load org departments. Try again or choose another visibility.': 'Không thể tải phòng ban của tổ chức. Thử lại hoặc chọn phạm vi chia sẻ khác.',
   'Unable to load workspace files. Try again.': 'Không thể tải tệp trong không gian làm việc. Hãy thử lại.',
