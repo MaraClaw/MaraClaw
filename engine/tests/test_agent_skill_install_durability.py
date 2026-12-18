@@ -21,6 +21,7 @@ from app.services.skill_archive import fetch_clawhub_skill_archive
 from app.services.skill_provider import SkillFilePayload, fetch_clawhub_skill_meta, fetch_github_directory
 from app.services.skill_transport import SkillDownloadRefused
 from app.services.storage_runtime import facade
+from app.services.storage_runtime.base import ConditionalWriteResult, StorageBackend
 from app.services.storage_runtime.local import LocalStorageBackend
 
 SKILL = "---\nname: reporting\ndescription: Generate reports\n---\n# Reporting\n"
@@ -31,20 +32,28 @@ FILES: list[SkillFilePayload] = [
 ]
 
 
-@pytest.fixture
-def storage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> LocalStorageBackend:
-    backend = LocalStorageBackend(str(tmp_path / "durable"))
-    monkeypatch.setattr(facade, "_storage_backend", backend)
-    monkeypatch.setattr(agent_manager.settings, "STORAGE_LOCAL_ROOT", str(tmp_path / "live"))
-    monkeypatch.setattr(agent_context_cache, "_ttl", lambda: 0)
+def _fetchers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(agent_tools, "_get_agent_tenant_id", AsyncMock(return_value="tenant"))
     monkeypatch.setattr(skills, "_get_clawhub_key", AsyncMock(return_value="key"))
     monkeypatch.setattr(skills, "_fetch_clawhub_skill_meta", AsyncMock(return_value=({}, "https://clawhub.test")))
     monkeypatch.setattr(skills, "_fetch_clawhub_skill_archive", AsyncMock(return_value=(FILES, "https://clawhub.test")))
+
+
+def _environment(monkeypatch: pytest.MonkeyPatch, backend: LocalStorageBackend, guest_root: Path) -> None:
+    monkeypatch.setattr(facade, "_storage_backend", backend)
+    monkeypatch.setattr(agent_manager.settings, "STORAGE_LOCAL_ROOT", str(guest_root))
+    monkeypatch.setattr(agent_context_cache, "_ttl", lambda: 0)
+    _fetchers(monkeypatch)
+
+
+@pytest.fixture
+def storage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> LocalStorageBackend:
+    backend = LocalStorageBackend(str(tmp_path / "durable"))
+    _environment(monkeypatch, backend, tmp_path / "live")
     return backend
 
 
-async def _seed(storage: LocalStorageBackend, agent_id: uuid.UUID, ws: Path) -> None:
+async def _seed(storage: StorageBackend, agent_id: uuid.UUID, ws: Path) -> None:
     for path, content in {"SKILL.md": SKILL + "old instructions\n", "scripts/old.py": "old script"}.items():
         await storage.write_text(f"{agent_id}/skills/reporting/{path}", content)
         target = ws / "skills" / "reporting" / path
@@ -89,17 +98,17 @@ async def test_storage_failure_preserves_old_skill(
     ws = tmp_path / "live" / str(agent_id)
     await _seed(storage, agent_id, ws)
     before = _tree(ws / "skills" / "reporting")
-    write = storage.write_bytes
+    create = storage.create_bytes_if_absent
     failed = False
 
-    async def fail_once(key: str, data: bytes, content_type: str | None = None) -> None:
+    async def fail_once(key: str, data: bytes, content_type: str | None = None) -> ConditionalWriteResult:
         nonlocal failed
         if key.endswith("references/schema.json") and not failed:
             failed = True
             raise OSError("provider unavailable")
-        await write(key, data, content_type)
+        return await create(key, data, content_type)
 
-    monkeypatch.setattr(storage, "write_bytes", fail_once)
+    monkeypatch.setattr(storage, "create_bytes_if_absent", fail_once)
 
     # When publication cannot finish.
     result = await clawhub._install_skill(agent_id, ws, {"source": "reporting"})
@@ -191,17 +200,17 @@ async def test_install_supports_storage_sharing_guest_tree(
     ws = storage.root / str(agent_id)
     await _seed(storage, agent_id, ws)
     before = _tree(ws / "skills" / "reporting")
-    write = storage.write_bytes
+    create = storage.create_bytes_if_absent
     failed = False
 
-    async def fail_once(key: str, data: bytes, content_type: str | None = None) -> None:
+    async def fail_once(key: str, data: bytes, content_type: str | None = None) -> ConditionalWriteResult:
         nonlocal failed
         if fails and key.endswith("references/schema.json") and not failed:
             failed = True
             raise OSError("disk unavailable")
-        await write(key, data, content_type)
+        return await create(key, data, content_type)
 
-    monkeypatch.setattr(storage, "write_bytes", fail_once)
+    monkeypatch.setattr(storage, "create_bytes_if_absent", fail_once)
 
     # When the skill is installed through the same physical storage tree.
     result = await clawhub._install_skill(agent_id, ws, {"source": "reporting"})

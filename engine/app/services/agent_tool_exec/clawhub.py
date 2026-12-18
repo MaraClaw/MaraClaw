@@ -6,6 +6,7 @@ from pathlib import Path
 from app.services import agent_tools
 from app.services.skill_transport import SkillDownloadBudget
 from app.services.storage_runtime.skill_install import install_agent_skill
+from app.services.storage_runtime.skill_journal import SkillReplacementBlockedError
 
 from .registry import ToolArguments
 
@@ -115,10 +116,13 @@ async def _install_skill(agent_id: uuid.UUID, ws: Path, arguments: ToolArguments
         skill_dir = skills_root / folder_name
         if not skill_dir.resolve().is_relative_to(skills_root):
             return "❌ Invalid skill folder name."
-        await install_agent_skill(agent_id, skill_dir, files)
+        await install_agent_skill(agent_id, skill_dir, files, agent_dir=ws)
         written = [file["path"] for file in files]
         return f"✅ Skill '{folder_name}' installed successfully ({len(written)} files written to skills/{folder_name}/).\n\nFiles: {', '.join(written)}"
 
+    except SkillReplacementBlockedError as blocked:
+        # Nothing was rejected: the folder is held or an earlier replacement of it is unsettled, and the old skill stays.
+        return f"❌ Install blocked: {str(blocked)[:300]}"
     except Exception as error:
         return f"❌ Install failed: {str(error)[:300]}"
 

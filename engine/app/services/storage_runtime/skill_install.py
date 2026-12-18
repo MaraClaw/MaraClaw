@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import shutil
 import uuid
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
 from typing import ClassVar
 
 import anyio
@@ -13,9 +11,7 @@ import anyio.lowlevel
 from pydantic import BaseModel, ConfigDict
 
 from app.core.logging import logger
-from app.services.agent_context_cache import invalidate_for_workspace_paths
 from app.services.skill_provider import MAX_SKILL_SIZE, SkillFilePayload, parse_skill_md_frontmatter
-from app.services.storage_runtime.agent_files import agent_storage_key
 from app.services.storage_runtime.base import (
     ConditionalWriteResult,
     StorageBackend,
@@ -24,17 +20,15 @@ from app.services.storage_runtime.base import (
     StorageSnapshot,
     WriteCondition,
 )
-from app.services.storage_runtime.facade import get_storage_backend, guess_content_type
+from app.services.storage_runtime.facade import get_storage_backend
+from app.services.storage_runtime.skill_journal import SkillFilesConflictError
+from app.services.storage_runtime.skill_replacement import replace_skill_folder
 
 _TEXT = "text/plain; charset=utf-8"
 
 
 class SkillFilesInvalidError(ValueError):
     """The files cannot form one skill folder; raised before any storage call (400)."""
-
-
-class SkillFilesConflictError(Exception):
-    """Storage holds something the import would clobber or could not put back; nothing stays written (409)."""
 
 
 class _SkillFile(BaseModel):
@@ -88,86 +82,17 @@ def _parse_files(payload: list[SkillFilePayload]) -> dict[str, bytes]:
     return files
 
 
-async def _read_tree(storage: StorageBackend, prefix: str) -> dict[str, bytes]:
-    files: dict[str, bytes] = {}
-    pending = [prefix]
-    while pending:
-        for entry in await storage.list_dir(pending.pop()):
-            if entry.is_dir:
-                pending.append(entry.key)
-            else:
-                files[entry.key.removeprefix(f"{prefix}/")] = await storage.read_bytes(entry.key)
-    return files
+async def install_agent_skill(
+    agent_id: uuid.UUID, skill_dir: Path, payload: list[SkillFilePayload], *, agent_dir: Path | None = None
+) -> None:
+    """Replace the agent's skill folder with the payload in storage and in the guest's tree, recoverably.
 
-
-async def _replace_tree(storage: StorageBackend, prefix: str, files: dict[str, bytes]) -> None:
-    await storage.delete_tree(prefix)
-    for name, content in files.items():
-        await storage.write_bytes(f"{prefix}/{name}", content, content_type=guess_content_type(name))
-
-
-def _stage_local(skill_dir: Path, files: dict[str, bytes]) -> TemporaryDirectory[str]:
-    if skill_dir.is_symlink():
-        raise ValueError("Skill destination must not be a symlink")
-    skill_dir.parent.mkdir(parents=True, exist_ok=True)
-    temporary = TemporaryDirectory(prefix=f".{skill_dir.name}-install-", dir=skill_dir.parent)
-    try:
-        staging = Path(temporary.name) / "new"
-        staging.mkdir()
-        for name, content in files.items():
-            target = staging / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            _ = target.write_bytes(content)
-        backup = Path(temporary.name) / "previous"
-        if skill_dir.exists():
-            # Storage may share this local tree; retain an independent copy before publishing.
-            _ = shutil.copytree(skill_dir, backup, symlinks=True)
-    except BaseException:
-        temporary.cleanup()
-        raise
-    return temporary
-
-
-def _publish_local(skill_dir: Path, temporary: str) -> None:
-    if skill_dir.exists():
-        _ = skill_dir.rename(Path(temporary) / "discarded")
-    _ = (Path(temporary) / "new").rename(skill_dir)
-
-
-def _restore_local(skill_dir: Path, temporary: str) -> None:
-    if skill_dir.exists():
-        shutil.rmtree(skill_dir)
-    backup = Path(temporary) / "previous"
-    if backup.exists():
-        _ = backup.rename(skill_dir)
-
-
-async def install_agent_skill(agent_id: uuid.UUID, skill_dir: Path, payload: list[SkillFilePayload]) -> None:
+    `agent_dir` is the agent's directory on this host; it defaults to the skill folder's grandparent, so a caller that
+    resolved `skills` through a link names it. `skill_replacement` says what a stop part way leaves and how the next
+    start settles it; `SkillReplacementBlockedError` is the refusal to start or finish a replacement of this folder.
+    """
     files = _parse_files(payload)
-    storage = get_storage_backend()
-    prefix = agent_storage_key(agent_id, f"skills/{skill_dir.name}")
-    previous = await _read_tree(storage, prefix)
-    temporary = await anyio.to_thread.run_sync(_stage_local, skill_dir, files)
-    try:
-        with anyio.CancelScope(shield=True):
-            try:
-                await _replace_tree(storage, prefix, files)
-                await anyio.to_thread.run_sync(_publish_local, skill_dir, temporary.name)
-            except BaseException as install_error:
-                # Rollback includes cancellation; shielding keeps cleanup from being interrupted.
-                try:
-                    await _replace_tree(storage, prefix, previous)
-                except Exception as rollback_error:
-                    raise BaseExceptionGroup(
-                        "Skill publication and rollback failed", [install_error, rollback_error]
-                    ) from None
-                finally:
-                    await anyio.to_thread.run_sync(_restore_local, skill_dir, temporary.name)
-                raise
-            await invalidate_for_workspace_paths(agent_id, f"skills/{skill_dir.name}")
-    finally:
-        with anyio.CancelScope(shield=True):
-            await anyio.to_thread.run_sync(temporary.cleanup)
+    await replace_skill_folder(get_storage_backend(), agent_id, skill_dir, files, agent_dir=agent_dir)
 
 
 @dataclass(frozen=True, slots=True)
