@@ -7,6 +7,7 @@ import pytest
 
 from app.records.identity import IdentityRecord
 from app.services import org_departments
+from department_page_fixtures import memory_pages, seed_departments, walk
 from test_department_api import directory
 
 __all__ = ["directory"]
@@ -213,3 +214,23 @@ def test_plural_assignment_rejects_foreign_tenant_selector(directory):
     assert response.status_code == 403
     assert assignments == {subject.id: {first.id}}
     bumped.assert_not_awaited()
+
+
+def test_replacement_takes_departments_from_every_directory_page_and_drops_only_those_it_omits(directory, monkeypatch):
+    client, actor, subject, first, _, assignments, *_, rows = directory
+    early, late = seed_departments(rows, actor.tenant_id, "Aardvark", "Zulu")
+    reader = memory_pages(monkeypatch, rows)
+    pages = walk(client, "/api/departments/page", limit=2)
+    page_names = [{item["name"] for item in page["items"]} for page in pages]
+    assert early.name in page_names[0]
+    assert late.name in page_names[1]
+
+    for selected in ([first, early, late], [early, late]):
+        response = client.put(
+            f"/api/users/{subject.id}/departments",
+            json={"department_ids": [str(department.id) for department in selected]},
+        )
+
+        assert response.status_code == 200
+        assert assignments == {subject.id: {department.id for department in selected}}
+    assert reader.await_count == len(pages)
