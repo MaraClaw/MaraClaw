@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/button'
 import { Select } from '@/components/ui/select'
 import { usePageNavigation } from '@/hooks/use-page-navigation'
 import { ApiError, userFacingRequestError } from '@/lib/http'
+import { refreshOkrGaps } from '@/lib/okr-gap-query'
 import { addRelationship, listRelationshipPage } from '@/lib/relationships-api'
 import {
   deleteRelationship,
@@ -47,6 +48,7 @@ function AgentRelationships({ agent }: { readonly agent: AgentOut }) {
     mutationFn: () => addRelationship(agent.id, { member_id: memberId, relation, description: '' }),
     onSuccess() {
       void navigation.reset()
+      void refreshOkrGaps(scope.client)
       if (!navigation.isCurrent()) return
       setMemberId('')
       toast.success(translate("Relationship saved"))
@@ -57,7 +59,10 @@ function AgentRelationships({ agent }: { readonly agent: AgentOut }) {
   })
   const remove = useMutation({
     mutationFn: (id: string) => deleteRelationship(agent.id, id),
-    onSuccess() { void navigation.reset() },
+    onSuccess() {
+      void navigation.reset()
+      void refreshOkrGaps(scope.client)
+    },
     onError() { if (navigation.isCurrent()) toast.error(translate("Unable to remove relationship")) },
   })
   const cursorRejected = rows.error instanceof ApiError && rows.error.status === 400
