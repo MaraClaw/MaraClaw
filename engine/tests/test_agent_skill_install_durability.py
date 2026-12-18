@@ -24,6 +24,7 @@ from tests.skill_replacement_fixtures import (
     boundary_ids,
     interrupt_replacement,
     make_world,
+    replacement,
     save_as_editor,
     settled_version,
     tree,
@@ -38,10 +39,11 @@ from app.services.agent_tool_exec import clawhub
 from app.services.skill_archive import fetch_clawhub_skill_archive
 from app.services.skill_provider import SkillFilePayload, fetch_clawhub_skill_meta, fetch_github_directory
 from app.services.skill_transport import SkillDownloadRefused
-from app.services.storage_runtime import facade
+from app.services.storage_runtime import facade, skill_journal
 from app.services.storage_runtime.base import ConditionalWriteResult, StorageBackend, StorageSnapshot, WriteCondition
 from app.services.storage_runtime.local import LocalStorageBackend
-from app.services.storage_runtime.skill_journal import SkillFilesConflictError
+from app.services.storage_runtime.skill_install import install_agent_skill
+from app.services.storage_runtime.skill_journal import Journal, SkillFilesConflictError
 from app.services.storage_runtime.skill_replacement import replace_skill_folder
 from managed_storage_fixtures import StorageWorld, quota_world
 
@@ -887,3 +889,65 @@ async def test_a_local_edit_made_during_the_outage_keeps_the_guest_folder_and_bl
     assert tree(world.guest) == {**OLD, "SKILL.md": edited}
     assert "skills/reporting" in (_journal(world.ws) / "blocked.json").read_text()
     assert (world.durable / "scripts" / "old.py").read_bytes() == OLD["scripts/old.py"]
+
+
+def _removal_stopping_after(removals: int, *, commit_marker_first: bool) -> Callable[[Path], None]:
+    """A recursive removal in the worst order a filesystem may take, whose process stops after `removals` steps."""
+
+    def remove(root: Path) -> None:
+        if not root.exists():
+            raise FileNotFoundError(root)
+        files = sorted(path for path in root.rglob("*") if not path.is_dir())
+        if commit_marker_first:
+            files.sort(key=lambda path: path.name != "committed")
+        folders = sorted((path for path in root.rglob("*") if path.is_dir()), key=lambda path: -len(path.parts))
+        for number, path in enumerate([*files, *folders, root]):
+            if number == removals:
+                raise ProcessDied(f"stopped after {removals} removals")
+            if path.is_dir():
+                path.rmdir()
+            else:
+                path.unlink()
+
+    return remove
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["storage-beside-the-guest", "storage-is-the-guest"])
+@pytest.mark.parametrize("commit_marker_first", [False, True], ids=["in-name-order", "commit-marker-first"])
+async def test_a_stop_while_the_journal_is_released_never_undoes_or_holds_back_the_published_skill(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, shared: bool, commit_marker_first: bool
+) -> None:
+    # Given an install that finished and published, and the journal it has yet to release.
+    world = await _world(monkeypatch, tmp_path, shared=shared)
+    with monkeypatch.context() as unreleased:
+        unreleased.setattr(Journal, "discard", lambda self: None)
+        await install_agent_skill(world.agent_id, world.guest, replacement())
+    assert tree(world.guest) == NEW
+    world.killer.snapshot()
+
+    # When the process stops after each step of the journal's removal in turn, and the engine then restarts.
+    removals = 0
+    while True:
+        world.killer.restore()
+        with monkeypatch.context() as removing:
+            removal = _removal_stopping_after(removals, commit_marker_first=commit_marker_first)
+            removing.setattr(skill_journal, "shutil", SimpleNamespace(rmtree=removal))
+            try:
+                Journal(world.ws, "reporting").discard()
+            except ProcessDied:
+                stopped = True
+            else:
+                stopped = False
+        unsettled = await _settle(world.ws)
+
+        # Then what was left of the journal is no unfinished replacement: the skill stays as published, and the
+        # leftovers are gone.
+        after = f"after {removals} removals"
+        assert unsettled == frozenset(), after
+        assert tree(world.guest) == NEW, after
+        assert tree(world.durable) == NEW, after
+        assert not _journal(world.ws).exists(), after
+        if not stopped:
+            break
+        removals += 1
+    assert removals > 0
