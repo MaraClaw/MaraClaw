@@ -41,8 +41,6 @@ export function adminDraftChanged(saved: readonly string[], draft: ReadonlySet<s
   return saved.length !== draft.size || saved.some((id) => !draft.has(id))
 }
 
-const boardPath = (boardId: string) => `/api/boards/${encodeURIComponent(boardId)}`
-
 export async function fetchBoardsStatus(signal?: AbortSignal): Promise<BoardsStatusOut> {
   return apiRequest('/api/boards', { schema: BoardsStatusOutSchema, signal })
 }
@@ -52,17 +50,17 @@ export async function createBoard(name: string): Promise<BoardOut> {
 }
 
 export async function renameBoard({ id, name }: { readonly id: string; readonly name: string }): Promise<BoardOut> {
-  return apiRequest(boardPath(id), { schema: BoardOutSchema, method: 'PATCH', body: BoardRenameSchema.parse({ name }) })
+  return apiRequest(`/api/boards/${encodeURIComponent(id)}`, { schema: BoardOutSchema, method: 'PATCH', body: BoardRenameSchema.parse({ name }) })
 }
 
 export async function deleteBoard(id: string): Promise<void> {
-  await apiRequest<void>(boardPath(id), { method: 'DELETE' })
+  await apiRequest<void>(`/api/boards/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
 async function fetchBoardMembersPage(boardId: string, cursor: string | null, signal?: AbortSignal): Promise<BoardMembersPageOut> {
   const query = new URLSearchParams({ limit: String(BOARD_MEMBERS_PAGE_SIZE) })
   if (cursor !== null) query.set('cursor', cursor)
-  return apiRequest(`${boardPath(boardId)}/members?${query}`, { schema: BoardMembersPageOutSchema, signal })
+  return apiRequest(`/api/boards/${encodeURIComponent(boardId)}/members?${query}`, { schema: BoardMembersPageOutSchema, signal })
 }
 
 /** Every admin of the board: the admin rows of all member pages (a board holds at most 200 people). */
@@ -84,12 +82,12 @@ export async function fetchBoardCandidatesPage(
   const query = new URLSearchParams({ include_members: 'true', limit: String(BOARD_CANDIDATES_PAGE_SIZE) })
   if (search !== '') query.set('q', search)
   if (cursor !== null) query.set('cursor', cursor)
-  return apiRequest(`${boardPath(boardId)}/member-candidates?${query}`, { schema: BoardCandidatesPageOutSchema, signal })
+  return apiRequest(`/api/boards/${encodeURIComponent(boardId)}/member-candidates?${query}`, { schema: BoardCandidatesPageOutSchema, signal })
 }
 
 /** Replaces the board's admin set: listed people become admins and the other admins become plain members. */
 export async function setBoardAdmins(boardId: string, userIds: readonly string[]) {
-  return apiRequest(`${boardPath(boardId)}/admins`, {
+  return apiRequest(`/api/boards/${encodeURIComponent(boardId)}/admins`, {
     schema: BoardAdminsOutSchema, method: 'PUT', body: BoardAdminsSetSchema.parse({ user_ids: userIds }),
   })
 }
