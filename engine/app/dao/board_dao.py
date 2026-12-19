@@ -78,6 +78,28 @@ class BoardDAO(BaseDAO[BoardRecord]):
             )
             return int_from_row(row["version"]) if row is not None else None
 
+    async def rename(self, board_id: UUID, tenant_id: UUID, name: str) -> BoardRecord | None:
+        """Give the company's board a new name and move it one version forward; None when the company has no such board.
+
+        A name another board of the company already holds, in any case, raises ``UniqueViolationError``.
+        """
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"UPDATE {self.table} SET name = %(name)s, version = version + 1, updated_at = now() "
+                f"WHERE id = %(id)s AND tenant_id = %(tenant)s RETURNING {self._select_list()}",
+                {"id": board_id, "tenant": tenant_id, "name": name},
+            )
+            return self._from_row(row) if row is not None else None
+
+    async def delete_for_tenant(self, board_id: UUID, tenant_id: UUID) -> BoardRecord | None:
+        """Delete the company's board with everything on it and answer it; None when the company has no such board."""
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"DELETE FROM {self.table} WHERE id = %(id)s AND tenant_id = %(tenant)s RETURNING {self._select_list()}",
+                {"id": board_id, "tenant": tenant_id},
+            )
+            return self._from_row(row) if row is not None else None
+
 
 @final
 class BoardMemberDAO:
@@ -94,6 +116,19 @@ class BoardMemberDAO:
                 {"board": board_id, "user": user_id},
             )
             return BoardMemberRecord.from_row(row) if row is not None else None
+
+    async def list_for_user(self, user_id: UUID, tenant_id: UUID) -> list[BoardMemberRecord]:
+        """The boards of this company the person is on, with the role they hold on each.
+
+        A board they reach only as an organization admin has no row here, and a row left from another company is
+        never answered.
+        """
+        async with connection_ctx() as db:
+            rows = await db.fetchall(
+                f"SELECT {_MEMBER_COLUMNS} FROM board_members WHERE user_id = %(user)s AND tenant_id = %(tenant)s",
+                {"user": user_id, "tenant": tenant_id},
+            )
+            return [BoardMemberRecord.from_row(row) for row in rows]
 
     async def add(self, board_id: UUID, tenant_id: UUID, user_id: UUID, role: BoardRole) -> bool:
         """Put the person on the board; False when they already were, whatever role they hold there."""

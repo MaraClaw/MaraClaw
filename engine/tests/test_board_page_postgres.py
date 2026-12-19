@@ -359,6 +359,97 @@ async def test_a_person_cannot_join_a_board_under_another_companys_id(store: Boa
         _ = await board_member_dao.add(board, store.other, ana, BoardRole.MEMBER)
 
 
+async def test_renaming_a_board_moves_its_version_one_step_and_only_inside_its_company(store: BoardStore):
+    # Given a board of each company with the same name.
+    board = await add_board(store.db, store.tenant, "Roadmap")
+    other = await add_board(store.db, store.other, "Roadmap")
+    before = await board_dao.get(board)
+
+    # When the first is renamed, then under the other company's id and under an unknown id.
+    renamed = await board_dao.rename(board, store.tenant, "Launch plan")
+    refused = [
+        await board_dao.rename(board, store.other, "Hijacked"),
+        await board_dao.rename(uuid4(), store.tenant, "Ghost"),
+    ]
+
+    # Then only the first answered, it moved one version under its new name, and the other board kept its own.
+    assert before is not None
+    assert renamed is not None
+    assert (renamed.id, renamed.name, renamed.version) == (board, "Launch plan", 2)
+    assert renamed.updated_at > before.updated_at
+    assert refused == [None, None]
+    untouched = await board_dao.get(other)
+    assert untouched is not None
+    assert (untouched.name, untouched.version) == ("Roadmap", 1)
+
+
+async def test_a_board_cannot_take_another_boards_name_in_its_company_whatever_the_case(store: BoardStore):
+    # Given two boards of a company and one of another company.
+    roadmap = await add_board(store.db, store.tenant, "Roadmap")
+    _ = await add_board(store.db, store.tenant, "Ops")
+    _ = await add_board(store.db, store.other, "Launch")
+
+    # When the first is renamed to the second's name in other case, then the database refuses.
+    with pytest.raises(UniqueViolationError):
+        _ = await board_dao.rename(roadmap, store.tenant, "OPS")
+
+    # But the name of another company's board is free, and a board may change only the case of its own name.
+    for name in ("Launch", "ROADMAP"):
+        renamed = await board_dao.rename(roadmap, store.tenant, name)
+        assert renamed is not None
+        assert renamed.name == name
+
+
+async def test_deleting_a_board_removes_everything_on_it_and_only_inside_its_company(store: BoardStore):
+    # Given a board with a member, a ticket, a comment and a mention, and a board of the other company.
+    ana = await add_user(store.db, store.tenant)
+    board, _, (ticket,) = await board_with_tickets(store, "a0")
+    await add_member(store.db, board, ana, "admin")
+    comment = await add_comment(store.db, ticket, user=ana)
+    _ = await add_mention(store.db, ticket, "user", ana, comment=comment, by=ana)
+    other = await add_board(store.db, store.other, "Roadmap")
+
+    # When it is deleted under the other company's id, then under its own, then again.
+    refused = await board_dao.delete_for_tenant(board, store.other)
+    deleted = await board_dao.delete_for_tenant(board, store.tenant)
+    again = await board_dao.delete_for_tenant(board, store.tenant)
+
+    # Then only the second answered, and nothing of the board remains while the other company's board does.
+    assert (refused, again) == (None, None)
+    assert deleted is not None
+    assert deleted.id == board
+    leftovers = await store.db.fetchone(
+        "SELECT (SELECT count(*) FROM board_members WHERE board_id = %(board)s) AS members, "
+        "(SELECT count(*) FROM board_columns WHERE board_id = %(board)s) AS columns, "
+        "(SELECT count(*) FROM board_tickets WHERE board_id = %(board)s) AS tickets, "
+        "(SELECT count(*) FROM board_comments WHERE board_id = %(board)s) AS comments, "
+        "(SELECT count(*) FROM board_mentions WHERE board_id = %(board)s) AS mentions",
+        {"board": board},
+    )
+    assert leftovers is not None
+    assert dict(leftovers) == {"members": 0, "columns": 0, "tickets": 0, "comments": 0, "mentions": 0}
+    assert await board_dao.get_for_tenant(other, store.other) is not None
+
+
+async def test_a_person_lists_the_boards_they_are_on_in_one_company_with_their_roles(store: BoardStore):
+    # Given a person on two boards of their company, a company board they are not on, and a board of another company.
+    ana = await add_user(store.db, store.tenant)
+    roadmap = await add_board(store.db, store.tenant, "Roadmap")
+    ops = await add_board(store.db, store.tenant, "Ops")
+    _ = await add_board(store.db, store.tenant, "Private")
+    elsewhere = await add_board(store.db, store.other, "Elsewhere")
+    await add_member(store.db, roadmap, ana, "admin")
+    await add_member(store.db, ops, ana, "member")
+    await add_member(store.db, elsewhere, ana, "member")
+
+    # Then each company lists only its own rows for them, and a stranger has none.
+    here = await board_member_dao.list_for_user(ana, store.tenant)
+    there = await board_member_dao.list_for_user(ana, store.other)
+    assert {(row.board_id, row.role) for row in here} == {(roadmap, BoardRole.ADMIN), (ops, BoardRole.MEMBER)}
+    assert [(row.board_id, row.role) for row in there] == [(elsewhere, BoardRole.MEMBER)]
+    assert await board_member_dao.list_for_user(uuid4(), store.tenant) == []
+
+
 async def test_every_board_row_reads_back_as_its_record(store: BoardStore):
     # Given one of everything: a board and its admin, a column, a ticket, an agent's comment and two mentions.
     db = store.db

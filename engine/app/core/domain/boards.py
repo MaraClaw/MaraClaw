@@ -29,6 +29,14 @@ class BoardRole(StrEnum):
     MEMBER = "member"
 
 
+class BoardAccess(StrEnum):
+    """What a person may do on one board; an organization admin reaches every board of the organization."""
+
+    ORG_ADMIN = "org_admin"
+    BOARD_ADMIN = "board_admin"
+    BOARD_MEMBER = "board_member"
+
+
 class BoardMentionKind(StrEnum):
     """What an @ mention in a ticket or comment points at."""
 
