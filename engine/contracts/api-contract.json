@@ -19414,6 +19414,11 @@
             "title": "A2A Async Enabled",
             "type": "boolean"
           },
+          "boards_enabled": {
+            "default": false,
+            "title": "Boards Enabled",
+            "type": "boolean"
+          },
           "can_disable": {
             "readOnly": true,
             "title": "Can Disable",
