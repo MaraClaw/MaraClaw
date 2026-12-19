@@ -303,7 +303,7 @@ async def sample_page(agents: Sequence[AgentRecord], reads: GuestReads | None = 
     ``reads`` is the worker pass's shared Docker state: every page of a pass takes the same one, and a call without
     it is a pass of its own.
 
-    System agents are not sampled (their guests use the global limits, not a tier's). The others are governed by their
+    System agents are not sampled (their guests use the untiered Pro-sized limits, not a tier's). The others are governed by their
     organization's tier, read for the whole page in one batch; an organization deleted since the page was read has
     no agents left to sample. Every agent and every step is isolated, so one failure never stops the rest of the page.
     """

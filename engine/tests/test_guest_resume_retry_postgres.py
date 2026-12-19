@@ -14,10 +14,11 @@ from app.dao.agent_start_dao import agent_start_dao
 from app.db.connection import DbConnection
 from app.records.agent import AgentRecord
 from app.records.agent_start import AgentStartOperation
-from app.services import agent_start_reconciler as reconciler, guest_admission
+from app.services import agent_start_reconciler as reconciler, guest_admission, guest_limits
 from app.services.agent_start_store import PostgresStartStore
 from app.services.guest_admission import GuestStartPreflightError
 from app.services.guest_identity import AGENT_LABEL, guest_container_name
+from app.services.guest_limits import GuestLimits
 from builtin_keyword_fakes import IncludeAllKeyword
 from test_agent_start_retry import due_now, retry_metadata
 from test_guest_start_safety import Docker
@@ -44,7 +45,7 @@ async def resume_operation(
     await start_db.execute(
         "UPDATE agents SET container_port=18888,openclaw_image_id='pinned-image',is_system=true WHERE id=%(id)s",
         {"id": identifier},
-    )  # a system agent keeps the global guest limits this test sizes the aggregate budget for
+    )  # a system agent keeps the untiered guest limits this test sizes the aggregate budget for
     pending = await PostgresStartStore().begin(identifier)
     assert pending is not None
     docker, _probes = guest_surface
@@ -60,9 +61,11 @@ async def resume_operation(
         image=None,
     )
     docker.guests["same-owned-id"] = guest
-    monkeypatch.setattr(guest_admission.settings, "OPENCLAW_GUEST_MEMORY_LIMIT_BYTES", 20)
-    monkeypatch.setattr(guest_admission.settings, "OPENCLAW_GUEST_CPUS", 1.0)
-    monkeypatch.setattr(guest_admission.settings, "OPENCLAW_GUEST_PIDS_LIMIT", 512)
+    monkeypatch.setattr(
+        guest_limits,
+        "UNTIERED_GUEST_LIMITS",
+        GuestLimits(memory_bytes=20, cpus=1.0, cpu_shares=None, pids_limit=512, tier=None),
+    )
     monkeypatch.setattr(guest_admission.settings, "OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES", 40)
     return *pending, guest
 

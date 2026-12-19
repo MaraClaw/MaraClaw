@@ -46,10 +46,9 @@ def test_admission_emits_separate_status_filters_with_real_sdk(monkeypatch: pyte
 
     monkeypatch.setattr(container_cli, "run", run)
     monkeypatch.setattr(module.settings, "DOCKER_NETWORK", "admission-deployment")
-    monkeypatch.setattr(module.settings, "OPENCLAW_GUEST_MEMORY_LIMIT_BYTES", 20)
     monkeypatch.setattr(module.settings, "OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES", 40)
     # When admission inventories guests through the real ContainerCLI.list implementation.
-    module._check_capacity(client, agent)
+    module._check_capacity(client, agent, 20)
     # Then Docker receives distinct status filters alongside the label and deployment network.
     (command,) = commands
     filters = [value for flag, value in pairwise(command) if flag == "--filter"]
@@ -86,10 +85,9 @@ def test_admission_inventory_costs_one_listing_and_one_batch_inspect(
         )
 
     monkeypatch.setattr(container_cli, "run", run)
-    monkeypatch.setattr(module.settings, "OPENCLAW_GUEST_MEMORY_LIMIT_BYTES", 20)
     monkeypatch.setattr(module.settings, "OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES", 60 if vanished else 80)
     # When admission inventories them at exactly the aggregate limit of the guests that still exist.
-    module._check_capacity(client, agent)
+    module._check_capacity(client, agent, 20)
     # Then every guest is read from one batch inspect, and a vanished guest is neither charged nor fatal.
     if not vanished:
         assert [command[1:3] for command in commands] == [["container", "list"], ["container", "inspect"]]
@@ -145,40 +143,25 @@ async def test_capacity_refuses_unknown_guest_limits(env, monkeypatch, missing):
     assert docker.removed == docker.runs == []
 
 
-@pytest.mark.parametrize("aggregate", [-1, 19])
-def test_settings_reject_invalid_aggregate_boundary(aggregate):
-    # Given a configured per-guest hard limit.
-    # When aggregate capacity is negative or below it.
-    with pytest.raises(ValidationError):
-        Settings(OPENCLAW_GUEST_MEMORY_LIMIT_BYTES=20, OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES=aggregate)
-    # Then settings never reach the manager with an impossible budget.
-
-
 TIER_MAX_MEMORY = 4 * 1024**3
 
 
-@pytest.mark.parametrize(
-    ("memory", "aggregate", "valid"),
-    [
-        pytest.param(2 * 1024**3, TIER_MAX_MEMORY - 1, False, id="below-largest-tier"),
-        pytest.param(2 * 1024**3, TIER_MAX_MEMORY, True, id="exactly-largest-tier"),
-        pytest.param(2 * 1024**3, 0, True, id="disabled"),
-        pytest.param(8 * 1024**3, TIER_MAX_MEMORY, False, id="default-above-largest-tier"),
-        pytest.param(8 * 1024**3, 8 * 1024**3, True, id="exactly-the-default"),
-    ],
-)
-def test_settings_aggregate_must_cover_the_largest_guest_limit(memory, aggregate, valid):
-    # Given a configured per-guest default and a budget around the largest tier (Ultra, 4 GiB).
-    # When the aggregate budget is built from them.
-    if valid:
-        settings = Settings(
-            OPENCLAW_GUEST_MEMORY_LIMIT_BYTES=memory, OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES=aggregate
-        )
-        assert aggregate == settings.OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES
-    else:
-        with pytest.raises(ValidationError):
-            Settings(OPENCLAW_GUEST_MEMORY_LIMIT_BYTES=memory, OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES=aggregate)
-    # Then any guest, whichever tier or default it gets, can be admitted on an otherwise empty host.
+@pytest.mark.parametrize("aggregate", [-1, TIER_MAX_MEMORY - 1])
+def test_settings_reject_invalid_aggregate_boundary(aggregate):
+    # Given the largest tier's per-guest hard limit (Ultra, 4 GiB).
+    # When aggregate capacity is negative or below it.
+    with pytest.raises(ValidationError):
+        Settings(OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES=aggregate)
+    # Then settings never reach the manager with an impossible budget.
+
+
+@pytest.mark.parametrize("aggregate", [TIER_MAX_MEMORY, 0], ids=["exactly-largest-tier", "disabled"])
+def test_settings_accept_a_disabled_or_sufficient_aggregate(aggregate):
+    # Given a budget of exactly the largest tier's per-guest limit (Ultra, 4 GiB), or none at all.
+    # When the aggregate budget is built from it.
+    settings = Settings(OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES=aggregate)
+    # Then any guest, whichever tier it gets, can be admitted on an otherwise empty host.
+    assert aggregate == settings.OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES
 
 
 @pytest.mark.parametrize("boundary", ["lock", "inventory"])
@@ -222,7 +205,7 @@ async def test_stopped_start_is_refused_on_admission_entry(env, monkeypatch, agg
     monkeypatch.setattr(module, "setup_workspace_lock", forbidden_lock)
     # When admission is entered, with or without aggregate admission.
     with pytest.raises(GuestStartStoppedError) as stop:
-        async with guest_admission(docker, agent, Path("unused"), operation_id=uuid4()):
+        async with guest_admission(docker, agent, Path("unused"), memory_limit=20, operation_id=uuid4()):
             pytest.fail("a stopped start was admitted")
     # Then it is refused before the lock and the inventory.
     assert stop.value.reason == "ineligible"
@@ -291,7 +274,6 @@ def _admission_contender(root, connection):
 
     from app.records.agent import AgentRecord
 
-    module.settings.OPENCLAW_GUEST_MEMORY_LIMIT_BYTES = 20
     module.settings.OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES = 20
     original_flock = fcntl.flock
     reported = False
@@ -312,7 +294,7 @@ def _admission_contender(root, connection):
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(fcntl, "flock", flock)
             patch.setattr(client.container, "list", Docker().list)
-            async with guest_admission(client, agent, Path(root)):
+            async with guest_admission(client, agent, Path(root), memory_limit=20):
                 connection.send("entered")
 
     anyio.run(contend)
@@ -327,7 +309,7 @@ async def test_aggregate_lock_serializes_real_processes(env, monkeypatch, tmp_pa
     receiver, sender = context.Pipe(duplex=False)
     process = context.Process(target=_admission_contender, args=(str(tmp_path), sender))
     try:
-        async with guest_admission(docker, agent, tmp_path):
+        async with guest_admission(docker, agent, tmp_path, memory_limit=20):
             process.start()
             sender.close()
             # When another process attempts admission, flock reports real contention.

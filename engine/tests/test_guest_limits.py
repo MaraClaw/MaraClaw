@@ -15,7 +15,7 @@ from app.records.agent_workspace_usage import AgentWorkspaceUsageRecord
 from app.records.organization_plan import OrganizationPlanId
 from app.services import guest_admission, guest_limits, guest_start
 from app.services.guest_admission import GuestAdmissionError, GuestStartPreflightError
-from app.services.guest_limits import GuestLimits, limits_differ, resolve_guest_limits
+from app.services.guest_limits import UNTIERED_GUEST_LIMITS, GuestLimits, limits_differ, resolve_guest_limits
 from test_guest_start_replay import env, ready_guest
 
 __all__ = ["env", "ready_guest"]
@@ -70,19 +70,18 @@ async def test_resolve_uses_the_tier_plan_as_plain_numbers(monkeypatch, tier, me
 
 
 @pytest.mark.parametrize("kind", ["no-tenant", "system-agent"])
-async def test_resolve_falls_back_to_settings_without_cpu_shares(monkeypatch, kind):
-    # Given global settings and an agent that is system-owned or has no organization.
-    monkeypatch.setattr(guest_limits.settings, "OPENCLAW_GUEST_MEMORY_LIMIT_BYTES", 512)
-    monkeypatch.setattr(guest_limits.settings, "OPENCLAW_GUEST_CPUS", 0.5)
-    monkeypatch.setattr(guest_limits.settings, "OPENCLAW_GUEST_PIDS_LIMIT", 300)
+async def test_resolve_gives_untiered_agents_the_pro_limits_without_cpu_shares(monkeypatch, kind):
+    # Given the real untiered limits (this module's autouse start fixtures stand in smaller ones) and an agent that is
+    # system-owned or has no organization.
+    monkeypatch.setattr(guest_limits, "UNTIERED_GUEST_LIMITS", UNTIERED_GUEST_LIMITS)
     agent = organization_agent(system=kind == "system-agent", tenant=kind != "no-tenant")
     lookup = tier_lookup(monkeypatch, OrganizationPlanId.ULTRA)
     # When its guest limits are resolved.
     limits = await resolve_guest_limits(agent)
-    # Then neither reaches the tier lookup, not even a system agent of a system organization, and Docker's default
-    # CPU weight is kept.
-    assert limits == GuestLimits(memory_bytes=512, cpus=0.5, cpu_shares=None, pids_limit=300, tier=None)
-    assert limits.nano_cpus == 500_000_000
+    # Then neither reaches the tier lookup, not even a system agent of a system organization; both get the Pro tier's
+    # memory, CPUs and PIDs, and Docker's default CPU weight is kept.
+    assert limits == GuestLimits(memory_bytes=2 * GIB, cpus=1.5, cpu_shares=None, pids_limit=512, tier=None)
+    assert limits.nano_cpus == 1_500_000_000
     assert limits.cpu_shares_option() == {}
     lookup.assert_not_awaited()
 
@@ -120,7 +119,7 @@ def test_limits_differ_compares_each_hard_limit(observed, differs):
     ],
 )
 def test_limits_differ_accepts_only_the_default_weight_when_the_target_sets_none(shares, differs):
-    # Given a settings-governed target and a guest carrying some CPU weight.
+    # Given an untiered target and a guest carrying some CPU weight.
     target = replace(MAX_LIMITS, cpu_shares=None, tier=None)
     host_config = ContainerHostConfig(
         memory=3 * GIB, memory_swap=3 * GIB, nano_cpus=2_000_000_000, pids_limit=768, cpu_shares=shares
@@ -151,8 +150,8 @@ async def test_new_guest_gets_its_tier_limits(env, monkeypatch, tier, memory, cp
 
 
 @pytest.mark.parametrize("kind", ["no-tenant", "system-agent"])
-async def test_new_guest_of_system_or_tenantless_agent_gets_settings_limits(env, monkeypatch, kind):
-    # Given an agent that no tier governs, beside a configured default of 20 bytes.
+async def test_new_guest_of_system_or_tenantless_agent_gets_untiered_limits(env, monkeypatch, kind):
+    # Given an agent that no tier governs, beside untiered limits of 20 bytes.
     manager, docker, agent = env
     lookup = join_organization(monkeypatch, agent, OrganizationPlanId.ULTRA)
     agent.is_system = kind == "system-agent"
@@ -160,7 +159,7 @@ async def test_new_guest_of_system_or_tenantless_agent_gets_settings_limits(env,
         agent.tenant_id = None
     # When its guest is replaced.
     await manager.replace_container(agent)
-    # Then the global settings apply and Docker keeps its default CPU weight.
+    # Then the untiered limits apply and Docker keeps its default CPU weight.
     run = docker.runs[0]
     assert (run["memory"], run["memory_swap"], run["cpus"], run["pids_limit"]) == (20, 20, 1.0, 512)
     assert "cpu_shares" not in run
@@ -218,8 +217,8 @@ async def test_resume_moves_a_stopped_guest_to_its_tier_limits(
 
 
 @pytest.mark.parametrize("kind", ["no-tenant", "system-agent"])
-async def test_resume_moves_a_stopped_guest_to_settings_limits_without_cpu_shares(env, monkeypatch, kind):
-    # Given a stopped guest at 256 bytes and an agent that no tier governs (default 20 bytes).
+async def test_resume_moves_a_stopped_guest_to_untiered_limits_without_cpu_shares(env, monkeypatch, kind):
+    # Given a stopped guest at 256 bytes and an agent that no tier governs (untiered 20 bytes).
     manager, docker, agent = env
     join_organization(monkeypatch, agent, OrganizationPlanId.ULTRA)
     agent.is_system = kind == "system-agent"
@@ -229,7 +228,7 @@ async def test_resume_moves_a_stopped_guest_to_settings_limits_without_cpu_share
     docker.guests["old"].host_config.memory = docker.guests["old"].host_config.memory_swap = 256
     # When Start resumes it.
     await manager.start_container(agent)
-    # Then the update carries the settings values and Docker's default CPU weight.
+    # Then the update carries the untiered values and Docker's default CPU weight.
     assert docker.updates == [
         ("old", {"memory": 20, "memory_swap": 20, "cpus": 1.0, "pids_limit": 512, "cpu_shares": 1024})
     ]
@@ -255,7 +254,7 @@ async def test_resume_of_a_guest_that_left_its_tier_drops_the_tier_weight(env, m
     assert docker.starts == ["old"]
 
 
-@pytest.mark.parametrize("tiered", [False, True], ids=["settings", "tier"])
+@pytest.mark.parametrize("tiered", [False, True], ids=["untiered", "tier"])
 async def test_resume_with_unchanged_limits_does_not_update(env, monkeypatch, tiered):
     # Given a stopped guest already carrying exactly its target limits.
     manager, docker, agent = env

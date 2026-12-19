@@ -26,6 +26,7 @@ from app.services import (
     agent_materialize,
     agent_state_snapshot_restore,
     guest_admission as admission,
+    guest_limits,
     guest_readiness,
 )
 from app.services.agent_manager import AgentManager
@@ -34,6 +35,7 @@ from app.services.agent_start_store import start_store
 from app.services.agent_state_snapshot_restore import AgentStateRestoreError
 from app.services.guest_admission import GuestAdmissionError, GuestStartPreflightError, GuestStartStoppedError
 from app.services.guest_identity import AGENT_LABEL, GuestOwnershipError, guest_container_name
+from app.services.guest_limits import GuestLimits
 from app.services.workspace_mirror import MirrorMode, MirrorReconcileError, ReconcileReport
 from builtin_keyword_fakes import IncludeAllKeyword
 
@@ -195,7 +197,11 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(manager, "_materialize_agent_dir", materialize)
     monkeypatch.setattr(module.settings, "GOGCLI_ENABLED", False)
     monkeypatch.setitem(module.settings.__dict__, "OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES", 0)
-    monkeypatch.setattr(module.settings, "OPENCLAW_GUEST_MEMORY_LIMIT_BYTES", 20)
+    monkeypatch.setattr(
+        guest_limits,
+        "UNTIERED_GUEST_LIMITS",
+        GuestLimits(memory_bytes=20, cpus=1.0, cpu_shares=None, pids_limit=512, tier=None),
+    )
     docker.add(agent)
     return manager, docker, agent
 

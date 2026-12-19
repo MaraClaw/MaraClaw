@@ -9,7 +9,7 @@ import anyio
 import anyio.lowlevel
 import pytest
 
-from app.services import guest_admission
+from app.services import guest_admission, guest_limits
 from app.services.agent_setup_lock import drain_on_cancel, setup_workspace_lock
 from app.services.guest_admission import GuestAdmissionError
 from test_guest_start_replay import env, ready_guest
@@ -34,7 +34,9 @@ async def test_resume_refuses_target_limit_without_mutating_guest(env, monkeypat
     guest.host_config.memory = actual
     agent.status = "stopped"
     docker.add(replace(agent, id=uuid4(), container_id="other"), memory=256)
-    monkeypatch.setattr(guest_admission.settings, "OPENCLAW_GUEST_MEMORY_LIMIT_BYTES", 512)
+    monkeypatch.setattr(
+        guest_limits, "UNTIERED_GUEST_LIMITS", replace(guest_limits.UNTIERED_GUEST_LIMITS, memory_bytes=512)
+    )
     monkeypatch.setattr(guest_admission.settings, "OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES", aggregate)
     config = manager._agent_dir(agent.id) / "openclaw.json"
     config.write_text("retained config", encoding="utf-8")
@@ -58,7 +60,9 @@ async def test_resume_updates_guest_to_target_at_exact_capacity_before_start(env
     guest.state.status = state
     guest.host_config.memory = guest.host_config.memory_swap = actual
     docker.add(replace(agent, id=uuid4(), container_id="other"), memory=256)
-    monkeypatch.setattr(guest_admission.settings, "OPENCLAW_GUEST_MEMORY_LIMIT_BYTES", 512)
+    monkeypatch.setattr(
+        guest_limits, "UNTIERED_GUEST_LIMITS", replace(guest_limits.UNTIERED_GUEST_LIMITS, memory_bytes=512)
+    )
     monkeypatch.setattr(guest_admission.settings, "OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES", 768)
     start = docker.start
 

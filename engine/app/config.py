@@ -528,11 +528,7 @@ class Settings(BaseSettings):
     # Time an active task goal's update stamp, turns and tokens may all stay unchanged before it is paused and the task
     # goes back to pending. The supervisor keeps the clock in memory, so an engine restart restarts it.
     TASK_GOAL_STALL_SECONDS: float = Field(default=900.0, gt=0, le=86400, allow_inf_nan=False)
-    # Trial limits for guests of system agents and of agents with no organization (every organization's agents get
-    # their tier's). They apply on creation and when a stopped guest is resumed, never to running guests.
-    OPENCLAW_GUEST_MEMORY_LIMIT_BYTES: int = Field(default=2147483648, gt=0)
-    OPENCLAW_GUEST_CPUS: float = Field(default=1.0, gt=0)
-    OPENCLAW_GUEST_PIDS_LIMIT: int = Field(default=512, gt=0)
+    # Optional budget for the hard memory limits of all running guests together; 0 disables the check.
     OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES: int = Field(default=0, ge=0)
     # Log bound of newly created guests, passed only when the daemon's default logging driver is json-file or local.
     # Running and resumed guests keep the options they were created with.
@@ -552,12 +548,9 @@ class Settings(BaseSettings):
         from app.records.organization_plan import OrganizationGuestMemoryBytes
 
         capacity = self.OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES
-        largest = max(self.OPENCLAW_GUEST_MEMORY_LIMIT_BYTES, *OrganizationGuestMemoryBytes)
+        largest = max(OrganizationGuestMemoryBytes)
         if capacity and capacity < largest:
-            raise ValueError(
-                "Guest aggregate memory limit must cover the largest per-guest memory limit "
-                "(the configured default or the largest tier)"
-            )
+            raise ValueError("Guest aggregate memory limit must cover the largest tier's per-guest memory limit")
         return self
 
     # How OpenClaw guests reach this engine on the Docker network.
