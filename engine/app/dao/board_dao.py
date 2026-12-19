@@ -12,6 +12,7 @@ from app.core.json_types import (
     str_from_row,
     str_from_row_opt,
     uuid_from_row,
+    uuid_from_row_opt,
     uuid_list_from_rows,
 )
 from app.dao.agent_dao import VISIBLE_TO_USER_SQL
@@ -710,6 +711,16 @@ class BoardCommentDAO(BaseDAO[BoardCommentRecord]):
             kept, None if last is None else BoardCommentPosition(created_at=last.created_at, id=last.id)
         )
 
+    async def latest(self, ticket_id: UUID, board_id: UUID, limit: int) -> list[BoardCommentRecord]:
+        """The ticket's newest comments, newest first: ``limit`` of them, and one more when there are older ones."""
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT {self._select_list()} FROM {self.table} WHERE board_id = %(board)s AND ticket_id = %(ticket)s "
+                "ORDER BY created_at DESC, id DESC LIMIT %(lookahead)s",
+                {"board": board_id, "ticket": ticket_id, "lookahead": limit + 1},
+            )
+        return [self._from_row(row) for row in rows]
+
 
 @final
 class BoardMentionDAO(BaseDAO[BoardMentionRecord]):
@@ -766,6 +777,19 @@ class BoardMentionDAO(BaseDAO[BoardMentionRecord]):
             users=tuple(target for kind, target in found if kind is BoardMentionKind.USER),
             agents=tuple(target for kind, target in found if kind is BoardMentionKind.AGENT),
         )
+
+    async def agent_mentioners(self, tenant_id: UUID, ticket_id: UUID, agent_id: UUID) -> list[UUID | None]:
+        """Who made each mention of the agent on this ticket, in its description or in any of its comments, oldest first.
+
+        A mention keeps no author once that person is deleted: its entry is None. An agent not mentioned there has none.
+        """
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT created_by FROM {self.table} WHERE tenant_id = %(tenant_id)s AND ticket_id = %(ticket_id)s "
+                "AND target_kind = 'agent' AND target_id = %(agent_id)s ORDER BY created_at, id",
+                {"tenant_id": tenant_id, "ticket_id": ticket_id, "agent_id": agent_id},
+            )
+        return [uuid_from_row_opt(row["created_by"]) for row in rows]
 
     async def labels_for_sources(
         self, board_id: UUID, tenant_id: UUID, source_ids: Sequence[UUID]

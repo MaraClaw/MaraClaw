@@ -39,6 +39,7 @@ from app.services.workspace_collaboration import normalize_workspace_path
 
 from .agent_tool_exec import (
     _agent_tool_exec_a2a,
+    _agent_tool_exec_board,
     _agent_tool_exec_conversion,
     _agent_tool_exec_deploy,
     _agent_tool_exec_deploy_ops,
@@ -117,6 +118,7 @@ __all__ = [
     "TempWorkspaceManifestEntry",
     "_a2a_handle_openclaw",
     "_agent_tool_exec_a2a",
+    "_agent_tool_exec_board",
     "_agent_tool_exec_conversion",
     "_agent_tool_exec_feishu",
     "_agent_tool_exec_leftover",

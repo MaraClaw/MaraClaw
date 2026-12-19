@@ -7,7 +7,8 @@ other payload under it, or an id that another board or organization holds, is a 
 
 Every write goes through ``board_writes.lock_for_write``: what it names is locked, the board row is bumped (the first
 write of the transaction) and the writer's access is read again under it. A refusal after that is raised, and the
-request's rollback gives the version back, so the board version moves with every write and only with a write.
+request's rollback gives the version back, so the board version moves with every write and only with a write. An
+agent's edit of the text of the ticket it was handed goes through ``lock_for_agent_write`` instead (``patch_ticket_as_agent``).
 """
 
 from dataclasses import dataclass
@@ -30,10 +31,12 @@ from app.schemas.board_tickets import (
     BoardTicketWriteOut,
 )
 from app.services.board_access import BOARD_ADMINS, BoardCaller, forbidden, visible_board
+from app.services.board_agent_access import Granted
 from app.services.board_mentions import apply_mentions, wanted_targets
 from app.services.board_writes import (
     author_name,
     judge_place,
+    lock_for_agent_write,
     lock_for_write,
     make_slot,
     retry_position_conflicts,
@@ -265,6 +268,32 @@ async def patch_ticket(
                 title=updated.title,
                 refs=refs,
             )
+        return await write_out(updated, locked.version)
+
+
+async def patch_ticket_as_agent(grant: Granted, *, title: str | None, description: str | None) -> BoardTicketWriteOut:
+    """Change the title or the description of the ticket of ``grant``, whichever is sent, against the version it has now.
+
+    The ticket is read under the board row, so the edit never races a person's. It changes the text and nothing else: no
+    assignee, and no mention is read or written, so the ledger keeps what it says about the old text. An edit that
+    changes nothing writes nothing, as for a person.
+    """
+    async with connection_ctx() as db:
+        locked = await lock_for_agent_write(db, grant)
+        ticket = await board_ticket_dao.lock_in_board(grant.ticket.id, grant.board.id)
+        if ticket is None:
+            raise ticket_not_found()
+        changes: dict[str, object] = {}
+        if title is not None and title != ticket.title:
+            changes["title"] = title
+        if description is not None and description != ticket.description:
+            changes["description"] = description
+        if not changes:
+            await db.rollback()
+            return await write_out(ticket, locked.version - 1)
+        updated = await board_ticket_dao.update_if_version(ticket.id, grant.board.id, ticket.version, changes)
+        if updated is None:
+            raise await stale_or_gone(grant.board.id, ticket.id, locked.version - 1)
         return await write_out(updated, locked.version)
 
 

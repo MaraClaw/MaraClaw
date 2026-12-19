@@ -5,13 +5,14 @@ what an agent wrote, or a person who has since left, is never edited. Its author
 organization's remove it. The id is the client's and follows the rule of a ticket's: the same payload under an id the
 ticket already holds is answered with that comment (200), and any other payload, or an id that another ticket, board or
 organization holds, is a 409 that does not say which. Every write goes through ``board_writes.lock_for_write``, and a
-refusal after it is raised, so the request's rollback gives the board version back.
+refusal after it is raised, so the request's rollback gives the board version back. An agent's comment goes through
+``board_writes.lock_for_agent_write`` instead and reads no mentions.
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
@@ -30,9 +31,10 @@ from app.schemas.board_tickets import (
     BoardMentionOut,
 )
 from app.services.board_access import BOARD_ADMINS, BoardCaller, forbidden, visible_board
+from app.services.board_agent_access import Granted
 from app.services.board_mentions import apply_mentions, wanted_targets
 from app.services.board_tickets import ticket_on_board
-from app.services.board_writes import author_name, lock_for_write
+from app.services.board_writes import author_name, lock_for_agent_write, lock_for_write
 from app.services.coded_errors import conflict
 from app.services.page_cursor import decode_cursor, encode_cursor
 
@@ -175,6 +177,32 @@ async def create_comment(
                 refs=data.mentions,
             )
         return CreatedComment(await _write_out(comment, locked.version), created=True)
+
+
+async def create_agent_comment(grant: Granted, body: str) -> BoardCommentWriteOut:
+    """Write a comment as the agent of ``grant`` under a new id, once its grant is read again under the board row.
+
+    It reads no mentions, so an agent never notifies anyone or starts a run by writing and cannot mention its way into a
+    loop. The author is the agent, under the name it has now.
+    """
+    async with connection_ctx() as db:
+        locked = await lock_for_agent_write(db, grant)
+        comment = await board_comment_dao.insert(
+            {
+                "id": uuid4(),
+                "tenant_id": grant.board.tenant_id,
+                "board_id": grant.board.id,
+                "ticket_id": grant.ticket.id,
+                "author_kind": BoardCommentAuthorKind.AGENT,
+                "author_user_id": None,
+                "author_agent_id": grant.agent.id,
+                "author_name": locked.grant.agent.name,
+                "body": body,
+            }
+        )
+        if comment is None:
+            raise RuntimeError("A new comment id was already taken")
+        return await _write_out(comment, locked.version)
 
 
 async def patch_comment(

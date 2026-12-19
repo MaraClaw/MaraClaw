@@ -9,6 +9,9 @@ board is read again under that lock: a person taken off the board while the requ
 never reached it. The writer's role and active flag are the ones the request began with. A write that names nobody
 takes no organization or person lock at all, which keeps a move as short as the board row can be held.
 
+An agent's write names its own agent: it takes the organization and that agent as a mention of the agent would, then the
+board row, and reads the agent's grant again under that row (``lock_for_agent_write``).
+
 A place in a column is judged under the board row, so two writers never choose the same key for it. The unique key on
 a column's positions stays as a guard only: a clash is tried again a few times and then answered as a conflict.
 """
@@ -22,7 +25,7 @@ from uuid import UUID
 import anyio
 from fastapi import HTTPException
 
-from app.core.domain.boards import BoardAccess
+from app.core.domain.boards import BoardAccess, BoardMentionKind
 from app.dao.board_dao import board_column_dao
 from app.dao.board_placement import PlaceAt, Placement, PlacementQuery
 from app.db.connection import DbConnection
@@ -32,6 +35,7 @@ from app.records.board import BoardRecord, BoardTicketRecord
 from app.records.user import UserRecord
 from app.schemas.board_mentions import MentionRefIn
 from app.services.board_access import BoardCaller, access_for, board_not_found
+from app.services.board_agent_access import AgentRefusedError, Granted, Refused, agent_grant
 from app.services.board_mentions import lock_mention_targets
 from app.services.board_positions import generate_key_between, generate_n_keys_between, needs_rebalance
 from app.services.boards import lock_board
@@ -59,6 +63,14 @@ class LockedBoard:
 
 
 @dataclass(frozen=True, slots=True)
+class LockedAgentBoard:
+    """A board an agent's write has locked: the version the write moves it to and the grant as it stands under that lock."""
+
+    version: int
+    grant: Granted
+
+
+@dataclass(frozen=True, slots=True)
 class Slot:
     """Where a ticket goes: its key and, when that key was too long, the new key of every ticket that moves for it.
 
@@ -68,6 +80,23 @@ class Slot:
 
     key: str
     renumbered: tuple[tuple[UUID, str], ...]
+
+
+async def lock_board_for_write(
+    db: DbConnection,
+    board: BoardRecord,
+    *,
+    attached: Mapping[UUID, HTTPException | None] | None = None,
+    refs: Sequence[MentionRefIn] = (),
+) -> int:
+    """The locks every write to a board takes, in their one order: what it names, then the board row.
+
+    Gives the version the write moves the board to. Who may write is settled after it, under the row, by the caller: a
+    person by ``access_for`` (``lock_for_write``), an agent by its grant (``lock_for_agent_write``). ``attached`` and
+    ``refs`` are those of ``lock_mention_targets``.
+    """
+    await lock_mention_targets(db, board.tenant_id, refs, attached=attached)
+    return await lock_board(board.id, board.tenant_id)
 
 
 async def lock_for_write(
@@ -84,12 +113,28 @@ async def lock_for_write(
     with the refusal for them when their lock fails; see ``lock_mention_targets``. Call it inside the transaction that
     writes, before anything else is read that the write depends on.
     """
-    await lock_mention_targets(db, board.tenant_id, refs, attached=attached)
-    version = await lock_board(board.id, board.tenant_id)
+    version = await lock_board_for_write(db, board, attached=attached, refs=refs)
     access = await access_for(caller.user, board)
     if access is None:
         raise board_not_found()
     return LockedBoard(version=version, access=access)
+
+
+async def lock_for_agent_write(db: DbConnection, grant: Granted) -> LockedAgentBoard:
+    """Lock what an agent's write names, then the board row, then read the agent's grant again; refuse when it fails.
+
+    The write names its own agent, so ``lock_board_for_write``, the step a person's write takes too, locks what a mention
+    of that agent locks (the organization, then the agent) before the board row, and nobody else's: whoever mentioned the
+    agent is only read. The grant is read under the board row, where no write to the mentions of this board can commit,
+    so a mention taken back while the write waited for the row refuses it with ``AgentRefusedError``. That is raised, and
+    the request's rollback gives the board version back.
+    """
+    refs = [MentionRefIn(kind=BoardMentionKind.AGENT, id=grant.agent.id)]
+    version = await lock_board_for_write(db, grant.board, refs=refs)
+    settled = await agent_grant(grant.agent.id, grant.ticket.id)
+    if isinstance(settled, Refused):
+        raise AgentRefusedError(settled.reason)
+    return LockedAgentBoard(version=version, grant=settled)
 
 
 def author_name(user: UserRecord) -> str:
