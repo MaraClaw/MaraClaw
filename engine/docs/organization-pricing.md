@@ -208,7 +208,7 @@ Each plan also carries per-agent guest limits and a workspace disk allowance, ow
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Pro | 2 GiB | 1.5 | 1024 | 512 | 3 GiB |
 | Max | 3 GiB | 2.0 | 1536 | 768 | 5 GiB |
-| Ultra | 5 GiB | 3.0 | 2048 | 1024 | 8 GiB |
+| Ultra | 4 GiB | 3.0 | 2048 | 1024 | 8 GiB |
 
 Like every other plan field, a stored snapshot without these five fields, or with a value outside the enum, is refused when read: deployments start from a blank database, so there is no fill-in or compatibility parser. The guest limits apply when a guest is created and when a stopped guest resumes; workspace disk is a measured soft quota (host workspace directory plus the guest's writable layer) that refuses new human work while exceeded. It is separate from `storage_limit_bytes`, which counts managed S3 objects only (the mirrored guest files among them). Enforcement details, the system-agent fallback and the resource-pressure records used for upgrade suggestions: [guest-containers.md](guest-containers.md).
 
