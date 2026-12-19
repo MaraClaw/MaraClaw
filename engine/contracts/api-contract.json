@@ -3903,6 +3903,118 @@
           "UNAVAILABLE"
         ]
       },
+      "BoardAccess": {
+        "description": "What a person may do on one board; an organization admin reaches every board of the organization.",
+        "enum": [
+          "org_admin",
+          "board_admin",
+          "board_member"
+        ],
+        "title": "BoardAccess",
+        "type": "string"
+      },
+      "BoardCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "BoardCreate",
+        "type": "object"
+      },
+      "BoardOut": {
+        "description": "One board and what the caller may do on it.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/BoardAccess"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "version",
+          "created_at",
+          "role"
+        ],
+        "title": "BoardOut",
+        "type": "object"
+      },
+      "BoardRename": {
+        "additionalProperties": false,
+        "description": "The whole body of a rename is the new name, trimmed like a create's.",
+        "properties": {
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "BoardRename",
+        "type": "object"
+      },
+      "BoardsStatusOut": {
+        "description": "The organization's board numbers beside the boards the caller reaches; ``enabled`` is the platform admin's switch.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BoardOut"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "limit": {
+            "description": "Boards the organization's tier allows.",
+            "title": "Limit",
+            "type": "integer"
+          },
+          "used": {
+            "description": "Boards the organization holds, whether or not the caller reaches them.",
+            "title": "Used",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled",
+          "limit",
+          "used",
+          "items"
+        ],
+        "title": "BoardsStatusOut",
+        "type": "object"
+      },
       "Body_submit_organization_admission_api_organization_admissions_post": {
         "properties": {
           "file": {
@@ -6263,6 +6375,21 @@
           "hidden_sections"
         ],
         "title": "CompanyAgentSectionsUpdate",
+        "type": "object"
+      },
+      "CompanyBoards": {
+        "additionalProperties": false,
+        "description": "Whether the Kanban boards feature is on for the company; off until a platform admin turns it on.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "CompanyBoards",
         "type": "object"
       },
       "CompanyConfigOperations": {
@@ -23279,6 +23406,112 @@
         ]
       }
     },
+    "/api/admin/companies/{company_id}/boards": {
+      "get": {
+        "description": "Whether the Kanban boards feature is on for the company; it is off until a platform admin turns it on.",
+        "operationId": "get_2f6170692f61646d696e2f636f6d70616e6965732f7b636f6d70616e795f69647d2f626f61726473",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "company_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Company Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompanyBoards"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Company Boards Route",
+        "tags": [
+          "admin"
+        ]
+      },
+      "put": {
+        "description": "Turn boards on or off for the company; every board is kept while they are off.",
+        "operationId": "put_2f6170692f61646d696e2f636f6d70616e6965732f7b636f6d70616e795f69647d2f626f61726473",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "company_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Company Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompanyBoards"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompanyBoards"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Update Company Boards Route",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
     "/api/admin/companies/{company_id}/runtime": {
       "get": {
         "operationId": "get_2f6170692f61646d696e2f636f6d70616e6965732f7b636f6d70616e795f69647d2f72756e74696d65",
@@ -36911,6 +37144,224 @@
         "summary": "Unbind Identity",
         "tags": [
           "auth"
+        ]
+      }
+    },
+    "/api/boards": {
+      "get": {
+        "description": "Whether boards are on, the organization's limit and use, and the boards the caller reaches with their role.",
+        "operationId": "get_2f6170692f626f61726473",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardsStatusOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Boards Status",
+        "tags": [
+          "boards"
+        ]
+      },
+      "post": {
+        "description": "Organization admins only; 409 ``board_limit_reached`` at the tier's limit and ``board_name_taken`` on a name.",
+        "operationId": "post_2f6170692f626f61726473",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BoardCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Post Board",
+        "tags": [
+          "boards"
+        ]
+      }
+    },
+    "/api/boards/{board_id}": {
+      "delete": {
+        "description": "Organization admins only; the board goes with its columns, tickets and members, and its slot is free again.",
+        "operationId": "delete_2f6170692f626f617264732f7b626f6172645f69647d",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Remove Board",
+        "tags": [
+          "boards"
+        ]
+      },
+      "get": {
+        "description": "A board the caller reaches; every other board, another organization's included, is 404.",
+        "operationId": "get_2f6170692f626f617264732f7b626f6172645f69647d",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Board",
+        "tags": [
+          "boards"
+        ]
+      },
+      "patch": {
+        "description": "Organization admins only; 403 for someone who reaches the board without being one.",
+        "operationId": "patch_2f6170692f626f617264732f7b626f6172645f69647d",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BoardRename"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Patch Board",
+        "tags": [
+          "boards"
         ]
       }
     },
