@@ -153,6 +153,7 @@ class Runtime:
                 PROGRESS_BUDGET_SECONDS as AUTH_EMAIL_BUDGET_SECONDS,
                 start_auth_email_worker,
             )
+            from app.services.board_dispatch_worker import run_pass as recover_board_dispatch
             from app.services.broadcast_email_worker import (
                 PROGRESS_BUDGET_SECONDS as BROADCAST_EMAIL_BUDGET_SECONDS,
                 start_broadcast_email_worker,
@@ -246,6 +247,7 @@ class Runtime:
                 ("wecom_kf", recover_wecom_kf, restarts),
                 ("chat_goal", partial(recover_goals, draining), restarts),
                 ("okr_outreach", partial(recover_outreach, draining), restarts),
+                ("board_dispatch", partial(recover_board_dispatch, draining), restarts),
             ):
                 self.tasks.start_supervised(
                     name,

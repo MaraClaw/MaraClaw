@@ -32,6 +32,7 @@ from app.schemas.board_tickets import (
 )
 from app.services.board_access import BOARD_ADMINS, BoardCaller, forbidden, visible_board
 from app.services.board_agent_access import Granted
+from app.services.board_dispatch_accept import queue_dispatches
 from app.services.board_mentions import apply_mentions, wanted_targets
 from app.services.board_tickets import ticket_on_board
 from app.services.board_writes import author_name, lock_for_agent_write, lock_for_write
@@ -166,8 +167,8 @@ async def create_comment(
             await db.rollback()
             return await _repeat(board, ticket_id, await board_comment_dao.get(data.id), data, locked.version - 1)
         if data.mentions:
-            # The agents it reports as new are for the board dispatcher, which reads them here.
-            _ = await apply_mentions(
+            # The agents it reports as new are queued for the board dispatcher in this same transaction.
+            mentioned = await apply_mentions(
                 db,
                 board=board,
                 ticket_id=ticket.id,
@@ -175,6 +176,14 @@ async def create_comment(
                 author=caller.user,
                 title=ticket.title,
                 refs=data.mentions,
+            )
+            await queue_dispatches(
+                db,
+                board=board,
+                ticket_id=ticket.id,
+                source_id=comment.id,
+                author=caller.user,
+                agent_ids=mentioned.new_agent_ids,
             )
         return CreatedComment(await _write_out(comment, locked.version), created=True)
 
@@ -228,7 +237,7 @@ async def patch_comment(
         edited = await board_comment_dao.edit(comment.id, ticket.id, board.id, data.body)
         if edited is None:
             raise comment_not_found()
-        _ = await apply_mentions(
+        mentioned = await apply_mentions(
             db,
             board=board,
             ticket_id=ticket.id,
@@ -236,6 +245,14 @@ async def patch_comment(
             author=caller.user,
             title=ticket.title,
             refs=data.mentions,
+        )
+        await queue_dispatches(
+            db,
+            board=board,
+            ticket_id=ticket.id,
+            source_id=comment.id,
+            author=caller.user,
+            agent_ids=mentioned.new_agent_ids,
         )
         return await _write_out(edited, locked.version)
 

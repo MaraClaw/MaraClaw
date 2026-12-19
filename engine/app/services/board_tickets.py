@@ -32,6 +32,7 @@ from app.schemas.board_tickets import (
 )
 from app.services.board_access import BOARD_ADMINS, BoardCaller, forbidden, visible_board
 from app.services.board_agent_access import Granted
+from app.services.board_dispatch_accept import queue_dispatches
 from app.services.board_mentions import apply_mentions, wanted_targets
 from app.services.board_writes import (
     author_name,
@@ -202,8 +203,8 @@ async def create_ticket(caller: BoardCaller, board_id: UUID, data: BoardTicketCr
                 await db.rollback()
                 return await _repeat(board, await board_ticket_dao.get(data.id), data, locked.version - 1)
             if data.mentions:
-                # The agents it reports as new are for the board dispatcher, which reads them here.
-                _ = await apply_mentions(
+                # The agents it reports as new are queued for the board dispatcher in this same transaction.
+                mentioned = await apply_mentions(
                     db,
                     board=board,
                     ticket_id=ticket.id,
@@ -211,6 +212,14 @@ async def create_ticket(caller: BoardCaller, board_id: UUID, data: BoardTicketCr
                     author=caller.user,
                     title=ticket.title,
                     refs=data.mentions,
+                )
+                await queue_dispatches(
+                    db,
+                    board=board,
+                    ticket_id=ticket.id,
+                    source_id=ticket.id,
+                    author=caller.user,
+                    agent_ids=mentioned.new_agent_ids,
                 )
             return CreatedTicket(await write_out(ticket, locked.version), created=True)
 
@@ -259,7 +268,7 @@ async def patch_ticket(
         if updated is None:
             raise await stale_or_gone(board.id, ticket.id, locked.version - 1)
         if refs is not None:
-            _ = await apply_mentions(
+            mentioned = await apply_mentions(
                 db,
                 board=board,
                 ticket_id=ticket.id,
@@ -267,6 +276,14 @@ async def patch_ticket(
                 author=caller.user,
                 title=updated.title,
                 refs=refs,
+            )
+            await queue_dispatches(
+                db,
+                board=board,
+                ticket_id=ticket.id,
+                source_id=ticket.id,
+                author=caller.user,
+                agent_ids=mentioned.new_agent_ids,
             )
         return await write_out(updated, locked.version)
 

@@ -1686,6 +1686,35 @@ async def test_drain_during_okr_outreach_stops_the_next_claim(monkeypatch: pytes
         await runtime.stop()
 
 
+async def test_drain_during_board_dispatch_stops_the_next_claim(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given the worker role running the real board dispatch pass, whose run starts a drain when it ends.
+    path = RECOVERY_PASSES["board_dispatch"]
+    module = importlib.import_module(path.removesuffix(".run_pass"))
+    real_pass = module.run_pass
+    runtime = worker_runtime(monkeypatch, Pacing(), {})
+    monkeypatch.setattr(path, real_pass)
+    claimed = AsyncMock(side_effect=[SimpleNamespace(attempts=1), None])
+    finished = asyncio.Event()
+
+    async def finish(_claim: object) -> None:
+        runtime.begin_drain()
+        finished.set()
+
+    monkeypatch.setattr(module, "fail_exhausted", AsyncMock())
+    monkeypatch.setattr(module.board_dispatch_dao, "claim", claimed)
+    monkeypatch.setattr(module, "process_dispatch", finish)
+
+    # When the role starts and the first run ends.
+    await runtime.start(parse_process_roles("worker"))
+    try:
+        await asyncio.wait_for(finished.wait(), 2)
+
+        # Then no second claim was taken once the drain began.
+        claimed.assert_awaited_once()
+    finally:
+        await runtime.stop()
+
+
 @pytest.mark.parametrize(
     ("worker", "failure"),
     [
