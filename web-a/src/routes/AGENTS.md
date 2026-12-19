@@ -20,7 +20,8 @@ Admin path table + RBAC gates. Parent: `../../AGENTS.md`. Screens: `../pages/AGE
 | `/invitations` | `InvitationsRoute`: `canManageInvitations` (`org_admin`, not PA, has tenant) | invitations form + history |
 | `/agent-deletion-requests` `/agent-deletion-requests/:id` | `AgentDeletionReviewRoute`: `canReviewAgentDeletions` (active `org_admin`, not PA, has tenant) | deletion queue, detail + approval |
 | `/clawbook` | `ClawbookRoute`: `canViewClawbook` (active `org_admin`, not PA, has tenant) | read-only org posts, lazy comments |
-| `/boards` | `BoardsRoute`: `canManageBoards` (active `org_admin`, not PA, has tenant); everyone else is redirected to `/` | `BoardsPage` (lazy): the organization's quota, create, rename, delete and board admins; a turned-off organization sees only a notice. There is no `/boards/:boardId` route yet, so an engine board link (`/boards/<id>`) reaches the `*` redirect |
+| `/boards` | `BoardsRoute`: `canManageBoards` (active `org_admin`, not PA, has tenant); everyone else is redirected to `/` | `BoardsPage` (lazy): the organization's quota, create, rename, delete and board admins; a turned-off organization sees only a notice; each row's Open link goes to the board view |
+| `/boards/:boardId` | same `BoardsRoute` gate | `BoardPage` (lazy): columns, tickets, comments and board settings; `?ticket=<id>` opens a ticket sheet, so an engine board link or notification (`/boards/<id>?ticket=<id>`) lands on it |
 | `/payments` | `TransferReviewRoute`: active PA; one "Payments" nav entry (`paymentReviewOnly`) | `payments.tsx`: `?tab=transfers` (default), `capacity`, `admissions`, `settings`; admissions/settings require the active genesis PA. Payment settings is a separate tab. |
 | `/transfer-payments` `/capacity-payments` | same gates as their details | redirect (replace) to `/payments` and `/payments?tab=capacity` |
 | `/transfer-payments/:id` | `TransferReviewRoute`: active PA only | payment detail + decision |

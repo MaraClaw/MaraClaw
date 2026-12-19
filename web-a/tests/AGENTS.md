@@ -18,7 +18,8 @@ npm test
 ## What CI runs
 
 - `../../.github/workflows/frontend-ci.yml`, `web-a` matrix entry: `contracts:check`, then Unit tests (`npm test`) on Node `26.15.1`.
-- The separate `admin-browser` job runs `npm run test:e2e` for company validation/submission, payment aliases, admin access, the company runtime measurement status and managed storage charges, the windowed Users roster, the paged department directory and the Boards page with the company Boards switch. Legacy standalone browser QA files remain outside CI; browser evidence from those files does not imply CI execution.
+- Board view Node tests (`board-*.test.ts`, `boards-query.test.ts`) mirror web-e's: pure helpers, client calls against a mocked `globalThis.fetch` (`board-ticket-fixture.ts` `serve()`) and query/mutation options on a real `QueryClient`; `boards-query.test.ts` pins the `['admin-boards', tenant, ...]` key prefix.
+- The separate `admin-browser` job runs `npm run test:e2e` for company validation/submission, payment aliases, admin access, the company runtime measurement status and managed storage charges, the windowed Users roster, the paged department directory, the Boards page with the company Boards switch and the board view (`e2e/board-view.spec.ts`; its `board-view-fixture.ts` builds `boardView(tickets)` for `api.boards`, whose `view` hook in `synthetic-boards.ts` answers columns, tickets, comments, versions and mentions). The dev server runs React StrictMode, which aborts each column's first page read once, so the 1,000-ticket scenario counts only reads the page did not abandon. Legacy standalone browser QA files remain outside CI; browser evidence from those files does not imply CI execution.
 
 ## Conventions
 

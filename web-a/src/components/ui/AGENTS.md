@@ -1,6 +1,6 @@
 # UI primitives
 
-Scope: 13 source files, including styled controls, composition primitives and the select-options helper.
+Scope: 15 source files, including styled controls, composition primitives and the select-options helper.
 
 ## Files
 
@@ -17,6 +17,8 @@ Scope: 13 source files, including styled controls, composition primitives and th
 - `select-options.ts`: `useSelectOptions` snapshots native options; `SelectNativeTrigger` adapts trigger input.
 - `separator.tsx`: orientation-aware Radix separator.
 - `switch.tsx`: styled Radix switch (`role="switch"`); label it with `<Label htmlFor>`.
+- `textarea.tsx`: styled native textarea with the `Input` tokens.
+- `tooltip.tsx`: `IconTooltip`, a hover/focus label for an icon-only control; the wrapper span keeps it reachable when the control is disabled, the control still needs its own `aria-label`.
 
 ## Invariants
 
