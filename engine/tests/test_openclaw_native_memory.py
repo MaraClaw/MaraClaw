@@ -70,7 +70,7 @@ const server = createServer((req, res) => {
       reply = { content: "proof-final" };
     } else if (user.includes("remember-marker")) {
       reply = toolCall("knowledge_remember", { requestId: randomUUID(),
-        attribution: "proof user A", excerpt: "User A: we chose option zircon-B because it ships sooner.",
+        attribution: "proof user A", excerpt: "we chose option zircon-B because it ships sooner.",
         items: [{ text: "Chose option zircon-B because it ships sooner.", kind: "decision" }] });
     } else if (user.includes("grep-marker")) {
       reply = toolCall("knowledge_grep", { query: "zircon" });
