@@ -26,6 +26,7 @@ from app.core.session_cache import (
 )
 from app.core.single_flight import SingleFlight
 from app.dao.base import BaseDAO, as_uuid
+from app.dao.board_release_sql import release_user_from_boards
 from app.dao.mention_patterns import like_patterns
 from app.dao.projection_contracts import UserGenerationsProjection, UserNameAvatarProjection
 from app.records.identity import IdentityRecord
@@ -364,6 +365,8 @@ class UserDAO(BaseDAO[UserRecord]):
                     await db.execute(
                         "DELETE FROM local_department_memberships WHERE user_id = %(id)s", {"id": db_obj.id}
                     )
+                if db_obj.tenant_id is not None and target_tenant != db_obj.tenant_id:
+                    await release_user_from_boards(db, db_obj.id, db_obj.tenant_id)
             updated = await super().update(db_obj=db_obj, obj_in=obj_in)
             await bump_user_session(updated.id)
             if db is not None and {"tenant_id", "role", "is_active"}.intersection(obj_in):
