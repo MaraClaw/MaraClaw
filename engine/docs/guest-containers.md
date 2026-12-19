@@ -281,7 +281,7 @@ is handled by the form of its reference, the same rule
 
 | Missing reference | Outcome |
 |---|---|
-| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.12.14`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
+| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.12.15`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
 | Namespaced/registry or digest-pinned reference | Pulled once, bounded by `OPENCLAW_GUEST_IMAGE_PULL_TIMEOUT_SECONDS`. A failed or timed-out pull fails the start with `runtime_failed` |
 
 A refusal is logged as a warning with the image reference and its cause. A Docker
@@ -1159,11 +1159,17 @@ support reasoning (the guest now sends the explicit off signal, `reasoning: {"ef
 `enable_thinking: false` or `thinking: {"type": "disabled"}`, which such a model may reject;
 the engine's own client sends the same fields).
 
-Generated keys pin three OpenClaw 2026.12.1 defaults. `tools.codeMode` is `false` because Code Mode defaults to
-`auto` for models whose catalog entry prefers it and ignores `tools.toolSearch.exclude`, which would hide
-`knowledge_remember`, `knowledge_grep`, `knowledge_lookup`, `knowledge_record` and `deep_research` from the model
-(knowledge saves would regress to `MEMORY.md`, and the Tavily and `deep_research` guidance assumes Tool Search plus
-`exec`).
+The engine sets `tools.codeMode` to `{"enabled": true, "executor": "quickjs"}` for tool-capable embedded runs,
+rather than relying on the model catalog's `auto` preference. Code Mode replaces Tool Search, not tool policy:
+denials and session visibility still apply. `tools.toolSearch.exclude` remains for runs that use Tool Search.
+On `arm64-openclaw:2026.12.14` the generated config passes `openclaw config validate` with `OPENCLAW_STATE_DIR`
+set. See [guest session identity](shared-openclaw-runtime.md#guest-session-identity) for how the model calls
+Knowledge and research tools and how the guest memory test checks session isolation.
+
+Reload is asynchronous. In a 2026.12.14 guest, the first turn after replacing `tools.codeMode: false` still
+offered Tool Search. After reload, the same conversation saved a fact through Code Mode and a new conversation
+recalled it through Code Mode. Neither a new agent nor a manual restart was needed.
+
 Skill Workshop is bundled and on: a skill it learns belongs to the agent, so on a shared agent a skill written from
 one user's private conversation would be loaded by every user. `plugins.entries.skill-workshop.config.autonomous.mode`
 is `"off"` (no background review, and per the plugin docs no cleanup of learned skills) and `skill_workshop` is in
@@ -1186,14 +1192,15 @@ found the tool and `dispatch_action` reached its argument validation. A 2026.12.
 On a running guest these keys, like `gateway.controlUi.enabled`, hot-apply when the engine replaces
 `openclaw.json`: no gateway restart (lab: same process, `RestartCount` 0). While a turn is in flight OpenClaw
 defers the whole batch (the plugin entry waits for retained work) and applies it by itself once the guest is idle,
-so a busy guest takes the new keys after its turn. The 2026.11.13 rollback image starts with the same generated
-config and passes its config validation.
+so a busy guest takes the new keys after its turn. The 2026.11.13 rollback image started with the generated config of
+that time and passed its config validation. These labs ran with `tools.codeMode` set to `false`; the 2026.11.13 and
+2026.12.1 images were not run with QuickJS.
 
 Four more generated keys bound what an agent can open, schedule or spend in a 2 GiB guest; Swarm is left out on purpose
-(below the list). The whole generated config validates with no warnings on 2026.12.1 and on the 2026.11.13 rollback
-image, and a 2026.11.13 guest started with it and answered a turn (lab). In OpenClaw's reload table `skills` is a
-no-action row and `tools` and `agents.defaults` are hot rows, so none of the four should restart a running gateway;
-that comes from the table: the lab guests started with this config, and none had it applied while running.
+(below the list). With Code Mode off, the whole generated config validated with no warnings on 2026.12.1
+and on the 2026.11.13 rollback image, and a 2026.11.13 guest started with it and answered a turn (lab). In OpenClaw's
+reload table `skills` is a no-action row and `tools` and `agents.defaults` are hot rows, so none of the four should
+restart a running gateway. The lab guests started with this config; none had it applied while running.
 
 - `skills.entries` disables the bundled `control-ui` and `create-template` skills: the dashboard is off and
   create-template needs a person in the Control UI. Both images ship both, so the catalog drops from 70 to 68 skills.
@@ -1238,10 +1245,11 @@ guest-owned, so an agent that edits its own config can override them (a per-agen
 work started through `exec` is not governed by any of them.
 
 MCP servers added or removed on a running guest (`agent_mcp_sync`, an atomic replace of `openclaw.json`) also
-hot-apply without a restart. OpenClaw freezes each session's tool definitions at its first request, but MCP tools
-sit behind Tool Search (`tools.toolSearch.exclude` names only non-MCP tools), so a session that already
-had a turn receives the new catalog as an appended `System prompt update.` item and calls the tool through
-`dispatch_action`; a removed server's tool id then answers "Unknown tool id". Every conversation that uses an MCP
+hot-apply without a restart, as recorded with Code Mode off. OpenClaw freezes each session's tool definitions at its
+first request, but MCP tools then sat behind Tool Search (`tools.toolSearch.exclude` names only non-MCP tools), so a
+session that already had a turn received the new catalog as an appended `System prompt update.` item and called the
+tool through `dispatch_action`; a removed server's tool id then answered "Unknown tool id". Under Code Mode the model
+reaches MCP tools through the `MCP` namespace and `catalog.search(...)`. Every conversation that uses an MCP
 tool starts its own stdio process for the server, so memory use grows with the number of concurrent conversations
 on a 2 GiB guest.
 
