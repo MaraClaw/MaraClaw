@@ -20,7 +20,8 @@ Scope: query-option factories, context providers, session ownership and consumer
 - `resource-pressure-options.ts`: parsed-filter summary (single-company detail), company summary pages keyed by filters and cursor (`'summary-page'`) and cursor-page episode reads (`['admin-resource-pressure', ...]`, `retry: false`).
 - `organization-plan-options.ts`: the public plan catalog read (`['organization-plans']`, `retry: false`) behind the create-company form's plan summaries.
 - `clawbook-options.ts`: Clawbook post pages and per-post comment pages (infinite, cursor `null` first, no retry).
-- `company-options.ts`: company reads and mutations; `companyRuntimeOptions` keys runtime pages by company and cursor, forwards the signal and disables retries. Picker reads live under `['admin-companies', 'options', ...]`: `companyOptionsBrowseOptions` (infinite, load more by `next_cursor`), `companyOptionsSearchOptions(q)` (one ranked page keyed by the trimmed query, skipped when empty, no load more) and `companyOptionByIdOptions(id)` (`getTenant`, 404 is `null`, a non-UUID is never sent; `isCompanyId`).
+- `board-options.ts`: `boardKeys` (tenant-keyed: status, admins, candidates), the status read, the admins read and the infinite candidates read (`retry: false`; admins and candidates `gcTime: 0`), and the create, rename, delete and set-admins mutations, whose `onSuccess` returns the invalidation so a dialog stays pending until the list is fresh. `markBoardsDisabled` flips the cached status to turned off after a 403 `boards_disabled`.
+- `company-options.ts`: company reads and mutations; `companyRuntimeOptions` keys runtime pages by company and cursor, forwards the signal and disables retries. `companyBoardsOptions(companyId)` reads the company's boards switch (`['admin-companies', 'boards', companyId]`, skipped without an id). Picker reads live under `['admin-companies', 'options', ...]`: `companyOptionsBrowseOptions` (infinite, load more by `next_cursor`), `companyOptionsSearchOptions(q)` (one ranked page keyed by the trimmed query, skipped when empty, no load more) and `companyOptionByIdOptions(id)` (`getTenant`, 404 is `null`, a non-UUID is never sent; `isCompanyId`).
 
 ### Providers
 - `use-auth.tsx`: `AuthProvider`, `useAuth` and `useSessionCurrent`. It imports `lib/auth-api.ts` on demand (`retryingImport`), so the stored-session check and login wait for that chunk; a failed download fails them like a failed request.
@@ -35,6 +36,7 @@ Scope: query-option factories, context providers, session ownership and consumer
 ### Consumer hooks
 - `use-admissions.ts`, `use-agent-deletions.ts`: role-gated reads and session-owned decisions.
 - `use-clawbook.ts`: read-only Clawbook posts and comments, gated by `canViewClawbook` and no lock; comments load only while open.
+- `use-boards.ts`: `useBoardsStatus` (gated by `canManageBoards` and no password-change lock) and `useBoardsDisabledFallback`, which routes a 403 `boards_disabled` from any boards read to `markBoardsDisabled`.
 - `use-organization-admissions.ts`: active genesis PA reads, decisions and credentials-email retry; password-change locks disable access.
 - `use-notifications.ts`: gated notification reads and session-owned read/archive mutations.
 - `use-transfer-reviews.ts`: `useTransferReviewAccess` capability plus gated payment reads and decisions.
