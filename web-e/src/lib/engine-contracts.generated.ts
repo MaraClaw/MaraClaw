@@ -1000,9 +1000,9 @@ export const OrganizationGuestCpuShares = { PRO: 1024, MAX: 1536, ULTRA: 2048 } 
 export const OrganizationGuestCpuSharesSchema = z.intersection(z.union([z.literal(1024), z.literal(1536), z.literal(2048)]), z.number().refine(Number.isInteger));
 export type OrganizationGuestCpuShares = z.infer<typeof OrganizationGuestCpuSharesSchema>;
 
-export const OrganizationGuestMemoryBytesValues = [2147483648,3221225472,5368709120] as const;
-export const OrganizationGuestMemoryBytes = { PRO: 2147483648, MAX: 3221225472, ULTRA: 5368709120 } as const;
-export const OrganizationGuestMemoryBytesSchema = z.intersection(z.union([z.literal(2147483648), z.literal(3221225472), z.literal(5368709120)]), z.number().refine(Number.isInteger));
+export const OrganizationGuestMemoryBytesValues = [2147483648,3221225472,4294967296] as const;
+export const OrganizationGuestMemoryBytes = { PRO: 2147483648, MAX: 3221225472, ULTRA: 4294967296 } as const;
+export const OrganizationGuestMemoryBytesSchema = z.intersection(z.union([z.literal(2147483648), z.literal(3221225472), z.literal(4294967296)]), z.number().refine(Number.isInteger));
 export type OrganizationGuestMemoryBytes = z.infer<typeof OrganizationGuestMemoryBytesSchema>;
 
 export const OrganizationGuestMillicpusValues = [1500,2000,3000] as const;
