@@ -102,9 +102,8 @@ async def assert_start_active(operation_id: UUID | None) -> None:
         raise GuestStartStoppedError(reason)
 
 
-def _check_capacity(client: DockerClient, agent: AgentRecord, memory_limit: int | None = None) -> None:
-    requested = settings.OPENCLAW_GUEST_MEMORY_LIMIT_BYTES if memory_limit is None else memory_limit
-    if requested <= 0:
+def _check_capacity(client: DockerClient, agent: AgentRecord, memory_limit: int) -> None:
+    if memory_limit <= 0:
         raise GuestAdmissionError("guest_memory_unbounded", "Guest has no hard memory limit")
     guests = client.container.list(
         all=True,
@@ -126,7 +125,7 @@ def _check_capacity(client: DockerClient, agent: AgentRecord, memory_limit: int 
         if memory <= 0:
             raise GuestAdmissionError("guest_memory_unbounded", "Another running guest has no hard memory limit")
         used += memory
-    if used + requested > settings.OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES:
+    if used + memory_limit > settings.OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES:
         raise GuestAdmissionError("guest_memory_capacity_exceeded", "Guest aggregate memory capacity is exhausted")
 
 
@@ -136,7 +135,7 @@ async def guest_admission(
     agent: AgentRecord,
     agents_root: Path,
     *,
-    memory_limit: int | None = None,
+    memory_limit: int,
     operation_id: UUID | None = None,
 ) -> AsyncGenerator[None]:
     await assert_start_active(operation_id)

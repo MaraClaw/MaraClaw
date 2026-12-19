@@ -130,7 +130,7 @@ class OrganizationGuestMemoryBytes(IntEnum):
 
     PRO = 2_147_483_648
     MAX = 3_221_225_472
-    ULTRA = 5_368_709_120
+    ULTRA = 4_294_967_296
 
 
 class OrganizationGuestMillicpus(IntEnum):

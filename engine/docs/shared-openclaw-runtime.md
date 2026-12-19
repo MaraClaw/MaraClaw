@@ -63,8 +63,10 @@ admission after acquiring their agent's semaphore. This limit is per engine
 process;
 database claim guards enforce one delivered turn per lane across processes.
 Real parallelism is also bounded by OpenClaw's `agents.defaults.maxConcurrent`
-(default `max(8, CPUs x 4)`) and `OPENCLAW_GUEST_CPUS` (default 1.0).
-Guest resource limits apply only when creating a new or replacement guest.
+(default `max(8, CPUs x 4)`) and by the agent's tier CPU allowance (the tier table in
+[guest-containers.md](guest-containers.md#guest-limits)).
+Guest resource limits apply when a guest is created or replaced and when a stopped guest
+resumes; a running guest is never updated.
 The required worker loop
 `openclaw_dispatch_reconciler` wakes pending lane heads in keyset pages of 50, with a
 one-second scan interval. A page walks the partial `ix_gateway_messages_pending_order`

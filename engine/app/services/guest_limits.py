@@ -5,12 +5,9 @@ from typing import TypedDict
 
 from pywhales.components.container.models import ContainerHostConfig
 
-from app.config import get_settings
 from app.records.agent import AgentRecord
 from app.records.organization_plan import OrganizationPlanId
 from app.services.organization_plans import plan_for, tier_for_tenant
-
-settings = get_settings()
 
 _NANO_CPUS_PER_CPU = 1_000_000_000
 DOCKER_DEFAULT_CPU_SHARES = 1024
@@ -44,8 +41,20 @@ class GuestLimits:
         return DOCKER_DEFAULT_CPU_SHARES if self.cpu_shares is None else self.cpu_shares
 
 
+_PRO_PLAN = plan_for(OrganizationPlanId.PRO)
+# Limits of guests that no tier governs (system agents, agents with no organization): the Pro tier's memory, CPUs and
+# PIDs, Docker's default CPU weight and no tier.
+UNTIERED_GUEST_LIMITS = GuestLimits(
+    memory_bytes=int(_PRO_PLAN.guest_memory_bytes),
+    cpus=int(_PRO_PLAN.guest_millicpus) / 1000,
+    cpu_shares=None,
+    pids_limit=int(_PRO_PLAN.guest_pids_limit),
+    tier=None,
+)
+
+
 async def resolve_guest_limits(agent: AgentRecord) -> GuestLimits:
-    """Tier limits of the agent's organization; system agents and agents with no organization use the global settings.
+    """Tier limits of the agent's organization; system agents and agents with no organization get the untiered ones.
 
     ``is_system`` is checked first: the system organizations are tier-governed, but their system agents are not.
     """
@@ -59,13 +68,7 @@ async def resolve_guest_limits(agent: AgentRecord) -> GuestLimits:
             pids_limit=int(plan.guest_pids_limit),
             tier=tier,
         )
-    return GuestLimits(
-        memory_bytes=settings.OPENCLAW_GUEST_MEMORY_LIMIT_BYTES,
-        cpus=settings.OPENCLAW_GUEST_CPUS,
-        cpu_shares=None,
-        pids_limit=settings.OPENCLAW_GUEST_PIDS_LIMIT,
-        tier=None,
-    )
+    return UNTIERED_GUEST_LIMITS
 
 
 def limits_differ(host_config: ContainerHostConfig, limits: GuestLimits) -> bool:

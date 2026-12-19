@@ -2,6 +2,8 @@
 
 Research date: November 14, 2026. Currency: USD, excluding tax. Region: Asia Pacific (Singapore), `ap-southeast-1`, unless stated otherwise. This note records why MaraClaw's commercial terms were re-priced around agents, and how its OpenClaw guests fit on AWS. The terms themselves, and what the engine enforces, live in [organization-pricing.md](organization-pricing.md). Guest limits, the workspace disk quota and resource-pressure records live in [guest-containers.md](guest-containers.md).
 
+Update, December 19, 2026: the Ultra tier's guest memory was lowered from 5 GiB to 4 GiB, and every Ultra EC2 figure below was recomputed with the same method. Fargate prices are unchanged.
+
 ## Guests cannot run on Fargate as built
 
 The engine drives every agent's OpenClaw guest through the Docker CLI on the host's Docker socket (`app/services/guest_*.py`, launched by `start-from-docker.sh`). Fargate offers none of what that needs:
@@ -24,9 +26,9 @@ Fargate prices are AWS's published price file (`AmazonECS/current/ap-southeast-1
 | --- | ---: | ---: | ---: |
 | Pro (2 GiB) | $36 (1 vCPU / 2 GB) or $72 (2 vCPU / 4 GB) | $13.8 (30 per host) | $9.5 |
 | Max (3 GiB) | $72 (2 vCPU / 4 GB) | $20.7 (20 per host) | $14.3 |
-| Ultra (5 GiB) | $144 (4 vCPU / 8 GB) | $34.6 (12 per host) | $23.9 |
+| Ultra (4 GiB) | $144 (4 vCPU / 8 GB) | $27.6 (15 per host) | $19.1 |
 
-Fargate costs 2.5 to 4 times more for an always-on agent, because it bills the full reserved size around the clock. It only pays off if agents sleep when idle: at 10 hours a day on 22 days a month, a Pro guest on Fargate costs about $11. Each wake would then pull the 1.96 GB guest image again, adding about 20 to 25 seconds (about 5 seconds with SOCI lazy loading) to the 10 to 15 seconds a guest takes to become ready. The engine has no idle auto-stop today: guests run until stopped, and agents send a heartbeat every 240 minutes by default.
+Fargate costs 2.5 to 5 times more for an always-on agent, because it bills the full reserved size around the clock. It only pays off if agents sleep when idle: at 10 hours a day on 22 days a month, a Pro guest on Fargate costs about $11. Each wake would then pull the 1.96 GB guest image again, adding about 20 to 25 seconds (about 5 seconds with SOCI lazy loading) to the 10 to 15 seconds a guest takes to become ready. The engine has no idle auto-stop today: guests run until stopped, and agents send a heartbeat every 240 minutes by default.
 
 Other per-use costs the platform carries:
 
@@ -44,7 +46,7 @@ Those terms charged per human account ($49 / $149 / $399 per organization; $6 / 
 | Max | $149 | 75 | about $5,400 | 2.1 agents |
 | Ultra | $399 | 400 | about $57,600 | 2.8 agents |
 
-The additional account was the worst line: an extra Pro account cost $6 and brought 2 agents (about $28 on EC2, $72 on Fargate), and an extra Ultra account cost $4 and brought 10 agents (about $346 on EC2, $1,440 on Fargate).
+The additional account was the worst line: an extra Pro account cost $6 and brought 2 agents (about $28 on EC2, $72 on Fargate), and an extra Ultra account cost $4 and brought 10 agents (about $276 on EC2, $1,440 on Fargate).
 
 ## Adopted terms
 
@@ -63,15 +65,15 @@ Gross margin, every agent always on, guests on EC2 `r8g`:
 
 | Scenario | Pro | Max | Ultra |
 | --- | ---: | ---: | ---: |
-| Included agents and accounts only, on demand | 42% | 45% | 41% |
-| Included only, 1-year commitment | 53% | 58% | 57% |
-| Example: 25 / 75 / 200 accounts, each at its agent cap (50 / 225 / 1,000 agents), on demand | 52% | 50% | 49% |
-| Same, 1-year commitment | 63% | 62% | 62% |
-| Each extra agent, on demand | 50% | 49% | 49% |
+| Included agents and accounts only, on demand | 42% | 45% | 51% |
+| Included only, 1-year commitment | 53% | 58% | 63% |
+| Example: 25 / 75 / 200 accounts, each at its agent cap (50 / 225 / 1,000 agents), on demand | 52% | 50% | 58% |
+| Same, 1-year commitment | 63% | 62% | 68% |
+| Each extra agent, on demand | 50% | 49% | 57% |
 
-The margins count guest compute, $2 per agent for disk and backups, $10 per organization for its share of the shared platform (engine, database, Redis, load balancer, logs), and 5% payment fees. The per-agent and per-organization overheads are estimates, not measurements. Web search is not counted; without an allowance it is an open per-use cost (see above). The extra-agent price falls per GiB of guest memory as the tier rises ($17.5, $16.3 and $15.8), so larger tiers still get the better rate.
+The margins count guest compute, $2 per agent for disk and backups, $10 per organization for its share of the shared platform (engine, database, Redis, load balancer, logs), and 5% payment fees. The per-agent and per-organization overheads are estimates, not measurements. Web search is not counted; without an allowance it is an open per-use cost (see above). Per GiB of guest memory, an extra agent is priced at $17.5 on Pro, $16.3 on Max and $19.8 on Ultra.
 
-**These margins hold only if every agent beyond the included ones is billed.** The engine caps a company's ordinary agents at the tier's included agents plus purchased extra agents, and its accounts at the included accounts plus purchased extra accounts, so unbilled agents are bounded by what has been purchased rather than by accounts times the per-account cap. A company that holds extras it does not pay for would cost, at 50 Pro, 225 Max or 1,000 Ultra agents, about $800, $5,100 or $36,600 a month on on-demand EC2 against fees of $79, $249 and $699.
+**These margins hold only if every agent beyond the included ones is billed.** The engine caps a company's ordinary agents at the tier's included agents plus purchased extra agents, and its accounts at the included accounts plus purchased extra accounts, so unbilled agents are bounded by what has been purchased rather than by accounts times the per-account cap. A company that holds extras it does not pay for would cost, at 50 Pro, 225 Max or 1,000 Ultra agents, about $800, $5,100 or $29,600 a month on on-demand EC2 against fees of $79, $249 and $699.
 
 Further terms:
 
