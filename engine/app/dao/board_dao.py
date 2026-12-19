@@ -6,9 +6,17 @@ from uuid import UUID
 
 from app.core.domain.boards import BoardMentionKind, BoardRole
 from app.core.domain.users import UserRole
-from app.core.json_types import int_from_row, str_from_row, str_from_row_opt, uuid_from_row, uuid_list_from_rows
+from app.core.json_types import (
+    int_from_row,
+    json_as_bool,
+    str_from_row,
+    str_from_row_opt,
+    uuid_from_row,
+    uuid_list_from_rows,
+)
 from app.dao.agent_dao import VISIBLE_TO_USER_SQL
 from app.dao.base import BaseDAO
+from app.dao.board_comment_page import BoardCommentPage, BoardCommentPosition, BoardCommentWindow
 from app.dao.board_member_page import BoardCandidateWindow, BoardMemberWindow, BoardPersonPage, BoardPersonPosition
 from app.dao.board_mention_page import (
     MentionCandidate,
@@ -17,6 +25,7 @@ from app.dao.board_mention_page import (
     MentionTargets,
 )
 from app.dao.board_page import BoardTicketPage, BoardTicketPosition, BoardTicketWindow
+from app.dao.board_placement import PlaceAt, Placement, PlacementQuery
 from app.db.session import connection_ctx
 from app.records.board import (
     BoardColumnRecord,
@@ -26,7 +35,7 @@ from app.records.board import (
     BoardRecord,
     BoardTicketRecord,
 )
-from app.records.board_person import BoardCandidate, BoardPerson
+from app.records.board_person import BoardAssignee, BoardCandidate, BoardMentionLabel, BoardPerson
 
 _MEMBER_COLUMNS: Final = "board_id, user_id, tenant_id, role, created_at"
 _PEOPLE_COLUMNS: Final = "u.id AS user_id, i.email, u.display_name, u.avatar_url"
@@ -67,6 +76,22 @@ _PERSON_LABEL: Final = "COALESCE(NULLIF(i.email, ''), u.display_name)"
 _PERSON_SEARCH: Final = "(i.email ILIKE %(search)s ESCAPE E'\\\\' OR u.display_name ILIKE %(search)s ESCAPE E'\\\\')"
 _MENTIONABLE_AGENT: Final = f"a.is_system IS NOT TRUE AND {VISIBLE_TO_USER_SQL}"
 _AGENT_SEARCH: Final = "a.name ILIKE %(search)s ESCAPE E'\\\\'"
+_PLACEMENT_HEAD: Final = (
+    "WITH anchor AS (SELECT position FROM board_tickets WHERE id = %(anchor)s::uuid AND board_id = %(board)s "
+    "AND column_id = %(column)s AND id IS DISTINCT FROM %(moving)s::uuid) "
+    "SELECT EXISTS (SELECT 1 FROM board_columns WHERE id = %(column)s AND board_id = %(board)s) AS column_found, "
+    "EXISTS (SELECT 1 FROM anchor) AS anchor_found, "
+)
+_OTHER_TICKETS: Final = "FROM board_tickets WHERE column_id = %(column)s AND id IS DISTINCT FROM %(moving)s::uuid"
+_PLACEMENT_NEIGHBORS: Final = {
+    PlaceAt.TOP: f"NULL::text AS lower_key, (SELECT min(position) {_OTHER_TICKETS}) AS upper_key",
+    PlaceAt.BOTTOM: f"(SELECT max(position) {_OTHER_TICKETS}) AS lower_key, NULL::text AS upper_key",
+    PlaceAt.AFTER: (
+        "(SELECT position FROM anchor) AS lower_key, "
+        f"(SELECT min(position) {_OTHER_TICKETS} AND position > (SELECT position FROM anchor)) AS upper_key"
+    ),
+}
+"""The neighbors of a place in a column, by where it is: the keys just before and after it among the other tickets."""
 
 
 def _contains_pattern(fragment: str) -> str:
@@ -361,6 +386,15 @@ class BoardColumnDAO(BaseDAO[BoardColumnRecord]):
             )
             return [self._from_row(row) for row in rows]
 
+    async def get_in_board(self, column_id: UUID, board_id: UUID) -> BoardColumnRecord | None:
+        """The column when it belongs to this board; a column of another board looks missing."""
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"SELECT {self._select_list()} FROM {self.table} WHERE id = %(id)s AND board_id = %(board)s",
+                {"id": column_id, "board": board_id},
+            )
+            return self._from_row(row) if row is not None else None
+
     async def renumber(self, board_id: UUID, keys: Sequence[tuple[UUID, str]]) -> None:
         """Give each of these columns of the board its key in one statement, so columns may swap or shift places.
 
@@ -441,6 +475,92 @@ class BoardTicketDAO(BaseDAO[BoardTicketRecord]):
                 {"id": ticket_id, "board": board_id},
             )
             return self._from_row(row) if row is not None else None
+
+    async def lock_in_board(self, ticket_id: UUID, board_id: UUID) -> BoardTicketRecord | None:
+        """The ticket as it stands now when it sits on this board, locked until the transaction ends.
+
+        The read is the lock's: a writer that waited for the row gets its latest version, never the one before.
+        """
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"SELECT {self._select_list()} FROM {self.table} WHERE id = %(id)s AND board_id = %(board)s FOR UPDATE",
+                {"id": ticket_id, "board": board_id},
+            )
+            return self._from_row(row) if row is not None else None
+
+    async def insert(self, obj_in: Mapping[str, object]) -> BoardTicketRecord | None:
+        """Insert a ticket; None when a ticket with this id already exists, whichever board or company holds it.
+
+        Another ticket under the same key of the same column raises ``UniqueViolationError`` instead.
+        """
+        insert_sql, params = self._insert_statement(obj_in)
+        async with self.session() as db:
+            row = await db.fetchone(f"{insert_sql} ON CONFLICT (id) DO NOTHING RETURNING {self._select_list()}", params)
+            return self._from_row(row) if row is not None else None
+
+    async def delete_in_board(self, ticket_id: UUID, board_id: UUID) -> bool:
+        """Delete the ticket with its comments and mentions when it sits on this board; whether there was one."""
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"DELETE FROM {self.table} WHERE id = %(id)s AND board_id = %(board)s RETURNING id",
+                {"id": ticket_id, "board": board_id},
+            )
+            return row is not None
+
+    async def placement(self, query: PlacementQuery) -> Placement:
+        """The keys around a place in a column, and whether the column and the anchor are what the caller named.
+
+        The ticket being moved is never its own neighbor. An anchor counts only when it is another ticket of this very
+        column of this board; any other (another column, board or company, the moving ticket itself) is not found.
+        """
+        params = {
+            "board": query.board_id,
+            "column": query.column_id,
+            "anchor": query.anchor_id,
+            "moving": query.moving_id,
+        }
+        async with self.session() as db:
+            row = await db.fetchone(_PLACEMENT_HEAD + _PLACEMENT_NEIGHBORS[query.at], params)
+        if row is None:
+            raise RuntimeError("A placement read returned no row")
+        return Placement(
+            column_found=json_as_bool(row["column_found"]),
+            anchor_found=json_as_bool(row["anchor_found"]),
+            lower=str_from_row_opt(row["lower_key"]),
+            upper=str_from_row_opt(row["upper_key"]),
+        )
+
+    async def renumber(self, board_id: UUID, column_id: UUID, keys: Sequence[tuple[UUID, str]]) -> None:
+        """Give each of these tickets of the column its key in one statement, so tickets may swap or shift places.
+
+        The key is unique per column, so the check waits for the end of the statement instead of failing on a ticket
+        that has not moved yet. The tickets keep their version: keys are never shown to a client.
+        """
+        async with self.session() as db:
+            await db.execute("SET CONSTRAINTS uq_board_tickets_column_position DEFERRED")
+            await db.execute(
+                f"UPDATE {self.table} AS t SET position = k.position "
+                "FROM unnest(%(ids)s::uuid[], %(keys)s::text[]) AS k(id, position) "
+                "WHERE t.id = k.id AND t.board_id = %(board)s AND t.column_id = %(column)s",
+                {
+                    "board": board_id,
+                    "column": column_id,
+                    "ids": [ticket for ticket, _ in keys],
+                    "keys": [key for _, key in keys],
+                },
+            )
+            await db.execute("SET CONSTRAINTS uq_board_tickets_column_position IMMEDIATE")
+
+    async def assignees(self, tenant_id: UUID, user_ids: Sequence[UUID]) -> dict[UUID, BoardAssignee]:
+        """The people among ``user_ids`` who belong to this company, as a card shows an assignee."""
+        if not user_ids:
+            return {}
+        async with self.session() as db:
+            rows = await db.fetchall(
+                "SELECT id, display_name, avatar_url FROM users WHERE tenant_id = %(tenant)s AND id = ANY(%(ids)s)",
+                {"tenant": tenant_id, "ids": list(user_ids)},
+            )
+        return {assignee.id: assignee for assignee in map(BoardAssignee.from_row, rows)}
 
     async def count_for_board(self, board_id: UUID, tenant_id: UUID) -> int:
         async with self.session() as db:
@@ -524,6 +644,72 @@ class BoardCommentDAO(BaseDAO[BoardCommentRecord]):
     )
     record_factory = staticmethod(BoardCommentRecord.from_row)
 
+    async def get_in_ticket(self, comment_id: UUID, ticket_id: UUID, board_id: UUID) -> BoardCommentRecord | None:
+        """The comment when it is on this ticket of this board; any other looks missing."""
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"SELECT {self._select_list()} FROM {self.table} "
+                "WHERE id = %(id)s AND ticket_id = %(ticket)s AND board_id = %(board)s",
+                {"id": comment_id, "ticket": ticket_id, "board": board_id},
+            )
+            return self._from_row(row) if row is not None else None
+
+    async def insert(self, obj_in: Mapping[str, object]) -> BoardCommentRecord | None:
+        """Insert a comment; None when a comment with this id already exists, whichever ticket or company holds it."""
+        insert_sql, params = self._insert_statement(obj_in)
+        async with self.session() as db:
+            row = await db.fetchone(f"{insert_sql} ON CONFLICT (id) DO NOTHING RETURNING {self._select_list()}", params)
+            return self._from_row(row) if row is not None else None
+
+    async def edit(self, comment_id: UUID, ticket_id: UUID, board_id: UUID, body: str) -> BoardCommentRecord | None:
+        """Give the comment a new body and stamp the edit; None when it is not on this ticket of this board."""
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"UPDATE {self.table} SET body = %(body)s, edited_at = now() "
+                "WHERE id = %(id)s AND ticket_id = %(ticket)s AND board_id = %(board)s "
+                f"RETURNING {self._select_list()}",
+                {"id": comment_id, "ticket": ticket_id, "board": board_id, "body": body},
+            )
+            return self._from_row(row) if row is not None else None
+
+    async def delete_in_ticket(self, comment_id: UUID, ticket_id: UUID, board_id: UUID) -> bool:
+        """Delete the comment with its mentions when it is on this ticket of this board; whether there was one."""
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"DELETE FROM {self.table} WHERE id = %(id)s AND ticket_id = %(ticket)s AND board_id = %(board)s "
+                "RETURNING id",
+                {"id": comment_id, "ticket": ticket_id, "board": board_id},
+            )
+            return row is not None
+
+    async def list_page(self, window: BoardCommentWindow) -> BoardCommentPage:
+        """The ticket's comments oldest first in ``(created_at, id)`` order, strictly after ``window.after``.
+
+        One row more than ``window.limit`` is read, as for tickets, and the seek is the position itself.
+        """
+        params: dict[str, object] = {
+            "board": window.board_id,
+            "ticket": window.ticket_id,
+            "lookahead": window.limit + 1,
+        }
+        seek = ""
+        if window.after is not None:
+            params.update(after_at=window.after.created_at, after_id=window.after.id)
+            seek = "AND (created_at, id) > (%(after_at)s::timestamptz, %(after_id)s) "
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT {self._select_list()} FROM {self.table} "
+                f"WHERE board_id = %(board)s AND ticket_id = %(ticket)s {seek}"
+                "ORDER BY created_at, id LIMIT %(lookahead)s",
+                params,
+            )
+        comments = [self._from_row(row) for row in rows]
+        kept = comments[: window.limit]
+        last = kept[-1] if len(comments) > window.limit else None
+        return BoardCommentPage(
+            kept, None if last is None else BoardCommentPosition(created_at=last.created_at, id=last.id)
+        )
+
 
 @final
 class BoardMentionDAO(BaseDAO[BoardMentionRecord]):
@@ -566,6 +752,52 @@ class BoardMentionDAO(BaseDAO[BoardMentionRecord]):
                 {"ids": list(agent_ids), "tenant_id": tenant_id, "user_id": viewer_id},
             )
         return set(uuid_list_from_rows(rows))
+
+    async def targets(self, tenant_id: UUID, source_id: UUID) -> MentionTargets:
+        """Who and what the text ``source_id`` (a ticket or one of its comments) mentions now, each in ascending id order."""
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT target_kind, target_id FROM {self.table} "
+                "WHERE tenant_id = %(tenant_id)s AND source_id = %(source_id)s ORDER BY target_id",
+                {"tenant_id": tenant_id, "source_id": source_id},
+            )
+        found = [(BoardMentionKind(str_from_row(row["target_kind"])), uuid_from_row(row["target_id"])) for row in rows]
+        return MentionTargets(
+            users=tuple(target for kind, target in found if kind is BoardMentionKind.USER),
+            agents=tuple(target for kind, target in found if kind is BoardMentionKind.AGENT),
+        )
+
+    async def labels_for_sources(
+        self, board_id: UUID, tenant_id: UUID, source_ids: Sequence[UUID]
+    ) -> dict[UUID, list[BoardMentionLabel]]:
+        """The mentions of these texts of the board, as they are shown: people first, then agents, each by label.
+
+        A person is labelled by email, as the picker does, and an agent by name. A target that no longer exists is left
+        out. A text that mentions nobody has no key in the answer.
+        """
+        params = {"board_id": board_id, "tenant_id": tenant_id, "sources": list(source_ids)}
+        async with self.session() as db:
+            rows = await db.fetchall(
+                f"SELECT m.source_id, m.target_kind AS kind, m.target_id AS id, {_PERSON_LABEL} AS label "
+                f"FROM {self.table} m JOIN users u ON u.id = m.target_id AND u.tenant_id = m.tenant_id "
+                "LEFT JOIN identities i ON i.id = u.identity_id "
+                "WHERE m.tenant_id = %(tenant_id)s AND m.board_id = %(board_id)s AND m.source_id = ANY(%(sources)s) "
+                "AND m.target_kind = 'user' "
+                "UNION ALL "
+                f"SELECT m.source_id, m.target_kind, m.target_id, a.name FROM {self.table} m "
+                "JOIN agents a ON a.id = m.target_id AND a.tenant_id = m.tenant_id "
+                "WHERE m.tenant_id = %(tenant_id)s AND m.board_id = %(board_id)s AND m.source_id = ANY(%(sources)s) "
+                "AND m.target_kind = 'agent'",
+                params,
+            )
+        labels = sorted(
+            map(BoardMentionLabel.from_row, rows),
+            key=lambda label: (label.kind is BoardMentionKind.AGENT, label.label.lower(), label.id),
+        )
+        grouped: dict[UUID, list[BoardMentionLabel]] = {}
+        for label in labels:
+            grouped.setdefault(label.source_id, []).append(label)
+        return grouped
 
     async def replace_for_source(self, source: MentionSource, wanted: MentionTargets) -> MentionTargets:
         """Make the source's rows exactly ``wanted``: delete the others, insert the missing ones, answer those added.

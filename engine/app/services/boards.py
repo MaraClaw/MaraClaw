@@ -110,14 +110,21 @@ async def lock_writer(
     return actor
 
 
-async def bump_board(board_id: UUID, tenant_id: UUID) -> None:
-    """Move the board one version forward; 404 when the organization has no such board.
+async def lock_board(board_id: UUID, tenant_id: UUID) -> int:
+    """Move the board one version forward and answer the new version; 404 when the organization has no such board.
 
     A write to a board's rows makes this its first, so the board row is locked before any other and stays locked until
     the transaction ends: the writers of one board queue behind each other and never take its rows in another order.
     """
-    if await board_dao.bump_version(board_id, tenant_id) is None:
+    version = await board_dao.bump_version(board_id, tenant_id)
+    if version is None:
         raise board_not_found()
+    return version
+
+
+async def bump_board(board_id: UUID, tenant_id: UUID) -> None:
+    """``lock_board`` for a write that has no use for the version it moves the board to."""
+    _ = await lock_board(board_id, tenant_id)
 
 
 def board_out(visible: VisibleBoard) -> BoardOut:

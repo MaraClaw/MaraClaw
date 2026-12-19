@@ -4,8 +4,8 @@ The router has no prefix and is mounted with ``API_PREFIX``. Every route but the
 platform admin has turned boards on for the organization (``open_boards``); the status read answers either way so a
 client can tell the feature is off. The access rule, the locks, the limit and the audit rows live in
 ``services/board_access.py`` and ``services/boards.py``. A write commits the request before it answers, so a client that
-opens the board it just changed reads the change. The member, column and mention routes live in
-``board_members.py`` and ``board_mentions.py`` and are included below.
+opens the board it just changed reads the change. The member, column, mention and ticket routes live in
+``board_members.py``, ``board_mentions.py`` and ``board_tickets.py`` and are included below.
 """
 
 from uuid import UUID
@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, Response
 
 from app.api.board_members import router as board_members_router
 from app.api.board_mentions import router as board_mentions_router
+from app.api.board_tickets import router as board_tickets_router
 from app.core.security import get_current_user
 from app.db.session import flush_request_transaction
 from app.records.user import UserRecord
@@ -24,6 +25,7 @@ from app.services.boards import board_out, boards_status, create_board, delete_b
 router = APIRouter(tags=["boards"])
 router.include_router(board_members_router)
 router.include_router(board_mentions_router)
+router.include_router(board_tickets_router)
 
 
 @router.get("/boards", response_model=BoardsStatusOut)

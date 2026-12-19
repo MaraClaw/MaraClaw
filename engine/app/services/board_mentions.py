@@ -6,7 +6,7 @@ the ledger that decides what is new, so a save that repeats a ref notifies nobod
 are for the board dispatcher: nothing here starts a run.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 from uuid import UUID
@@ -54,21 +54,84 @@ def _invalid_mention() -> HTTPException:
     return coded_error(422, INVALID_MENTION_CODE, "A mention names someone or something that cannot be mentioned here")
 
 
-async def _lock_targets(db: DbConnection, tenant_id: UUID, users: Sequence[UUID], agents: Sequence[UUID]) -> None:
+def _split(refs: Sequence[MentionRefIn]) -> tuple[list[UUID], list[UUID]]:
+    """The distinct people and the distinct agents ``refs`` name, each in ascending id order.
+
+    More than ``MAX_MENTIONS_PER_TEXT`` of them together is a 422 ``too_many_mentions``.
+    """
+    users = sorted({ref.id for ref in refs if ref.kind is BoardMentionKind.USER})
+    agents = sorted({ref.id for ref in refs if ref.kind is BoardMentionKind.AGENT})
+    if len(users) + len(agents) > MAX_MENTIONS_PER_TEXT:
+        raise coded_error(
+            422,
+            TOO_MANY_MENTIONS_CODE,
+            f"A text may mention at most {MAX_MENTIONS_PER_TEXT} people and agents",
+            limit=MAX_MENTIONS_PER_TEXT,
+        )
+    return users, agents
+
+
+async def _lock_targets(
+    db: DbConnection,
+    tenant_id: UUID,
+    users: Sequence[UUID],
+    agents: Sequence[UUID],
+    attached: Mapping[UUID, HTTPException | None],
+) -> None:
     """The organization shared, then each person shared in ascending order, then each agent: the order of ``acl_locks``.
 
     A transfer, a role change, a deactivation or the deletion of an agent takes these rows exclusively, so none of them
     can commit between the checks that follow and the ledger write. A missing row, or one of another organization, is
-    a 404 or a 409 from the lock helpers; for a ref it is the same 422 as any ref that may not be mentioned.
+    a 404 or a 409 from the lock helpers; for a ref it is the same 422 as any ref that may not be mentioned. The
+    ``attached`` people are locked among the mentioned ones, in the same ascending pass: one whose lock fails is
+    refused with the exception mapped to them, or with the lock's own when that is None. Nothing is locked, not even
+    the organization, when there is nobody to lock.
     """
+    people = sorted({*users, *attached})
+    if not people and not agents:
+        return
     await lock_tenants(db, (tenant_id,), shared=True)
-    try:
-        for user_id in users:
+    for user_id in people:
+        try:
             await lock_user(db, user_id, tenant_id, shared=True)
-        for agent_id in agents:
+        except HTTPException as exc:
+            refusal = _invalid_mention() if user_id in users else attached.get(user_id)
+            raise (exc if refusal is None else refusal) from None
+    for agent_id in agents:
+        try:
             await lock_agent(db, agent_id, tenant_id)
-    except HTTPException:
-        raise _invalid_mention() from None
+        except HTTPException:
+            raise _invalid_mention() from None
+
+
+async def lock_mention_targets(
+    db: DbConnection,
+    tenant_id: UUID,
+    refs: Sequence[MentionRefIn],
+    *,
+    attached: Mapping[UUID, HTTPException | None] | None = None,
+) -> None:
+    """Take every lock a write needs for the people and agents it names, before it locks the board row.
+
+    A write that names someone must call this first and ``apply_mentions`` later: the board row is the first write of
+    a board's transaction, and a transfer that holds a person's row asks for board rows, so a writer that held the
+    board row and then asked for that person's could deadlock with it. ``apply_mentions`` locks the same rows again,
+    which costs nothing once they are held. ``attached`` names the other people the write puts on its rows (a text's
+    author, a ticket's assignee) and what to refuse them with when their lock fails; see ``_lock_targets``. More than
+    ``MAX_MENTIONS_PER_TEXT`` distinct refs is the same 422 as in ``apply_mentions``, before any lock.
+    """
+    users, agents = _split(refs)
+    await _lock_targets(db, tenant_id, users, agents, {} if attached is None else attached)
+
+
+def wanted_targets(refs: Sequence[MentionRefIn]) -> MentionTargets:
+    """The distinct people and agents ``refs`` name, each in ascending id order: what the ledger holds for a text with them.
+
+    A write compares this with ``board_mention_dao.targets`` to tell a repeat of a text from a change. More than
+    ``MAX_MENTIONS_PER_TEXT`` of them is the same 422 as in ``apply_mentions``.
+    """
+    users, agents = _split(refs)
+    return MentionTargets(tuple(users), tuple(agents))
 
 
 async def _check_refs(board: BoardRecord, author: UserRecord, users: Sequence[UUID], agents: Sequence[UUID]) -> None:
@@ -121,17 +184,9 @@ async def apply_mentions(
     Rows for refs the text no longer carries are deleted. Only a ref the insert actually added is new, so saving the
     same text again notifies nobody, and a ref removed and put back is new again. The author may mention themselves.
     """
-    users = sorted({ref.id for ref in refs if ref.kind is BoardMentionKind.USER})
-    agents = sorted({ref.id for ref in refs if ref.kind is BoardMentionKind.AGENT})
-    if len(users) + len(agents) > MAX_MENTIONS_PER_TEXT:
-        raise coded_error(
-            422,
-            TOO_MANY_MENTIONS_CODE,
-            f"A text may mention at most {MAX_MENTIONS_PER_TEXT} people and agents",
-            limit=MAX_MENTIONS_PER_TEXT,
-        )
+    users, agents = _split(refs)
     if users or agents:
-        await _lock_targets(db, board.tenant_id, users, agents)
+        await _lock_targets(db, board.tenant_id, users, agents, {})
         await _check_refs(board, author, users, agents)
     source = MentionSource(board.tenant_id, board.id, ticket_id, comment_id, author.id)
     added = await board_mention_dao.replace_for_source(source, MentionTargets(tuple(users), tuple(agents)))
