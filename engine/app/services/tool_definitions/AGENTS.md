@@ -5,11 +5,12 @@ Tool catalog definition modules live here. This package separates declarative to
 ## Module Roles
 
 - `builtin.py` is the composer (`FINISH_TOOL_SEED` + family tables + OKR/deploy).
-- Family tables: `file.py`, `aware.py`, `communication.py`, `search.py`, `social.py`, `code.py`, `media.py`, `mcp.py`, `email.py`, `okr_inline.py`, `feishu_tools.py`, `pages.py`, `skills.py`, `okr_stray.py`.
+- Family tables: `file.py`, `aware.py`, `communication.py`, `search.py`, `social.py`, `code.py`, `media.py`, `mcp.py`, `email.py`, `okr_inline.py`, `feishu_tools.py`, `pages.py`, `skills.py`, `okr_stray.py`, `board.py`.
 - `search.py`: `read_webpage` plus `search_x` (xAI X Search — not a web search engine). `search_x` is default (`SYNC_IS_DEFAULT_TOOL_NAMES`). Runtime key: tool `api_key` then `XAI_API_KEY`.
 - `media.py`: `generate_image_grok` is the only default image tool (`is_default=True`; also in `SYNC_IS_DEFAULT_TOOL_NAMES`).
 - `deploy.py` holds deployment-related tool definitions.
 - `okr.py` holds the 3-row `OKR_BUILTIN_TOOLS` export (`get_okr`, `get_my_okr`, `update_kr_progress`); `okr_stray.py` holds `update_kr_content`. All four are `is_default=False`.
+- `board.py` holds the four `board_*` rows (`BOARD_TOOLS`, names from `BoardToolName`): `is_default=True` with `config.oneshot_only`, spread last in `BUILTIN_TOOLS`. `tool_runtime/catalog.py` hides them from every run that does not name them, and `PUT /tools/agents/{agent_id}` refuses to assign them.
 - `__init__.py` is the public import surface used by seeders/tests.
 
 ## Editing Rules
