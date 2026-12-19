@@ -30,6 +30,7 @@ npm test
   - `http-session-fixture.ts`: a signed-in store and HTTP client over a fake transport with one injected deadline (`deadlines`, `timeOut()`), `requestAs` JSON/multipart, `hang` and `DeferredBodyResponse`.
   - `cancellation-fixture.ts`: `assertForwardsCancellation` proves a request's signal follows the caller's; the client joins its deadline, so never pin signal identity.
   - `poll-fixture.ts`: `pageVisibility` (a synthetic `document`, restored afterwards), `pollInterval` (what an observer would schedule next for a query's options), `throttled` (429/503 with `Retry-After`) and `assertBackedOff`.
+  - `board-ticket-fixture.ts`: guid-shaped ids, `card` / `fullTicket` / `column` builders, `serve` (mocks `fetch`, records each request and answers it), `deferred` and `until` for the board query and mutation tests.
   - `chat-history-fixture.ts`, `trigger-executions-fixture.ts`: page data with opaque cursors containing reserved characters.
   - `openclaw-update-fixture.ts`, `agent-lifecycle-fixture.ts`, `agent-deletion-fixture.ts`, `auth-account-fixture.ts`: domain records and session harnesses.
 - `auth-integration.test.ts` has file-local `wire(...)`, not a global setup hook.

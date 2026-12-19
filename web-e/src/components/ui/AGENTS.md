@@ -15,7 +15,7 @@ Hand-maintained shadcn **new-york** primitives (Radix + CVA + `cn`). Shared by l
 | `card.tsx` | `Card`, `CardHeader`, `CardTitle`, `CardDescription`, `CardContent`, `CardFooter` | Landing sections, settings, agents list, directory, update cards |
 | `accordion.tsx` | `Accordion`, `AccordionItem`, `AccordionTrigger`, `AccordionContent` | Faq |
 | `separator.tsx` | `Separator` | SiteFooter |
-| `sheet.tsx` | `Sheet`, `SheetTrigger`, `SheetClose`, `SheetContent`, `SheetHeader`, `SheetTitle`, `SheetDescription` | Mobile nav (Dialog-based); Board settings (its Close button is a 44px target) |
+| `sheet.tsx` | `Sheet`, `SheetTrigger`, `SheetClose`, `SheetContent`, `SheetHeader`, `SheetTitle`, `SheetDescription` | Mobile nav (Dialog-based); Board settings (its Close button is a 44px target); the board ticket sheet (`onEscapeKeyDown` and `onCloseAutoFocus` keep an open form and return focus to the card) |
 | `tooltip.tsx` | `Tooltip`, `TooltipTrigger`, `TooltipContent`, `TooltipProvider`, `IconTooltip` | Agent Settings icon actions (`IconTooltip` wraps the control in a span so disabled buttons still show it; the button keeps its own `aria-label`) |
 | `input.tsx` | `Input` | Auth + workspace forms |
 | `label.tsx` | `Label` | Auth + workspace forms |
