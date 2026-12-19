@@ -8,6 +8,9 @@ import type { CompanyRuntimePageOut } from '../src/lib/engine-contracts.generate
 import { boardsReply, type SyntheticBoards } from './synthetic-boards.ts'
 import { company, rosterReply, type SyntheticRoster } from './synthetic-roster.ts'
 
+/** The signed-in operator of every actor but anonymous; the author of what the board view tests create. */
+export const operator = { id: '22222222-2222-4222-8222-222222222222', displayName: 'Operator' } as const
+
 export type Actor = 'platform_admin' | 'genesis_platform_admin' | 'org_admin' | 'member' | 'forced' | 'anonymous'
 export const paymentAliases = [
   { path: `/transfer-payments/${pendingTransfer.id}`, heading: 'Transfer payment' },
@@ -26,8 +29,8 @@ export function syntheticState(actor: Actor = 'platform_admin', theme: 'light' |
     actor,
     theme,
     user: {
-      id: '22222222-2222-4222-8222-222222222222', identity_id: '33333333-3333-4333-8333-333333333333',
-      email: 'operator@example.test', display_name: 'Operator', avatar_url: null,
+      id: operator.id, identity_id: '33333333-3333-4333-8333-333333333333',
+      email: 'operator@example.test', display_name: operator.displayName, avatar_url: null,
       role: platform || actor === 'anonymous' ? 'platform_admin' : actor,
       is_platform_admin: platform, tenant_id: platform ? null : company.id,
       is_genesis: actor === 'genesis_platform_admin',

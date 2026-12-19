@@ -40,6 +40,7 @@ const AgentDeletionRequestsPage = retryingLazy(() => import('@/pages/agent-delet
 const AgentDeletionRequestDetailPage = retryingLazy(() => import('@/pages/agent-deletion-request-detail').then((module) => module.AgentDeletionRequestDetailPage))
 const ClawbookPage = retryingLazy(() => import('@/pages/clawbook').then((module) => module.ClawbookPage))
 const BoardsPage = retryingLazy(() => import('@/pages/boards').then((module) => module.BoardsPage))
+const BoardPage = retryingLazy(() => import('@/pages/board').then((module) => module.BoardPage))
 const CapacityOrderPage = retryingLazy(() => import('@/pages/capacity-order').then((module) => module.CapacityOrderPage))
 const CapacityPaymentDetailPage = retryingLazy(() => import('@/pages/capacity-payment-detail').then((module) => module.CapacityPaymentDetailPage))
 
@@ -171,6 +172,7 @@ export function AppRouter() {
                 </Route>
                 <Route element={<BoardsRoute />}>
                   <Route path="boards" element={<BoardsPage />} />
+                  <Route path="boards/:boardId" element={<BoardPage />} />
                 </Route>
                 <Route path="models" element={<LlmModelsPage />} />
                 <Route path="tools" element={<ToolsPage />} />

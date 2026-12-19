@@ -213,7 +213,7 @@ export function AdminShell() {
     document.title = `${t(section.label)} - MaraClaw Admin`
     return () => { document.title = 'MaraClaw Admin' }
   }, [section, t])
-  const flushMain = pathname.startsWith('/search-engine') || pathname === '/payments'
+  const flushMain = pathname.startsWith('/search-engine') || pathname === '/payments' || pathname.startsWith('/boards/')
 
   return (
     <div className="flex h-svh overflow-hidden bg-background">

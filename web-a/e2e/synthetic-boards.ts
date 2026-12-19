@@ -2,6 +2,10 @@ import type { Request } from '@playwright/test'
 
 import { company } from './synthetic-roster.ts'
 
+/** A board request as the browser sent it, and the answer a test gives to it instead of the routes below. */
+export type BoardCall = { readonly method: string; readonly path: string; readonly query: URLSearchParams; readonly body: unknown }
+export type BoardReply = { readonly status: number; readonly json?: unknown }
+
 type BoardRole = 'org_admin' | 'board_admin' | 'board_member'
 type SyntheticBoard = { id: string; name: string; role: BoardRole; version: number; created_at: string }
 type SyntheticPerson = { user_id: string; email: string; display_name: string }
@@ -15,7 +19,8 @@ export const personEmail = (index: number) => `person${pad(index)}@example.test`
 /**
  * An organization's boards for the org-admin pages and the platform-admin switch. `refuse` makes the next create answer
  * with a typed refusal; `invalidUser` makes a save that lists that person answer `invalid_board_user`; the members and
- * candidate reads page by `membersPageSize` and `candidatesPageSize` whatever `limit` the client sent.
+ * candidate reads page by `membersPageSize` and `candidatesPageSize` whatever `limit` the client sent. `view` sees every
+ * `/api/boards` request first (columns, tickets, comments, versions: `board-view-fixture.ts`) and answers the ones it knows.
  */
 export function syntheticBoards(options: {
   readonly enabled?: boolean
@@ -44,6 +49,7 @@ export function syntheticBoards(options: {
     refuse: null as 'limit' | 'disabled' | null,
     invalidUser: null as string | null,
     candidateQueries: [] as string[],
+    view: null as ((call: BoardCall) => BoardReply | undefined) | null,
   }
 }
 export type SyntheticBoards = ReturnType<typeof syntheticBoards>
@@ -60,6 +66,10 @@ function page<Item>(items: readonly Item[], url: URL, size: number) {
 
 export function boardsReply(state: SyntheticBoards, method: string, url: URL, request: Request) {
   const path = url.pathname
+  const viewed = /^\/api\/boards(\/|$)/.test(path)
+    ? state.view?.({ method, path, query: url.searchParams, body: request.postData() === null ? undefined : request.postDataJSON() })
+    : undefined
+  if (viewed) return reply(viewed.json, viewed.status)
   if (path === `/api/admin/companies/${company.id}/boards` && (method === 'GET' || method === 'PUT')) {
     if (method === 'PUT') state.companyEnabled = (request.postDataJSON() as { enabled: boolean }).enabled
     return reply({ enabled: state.companyEnabled })

@@ -57,7 +57,7 @@ test('the routes use the same predicates as the nav and the order page stays out
   assert.match(routes, /function CapacityReviewRoute\(\)[\s\S]*?canReviewCapacityPayments\(user\) \? <Outlet \/> : <Navigate to="\/" replace \/>/)
   assert.match(routes, /function CapacityOrderRoute\(\)[\s\S]*?canViewCapacityOrders\(user\) \? <Outlet \/> : <Navigate to="\/" replace \/>/)
   assert.match(routes, /function BoardsRoute\(\)[\s\S]*?canManageBoards\(user\) \? <Outlet \/> : <Navigate to="\/" replace \/>/)
-  assert.match(routes, /<Route element=\{<BoardsRoute \/>\}>\s*<Route path="boards" element=\{<BoardsPage \/>\} \/>\s*<\/Route>/)
+  assert.match(routes, /<Route element=\{<BoardsRoute \/>\}>\s*<Route path="boards" element=\{<BoardsPage \/>\} \/>\s*<Route path="boards\/:boardId" element=\{<BoardPage \/>\} \/>\s*<\/Route>/)
   assert.match(routes, /<Route element=\{<TransferReviewRoute \/>\}>\s*<Route path="payments" element=\{<PaymentsPage \/>\} \/>\s*<Route path="transfer-payments" element=\{<Navigate to="\/payments" replace \/>\} \/>\s*<Route path="transfer-payments\/:id" element=\{<TransferPaymentDetailPage \/>\} \/>/)
   assert.match(routes, /<Route element=\{<CapacityReviewRoute \/>\}>\s*<Route path="capacity-payments" element=\{<Navigate to="\/payments\?tab=capacity" replace \/>\} \/>\s*<Route path="capacity-payments\/:orderId" element=\{<CapacityPaymentDetailPage \/>\} \/>/)
   assert.match(routes, /<Route element=\{<CapacityOrderRoute \/>\}>\s*<Route path="capacity-orders\/:orderId" element=\{<CapacityOrderPage \/>\} \/>/)

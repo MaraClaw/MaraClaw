@@ -4,13 +4,14 @@ import { InfiniteQueryObserver, MutationObserver, QueryClient, QueryObserver } f
 import { z } from 'zod'
 
 import {
-  boardAdminsOptions, boardCandidatesOptions, boardKeys, boardsStatusOptions, createBoardOptions, deleteBoardOptions,
+  boardAdminsOptions, boardCandidatesOptions, boardsStatusOptions, createBoardOptions, deleteBoardOptions,
   renameBoardOptions, setBoardAdminsOptions,
 } from '../src/hooks/board-options.ts'
 import { ownMutationOptions, type SessionMutationOptions } from '../src/hooks/session-mutation.ts'
 import {
   adminDraftChanged, boardFailure, boardNameFormSchema, createBoard, fetchBoardAdmins, fetchBoardCandidatesPage, setBoardAdmins,
 } from '../src/lib/boards-api.ts'
+import { boardKeys } from '../src/lib/boards-query.ts'
 import { ApiError } from '../src/lib/http.ts'
 import { companyBoardsOptions } from '../src/hooks/company-options.ts'
 import { fetchCompanyBoards, updateCompanyBoards } from '../src/lib/companies-api.ts'
@@ -79,7 +80,8 @@ test('board refusals map to their typed code', () => {
     [409, { code: 'board_limit_reached', message: 'x', limit: 2, used: 2 }, { code: 'board_limit_reached', limit: 2, used: 2 }],
     [409, { code: 'board_name_taken', message: 'x' }, { code: 'board_name_taken' }],
     [422, { code: 'invalid_board_user', message: 'x', user_id: id(7) }, { code: 'invalid_board_user', user_id: id(7) }],
-    [404, 'Board not found', { code: 'unknown' }],
+    [404, 'Board not found', { code: 'not_found' }],
+    [404, { code: 'board_name_taken', message: 'x' }, { code: 'not_found' }],
     [409, { code: 'board_limit_reached', message: 'x' }, { code: 'unknown' }],
     [500, null, { code: 'unknown' }],
   ] as const

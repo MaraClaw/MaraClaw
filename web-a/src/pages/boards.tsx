@@ -1,7 +1,7 @@
 import { BoardCreateForm } from '@/components/boards/board-create-form'
 import { BoardList } from '@/components/boards/board-list'
+import { BoardsTurnedOff } from '@/components/boards/boards-turned-off'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent } from '@/components/ui/card'
 import { ErrorToast } from '@/components/error-toast'
 import { useAuth } from '@/hooks/use-auth'
 import { useBoardsStatus } from '@/hooks/use-boards'
@@ -13,13 +13,7 @@ function BoardsContent({ tenant }: { readonly tenant: string | null }) {
   const status = useBoardsStatus()
   const boards = status.data
   if (boards?.enabled === false || boardFailure(status.error).code === 'boards_disabled') {
-    return (
-      <Card>
-        <CardContent>
-          <p>{t('Boards are turned off for your organization. Ask a platform administrator to turn them on.')}</p>
-        </CardContent>
-      </Card>
-    )
+    return <BoardsTurnedOff />
   }
   if (boards === undefined) {
     return status.isError ? (

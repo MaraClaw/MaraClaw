@@ -1,6 +1,9 @@
+import { Link } from 'react-router-dom'
+
 import { BoardAdminsDialog } from '@/components/boards/board-admins-dialog'
 import { BoardDeleteDialog } from '@/components/boards/board-delete-dialog'
 import { BoardRenameDialog } from '@/components/boards/board-rename-dialog'
+import { Button } from '@/components/ui/button'
 import { useTranslation } from '@/hooks/use-translation'
 import type { BoardOut } from '@/lib/boards-api'
 import type { PlainMessageKey } from '@/lib/translations'
@@ -21,6 +24,9 @@ export function BoardRow({ board, tenant, onRemoved }: { readonly board: BoardOu
         </p>
       </div>
       <div className="flex flex-wrap gap-2">
+        <Button asChild variant="outline">
+          <Link to={`/boards/${board.id}`} aria-label={t('Open {name}', { name: board.name })}>{t('Open')}</Link>
+        </Button>
         <BoardRenameDialog board={board} tenant={tenant} />
         <BoardAdminsDialog board={board} tenant={tenant} />
         <BoardDeleteDialog board={board} tenant={tenant} onRemoved={onRemoved} />
