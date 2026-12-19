@@ -54,7 +54,7 @@ Typed refusals carry `{ code }`: 403 `boards_disabled`, `platform_admin_no_conte
 - **Idempotency.** Creates and comments carry a client uuid: an identical repeat is 200, a different body under the same id is 409. A move whose ticket already sits in the requested place answers 200 with no version bump; a stale `expected_version` is **409** `ticket_version_conflict` with the current ticket.
 - **Board version.** `boards.version` moves on every write to the board or anything on it (except a user's release on leaving the company). Clients poll `GET /version` every 10-15 s and refetch the loaded pages when it changes; there is no push channel.
 - **Lock order.** Tenant, user and agent locks first, then the board row, then the ticket row (`services/board_writes.py`). A company move takes a user lock and then wants board rows, so a write that took the board row first could deadlock with it.
-- **Saturated load.** All writes to one board serialize on its row (about 220 moves/s). Measured on the in-process app: paced load (each mover thinks 0-200 ms, about 170 moves/s) p95 22 ms; 20 movers with no think time p95 242 ms, 0 errors, no duplicate positions. The 50 ms target was set for the paced load.
+- **Saturated load.** All writes to one board serialize on its row (about 220 moves/s). Measured twice with 20 movers on a 5,000-ticket board, 0 errors and no duplicate positions in every run. On the in-process app (service layer, 30-connection pool): paced load (each mover thinks 0-200 ms, about 170 moves/s) p95 22 ms, no think time p95 242 ms. Over HTTP against a live engine on a busy laptop: paced p95 15-16 ms, no think time p95 169 ms at about 300 moves/s. The 50 ms target was set for the paced load; the saturated figure is above it.
 
 ## Mentions
 
@@ -92,6 +92,9 @@ A write is recorded on the row before it runs and confirmed from the tool's own 
 - `migrate_agent` leaves board mentions in the old company; the grant rule then refuses the agent there.
 - A board whose only admin member leaves has no admin member; organization admins still manage it.
 - An agent's edit of a description leaves the mention ledger as it was.
+- Editing a description re-checks every mention it carries against the editor, not only the new ones. A person who has since left the board, or an agent the editor may not see, makes the save a 422 `invalid_mention` until that `@name` is removed from the text.
+- The four board tools are kept from other runs by what a run is offered, not by a check when a tool runs: `llm/caller.py` drops the allowed-tool list and `heartbeat.py` runs any tool name a model sends. A heartbeat or trigger run that sent a board tool name with a ticket it is mentioned on would be judged by `agent_grant` alone, without the dispatch observer's ticket pin, call cap and daily budget.
+- `execute_tool` logs the first 100 characters of each argument and the first 300 of each result in the agent's activity log, so excerpts of board tool calls (ticket ids, comment text) show to anyone who may use the agent through `GET /api/agents/{id}/activity`.
 
 ## Update triggers
 
