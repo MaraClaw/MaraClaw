@@ -6,7 +6,7 @@ fetch what it needs. A person who cannot reach a board gets the 404 a board that
 """
 
 from dataclasses import dataclass
-from typing import assert_never
+from typing import Final, assert_never
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -22,6 +22,11 @@ from app.services.coded_errors import coded_error
 
 PLATFORM_ADMIN_NO_CONTENT_CODE = "platform_admin_no_content"
 BOARDS_DISABLED_CODE = "boards_disabled"
+
+ORG_ADMINS: Final = frozenset({BoardAccess.ORG_ADMIN})
+"""The access of a write that only an organization admin may make."""
+BOARD_ADMINS: Final = frozenset({BoardAccess.ORG_ADMIN, BoardAccess.BOARD_ADMIN})
+"""The access of a write to the people or the columns of one board."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +47,12 @@ class VisibleBoard:
 
 def board_not_found() -> HTTPException:
     return HTTPException(404, "Board not found")
+
+
+def forbidden(allowed: frozenset[BoardAccess]) -> HTTPException:
+    """The 403 for someone who reaches a board without the access it takes; it names board admins when they would do."""
+    who = "Board administrator" if BoardAccess.BOARD_ADMIN in allowed else "Organization administrator"
+    return HTTPException(403, f"{who} required")
 
 
 def _belongs(actor: UserRecord, tenant_id: UUID) -> bool:
@@ -112,6 +123,14 @@ async def visible_board(caller: BoardCaller, board_id: UUID) -> VisibleBoard:
     if board is None or access is None:
         raise board_not_found()
     return VisibleBoard(board=board, access=access)
+
+
+async def require_access(caller: BoardCaller, board_id: UUID, allowed: frozenset[BoardAccess]) -> VisibleBoard:
+    """``visible_board``, then 403 unless the caller reaches the board as one of ``allowed``; the rest is a 404."""
+    visible = await visible_board(caller, board_id)
+    if visible.access not in allowed:
+        raise forbidden(allowed)
+    return visible
 
 
 async def visible_boards(caller: BoardCaller) -> list[VisibleBoard]:

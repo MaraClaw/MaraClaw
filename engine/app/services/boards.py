@@ -1,10 +1,12 @@
-"""Kanban boards of an organization: the status read, create, rename and delete, and the per-tier limit.
+"""Kanban boards of an organization: the status read, create, rename and delete, the per-tier limit and ``lock_writer``.
 
-Every write is an organization admin's. It locks the organization row, settles the admin again from the database and
-reads the organization again under that lock, so a demotion, a deactivation, a pending password change or a switch
-turned off since the request began refuses it. ``require_board_slot`` counts under the same lock, so two creates cannot
-both take the last slot. A limit never deletes: a downgrade leaves every board usable and only refuses new ones, and a
-board kept while the feature is off still counts. A system organization gets the literal limit of its tier.
+Every board write locks the organization row and the writer's row (``lock_writer``), settles the writer again from the
+database and reads the organization again under that lock, so a demotion, a deactivation, a pending password change or
+a switch turned off since the request began refuses it. Creating, renaming and deleting a board is an organization
+admin's; the people and column writes of one board (``board_members``, ``board_columns``) also take its admins and
+settle the writer's access to that board again. ``require_board_slot`` counts under the same lock, so two creates
+cannot both take the last slot. A limit never deletes: a downgrade leaves every board usable and only refuses new
+ones, and a board kept while the feature is off still counts. A system organization gets the literal limit of its tier.
 """
 
 from typing import ClassVar
@@ -25,12 +27,14 @@ from app.records.user import UserRecord
 from app.schemas.board import BoardOut, BoardsStatusOut
 from app.services.admin_audit import field_change, write_admin_audit
 from app.services.board_access import (
+    ORG_ADMINS,
     BoardCaller,
     VisibleBoard,
     board_not_found,
+    forbidden,
     is_org_admin,
+    require_access,
     require_boards_enabled,
-    visible_board,
     visible_boards,
 )
 from app.services.coded_errors import conflict
@@ -57,10 +61,6 @@ class BoardLimitReachedError(Exception):
         return {"code": self.code, "message": self.message, "limit": self.limit, "used": self.used}
 
 
-def _org_admin_required() -> HTTPException:
-    return HTTPException(403, "Organization administrator required")
-
-
 def _name_taken() -> HTTPException:
     return conflict(BOARD_NAME_TAKEN_CODE, "A board with this name already exists")
 
@@ -82,30 +82,42 @@ async def require_board_slot(db: DbConnection, tenant_id: UUID) -> None:
         raise BoardLimitReachedError(limit, used)
 
 
-async def _lock_writer(db: DbConnection, caller: BoardCaller) -> UserRecord:
-    """The organization admin as the database holds them now, once the organization and their row are locked.
+async def lock_writer(
+    db: DbConnection, caller: BoardCaller, board_id: UUID | None = None, allowed: frozenset[BoardAccess] = ORG_ADMINS
+) -> UserRecord:
+    """The writer as the database holds them now, once the organization and their row are locked.
 
-    The request read the admin and the organization earlier, so a write settles them again: the writer must still be
-    an active organization admin with no password change pending, and the organization must still have boards on.
+    The request read the writer and the organization earlier, so a write settles them again: the writer must still be
+    an active member of the organization with no password change pending, and the organization must still have boards
+    on. When only organization admins may write (``allowed`` is ``ORG_ADMINS``) the writer must still be one. A write
+    to one board names it in ``board_id``: the board and the writer's own row on it are read again too, so the writer
+    gets the 403 of someone demoted to a role that is not in ``allowed``, and the 404 of someone who no longer
+    reaches the board.
     """
     tenant_id = caller.tenant.id
     await lock_tenants(db, (tenant_id,))
     await lock_user(db, caller.user.id, tenant_id)
     actor = await user_dao.get_with_identity(caller.user.id, fresh=True)
-    if actor is None or not is_org_admin(actor, tenant_id):
-        raise _org_admin_required()
+    if actor is None or (allowed == ORG_ADMINS and not is_org_admin(actor, tenant_id)):
+        raise forbidden(allowed)
     raise_if_password_change_required(actor)
     tenant = await tenant_dao.get(tenant_id)
     if tenant is None:
         raise HTTPException(404, "Organization not found")
     require_boards_enabled(tenant)
+    if board_id is not None:
+        _ = await require_access(BoardCaller(user=actor, tenant=tenant), board_id, allowed)
     return actor
 
 
-async def _administered_board(caller: BoardCaller, board_id: UUID) -> None:
-    """404 unless the caller reaches the board, then 403 unless they reach it as the organization's admin."""
-    if (await visible_board(caller, board_id)).access is not BoardAccess.ORG_ADMIN:
-        raise _org_admin_required()
+async def bump_board(board_id: UUID, tenant_id: UUID) -> None:
+    """Move the board one version forward; 404 when the organization has no such board.
+
+    A write to a board's rows makes this its first, so the board row is locked before any other and stays locked until
+    the transaction ends: the writers of one board queue behind each other and never take its rows in another order.
+    """
+    if await board_dao.bump_version(board_id, tenant_id) is None:
+        raise board_not_found()
 
 
 def board_out(visible: VisibleBoard) -> BoardOut:
@@ -132,9 +144,9 @@ async def create_board(caller: BoardCaller, name: str) -> BoardOut:
     The slot is judged and the board inserted in one transaction under the organization lock.
     """
     if not is_org_admin(caller.user, caller.tenant.id):
-        raise _org_admin_required()
+        raise forbidden(ORG_ADMINS)
     async with connection_ctx() as db:
-        actor = await _lock_writer(db, caller)
+        actor = await lock_writer(db, caller)
         await require_board_slot(db, caller.tenant.id)
         try:
             board = await board_dao.create(obj_in={"tenant_id": caller.tenant.id, "name": name, "created_by": actor.id})
@@ -157,9 +169,9 @@ async def rename_board(caller: BoardCaller, board_id: UUID, name: str) -> BoardO
     The name the audit row records as before is read under the organization lock, so writers that raced name the
     board they actually replaced.
     """
-    await _administered_board(caller, board_id)
+    _ = await require_access(caller, board_id, ORG_ADMINS)
     async with connection_ctx() as db:
-        actor = await _lock_writer(db, caller)
+        actor = await lock_writer(db, caller)
         before = await board_dao.get_for_tenant(board_id, caller.tenant.id)
         try:
             renamed = None if before is None else await board_dao.rename(board_id, caller.tenant.id, name)
@@ -180,9 +192,9 @@ async def rename_board(caller: BoardCaller, board_id: UUID, name: str) -> BoardO
 
 async def delete_board(caller: BoardCaller, board_id: UUID) -> None:
     """Delete a board of the caller's organization with everything on it, and free its slot; rules as for a rename."""
-    await _administered_board(caller, board_id)
+    _ = await require_access(caller, board_id, ORG_ADMINS)
     async with connection_ctx() as db:
-        actor = await _lock_writer(db, caller)
+        actor = await lock_writer(db, caller)
         deleted = await board_dao.delete_for_tenant(board_id, caller.tenant.id)
         if deleted is None:
             raise board_not_found()
