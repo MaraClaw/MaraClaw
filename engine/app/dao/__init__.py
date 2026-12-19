@@ -12,6 +12,14 @@ from app.dao.agent_workspace_usage_dao import agent_workspace_usage_dao
 from app.dao.approval_dao import approval_request_dao
 from app.dao.audit_log_dao import audit_log_dao
 from app.dao.auth_email_dao import auth_email_dao
+from app.dao.board_dao import (
+    board_column_dao,
+    board_comment_dao,
+    board_dao,
+    board_member_dao,
+    board_mention_dao,
+    board_ticket_dao,
+)
 from app.dao.broadcast_email_dao import broadcast_email_dao
 from app.dao.broadcast_history_dao import broadcast_history_dao
 from app.dao.broadcast_job_dao import broadcast_job_dao
@@ -103,6 +111,12 @@ __all__ = [
     "approval_request_dao",
     "audit_log_dao",
     "auth_email_dao",
+    "board_column_dao",
+    "board_comment_dao",
+    "board_dao",
+    "board_member_dao",
+    "board_mention_dao",
+    "board_ticket_dao",
     "broadcast_email_dao",
     "broadcast_history_dao",
     "broadcast_job_dao",
