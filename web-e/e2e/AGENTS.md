@@ -28,6 +28,7 @@ npm run test:e2e
 - No conftest-style auto setup, global setup module or shared extended `test` instance.
 - Fixtures are ordinary explicit imports, one per domain, named `*-fixture.ts`; plain scenario data lives in `*-data.ts`. Read the fixture a spec imports before adding a route handler.
 - `session-fencing-fixture.ts`: shared `prepareWorkspace`, synthetic identities, cross-tab writes and deferred creation barriers.
+- `boards-fixture.ts`: `prepareBoards(page, options)` composes `prepareWorkspace`, serves `GET /api/tenants/me` as a company with `boards_enabled` (`enabled`) and the `/api/boards*` routes from mutable `state` (boards, members, candidates, columns, `tickets` held per column so deleting one without `move_to` answers 409 `column_not_empty`; `refuse(call)` swaps in a refusal) and returns `{ state, calls }`. Rail specs for other features need no Boards label: the entry shows only when the tenant read says `boards_enabled: true`.
 - The workspace bell reads `GET /api/notifications/unread-counts` (`{ all, tool, approval, social, broadcast }`), never the scalar `unread-count`: a fixture that serves the shell answers that path, and `notifications-fixture.ts` computes each category from its rows.
 - Most domain fixtures compose that helper; preserve strict synthetic HTTP and WebSocket routing.
 - Files that export a `register…Tests()` function (for example `*-cases.ts`, `selected-notification-moves.ts`) are case registrars. The owning `*.spec.ts` invokes them at top level; they are not independent specs.

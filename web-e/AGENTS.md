@@ -24,6 +24,7 @@ Public landing (`/`), member auth/org funnel, and workspace (`/app/*`). React 19
 | Query options, session scopes, funnel and chat hooks | [hooks/AGENTS.md](./src/hooks/AGENTS.md) |
 | Session ownership | `src/lib/auth-session.ts`, `auth-session-controller.ts`; `src/hooks/auth-provider.tsx`, `session-workspace.ts`, `session-query-scope.ts` |
 | Admission access gating | `src/lib/admission-access.ts`, `src/hooks/use-admission-access.ts`, `src/components/layout/admission-access-gate.tsx` |
+| Boards (rail flag, list, board shell, settings) | `src/lib/workspace-access.ts` (what the tenant read opens), `src/lib/boards-*.ts`, `src/lib/board-columns.ts`, `src/hooks/board-options.ts`, `src/components/boards/`, `src/pages/app/boards.tsx` and `board.tsx`. web-a owns board create/rename/delete and board admins, so web-e shows none. The pragmatic-drag-and-drop packages and `@tanstack/react-virtual` are installed for the ticket view and imported nowhere yet |
 | Node and browser checks | [tests/AGENTS.md](./tests/AGENTS.md), [e2e/AGENTS.md](./e2e/AGENTS.md) |
 | Theme and shared styles | `index.html`, `src/hooks/theme-provider.tsx`, `src/index.css` |
 | Language, translations and locale formatting | `src/hooks/translation-provider.tsx`, `src/hooks/use-translation.ts`, `src/lib/i18n/`; contract in the hooks guide |

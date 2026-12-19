@@ -17,6 +17,7 @@ Scope: auth/theme/translation context lifetimes, session-fenced query adapters, 
 - `agent-lifecycle-options.ts`, `agent-setup-options.ts`: lifecycle and setup keys, polling query options, optional-MCP and setup retry mutations.
 - `agent-skills-options.ts`: `installedAgentSkillsOptions`; installed skills for chat mentions, keyed `['files', agentId, { view: 'installed-skills' }]`, so every `['files', agentId]` invalidation (Files saves, uploads, deletes, restores, catalog installs) refetches the inventory. `clawhubSearchOptions` keys the ClawHub search on the trimmed term (two characters minimum, matching the engine's 422), forwards TanStack's `signal` so a superseded search is cancelled, and `retryClawhubSearch` keeps the shared one retry except after a 429, which surfaces at once and is never retried.
 - `onboarding-options.ts`: `assistantOnboardingOptions`; `startOnboarding`, `createAgent` (`POST /api/agents/`) and `completeOnboarding` as one scoped mutation taking the `AgentCreate` body; no synchronous start outcome.
+- `board-options.ts`: board mutation factories taking `(client, tenant, boardId)`: add/remove person, create/rename/move/delete column. People writes refresh that board's members and every candidate search; column writes refresh its columns; `boards_disabled` flips the cached status off, a 404 refreshes the tenant's boards and `invalid_after_column` its columns.
 
 ### Workspace scope utilities and hooks
 
