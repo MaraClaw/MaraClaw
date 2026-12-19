@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 
 import { columnId, roadmap, type BoardCall } from './boards-fixture'
-import { alina, isVersionRead, prepareBoardView, ticket, ticketGuid, ticketPageReads, tickets } from './board-view-fixture'
+import { alina, holdMentionSearch, isVersionRead, prepareBoardView, ticket, ticketGuid, ticketPageReads, tickets } from './board-view-fixture'
 
 const boardUrl = `/app/boards/${roadmap.id}`
 const board = (page: Page) => page.getByRole('region', { name: 'Board columns' })
@@ -166,6 +166,40 @@ test('S12.4 typing @ in a comment opens a combobox, Enter picks the highlighted 
   ])
   await expect(sheet.locator('[data-mention]')).toHaveText('@Alina Park')
   expect(world.comments).toHaveLength(1)
+})
+
+test('S12.4 Enter and Tab pick nothing while the mention list still answers an older text, and pick the match once the search settles', async ({ page }) => {
+  const { calls } = await prepareBoardView(page, [brief])
+  await page.goto(`${boardUrl}?ticket=${ticketGuid(1)}`)
+  const sheet = page.getByRole('dialog')
+  await expect(sheet.getByRole('heading', { name: 'Write the brief' })).toBeVisible()
+
+  const box = sheet.getByRole('combobox', { name: 'Add a comment' })
+  const options = sheet.getByRole('option')
+  const status = (text: string) => sheet.getByRole('status').filter({ hasText: text })
+  await box.click()
+  await box.pressSequentially('Hi @')
+  await expect(options).toHaveText([/Alice Cooper/, /Alina Park/, /Alibi Bot/, /Bob Stone/])
+
+  const hold = await holdMentionSearch(page, 'Alin')
+  const sent = page.waitForRequest((request) => request.url().includes('/mention-candidates') && new URL(request.url()).searchParams.get('q') === 'Alin', { timeout: 10_000 })
+  await box.pressSequentially('Alin')
+  await sent
+  await page.keyboard.press('Enter')
+  await page.keyboard.press('Tab')
+  await expect(box).toHaveValue('Hi @Alin')
+  await expect(box).toBeFocused()
+  await expect(status('Searching…')).toBeAttached()
+  await expect(options).toHaveCount(4)
+  expect(writes(calls)).toEqual([])
+
+  hold.release()
+  await expect(options).toHaveText([/Alina Park/])
+  await expect(status('1 person or agent found')).toBeAttached()
+  await page.keyboard.press('Enter')
+  await expect(box).toHaveValue('Hi @Alina Park ')
+  await expect(box).toHaveAttribute('aria-expanded', 'false')
+  expect(writes(calls)).toEqual([])
 })
 
 test('S12.4 Escape closes the mention list and keeps the text, and a second Escape closes the ticket', async ({ page }) => {

@@ -1,3 +1,5 @@
+import type { Page } from '@playwright/test'
+
 import { operator } from './synthetic-api.ts'
 import { boardId, syntheticBoards, type BoardCall, type BoardReply } from './synthetic-boards.ts'
 
@@ -213,6 +215,23 @@ export function boardView(initial: StubTicket[]) {
   const boards = syntheticBoards({ names: [roadmap.name] })
   boards.view = (call) => { calls.push(call); return world.handle(call) }
   return { boards, calls, world }
+}
+
+/**
+ * Holds back the answer to the mention search for `search` until `release()`: the browser sends the request and waits, and the board
+ * routes behind this one see the call only once it is released. Register it after the board routes.
+ */
+export async function holdMentionSearch(page: Page, search: string) {
+  let release: () => void = () => undefined
+  const released = new Promise<void>((resolve) => { release = resolve })
+  await page.route(
+    (url) => url.pathname.endsWith('/mention-candidates') && url.searchParams.get('q') === search,
+    async (route) => {
+      await released
+      await route.fallback()
+    },
+  )
+  return { release: () => release() }
 }
 
 export const isVersionRead = (call: BoardCall) => call.method === 'GET' && call.path.endsWith('/version')

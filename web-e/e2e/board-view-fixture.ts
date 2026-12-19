@@ -196,6 +196,23 @@ export async function prepareBoardView(page: Page, initial: StubTicket[], state:
   return { ...prepared, world }
 }
 
+/**
+ * Holds back the answer to the mention search for `search` until `release()`: the browser sends the request and waits, and the board
+ * routes behind this one see the call only once it is released. Register it after the board routes.
+ */
+export async function holdMentionSearch(page: Page, search: string) {
+  let release: () => void = () => undefined
+  const released = new Promise<void>((resolve) => { release = resolve })
+  await page.route(
+    (url) => url.pathname.endsWith('/mention-candidates') && url.searchParams.get('q') === search,
+    async (route) => {
+      await released
+      await route.fallback()
+    },
+  )
+  return { release: () => release() }
+}
+
 export const isVersionRead = (call: BoardCall) => call.method === 'GET' && call.path.endsWith('/version')
 export const ticketPageReads = (calls: readonly BoardCall[], column = columnId(1)) =>
   calls.filter((call) => call.method === 'GET' && call.path.endsWith(`/columns/${column}/tickets`))

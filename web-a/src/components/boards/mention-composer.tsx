@@ -50,6 +50,8 @@ export function MentionComposer({ id, value, refs, onChange, maxLength, ariaLabe
   const open = trigger !== null && dismissed !== trigger.start
   const found = useQuery({ ...mentionCandidatesOptions(view.tenant, view.boardId, 'all', search, open), placeholderData: keepPreviousData })
   const items = open ? (found.data?.items ?? []) : []
+  // Placeholder data or a search that lags the typed text is a list for older text: it may be shown, never picked from.
+  const settled = search === (trigger?.query ?? '') && !found.isPlaceholderData
   const expanded = items.length > 0
   const activeIndex = expanded ? Math.min(active, items.length - 1) : -1
 
@@ -95,7 +97,7 @@ export function MentionComposer({ id, value, refs, onChange, maxLength, ariaLabe
         break
       case 'Enter':
       case 'Tab':
-        if (chosen !== undefined) { event.preventDefault(); choose(chosen) }
+        if (chosen !== undefined) { event.preventDefault(); if (settled) choose(chosen) }
         break
       case 'Escape':
         event.preventDefault()
@@ -112,7 +114,7 @@ export function MentionComposer({ id, value, refs, onChange, maxLength, ariaLabe
   }
 
   const status = !open ? '' : expanded
-    ? (items.length === 1 ? t('{count} person or agent found', { count: 1 }) : t('{count} people and agents found', { count: items.length }))
+    ? (!settled ? t('Searching…') : items.length === 1 ? t('{count} person or agent found', { count: 1 }) : t('{count} people and agents found', { count: items.length }))
     : found.isError ? boardFailureMessage(found.error, 'search-people', t)
     : found.isFetching || found.isPending ? t('Searching…') : t('No people or agents match')
 
