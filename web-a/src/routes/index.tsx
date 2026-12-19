@@ -5,7 +5,7 @@ import { RouteErrorBoundary } from '@/components/route-error-boundary'
 import { useAuth } from '@/hooks/use-auth'
 import { useTranslation } from '@/hooks/use-translation'
 import { retryingLazy } from '@/lib/retrying-import'
-import { canManageInvitations, canPayOrganizationRenewals, canReviewAdmissions, canReviewAgentDeletions, canReviewCapacityPayments, canReviewOrganizationAdmissions, canReviewOrganizationRenewals, canSendBroadcast, canViewCapacityOrders, canViewClawbook } from '@/lib/types/auth-guards'
+import { canManageBoards, canManageInvitations, canPayOrganizationRenewals, canReviewAdmissions, canReviewAgentDeletions, canReviewCapacityPayments, canReviewOrganizationAdmissions, canReviewOrganizationRenewals, canSendBroadcast, canViewCapacityOrders, canViewClawbook } from '@/lib/types/auth-guards'
 import { PlatformAdminRoute } from '@/routes/platform-admin'
 import { ProtectedRoute } from '@/routes/protected'
 
@@ -39,6 +39,7 @@ const TransferPaymentDetailPage = retryingLazy(() => import('@/pages/transfer-pa
 const AgentDeletionRequestsPage = retryingLazy(() => import('@/pages/agent-deletion-requests').then((module) => module.AgentDeletionRequestsPage))
 const AgentDeletionRequestDetailPage = retryingLazy(() => import('@/pages/agent-deletion-request-detail').then((module) => module.AgentDeletionRequestDetailPage))
 const ClawbookPage = retryingLazy(() => import('@/pages/clawbook').then((module) => module.ClawbookPage))
+const BoardsPage = retryingLazy(() => import('@/pages/boards').then((module) => module.BoardsPage))
 const CapacityOrderPage = retryingLazy(() => import('@/pages/capacity-order').then((module) => module.CapacityOrderPage))
 const CapacityPaymentDetailPage = retryingLazy(() => import('@/pages/capacity-payment-detail').then((module) => module.CapacityPaymentDetailPage))
 
@@ -84,6 +85,11 @@ function AgentDeletionReviewRoute() {
 function ClawbookRoute() {
   const { user } = useAuth()
   return canViewClawbook(user) ? <Outlet /> : <Navigate to="/" replace />
+}
+
+function BoardsRoute() {
+  const { user } = useAuth()
+  return canManageBoards(user) ? <Outlet /> : <Navigate to="/" replace />
 }
 
 function CapacityReviewRoute() {
@@ -162,6 +168,9 @@ export function AppRouter() {
                 <Route path="users/:userId" element={<UserDetailPage />} />
                 <Route element={<ClawbookRoute />}>
                   <Route path="clawbook" element={<ClawbookPage />} />
+                </Route>
+                <Route element={<BoardsRoute />}>
+                  <Route path="boards" element={<BoardsPage />} />
                 </Route>
                 <Route path="models" element={<LlmModelsPage />} />
                 <Route path="tools" element={<ToolsPage />} />

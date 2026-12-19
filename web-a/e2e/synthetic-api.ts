@@ -5,6 +5,7 @@ import { organizationAdmission } from '../tests/organization-admission-fixtures.
 import { capacityPaymentSettingsRequestSchema, capacityPaymentSettingsSchema, type CapacityOrder } from '../src/lib/capacity-api.ts'
 import { organizationAdmissionDecisionSchema } from '../src/lib/organization-admissions-api.ts'
 import type { CompanyRuntimePageOut } from '../src/lib/engine-contracts.generated.ts'
+import { boardsReply, type SyntheticBoards } from './synthetic-boards.ts'
 import { company, rosterReply, type SyntheticRoster } from './synthetic-roster.ts'
 
 export type Actor = 'platform_admin' | 'genesis_platform_admin' | 'org_admin' | 'member' | 'forced' | 'anonymous'
@@ -44,6 +45,7 @@ export function syntheticState(actor: Actor = 'platform_admin', theme: 'light' |
     capacityQueueRequests: [] as { status: string | null; cursor: string | null; offset: string | null; limit: string | null }[],
     runtime: null as CompanyRuntimePageOut | null,
     roster: null as SyntheticRoster | null,
+    boards: null as SyntheticBoards | null,
     paymentSettings: capacityPaymentSettingsSchema.parse({
       configured: true, bank_name: 'Example Bank', account_number: '0123456789',
       branch_name: 'District 1 Branch', usd_vnd_rate: 25000,
@@ -64,6 +66,9 @@ export async function installSyntheticApi(context: BrowserContext, baseURL: stri
     const path = url.pathname
     if (url.origin === new URL(baseURL).origin && !/^\/(api|ws|p)(\/|$)/.test(path)) return route.continue()
     state.requests.push({ method, path, body: request.postData() ? request.postDataJSON() : null })
+    const boarded = state.boards ? boardsReply(state.boards, method, url, request) : null
+    if (boarded?.status === 204) return route.fulfill({ status: 204 })
+    if (boarded) return route.fulfill({ status: boarded.status, contentType: 'application/json', body: JSON.stringify(boarded.body) })
     const rostered = state.roster ? await rosterReply(state.roster, method, url, request) : null
     if (rostered?.status === 204) return route.fulfill({ status: 204 })
     if (rostered) return route.fulfill({ status: rostered.status, contentType: 'application/json', body: JSON.stringify(rostered.body) })
@@ -71,6 +76,10 @@ export async function installSyntheticApi(context: BrowserContext, baseURL: stri
     let status = 200
     if (method === 'GET' && path === '/api/auth/me' && state.actor !== 'anonymous') body = state.user
     else if (method === 'GET' && path === '/api/notifications/unread-count') body = { unread_count: 0 }
+    else if (method === 'GET' && path === '/api/admin/search-analytics/summary') body = { scope: 'system' }
+    else if (method === 'GET' && path === '/api/admin/search-analytics/orgs') body = []
+    else if (method === 'GET' && path === `/api/tenants/${company.id}/email-domains`) body = []
+    else if (method === 'GET' && path === `/api/admin/companies/${company.id}/agent-sections`) body = { sections: ['chat', 'files'], hidden_sections: [] }
     else if (method === 'GET' && path === '/api/organization-plans') body = { plans: [] }
     else if (method === 'GET' && path === '/api/admin/companies/page') body = { items: state.companies, next_cursor: null }
     else if (method === 'GET' && path === `/api/admin/companies/${company.id}/stats`) body = company

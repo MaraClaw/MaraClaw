@@ -56,6 +56,8 @@ test('the routes use the same predicates as the nav and the order page stays out
   const routes = readFileSync(new URL('../src/routes/index.tsx', import.meta.url), 'utf8')
   assert.match(routes, /function CapacityReviewRoute\(\)[\s\S]*?canReviewCapacityPayments\(user\) \? <Outlet \/> : <Navigate to="\/" replace \/>/)
   assert.match(routes, /function CapacityOrderRoute\(\)[\s\S]*?canViewCapacityOrders\(user\) \? <Outlet \/> : <Navigate to="\/" replace \/>/)
+  assert.match(routes, /function BoardsRoute\(\)[\s\S]*?canManageBoards\(user\) \? <Outlet \/> : <Navigate to="\/" replace \/>/)
+  assert.match(routes, /<Route element=\{<BoardsRoute \/>\}>\s*<Route path="boards" element=\{<BoardsPage \/>\} \/>\s*<\/Route>/)
   assert.match(routes, /<Route element=\{<TransferReviewRoute \/>\}>\s*<Route path="payments" element=\{<PaymentsPage \/>\} \/>\s*<Route path="transfer-payments" element=\{<Navigate to="\/payments" replace \/>\} \/>\s*<Route path="transfer-payments\/:id" element=\{<TransferPaymentDetailPage \/>\} \/>/)
   assert.match(routes, /<Route element=\{<CapacityReviewRoute \/>\}>\s*<Route path="capacity-payments" element=\{<Navigate to="\/payments\?tab=capacity" replace \/>\} \/>\s*<Route path="capacity-payments\/:orderId" element=\{<CapacityPaymentDetailPage \/>\} \/>/)
   assert.match(routes, /<Route element=\{<CapacityOrderRoute \/>\}>\s*<Route path="capacity-orders\/:orderId" element=\{<CapacityOrderPage \/>\} \/>/)
@@ -70,6 +72,21 @@ test('capacity notifications open only an exact order or payment id', () => {
   ]
   assert.deepEqual(links.map(safeNotificationLink), [
     links[0], links[1], links[2], null, null, null, null, null, null, null, null, null, null, null,
+  ])
+})
+
+test('board notifications open only an exact board id, with an optional ticket id, on the Boards route', () => {
+  const board = '6a000000-0000-4000-8000-000000000001'
+  const ticket = '6b000000-0000-4000-8000-000000000002'
+  const links = [
+    `/app/boards/${board}`, `/app/boards/${board}?ticket=${ticket}`, `/app/boards/${board.toUpperCase()}`,
+    '/app/boards', '/app/boards/', '/app/boards/not-a-uuid', `/app/boards/${board}?ticket=not-a-uuid`, `/app/boards/${board}?next=/users`,
+    `/app/boards/${board}?ticket=${ticket}&next=/users`, `/app/boards/${board}/columns`, `/app/boardsx/${board}`, `/app/boards/../users`,
+    `//external.test/app/boards/${board}`, `/app/boards/${board}\n`, `/boards/${board}`,
+  ]
+  assert.deepEqual(links.map(safeNotificationLink), [
+    `/boards/${board}`, `/boards/${board}?ticket=${ticket}`, `/boards/${board.toUpperCase()}`,
+    null, null, null, null, null, null, null, null, null, null, null, null,
   ])
 })
 

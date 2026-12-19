@@ -12,7 +12,7 @@ import { Button } from '@/components/ui/button'
 import { useAuth } from '@/hooks/use-auth'
 import { useNotificationUnreadCount } from '@/hooks/use-notifications'
 import { useTransferReviewAccess } from '@/hooks/use-transfer-reviews'
-import { canManageInvitations, canPayOrganizationRenewals, canReviewAdmissions, canReviewAgentDeletions, canSendBroadcast, canViewClawbook, isPlatformAdminUser } from '@/lib/types/auth-guards'
+import { canManageBoards, canManageInvitations, canPayOrganizationRenewals, canReviewAdmissions, canReviewAgentDeletions, canSendBroadcast, canViewClawbook, isPlatformAdminUser } from '@/lib/types/auth-guards'
 import { cn } from '@/lib/utils'
 
 type NavItem = {
@@ -29,6 +29,7 @@ type NavItem = {
   agentDeletionReviewOnly?: boolean
   paymentReviewOnly?: boolean
   clawbookOnly?: boolean
+  boardsOnly?: boolean
   renewalPayerOnly?: boolean
 }
 
@@ -41,6 +42,7 @@ const navItems: NavItem[] = [
   { to: '/upgrade-signals', label: 'Upgrade signals', icon: 'analytics', platformAdminOnly: true },
   { to: '/users', label: 'Users', icon: 'users' },
   { to: '/clawbook', label: 'Clawbook', icon: 'clawbook', clawbookOnly: true },
+  { to: '/boards', label: 'Boards', icon: 'kanban', boardsOnly: true },
   { to: '/invitations', label: 'Invitations', icon: 'users', invitationsOnly: true },
   { to: '/activity', label: 'Activity', icon: 'analytics' },
   { to: '/admission-approvals', label: 'Admissions', icon: 'users', admissionReviewOnly: true },
@@ -127,7 +129,7 @@ function NavItems({
   return (
     <>
       {navItems.map((item) => {
-        const { to, label, icon, platformAdminOnly, broadcastOnly, invitationsOnly, admissionReviewOnly, agentDeletionReviewOnly, paymentReviewOnly, clawbookOnly, renewalPayerOnly } = item
+        const { to, label, icon, platformAdminOnly, broadcastOnly, invitationsOnly, admissionReviewOnly, agentDeletionReviewOnly, paymentReviewOnly, clawbookOnly, boardsOnly, renewalPayerOnly } = item
         if (platformAdminOnly && !platformAdmin) return null
         if (broadcastOnly && !canSendBroadcast(user)) return null
         if (invitationsOnly && !canManageInvitations(user)) return null
@@ -136,6 +138,7 @@ function NavItems({
         if (paymentReviewOnly && !paymentAccess.canReview) return null
         if (renewalPayerOnly && !canPayOrganizationRenewals(user)) return null
         if (clawbookOnly && !canViewClawbook(user)) return null
+        if (boardsOnly && !canManageBoards(user)) return null
         const notificationCount = to === '/notifications' ? unreadCount : undefined
         const locked = mustChangePassword && to !== '/settings'
         const matched = matchesNavItem(item, pathname)
