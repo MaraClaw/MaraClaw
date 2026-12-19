@@ -3913,6 +3913,223 @@
         "title": "BoardAccess",
         "type": "string"
       },
+      "BoardAdminsOut": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BoardMemberOut"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "BoardAdminsOut",
+        "type": "object"
+      },
+      "BoardAdminsSet": {
+        "additionalProperties": false,
+        "description": "The whole admin set of a board: every listed person administers it, every other admin becomes a member.",
+        "properties": {
+          "user_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 200,
+            "title": "User Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "user_ids"
+        ],
+        "title": "BoardAdminsSet",
+        "type": "object"
+      },
+      "BoardCandidateOut": {
+        "description": "A person the board could take; ``board_role`` is the role they hold on it already, None when they are not on it.",
+        "properties": {
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
+          "board_role": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BoardRole"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email"
+          },
+          "user_id": {
+            "format": "uuid",
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "email",
+          "display_name",
+          "avatar_url",
+          "board_role"
+        ],
+        "title": "BoardCandidateOut",
+        "type": "object"
+      },
+      "BoardCandidatesPageOut": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BoardCandidateOut"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "BoardCandidatesPageOut",
+        "type": "object"
+      },
+      "BoardColumnCreate": {
+        "additionalProperties": false,
+        "description": "A new column: appended at the end, or right after the column ``after_id`` names.",
+        "properties": {
+          "after_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "After Id"
+          },
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "BoardColumnCreate",
+        "type": "object"
+      },
+      "BoardColumnOut": {
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "BoardColumnOut",
+        "type": "object"
+      },
+      "BoardColumnPatch": {
+        "additionalProperties": false,
+        "description": "A rename, a move or both. A sent ``after_id`` moves the column right after that column, or to the first place\nwhen it is null; an absent one leaves the column where it is.",
+        "properties": {
+          "after_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "After Id"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          }
+        },
+        "title": "BoardColumnPatch",
+        "type": "object"
+      },
+      "BoardColumnsOut": {
+        "description": "The columns of a board, left to right.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BoardColumnOut"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "BoardColumnsOut",
+        "type": "object"
+      },
       "BoardCreate": {
         "additionalProperties": false,
         "properties": {
@@ -3928,6 +4145,112 @@
         ],
         "title": "BoardCreate",
         "type": "object"
+      },
+      "BoardMemberAdd": {
+        "additionalProperties": false,
+        "description": "The person to put on a board; they always join as a member, never as an admin.",
+        "properties": {
+          "user_id": {
+            "format": "uuid",
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id"
+        ],
+        "title": "BoardMemberAdd",
+        "type": "object"
+      },
+      "BoardMemberOut": {
+        "description": "A person on a board; ``is_active`` is False for someone who can no longer act, who stays listed.",
+        "properties": {
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email"
+          },
+          "is_active": {
+            "title": "Is Active",
+            "type": "boolean"
+          },
+          "role": {
+            "$ref": "#/components/schemas/BoardRole"
+          },
+          "user_id": {
+            "format": "uuid",
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "email",
+          "display_name",
+          "avatar_url",
+          "role",
+          "is_active"
+        ],
+        "title": "BoardMemberOut",
+        "type": "object"
+      },
+      "BoardMembersPageOut": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BoardMemberOut"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "BoardMembersPageOut",
+        "type": "object"
+      },
+      "BoardMentionKind": {
+        "description": "What an @ mention in a ticket or comment points at.",
+        "enum": [
+          "user",
+          "agent"
+        ],
+        "title": "BoardMentionKind",
+        "type": "string"
       },
       "BoardOut": {
         "description": "One board and what the caller may do on it.",
@@ -3980,6 +4303,15 @@
         ],
         "title": "BoardRename",
         "type": "object"
+      },
+      "BoardRole": {
+        "description": "A user's role on one board; an organization admin reaches every board of the organization without one.",
+        "enum": [
+          "admin",
+          "member"
+        ],
+        "title": "BoardRole",
+        "type": "string"
       },
       "BoardsStatusOut": {
         "description": "The organization's board numbers beside the boards the caller reaches; ``enabled`` is the platform admin's switch.",
@@ -12513,6 +12845,83 @@
         ],
         "title": "MemberTokenResponse",
         "type": "object"
+      },
+      "MentionCandidateOut": {
+        "description": "Someone or something a text may mention: a person, labelled by email, or an agent, labelled by name.",
+        "properties": {
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/BoardMentionKind"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "id",
+          "label",
+          "avatar_url"
+        ],
+        "title": "MentionCandidateOut",
+        "type": "object"
+      },
+      "MentionCandidatesOut": {
+        "description": "One page of candidates; ``next_cursor`` is None on the last page.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MentionCandidateOut"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "MentionCandidatesOut",
+        "type": "object"
+      },
+      "MentionKindFilter": {
+        "description": "Which candidates a picker asks for; ``all`` lists the people first and the agents after them.",
+        "enum": [
+          "user",
+          "agent",
+          "all"
+        ],
+        "title": "MentionKindFilter",
+        "type": "string"
       },
       "MultiTenantResponse": {
         "description": "Response when multiple tenants match the same login identifier.",
@@ -37361,6 +37770,707 @@
         ],
         "summary": "Patch Board",
         "tags": [
+          "boards"
+        ]
+      }
+    },
+    "/api/boards/{board_id}/admins": {
+      "put": {
+        "description": "Organization admins only: the listed people administer the board and every other admin becomes a member.",
+        "operationId": "put_2f6170692f626f617264732f7b626f6172645f69647d2f61646d696e73",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BoardAdminsSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardAdminsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Put Board Admins",
+        "tags": [
+          "boards",
+          "boards"
+        ]
+      }
+    },
+    "/api/boards/{board_id}/columns": {
+      "get": {
+        "description": "The board's columns left to right; anyone who reaches the board.",
+        "operationId": "get_2f6170692f626f617264732f7b626f6172645f69647d2f636f6c756d6e73",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardColumnsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Board Columns",
+        "tags": [
+          "boards",
+          "boards"
+        ]
+      },
+      "post": {
+        "description": "A column at the end of the board, or right behind ``after_id``; 409 ``column_limit_reached`` and ``column_name_taken``.",
+        "operationId": "post_2f6170692f626f617264732f7b626f6172645f69647d2f636f6c756d6e73",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BoardColumnCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardColumnOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Post Board Column",
+        "tags": [
+          "boards",
+          "boards"
+        ]
+      }
+    },
+    "/api/boards/{board_id}/columns/{column_id}": {
+      "delete": {
+        "description": "Delete a column, moving its tickets to the end of ``move_to``; 409 ``column_not_empty`` when it has tickets and no target.",
+        "operationId": "delete_2f6170692f626f617264732f7b626f6172645f69647d2f636f6c756d6e732f7b636f6c756d6e5f69647d",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "column_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Column Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "move_to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Move To"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Remove Board Column",
+        "tags": [
+          "boards",
+          "boards"
+        ]
+      },
+      "patch": {
+        "description": "Rename a column, move it (``after_id`` null is the first place) or both.",
+        "operationId": "patch_2f6170692f626f617264732f7b626f6172645f69647d2f636f6c756d6e732f7b636f6c756d6e5f69647d",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "column_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Column Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BoardColumnPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardColumnOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Patch Board Column",
+        "tags": [
+          "boards",
+          "boards"
+        ]
+      }
+    },
+    "/api/boards/{board_id}/member-candidates": {
+      "get": {
+        "description": "The people the board could take, matching ``q`` in a name or an email; board admins and organization admins.",
+        "operationId": "get_2f6170692f626f617264732f7b626f6172645f69647d2f6d656d6265722d63616e64696461746573",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 100,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_members",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Members",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardCandidatesPageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Board Member Candidates",
+        "tags": [
+          "boards",
+          "boards"
+        ]
+      }
+    },
+    "/api/boards/{board_id}/members": {
+      "get": {
+        "description": "The people on a board by name, with their role and whether they are active; anyone who reaches the board.",
+        "operationId": "get_2f6170692f626f617264732f7b626f6172645f69647d2f6d656d62657273",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardMembersPageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Board Members",
+        "tags": [
+          "boards",
+          "boards"
+        ]
+      },
+      "post": {
+        "description": "Put a person on the board as a member (201); a person already on it is left as they are (200).",
+        "operationId": "post_2f6170692f626f617264732f7b626f6172645f69647d2f6d656d62657273",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BoardMemberAdd"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardMemberOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Post Board Member",
+        "tags": [
+          "boards",
+          "boards"
+        ]
+      }
+    },
+    "/api/boards/{board_id}/members/{user_id}": {
+      "delete": {
+        "description": "Take a person off the board; only an organization admin removes a board admin.",
+        "operationId": "delete_2f6170692f626f617264732f7b626f6172645f69647d2f6d656d626572732f7b757365725f69647d",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Remove Board Member",
+        "tags": [
+          "boards",
+          "boards"
+        ]
+      }
+    },
+    "/api/boards/{board_id}/mention-candidates": {
+      "get": {
+        "description": "The board's access set, then the agents the caller sees; ``q`` is a literal fragment of a name or an email.",
+        "operationId": "get_2f6170692f626f617264732f7b626f6172645f69647d2f6d656e74696f6e2d63616e64696461746573",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "default": "",
+              "maxLength": 100,
+              "title": "Q",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/MentionKindFilter",
+              "default": "all"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 2048,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MentionCandidatesOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Mention Candidates",
+        "tags": [
+          "boards",
           "boards"
         ]
       }
