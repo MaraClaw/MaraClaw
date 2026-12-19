@@ -85,6 +85,7 @@ AUDITED_HTTP_MODULES = frozenset(
         "auth",
         "board_members",
         "board_mentions",
+        "board_tickets",
         "boards",
         "capacity",
         "channel_catalog",
