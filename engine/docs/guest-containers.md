@@ -444,8 +444,10 @@ image change is required for this transport retirement.
 - An ordinary agent in an organization gets its tier's limits. Every organization has
   a tier (`tenants.tier`, set when it is created). The numbers live only in
   [`organization_plan.py`](../app/records/organization_plan.py).
-- System agents and agents without an organization use the global `OPENCLAW_GUEST_*`
-  settings below. They set no CPU shares.
+- System agents and agents without an organization have no tier of their own, and a
+  system agent is not governed by its system organization's tier. They get the Pro
+  tier's memory, CPUs and PIDs and set no CPU shares, so Docker's default weight of
+  1024 applies.
 
 | Tier | Memory (and memory+swap) | CPUs | CPU shares | PIDs | Workspace disk |
 |---|---:|---:|---:|---:|---:|
@@ -454,21 +456,17 @@ image change is required for this transport retirement.
 | Ultra | 4 GiB | 3.0 | 2048 | 1024 | 8 GiB |
 
 The workspace disk column is not a Docker limit; see
-[Workspace Disk Quota](#workspace-disk-quota). The global
-[settings](../app/config.py) and [env template](../.env.example) define:
-
-| Setting | Default | Constraint |
-|---|---:|---|
-| `OPENCLAW_GUEST_MEMORY_LIMIT_BYTES` | `2147483648` (2 GiB) | Positive bytes |
-| `OPENCLAW_GUEST_CPUS` | `1.0` (1 CPU) | Positive; fractional values allowed |
-| `OPENCLAW_GUEST_PIDS_LIMIT` | `512` | Positive PID limit |
-| `OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES` | `0` (disabled) | `0`, or at least the larger of `OPENCLAW_GUEST_MEMORY_LIMIT_BYTES` and the Ultra tier's 4 GiB; settings validation rejects anything lower |
+[Workspace Disk Quota](#workspace-disk-quota). There are no per-guest default
+settings and nothing to configure per guest; older per-guest limit settings left in an
+operator's `.env` are ignored. The one related setting is
+`OPENCLAW_GUEST_AGGREGATE_MEMORY_LIMIT_BYTES` ([settings](../app/config.py),
+[env template](../.env.example)). It defaults to `0` (disabled); otherwise it must be at
+least the largest tier's 4 GiB, and settings validation rejects anything lower.
 
 Docker creation sets both `memory` and `memory_swap` to the target memory. Since
 `memory_swap` is the combined memory-plus-swap ceiling, equal values request no
 additional swap allowance. CPU and PID limits are also passed on creation, and so are
-CPU shares when the target has them. The global defaults are trial limits, not
-measured workload sizing.
+CPU shares when the target has them.
 
 A new guest also gets a log bound, `OPENCLAW_GUEST_LOG_MAX_SIZE` (default `10m`) and
 `OPENCLAW_GUEST_LOG_MAX_FILE` (default `3`), because Docker's json-file driver never
@@ -490,9 +488,8 @@ weight. It updates only when an inspected value differs from the target; without
 any weight other than Docker's default (0, 1024 or absent) is a difference. An update failure is `runtime_failed` and
 the guest stays stopped.
 
-A running guest is reused unchanged and is never updated. A tier change, or a change to
-the global settings, therefore reaches a guest at its next stop and resume or at
-replacement. Docker's `unless-stopped` restarts do not pass through the engine, so
+A running guest is reused unchanged and is never updated. A tier change, or a change to a tier's numbers, therefore reaches a guest at its next
+stop and resume or at replacement. Docker's `unless-stopped` restarts do not pass through the engine, so
 they neither reapply limits nor run admission. Compare the inspected and target limits
 with `expected_limits` and `limits_drift` in the [metrics](#reconciliation-and-safe-observations).
 
@@ -569,7 +566,7 @@ When enabled, [admission](../app/services/guest_admission.py) sums actual Docker
 memory hard limits of other `maraclaw.agent_id`-labelled guests in `running` or
 `restarting` state on `DOCKER_NETWORK`. Guests with the same agent label are
 excluded for replacement; stopped guests are not charged. It then adds the
-prospective guest's **target** memory (its tier's, or the global setting; see
+prospective guest's **target** memory (its tier's, or the Pro tier's for a guest without one; see
 [Guest Limits](#guest-limits)) for creation and for resuming an `exited` or `created`
 guest. A resumed guest's own inspected limit is not charged: admission runs before the
 limits update, so a refusal leaves the same container stopped, with its ID, image,
@@ -582,9 +579,8 @@ measurement.
   or memory value. An over-budget start returns HTTP 409
   `guest_memory_capacity_exceeded`. Neither refusal removes the existing guest.
 - `0` disables this guest inventory check and its global lock. A nonzero value
-  smaller than the larger of `OPENCLAW_GUEST_MEMORY_LIMIT_BYTES` and the Ultra tier's
-  4 GiB is rejected by settings validation, so it covers at least one guest of any
-  tier. Lowering the budget does not evict or resize existing guests.
+  smaller than the Ultra tier's 4 GiB is rejected by settings validation, so it covers
+  at least one guest of any tier. Lowering the budget does not evict or resize existing guests.
 - Inventory is read in one batch: one `docker container list` plus one batch
   `docker container inspect` per 100 containers, not one or more inspects per guest.
   A guest that disappears between the listing and the inspect is left out and is not
