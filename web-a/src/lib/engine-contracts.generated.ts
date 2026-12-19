@@ -261,6 +261,59 @@ export const BillingCode = { NOT_FOUND: "not_found", FORBIDDEN: "forbidden", CON
 export const BillingCodeSchema = z.intersection(z.union([z.literal("not_found"), z.literal("forbidden"), z.literal("conflict"), z.literal("invalid_input"), z.literal("too_large"), z.literal("unsupported_type"), z.literal("unavailable")]), z.string());
 export type BillingCode = z.infer<typeof BillingCodeSchema>;
 
+export const BoardRoleValues = ["admin","member"] as const;
+export const BoardRoleSchema = z.intersection(z.union([z.literal("admin"), z.literal("member")]), z.string());
+export type BoardRole = z.infer<typeof BoardRoleSchema>;
+
+export const BoardMemberOutSchema = z.looseObject({ ["avatar_url"]: z.union([z.string(), z.null()]), ["display_name"]: z.string(), ["email"]: z.union([z.string(), z.null()]), ["is_active"]: z.boolean(), ["role"]: BoardRoleSchema, ["user_id"]: z.guid() });
+export type BoardMemberOut = z.infer<typeof BoardMemberOutSchema>;
+
+export const BoardAdminsOutSchema = z.looseObject({ ["items"]: z.array(BoardMemberOutSchema) });
+export type BoardAdminsOut = z.infer<typeof BoardAdminsOutSchema>;
+
+export const BoardAdminsSetSchema = z.strictObject({ ["user_ids"]: z.array(z.guid()).max(200) });
+export type BoardAdminsSet = z.infer<typeof BoardAdminsSetSchema>;
+
+export const BoardCandidateOutSchema = z.looseObject({ ["avatar_url"]: z.union([z.string(), z.null()]), ["board_role"]: z.union([BoardRoleSchema, z.null()]), ["display_name"]: z.string(), ["email"]: z.union([z.string(), z.null()]), ["user_id"]: z.guid() });
+export type BoardCandidateOut = z.infer<typeof BoardCandidateOutSchema>;
+
+export const BoardCandidatesPageOutSchema = z.looseObject({ ["items"]: z.array(BoardCandidateOutSchema), ["next_cursor"]: z.union([z.string(), z.null()]) });
+export type BoardCandidatesPageOut = z.infer<typeof BoardCandidatesPageOutSchema>;
+
+export const BoardColumnCreateSchema = z.strictObject({ ["after_id"]: z.union([z.guid(), z.null()]).optional(), ["name"]: z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 100) });
+export type BoardColumnCreate = z.infer<typeof BoardColumnCreateSchema>;
+
+export const BoardColumnOutSchema = z.looseObject({ ["id"]: z.guid(), ["name"]: z.string() });
+export type BoardColumnOut = z.infer<typeof BoardColumnOutSchema>;
+
+export const BoardColumnPatchSchema = z.strictObject({ ["after_id"]: z.union([z.guid(), z.null()]).optional(), ["name"]: z.union([z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 100), z.null()]).optional() });
+export type BoardColumnPatch = z.infer<typeof BoardColumnPatchSchema>;
+
+export const BoardColumnsOutSchema = z.looseObject({ ["items"]: z.array(BoardColumnOutSchema) });
+export type BoardColumnsOut = z.infer<typeof BoardColumnsOutSchema>;
+
+export const BoardCreateSchema = z.strictObject({ ["name"]: z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 100) });
+export type BoardCreate = z.infer<typeof BoardCreateSchema>;
+
+export const BoardMemberAddSchema = z.strictObject({ ["user_id"]: z.guid() });
+export type BoardMemberAdd = z.infer<typeof BoardMemberAddSchema>;
+
+export const BoardMembersPageOutSchema = z.looseObject({ ["items"]: z.array(BoardMemberOutSchema), ["next_cursor"]: z.union([z.string(), z.null()]) });
+export type BoardMembersPageOut = z.infer<typeof BoardMembersPageOutSchema>;
+
+export const BoardAccessValues = ["org_admin","board_admin","board_member"] as const;
+export const BoardAccessSchema = z.intersection(z.union([z.literal("org_admin"), z.literal("board_admin"), z.literal("board_member")]), z.string());
+export type BoardAccess = z.infer<typeof BoardAccessSchema>;
+
+export const BoardOutSchema = z.looseObject({ ["created_at"]: z.iso.datetime({ offset: true, local: true }), ["id"]: z.guid(), ["name"]: z.string(), ["role"]: BoardAccessSchema, ["version"]: z.number().refine(Number.isInteger) });
+export type BoardOut = z.infer<typeof BoardOutSchema>;
+
+export const BoardRenameSchema = z.strictObject({ ["name"]: z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 100) });
+export type BoardRename = z.infer<typeof BoardRenameSchema>;
+
+export const BoardsStatusOutSchema = z.looseObject({ ["enabled"]: z.boolean(), ["items"]: z.array(BoardOutSchema), ["limit"]: z.number().refine(Number.isInteger), ["used"]: z.number().refine(Number.isInteger) });
+export type BoardsStatusOut = z.infer<typeof BoardsStatusOutSchema>;
+
 export const BroadcastJobStatusValues = ["pending","processing","completed"] as const;
 export const BroadcastJobStatus = { PENDING: "pending", PROCESSING: "processing", COMPLETED: "completed" } as const;
 export const BroadcastJobStatusSchema = z.intersection(z.union([z.literal("pending"), z.literal("processing"), z.literal("completed")]), z.string());
@@ -509,6 +562,9 @@ export type CompanyActivationOut = z.infer<typeof CompanyActivationOutSchema>;
 
 export const CompanyActivationRequestSchema = z.strictObject({ ["is_active"]: z.boolean() });
 export type CompanyActivationRequest = z.infer<typeof CompanyActivationRequestSchema>;
+
+export const CompanyBoardsSchema = z.strictObject({ ["enabled"]: z.boolean() });
+export type CompanyBoards = z.infer<typeof CompanyBoardsSchema>;
 
 export const CompanyConfigOperationsSchema = z.strictObject({ ["set"]: JsonInputObjectSchema.optional(), ["tenant_id"]: z.union([z.guid(), z.null()]).optional(), ["unset"]: z.array(z.string()).optional() });
 export type CompanyConfigOperations = z.infer<typeof CompanyConfigOperationsSchema>;
@@ -848,6 +904,20 @@ export type MemberIdentityOut = z.infer<typeof MemberIdentityOutSchema>;
 
 export const MemberTokenResponseSchema = z.looseObject({ ["access_token"]: z.string(), ["identity"]: z.union([MemberIdentityOutSchema, z.null()]).optional(), ["must_change_password"]: z.boolean().optional(), ["needs_org_confirm"]: z.boolean().optional(), ["suggested_org"]: z.union([SuggestedOrgSchema, z.null()]).optional(), ["tenant_name"]: z.union([z.string(), z.null()]).optional(), ["token_type"]: z.intersection(z.literal("bearer"), z.string()).optional(), ["user"]: z.union([MemberAuthUserSchema, z.null()]).optional() });
 export type MemberTokenResponse = z.infer<typeof MemberTokenResponseSchema>;
+
+export const BoardMentionKindValues = ["user","agent"] as const;
+export const BoardMentionKindSchema = z.intersection(z.union([z.literal("user"), z.literal("agent")]), z.string());
+export type BoardMentionKind = z.infer<typeof BoardMentionKindSchema>;
+
+export const MentionCandidateOutSchema = z.looseObject({ ["avatar_url"]: z.union([z.string(), z.null()]), ["id"]: z.guid(), ["kind"]: BoardMentionKindSchema, ["label"]: z.string() });
+export type MentionCandidateOut = z.infer<typeof MentionCandidateOutSchema>;
+
+export const MentionCandidatesOutSchema = z.looseObject({ ["items"]: z.array(MentionCandidateOutSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 2048), z.null()]) });
+export type MentionCandidatesOut = z.infer<typeof MentionCandidatesOutSchema>;
+
+export const MentionKindFilterValues = ["user","agent","all"] as const;
+export const MentionKindFilterSchema = z.intersection(z.union([z.literal("user"), z.literal("agent"), z.literal("all")]), z.string());
+export type MentionKindFilter = z.infer<typeof MentionKindFilterSchema>;
 
 export const TenantChoiceSchema = z.looseObject({ ["logo_url"]: z.union([z.string(), z.null()]).optional(), ["tenant_id"]: z.union([z.guid(), z.null()]), ["tenant_name"]: z.string(), ["tenant_slug"]: z.string() });
 export type TenantChoice = z.infer<typeof TenantChoiceSchema>;
