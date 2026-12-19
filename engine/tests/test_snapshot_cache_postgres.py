@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import AsyncIterator, Iterable, Iterator
 from typing import TYPE_CHECKING
@@ -14,7 +15,7 @@ from redis.asyncio import Redis
 from redis.asyncio.connection import Connection
 from tests.test_redis_cache import FakeRedis
 
-from app.api import auth
+from app.api import auth, tenants as tenant_routes
 from app.core import redis_cache, row_memo, session_cache, tenant_cache
 from app.core.security import create_access_token, load_user_from_access_token
 from app.dao.identity_dao import identity_dao
@@ -162,6 +163,34 @@ async def test_get_returns_absent_when_warm_tenant_deleted_in_owning_transaction
         assert result is None
         assert wire_cache.store == before
     assert key not in wire_cache.store
+
+
+async def test_boards_flag_starts_off_and_the_warm_tenant_snapshot_follows_the_toggle(
+    deletion_pg: DeletionPostgres, wire_cache: FakeRedis
+) -> None:
+    # Given an organization that never had the flag set, read through /api/tenants/me so its snapshot is warm.
+    app = FastAPI()
+    app.include_router(tenant_routes.router, prefix="/api", dependencies=[Depends(bind_crud_connection)])
+    token = await create_access_token(str(deletion_pg.actor.id), "org_admin")
+    key = redis_cache.cache_key("tenant", "v1", deletion_pg.tenant_id)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        before = await client.get("/api/tenants/me", headers={"Authorization": f"Bearer {token}"})
+        assert before.status_code == 200
+        assert before.json()["boards_enabled"] is False
+        assert json.loads(wire_cache.store[key])["boards_enabled"] is False
+        # When the feature is switched on through the DAO.
+        tenant = await tenant_dao.get(deletion_pg.tenant_id)
+        assert tenant is not None
+        await tenant_dao.set_boards_enabled(tenant, True)
+        row_memo.clear_row_memo()
+        after = await client.get("/api/tenants/me", headers={"Authorization": f"Bearer {token}"})
+    # Then SQL holds the flag, the stale snapshot was replaced and the route reports it.
+    assert after.status_code == 200
+    assert after.json()["boards_enabled"] is True
+    assert await deletion_pg.rows("SELECT boards_enabled FROM tenants WHERE id = %s", (deletion_pg.tenant_id,)) == [
+        {"boards_enabled": True}
+    ]
+    assert json.loads(wire_cache.store[key])["boards_enabled"] is True
 
 
 @pytest.mark.parametrize("kind", ["user", "identity", "tenant"])

@@ -95,3 +95,4 @@ class TenantSnapshot(TypedDict):
     is_system: bool
     is_default_end_user_org: bool
     phone: str | None
+    boards_enabled: bool

@@ -95,6 +95,7 @@ def _dump(tenant: TenantRecord, ver: str) -> TenantSnapshot:
         "is_system": tenant.is_system,
         "is_default_end_user_org": tenant.is_default_end_user_org,
         "phone": tenant.phone,
+        "boards_enabled": tenant.boards_enabled,
     }
 
 
@@ -138,6 +139,7 @@ def _load(data: object) -> TenantRecord | None:
         is_system=json_as_bool(payload.get("is_system")),
         is_default_end_user_org=json_as_bool(payload.get("is_default_end_user_org")),
         phone=json_as_str(payload.get("phone")),
+        boards_enabled=json_as_bool(payload.get("boards_enabled")),
     )
 
 

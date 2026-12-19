@@ -97,6 +97,7 @@ class TenantOut(BaseModel):
     created_at: datetime | None = None
     is_system: bool = False
     is_default_end_user_org: bool = False
+    boards_enabled: bool = False
 
     model_config: ClassVar[ConfigDict] = ConfigDict(from_attributes=True)
 
