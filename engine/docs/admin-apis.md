@@ -143,6 +143,8 @@ Self-prefixed exceptions (no double-prefix): `okr` → `/api/okr`, plus a few pu
 | `GET` | `/api/admin/companies/{company_id}/agent-sections` | - | `{ sections: string[], hidden_sections: string[] }`: `sections` is always the 13 canonical agent page section ids in order (`chat, files, skills, tools, mcp, tasks, schedules, activity, channels, people, access, pages, settings`); `hidden_sections` are the ones hidden from the company's members (canonical order). A company that has never saved a choice hides `files, channels, people, access, pages` (`DEFAULT_HIDDEN_AGENT_SECTIONS`). A saved list that hides every current section leaves Chat visible. **404** when the company does not exist. |
 | `PUT` | `/api/admin/companies/{company_id}/agent-sections` | `{ hidden_sections: string[] }` | Replaces the hidden list and returns the same `{ sections, hidden_sections }` shape; duplicates collapse and the result is canonical order, `[]` shows everything. **422** for an unknown id or when every section would be hidden (one must stay visible); **404** when the company does not exist. Stored in `tenants.im_config["hidden_agent_sections"]` (no schema change); members read it as `TenantOut.hidden_agent_sections`. Visibility only: the agent section APIs themselves are not gated by it. Writes an admin audit entry `company_agent_sections_update` (`changes.hidden_sections` before/after). |
 | `GET` | `/api/admin/metrics/timeseries` | Query: `start_date`, `end_date` (datetime) | Daily series: companies, users, tokens, cache, sessions, DAU/WAU/MAU, cache hit rate |
+| `GET` | `/api/admin/companies/{company_id}/boards` | - | `{ enabled: boolean }`: whether Kanban boards are on for the company (off until a platform admin turns them on). **404** when the company does not exist. |
+| `PUT` | `/api/admin/companies/{company_id}/boards` | `{ enabled: boolean }` | Sets the switch and returns `{ enabled }`. Turning it off keeps every board; every board route except `GET /api/boards` then answers **403** `boards_disabled`. Writes admin audit `tenant.boards_toggle` (`changes.boards_enabled` before/after), also when the value is unchanged. **404** when the company does not exist. The column is fresh-baseline only: run the one-time `ALTER TABLE` in [boards.md](boards.md) on an existing database. |
 | `GET` | `/api/admin/metrics/leaderboards` | - | `{ top_companies[], top_agents[] }` (top 20 by tokens + cache stats) |
 | `GET` | `/api/admin/metrics/enhanced` | - | avg tokens/session 30d, 7d retention, channel distribution, tool category top10, churn warnings |
 | `POST` | `/api/admin/platform-admins` | `{ admin_email, admin_password, admin_display_name? }` | **201** `{ user_id, admin_email, must_change_password: true }` - **genesis platform admin only**. Duplicate email → **409**. |
@@ -254,7 +256,7 @@ Generate a new attempt UUID for a new receipt; retry the same upload with the sa
 ```text
 id, name, slug, im_provider, timezone, country_region, is_active,
 sso_enabled, sso_domain, a2a_async_enabled, default_model_id, logo_url, hidden_agent_sections, created_at,
-is_system, is_default_end_user_org, can_disable
+is_system, is_default_end_user_org, can_disable, boards_enabled
 ```
 
 `hidden_agent_sections` is `string[]`: the agent page sections platform admins hide for the company, known ids only, canonical order. Until a choice is saved it is the default hidden set (`files, channels, people, access, pages`); a saved list, including `[]`, replaces it. A saved list that hides every current section leaves Chat visible. It is set through `PUT /api/admin/companies/{company_id}/agent-sections`, not `PUT /api/tenants/{tenant_id}`.
@@ -747,6 +749,8 @@ These are **not** dedicated admin routers; admins receive wider access:
 | Capacity payment settings (bank details, USD/VND rate) | Genesis PA only | **No** (key hidden from the generic system-settings endpoints) |
 | Organization SMTP view/configure/delete/test | Active genesis PA, own tenant only | Active genesis OA, own tenant only |
 | Broadcast / OKR company settings | With tenant context | Yes |
+| Turn Kanban boards on or off for a company (`/api/admin/companies/{id}/boards`) | Yes | **No** |
+| Create, rename and delete boards, name board admins (`/api/boards*`) | **No** (**403** `platform_admin_no_content`) | Own company, once boards are on and within the tier cap ([boards.md](boards.md)) |
 
 ---
 
@@ -764,6 +768,7 @@ These are **not** dedicated admin routers; admins receive wider access:
 | SMTP delivery | `engine/app/services/system_email_service.py`, `engine/app/core/email.py`, `engine/app/core/smtp_policy.py` |
 | Tools / skills / KB | `tools.py`, `skills.py`, `files.py` |
 | OKR admin | `engine/app/api/okr.py` |
+| Boards switch | `engine/app/api/admin.py` (`get_company_boards_route`, `update_company_boards_route`), `app/dao/tenant_dao.py` (`set_boards_enabled`); boards themselves: `docs/boards.md` |
 | Router mount map | `engine/app/main.py` (include_router block) |
 | Shared Pydantic schemas | `engine/app/schemas/schemas.py` |
 | API package notes | `engine/app/api/AGENTS.md` |
@@ -799,6 +804,7 @@ Protected routes need a JWT from `/api/auth/login` or registration.
 
 | Date | Note |
 |------|------|
+| 2026-12-20 | Added the per-company Kanban boards switch (`GET/PUT /api/admin/companies/{id}/boards`, audit `tenant.boards_toggle`) and `TenantOut.boards_enabled`; the board routes themselves are in [boards.md](boards.md). The column is fresh-baseline only. |
 | 2026-11-18 | `GET /api/capacity/orders` and `GET /api/admin/capacity-orders` accept an optional opaque `cursor` beside `limit`/`offset` and return `next_cursor` (set only when `has_more`). The cursor resumes strictly below the last returned order, is bound to the company or status view that issued it and is checked after authorization; offset paging is unchanged. No schema or index change. |
 | 2026-11-14 | Added the extra accounts and agents purchase workflow: org-admin orders priced server-side with bank-transfer instructions and evidence upload (`/api/capacity/*`), platform-admin review (`/api/admin/capacity-orders*`), genesis-only payment settings (`/api/admin/capacity-payment-settings`), four `approval` notification kinds and the `capacity_renewal` worker. `capacity_orders` is a fresh-baseline table, no upgrade patch. |
 | 2026-11-05 | Added public organization plan catalog, named organization admission requests and genesis platform-admin approve/reject. Approval provisions the tenant + genesis org admin and queues a durable platform-SMTP initial-credential email with operator retry. |
