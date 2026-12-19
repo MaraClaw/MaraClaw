@@ -103,7 +103,7 @@ CATALOG = {
             "storage_limit_bytes": 10737418240,
             "max_file_size_bytes": 104857600,
             "daily_messages_per_agent": 500,
-            "guest_memory_bytes": 5368709120,
+            "guest_memory_bytes": 4294967296,
             "guest_millicpus": 3000,
             "guest_cpu_shares": 2048,
             "guest_pids_limit": 1024,

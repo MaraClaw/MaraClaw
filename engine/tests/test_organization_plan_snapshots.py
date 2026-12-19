@@ -119,7 +119,7 @@ def test_catalog_grants_per_guest_memory():
     assert [(plan.id, plan.guest_memory_bytes) for plan in ORGANIZATION_PLANS] == [
         (OrganizationPlanId.PRO, 2_147_483_648),
         (OrganizationPlanId.MAX, 3_221_225_472),
-        (OrganizationPlanId.ULTRA, 5_368_709_120),
+        (OrganizationPlanId.ULTRA, 4_294_967_296),
     ]
     assert [plan.guest_memory_bytes for plan in ORGANIZATION_PLANS] == list(OrganizationGuestMemoryBytes)
 
@@ -225,7 +225,7 @@ def test_current_snapshot_round_trips_as_current():
     assert raw["storage_limit_bytes"] == 10_737_418_240
     assert raw["max_file_size_bytes"] == 104_857_600
     assert raw["daily_messages_per_agent"] == 500
-    assert raw["guest_memory_bytes"] == 5_368_709_120
+    assert raw["guest_memory_bytes"] == 4_294_967_296
     assert raw["guest_millicpus"] == 3000
     assert raw["guest_cpu_shares"] == 2048
     assert raw["guest_pids_limit"] == 1024

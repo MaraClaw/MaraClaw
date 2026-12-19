@@ -61,8 +61,8 @@ def test_each_resource_reads_its_plan_field_in_the_unit_episodes_use(resource: P
     [
         (PRO, MEMORY, int(1.9 * GIB), False, MAX),
         (PRO, MEMORY, int(2.9 * GIB), False, ULTRA),
-        (PRO, MEMORY, int(3.7 * GIB), False, ULTRA),
-        (PRO, MEMORY, int(4.6 * GIB), False, None),
+        (PRO, MEMORY, int(3.5 * GIB), False, ULTRA),
+        (PRO, MEMORY, int(3.7 * GIB), False, None),
         (MAX, MEMORY, int(3.1 * GIB), False, ULTRA),
         (ULTRA, MEMORY, 4 * GIB, False, None),
         (PRO, CPU, 1300, False, None),

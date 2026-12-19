@@ -14870,7 +14870,7 @@
         "enum": [
           2147483648,
           3221225472,
-          5368709120
+          4294967296
         ],
         "title": "OrganizationGuestMemoryBytes",
         "type": "integer",
