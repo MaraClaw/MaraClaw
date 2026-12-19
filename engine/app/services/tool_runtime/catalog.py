@@ -147,22 +147,33 @@ async def get_agent_tools_for_llm(
     agent_id: uuid.UUID,
     *,
     dependencies: CatalogDependencies,
+    include_oneshot_only: frozenset[str] = frozenset(),
 ) -> list[ToolDefinition]:
-    """Build the visible LLM catalog while preserving legacy fallback semantics."""
+    """Build the visible LLM catalog while preserving legacy fallback semantics.
+
+    A tool whose config sets ``oneshot_only`` is offered only when ``include_oneshot_only`` names it.
+    """
     if get_connection() is not None:
-        return await _get_agent_tools_for_llm_bound(agent_id, dependencies=dependencies)
+        return await _get_agent_tools_for_llm_bound(
+            agent_id, dependencies=dependencies, include_oneshot_only=include_oneshot_only
+        )
     try:
         _ = get_pool()
     except RuntimeError:
-        return await _get_agent_tools_for_llm_bound(agent_id, dependencies=dependencies)
+        return await _get_agent_tools_for_llm_bound(
+            agent_id, dependencies=dependencies, include_oneshot_only=include_oneshot_only
+        )
     async with connection_ctx():
-        return await _get_agent_tools_for_llm_bound(agent_id, dependencies=dependencies)
+        return await _get_agent_tools_for_llm_bound(
+            agent_id, dependencies=dependencies, include_oneshot_only=include_oneshot_only
+        )
 
 
 async def _get_agent_tools_for_llm_bound(
     agent_id: uuid.UUID,
     *,
     dependencies: CatalogDependencies,
+    include_oneshot_only: frozenset[str],
 ) -> list[ToolDefinition]:
     has_feishu, has_any_channel = await _resolve_channel_presence(agent_id, dependencies)
     always_tools = (
@@ -207,6 +218,8 @@ async def _get_agent_tools_for_llm_bound(
             if tool.category == "feishu" and not has_feishu:
                 continue
             if (okr_only := (tool.config or {}).get("okr_agent_only")) is not None and okr_only and not is_system_agent:
+                continue
+            if bool((tool.config or {}).get("oneshot_only")) and tool.name not in include_oneshot_only:
                 continue
             if tool.name in db_tool_names:
                 logger.warning(f"[Tools] Duplicate tool name '{tool.name}' found in DB. Skipping to avoid LLM error.")

@@ -468,6 +468,8 @@ async def get_agent_tools(
             and not is_system_agent
         ):
             continue
+        if bool(json_object_from(t.config).get("oneshot_only")):
+            continue
         tid = str(t.id)
         at = assignments.get(tid)
         if not _tool_record_visible_to_agent(t, agent_obj.tenant_id, assignments):
@@ -707,6 +709,8 @@ async def get_agent_tools_with_config(
             and okr_agent_only
             and not is_system_agent2
         ):
+            continue
+        if bool(json_object_from(t.config).get("oneshot_only")):
             continue
         tid = str(t.id)
         at = assignments.get(tid)

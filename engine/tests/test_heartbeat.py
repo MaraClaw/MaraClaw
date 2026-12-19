@@ -96,7 +96,7 @@ async def test_run_agent_oneshot_logs_zero_completed_rounds(monkeypatch: pytest.
     async def build_context(*args: object) -> tuple[str, str]:
         return "system", "dynamic"
 
-    async def get_tools(*args: object) -> list[dict[str, object]]:
+    async def get_tools(*args: object, **kwargs: object) -> list[dict[str, object]]:
         return []
 
     def record_info(message: str, *_args: object) -> None:
@@ -574,6 +574,42 @@ async def test_oneshot_offers_and_runs_only_allowlisted_tools(monkeypatch):
     refusal = pair.primary_client.messages_seen[1][-1]
     assert refusal.role == "tool"
     assert "not available" in str(refusal.content)
+
+
+def _record_catalog_requests(monkeypatch: pytest.MonkeyPatch, catalog: list[dict[str, object]]) -> list[frozenset[str]]:
+    asked: list[frozenset[str]] = []
+
+    async def get_tools(_agent_id: uuid.UUID, *, include_oneshot_only: frozenset[str]) -> list[dict[str, object]]:
+        asked.append(include_oneshot_only)
+        return catalog
+
+    monkeypatch.setattr("app.services.agent_tools.get_agent_tools_for_llm", get_tools)
+    return asked
+
+
+async def test_offered_tools_lifts_no_oneshot_only_gate_without_an_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a catalog that records which one-shot-only names it was asked to lift.
+    asked = _record_catalog_requests(monkeypatch, _catalog("send_platform_message", "finish"))
+
+    # When a run without an allowlist asks for its tools.
+    offered = await heartbeat._offered_tools(uuid.uuid4(), None)
+
+    # Then it names nothing and receives the whole catalog.
+    assert asked == [frozenset()]
+    assert [tool["function"]["name"] for tool in offered] == ["send_platform_message", "finish"]
+
+
+async def test_offered_tools_names_the_allowlist_to_the_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a catalog with an allowed tool, a tool the run does not allow and finish.
+    catalog = _catalog("send_platform_message", "board_get_ticket", "finish")
+    asked = _record_catalog_requests(monkeypatch, catalog)
+
+    # When a run allowing one tool asks for its tools.
+    offered = await heartbeat._offered_tools(uuid.uuid4(), frozenset({"board_get_ticket"}))
+
+    # Then the allowlist is named to the catalog and still filters what is offered.
+    assert asked == [frozenset({"board_get_ticket"})]
+    assert [tool["function"]["name"] for tool in offered] == ["board_get_ticket", "finish"]
 
 
 class _TickHarness:

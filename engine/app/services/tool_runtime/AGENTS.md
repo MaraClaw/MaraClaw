@@ -6,7 +6,7 @@ Runtime **visibility and config**, not execution.
 
 | File | Role |
 |---|---|
-| `catalog.py` | DB-backed `get_agent_tools_for_llm` (one connection when the pool is up; disabled-core, Feishu gate, `okr_agent_only`) |
+| `catalog.py` | DB-backed `get_agent_tools_for_llm` (one connection when the pool is up; disabled-core, Feishu gate, `okr_agent_only`, `oneshot_only`) |
 | `tool_config.py` | Per-agent config, decrypt, 60s cache |
 | `provenance.py` | `ConfigLayer`, `FieldSource`, `ConfigProvenance`, `ProvenancedConfig`, `merge_layers`, `config_provenance` |
 
@@ -20,3 +20,5 @@ Execution belongs in `agent_tool_exec/` (`@register`). Seed tables belong in `to
 - A decryption failure raises `ToolConfigDecryptionError` with no detail and never falls back to another layer. Consumer rules: `../sandbox/AGENTS.md`. Tests: `tests/test_sandbox_tool_config_provenance.py`, `tests/test_sandbox_config_binding.py`, `tests/test_tool_runtime_tool_config.py`.
 
 Facade wiring (`CatalogDependencies`) still lives on `agent_tools.py` - keep new logic out of that file.
+
+A DB row whose seed `config.oneshot_only` is truthy is skipped unless the caller names it in `include_oneshot_only` (the facade forwards it; only `heartbeat._offered_tools` passes it, with the one-shot task's `tool_names`, so chat, heartbeat and trigger runs never see such a tool). Naming lifts that gate and nothing else: an explicitly disabled assignment, a non-default tool without an assignment and a `feishu` tool without Feishu stay out. The gate reads DB rows only: a static always-on tool of the same name is still appended after the loop, so never give a `oneshot_only` row a core tool's name.

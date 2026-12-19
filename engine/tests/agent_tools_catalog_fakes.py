@@ -19,6 +19,7 @@ class DbToolSpec:
     is_default: bool = True
     category: str = "general"
     okr_agent_only: bool = False
+    oneshot_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +30,7 @@ class CatalogCase:
     has_feishu: bool = False
     has_any_channel: bool = False
     is_system_agent: bool = False
+    include_oneshot_only: frozenset[str] = frozenset()
     db_error: RuntimeError | None = None
     agent_id: uuid.UUID = field(default_factory=uuid.uuid4)
     tenant_id: uuid.UUID = field(default_factory=uuid.uuid4)
@@ -41,7 +43,11 @@ def db_tool(spec: DbToolSpec):
     if static_tool:
         parameters = copy.deepcopy(static_tool["function"].get("parameters", parameters))
         description = static_tool["function"].get("description", description)
-    config = {"okr_agent_only": True} if spec.okr_agent_only else {}
+    config: dict[str, bool] = {}
+    if spec.okr_agent_only:
+        config["okr_agent_only"] = True
+    if spec.oneshot_only:
+        config["oneshot_only"] = True
     return SimpleNamespace(
         id=spec.tool_id,
         name=spec.name,
@@ -117,5 +123,6 @@ async def run_catalog(monkeypatch, case: CatalogCase):
         SimpleNamespace(list_enabled_for_agent_catalog=tracked_list_enabled),
     )
 
-    tools = await agent_tools_service.get_agent_tools_for_llm(case.agent_id)
+    named = {"include_oneshot_only": case.include_oneshot_only} if case.include_oneshot_only else {}
+    tools = await agent_tools_service.get_agent_tools_for_llm(case.agent_id, **named)
     return tools, observed
