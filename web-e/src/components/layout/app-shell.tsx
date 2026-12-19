@@ -17,20 +17,19 @@ import { createSessionQueryScope } from '@/hooks/session-query-scope'
 import { notificationUnreadOptions } from '@/hooks/notification-options'
 import { authSession, type SessionOwner } from '@/lib/auth-session'
 import { myTenantOptions } from '@/lib/auth-api'
-import { isAdmissionAccessPath } from '@/lib/admission-access'
+import { isTenantGatedPath, tenantAllowsPath, visibleWorkspaceNav } from '@/lib/workspace-access'
 import { cn } from '@/lib/utils'
 import { prefetchAgentChat } from '@/lib/workspace-prefetch'
 
 const nav: { to: string; label: string; icon: NavIconName }[] = [
   { to: '/app/agents', label: 'Agents', icon: 'agents' },
   { to: '/app/clawbook', label: 'Clawbook', icon: 'clawbook' },
+  { to: '/app/boards', label: 'Boards', icon: 'boards' },
   { to: '/app/okr', label: 'OKR', icon: 'okr' },
   { to: '/app/directory', label: 'Directory', icon: 'directory' },
   { to: '/app/notifications', label: 'Inbox', icon: 'inbox' },
   { to: '/app/settings', label: 'Settings', icon: 'settings' },
 ]
-
-const organizationPaths: readonly string[] = ['/app/okr', '/app/directory']
 
 function isNavItemActive(to: string, pathname: string) {
   const path = pathname.toLowerCase()
@@ -107,11 +106,8 @@ function AppShellFrame() {
   const unreadQuery = useQuery(notificationUnreadOptions('all'))
   const unread = unreadQuery.data ?? 0
   const { workspaceAllowed } = useAdmissionAccess()
-  const organizationFeaturesAllowed = tenantQuery.isSuccess && !tenantQuery.data.is_default_end_user_org
-  const visibleNav = nav.filter((item) =>
-    (workspaceAllowed || isAdmissionAccessPath(item.to)) &&
-    (organizationFeaturesAllowed || !organizationPaths.includes(item.to)),
-  )
+  const tenant = tenantQuery.isSuccess ? tenantQuery.data : undefined
+  const visibleNav = visibleWorkspaceNav(nav, { workspaceAllowed, tenant })
   useLayoutEffect(() => {
     const rail = mobileNav.current
     const active = rail?.querySelector<HTMLAnchorElement>('[aria-current="page"]')
@@ -128,7 +124,7 @@ function AppShellFrame() {
     document.title = `${sectionTitle} - MaraClaw`
     return () => { document.title = previous }
   }, [sectionTitle])
-  const organizationPath = organizationPaths.some((path) => pathname.toLowerCase() === path || pathname.toLowerCase().startsWith(`${path}/`))
+  const gatedPath = isTenantGatedPath(pathname)
 
   return (
     <div className="flex h-svh overflow-hidden bg-background">
@@ -181,12 +177,12 @@ function AppShellFrame() {
           {tenantQuery.isLoading ? (
             <div role="status" aria-label={translate("Loading workspace")} className="flex h-40 items-center justify-center text-sm text-muted-foreground">
               {translate("Loading your organization’s workspace…")}</div>
-          ) : workspaceAllowed && tenantQuery.isError && organizationPath ? (
+          ) : workspaceAllowed && tenantQuery.isError && gatedPath ? (
             <div className="space-y-3 p-6">
               <RequestErrorToast error={tenantQuery.error} message="Unable to confirm organization access. Retry to continue to the workspace." />
               <Button variant="outline" disabled={tenantQuery.isFetching} onClick={scope.effect(() => { void tenantQuery.refetch() })}>{translate("Retry access check")}</Button>
             </div>
-          ) : workspaceAllowed && !organizationFeaturesAllowed && organizationPath ? (
+          ) : workspaceAllowed && gatedPath && !tenantAllowsPath(pathname, tenant) ? (
             <Navigate to="/app/agents" replace />
           ) : (
             <AdmissionAccessGate />

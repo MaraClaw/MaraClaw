@@ -72,7 +72,7 @@ function SheetContent({
         {...props}
       >
         {children}
-        <DialogPrimitive.Close className="ring-offset-background focus-visible:ring-ring absolute top-4 right-4 rounded-sm opacity-70 transition-opacity hover:opacity-100 focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none disabled:pointer-events-none">
+        <DialogPrimitive.Close className="ring-offset-background focus-visible:ring-ring absolute top-4 right-4 -m-3.5 rounded-md p-3.5 opacity-70 transition-opacity hover:opacity-100 focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none disabled:pointer-events-none">
           <XIcon className="size-4" />
           <span className="sr-only">{translate("Close")}</span>
         </DialogPrimitive.Close>

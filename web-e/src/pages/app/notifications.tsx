@@ -12,6 +12,7 @@ import { canLoadMoreNotifications, notificationArchiveOptions, notificationKeys,
 import { useNotificationSelection } from '@/hooks/use-notification-selection'
 import { useInfiniteQuery, useMutation, useQuery, useWorkspaceSession } from '@/hooks/session-workspace'
 import { userFacingRequestError } from '@/lib/http'
+import { memberLink } from '@/lib/notification-link'
 import { notificationCategories, notificationCategorySchema, notificationViews, type NotificationCategory, type NotificationView } from '@/lib/notifications-api'
 import { relativeTime } from '@/lib/relative-time'
 import { cn } from '@/lib/utils'
@@ -20,12 +21,6 @@ import { AdmissionsPage } from './admissions'
 const actionClass = 'h-auto min-h-11 whitespace-normal'
 const categoryLabels = { all: 'All', tool: 'Tools', approval: 'Approvals', social: 'Social', broadcast: 'Broadcasts' } satisfies Record<NotificationCategory, string>
 const viewLabels = { active: 'Active', archived: 'Archived' } satisfies Record<NotificationView, string>
-
-function memberLink(link?: string | null): string | null {
-  if (!link) return null
-  if (link.startsWith('/clawbook')) return `/app${link}`
-  return link
-}
 
 export function NotificationsPage() {
   const { t: translate, owned } = useTranslation()
