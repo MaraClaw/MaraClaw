@@ -14,6 +14,13 @@ export const boardKeys = {
   members: (tenant: string | null, boardId: string) => ['boards', tenant, 'members', boardId] as const,
   candidateSearches: (tenant: string | null, boardId: string) => ['boards', tenant, 'candidates', boardId] as const,
   candidates: (tenant: string | null, boardId: string, search: string) => ['boards', tenant, 'candidates', boardId, search] as const,
+  boardTickets: (tenant: string | null, boardId: string) => ['boards', tenant, 'tickets', boardId] as const,
+  tickets: (tenant: string | null, boardId: string, columnId: string) => ['boards', tenant, 'tickets', boardId, columnId] as const,
+  version: (tenant: string | null, boardId: string) => ['boards', tenant, 'version', boardId] as const,
+  ticket: (tenant: string | null, boardId: string, ticketId: string) => ['boards', tenant, 'ticket', boardId, ticketId] as const,
+  boardComments: (tenant: string | null, boardId: string) => ['boards', tenant, 'comments', boardId] as const,
+  comments: (tenant: string | null, boardId: string, ticketId: string) => ['boards', tenant, 'comments', boardId, ticketId] as const,
+  mentions: (tenant: string | null, boardId: string, kind: 'user' | 'all', search: string) => ['boards', tenant, 'mentions', boardId, kind, search] as const,
 }
 
 type SignalContext = { readonly signal: AbortSignal }

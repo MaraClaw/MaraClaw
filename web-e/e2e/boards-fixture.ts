@@ -31,6 +31,8 @@ export const pageCursor = 'p/+?='
 
 export type BoardCall = { readonly method: string; readonly path: string; readonly query: URLSearchParams; readonly body: unknown }
 export type Refusal = { readonly status: number; readonly detail: unknown }
+/** A board request answered by the test itself: the ticket world of `board-view-fixture.ts` plugs in here. */
+export type BoardReply = { readonly status: number; readonly json?: unknown }
 
 export type BoardsState = {
   /** Whether the organization has boards on: the tenant read and the list answer both say so. */
@@ -43,6 +45,8 @@ export type BoardsState = {
   tickets: Record<string, number>
   /** Answers a request with a refusal instead of its normal answer. */
   refuse: (call: BoardCall) => Refusal | undefined
+  /** Answers a request itself before the routes below do; without it a board holds no tickets and sits at version 1. */
+  handle: (call: BoardCall) => BoardReply | undefined
 }
 
 const code = (code: string, message: string, extra: Record<string, unknown> = {}) => ({ code, message, ...extra })
@@ -54,7 +58,7 @@ export async function prepareBoards(page: Page, options: Partial<BoardsState> = 
   const state: BoardsState = {
     enabled: true, boards: [roadmap, checklist], members: [ada, bao, ines],
     candidates: [candidate(1, 'Cam Candidate'), candidate(2, 'Cuong Candidate'), candidate(3, 'Dung Other')],
-    columns: [...defaultColumns], tickets: {}, refuse: () => undefined, ...options,
+    columns: [...defaultColumns], tickets: {}, refuse: () => undefined, handle: () => undefined, ...options,
   }
   const calls: BoardCall[] = []
 
@@ -84,6 +88,8 @@ export async function prepareBoards(page: Page, options: Partial<BoardsState> = 
     const reply = (status: number, json?: unknown) => (json === undefined ? route.fulfill({ status }) : route.fulfill({ status, json }))
     const refusal = state.refuse(call)
     if (refusal) return reply(refusal.status, { detail: refusal.detail })
+    const handled = state.handle(call)
+    if (handled) return reply(handled.status, handled.json)
 
     const board = state.boards.find((item) => item.id === boardId)
     if (boardId === undefined) {
@@ -120,7 +126,8 @@ export async function prepareBoards(page: Page, options: Partial<BoardsState> = 
         state.members = state.members.filter((item) => item !== row)
         return reply(204)
       }
-      case 'GET columns': return reply(200, { items: state.columns })
+      case 'GET version': return reply(200, { version: 1 })
+      case 'GET columns': return parts[3] === 'tickets' ? reply(200, { items: [], next_cursor: null, board_version: 1 }) : reply(200, { items: state.columns })
       case 'POST columns': {
         const { name } = body as { name: string }
         if (state.columns.length >= boardLimit) return reply(409, { detail: code('column_limit_reached', 'A board holds at most 20 columns', { limit: boardLimit }) })

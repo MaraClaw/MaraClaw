@@ -2,7 +2,7 @@ import { z } from 'zod'
 
 import {
   BoardCandidatesPageOutSchema, BoardColumnCreateSchema, BoardColumnOutSchema, BoardColumnPatchSchema, BoardColumnsOutSchema,
-  BoardMemberAddSchema, BoardMemberOutSchema, BoardMembersPageOutSchema, BoardOutSchema, BoardsStatusOutSchema,
+  BoardMemberAddSchema, BoardMemberOutSchema, BoardMembersPageOutSchema, BoardOutSchema, BoardsStatusOutSchema, BoardTicketOutSchema,
   type BoardColumnOut, type BoardColumnsOut, type BoardCandidatesPageOut, type BoardMemberOut, type BoardMembersPageOut,
   type BoardOut, type BoardsStatusOut,
 } from './engine-contracts.generated.ts'
@@ -27,6 +27,16 @@ const failureSchema = z.discriminatedUnion('code', [
   z.object({ code: z.literal('column_not_empty') }),
   z.object({ code: z.literal('invalid_move_target') }),
   z.object({ code: z.literal('invalid_after_column') }),
+  z.object({ code: z.literal('ticket_limit_reached'), limit: z.int().nonnegative() }),
+  z.object({ code: z.literal('ticket_id_taken') }),
+  z.object({ code: z.literal('comment_id_taken') }),
+  z.object({ code: z.literal('position_conflict') }),
+  z.object({ code: z.literal('ticket_version_conflict'), ticket: BoardTicketOutSchema, board_version: z.int().nonnegative() }),
+  z.object({ code: z.literal('invalid_assignee') }),
+  z.object({ code: z.literal('invalid_column') }),
+  z.object({ code: z.literal('invalid_after_ticket') }),
+  z.object({ code: z.literal('invalid_mention') }),
+  z.object({ code: z.literal('too_many_mentions') }),
 ])
 export type BoardFailure = z.infer<typeof failureSchema> | { readonly code: 'not_found' | 'unknown' }
 

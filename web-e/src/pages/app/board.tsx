@@ -1,4 +1,4 @@
-import { useParams } from 'react-router-dom'
+import { useParams, useSearchParams } from 'react-router-dom'
 
 import { BoardBody } from '@/components/boards/board-body'
 import { BoardRequestFailure } from '@/components/boards/board-request-failure'
@@ -15,6 +15,9 @@ export function BoardPage() {
   const { t: translate } = useTranslation()
   const { boardId = '' } = useParams()
   const { user } = useAuth()
+  const [search, setSearch] = useSearchParams()
+  // The open ticket lives in the address (`?ticket=<id>`), so a link to it opens its sheet; opening adds a history entry, closing replaces it.
+  const ticketId = search.get('ticket') || null
   const board = useQuery(boardOptions(user?.tenant_id ?? null, boardId))
   const back = <BackLink label={translate('Back to boards')} to="/app/boards" />
 
@@ -44,7 +47,15 @@ export function BoardPage() {
           {canManage ? <BoardSettings board={board.data} /> : null}
         </div>
       </header>
-      <BoardBody boardId={board.data.id} canManage={canManage} />
+      <BoardBody
+        board={board.data} ticketId={ticketId}
+        onTicketChange={(next) => setSearch((current) => {
+          const params = new URLSearchParams(current)
+          if (next === null) params.delete('ticket')
+          else params.set('ticket', next)
+          return params
+        }, { replace: next === null })}
+      />
     </div>
   )
 }

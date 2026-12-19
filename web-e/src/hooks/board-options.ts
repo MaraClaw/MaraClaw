@@ -7,7 +7,7 @@ import {
 import { boardKeys } from '../lib/boards-query.ts'
 
 // A refusal means what the page shows is out of date: boards turned off, the board gone, or the columns reordered.
-function refreshAfterRefusal(client: QueryClient, tenant: string | null, boardId: string) {
+export function refreshAfterRefusal(client: QueryClient, tenant: string | null, boardId: string) {
   return (error: Error) => {
     switch (boardFailure(error).code) {
       case 'boards_disabled':
@@ -17,6 +17,7 @@ function refreshAfterRefusal(client: QueryClient, tenant: string | null, boardId
         void client.invalidateQueries({ queryKey: boardKeys.all(tenant) })
         return
       case 'invalid_after_column':
+      case 'invalid_column':
         void client.invalidateQueries({ queryKey: boardKeys.columns(tenant, boardId) })
         return
       default:

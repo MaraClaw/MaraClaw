@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 
+import { prepareBoardView, ticket } from './board-view-fixture'
 import { ada, bao, boardLimit, checklist, columnId, guid, member, pageCursor, prepareBoards, roadmap, ticketId, unknownBoardId, type BoardCall } from './boards-fixture'
 
 const railOff = ['Agents', 'Clawbook', 'OKR', 'Directory', 'Inbox', 'Settings']
@@ -216,11 +217,15 @@ test('a plain board member sees the columns but no settings control and no peopl
   expect(calls.filter((call) => /\/(members|member-candidates)$/.test(call.path))).toEqual([])
 })
 
-test('the board page ignores a ticket link and shows the columns', async ({ page }) => {
-  await prepareBoards(page)
+test('the board page opens the ticket a ticket link names over the columns', async ({ page }) => {
+  await prepareBoardView(page, [ticket(1, columnId(1), 'Write the brief')])
 
   await page.goto(`/app/boards/${roadmap.id}?ticket=${ticketId}`)
 
+  await expect(page.getByRole('dialog').getByRole('heading', { name: 'Write the brief' })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page).toHaveURL(`/app/boards/${roadmap.id}`)
   await expect(page.getByRole('heading', { name: 'Roadmap', exact: true })).toBeVisible()
   await expect(page.getByRole('region', { name: 'Board columns' }).getByRole('heading')).toHaveText(['To do', 'Doing', 'Done'])
   await expect(page.getByRole('alert')).toHaveCount(0)
