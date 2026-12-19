@@ -266,9 +266,13 @@ first also put `sources` beside `request`); the last three, sent after `tool_des
 the matching Tool Search guidance. The config fingerprint prefix is `native-gateway-rpc-v4`; a different fingerprint
 rewrites the file.
 
-OpenClaw 2026.12.14 can expose up to eight priority Knowledge tools directly, depending on the
+OpenClaw 2026.12.15 can expose up to eight priority Knowledge tools directly, depending on the
 space other plugins use. On the Tool Search surface keep the explicit exclusions above: a tool in the model's list
 must be called by name, not through `dispatch_action`.
+
+For `knowledge_remember`, quote one continuous passage from the current user message in `excerpt`.
+Adding a speaker label that was not in the message causes the save to fail, both in Code Mode and with
+direct tools. Put the label in `attribution` instead.
 
 The `hook:maraclaw` segment is an opaque, preserved transcript namespace, not a
 requirement to use the retired HTTP hook transport. Native `agent` requests pass
