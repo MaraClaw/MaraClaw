@@ -2,16 +2,12 @@
 
 Per-company Kanban boards with drag-and-drop tickets, `@` mentions of people and agents, and agents that act on a ticket they are mentioned on. Behavior truth is the engine; `web-a` creates boards and names board admins, `web-e` is where members work on them.
 
-## Switch, tiers and the one-time column
+## Switch and tiers
 
 - **Switch.** `tenants.boards_enabled BOOLEAN NOT NULL DEFAULT false`. A platform admin turns it on or off per company with `GET|PUT /api/admin/companies/{company_id}/boards` (`{ enabled }`, audit `tenant.boards_toggle`, written even when the value is unchanged). Turning it off keeps every board. `TenantOut.boards_enabled` carries it to the apps.
 - **Off means closed.** Every board route except the status read `GET /api/boards` answers **403** `boards_disabled`; the status read answers with `enabled: false` so a client can show why.
 - **Tier caps.** `OrganizationPlanId.board_limit` in `app/records/organization_plan.py` is the only place the numbers live: Pro 2, Max 3, Ultra 5. Organizations flagged `is_system` get the same literal cap; they are not exempt. Creating past the cap is **409** `board_limit_reached` with `{ limit, used }`; the check runs under the tenant lock, so concurrent creates cannot exceed it.
-- **Schema is fresh-baseline only.** `scripts/schema_baseline.sql` creates the board tables on boot, but `CREATE TABLE IF NOT EXISTS tenants` does not add a column to a database that already has the table. No upgrade patch is supplied. **Before the new engine boots on an existing database (including hosted ones), run once:**
-
-```sql
-ALTER TABLE tenants ADD COLUMN IF NOT EXISTS boards_enabled boolean NOT NULL DEFAULT false;
-```
+- **Existing databases.** `scripts/schema_baseline.sql` creates the board tables on boot, and a guarded `DO` block right after `CREATE TABLE tenants` adds `tenants.boards_enabled` to a database whose `tenants` table predates it (`BOOLEAN NOT NULL DEFAULT false`, a constant default, so nothing is rewritten and every existing company starts with boards off). `bootstrap_db` runs it on every start, so no manual `ALTER TABLE` is needed; a rerun finds the column in the catalog and takes no lock. `tests/test_bootstrap_postgres.py` proves rows are kept, the definition matches the fresh one and a switch a platform admin already turned on survives a rerun.
 
 ## Who may do what
 
