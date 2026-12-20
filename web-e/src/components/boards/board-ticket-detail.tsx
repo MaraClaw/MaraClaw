@@ -57,7 +57,7 @@ export function BoardTicketDetail({ ticket, onRemoved }: { readonly ticket: Boar
           </>
         )}
       </section>
-      <BoardTicketAssignee base={base} save={save} saving={update.isPending} />
+      <BoardTicketAssignee assignee={base.assignee} busy={update.isPending} onAssign={(person, done) => save({ assigneeId: person?.id ?? null }, done)} />
       <BoardTicketComments ticketId={base.id} />
       {canDeleteTicket(view.access, view.userId, base.author_id) ? <BoardTicketDelete ticket={base} onRemoved={onRemoved} /> : null}
     </div>
