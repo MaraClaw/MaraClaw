@@ -23,7 +23,7 @@ export function BoardColumn({ column }: { readonly column: BoardColumnOut }) {
   const loadMore = useStableCallback(() => { void fetchNextPage({ cancelRefetch: false }) })
 
   return (
-    <li className="flex w-72 shrink-0 flex-col rounded-2xl bg-muted/50 p-3 sm:w-80">
+    <li className="flex w-80 shrink-0 flex-col rounded-2xl bg-muted/50 p-3 sm:w-96">
       <h2 id={headingId} className="px-1 pb-3 text-sm font-medium wrap-break-word">{column.name}</h2>
       {tickets.isPending ? (
         <div className="space-y-2" role="status">

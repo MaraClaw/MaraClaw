@@ -77,7 +77,7 @@ export function BoardBody({ board, ticketId, onTicketChange }: {
           {columns.isPending ? (
             <div role="status" className="flex h-full items-stretch gap-3">
               <span className="sr-only">{translate('Loading columns…')}</span>
-              {[0, 1, 2].map((column) => <div key={column} aria-hidden className="w-72 shrink-0 rounded-2xl bg-muted/50 motion-safe:animate-pulse sm:w-80" />)}
+              {[0, 1, 2].map((column) => <div key={column} aria-hidden className="w-80 shrink-0 rounded-2xl bg-muted/50 motion-safe:animate-pulse sm:w-96" />)}
             </div>
           ) : columns.isError ? (
             <BoardRequestFailure error={columns.error} action="load" retrying={columns.isFetching} onRetry={() => { void columns.refetch() }} />
