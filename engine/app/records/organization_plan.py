@@ -36,6 +36,19 @@ class OrganizationPlanId(StrEnum):
             case _:
                 assert_never(self)
 
+    @property
+    def board_limit(self) -> int:
+        """Boards one organization on this tier may own at the same time; the only place the numbers live."""
+        match self:
+            case OrganizationPlanId.PRO:
+                return 2
+            case OrganizationPlanId.MAX:
+                return 3
+            case OrganizationPlanId.ULTRA:
+                return 5
+            case _:
+                assert_never(self)
+
 
 class OrganizationPlanName(StrEnum):
     """Display names of the public organization tiers."""

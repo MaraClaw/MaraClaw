@@ -4,7 +4,12 @@ from enum import IntEnum, StrEnum
 
 from pydantic import JsonValue, TypeAdapter
 
-from app.api.admin import list_company_picker_options, toggle_company
+from app.api.admin import (
+    get_company_boards_route,
+    list_company_picker_options,
+    toggle_company,
+    update_company_boards_route,
+)
 from app.api.enterprise import list_approvals, list_approvals_page, list_invitation_codes_page, resolve_approval
 from app.api.files import list_files_page, list_installed_skills, read_file
 from app.api.pages import list_pages_page
@@ -78,6 +83,10 @@ AUDITED_HTTP_MODULES = frozenset(
         "agent_setup_mcp",
         "agents",
         "auth",
+        "board_members",
+        "board_mentions",
+        "board_tickets",
+        "boards",
         "capacity",
         "channel_catalog",
         "channel_links",
@@ -190,8 +199,10 @@ AUDITED_HTTP_ENDPOINTS = frozenset(
         read_file,
         install_from_clawhub,
         refresh_registry_skill,
+        get_company_boards_route,
         list_company_picker_options,
         toggle_company,
+        update_company_boards_route,
         list_approvals,
         list_approvals_page,
         resolve_approval,

@@ -39,6 +39,7 @@ from app.services.workspace_collaboration import normalize_workspace_path
 
 from .agent_tool_exec import (
     _agent_tool_exec_a2a,
+    _agent_tool_exec_board,
     _agent_tool_exec_conversion,
     _agent_tool_exec_deploy,
     _agent_tool_exec_deploy_ops,
@@ -117,6 +118,7 @@ __all__ = [
     "TempWorkspaceManifestEntry",
     "_a2a_handle_openclaw",
     "_agent_tool_exec_a2a",
+    "_agent_tool_exec_board",
     "_agent_tool_exec_conversion",
     "_agent_tool_exec_feishu",
     "_agent_tool_exec_leftover",
@@ -277,7 +279,9 @@ def _is_catalog_tool_definitions(value: object) -> TypeIs[list[ToolDefinition]]:
     return all(_is_catalog_tool_definition(tool) for tool in tools)
 
 
-async def get_agent_tools_for_llm(agent_id: uuid.UUID) -> list[ToolDefinition]:
+async def get_agent_tools_for_llm(
+    agent_id: uuid.UUID, *, include_oneshot_only: frozenset[str] = frozenset()
+) -> list[ToolDefinition]:
     if not (
         _is_catalog_tool_definitions(_always_core_tools)
         and _is_catalog_tool_definitions(_feishu_tools)
@@ -292,7 +296,9 @@ async def get_agent_tools_for_llm(agent_id: uuid.UUID) -> list[ToolDefinition]:
         feishu_tools=_feishu_tools,
         channel_tools=_channel_tools,
     )
-    return await _tool_runtime_catalog.get_agent_tools_for_llm(agent_id, dependencies=dependencies)
+    return await _tool_runtime_catalog.get_agent_tools_for_llm(
+        agent_id, dependencies=dependencies, include_oneshot_only=include_oneshot_only
+    )
 
 
 async def _sync_tasks_to_file(agent_id: uuid.UUID, ws: Path) -> None:

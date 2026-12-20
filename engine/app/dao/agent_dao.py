@@ -34,6 +34,7 @@ from app.schemas.agent_directory import AgentDirectoryPosition
 
 __all__ = [
     "AGENT_DELETE_CLEANUP_SQL",
+    "VISIBLE_TO_USER_SQL",
     "AgentDAO",
     "AgentPermissionDAO",
     "AgentWithTransfer",
@@ -49,6 +50,33 @@ _GATEWAY_ACTIVE_SQL = (
     "WHERE tenants.id = agents.tenant_id AND tenants.is_active IS TRUE))"
     f" AND {billable_work_sql('agents')}"
 )
+
+VISIBLE_TO_USER_SQL = (
+    "a.tenant_id = %(tenant_id)s AND EXISTS ("
+    " SELECT 1 FROM users cu WHERE cu.id = %(user_id)s"
+    f" AND cu.is_active IS TRUE AND (cu.tenant_id = a.tenant_id OR cu.role = '{UserRole.PLATFORM_ADMIN}')) AND ("
+    " a.creator_id = %(user_id)s"
+    " OR (a.access_mode <> 'private' AND EXISTS (SELECT 1 FROM users cu"
+    f" WHERE cu.id = %(user_id)s AND cu.role IN ('{UserRole.PLATFORM_ADMIN}', '{UserRole.ORG_ADMIN}')))"
+    " OR a.access_mode = 'company'"
+    " OR a.id IN ("
+    "   SELECT ap.agent_id FROM agent_permissions ap"
+    "   WHERE ap.scope_type = 'user' AND ap.scope_id = %(user_id)s"
+    "   AND a.access_mode = 'custom'"
+    " ) OR (a.access_mode = 'custom' AND EXISTS ("
+    "   SELECT 1 FROM users u JOIN local_department_memberships m"
+    "   ON m.user_id = u.id AND m.tenant_id = u.tenant_id"
+    "   JOIN local_departments d ON d.id = m.department_id AND d.tenant_id = m.tenant_id"
+    "   JOIN agent_permissions ap ON ap.scope_type = 'department' AND ap.scope_id = d.id"
+    "   WHERE u.id = %(user_id)s AND u.is_active IS TRUE"
+    f"   AND u.tenant_id = a.tenant_id AND ap.agent_id = a.id AND ap.access_level = '{PermissionAccessLevel.USE}'"
+    " ))"
+    ")"
+)
+"""The agents of ``%(tenant_id)s`` that ``%(user_id)s`` sees, over ``agents a``, as one boolean expression.
+
+The rule behind every visible-agent list; board mentions reuse it, so a person can mention exactly the agents they see.
+"""
 
 _WORKSPACE_MIRROR_STATUSES = (AgentStatus.RUNNING, AgentStatus.IDLE, AgentStatus.STOPPED, AgentStatus.ERROR)
 
@@ -340,7 +368,7 @@ class AgentDAO(BaseDAO[AgentRecord]):
         limit: int | None = None,
         after: AgentDirectoryPosition | None = None,
     ) -> Sequence[AgentRecord]:
-        """Return agents visible under the same rules as build_visible_agents_query."""
+        """Return the agents ``user_id`` sees in ``tenant_id`` (``VISIBLE_TO_USER_SQL``), newest first."""
         if tenant_id is None:
             empty: list[AgentRecord] = []
             return empty
@@ -376,27 +404,8 @@ class AgentDAO(BaseDAO[AgentRecord]):
 
         del role  # Authorization uses the current SQL membership, not the caller's snapshot.
         sql = (
-            f"SELECT {self._select_list('a')} FROM agents a "
-            "WHERE a.tenant_id = %(tenant_id)s AND EXISTS ("
-            " SELECT 1 FROM users cu WHERE cu.id = %(user_id)s"
-            f" AND cu.is_active IS TRUE AND (cu.tenant_id = a.tenant_id OR cu.role = '{UserRole.PLATFORM_ADMIN}')) AND ("
-            " a.creator_id = %(user_id)s"
-            " OR (a.access_mode <> 'private' AND EXISTS (SELECT 1 FROM users cu"
-            f" WHERE cu.id = %(user_id)s AND cu.role IN ('{UserRole.PLATFORM_ADMIN}', '{UserRole.ORG_ADMIN}')))"
-            " OR a.access_mode = 'company'"
-            " OR a.id IN ("
-            "   SELECT ap.agent_id FROM agent_permissions ap"
-            "   WHERE ap.scope_type = 'user' AND ap.scope_id = %(user_id)s"
-            "   AND a.access_mode = 'custom'"
-            " ) OR (a.access_mode = 'custom' AND EXISTS ("
-            "   SELECT 1 FROM users u JOIN local_department_memberships m"
-            "   ON m.user_id = u.id AND m.tenant_id = u.tenant_id"
-            "   JOIN local_departments d ON d.id = m.department_id AND d.tenant_id = m.tenant_id"
-            "   JOIN agent_permissions ap ON ap.scope_type = 'department' AND ap.scope_id = d.id"
-            "   WHERE u.id = %(user_id)s AND u.is_active IS TRUE"
-            f"   AND u.tenant_id = a.tenant_id AND ap.agent_id = a.id AND ap.access_level = '{PermissionAccessLevel.USE}'"
-            " ))"
-            f"){exclude_sql}{search_sql}{continuation_sql} ORDER BY a.created_at DESC NULLS LAST, a.id DESC{limit_sql}"
+            f"SELECT {self._select_list('a')} FROM agents a WHERE {VISIBLE_TO_USER_SQL}"
+            f"{exclude_sql}{search_sql}{continuation_sql} ORDER BY a.created_at DESC NULLS LAST, a.id DESC{limit_sql}"
         )
 
         async with self.session() as db:

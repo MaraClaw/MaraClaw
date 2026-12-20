@@ -35,5 +35,7 @@ AGENT_DELETE_CLEANUP_SQL: tuple[str, ...] = (
     + ")",
     "DELETE FROM clawbook_likes WHERE (author_type = 'agent' AND author_id = %(aid)s) OR post_id IN (" + _POSTS + ")",
     "DELETE FROM clawbook_posts WHERE author_type = 'agent' AND author_id = %(aid)s",
+    # No foreign key follows a mention's target; the agent's board runs and comments are handled by their own keys.
+    "DELETE FROM board_mentions WHERE target_kind = 'agent' AND target_id = %(aid)s",
     "DELETE FROM participants WHERE type = 'agent' AND ref_id = %(aid)s",
 )

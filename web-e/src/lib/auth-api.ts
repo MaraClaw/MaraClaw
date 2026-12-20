@@ -274,6 +274,7 @@ export async function fetchMyTenant(): Promise<{
   slug: string
   is_default_end_user_org: boolean
   hidden_agent_sections?: string[]
+  boards_enabled?: boolean
 }> {
   return apiRequest('/api/tenants/me')
 }

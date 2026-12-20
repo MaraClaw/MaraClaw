@@ -1,4 +1,4 @@
-"""Company agent section visibility: platform-admin read/replace routes and the member-facing tenant field."""
+"""Company agent section visibility: platform-admin read/replace routes and the member-facing tenant fields."""
 
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -222,6 +222,20 @@ async def test_member_get_restores_chat_without_rewriting_preferences(
     assert result.logo_url == "/logo.png"
     assert record.im_config == {"hidden_agent_sections": _STORED_ALL_HIDDEN, "logo_url": "/logo.png"}
     tenants["update"].assert_not_awaited()
+
+
+@pytest.mark.parametrize("enabled", [None, False, True], ids=["never_set", "off", "on"])
+async def test_member_get_reports_whether_boards_are_enabled(
+    client: AsyncClient, principal: UserRecord, tenants: dict[str, AsyncMock], enabled: bool | None
+) -> None:
+    principal.tenant_id = _COMPANY_ID
+    principal.role = UserRole.MEMBER
+    tenants["get"].return_value = _tenant() if enabled is None else _tenant(boards_enabled=enabled)
+
+    response = await client.get("/api/tenants/me", headers=_HEADERS)
+
+    assert response.status_code == 200
+    assert response.json()["boards_enabled"] is bool(enabled)
 
 
 @pytest.mark.parametrize("im_config", [None, {}, {"hidden_agent_sections": "chat"}, {"hidden_agent_sections": None}])

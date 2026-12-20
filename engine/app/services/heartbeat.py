@@ -790,7 +790,7 @@ def _arguments(function: LLMToolFunction) -> ToolPayload:
 async def _offered_tools(agent_id: uuid.UUID, allowed: frozenset[str] | None) -> list[ToolDefinition]:
     from app.services.agent_tools import get_agent_tools_for_llm
 
-    catalog = list(await get_agent_tools_for_llm(agent_id))
+    catalog = list(await get_agent_tools_for_llm(agent_id, include_oneshot_only=allowed or frozenset()))
     if allowed is None:
         return catalog
     return [tool for tool in catalog if tool["function"]["name"] in {*allowed, FINISH_TOOL_NAME}]

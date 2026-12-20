@@ -108,6 +108,7 @@ def test_io_router_has_no_request_wide_checkout(router: APIRouter) -> None:
     [
         main.agents_router,
         main.departments_router,
+        main.boards_router,
         main.tasks_router,
         main.sso_router,
         main.org_router,

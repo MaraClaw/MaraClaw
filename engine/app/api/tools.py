@@ -468,6 +468,8 @@ async def get_agent_tools(
             and not is_system_agent
         ):
             continue
+        if bool(json_object_from(t.config).get("oneshot_only")):
+            continue
         tid = str(t.id)
         at = assignments.get(tid)
         if not _tool_record_visible_to_agent(t, agent_obj.tenant_id, assignments):
@@ -507,6 +509,11 @@ async def update_agent_tools(
         tool_obj = await tool_dao.get(tool_id)
         if not tool_obj or not _tool_record_visible_to_agent(tool_obj, agent_obj.tenant_id, assignments):
             raise HTTPException(status_code=404, detail="Tool not found")
+        if bool(json_object_from(tool_obj.config).get("oneshot_only")):
+            raise HTTPException(
+                status_code=422,
+                detail="This tool is only available to one-shot runs and cannot be assigned to an agent",
+            )
 
         if tool_obj.category == "system" and not u.enabled:
             continue
@@ -707,6 +714,8 @@ async def get_agent_tools_with_config(
             and okr_agent_only
             and not is_system_agent2
         ):
+            continue
+        if bool(json_object_from(t.config).get("oneshot_only")):
             continue
         tid = str(t.id)
         at = assignments.get(tid)

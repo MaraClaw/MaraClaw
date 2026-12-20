@@ -21,6 +21,7 @@ Backend application boundary. Nested `AGENTS.md` files own local contracts.
 - Guest sandbox proxy: `SANDBOX_*_PROXY` only. See `services/sandbox/AGENTS.md`.
 - Inbound office parse: `services/document_parser/` (local docling in an isolated child; scanned-PDF OCR is a queued job, `../docs/document-ocr.md`). Outbound HTML/MD/CSV: `services/document_conversion/`.
 - Org departments: `services/org_departments.py` + `api/departments.py`, not `templates/`. Provider organization sync is retired; shared member profiles and relationships remain.
+- Kanban boards: `api/boards.py` + `services/board_access.py` (the one access rule) + `services/boards.py` (CRUD and the tier limit); the platform admin's switch is `tenants.boards_enabled` (`PUT /api/admin/companies/{id}/boards`). Details in `api/AGENTS.md` (Boards).
 - Background work: `app.core.logging.new_trace_id()` before related logs.
 - Multi-write paths: `async with connection_ctx():` so DAOs share one commit. Short CRUD HTTP routers bind `bind_crud_connection`; the self-prefixed agent setup router stays unbound because its service owns explicit transactions and flock-before-row-lock ordering.
 - Connector managers: lifespan `start_all` after the pool. Do not call `start_all` from routes.

@@ -5,6 +5,7 @@ import { cn } from '@/lib/utils'
 const ICON_NAMES = [
   'agents',
   'clawbook',
+  'boards',
   'okr',
   'directory',
   'inbox',

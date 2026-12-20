@@ -3,6 +3,7 @@
 from app.services.llm.finish import FINISH_TOOL_SEED
 from app.services.tool_definition_types import BuiltinToolDefinition
 from app.services.tool_definitions.aware import AWARE_TOOLS
+from app.services.tool_definitions.board import BOARD_TOOLS
 from app.services.tool_definitions.code import CODE_TOOLS
 from app.services.tool_definitions.communication import COMMUNICATION_TOOLS
 from app.services.tool_definitions.deploy import DEPLOY_BUILTIN_TOOLS
@@ -38,4 +39,5 @@ BUILTIN_TOOLS: list[BuiltinToolDefinition] = [
     *OKR_STRAY_TOOLS,
     *OKR_BUILTIN_TOOLS,
     *DEPLOY_BUILTIN_TOOLS,
+    *BOARD_TOOLS,
 ]

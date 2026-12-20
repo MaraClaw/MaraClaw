@@ -226,6 +226,7 @@ CREATE TABLE IF NOT EXISTS tenants (
 	is_default_end_user_org BOOLEAN NOT NULL DEFAULT false, 
 	tier VARCHAR(16) NOT NULL CHECK (tier IN ('pro','max','ultra')), 
 	phone VARCHAR(16) CONSTRAINT ck_tenants_phone CHECK (phone ~ '^\+[1-9][0-9]{6,14}$'), 
+	boards_enabled BOOLEAN NOT NULL DEFAULT false, 
 	name_tsv tsvector GENERATED ALWAYS AS (
 		to_tsvector('simple'::regconfig, coalesce(name, '') || ' ' || coalesce(slug, ''))
 	) STORED,
@@ -233,6 +234,18 @@ CREATE TABLE IF NOT EXISTS tenants (
 	FOREIGN KEY(default_model_id) REFERENCES llm_models (id) ON DELETE SET NULL, 
 	FOREIGN KEY(default_fallback_model_id) REFERENCES llm_models (id) ON DELETE SET NULL
 );
+
+-- Explicit legacy upgrade: companies created before the Kanban boards switch lack the column. One block adds it with
+-- a constant default, so PostgreSQL rewrites nothing and every existing company starts with boards off. A rerun
+-- finds the column in the catalog and takes no lock.
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'tenants'::regclass AND attname = 'boards_enabled' AND attnum > 0 AND NOT attisdropped
+    ) THEN
+        ALTER TABLE tenants ADD COLUMN boards_enabled BOOLEAN NOT NULL DEFAULT false;
+    END IF;
+END $$;
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ix_tenants_slug ON tenants (slug)$ddl$);
 
@@ -4131,6 +4144,159 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_per
     ON zalo_personal_media_sends (finished_at) WHERE finished_at IS NOT NULL$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_zalo_personal_media_sends_message
     ON zalo_personal_media_sends(account_id,message_id) WHERE message_id IS NOT NULL$ddl$);
+-- Kanban boards of a company (tenants.boards_enabled turns the feature on); version moves on every write to a board or anything on it.
+CREATE TABLE IF NOT EXISTS boards (
+    id UUID PRIMARY KEY,
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    name VARCHAR(100) NOT NULL CHECK (name = btrim(name) AND length(name) > 0),
+    version INTEGER NOT NULL DEFAULT 1,
+    created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_boards_id_tenant UNIQUE (id, tenant_id)
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_boards_tenant_name
+    ON boards (tenant_id, lower(name))$ddl$);
+-- The people on a board, as board admins or plain members; an organization admin reaches every board without a row here.
+CREATE TABLE IF NOT EXISTS board_members (
+    board_id UUID NOT NULL,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (board_id, user_id),
+    FOREIGN KEY (board_id, tenant_id) REFERENCES boards(id, tenant_id) ON DELETE CASCADE
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_members_user
+    ON board_members (user_id)$ddl$);
+-- The columns of a board, left to right by position, a fractional key that sorts bytewise (COLLATE "C") between its neighbours.
+CREATE TABLE IF NOT EXISTS board_columns (
+    id UUID PRIMARY KEY,
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    board_id UUID NOT NULL,
+    name VARCHAR(100) NOT NULL CHECK (name = btrim(name) AND length(name) > 0),
+    position TEXT COLLATE "C" NOT NULL CHECK (position ~ '^[0-9A-Za-z]+$'),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    FOREIGN KEY (board_id, tenant_id) REFERENCES boards(id, tenant_id) ON DELETE CASCADE,
+    CONSTRAINT uq_board_columns_id_board UNIQUE (id, board_id),
+    CONSTRAINT uq_board_columns_board_position UNIQUE (board_id, position) DEFERRABLE INITIALLY IMMEDIATE
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_board_columns_board_name
+    ON board_columns (board_id, lower(name))$ddl$);
+-- The tickets of a board, ordered inside their column by position; the client picks the id, so a retried create is one row.
+-- The column key has no delete action: a column that still holds tickets cannot be deleted, while deleting the board takes both.
+CREATE TABLE IF NOT EXISTS board_tickets (
+    id UUID PRIMARY KEY,
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    board_id UUID NOT NULL,
+    column_id UUID NOT NULL,
+    title VARCHAR(200) NOT NULL CHECK (title = btrim(title) AND length(title) > 0),
+    description TEXT NOT NULL DEFAULT '' CHECK (char_length(description) <= 10000),
+    position TEXT COLLATE "C" NOT NULL CHECK (position ~ '^[0-9A-Za-z]+$'),
+    version INTEGER NOT NULL DEFAULT 1,
+    author_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    author_name VARCHAR(200) NOT NULL,
+    assignee_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    FOREIGN KEY (board_id, tenant_id) REFERENCES boards(id, tenant_id) ON DELETE CASCADE,
+    FOREIGN KEY (column_id, board_id) REFERENCES board_columns(id, board_id),
+    CONSTRAINT uq_board_tickets_column_position UNIQUE (column_id, position) DEFERRABLE INITIALLY IMMEDIATE
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_tickets_column_page
+    ON board_tickets (column_id, position, id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_tickets_tenant_board
+    ON board_tickets (tenant_id, board_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_tickets_assignee
+    ON board_tickets (assignee_id) WHERE assignee_id IS NOT NULL$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_tickets_author
+    ON board_tickets (author_id) WHERE author_id IS NOT NULL$ddl$);
+-- Comments on a ticket, written by a person or by an agent run; the author name is copied so it outlives the author.
+CREATE TABLE IF NOT EXISTS board_comments (
+    id UUID PRIMARY KEY,
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    board_id UUID NOT NULL,
+    ticket_id UUID NOT NULL REFERENCES board_tickets(id) ON DELETE CASCADE,
+    author_kind TEXT NOT NULL CHECK (author_kind IN ('user', 'agent')),
+    author_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    author_agent_id UUID REFERENCES agents(id) ON DELETE SET NULL,
+    author_name VARCHAR(200) NOT NULL,
+    body TEXT NOT NULL CHECK (char_length(body) BETWEEN 1 AND 4000),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    edited_at TIMESTAMPTZ,
+    FOREIGN KEY (board_id, tenant_id) REFERENCES boards(id, tenant_id) ON DELETE CASCADE,
+    CONSTRAINT ck_board_comments_author CHECK ((author_kind = 'user' AND author_agent_id IS NULL)
+        OR (author_kind = 'agent' AND author_user_id IS NULL))
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_comments_ticket
+    ON board_comments (ticket_id, created_at, id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_comments_tenant_board
+    ON board_comments (tenant_id, board_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_comments_author_user
+    ON board_comments (author_user_id) WHERE author_user_id IS NOT NULL$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_comments_author_agent
+    ON board_comments (author_agent_id) WHERE author_agent_id IS NOT NULL$ddl$);
+-- One row per @ mention in a ticket description or a comment: the structured reference, the notification dedupe key and the
+-- grant an agent run works under. source_id is the comment, or the ticket for a mention in its description (generated: insert
+-- ticket_id and comment_id, never source_id).
+CREATE TABLE IF NOT EXISTS board_mentions (
+    id UUID PRIMARY KEY,
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    board_id UUID NOT NULL,
+    ticket_id UUID NOT NULL REFERENCES board_tickets(id) ON DELETE CASCADE,
+    comment_id UUID REFERENCES board_comments(id) ON DELETE CASCADE,
+    source_id UUID GENERATED ALWAYS AS (COALESCE(comment_id, ticket_id)) STORED,
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('user', 'agent')),
+    target_id UUID NOT NULL,
+    created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    FOREIGN KEY (board_id, tenant_id) REFERENCES boards(id, tenant_id) ON DELETE CASCADE,
+    CONSTRAINT uq_board_mentions_source_target UNIQUE (source_id, target_kind, target_id)
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_mentions_ticket
+    ON board_mentions (ticket_id, target_kind, target_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_mentions_comment
+    ON board_mentions (comment_id) WHERE comment_id IS NOT NULL$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_mentions_tenant_board
+    ON board_mentions (tenant_id, board_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_mentions_creator
+    ON board_mentions (created_by) WHERE created_by IS NOT NULL$ddl$);
+-- Outbox of the agent runs an @ mention starts: claimed with a lease by the worker, one active row per mention source and agent.
+CREATE TABLE IF NOT EXISTS board_agent_dispatches (
+    id UUID PRIMARY KEY,
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    board_id UUID NOT NULL,
+    ticket_id UUID NOT NULL REFERENCES board_tickets(id) ON DELETE CASCADE,
+    source_id UUID NOT NULL,
+    agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'running', 'done', 'skipped', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    available_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    claim_token UUID,
+    lease_expires_at TIMESTAMPTZ,
+    effects JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(effects) = 'object'),
+    detail TEXT NOT NULL DEFAULT '' CHECK (char_length(detail) <= 500),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at TIMESTAMPTZ,
+    FOREIGN KEY (board_id, tenant_id) REFERENCES boards(id, tenant_id) ON DELETE CASCADE,
+    CONSTRAINT ck_board_agent_dispatches_lease CHECK ((claim_token IS NULL) = (lease_expires_at IS NULL)),
+    CONSTRAINT ck_board_agent_dispatches_claim CHECK ((state = 'running') = (claim_token IS NOT NULL)),
+    CONSTRAINT ck_board_agent_dispatches_finished CHECK ((state IN ('pending', 'running')) = (finished_at IS NULL))
+);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_board_agent_dispatches_active
+    ON board_agent_dispatches (source_id, agent_id) WHERE state IN ('pending', 'running')$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_agent_dispatches_due
+    ON board_agent_dispatches ((COALESCE(lease_expires_at, available_at))) WHERE state IN ('pending', 'running')$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_agent_dispatches_agent
+    ON board_agent_dispatches (agent_id, created_at)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_agent_dispatches_ticket
+    ON board_agent_dispatches (ticket_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_agent_dispatches_tenant_board
+    ON board_agent_dispatches (tenant_id, board_id)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_agent_dispatches_creator
+    ON board_agent_dispatches (created_by) WHERE created_by IS NOT NULL$ddl$);
 
 -- An absent/invalid due or correction receipt yields NULL, never a deadline inferred from the decision.
 -- A SQL function keeps the legacy admissions upgrade independent of rule/view column dependencies.

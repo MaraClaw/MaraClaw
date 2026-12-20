@@ -117,6 +117,7 @@ _TENANT_COLUMNS = (
     "is_default_end_user_org",
     "tier",
     "phone",
+    "boards_enabled",
 )
 
 
@@ -188,6 +189,13 @@ class TenantDAO(BaseDAO[TenantRecord]):
             memo_set("tenant", updated.id, updated)
             await bump_tenant_cache(updated.id)
             return updated
+
+    async def set_boards_enabled(self, tenant: TenantRecord, enabled: bool) -> TenantRecord:
+        """Turn the boards feature on or off for one organization.
+
+        Like every tenant update it takes the tenant lock and drops the cached snapshot.
+        """
+        return await self.update(db_obj=tenant, obj_in={"boards_enabled": enabled})
 
     @override
     async def delete(self, *, record_id: UUID) -> TenantRecord | None:

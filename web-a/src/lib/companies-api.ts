@@ -8,6 +8,7 @@ import {
   CompanyRuntimePageOutSchema,
   CompanyActivationOutSchema,
   CompanyActivationRequestSchema,
+  CompanyBoardsSchema,
   CompanyOptionPageOutSchema,
   OrganizationPlanIdValues,
   type OrganizationPlanId,
@@ -226,6 +227,18 @@ export async function updateCompanyAgentSections(
     schema: companyAgentSectionsSchema,
     method: 'PUT',
     body: { hidden_sections: hiddenSections },
+  })
+}
+
+export async function fetchCompanyBoards(companyId: string, signal?: AbortSignal) {
+  return apiRequest(`/api/admin/companies/${encodeURIComponent(companyId)}/boards`, { schema: CompanyBoardsSchema, signal })
+}
+
+export async function updateCompanyBoards(companyId: string, enabled: boolean) {
+  return apiRequest(`/api/admin/companies/${encodeURIComponent(companyId)}/boards`, {
+    schema: CompanyBoardsSchema,
+    method: 'PUT',
+    body: CompanyBoardsSchema.parse({ enabled }),
   })
 }
 

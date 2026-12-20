@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import TypeAdapter, ValidationError
 from tests.analytics_response_fixtures import (
     export_status_projection,
@@ -143,6 +143,72 @@ async def test_with_config_masks_agent_override_without_dropping_null(tool_state
     assert json_object_from(result[0]["global_config"])["credential"] == "****cret"
     assert result[0]["agent_tool_id"] == str(assignment.id)
     assert TypeAdapter(list[tool_contracts.AgentToolWithConfigResponse]).validate_python(result) == result
+
+
+@pytest.mark.parametrize("is_system", [False, True])
+async def test_agent_listings_hide_oneshot_only_tools_from_every_agent(
+    monkeypatch: pytest.MonkeyPatch, tool_state: ToolState, is_system: bool
+) -> None:
+    user, agent, tool, assignment = tool_state
+    agent.is_system = is_system
+    internal = ToolRecord(
+        id=uuid4(),
+        name="board_get_ticket",
+        display_name="Board ticket",
+        is_default=True,
+        config={"oneshot_only": True},
+    )
+    internal_assignment = AgentToolRecord(id=uuid4(), agent_id=agent.id, tool_id=internal.id)
+
+    async def catalog(*_args: object, **_kwargs: object) -> list[ToolRecord]:
+        return [tool, internal]
+
+    async def assignments(*_args: object) -> list[AgentToolRecord]:
+        return [assignment, internal_assignment]
+
+    monkeypatch.setattr(tools_api.tool_dao, "list_enabled_visible", catalog)
+    monkeypatch.setattr(tools_api.agent_tool_dao, "list_for_agent", assignments)
+
+    listed = await tools_api.get_agent_tools(agent.id, current_user=user)
+    configurable = await tools_api.get_agent_tools_with_config(agent.id, current_user=user)
+
+    assert [row["name"] for row in listed] == [tool.name]
+    assert [row["name"] for row in configurable] == [tool.name]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_assigning_a_oneshot_only_tool_to_an_agent_is_refused_and_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch, tool_state: ToolState, enabled: bool
+) -> None:
+    user, agent, _tool, assignment = tool_state
+    internal = ToolRecord(
+        id=uuid4(),
+        name="board_get_ticket",
+        display_name="Board ticket",
+        source="builtin",
+        is_default=True,
+        config={"oneshot_only": True},
+    )
+    written: list[UUID] = []
+
+    async def get_internal(*_args: object) -> ToolRecord:
+        return internal
+
+    async def write(*_args: object, **_kwargs: object) -> AgentToolRecord:
+        written.append(internal.id)
+        return assignment
+
+    monkeypatch.setattr(tools_api.tool_dao, "get", get_internal)
+    monkeypatch.setattr(tools_api.agent_tool_dao, "update", write)
+    monkeypatch.setattr(tools_api.agent_tool_dao, "create", write)
+
+    with pytest.raises(HTTPException) as refused:
+        await tools_api.update_agent_tools(
+            agent.id, [tools_api.AgentToolUpdate(tool_id=str(internal.id), enabled=enabled)], current_user=user
+        )
+
+    assert refused.value.status_code == 422
+    assert written == []
 
 
 @pytest.mark.parametrize("failure", [False, True])

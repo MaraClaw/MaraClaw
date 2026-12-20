@@ -21,6 +21,7 @@ Domain modules import only the standard library; `__init__.py` contains only a d
 | `okr.py` | `PeriodFrequency`, `KeyResultStatus`, `CollectionTargetKind`, `CollectionDeliveryStatus` | OKR period and key-result rows; `okr_collection_deliveries` and `okr_manual_collection_deliveries` `target_kind` / `status` checks in `scripts/schema_baseline.sql` (the last two are not registered in the API contract) |
 | `documents.py` | `DocumentScope`, `DocumentType`, `DocumentOcrState` | `document_ocr_jobs.scope` and `state` checks in `scripts/schema_baseline.sql`; `DocumentType` is also the `kind` of the document previews returned by `api/files.py`; not registered in the API contract |
 | `agent_sections.py` | `AGENT_SECTION_IDS`, `DEFAULT_HIDDEN_AGENT_SECTIONS` (used until a company saves a choice), `canonical_agent_sections` | Member agent page sections a platform admin can hide per company; stored in `tenants.im_config["hidden_agent_sections"]`, not an enum |
+| `boards.py` | `BoardRole`, `BoardAccess` (what the board access rule answers; the `role` of a board on the wire), `BoardMentionKind`, `BoardCommentAuthorKind`, `BoardDispatchState`, `BoardToolName` (the four agent tool names), and the board limits (`MAX_*_PER_BOARD`, `MAX_MENTIONS_PER_TEXT`, `MAX_AGENT_DISPATCHES_PER_DAY`, the name, title, description and comment length bounds, `POSITION_REBALANCE_LENGTH`) | The role, mention-kind, author-kind and dispatch-state checks of the board tables in `scripts/schema_baseline.sql`; not registered in the API contract. The per-tier board cap is not here: it is `OrganizationPlanId.board_limit` |
 
 ## Shared and easy to confuse
 
@@ -31,11 +32,12 @@ Domain modules import only the standard library; `__init__.py` contains only a d
 - `ActivityAction` is a closed set, distinct from open-ended audit action names (`audit_logger`, `admin_audit`).
 - `FocusKind` is closed, but focus `source` stays a free string by design.
 - `AgentType` has one member (`openclaw`); the column defaults to the same value.
+- `BoardRole` (`admin` / `member`) is a per-board attribute, never a `UserRole`: an organization admin reaches every board of the organization without holding one. `BoardAccess` (`org_admin`, `board_admin`, `board_member`) is what `services/board_access.board_access` answers for one person on one board; it is derived, never stored.
 
 ## Changing a value
 
 - A new or renamed member mirrors into every place in the table: the Postgres `CREATE TYPE` (or `CHECK`/default) in `scripts/schema_baseline.sql`, every `Enum(str_from_row(...))` decode in `records/`, and the routes and schemas that type it. Editing a fresh definition does not alter an existing database; guarded legacy upgrades are explicitly listed in `../../scripts/AGENTS.md`.
-- `scripts/api_contract_registry.py` `ENUM_TYPES` registers every enum here except `PeriodFrequency`, `CollectionTargetKind`, `CollectionDeliveryStatus`, `DocumentScope`, `DocumentType`, `DocumentOcrState` and `GatewayMessageStatus` (the only schema typing it, the gateway-messages route response, is outside the contract closure). Adding a member changes `contracts/api-contract.json` and the generated frontend validators; refresh and check them as described in `contracts/README.md`.
+- `scripts/api_contract_registry.py` `ENUM_TYPES` registers every enum here except `PeriodFrequency`, `CollectionTargetKind`, `CollectionDeliveryStatus`, `DocumentScope`, `DocumentType`, `DocumentOcrState`, the `boards.py` enums (until a board response model types them) and `GatewayMessageStatus` (the only schema typing it, the gateway-messages route response, is outside the contract closure). Adding a member changes `contracts/api-contract.json` and the generated frontend validators; refresh and check them as described in `contracts/README.md`.
 - Decoding records with `Enum(value)` raises `ValueError` on an unknown stored value. Treat a rejected row as a schema/baseline mismatch, not something to coerce.
 - A new channel: add `ChannelType` and `channel_type_enum` together, then follow the registry steps in `services/channels/AGENTS.md`.
 

@@ -52,6 +52,7 @@ class TenantRecord:
     is_system: bool = False
     is_default_end_user_org: bool = False
     phone: str | None = None
+    boards_enabled: bool = False
 
     @classmethod
     def from_row(cls, row: Mapping[str, object]) -> TenantRecord:
@@ -84,6 +85,7 @@ class TenantRecord:
             is_system=bool(row.get("is_system", False)),
             is_default_end_user_org=bool(row.get("is_default_end_user_org", False)),
             phone=str_from_row_opt(row.get("phone")),
+            boards_enabled=bool(row.get("boards_enabled", False)),
         )
 
     @property

@@ -123,7 +123,7 @@ def test_tenant_defaults_when_fields_are_missing_or_null(fill_nulls: bool) -> No
 @pytest.mark.parametrize("value", [None, "false", "3", 3.5, [], {}, True, False, 0, 1])
 def test_tenant_defaults_instead_of_coercing_flags_and_quotas(value: object) -> None:
     expected = TenantRecord(id=uuid4(), name="Acme", slug="acme", tier=OrganizationPlanId.PRO)
-    flags = ("is_active", "sso_enabled", "a2a_async_enabled", "is_system", "is_default_end_user_org")
+    flags = ("is_active", "sso_enabled", "a2a_async_enabled", "is_system", "is_default_end_user_org", "boards_enabled")
     quotas = (
         "default_message_limit",
         "default_max_agents",
@@ -284,6 +284,7 @@ def test_tenant_producer_matches_serialized_contract(populated: bool) -> None:
             is_default_end_user_org=True,
             tier=OrganizationPlanId.PRO,
             phone="+84912345678",
+            boards_enabled=True,
         )
         if populated
         else TenantRecord(id=uuid4(), name="Acme", slug="acme", tier=OrganizationPlanId.PRO)

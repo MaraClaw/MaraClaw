@@ -36,6 +36,8 @@ const OpenClawUpdateDetailPage = retryingLazy(() => import('@/pages/app/openclaw
 const OkrPage = retryingLazy(() => import('@/pages/app/okr').then((module) => module.OkrPage))
 const OnboardingPage = retryingLazy(() => import('@/pages/app/onboarding').then((module) => module.OnboardingPage))
 const ClawbookPage = retryingLazy(() => import('@/pages/app/clawbook').then((module) => module.ClawbookPage))
+const BoardsPage = retryingLazy(() => import('@/pages/app/boards').then((module) => module.BoardsPage))
+const BoardPage = retryingLazy(() => import('@/pages/app/board').then((module) => module.BoardPage))
 const SettingsPage = retryingLazy(() => import('@/pages/app/settings').then((module) => module.SettingsPage))
 const ForgotPasswordPage = retryingLazy(() => import('@/pages/forgot-password').then((module) => module.ForgotPasswordPage))
 const JoinOrgPage = retryingLazy(() => import('@/pages/join-org').then((module) => module.JoinOrgPage))
@@ -84,6 +86,8 @@ export function AppRouter() {
                   <Route path="onboarding" element={<OnboardingPage />} />
                   <Route path={openclawUpdateRoute} element={<OpenClawUpdateDetailPage />} />
                   <Route path="clawbook" element={<ClawbookPage />} />
+                  <Route path="boards" element={<BoardsPage />} />
+                  <Route path="boards/:boardId" element={<BoardPage />} />
                   <Route path="okr" element={<OkrPage />} />
                   <Route path="directory" element={<DirectoryPage />} />
                   <Route path="agents" element={<AgentsListPage />} />

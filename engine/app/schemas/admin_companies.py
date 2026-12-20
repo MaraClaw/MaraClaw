@@ -71,6 +71,14 @@ class CompanyAgentSectionsUpdate(BaseModel):
     hidden_sections: list[str]
 
 
+class CompanyBoards(BaseModel):
+    """Whether the Kanban boards feature is on for the company; off until a platform admin turns it on."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(strict=True)
+
+
 class CompanyRuntimeObservationOut(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
 

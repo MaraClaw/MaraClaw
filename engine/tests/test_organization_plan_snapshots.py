@@ -177,6 +177,15 @@ def test_tiers_run_one_task_goal_per_agent_except_ultra_which_runs_three():
     ]
 
 
+def test_tiers_cap_boards_at_two_three_and_five_without_widening_the_wire_plan():
+    assert [(tier, tier.board_limit) for tier in OrganizationPlanId] == [
+        (OrganizationPlanId.PRO, 2),
+        (OrganizationPlanId.MAX, 3),
+        (OrganizationPlanId.ULTRA, 5),
+    ]
+    assert "board_limit" not in OrganizationPlan.model_fields
+
+
 def test_catalog_prices_the_organization_fee_per_month():
     assert [(plan.id, plan.monthly_price_usd, plan.included_accounts) for plan in ORGANIZATION_PLANS] == [
         (OrganizationPlanId.PRO, 79, 5),

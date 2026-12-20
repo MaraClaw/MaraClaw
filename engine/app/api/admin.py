@@ -40,6 +40,7 @@ from app.schemas.admin_companies import (
     CompanyActivationRequest,
     CompanyAgentSections,
     CompanyAgentSectionsUpdate,
+    CompanyBoards,
     CompanyOptionPageOut,
     CompanyPageOut,
     CompanyStats,
@@ -471,6 +472,45 @@ async def update_company_agent_sections_route(
         ip_address=client_ip,
     )
     return update.current
+
+
+@router.get("/companies/{company_id}/boards", response_model=CompanyBoards)
+async def get_company_boards_route(
+    company_id: uuid.UUID,
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
+) -> CompanyBoards:
+    """Whether the Kanban boards feature is on for the company; it is off until a platform admin turns it on."""
+    _ = current_user
+    tenant = await tenant_dao.get(company_id)
+    if tenant is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+    return CompanyBoards(enabled=tenant.boards_enabled)
+
+
+@router.put("/companies/{company_id}/boards", response_model=CompanyBoards)
+async def update_company_boards_route(
+    company_id: uuid.UUID,
+    data: CompanyBoards,
+    current_user: UserRecord = Depends(require_role(UserRole.PLATFORM_ADMIN)),
+    client_ip: str | None = Depends(get_client_ip),
+) -> CompanyBoards:
+    """Turn boards on or off for the company; every board is kept while they are off."""
+    tenant = await tenant_dao.get(company_id)
+    if tenant is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+    before = tenant.boards_enabled
+    updated = await tenant_dao.set_boards_enabled(tenant, data.enabled)
+
+    await write_admin_audit(
+        actor=current_user,
+        action="tenant.boards_toggle",
+        target_type="tenant",
+        target_id=company_id,
+        tenant_id=company_id,
+        changes={"boards_enabled": field_change(before, updated.boards_enabled)},
+        ip_address=client_ip,
+    )
+    return CompanyBoards(enabled=updated.boards_enabled)
 
 
 # ─── Platform Metrics Dashboard ─────────────────────────

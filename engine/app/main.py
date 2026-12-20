@@ -26,6 +26,7 @@ from app.schemas.organization_billing import OrganizationBillingErrorResponse, O
 from app.schemas.schemas import HealthResponse
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.agent_workspace_quota import WorkspaceDiskQuotaExceeded
+from app.services.boards import BoardLimitReachedError
 from app.services.company_capacity import CompanyAccountLimitReachedError
 from app.services.docker_capacity import DockerBusyError
 from app.services.openclaw_update_gate import OpenClawUpdateGateError
@@ -95,6 +96,11 @@ async def workspace_disk_quota(_request: Request, exc: WorkspaceDiskQuotaExceede
 
 @app.exception_handler(CompanyAccountLimitReachedError)
 async def company_account_limit(_request: Request, exc: CompanyAccountLimitReachedError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+
+@app.exception_handler(BoardLimitReachedError)
+async def board_limit(_request: Request, exc: BoardLimitReachedError) -> JSONResponse:
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
 
 
@@ -180,6 +186,7 @@ from app.api.agent_setup_mcp import router as agent_setup_mcp_router
 from app.api.agents import router as agents_router, runtime_router as agents_runtime_router
 from app.api.atlassian import router as atlassian_router
 from app.api.auth import router as auth_router
+from app.api.boards import router as boards_router
 from app.api.capacity import router as capacity_router
 from app.api.capacity_evidence import router as capacity_evidence_router
 from app.api.channel_catalog import router as channel_catalog_router
@@ -259,6 +266,7 @@ app.include_router(agent_setup_mcp_router)
 app.include_router(agent_deletion_requests_router, prefix=settings.API_PREFIX, dependencies=_CRUD_DB)
 app.include_router(agent_ownership_transfers_router, prefix=settings.API_PREFIX, dependencies=_CRUD_DB)
 app.include_router(departments_router, prefix=settings.API_PREFIX, dependencies=_CRUD_DB)
+app.include_router(boards_router, prefix=settings.API_PREFIX, dependencies=_CRUD_DB)
 app.include_router(tasks_router, prefix=settings.API_PREFIX, dependencies=_CRUD_DB)
 app.include_router(files_router, prefix=settings.API_PREFIX)
 app.include_router(file_previews_router, prefix=settings.API_PREFIX)

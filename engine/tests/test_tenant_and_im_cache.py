@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from dataclasses import asdict
 from uuid import uuid4
 
 import httpx
@@ -13,6 +16,7 @@ from tests.test_redis_cache import FakeRedis
 from app.api import teams
 from app.core import redis_cache, tenant_cache
 from app.core.row_memo import clear_row_memo
+from app.dao.tenant_dao import tenant_dao
 from app.records.organization_plan import OrganizationPlanId
 from app.records.tenant import TenantRecord
 from app.services import im_token_cache
@@ -119,6 +123,57 @@ async def test_tenant_fill_refuses_missing_current_generation(fake_cache: FakeRe
     await tenant_cache.set_cached_tenant(tenant, observed_ver=observed)
 
     assert tenant_cache._row_key(tenant.id) not in fake_cache.store
+
+
+class _TenantTable:
+    """The one ``tenants`` row behind a fake checkout: the toggle's UPDATE writes it, every statement reads it back."""
+
+    def __init__(self, tenant: TenantRecord) -> None:
+        self.row: dict[str, object] = asdict(tenant)
+        self.statements: list[tuple[str, dict[str, object]]] = []
+
+    async def fetchone(self, query: str, params: dict[str, object]) -> dict[str, object]:
+        self.statements.append((" ".join(query.split()), params))
+        if "boards_enabled" in params:
+            self.row["boards_enabled"] = params["boards_enabled"]
+        return dict(self.row)
+
+
+async def test_boards_toggle_writes_the_flag_and_replaces_the_snapshot_it_made_stale(
+    fake_cache: FakeRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a warm snapshot of an organization that has the feature off.
+    tenant = _tenant()
+    table = _TenantTable(tenant)
+
+    @asynccontextmanager
+    async def session() -> AsyncGenerator[_TenantTable]:
+        yield table
+
+    monkeypatch.setattr(tenant_dao, "session", session)
+    await tenant_cache.set_cached_tenant(tenant, observed_ver=await tenant_cache.peek_tenant_version(tenant.id))
+    warm = await tenant_cache.get_cached_tenant(tenant.id)
+    assert warm is not None
+    assert warm.boards_enabled is False
+
+    # When the platform admin turns it on.
+    updated = await tenant_dao.set_boards_enabled(tenant, True)
+
+    # Then one UPDATE wrote the column and the warm snapshot no longer answers.
+    assert updated.boards_enabled is True
+    ((statement, params),) = table.statements
+    assert statement.startswith("UPDATE tenants SET boards_enabled = %(boards_enabled)s WHERE id = %(id)s RETURNING ")
+    assert params == {"id": tenant.id, "boards_enabled": True}
+    assert await tenant_cache.get_cached_tenant(tenant.id) is None
+
+    # And the next read through the DAO fills a snapshot that carries the new value.
+    clear_row_memo()
+    reloaded = await tenant_dao.get(tenant.id)
+    assert reloaded is not None
+    assert reloaded.boards_enabled is True
+    refilled = await tenant_cache.get_cached_tenant(tenant.id)
+    assert refilled is not None
+    assert refilled.boards_enabled is True
 
 
 @pytest.mark.asyncio

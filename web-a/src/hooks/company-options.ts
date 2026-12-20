@@ -3,6 +3,7 @@ import { z } from 'zod'
 
 import {
   fetchCompanyAgentSections,
+  fetchCompanyBoards,
   getCompanyStats,
   getTenant,
   listCompaniesPage,
@@ -92,6 +93,14 @@ export function companyAgentSectionsOptions(companyId: string) {
   return queryOptions({
     queryKey: ['admin-companies', 'agent-sections', companyId],
     queryFn: ({ signal }) => fetchCompanyAgentSections(companyId, signal),
+    enabled: Boolean(companyId),
+  })
+}
+
+export function companyBoardsOptions(companyId: string) {
+  return queryOptions({
+    queryKey: ['admin-companies', 'boards', companyId],
+    queryFn: ({ signal }) => fetchCompanyBoards(companyId, signal),
     enabled: Boolean(companyId),
   })
 }
