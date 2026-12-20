@@ -1445,7 +1445,6 @@ export const workspace = {
   "No comments yet.": "Chưa có bình luận nào.",
   "Add a ticket to {name}": "Thêm thẻ vào {name}",
   "Add a ticket": "Thêm một thẻ",
-  "Ticket title": "Tiêu đề thẻ",
   "Add ticket": "Thêm thẻ",
   "Ticket deleted": "Đã xóa thẻ",
   "Delete this ticket?": "Xóa thẻ này?",

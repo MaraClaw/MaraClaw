@@ -1,15 +1,12 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 
-import { columnId, roadmap, type BoardCall } from './boards-fixture'
-import { alina, holdMentionSearch, isVersionRead, prepareBoardView, ticket, ticketGuid, ticketPageReads, tickets } from './board-view-fixture'
+import { columnId, type BoardCall } from './boards-fixture'
+import {
+  alina, board, boardUrl, card, column, holdMentionSearch, isVersionRead, prepareBoardView, ticket, ticketGuid, ticketPageReads, tickets, writes,
+} from './board-view-fixture'
 
-const boardUrl = `/app/boards/${roadmap.id}`
-const board = (page: Page) => page.getByRole('region', { name: 'Board columns' })
-const column = (page: Page, name: string) => board(page).getByRole('listitem').filter({ has: page.getByRole('heading', { name, exact: true, level: 2 }) })
-const card = (scope: Locator, title: string) => scope.locator('[data-ticket-card]').filter({ hasText: title })
 const moveButton = (scope: Locator, title: string) => scope.getByRole('button', { name: `Move "${title}" to…` })
 const moves = (calls: readonly BoardCall[]) => calls.filter((call) => call.method === 'POST' && call.path.endsWith('/move')).map((call) => call.body)
-const writes = (calls: readonly BoardCall[]) => calls.filter((call) => call.method !== 'GET')
 const announced = (page: Page, text: string) => page.getByRole('status').filter({ hasText: text })
 
 const brief = ticket(1, columnId(1), 'Write the brief')
@@ -277,23 +274,6 @@ test('the ticket sheet saves a title with the version it was opened at, assigns 
   expect(writes(calls).at(-1)).toMatchObject({ method: 'DELETE', path: expect.stringContaining(`/tickets/${ticketGuid(1)}`) })
   await expect(card(column(page, 'To do'), 'Write the plan')).toHaveCount(0)
   await expect(board(page)).toBeFocused()
-})
-
-test('a ticket added to a column joins its bottom at once and goes to the server under its own id', async ({ page }) => {
-  const { calls } = await prepareBoardView(page, [brief, review])
-  await page.goto(boardUrl)
-  const todo = column(page, 'To do')
-  await expect(card(todo, 'Review the brief')).toBeVisible()
-
-  await todo.getByRole('button', { name: 'Add a ticket to To do' }).click()
-  await page.getByRole('textbox', { name: 'Ticket title' }).fill('Plan the launch')
-  await page.keyboard.press('Enter')
-
-  await expect.poll(() => writes(calls).map((call) => call.body)).toEqual([{ id: expect.any(String), column_id: columnId(1), title: 'Plan the launch' }])
-  await expect(todo.locator('[data-ticket-card]')).toHaveText([/Write the brief/, /Review the brief/, /Plan the launch/])
-  await expect(page.getByRole('textbox', { name: 'Ticket title' })).toBeFocused()
-  await page.keyboard.press('Escape')
-  await expect(todo.getByRole('button', { name: 'Add a ticket to To do' })).toBeFocused()
 })
 
 test('a move that lost to someone else puts the card back, shows the server\'s copy and says so', async ({ page }) => {

@@ -5,7 +5,7 @@ import {
 } from '../lib/board-ordering.ts'
 import {
   createBoardComment, createBoardTicket, deleteBoardComment, deleteBoardTicket, moveBoardTicket, patchBoardComment, patchBoardTicket,
-  type BoardTicketCardOut, type BoardTicketMoveOut, type BoardTicketWriteOut, type MentionRefIn, type TicketPatch,
+  type BoardTicketAssigneeOut, type BoardTicketCardOut, type BoardTicketMoveOut, type BoardTicketWriteOut, type MentionRefIn, type TicketPatch,
 } from '../lib/board-tickets-api.ts'
 import { noteOwnWrite, type VersionStore } from '../lib/board-versions.ts'
 import { boardFailure } from '../lib/boards-api.ts'
@@ -115,6 +115,11 @@ export type CreateVariables = {
   readonly id: string
   readonly columnId: string
   readonly title: string
+  readonly description?: string
+  /** Every person the description names. */
+  readonly mentions?: readonly MentionRefIn[]
+  /** Shown on the card until the server answers with its own copy; only its id goes to the server. */
+  readonly assignee?: BoardTicketAssigneeOut
   /** Shown on the card until the server answers with its own copy. */
   readonly authorName: string
 }
@@ -122,7 +127,12 @@ export type CreateVariables = {
 /** A new ticket joins the bottom of its column at once when the column is fully loaded; otherwise it appears once the server has placed it. */
 export function createTicketOptions(client: QueryClient, tenant: string | null, boardId: string, versions: VersionStore) {
   return {
-    mutationFn: ({ id, columnId, title }: CreateVariables) => createBoardTicket(boardId, { id, columnId, title }),
+    mutationFn: ({ id, columnId, title, description, mentions, assignee }: CreateVariables) => createBoardTicket(boardId, {
+      id, columnId, title,
+      ...(description === undefined ? {} : { description }),
+      ...(mentions === undefined ? {} : { mentions }),
+      ...(assignee === undefined ? {} : { assigneeId: assignee.id }),
+    }),
     retry: false,
     onMutate: async (input: CreateVariables): Promise<Snapshots> => {
       await cancelReads(client, tenant, boardId, [input.columnId])
@@ -131,7 +141,7 @@ export function createTicketOptions(client: QueryClient, tenant: string | null, 
       if (loaded !== undefined && loaded.pages.at(-1)?.next_cursor === null) {
         const now = new Date().toISOString()
         const card: BoardTicketCardOut = {
-          id: input.id, column_id: input.columnId, title: input.title, assignee: null, author_name: input.authorName, version: 1,
+          id: input.id, column_id: input.columnId, title: input.title, assignee: input.assignee ?? null, author_name: input.authorName, version: 1,
           created_at: now, updated_at: now,
         }
         editColumn(client, tenant, boardId, input.columnId, (pages) => appendTicket(pages, card))

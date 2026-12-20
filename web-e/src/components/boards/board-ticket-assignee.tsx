@@ -2,7 +2,7 @@ import { keepPreviousData } from '@tanstack/react-query'
 import { useId, useRef, useState } from 'react'
 
 import { BoardAvatar } from '@/components/boards/board-avatar'
-import { useBoardView, type TicketSave } from '@/components/boards/board-view-context'
+import { useBoardView } from '@/components/boards/board-view-context'
 import { cancelOnEscape, escapeCancelsMark } from '@/components/boards/escape-cancels'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -10,12 +10,19 @@ import { Label } from '@/components/ui/label'
 import { useQuery } from '@/hooks/session-workspace'
 import { useDebouncedValue } from '@/hooks/use-debounced-value'
 import { useTranslation } from '@/hooks/use-translation'
-import type { BoardTicketOut } from '@/lib/board-tickets-api'
+import type { BoardTicketAssigneeOut } from '@/lib/board-tickets-api'
 import { mentionCandidatesOptions } from '@/lib/board-tickets-query'
 import { boardFailureMessage } from '@/lib/boards-messages'
 
-/** Who the ticket is assigned to: one person from those who can reach the board, found by name, or nobody. */
-export function BoardTicketAssignee({ base, save, saving }: { readonly base: BoardTicketOut; readonly save: TicketSave; readonly saving: boolean }) {
+/**
+ * Who the ticket is assigned to: one person from those who can reach the board, found by name, or nobody. Controlled: the
+ * owner holds `assignee` and answers `onAssign`; the search closes after a pick only when the owner calls `done.onSuccess`.
+ */
+export function BoardTicketAssignee({ assignee, busy, onAssign }: {
+  readonly assignee: BoardTicketAssigneeOut | null
+  readonly busy: boolean
+  readonly onAssign: (assignee: BoardTicketAssigneeOut | null, done?: { readonly onSuccess?: () => void }) => void
+}) {
   const { t: translate } = useTranslation()
   const view = useBoardView()
   const [choosing, setChoosing] = useState(false)
@@ -37,25 +44,25 @@ export function BoardTicketAssignee({ base, save, saving }: { readonly base: Boa
     <section aria-labelledby={headingId} className="space-y-3">
       <h3 id={headingId} className="text-sm font-medium">{translate('Assignee')}</h3>
       <div className="flex flex-wrap items-center gap-2">
-        {base.assignee === null ? (
+        {assignee === null ? (
           <p className="text-sm text-muted-foreground">{translate('Unassigned')}</p>
         ) : (
           <p className="flex min-w-0 items-center gap-2 text-sm">
-            <BoardAvatar name={base.assignee.display_name} src={base.assignee.avatar_url} />
-            <span className="min-w-0 wrap-break-word">{base.assignee.display_name}</span>
+            <BoardAvatar name={assignee.display_name} src={assignee.avatar_url} />
+            <span className="min-w-0 wrap-break-word">{assignee.display_name}</span>
           </p>
         )}
-        <Button ref={change} type="button" variant="outline" aria-expanded={choosing} disabled={saving} onClick={() => setChoosing((open) => !open)}>
+        <Button ref={change} type="button" variant="outline" aria-expanded={choosing} disabled={busy} onClick={() => setChoosing((open) => !open)}>
           {translate('Change assignee')}
         </Button>
-        {base.assignee === null ? null : (
-          <Button type="button" variant="ghost" disabled={saving} onClick={() => save({ assigneeId: null })}>{translate('Clear assignee')}</Button>
+        {assignee === null ? null : (
+          <Button type="button" variant="ghost" disabled={busy} onClick={() => onAssign(null)}>{translate('Clear assignee')}</Button>
         )}
       </div>
       {choosing ? (
         <div {...escapeCancelsMark} onKeyDown={(event) => cancelOnEscape(event, close)} className="space-y-2 rounded-xl border border-border p-3">
           <Label htmlFor={searchId}>{translate('Search people')}</Label>
-          <Input id={searchId} value={text} autoComplete="off" autoFocus maxLength={100} onChange={(event) => setText(event.target.value)} />
+          <Input id={searchId} value={text} autoComplete="off" autoFocus maxLength={100} onChange={(event) => setText(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.keyCode !== 229) event.preventDefault() }} />
           {people.isError ? <p role="alert" className="text-sm text-destructive">{boardFailureMessage(people.error, 'search-people', translate)}</p> : null}
           {people.isPending ? <p role="status" className="text-sm text-muted-foreground">{translate('Searching…')}</p> : null}
           {people.isSuccess && items.length === 0 ? <p role="status" className="text-sm text-muted-foreground">{translate('No people match')}</p> : null}
@@ -63,8 +70,8 @@ export function BoardTicketAssignee({ base, save, saving }: { readonly base: Boa
             {items.map((person) => (
               <li key={person.id}>
                 <button
-                  type="button" aria-pressed={person.id === base.assignee?.id} disabled={saving}
-                  onClick={() => save({ assigneeId: person.id }, { onSuccess: close })}
+                  type="button" aria-pressed={person.id === assignee?.id} disabled={busy}
+                  onClick={() => onAssign({ id: person.id, display_name: person.label, avatar_url: person.avatar_url }, { onSuccess: close })}
                   className="flex min-h-11 w-full items-center gap-2 rounded-lg px-2 text-left text-sm outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring aria-pressed:bg-muted"
                 >
                   <BoardAvatar name={person.label} src={person.avatar_url} />

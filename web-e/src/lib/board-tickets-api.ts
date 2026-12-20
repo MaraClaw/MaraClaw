@@ -16,6 +16,9 @@ export type {
 export const TICKET_PAGE_SIZE = 50
 export const COMMENT_PAGE_SIZE = 50
 export const MENTION_PAGE_SIZE = 20
+/** The engine's character limits for a ticket's title and description. */
+export const MAX_TICKET_TITLE_LENGTH = 200
+export const MAX_TICKET_DESCRIPTION_LENGTH = 10_000
 
 type PageRequest = { readonly cursor: string | null; readonly signal?: AbortSignal }
 
@@ -33,10 +36,25 @@ export function fetchColumnTicketsPage(boardId: string, columnId: string, { curs
   })
 }
 
-/** The client picks the ticket id: a repeat of the same create answers 200 instead of making a second ticket. No `after_id` puts it at the bottom of the column. */
-export function createBoardTicket(boardId: string, input: { readonly id: string; readonly columnId: string; readonly title: string }): Promise<BoardTicketWriteOut> {
+export type TicketCreate = {
+  readonly id: string
+  readonly columnId: string
+  readonly title: string
+  readonly description?: string
+  readonly assigneeId?: string
+  readonly mentions?: readonly MentionRefIn[]
+}
+
+/** The client picks the ticket id: a repeat of the same create answers 200 instead of making a second ticket. No `after_id` puts it at the bottom of the column. A description, an assignee and `mentions` (every person the description names) go along only when given. */
+export function createBoardTicket(boardId: string, input: TicketCreate): Promise<BoardTicketWriteOut> {
   return apiRequest(`/api/boards/${encodeURIComponent(boardId)}/tickets`, {
-    schema: BoardTicketWriteOutSchema, method: 'POST', body: BoardTicketCreateSchema.parse({ id: input.id, column_id: input.columnId, title: input.title }),
+    schema: BoardTicketWriteOutSchema, method: 'POST',
+    body: BoardTicketCreateSchema.parse({
+      id: input.id, column_id: input.columnId, title: input.title,
+      ...(input.description === undefined ? {} : { description: input.description }),
+      ...(input.assigneeId === undefined ? {} : { assignee_id: input.assigneeId }),
+      ...(input.mentions === undefined ? {} : { mentions: input.mentions }),
+    }),
   })
 }
 

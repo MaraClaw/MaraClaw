@@ -1,7 +1,7 @@
-import type { Page } from '@playwright/test'
+import type { Locator, Page } from '@playwright/test'
 
 import { columnId, guid, prepareBoards, roadmap, type BoardCall, type BoardReply, type BoardsState } from './boards-fixture'
-import { originalUser } from './session-fencing-fixture'
+import { originalToken, originalUser } from './session-fencing-fixture'
 
 const stamp = '2030-01-01T00:00:00Z'
 
@@ -27,6 +27,17 @@ export type StubComment = {
   edited: boolean
 }
 
+export type MentionRefBody = { readonly kind: 'user' | 'agent'; readonly id: string }
+/** What the page posts to create a ticket: the optional fields are absent unless the person filled them in. */
+export type TicketCreateBody = {
+  readonly id: string
+  readonly column_id: string
+  readonly title: string
+  readonly description?: string
+  readonly assignee_id?: string
+  readonly mentions?: readonly MentionRefBody[]
+}
+
 export const ticketGuid = (n: number) => guid('e', n)
 export const commentGuid = (n: number) => guid('f', n)
 
@@ -36,6 +47,8 @@ export const alina: StubMention = { kind: 'user', id: guid('a', 12), label: 'Ali
 export const alibi: StubMention = { kind: 'agent', id: guid('9', 1), label: 'Alibi Bot' }
 export const bob: StubMention = { kind: 'user', id: guid('a', 13), label: 'Bob Stone' }
 const people = [alice, alina, alibi, bob]
+/** The people a text names, as the engine answers them; a ref the world does not know is dropped. */
+const named = (refs: readonly MentionRefBody[]) => refs.flatMap((ref) => people.filter((entry) => entry.id === ref.id))
 
 export function ticket(n: number, column: string, title = `Ticket ${n}`, extra: Partial<StubTicket> = {}): StubTicket {
   return {
@@ -67,6 +80,12 @@ const conflict = (item: StubTicket, boardVersion: number): BoardReply => ({
   json: { detail: { code: 'ticket_version_conflict', message: 'The ticket changed since it was read', ticket: fullTicket(item), board_version: boardVersion } },
 })
 const gone = (what: string): BoardReply => ({ status: 404, json: { detail: `${what} not found` } })
+const coded = (status: number, code: string, message: string): BoardReply => ({ status, json: { detail: { code, message } } })
+const refKeys = (refs: readonly MentionRefBody[]) => [...new Set(refs.map((ref) => `${ref.kind}:${ref.id}`))].sort().join(' ')
+/** The engine's test for a repeated create: the ticket the id names has the same column, text, assignee and people. */
+const repeats = (existing: StubTicket, input: TicketCreateBody) =>
+  existing.column_id === input.column_id && existing.title === input.title.trim() && existing.description === (input.description ?? '') &&
+  (existing.assignee?.id ?? null) === (input.assignee_id ?? null) && refKeys(existing.mentions) === refKeys(named(input.mentions ?? []))
 
 /**
  * A board with tickets (its own copies of `initial`, so one test never changes another's): the same bookkeeping the engine does (versions, order within a column, a ticket's version
@@ -111,10 +130,20 @@ export function ticketWorld(initial: StubTicket[]) {
         return { status: 200, json: { items: found.map((item) => ({ ...item, avatar_url: null })), next_cursor: null } }
       }
       if (key === 'POST tickets' && first === undefined) {
-        const input = body as { id: string; column_id: string; title: string }
+        const input = body as TicketCreateBody
         const existing = find(input.id)
-        if (existing !== undefined) return { status: 200, json: { ...fullTicket(existing), board_version: world.version } }
-        const created = ticket(0, input.column_id, input.title, { id: input.id })
+        if (existing !== undefined) {
+          return repeats(existing, input)
+            ? { status: 200, json: { ...fullTicket(existing), board_version: world.version } }
+            : coded(409, 'ticket_id_taken', 'A ticket with this id already exists')
+        }
+        // Only a person can be assigned (never an agent), and the engine refuses anyone else.
+        const chosen = input.assignee_id === undefined ? null : people.find((entry) => entry.kind === 'user' && entry.id === input.assignee_id)
+        if (chosen === undefined) return coded(422, 'invalid_assignee', 'The assignee must be someone who can reach this board')
+        const created = ticket(0, input.column_id, input.title.trim(), {
+          id: input.id, description: input.description ?? '', mentions: named(input.mentions ?? []),
+          assignee: chosen === null ? null : { id: chosen.id, display_name: chosen.label, avatar_url: null },
+        })
         world.tickets.push(created)
         write()
         return { status: 201, json: { ...fullTicket(created), board_version: world.version } }
@@ -133,7 +162,7 @@ export function ticketWorld(initial: StubTicket[]) {
             const chosen = people.find((entry) => entry.id === patch.assignee_id)
             item.assignee = chosen === undefined ? null : { id: chosen.id, display_name: chosen.label, avatar_url: null }
           }
-          if (patch.mentions !== undefined) item.mentions = patch.mentions.flatMap((ref) => people.filter((entry) => entry.id === ref.id))
+          if (patch.mentions !== undefined) item.mentions = named(patch.mentions)
           item.version += 1
           write()
           return { status: 200, json: { ...fullTicket(item), board_version: world.version } }
@@ -165,7 +194,7 @@ export function ticketWorld(initial: StubTicket[]) {
             const input = body as { id: string; body: string; mentions: { kind: 'user' | 'agent'; id: string }[] }
             const created: StubComment = {
               id: input.id, ticket_id: item.id, author_user_id: originalUser.id, author_name: originalUser.display_name, body: input.body,
-              mentions: input.mentions.flatMap((ref) => people.filter((entry) => entry.id === ref.id)), edited: false,
+              mentions: named(input.mentions), edited: false,
             }
             world.comments.push(created)
             write()
@@ -174,7 +203,7 @@ export function ticketWorld(initial: StubTicket[]) {
           if (mine === undefined) return gone('Comment')
           if (call.method === 'PATCH') {
             const input = body as { body: string; mentions: { kind: 'user' | 'agent'; id: string }[] }
-            Object.assign(mine, { body: input.body, edited: true, mentions: input.mentions.flatMap((ref) => people.filter((entry) => entry.id === ref.id)) })
+            Object.assign(mine, { body: input.body, edited: true, mentions: named(input.mentions) })
             write()
             return { status: 200, json: { ...commentOut(mine), board_version: world.version } }
           }
@@ -197,22 +226,48 @@ export async function prepareBoardView(page: Page, initial: StubTicket[], state:
 }
 
 /**
- * Holds back the answer to the mention search for `search` until `release()`: the browser sends the request and waits, and the board
- * routes behind this one see the call only once it is released. Register it after the board routes.
+ * Holds back the requests `matches` picks until `release()`: the browser sends them and waits, and the board routes behind this one
+ * see each call only once it is released. `arrived` settles when the first of them has reached this route. Register it after the
+ * board routes.
  */
-export async function holdMentionSearch(page: Page, search: string) {
+async function holdRequests(page: Page, matches: (url: URL) => boolean) {
   let release: () => void = () => undefined
+  let arrive: () => void = () => undefined
   const released = new Promise<void>((resolve) => { release = resolve })
-  await page.route(
-    (url) => url.pathname.endsWith('/mention-candidates') && url.searchParams.get('q') === search,
-    async (route) => {
-      await released
-      await route.fallback()
-    },
-  )
-  return { release: () => release() }
+  const arrived = new Promise<void>((resolve) => { arrive = resolve })
+  await page.route(matches, async (route) => {
+    arrive()
+    await released
+    await route.fallback()
+  })
+  return { arrived, release: () => release() }
 }
+
+/** Holds back the answer to the mention search for `search`. */
+export const holdMentionSearch = (page: Page, search: string) =>
+  holdRequests(page, (url) => url.pathname.endsWith('/mention-candidates') && url.searchParams.get('q') === search)
+
+/**
+ * Holds back every ticket create. To answer a held create with a refusal, give `prepareBoardView` a `refuse` option: the board
+ * routes ask it once the create is released.
+ */
+export const holdTicketCreate = (page: Page) => holdRequests(page, (url) => /^\/api\/boards\/[^/]+\/tickets$/.test(url.pathname))
 
 export const isVersionRead = (call: BoardCall) => call.method === 'GET' && call.path.endsWith('/version')
 export const ticketPageReads = (calls: readonly BoardCall[], column = columnId(1)) =>
   calls.filter((call) => call.method === 'GET' && call.path.endsWith(`/columns/${column}/tickets`))
+
+export const isTicketCreate = (call: BoardCall) => call.method === 'POST' && call.path.endsWith('/tickets')
+export const ticketCreates = (calls: readonly BoardCall[]) => calls.filter(isTicketCreate).map((call) => call.body as TicketCreateBody)
+export const writes = (calls: readonly BoardCall[]) => calls.filter((call) => call.method !== 'GET')
+
+/** A read no earlier board request can pass: once it is answered, every request the page sent before it is in `calls`. */
+export const boardBeacon = (page: Page) => page.evaluate(
+  async ({ url, token }) => { await fetch(url, { headers: { authorization: `Bearer ${token}` } }) },
+  { url: `/api/boards/${roadmap.id}/version`, token: originalToken },
+)
+
+export const boardUrl = `/app/boards/${roadmap.id}`
+export const board = (page: Page) => page.getByRole('region', { name: 'Board columns' })
+export const column = (page: Page, name: string) => board(page).getByRole('listitem').filter({ has: page.getByRole('heading', { name, exact: true, level: 2 }) })
+export const card = (scope: Locator, title: string) => scope.locator('[data-ticket-card]').filter({ hasText: title })

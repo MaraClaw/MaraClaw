@@ -41,6 +41,20 @@ test('a create names the client id, the column and the title, and leaves the pos
   ])
 })
 
+test('a create may also carry a description, the people it names and an assignee, each sent only when given', async (t) => {
+  const seen = serve(t, () => Response.json({ ...fullTicket(1, todo), board_version: 8 }, { status: 201 }))
+
+  await createBoardTicket(boardId, {
+    id: ticketId(1), columnId: todo, title: 'Write docs', description: 'Ask @Ada', assigneeId: userId, mentions: [{ kind: 'user', id: userId }],
+  })
+
+  assert.deepEqual(seen.map((request) => [request.method, request.url.pathname, request.body]), [
+    ['POST', `${base}/tickets`, {
+      id: ticketId(1), column_id: todo, title: 'Write docs', description: 'Ask @Ada', assignee_id: userId, mentions: [{ kind: 'user', id: userId }],
+    }],
+  ])
+})
+
 test('a patch sends the expected version and only the fields it changes, and null clears the assignee', async (t) => {
   const seen = serve(t, () => Response.json({ ...fullTicket(1, todo, 3), board_version: 9 }))
 

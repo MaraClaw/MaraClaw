@@ -8,7 +8,7 @@ import {
 import { versionStore } from '../src/lib/board-versions.ts'
 import { boardFailure } from '../src/lib/boards-api.ts'
 import { boardKeys } from '../src/lib/boards-query.ts'
-import { boardId, column, deferred, done, doing, fullTicket, guid, idsOf, otherBoard, serve, tenant, ticketId, todo, until } from './board-ticket-fixture.ts'
+import { boardId, column, deferred, done, doing, fullTicket, guid, idsOf, otherBoard, serve, tenant, ticketId, todo, until, userId } from './board-ticket-fixture.ts'
 
 function world(t: TestContext) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -140,6 +140,37 @@ test('a new ticket appears at the bottom of its column at once, goes to the serv
   serve(t, () => Response.json({ detail: { code: 'ticket_limit_reached', message: 'full', limit: 5000 } }, { status: 409 }))
   await assert.rejects(new MutationObserver(client, createTicketOptions(client, tenant, boardId, versions)).mutate({ ...fresh, id: ticketId(8) }))
   assert.deepEqual(ids(keys.doing), ticketIds(4, 5, 7))
+})
+
+test('a new ticket shows the person it is given to on its card before the server answers', async (t) => {
+  const { client, keys, versions, ids } = world(t)
+  const gate = deferred<Response>()
+  serve(t, () => gate.promise)
+  const assignee = { id: userId, display_name: 'Bao', avatar_url: null }
+
+  const settled = new MutationObserver(client, createTicketOptions(client, tenant, boardId, versions))
+    .mutate({ id: ticketId(7), columnId: doing, title: 'New one', authorName: 'Ada', assignee })
+  await until(client, () => ids(keys.doing).includes(ticketId(7)))
+
+  const shown = client.getQueryData<ReturnType<typeof column>>(keys.doing)?.pages[0]?.items.find((item) => item.id === ticketId(7))
+  assert.deepEqual(shown?.assignee, assignee)
+
+  gate.resolve(Response.json({ ...fullTicket(7, doing, 1, 'New one'), board_version: 10 }, { status: 201 }))
+  await settled
+})
+
+test('a new ticket sends its description, the people it names and its assignee id to the server', async (t) => {
+  const { client, versions } = world(t)
+  const seen = serve(t, () => Response.json({ ...fullTicket(7, doing, 1, 'New one'), board_version: 10 }, { status: 201 }))
+
+  await new MutationObserver(client, createTicketOptions(client, tenant, boardId, versions)).mutate({
+    id: ticketId(7), columnId: doing, title: 'New one', authorName: 'Ada', description: 'Ask @Bao',
+    mentions: [{ kind: 'user', id: userId }], assignee: { id: userId, display_name: 'Bao', avatar_url: null },
+  })
+
+  assert.deepEqual(seen.map((request) => request.body), [{
+    id: ticketId(7), column_id: doing, title: 'New one', description: 'Ask @Bao', assignee_id: userId, mentions: [{ kind: 'user', id: userId }],
+  }])
 })
 
 test('saving a ticket sends the version it was opened at and updates its card and its detail', async (t) => {
