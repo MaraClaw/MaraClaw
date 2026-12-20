@@ -8,10 +8,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { useTranslation } from '@/hooks/use-translation'
 import { mentionPayload, type MentionRef } from '@/lib/board-mentions'
-import type { BoardTicketOut } from '@/lib/board-tickets-api'
-
-const MAX_TITLE_LENGTH = 200
-const MAX_DESCRIPTION_LENGTH = 10_000
+import { MAX_TICKET_DESCRIPTION_LENGTH, MAX_TICKET_TITLE_LENGTH, type BoardTicketOut } from '@/lib/board-tickets-api'
 
 /** The title and description of a ticket, open for editing. Only what changed is sent; the description carries the people it names. */
 export function BoardTicketFields({ base, save, saving, onDone }: {
@@ -47,12 +44,12 @@ export function BoardTicketFields({ base, save, saving, onDone }: {
     >
       <div className="space-y-2">
         <Label htmlFor={titleId}>{translate('Title')}</Label>
-        <Input id={titleId} value={title} maxLength={MAX_TITLE_LENGTH} autoComplete="off" autoFocus onChange={(event) => setTitle(event.target.value)} />
+        <Input id={titleId} value={title} maxLength={MAX_TICKET_TITLE_LENGTH} autoComplete="off" autoFocus onChange={(event) => setTitle(event.target.value)} />
       </div>
       <div className="space-y-2">
         <Label htmlFor={descriptionId}>{translate('Description')}</Label>
         <MentionComposer
-          id={descriptionId} value={description} refs={refs} maxLength={MAX_DESCRIPTION_LENGTH} className="min-h-40"
+          id={descriptionId} value={description} refs={refs} maxLength={MAX_TICKET_DESCRIPTION_LENGTH} className="min-h-40"
           onChange={(value, next) => { setDescription(value); setRefs(next) }}
         />
       </div>
