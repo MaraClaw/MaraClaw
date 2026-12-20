@@ -1479,6 +1479,51 @@ async def test_legacy_users_without_membership_generation_are_upgraded_in_place(
     assert await schema_db.fetchall(_USERS_COLUMNS) == fresh_columns
 
 
+_TENANT_ROWS = "SELECT id, name, slug, tier, is_active, created_at FROM tenants ORDER BY slug"
+_TENANT_BOARDS_COLUMN = (
+    "SELECT data_type, is_nullable, column_default FROM information_schema.columns "
+    "WHERE table_schema = current_schema() AND table_name = 'tenants' AND column_name = 'boards_enabled'"
+)
+_TENANT_FILENODE = "SELECT relfilenode FROM pg_class WHERE oid = 'tenants'::regclass"
+
+
+async def test_legacy_tenants_without_the_boards_switch_are_upgraded_in_place(schema_db: DbConnection) -> None:
+    # Given a fresh schema recorded as the contract.
+    await bootstrap_db.main()
+    fresh_column = await schema_db.fetchall(_TENANT_BOARDS_COLUMN)
+    assert fresh_column == [{"data_type": "boolean", "is_nullable": "NO", "column_default": "false"}]
+    # And a legacy tenants table, without the column, holding companies.
+    for slug in ("legacy-a", "legacy-b"):
+        await schema_db.execute(
+            "INSERT INTO tenants (id, name, slug, tier) VALUES (%(id)s, %(slug)s, %(slug)s, 'pro')",
+            {"id": uuid4(), "slug": slug},
+        )
+    legacy_rows = await schema_db.fetchall(_TENANT_ROWS)
+    await schema_db.execute("ALTER TABLE tenants DROP COLUMN boards_enabled")
+    legacy_filenode = await schema_db.fetchval(_TENANT_FILENODE)
+
+    # When bootstrap upgrades it.
+    await bootstrap_db.main()
+
+    # Then no row is lost or touched, every company starts with boards off, the column matches the fresh one and
+    # the table is not rewritten.
+    assert await schema_db.fetchall(_TENANT_ROWS) == legacy_rows
+    assert await schema_db.fetchall("SELECT slug, boards_enabled FROM tenants ORDER BY slug") == [
+        {"slug": "legacy-a", "boards_enabled": False},
+        {"slug": "legacy-b", "boards_enabled": False},
+    ]
+    assert await schema_db.fetchall(_TENANT_BOARDS_COLUMN) == fresh_column
+    assert await schema_db.fetchval(_TENANT_FILENODE) == legacy_filenode
+
+    # When a platform admin turns boards on and bootstrap reruns, Then the switch stays as it was left.
+    await schema_db.execute("UPDATE tenants SET boards_enabled = true WHERE slug = 'legacy-a'")
+    await bootstrap_db.main()
+    assert await schema_db.fetchall("SELECT slug, boards_enabled FROM tenants ORDER BY slug") == [
+        {"slug": "legacy-a", "boards_enabled": True},
+        {"slug": "legacy-b", "boards_enabled": False},
+    ]
+
+
 async def test_deactivation_writers_revoke_earlier_sessions_and_activation_never_does(
     schema_db: DbConnection, monkeypatch: pytest.MonkeyPatch
 ) -> None:

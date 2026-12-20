@@ -235,6 +235,18 @@ CREATE TABLE IF NOT EXISTS tenants (
 	FOREIGN KEY(default_fallback_model_id) REFERENCES llm_models (id) ON DELETE SET NULL
 );
 
+-- Explicit legacy upgrade: companies created before the Kanban boards switch lack the column. One block adds it with
+-- a constant default, so PostgreSQL rewrites nothing and every existing company starts with boards off. A rerun
+-- finds the column in the catalog and takes no lock.
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'tenants'::regclass AND attname = 'boards_enabled' AND attnum > 0 AND NOT attisdropped
+    ) THEN
+        ALTER TABLE tenants ADD COLUMN boards_enabled BOOLEAN NOT NULL DEFAULT false;
+    END IF;
+END $$;
+
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ix_tenants_slug ON tenants (slug)$ddl$);
 
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ix_tenants_sso_domain ON tenants (sso_domain)$ddl$);
