@@ -9,13 +9,19 @@ import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import { z } from 'zod'
 
+import { AvatarEditor } from '@/components/avatar-editor'
+import { BuiltinAvatarPicker } from '@/components/builtin-avatar-picker'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { PasswordField } from '@/components/ui/password-field'
+import { useWorkspaceSession } from '@/hooks/session-workspace'
 import { useAuth } from '@/hooks/use-auth'
 import { authorizeProvider, changePasswordRequest, fetchMyTenants, listAuthProviders, switchTenant, unbindProvider, updateCurrentUser } from '@/lib/auth-api'
+import { chooseMyAvatar, removeMyAvatar, uploadMyAvatar } from '@/lib/avatars-api'
+import { userAvatarNames } from '@/lib/builtin-avatar-names'
+import { UserAvatarValues, type UserAvatar } from '@/lib/engine-contracts.generated'
 import { storeSsoTransaction } from '@/lib/sso-storage'
 import { userFacingRequestError } from '@/lib/http'
 import { RequestErrorToast } from '@/components/request-error-toast'
@@ -47,6 +53,7 @@ type ProfileValues = z.infer<typeof profileSchema>
 export function SettingsPage() {
   const { t: translate } = useTranslation()
   const { user, owner, isCurrent, mustChangePassword, refreshUser, refreshReplacement, logout } = useAuth()
+  const workspace = useWorkspaceSession()
   const [mountedOwner] = useState(() => owner)
   const formId = useId()
   const [providers, setProviders] = useState<AuthProvider[]>([])
@@ -112,6 +119,29 @@ export function SettingsPage() {
     }
   }
 
+  async function storeAvatar(image: Blob | UserAvatar | null) {
+    const expectedOwner = mountedOwner
+    if (!isCurrent(expectedOwner)) return false
+    try {
+      if (image === null) await removeMyAvatar(expectedOwner)
+      else if (typeof image === 'string') await chooseMyAvatar(image, expectedOwner)
+      else await uploadMyAvatar(image, expectedOwner)
+      if (!isCurrent(expectedOwner)) return false
+      // Your picture shows on boards, posts, reports, rosters and conversations alike, so all of them are read again.
+      void workspace.client.invalidateQueries()
+      // The image is stored even when this read fails, so only a replaced session keeps the success from being told.
+      await refreshUser(expectedOwner)
+      if (!isCurrent(expectedOwner)) return false
+      toast.success(translate(image === null ? "Image removed" : "Image saved"))
+      return true
+    } catch (error) {
+      if (isCurrent(expectedOwner)) {
+        toast.error(userFacingRequestError(error, translate(image === null ? "Unable to remove the image. Try again." : "Unable to save the image. Try again.")))
+      }
+      return false
+    }
+  }
+
   async function onSwitch(tenantId: string | null) {
     const expectedOwner = owner
     if (!tenantId || !isCurrent(expectedOwner)) return
@@ -144,7 +174,12 @@ export function SettingsPage() {
           <CardTitle>{translate("Profile")}</CardTitle>
           <CardDescription>{translate("How teammates see you in this organization.")}</CardDescription>
         </CardHeader>
-        <CardContent>
+        <CardContent className="space-y-6">
+          {user && !mustChangePassword ? (
+            <AvatarEditor name={user.display_name || user.email || ''} src={user.avatar_url} kind="person" onSave={storeAvatar} onRemove={() => storeAvatar(null)}>
+              <BuiltinAvatarPicker kind="person" avatars={UserAvatarValues} nameOf={(name) => translate(userAvatarNames[name])} src={user.avatar_url} onChoose={storeAvatar} />
+            </AvatarEditor>
+          ) : null}
           <form className="space-y-4" onSubmit={profileForm.handleSubmit(onProfile)}>
             <div className="space-y-2">
               <Label htmlFor={`${formId}-name`}>{translate("Display name")}</Label>
