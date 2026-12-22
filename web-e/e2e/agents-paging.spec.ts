@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { avatarUrl, expectAvatarImage, expectAvatarInitials, serveAvatarImages } from './avatar-fixture'
 import { delayedAgent, originalAgent, originalToken, prepareWorkspace, replacementAgent, replacementToken, switchFromSettings, writeFromOtherTab } from './session-fencing-fixture'
 
 const cursor = 'opaque+/=? page&company=other'
@@ -9,16 +10,18 @@ for (const width of [390, 1440]) {
       test.use({ viewport: { width, height: 900 }, isMobile: width === 390, hasTouch: width === 390, deviceScaleFactor: width === 390 ? 3 : 1, colorScheme, reducedMotion: 'reduce' })
       test('Load more retains cards on failure and explicitly retries the opaque cursor without duplicates', async ({ page }, info) => {
         await prepareWorkspace(page)
+        await serveAvatarImages(page)
+        const listed = { ...originalAgent, avatar_url: avatarUrl(1) }
         const continuations: string[] = []
         await page.route('**/api/agents/page?*', async (route) => {
           const params = new URL(route.request().url()).searchParams
           expect(route.request().headers().authorization).toBe(`Bearer ${originalToken}`)
           const next = params.get('cursor')
           if (params.get('limit') === '1') return route.fulfill({ json: { items: [originalAgent], next_cursor: cursor, has_more: true } })
-          if (next === null) return route.fulfill({ json: { items: [originalAgent], next_cursor: cursor, has_more: true } })
+          if (next === null) return route.fulfill({ json: { items: [listed], next_cursor: cursor, has_more: true } })
           continuations.push(next)
           if (continuations.length === 1) return route.fulfill({ status: 503, json: { detail: 'Unavailable' } })
-          return route.fulfill({ json: { items: [originalAgent, { ...delayedAgent, created_at: null }], next_cursor: null, has_more: false } })
+          return route.fulfill({ json: { items: [listed, { ...delayedAgent, created_at: null }], next_cursor: null, has_more: false } })
         })
         await page.goto('/app/agents')
         await expect(page.getByRole('link', { name: new RegExp(originalAgent.name) })).toBeVisible()
@@ -32,6 +35,8 @@ for (const width of [390, 1440]) {
         await expect(page.getByRole('link', { name: new RegExp(delayedAgent.name) })).toBeVisible()
         await expect(page.getByRole('link', { name: new RegExp(originalAgent.name) })).toHaveCount(1)
         await expect(page.getByRole('button', { name: 'Load more' })).toHaveCount(0)
+        await expectAvatarImage(page.getByRole('link', { name: new RegExp(originalAgent.name) }), avatarUrl(1))
+        await expectAvatarInitials(page.getByRole('link', { name: new RegExp(delayedAgent.name) }), 'DC')
         for (const card of await page.locator('main a[href$="/chat"]').all()) {
           expect(await card.evaluate((node) => node.getBoundingClientRect().right <= innerWidth)).toBe(true)
         }
