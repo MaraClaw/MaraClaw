@@ -133,13 +133,13 @@ test('disabled recipient options do not request a page', (t) => {
 
 test('source selection uses owned UserDetail agents and excludes system agents', async (t) => {
   // Given
-  const owned = { id: agentId, name: 'Owned agent', is_system: false, status: 'stopped', is_expired: false }
+  const owned = { id: agentId, name: 'Owned agent', is_system: false, status: 'stopped', is_expired: false, avatar_url: '/api/avatars/agent' }
   const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ ...sourceMember, agents: [owned, { ...owned, id: targetId, is_system: true }] }))
   // When
   const source = await fetchTransferSource(sourceId)
   // Then
   assert.equal(fetch.mock.calls[0]?.arguments[0], `/api/users/${sourceId}`)
-  assert.deepEqual(transferableAgents(source).map((agent) => agent.id), [agentId])
+  assert.deepEqual(transferableAgents(source), [owned])
 })
 
 test('missing system-agent flags fail closed instead of allowing unsafe agent selection', async (t) => {
