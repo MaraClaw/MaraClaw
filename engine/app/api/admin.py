@@ -119,6 +119,7 @@ class PlatformAdminOut(BaseModel):
     id: uuid.UUID
     email: str | None = None
     display_name: str | None = None
+    avatar_url: str | None = None
     role: UserRole
     is_active: bool
     is_genesis: bool = False
@@ -312,6 +313,7 @@ async def list_platform_admins(current_user: UserRecord = Depends(require_role(U
             id=u.id,
             email=u.email,
             display_name=u.display_name,
+            avatar_url=u.avatar_url or None,
             role=u.role,
             is_active=u.is_active,
             is_genesis=bool(getattr(u, "is_genesis", False)),
@@ -346,6 +348,7 @@ async def set_platform_admin_active(
         id=updated.id,
         email=updated.email if updated.identity else target.email,
         display_name=updated.display_name,
+        avatar_url=updated.avatar_url or None,
         role=updated.role,
         is_active=updated.is_active,
         is_genesis=bool(getattr(updated, "is_genesis", getattr(target, "is_genesis", False))),

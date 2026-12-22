@@ -344,11 +344,12 @@ async def test_company_activation_http_requires_desired_state_and_serializes_cou
 @pytest.mark.asyncio
 async def test_list_and_toggle_platform_admins(monkeypatch):
     genesis = _user(role="platform_admin", is_genesis=True)
-    other = _user(role="platform_admin", is_active=True)
+    other = _user(role="platform_admin", is_active=True, avatar_url="/api/avatars/other")
     monkeypatch.setattr(admin_api.user_dao, "list_by_role", AsyncMock(return_value=[genesis, other]))
     listed = await admin_api.list_platform_admins(genesis)
     assert listed[0].is_genesis is True
     assert listed[1].is_genesis is False
+    assert [row.avatar_url for row in listed] == [None, "/api/avatars/other"]
 
     monkeypatch.setattr(admin_api.user_dao, "get_with_identity", AsyncMock(return_value=None))
     with pytest.raises(HTTPException) as exc:
@@ -361,6 +362,7 @@ async def test_list_and_toggle_platform_admins(monkeypatch):
         other.id, admin_api.AdminActiveUpdate(is_active=False), genesis, client_ip="1.1.1.1"
     )
     assert out.id == other.id
+    assert out.avatar_url == "/api/avatars/other"
 
     monkeypatch.setattr(
         admin_api,
