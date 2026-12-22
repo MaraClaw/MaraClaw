@@ -4,7 +4,7 @@ version = "1.1.195"
 description = "Backend workspace for the MaraClaw enterprise digital employee platform"
 requires-python = ">=3.15.2"
 dependencies = [
-    "fastapi[standard]>=0.168.3",
+    "fastapi[standard]>=0.168.4",
     "uvicorn[standard]>=0.58.0",
     "asyncpg>=0.32.0",
     "redis[hiredis]>=8.2.1",
@@ -17,7 +17,7 @@ dependencies = [
     "pywhales>=1.4.5",
     "websockets>=17.4",
     "aiofiles>=25.1.0",
-    "croniter>=8.0.0",
+    "croniter>=8.0.1",
     "pyyaml>=6.0.5",
     "trafilatura>=2.4.0",
     "lxml>=6.2.1",
@@ -26,27 +26,27 @@ dependencies = [
     "python-docx>=1.2.0",
     "openpyxl>=3.1.5",
     "python-pptx>=1.0.2",
-    "lark-oapi>=1.9.0",
+    "lark-oapi>=1.10.0",
     "dingtalk-stream>=0.24.3",
     "wecom-aibot-sdk-python>=0.1.7",
     "pycryptodome>=4.8.0",
     "loguru>=0.8.0",
     "discord.py>=2.7.1",
-    "pypinyin>=0.55.0",
+    "pypinyin>=0.56.0",
     "anyascii>=0.3.3",
     "Pillow>=13.0.0",
     "weasyprint>=70.0",
     "markdown>=3.11.4",
     "beautifulsoup4>=4.15.0",
-    "boto3>=1.45.5",
-    "s3transfer>=0.19.4",
+    "boto3>=1.45.6",
+    "s3transfer>=0.19.5",
     "uvloop>=0.24.0",
     "httptools>=0.9.0",
     "starlette>=1.11.2",
     "jinja2>=3.1.6",
     "h2>=4.4.1",
     "hpack>=4.2.0",
-    "hyperframe>=6.1.0",
+    "hyperframe>=6.2.1",
     "psycopg>=3.3.10",
     "psycopg-pool>=3.3.4",
     "psycopg-binary>=3.3.10",
@@ -57,7 +57,7 @@ dependencies = [
     "pytest>=9.2.0",
     "orjson>=3.13.0",
     "tenacity>=9.2.1",
-    "phonenumbers>=9.0.45",
+    "phonenumbers>=9.0.46",
     "docling>=2.159.1",
     "doclang>=0.11.0",
     "docling-core>=2.110.0",
@@ -66,7 +66,7 @@ dependencies = [
     # RapidOCR's pinned .pth files are non-ZIP; torch 2.16 rejects them with weights_only=True.
     "torch>=2.15.0,<2.16",
     "torchvision>=0.29.2",
-    "pypdfium2>=5.15.2",
+    "pypdfium2>=5.16.0",
     "google-auth>=2.63.7",
     "google-cloud-storage>=3.18.2",
 ]
@@ -298,12 +298,13 @@ dev = [
     "pytest-asyncio>=1.5.0",
 ]
 
-# lark-oapi 1.9.0 declares websockets <16, but its Feishu handshake and event
-# ACK path work with 17.4. Widen only this release's metadata; remove when
-# upstream publishes support for websockets 17.
+# lark-oapi 1.10.0 declares websockets <16, but its Feishu handshake and event
+# ACK path work with 17.4. Widen only this release's metadata, and repoint it
+# whenever the lark-oapi floor moves; remove when upstream publishes support for
+# websockets 17.
 [[tool.uv.dependency-metadata]]
 name = "lark-oapi"
-version = "1.9.0"
+version = "1.10.0"
 requires-python = ">=3.8"
 provides-extra = ["aiohttp", "fastapi", "flask", "test"]
 requires-dist = [
