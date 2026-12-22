@@ -1,4 +1,4 @@
-/** Whether an address is one of the engine's own drawings, which an agent shows until it has an uploaded image. */
+/** Whether an address is one of the engine's own drawings, shown until an image is uploaded. */
 export function isBuiltinAvatar(src: string): boolean {
   return src.includes('/avatars/builtin/')
 }
