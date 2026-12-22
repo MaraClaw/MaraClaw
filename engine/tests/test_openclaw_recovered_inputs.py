@@ -852,6 +852,20 @@ def test_the_reply_marked_run_terminal_is_the_final_one(tmp_path: Path) -> None:
         db.close()
 
 
+def test_a_model_fallback_notice_after_the_reply_does_not_hide_the_recovery(tmp_path: Path) -> None:
+    notice = edited(FINAL.text.replace(FINAL.id, "fallback-notice"), "parentId", value=FINAL.id)
+    notice = edited(notice, "message", "openclawDeliveryMirror", value={"kind": "model-fallback"})
+    db = open_guest(tmp_path)
+    try:
+        seed(db, R_STOPPED.plus(replace(FINAL, seq=14, text=notice)))
+        run = json.loads(R_STOPPED.entry)["lastRunId"]
+        assert read(tmp_path, R_STOPPED.turn()) == TurnRead(
+            SuccessfulRecovery(R_STOPPED.message, R_STOPPED.key, run, FINAL.id), None
+        )
+    finally:
+        db.close()
+
+
 def test_a_reply_older_than_the_read_window_is_not_settled(tmp_path: Path) -> None:
     later = (
         Event(seq, json.dumps({"type": "custom", "customType": "openclaw.cache-ttl", "id": f"later-{seq}"}))
