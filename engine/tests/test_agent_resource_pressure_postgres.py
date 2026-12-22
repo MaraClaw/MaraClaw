@@ -591,6 +591,20 @@ async def test_the_summary_suggests_a_tier_from_episodes_recorded_under_the_curr
     assert by_name["Acme"].oom_count == 1
 
 
+async def test_the_episode_page_shows_the_agents_avatar_in_every_company(deletion_scenario: DeletionScenario):
+    scenario = deletion_scenario
+    agents = await _seed_report(scenario)
+    await scenario.db.execute("UPDATE agents SET avatar_url = '/api/avatars/' || id WHERE id = %s", (agents["one"],))
+
+    page = await report.episode_page(EpisodeFilters(), cursor=None, limit=10)
+
+    assert {item.agent_id: item.agent_avatar_url for item in page.items} == {
+        agents["one"]: f"/api/avatars/{agents['one']}",
+        agents["two"]: None,
+        None: None,
+    }
+
+
 async def test_the_csv_export_pages_through_every_episode_once(
     deletion_scenario: DeletionScenario, monkeypatch: pytest.MonkeyPatch
 ):

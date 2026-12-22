@@ -50,6 +50,7 @@ class ResourcePressureEpisodeOut(BaseModel):
     tenant_name: str
     agent_id: UUID | None
     agent_name: str
+    agent_avatar_url: str | None = None
     tier: OrganizationPlanId
     resource: PressureResource
     kind: PressureKind

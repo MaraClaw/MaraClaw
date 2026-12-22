@@ -27,6 +27,7 @@ from app.dao.agent_resource_pressure_episode_dao import (
     TenantResourcePeak,
     agent_resource_pressure_episode_dao,
 )
+from app.dao.avatar_dao import avatar_dao
 from app.records.agent_resource_pressure_episode import PressureResource
 from app.records.organization_plan import OrganizationPlan, OrganizationPlanId
 from app.schemas.agent_resource_pressure import (
@@ -191,7 +192,7 @@ class EpisodeCursor(PageCursor):
     id: UUID
 
 
-def _episode_out(listing: EpisodeListing) -> ResourcePressureEpisodeOut:
+def _episode_out(listing: EpisodeListing, agent_avatar_url: str | None) -> ResourcePressureEpisodeOut:
     episode = listing.episode
     return ResourcePressureEpisodeOut(
         id=episode.id,
@@ -199,6 +200,7 @@ def _episode_out(listing: EpisodeListing) -> ResourcePressureEpisodeOut:
         tenant_name=listing.tenant_name,
         agent_id=episode.agent_id,
         agent_name=episode.agent_name,
+        agent_avatar_url=agent_avatar_url,
         tier=episode.tier,
         resource=episode.resource,
         kind=episode.kind,
@@ -224,7 +226,12 @@ async def episode_page(filters: EpisodeFilters, *, cursor: str | None, limit: in
     if len(listings) > limit:
         last = page[-1].episode
         next_cursor = EpisodeCursor(version=1, started_at=last.started_at, id=last.id).encode()
-    return ResourcePressureEpisodePage(items=tuple(_episode_out(listing) for listing in page), next_cursor=next_cursor)
+    # Only platform admins read this page, so an avatar shows whichever company the agent is in.
+    avatars = await avatar_dao.urls_for(None, agent_ids=[listing.episode.agent_id for listing in page])
+    return ResourcePressureEpisodePage(
+        items=tuple(_episode_out(listing, avatars.of_agent(listing.episode.agent_id)) for listing in page),
+        next_cursor=next_cursor,
+    )
 
 
 def csv_text_cell(value: str) -> str:
