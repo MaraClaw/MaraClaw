@@ -1,6 +1,6 @@
 {
   "name": "openclaw-dispatcher",
-  "version": "2026.12.16",
+  "version": "2026.12.17",
   "description": "OpenClaw native Gateway WebSocket RPC",
   "keywords": [
     "openclaw"
