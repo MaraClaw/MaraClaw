@@ -186,6 +186,7 @@ class CompanyTierOwnerOverage(BaseModel):
 
     user_id: uuid.UUID
     display_name: str | None
+    avatar_url: str | None = None
     agents_count: int
     limit: int
     overage: int
@@ -196,6 +197,7 @@ class CompanyTierRunningGuest(BaseModel):
 
     agent_id: uuid.UUID
     name: str
+    avatar_url: str | None = None
     container_id: str
 
 

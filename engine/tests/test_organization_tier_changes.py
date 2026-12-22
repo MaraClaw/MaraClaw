@@ -81,10 +81,10 @@ def store(monkeypatch: pytest.MonkeyPatch) -> dict[str, Mock]:
 async def test_preview_projects_target_caps_owner_overage_guests_and_next_renewal(store):
     store["db"].fetchall.side_effect = [
         [
-            {"creator_id": UUID(int=3), "display_name": "Owner", "agents_count": 5},
-            {"creator_id": UUID(int=4), "display_name": "Exact", "agents_count": 2},
+            {"creator_id": UUID(int=3), "display_name": "Owner", "avatar_url": "/api/avatars/3", "agents_count": 5},
+            {"creator_id": UUID(int=4), "display_name": "Exact", "avatar_url": None, "agents_count": 2},
         ],
-        [{"id": UUID(int=5), "name": "Ops", "container_id": "guest-5"}],
+        [{"id": UUID(int=5), "name": "Ops", "avatar_url": "/api/avatars/5", "container_id": "guest-5"}],
     ]
 
     preview = await service.preview_tier_change(ACTOR, TENANT, PRO)
@@ -110,6 +110,8 @@ async def test_preview_projects_target_caps_owner_overage_guests_and_next_renewa
     assert [(row.user_id, row.agents_count, row.limit, row.overage) for row in preview.owners_over_limit] == [
         (UUID(int=3), 5, 2, 3)
     ]
+    assert [owner.avatar_url for owner in preview.owners_over_limit] == ["/api/avatars/3"]
+    assert [guest.avatar_url for guest in preview.running_guests] == ["/api/avatars/5"]
     assert [(guest.agent_id, guest.container_id) for guest in preview.running_guests] == [(UUID(int=5), "guest-5")]
     assert preview.next_capacity_renewal.model_dump() == {
         "billing_month": date(2027, 1, 1),
@@ -147,7 +149,7 @@ async def test_preview_uses_owned_running_observations_and_excludes_stopped_fore
     store["db"].fetchall.side_effect = [
         [],
         [
-            {"id": UUID(int=n), "name": f"Guest {n}", "container_id": f"guest-{n}"}
+            {"id": UUID(int=n), "name": f"Guest {n}", "avatar_url": None, "container_id": f"guest-{n}"}
             for n in range(5, 9 if missing_observation else 8)
         ],
     ]
@@ -166,7 +168,8 @@ async def test_preview_uses_owned_running_observations_and_excludes_stopped_fore
 
 
 async def test_preview_marks_unavailable_runtime_observations_without_claiming_guests_are_running(store):
-    store["db"].fetchall.side_effect = [[], [{"id": UUID(int=5), "name": "Ops", "container_id": "guest-5"}]]
+    guest = {"id": UUID(int=5), "name": "Ops", "avatar_url": None, "container_id": "guest-5"}
+    store["db"].fetchall.side_effect = [[], [guest]]
     store["inspect"].side_effect = None
     store["inspect"].return_value = None
 

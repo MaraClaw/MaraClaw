@@ -80,14 +80,14 @@ async def preview_tier_change(
         plan = plan_for(target_tier)
         owner_limit = agent_limit_for_tier(actor, target_tier).limit
         owners = await db.fetchall(
-            "SELECT a.creator_id, u.display_name, count(*) AS agents_count FROM agents a "
+            "SELECT a.creator_id, u.display_name, u.avatar_url, count(*) AS agents_count FROM agents a "
             "JOIN users u ON u.id = a.creator_id WHERE a.tenant_id = %(tenant)s "
             "AND a.is_expired IS FALSE AND a.is_system IS FALSE "
-            "GROUP BY a.creator_id, u.display_name ORDER BY a.creator_id",
+            "GROUP BY a.creator_id, u.display_name, u.avatar_url ORDER BY a.creator_id",
             {"tenant": tenant_id},
         )
         candidates = await db.fetchall(
-            "SELECT id, name, container_id FROM agents WHERE tenant_id = %(tenant)s "
+            "SELECT id, name, avatar_url, container_id FROM agents WHERE tenant_id = %(tenant)s "
             "AND is_system IS FALSE AND container_id IS NOT NULL "
             "AND container_id <> '' ORDER BY id",
             {"tenant": tenant_id},
@@ -107,6 +107,7 @@ async def preview_tier_change(
                 CompanyTierOwnerOverage(
                     user_id=uuid_from_row(row["creator_id"]),
                     display_name=str_from_row_opt(row["display_name"]),
+                    avatar_url=str_from_row(row["avatar_url"]) or None,
                     agents_count=int_from_row(row["agents_count"]),
                     limit=owner_limit,
                     overage=int_from_row(row["agents_count"]) - owner_limit,
@@ -118,6 +119,7 @@ async def preview_tier_change(
                 CompanyTierRunningGuest(
                     agent_id=uuid_from_row(row["id"]),
                     name=str_from_row(row["name"]),
+                    avatar_url=str_from_row(row["avatar_url"]) or None,
                     container_id=str_from_row(row["container_id"]),
                 )
                 for row in candidates

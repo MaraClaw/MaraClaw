@@ -855,7 +855,11 @@ async def test_tier_preview_reads_real_capacity_owner_usage_and_running_guests_w
 ):
     scenario = deletion_scenario
     running = await scenario.agent("owner", status="stopped")
-    await scenario.db.execute("UPDATE agents SET container_id = 'tier-running' WHERE id = %(id)s", {"id": running})
+    await scenario.db.execute(
+        "UPDATE agents SET container_id = 'tier-running', avatar_url = '/api/avatars/ops' WHERE id = %(id)s",
+        {"id": running},
+    )
+    await scenario.set_user("owner", avatar_url="/api/avatars/owner")
     _ = await scenario.agent("owner")
     _ = await scenario.agent("owner")
 
@@ -874,8 +878,12 @@ async def test_tier_preview_reads_real_capacity_owner_usage_and_running_guests_w
         0,
         1,
     )
-    assert [(owner.user_id, owner.overage) for owner in preview.owners_over_limit] == [(scenario["owner"].id, 1)]
-    assert [(guest.agent_id, guest.container_id) for guest in preview.running_guests] == [(running, "tier-running")]
+    assert [(owner.user_id, owner.avatar_url, owner.overage) for owner in preview.owners_over_limit] == [
+        (scenario["owner"].id, "/api/avatars/owner", 1)
+    ]
+    assert [(guest.agent_id, guest.avatar_url, guest.container_id) for guest in preview.running_guests] == [
+        (running, "/api/avatars/ops", "tier-running")
+    ]
     assert preview.guest_observation_available is True
     assert (await tenant_dao.tiers_for([scenario.tenant_id]))[scenario.tenant_id] is OrganizationPlanId.ULTRA
     assert scenario.runtime_calls == []
