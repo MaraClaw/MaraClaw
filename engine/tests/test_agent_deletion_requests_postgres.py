@@ -375,7 +375,7 @@ async def test_avatars_belong_to_the_people_and_agent_still_in_the_company(delet
     assert (after["agent_name"], after["agent_avatar_url"], after["agent"]) == ("Ops Bot", None, None)
     assert [(approval["display_name"], approval["avatar_url"]) for approval in after["approvals"]] == [
         ("oa2", None),
-        ("genesis", None),
+        ("genesis", scenario["genesis"].avatar_url),
     ]
 
 
