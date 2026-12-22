@@ -65,7 +65,6 @@ async def eligible_relationship_member(item: RelationshipIn, agent: AgentRecord)
                     "external_id": f"platform:{user.id}",
                     "name": user.display_name or user.email or "User",
                     "email": user.email,
-                    "avatar_url": user.avatar_url,
                     "title": user.title or "",
                     "status": "active",
                 }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import ClassVar, final
 from uuid import UUID
 
@@ -321,7 +322,8 @@ class OrgMemberDAO(BaseDAO[OrgMemberRecord]):
         """Active org members eligible for agent human relationships.
 
         Returns (member, provider_name, provider_type, linked_user_id) tuples.
-        linked_user_id is only set when the platform user is active in the same tenant.
+        linked_user_id is only set when the platform user is active in the same tenant. The member's avatar is that
+        user's, never the photo the identity provider sent.
         """
         params: dict[str, object] = {"tenant_id": tenant_id, "limit": limit}
         search_sql = ""
@@ -341,7 +343,7 @@ class OrgMemberDAO(BaseDAO[OrgMemberRecord]):
             rows = await db.fetchall(
                 f"SELECT {self._select_list('m')}, "
                 "p.name AS provider_name, p.provider_type AS provider_type, "
-                "lu.id AS linked_user_id "
+                "lu.id AS linked_user_id, lu.avatar_url AS linked_avatar_url "
                 "FROM org_members m "
                 "LEFT JOIN identity_providers p ON p.id = m.provider_id "
                 "LEFT JOIN users lu ON lu.id = m.user_id "
@@ -354,7 +356,7 @@ class OrgMemberDAO(BaseDAO[OrgMemberRecord]):
             )
             return [
                 (
-                    OrgMemberRecord.from_row(row),
+                    replace(OrgMemberRecord.from_row(row), avatar_url=str_from_row(row["linked_avatar_url"]) or None),
                     str_from_row_opt(row.get("provider_name")),
                     str_from_row_opt(row.get("provider_type")),
                     uuid_from_row_opt(row.get("linked_user_id")),

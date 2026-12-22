@@ -40,7 +40,7 @@ class IdentityStore:
             "CREATE TABLE agent_relationships (id TEXT PRIMARY KEY, agent_id TEXT, "
             "member_id TEXT REFERENCES org_members(id), relation TEXT, description TEXT, "
             "created_by_user_id TEXT, updated_by_user_id TEXT);"
-            "CREATE TABLE users (id TEXT PRIMARY KEY, tenant_id TEXT, is_active BOOLEAN);"
+            "CREATE TABLE users (id TEXT PRIMARY KEY, tenant_id TEXT, is_active BOOLEAN, avatar_url TEXT);"
         )
         self.insert("identity_providers", {"id": PROVIDER_ID, "name": "Feishu", "provider_type": "feishu"})
 

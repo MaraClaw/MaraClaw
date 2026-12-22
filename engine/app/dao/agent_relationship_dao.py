@@ -8,7 +8,7 @@ from uuid import UUID
 
 from app.core.json_types import int_from_row, str_from_row, uuid_from_row
 from app.dao.base import BaseDAO
-from app.dao.member_relationship_rows import MEMBER_COLUMNS, relationship_with_member
+from app.dao.member_relationship_rows import MEMBER_ACCOUNT_JOIN, MEMBER_COLUMNS, relationship_with_member
 from app.dao.projection_contracts import RosterNameProjection
 from app.records.agent_relationship import AgentRelationshipRecord
 
@@ -29,6 +29,7 @@ _WITH_PROVIDERS = (
     f"{MEMBER_COLUMNS}, p.name AS provider_name, p.provider_type AS provider_type "
     "FROM agent_relationships r "
     "LEFT JOIN org_members m ON m.id = r.member_id "
+    f"{MEMBER_ACCOUNT_JOIN}"
     "LEFT JOIN identity_providers p ON p.id = m.provider_id "
 )
 
@@ -138,17 +139,8 @@ class AgentRelationshipDAO(BaseDAO[AgentRelationshipRecord]):
         """Relationship + active org member matching external_id or open_id."""
         async with self.session() as db:
             row = await db.fetchone(
-                "SELECT "
-                "r.id AS r_id, r.agent_id AS r_agent_id, r.member_id AS r_member_id, "
-                "r.relation AS r_relation, r.description AS r_description, "
-                "m.id AS m_id, m.name AS m_name, m.open_id AS m_open_id, "
-                "m.unionid AS m_unionid, m.external_id AS m_external_id, "
-                "m.provider_id AS m_provider_id, m.email AS m_email, "
-                "m.phone AS m_phone, m.status AS m_status, m.tenant_id AS m_tenant_id, "
-                "m.user_id AS m_user_id, m.avatar_url AS m_avatar_url, "
-                "m.title AS m_title "
-                "FROM agent_relationships r "
-                "JOIN org_members m ON m.id = r.member_id "
+                f"SELECT {MEMBER_COLUMNS} FROM agent_relationships r "
+                f"JOIN org_members m ON m.id = r.member_id {MEMBER_ACCOUNT_JOIN}"
                 "WHERE r.agent_id = %(agent_id)s AND m.status = 'active' "
                 "AND (m.external_id = %(feishu_id)s OR m.open_id = %(feishu_id)s) "
                 "LIMIT 1",
@@ -169,7 +161,7 @@ class AgentRelationshipDAO(BaseDAO[AgentRelationshipRecord]):
         async with self.session() as db:
             rows = await db.fetchall(
                 f"SELECT {MEMBER_COLUMNS} FROM agent_relationships r "
-                "JOIN org_members m ON m.id = r.member_id "
+                f"JOIN org_members m ON m.id = r.member_id {MEMBER_ACCOUNT_JOIN}"
                 f"WHERE r.agent_id = %(agent_id)s{status_sql}",
                 {"agent_id": agent_id},
             )
@@ -194,7 +186,8 @@ class AgentRelationshipDAO(BaseDAO[AgentRelationshipRecord]):
         """The relationship the agent has with one active member, with that member attached."""
         async with self.session() as db:
             row = await db.fetchone(
-                f"SELECT {MEMBER_COLUMNS} FROM agent_relationships r JOIN org_members m ON m.id = r.member_id "
+                f"SELECT {MEMBER_COLUMNS} FROM agent_relationships r "
+                f"JOIN org_members m ON m.id = r.member_id {MEMBER_ACCOUNT_JOIN}"
                 "WHERE r.agent_id = %(agent_id)s AND r.member_id = %(member_id)s AND m.status = 'active' "
                 "ORDER BY r.id LIMIT 1",
                 {"agent_id": agent_id, "member_id": member_id},

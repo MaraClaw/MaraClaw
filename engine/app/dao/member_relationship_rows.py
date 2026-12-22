@@ -1,4 +1,8 @@
-"""A relationship joined with the org member it names: the columns to select and the record they read back as."""
+"""A relationship joined with the org member it names: the columns to select and the record they read back as.
+
+The member's avatar is the one of the linked account, which ``MEMBER_ACCOUNT_JOIN`` adds while that account is in the
+member's company, else none: the photo an identity provider sent for the member is never shown.
+"""
 
 from __future__ import annotations
 
@@ -17,9 +21,10 @@ MEMBER_COLUMNS = (
     "m.unionid AS m_unionid, m.external_id AS m_external_id, "
     "m.provider_id AS m_provider_id, m.email AS m_email, "
     "m.phone AS m_phone, m.status AS m_status, m.tenant_id AS m_tenant_id, "
-    "m.user_id AS m_user_id, m.avatar_url AS m_avatar_url, "
+    "m.user_id AS m_user_id, account.avatar_url AS m_avatar_url, "
     "m.title AS m_title"
 )
+MEMBER_ACCOUNT_JOIN = "LEFT JOIN users account ON account.id = m.user_id AND account.tenant_id = m.tenant_id "
 
 
 def relationship_with_member(row: Mapping[str, object], *, include_provider: bool = False) -> AgentRelationshipRecord:
