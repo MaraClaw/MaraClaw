@@ -177,6 +177,7 @@ async def test_user_detail_reports_daily_messages_of_capped_agents_only(monkeypa
     capped = SimpleNamespace(
         id=uuid4(),
         name="Ops",
+        avatar_url="",
         status="idle",
         is_system=False,
         is_expired=False,
@@ -186,6 +187,7 @@ async def test_user_detail_reports_daily_messages_of_capped_agents_only(monkeypa
     system = SimpleNamespace(
         id=uuid4(),
         name="System",
+        avatar_url="",
         status="idle",
         is_system=True,
         is_expired=False,

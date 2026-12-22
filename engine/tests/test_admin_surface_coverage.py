@@ -61,6 +61,7 @@ def _user(
     is_genesis: bool = False,
     email_verified: bool = True,
     password_hash: str | None = None,
+    avatar_url: str | None = None,
 ) -> UserRecord:
     uid = user_id or uuid.uuid4()
     return UserRecord(
@@ -69,6 +70,7 @@ def _user(
         role=UserRole(role),
         tenant_id=tenant_id,
         display_name="Admin",
+        avatar_url=avatar_url,
         is_active=is_active,
         is_genesis=is_genesis,
         created_at=_NOW,
@@ -427,12 +429,13 @@ async def test_create_platform_admin_409(monkeypatch):
 async def test_users_list_quota_and_org_admin_surface(monkeypatch):
     tenant_id = uuid.uuid4()
     org = _user(role="org_admin", tenant_id=tenant_id)
-    member = _user(role="member", tenant_id=tenant_id)
+    member = _user(role="member", tenant_id=tenant_id, avatar_url="/api/avatars/member")
     monkeypatch.setattr(users_api.user_dao, "list_for_tenant_ordered", AsyncMock(return_value=[member]))
     monkeypatch.setattr(users_api.agent_dao, "count_active_for_creator", AsyncMock(return_value=1))
     monkeypatch.setattr(users_api, "tier_for_tenant", AsyncMock(return_value=None))
     listed = await users_api.list_users(current_user=org)
     assert listed[0].agents_count == 1
+    assert listed[0].avatar_url == "/api/avatars/member"
 
     with pytest.raises(HTTPException):
         await users_api.list_users(current_user=_user(role="member"))
@@ -481,10 +484,11 @@ async def test_set_user_active_org_admin(monkeypatch):
 async def test_get_user_detail_includes_agents(monkeypatch):
     tenant_id = uuid.uuid4()
     org = _user(role="org_admin", tenant_id=tenant_id)
-    member = _user(role="member", tenant_id=tenant_id)
+    member = _user(role="member", tenant_id=tenant_id, avatar_url="/api/avatars/member")
     agent = SimpleNamespace(
         id=uuid.uuid4(),
         name="Daisy",
+        avatar_url="/api/avatars/daisy",
         status="running",
         is_system=True,
         is_expired=False,
@@ -499,6 +503,7 @@ async def test_get_user_detail_includes_agents(monkeypatch):
     assert detail.id == member.id
     assert detail.agents_count == 1
     assert detail.agents[0].name == "Daisy"
+    assert (detail.avatar_url, detail.agents[0].avatar_url) == ("/api/avatars/member", "/api/avatars/daisy")
     assert detail.agents[0].status == "running"
     assert detail.agents[0].model_dump(mode="json")["is_system"] is True
     list_agents.assert_awaited_once_with(member.id, tenant_id=tenant_id)
@@ -574,10 +579,11 @@ async def test_list_users_org_admin_ignores_foreign_tenant_id(monkeypatch):
 async def test_org_admin_list_active_and_audit(monkeypatch):
     tenant_id = uuid.uuid4()
     genesis = _user(role="org_admin", tenant_id=tenant_id, is_genesis=True)
-    other = _user(role="org_admin", tenant_id=tenant_id)
+    other = _user(role="org_admin", tenant_id=tenant_id, avatar_url="/api/avatars/other")
     monkeypatch.setattr(users_api.user_dao, "list_org_admins_for_tenant", AsyncMock(return_value=[genesis, other]))
     listed = await users_api.list_org_admins(genesis)
     assert listed[0].is_genesis is True
+    assert [row.avatar_url for row in listed] == [None, "/api/avatars/other"]
 
     with pytest.raises(HTTPException):
         await users_api.list_org_admins(_user(role="org_admin", tenant_id=None))
@@ -591,6 +597,7 @@ async def test_org_admin_list_active_and_audit(monkeypatch):
     monkeypatch.setattr(users_api, "set_peer_admin_active", AsyncMock(return_value=other))
     out = await users_api.set_org_admin_active(other.id, users_api.AdminActiveUpdate(is_active=True), genesis)
     assert out.id == other.id
+    assert out.avatar_url == "/api/avatars/other"
 
     rec = AdminAuditLogRecord(
         id=uuid.uuid4(),

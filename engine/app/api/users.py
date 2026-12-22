@@ -67,6 +67,7 @@ class AdminUserSummary(BaseModel):
     id: uuid.UUID
     email: str | None = None
     display_name: str | None = None
+    avatar_url: str | None = None
     role: UserRole
     is_active: bool
     is_genesis: bool = False
@@ -114,6 +115,7 @@ def _user_out(u: UserRecord, agents_count: int = 0, *, tier: OrganizationPlanId 
         id=u.id,
         email=u.email or "",
         display_name=u.display_name or u.email or "User",
+        avatar_url=u.avatar_url or None,
         role=u.role,
         is_active=u.is_active,
         is_genesis=bool(getattr(u, "is_genesis", False)),
@@ -315,6 +317,7 @@ class AgentDailyMessagesOut(BaseModel):
 class UserAgentOut(BaseModel):
     id: uuid.UUID
     name: str
+    avatar_url: str | None = None
     status: AgentStatus
     is_system: bool
     is_expired: bool = False
@@ -413,6 +416,7 @@ class OrgAdminOut(BaseModel):
     id: uuid.UUID
     email: str | None = None
     display_name: str | None = None
+    avatar_url: str | None = None
     role: UserRole
     is_active: bool
     is_genesis: bool = False
@@ -494,6 +498,7 @@ async def list_org_admins(current_user: UserRecord = Depends(require_role(UserRo
             id=u.id,
             email=u.email,
             display_name=u.display_name,
+            avatar_url=u.avatar_url or None,
             role=u.role,
             is_active=u.is_active,
             is_genesis=bool(getattr(u, "is_genesis", False)),
@@ -529,6 +534,7 @@ async def set_org_admin_active(
         id=updated.id,
         email=updated.email if updated.identity else target.email,
         display_name=updated.display_name,
+        avatar_url=updated.avatar_url or None,
         role=updated.role,
         is_active=updated.is_active,
         is_genesis=bool(getattr(updated, "is_genesis", getattr(target, "is_genesis", False))),
@@ -607,6 +613,7 @@ async def get_user_detail(
         UserAgentOut(
             id=agent.id,
             name=agent.name,
+            avatar_url=agent.avatar_url or None,
             status=agent.status,
             is_system=bool(agent.is_system),
             is_expired=bool(agent.is_expired),
