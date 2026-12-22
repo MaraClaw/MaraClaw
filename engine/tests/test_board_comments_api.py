@@ -117,6 +117,7 @@ async def test_boards_turned_off_closes_every_comment_route_with_the_typed_403(t
 async def test_a_created_comment_comes_back_whole_with_its_author_and_the_board_version(tickets: Tickets):
     # Given a ticket and the id a board member picked for their comment.
     ticket = await tickets.seed(author=tickets.id("oa"))
+    await tickets.s.db.execute("UPDATE users SET avatar_url = '/api/avatars/' || display_name")
     comment = uuid4()
     before = await tickets.version()
 
@@ -134,6 +135,7 @@ async def test_a_created_comment_comes_back_whole_with_its_author_and_the_board_
         "author_user_id": str(tickets.id("bm")),
         "author_agent_id": None,
         "author_name": "bm",
+        "author_avatar_url": "/api/avatars/bm",
         "mentions": [],
         "created_at": ANY,
         "updated_at": body["created_at"],
@@ -409,6 +411,27 @@ async def test_a_comment_whose_author_left_keeps_the_name_they_wrote_it_under(ti
     assert [(item["id"], item["author_user_id"], item["author_name"], item["author_kind"]) for item in items] == [
         (comment, None, "Leaver", "user")
     ]
+
+
+async def test_comments_show_the_current_avatar_of_the_person_or_agent_who_wrote_them(tickets: Tickets):
+    # Given comments of a member, of an agent and of a person who has moved to the other company.
+    ticket = await tickets.seed(author=tickets.id("oa"))
+    agent = await add_agent(tickets.s.db, tickets.s.acme, tickets.id("oa"))
+    await tickets.s.db.execute("UPDATE users SET avatar_url = '/api/avatars/' || display_name")
+    await tickets.s.db.execute("UPDATE agents SET avatar_url = '/api/avatars/agent'")
+    comments = {
+        await add_comment(tickets.s.db, ticket, user=tickets.id("bm")): "/api/avatars/bm",
+        await add_comment(tickets.s.db, ticket, agent=agent): "/api/avatars/agent",
+        await add_comment(tickets.s.db, ticket, user=tickets.id("foreign_member")): None,
+    }
+
+    # When another person reads them, and the member edits theirs.
+    items = (await read(tickets, "oa", ticket)).json()["items"]
+    edited = await edit(tickets, "bm", ticket, next(iter(comments)))
+
+    # Then each shows its own author, and the moved one no avatar.
+    assert {UUID(item["id"]): item["author_avatar_url"] for item in items} == comments
+    assert (edited.status_code, edited.json()["author_avatar_url"]) == (200, "/api/avatars/bm")
 
 
 async def walk(t: Tickets, who: str, ticket: UUID, limit: int) -> list[UUID]:

@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 from fastapi import HTTPException
 
 from app.core.domain.boards import BoardCommentAuthorKind
+from app.dao.avatar_dao import AvatarUrls, avatar_dao
 from app.dao.board_comment_page import BoardCommentPosition, BoardCommentWindow
 from app.dao.board_dao import board_comment_dao, board_mention_dao
 from app.db.session import connection_ctx
@@ -54,7 +55,22 @@ def comment_not_found() -> HTTPException:
     return HTTPException(404, "Comment not found")
 
 
-def _out(comment: BoardCommentRecord, labels: Sequence[BoardMentionLabel]) -> BoardCommentOut:
+async def _author_avatars(tenant_id: UUID, comments: Sequence[BoardCommentRecord]) -> AvatarUrls:
+    """The avatars the authors of these comments have now, in one query."""
+    return await avatar_dao.urls_for(
+        tenant_id,
+        user_ids=[comment.author_user_id for comment in comments],
+        agent_ids=[comment.author_agent_id for comment in comments],
+    )
+
+
+def _author_avatar(comment: BoardCommentRecord, avatars: AvatarUrls) -> str | None:
+    return avatars.of_user(comment.author_user_id) or avatars.of_agent(comment.author_agent_id)
+
+
+def _out(
+    comment: BoardCommentRecord, labels: Sequence[BoardMentionLabel], author_avatar_url: str | None
+) -> BoardCommentOut:
     return BoardCommentOut(
         id=comment.id,
         ticket_id=comment.ticket_id,
@@ -63,6 +79,7 @@ def _out(comment: BoardCommentRecord, labels: Sequence[BoardMentionLabel]) -> Bo
         author_user_id=comment.author_user_id,
         author_agent_id=comment.author_agent_id,
         author_name=comment.author_name,
+        author_avatar_url=author_avatar_url,
         mentions=[BoardMentionOut.model_validate(label, from_attributes=True) for label in labels],
         created_at=comment.created_at,
         updated_at=comment.edited_at or comment.created_at,
@@ -70,10 +87,12 @@ def _out(comment: BoardCommentRecord, labels: Sequence[BoardMentionLabel]) -> Bo
     )
 
 
-async def _write_out(comment: BoardCommentRecord, board_version: int) -> BoardCommentWriteOut:
+async def _write_out(
+    comment: BoardCommentRecord, board_version: int, author_avatar_url: str | None
+) -> BoardCommentWriteOut:
     """The comment as a write answers it, with the version the write moved the board to."""
     labels = await board_mention_dao.labels_for_sources(comment.board_id, comment.tenant_id, [comment.id])
-    out = _out(comment, labels.get(comment.id, []))
+    out = _out(comment, labels.get(comment.id, []), author_avatar_url)
     return BoardCommentWriteOut.model_validate({**out.model_dump(), "board_version": board_version})
 
 
@@ -101,7 +120,8 @@ async def _repeat(
     """The answer to a create whose id is taken: the comment itself when it is a repeat, else the 409."""
     if existing is None or not await _is_repeat(board, ticket_id, existing, data):
         raise conflict(COMMENT_ID_TAKEN_CODE, "A comment with this id already exists")
-    return CreatedComment(await _write_out(existing, board_version), created=False)
+    avatar_url = _author_avatar(existing, await _author_avatars(board.tenant_id, [existing]))
+    return CreatedComment(await _write_out(existing, board_version, avatar_url), created=False)
 
 
 async def _comment_on_ticket(board_id: UUID, ticket_id: UUID, comment_id: UUID) -> BoardCommentRecord:
@@ -126,8 +146,9 @@ async def comments_page(
     after = decode_cursor(cursor, scope, BoardCommentPosition)
     page = await board_comment_dao.list_page(BoardCommentWindow(board.id, ticket_id, after, limit))
     labels = await board_mention_dao.labels_for_sources(board.id, board.tenant_id, [item.id for item in page.items])
+    avatars = await _author_avatars(board.tenant_id, page.items)
     return BoardCommentsPageOut(
-        items=[_out(item, labels.get(item.id, [])) for item in page.items],
+        items=[_out(item, labels.get(item.id, []), _author_avatar(item, avatars)) for item in page.items],
         next_cursor=None if page.next_position is None else encode_cursor(scope, page.next_position),
     )
 
@@ -185,7 +206,7 @@ async def create_comment(
                 author=caller.user,
                 agent_ids=mentioned.new_agent_ids,
             )
-        return CreatedComment(await _write_out(comment, locked.version), created=True)
+        return CreatedComment(await _write_out(comment, locked.version, caller.user.avatar_url or None), created=True)
 
 
 async def create_agent_comment(grant: Granted, body: str) -> BoardCommentWriteOut:
@@ -211,7 +232,7 @@ async def create_agent_comment(grant: Granted, body: str) -> BoardCommentWriteOu
         )
         if comment is None:
             raise RuntimeError("A new comment id was already taken")
-        return await _write_out(comment, locked.version)
+        return await _write_out(comment, locked.version, locked.grant.agent.avatar_url or None)
 
 
 async def patch_comment(
@@ -229,7 +250,7 @@ async def patch_comment(
     if data.body == comment.body and await board_mention_dao.targets(board.tenant_id, comment.id) == wanted_targets(
         data.mentions
     ):
-        return await _write_out(comment, board.version)
+        return await _write_out(comment, board.version, caller.user.avatar_url or None)
     async with connection_ctx() as db:
         attached: dict[UUID, HTTPException | None] = {caller.user.id: None} if data.mentions else {}
         locked = await lock_for_write(db, caller, board, attached=attached, refs=data.mentions)
@@ -254,7 +275,7 @@ async def patch_comment(
             author=caller.user,
             agent_ids=mentioned.new_agent_ids,
         )
-        return await _write_out(edited, locked.version)
+        return await _write_out(edited, locked.version, caller.user.avatar_url or None)
 
 
 async def delete_comment(caller: BoardCaller, board_id: UUID, ticket_id: UUID, comment_id: UUID) -> None:
