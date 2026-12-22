@@ -149,8 +149,12 @@ def roster(first: int, last: int) -> list[Tracked]:
     return [Tracked(f"Member {number:03d}") for number in range(first, last + 1)]
 
 
-def identities(members: Sequence[Mapping[str, object]]) -> list[tuple[str, str, str]]:
-    return [(str(member["type"]), str(member["id"]), str(member["display_name"])) for member in members]
+def identities(members: Sequence[Mapping[str, object]]) -> list[tuple[str, str, str, str]]:
+    """Each gap as both reads show it; the full list writes a missing avatar as an empty string."""
+    return [
+        (str(member["type"]), str(member["id"]), str(member["display_name"]), str(member["avatar_url"] or ""))
+        for member in members
+    ]
 
 
 def assert_preview_matches(detailed: MembersWithoutOkrResponse, preview: OkrGapPreviewOut, *, ordered: int) -> None:

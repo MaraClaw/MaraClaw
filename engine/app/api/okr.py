@@ -1141,7 +1141,12 @@ async def members_without_okr_preview(user: UserRecord = Depends(get_current_use
     return {
         "total": preview.total,
         "members_without_okr": [
-            {"id": str(member.id), "type": member.type, "display_name": member.display_name}
+            {
+                "id": str(member.id),
+                "type": member.type,
+                "display_name": member.display_name,
+                "avatar_url": member.avatar_url,
+            }
             for member in preview.members
         ],
         "last_outreach_error": await _last_outreach_error(user, settings.okr_agent_id),
