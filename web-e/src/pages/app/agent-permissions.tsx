@@ -10,6 +10,7 @@ import { userFacingRequestError } from '@/lib/http'
 import { showRequestError } from '@/lib/request-error-toast'
 import { AgentApprovals } from '@/components/agent-approvals'
 import { AgentDepartmentAccess } from '@/components/agent-department-access'
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
@@ -154,8 +155,11 @@ export function AgentPermissionsPage() {
 
       <ul className="space-y-2">
         {(perms.data?.user_access ?? []).map((row) => (
-          <li key={row.id} className="flex items-center justify-between rounded-xl border border-border px-3 py-2 text-sm">
-            <span>{row.name || row.email || row.id}</span>
+          <li key={row.id} className="flex items-center justify-between gap-3 rounded-xl border border-border px-3 py-2 text-sm">
+            <span className="flex min-w-0 items-center gap-2">
+              {row.name || row.email ? <Avatar name={row.name || row.email || ''} src={row.avatar_url} kind="person" /> : null}
+              <span className="min-w-0 wrap-anywhere">{row.name || row.email || row.id}</span>
+            </span>
             <Badge variant="soft">{row.access_level}</Badge>
           </li>
         ))}
