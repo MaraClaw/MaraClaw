@@ -281,7 +281,7 @@ is handled by the form of its reference, the same rule
 
 | Missing reference | Outcome |
 |---|---|
-| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.12.16`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
+| Bare name without a digest or repository slash (for example `arm64-openclaw:2026.12.17`), or an image ID such as `sha256:...` | Local-only, never pulled. The start fails with a preflight error, code `runtime_failed`. The operator must build the image on that Docker daemon |
 | Namespaced/registry or digest-pinned reference | Pulled once, bounded by `OPENCLAW_GUEST_IMAGE_PULL_TIMEOUT_SECONDS`. A failed or timed-out pull fails the start with `runtime_failed` |
 
 A refusal is logged as a warning with the image reference and its cause. A Docker
@@ -500,7 +500,7 @@ defaults to `auto`, which means `lean` below 8 GiB and `standard` above. Every g
 below that line, so guests already run the lean profile with a memory budget of 85% of their limit (1740.8, 2611.2 and
 3481.6 MiB). In disposable 2 GiB guests lean started Knowledge storage on first use (the first `knowledge_*` call was
 about 0.4 s slower than under `standard`), shared one worker host, and held about 140 to 200 MiB less total process
-memory after the same four turns. On 2026.12.15 and 2026.12.16 a 2 GiB guest with the generated config and a scripted loopback model held 0.7 to 1.1 GiB at idle and 1.2 to 1.3 GiB after four scripted `exec` turns by `docker stats`, under the 1740.8 MiB budget (2026-12-20). The Photon image sets `MALLOC_ARENA_MAX=2`, as OpenClaw's own image does.
+memory after the same four turns. From 2026.12.15 to 2026.12.17 a 2 GiB guest with the generated config and a scripted loopback model held 0.7 to 1.1 GiB at idle and 1.2 to 1.3 GiB after four scripted `exec` turns by `docker stats`, under the 1740.8 MiB budget (2026-12-22). The Photon image sets `MALLOC_ARENA_MAX=2`, as OpenClaw's own image does.
 
 The engine writes no `gateway.resources` key by default. `OPENCLAW_GUEST_RESOURCE_PROFILE` (`auto`, `standard` or
 `lean`, unset by default) writes `gateway.resources.profile`, but only for an agent whose state records OpenClaw
@@ -929,6 +929,14 @@ entry (openai, openrouter, anthropic, gemini) lists only the rows that declare o
 three, so an effort of `none` alone leaves it without an entry. Rows of one model name merge:
 vision on any row, the largest positive max output, an effort on any row.
 
+Every other model of an `openai-completions` entry gets `reasoning: false`. Since 2026.12.17 OpenClaw stores the
+thinking a model streams when its entry leaves `reasoning` out, and sends it back in every later request
+(`reasoning_content`, `reasoning` or `reasoning_text`), or as plain text to the next model after a switch. It retries
+without the field only for a 400 that calls it unsupported in wording it recognises. In a lab with a scripted
+endpoint, two other 400 wordings and a 422 failed the turn and the next one in the same session, while with
+`reasoning: false` 2026.12.17 sent the same requests as 2026.12.16 (2026-12-22). A row with an effort above `none`
+keeps and returns its thinking, as before, and so do the ids OpenClaw knows to require it, such as `kimi-k2.6`.
+
 - Bundled ids (openai, openrouter, anthropic, xai, gemini) keep their plugin's protocol,
   catalog and key handling. A row at the default URL, which is what the admin form prefills,
   and without a declaration leaves the config byte-identical to before, except that a gemini
@@ -1018,7 +1026,9 @@ without an error: to the highest listed level below it, else to the lowest level
   on/off budget (`off` disables it). A claude id keeps image input whatever the row says,
   and a non-claude id needs an entry or it takes the wrong protocol.
 - gemini (google plugin): off, minimal (as low), low, medium, adaptive and high; Gemini 3
-  cannot be switched off (`off` becomes thinking level low); xhigh and max become high.
+  cannot be switched off (`off` becomes thinking level low); xhigh and max become high. Since
+  2026.12.17 only Gemini 2.5 leaves the level to Google on `adaptive`; other Gemini models run
+  at a fixed level (the model's default, else medium).
 - xai: frontier ids from 4.6 offer low to xhigh with no `off` (`none` becomes low, max
   becomes xhigh); grok-4.5 offers low to high; grok-4.3 offers `off` and minimal to high;
   grok-3-mini, 4.20 and build take no effort.

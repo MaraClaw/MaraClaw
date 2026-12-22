@@ -242,7 +242,7 @@ def _endpoint(
     if policy.api is None:
         configured = _normalize_url(owner.base_url).removesuffix(policy.url_strip)
         moved = policy.redirect and configured not in ("", _normalize_url(spec.default_base_url))
-        models = _models(rows, spec.provider, declared_only=True) if policy.declare else ()
+        models = _models(rows, spec.provider, None) if policy.declare else ()
         if not moved and not models:
             return None
         return GuestEndpoint(provider_id, configured if moved else "", None, "", False, models)
@@ -255,19 +255,25 @@ def _endpoint(
         policy.api,
         guest_provider_env_key(owner.provider),
         keyed,
-        _models(rows, spec.provider, declared_only=False),
+        _models(rows, spec.provider, policy.api),
         policy.keyless_auth,
     )
 
 
-def _models(rows: list[LLMModelRecord], provider: str, *, declared_only: bool) -> tuple[OpenClawProviderModel, ...]:
+def _models(
+    rows: list[LLMModelRecord], provider: str, api: OpenClawProviderApi | None
+) -> tuple[OpenClawProviderModel, ...]:
     """One model per name. Rows of one name merge: a vision flag or an effort on any counts, the largest max wins.
 
     A model is declared when it sets something the plugin cannot know: vision, max tokens or an effort above none.
-    ``declared_only`` lists only those. The provider's ``compat`` goes on a model whose row sets any effort, ``none``
-    included. So does ``reasoning: true`` where the provider's off signal needs it: a declared model replaces the
-    plugin's own reasoning flag, and OpenClaw sends the off signal only for a model that declares reasoning. Elsewhere
-    an effort above none alone declares it.
+    An entry without an ``api`` lists only those. The provider's ``compat`` goes on a model whose row sets any effort,
+    ``none`` included. So does ``reasoning: true`` where the provider's off signal needs it: a declared model replaces
+    the plugin's own reasoning flag, and OpenClaw sends the off signal only for a model that declares reasoning.
+    Elsewhere an effort above none alone declares it.
+
+    An ``openai-completions`` model that declares none gets ``reasoning: false``. Without the key OpenClaw keeps the
+    thinking such a model streams and sends it back with every later request, and an endpoint that refuses the field
+    then fails every turn of that session.
     """
     by_name: dict[str, list[LLMModelRecord]] = {}
     for row in rows:
@@ -284,7 +290,7 @@ def _models(rows: list[LLMModelRecord], provider: str, *, declared_only: bool) -
             if (effort := normalize_reasoning_effort(getattr(row, "reasoning_effort", None))) is not None
         ]
         above_none = any(effort != "none" for effort in efforts)
-        if declared_only and not (max_tokens > 0 or vision or above_none):
+        if api is None and not (max_tokens > 0 or vision or above_none):
             continue
         compat = guest_model_compat(provider) if efforts else None
         reasoning = above_none or (bool(efforts) and guest_off_needs_reasoning(provider))
@@ -295,6 +301,8 @@ def _models(rows: list[LLMModelRecord], provider: str, *, declared_only: bool) -
             model["input"] = ["text", "image"]
         if reasoning:
             model["reasoning"] = True
+        elif api == "openai-completions":
+            model["reasoning"] = False
         if compat is not None:
             model["compat"] = compat
         models.append(model)

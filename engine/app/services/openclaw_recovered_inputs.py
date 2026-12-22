@@ -26,7 +26,7 @@ from pydantic import (
 
 from app.core.json_types import JsonValue
 from app.services.openclaw_run_ids import engine_run_id
-from app.services.openclaw_transcript import MAX_EVENT_BYTES, _deadline_handler
+from app.services.openclaw_transcript import MAX_EVENT_BYTES, DeliveryMirror, _deadline_handler
 
 MAX_ENTRY_CHARS: Final = 1024 * 1024
 MAX_RECOVERY_EVENTS: Final = 1000
@@ -72,6 +72,7 @@ class _Message(BaseModel):
     idempotency_key: str | None = Field(default=None, alias="idempotencyKey")
     provenance: _Provenance | None = None
     run: _Run = Field(default_factory=_Run, alias="__openclaw")
+    mirror: DeliveryMirror = Field(default_factory=DeliveryMirror, alias="openclawDeliveryMirror")
 
 
 class SessionEvent(BaseModel):
@@ -107,6 +108,7 @@ class SessionEvent(BaseModel):
             and said.role == "assistant"
             and said.stop_reason in ("stop", "end_turn")
             and said.run.run_id == run_id
+            and not said.mirror.fallback_notice
         )
 
     def resumes(self, run_id: str) -> bool:
