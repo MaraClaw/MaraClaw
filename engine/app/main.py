@@ -186,6 +186,7 @@ from app.api.agent_setup_mcp import router as agent_setup_mcp_router
 from app.api.agents import router as agents_router, runtime_router as agents_runtime_router
 from app.api.atlassian import router as atlassian_router
 from app.api.auth import router as auth_router
+from app.api.avatars import router as avatars_router
 from app.api.boards import router as boards_router
 from app.api.capacity import router as capacity_router
 from app.api.capacity_evidence import router as capacity_evidence_router
@@ -285,6 +286,7 @@ app.include_router(activity_router, prefix=settings.API_PREFIX, dependencies=_CR
 app.include_router(messages_router, prefix=settings.API_PREFIX, dependencies=_CRUD_DB)
 app.include_router(tenants_router, prefix=settings.API_PREFIX, dependencies=_CRUD_DB)
 app.include_router(tenants_logo_router, prefix=settings.API_PREFIX)
+app.include_router(avatars_router, prefix=settings.API_PREFIX)
 app.include_router(company_admissions_router, prefix=settings.API_PREFIX, dependencies=_CRUD_DB)
 app.include_router(organization_admissions_router, prefix=settings.API_PREFIX, dependencies=_CRUD_DB)
 app.include_router(organization_admission_evidence_router, prefix=settings.API_PREFIX)

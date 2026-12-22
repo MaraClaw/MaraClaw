@@ -22,6 +22,7 @@ async def assert_multipart_ceiling_refuses(
     owner: ModuleType,
     first_handler_step: str,
     declared_length: bool,
+    method: str = "POST",
 ) -> None:
     handler = Mock(side_effect=AssertionError("oversized request reached the handler"))
     monkeypatch.setattr(owner, first_handler_step, handler)
@@ -72,7 +73,7 @@ async def assert_multipart_ceiling_refuses(
     if declared_length:
         headers["Content-Length"] = str(body_size)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post(path, content=chunks(), headers=headers)
+        response = await client.request(method, path, content=chunks(), headers=headers)
     assert response.status_code == 413
     assert read_started is not declared_length
     assert not parsed
