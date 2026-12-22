@@ -476,7 +476,8 @@ async def test_a_patch_changes_what_it_names_moves_both_versions_and_null_clears
         2,
         before + 1,
     )
-    assert body["assignee"] == {"id": str(tickets.id("bm")), "display_name": "bm", "avatar_url": None}
+    bm = tickets.s.people["bm"]
+    assert body["assignee"] == {"id": str(bm.id), "display_name": "bm", "avatar_url": bm.avatar_url}
     assert (body["author_id"], body["author_name"]) == (str(tickets.id("bm")), "bm")
     assert await tickets.version() == before + 1
 
@@ -694,7 +695,8 @@ async def test_a_column_page_holds_cards_without_the_text_and_the_board_version_
     assert response.status_code == 200, body
     assert [card["id"] for card in body["items"]] == [str(first), str(second)]
     assert all(set(card) == CARD_KEYS for card in body["items"])
-    assert body["items"][0]["assignee"] == {"id": str(tickets.id("ba")), "display_name": "ba", "avatar_url": None}
+    ba = tickets.s.people["ba"]
+    assert body["items"][0]["assignee"] == {"id": str(ba.id), "display_name": "ba", "avatar_url": ba.avatar_url}
     assert body["items"][1]["assignee"] is None
     assert (body["board_version"], isinstance(body["next_cursor"], str)) == (await tickets.version(), True)
 
