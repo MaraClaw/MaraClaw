@@ -185,7 +185,6 @@ async def seed_okr_agent():
                     "Objectives and Key Results, collecting progress from team members, and "
                     "generating clear reports. My job is to surface insights and flag risks early."
                 ),
-                "avatar_url": "",
                 "creator_id": admin.id,
                 "tenant_id": admin.tenant_id,
                 "status": AgentStatus.IDLE,
@@ -209,7 +208,6 @@ async def seed_okr_agent():
                 "type": "agent",
                 "ref_id": okr_agent.id,
                 "display_name": okr_agent.name,
-                "avatar_url": okr_agent.avatar_url,
             }
         )
 
@@ -539,7 +537,6 @@ async def seed_okr_agent_for_tenant(tenant_id: uuid.UUID, creator_id: uuid.UUID)
                 "Objectives and Key Results, collecting progress from team members, and "
                 "generating clear reports. My job is to surface insights and flag risks early."
             ),
-            "avatar_url": "",
             "creator_id": creator_id,
             "tenant_id": tenant_id,
             "status": AgentStatus.IDLE,
@@ -555,7 +552,6 @@ async def seed_okr_agent_for_tenant(tenant_id: uuid.UUID, creator_id: uuid.UUID)
                 "type": "agent",
                 "ref_id": okr_agent.id,
                 "display_name": okr_agent.name,
-                "avatar_url": okr_agent.avatar_url,
             }
         )
 

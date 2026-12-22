@@ -6,10 +6,11 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import ClassVar, final, override
-from uuid import NIL, UUID
+from uuid import NIL, UUID, uuid4
 
 from app.core.access_cache import bump_agent_acl_version, drop_agent_acl_version
 from app.core.domain.agents import AgentStatus, AgentType, PermissionAccessLevel
+from app.core.domain.avatars import AgentAvatar
 from app.core.domain.users import UserRole
 from app.core.json_types import int_from_row, str_from_row, str_from_row_opt, uuid_from_row, uuid_list_from_rows
 from app.core.row_memo import memo_drop, memo_get, memo_set
@@ -22,6 +23,7 @@ from app.dao.agent_billing_gate import (
 )
 from app.dao.agent_deletion_sql import AGENT_DELETE_CLEANUP_SQL
 from app.dao.agent_workspace_usage_dao import ASKED_FIRST_SQL, NOT_ORDINARY_SQL
+from app.dao.avatar_dao import builtin_avatar_url
 from app.dao.base import BaseDAO
 from app.dao.company_transfer_cleanup_dao import transfer_pending_sql
 from app.dao.deletion_cleanup import execute_cleanup
@@ -198,6 +200,8 @@ class AgentDAO(BaseDAO[AgentRecord]):
         creator_id = uuid_from_row(obj_in["creator_id"])
         target = obj_in.get("tenant_id")
         target_id = uuid_from_row(target) if target is not None else None
+        agent_id = uuid_from_row(obj_in["id"]) if "id" in obj_in else uuid4()
+        avatar_url = builtin_avatar_url(AgentAvatar.for_id(agent_id))
         async with connection_ctx() as db:
             row = await db.fetchone("SELECT tenant_id FROM users WHERE id = %(id)s", {"id": creator_id})
             creator_tenant = (
@@ -208,7 +212,7 @@ class AgentDAO(BaseDAO[AgentRecord]):
             await lock_tenants(db, (target_id, creator_tenant))
             await require_unblocked_tenant(db, target_id)
             await lock_user(db, creator_id, creator_tenant)
-            return await super().create(obj_in=obj_in)
+            return await super().create(obj_in={"avatar_url": avatar_url, **obj_in, "id": agent_id})
 
     @override
     async def get(self, record_id: UUID) -> AgentRecord | None:
