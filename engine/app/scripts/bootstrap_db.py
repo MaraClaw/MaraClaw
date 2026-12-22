@@ -4,7 +4,7 @@ The only supported legacy upgrades are the explicit guarded ``DO`` blocks in the
 organization admission provisioning, approval arguments and execution outcomes, ``gateway_messages.reply_binding_id``,
 ``chat_history_changes.recorded_at``, ``users.membership_generation``, gateway report plan versions,
 workspace usage, trigger due times and scan observations, gateway delivery failures, workspace file revisions,
-and primary workspace IDs),
+primary workspace IDs, and built-in avatars),
 plus the Telegram/Personal channel enum additions and the in-place Zalo connector rename. The trigger upgrade also
 backfills due times in this transaction.
 Schema errors are fatal, except lock timeouts and deadlocks: those retry the whole transaction a few times.
