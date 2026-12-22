@@ -57,6 +57,7 @@ class ObjectiveOut(BaseModel):
     owner_type: str
     owner_id: str | None = None
     owner_name: str | None = None
+    owner_avatar_url: str | None = None
     period_start: str
     period_end: str
     status: str

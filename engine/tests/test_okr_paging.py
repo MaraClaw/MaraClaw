@@ -13,6 +13,7 @@ from app.dao import org_member_dao
 from app.dao.okr_dao import ObjectivePagePosition, ObjectivePageScope
 from app.records.agent import AgentRecord
 from app.records.okr import OKRKeyResultRecord, OKRObjectiveRecord, OKRSettingsRecord
+from app.records.org import OrgMemberRecord
 from app.records.user import UserRecord
 from app.schemas.okr import ObjectivePageOut
 from app.services.okr_cursor import encode_objective_cursor
@@ -70,8 +71,10 @@ async def test_page_hydrates_only_retained_owners_and_complete_key_results(clien
         return [kr for kr in key_results if kr.objective_id in ids]
 
     kr_read = AsyncMock(side_effect=read_krs)
-    user_read = AsyncMock(return_value={OWNER: UserRecord(OWNER, tenant_id=TENANT, display_name="Ada")})
-    agent_read = AsyncMock(return_value=[AgentRecord(AGENT, "Worker", OWNER, tenant_id=TENANT)])
+    ada = UserRecord(OWNER, tenant_id=TENANT, display_name="Ada", avatar_url="/api/avatars/ada")
+    user_read = AsyncMock(return_value={OWNER: ada})
+    worker = AgentRecord(AGENT, "Worker", OWNER, tenant_id=TENANT, avatar_url="/api/avatars/worker")
+    agent_read = AsyncMock(return_value=[worker])
     monkeypatch.setattr(okr.okr_key_result_dao, "list_for_objectives", kr_read)
     monkeypatch.setattr(okr.user_dao, "get_many_with_identity", user_read)
     monkeypatch.setattr(okr.agent_dao, "get_many", agent_read)
@@ -81,10 +84,10 @@ async def test_page_hydrates_only_retained_owners_and_complete_key_results(clien
 
     assert response.status_code == 200
     page = ObjectivePageOut.model_validate_json(response.content)
-    assert [(item.id, item.owner_name) for item in page.items] == [
-        (str(rows[0].id), "Worker"),
-        (str(rows[1].id), None),
-        (str(rows[2].id), "Ada"),
+    assert [(item.id, item.owner_name, item.owner_avatar_url) for item in page.items] == [
+        (str(rows[0].id), "Worker", "/api/avatars/worker"),
+        (str(rows[1].id), None, None),
+        (str(rows[2].id), "Ada", "/api/avatars/ada"),
     ]
     assert [kr.id for kr in page.items[2].key_results] == [str(UUID(int=1000 + i)) for i in range(205)]
     kr_read.assert_awaited_once_with([row.id for row in rows[:3]])
@@ -97,14 +100,35 @@ async def test_page_hydrates_only_retained_owners_and_complete_key_results(clien
     assert page_read.await_args.kwargs["after"] == ObjectivePagePosition("user", CLOCK, rows[2].id)
 
 
+async def test_an_owner_kept_as_an_org_member_shows_the_linked_accounts_avatar(client, monkeypatch):
+    linked, unlinked = UUID(int=50), UUID(int=51)
+    photo = "https://provider.example/photo.png"
+    rows = [replace(objective(1), owner_id=linked), replace(objective(2), owner_id=unlinked)]
+    members = [
+        OrgMemberRecord(linked, "Ada", tenant_id=TENANT, user_id=OWNER, avatar_url=photo),
+        OrgMemberRecord(unlinked, "Cy", tenant_id=TENANT, avatar_url=photo),
+    ]
+    account = UserRecord(OWNER, tenant_id=TENANT, avatar_url="/api/avatars/ada")
+    monkeypatch.setattr(okr.okr_objective_dao, "list_page", AsyncMock(return_value=rows))
+    monkeypatch.setattr(okr.okr_key_result_dao, "list_for_objectives", AsyncMock(return_value=[]))
+    monkeypatch.setattr(okr.user_dao, "get_many_with_identity", AsyncMock(return_value={}))
+    monkeypatch.setattr(org_member_dao, "get_many", AsyncMock(return_value=members))
+    monkeypatch.setattr(okr.user_dao, "get_many", AsyncMock(return_value=[account]))
+
+    response = await client.get("/api/okr/objectives/page", params=PERIOD)
+
+    items = ObjectivePageOut.model_validate_json(response.content).items
+    assert [(item.owner_name, item.owner_avatar_url) for item in items] == [("Ada", "/api/avatars/ada"), ("Cy", None)]
+
+
 @pytest.mark.parametrize("count", [0, 2])
 async def test_empty_and_final_pages_have_no_continuation(client, monkeypatch, count):
     rows = [replace(objective(i), owner_type="company", owner_id=None) for i in range(count)]
     monkeypatch.setattr(okr.okr_objective_dao, "list_page", AsyncMock(return_value=rows))
     kr_read = AsyncMock(return_value=[])
-    names = AsyncMock(return_value={})
+    owners = AsyncMock(return_value={})
     monkeypatch.setattr(okr.okr_key_result_dao, "list_for_objectives", kr_read)
-    monkeypatch.setattr(okr, "owner_names", names)
+    monkeypatch.setattr(okr, "objective_owners", owners)
 
     response = await client.get("/api/okr/objectives/page", params={**PERIOD, "limit": 2})
 
@@ -114,7 +138,7 @@ async def test_empty_and_final_pages_have_no_continuation(client, monkeypatch, c
     assert page.next_cursor is None
     if count == 0:
         kr_read.assert_not_awaited()
-        names.assert_not_awaited()
+        owners.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

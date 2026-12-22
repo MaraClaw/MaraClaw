@@ -43,7 +43,7 @@ def test_compute_okr_period_bounds_uses_module_local_today(monkeypatch) -> None:
 
 
 def _requester(role: str = "member") -> SimpleNamespace:
-    return SimpleNamespace(id=USER_ID, tenant_id=TENANT_ID, role=role, display_name="Alice")
+    return SimpleNamespace(id=USER_ID, tenant_id=TENANT_ID, role=role, display_name="Alice", avatar_url="")
 
 
 def _objective(*, owner_type: str = "agent", owner_id: uuid.UUID | None = AGENT_ID, title: str = "Ship feature"):

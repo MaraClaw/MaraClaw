@@ -9,7 +9,7 @@ from app.dao.agent_dao import agent_dao
 from app.dao.okr_dao import okr_key_result_dao, okr_objective_dao
 from app.dao.okr_settings_dao import okr_settings_dao
 from app.records.okr import OKRKeyResultRecord, OKRObjectiveRecord
-from app.services.okr_owners import owner_names
+from app.services.okr_owners import objective_owners
 
 from . import _agent_tool_exec_okr_access as _okr_access
 from .registry import ToolArguments
@@ -63,18 +63,15 @@ async def _get_okr(agent_id: uuid.UUID | None, arguments: ToolArguments) -> str:
         for kr in all_krs:
             krs_by_obj.setdefault(str(kr.objective_id), []).append(kr)
 
-        names = await owner_names(tenant_id, objectives)
+        owners = await objective_owners(tenant_id, objectives)
 
         def _resolve_owner_label(obj: OKRObjectiveRecord) -> str:
             if obj.owner_type == "company":
                 return "Company"
             if not obj.owner_id:
                 return f"{obj.owner_type}:unassigned"
-            if obj.owner_type == "user":
-                return names.get(("user", obj.owner_id)) or f"user:{obj.owner_id}"
-            if obj.owner_type == "agent":
-                return names.get(("agent", obj.owner_id)) or f"agent:{obj.owner_id}"
-            return f"{obj.owner_type}:{obj.owner_id}"
+            owner = owners.get((obj.owner_type, obj.owner_id))
+            return (owner.name if owner else "") or f"{obj.owner_type}:{obj.owner_id}"
 
         lines = [f"# OKR Board - {ps} to {pe}\n"]
 

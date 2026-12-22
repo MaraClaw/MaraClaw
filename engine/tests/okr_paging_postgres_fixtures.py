@@ -100,15 +100,25 @@ async def _seed(db: DbConnection, tenant_ids: tuple[UUID, UUID]) -> tuple[str, s
     tokens = await seed_tenants(db, tenant_ids)
     creator = await db.fetchval("SELECT id FROM users WHERE tenant_id = %(id)s", {"id": tenant_ids[0]})
     await db.executemany(
-        "INSERT INTO users (id, tenant_id, display_name) VALUES (%(id)s,%(tenant)s,%(name)s)",
-        [{"id": owner_id(i), "tenant": tenant_ids[0], "name": f"User {i}"} for i in range(COUNT) if i % 3 == 2],
+        "INSERT INTO users (id, tenant_id, display_name, avatar_url) VALUES (%(id)s,%(tenant)s,%(name)s,%(avatar)s)",
+        [
+            {"id": owner_id(i), "tenant": tenant_ids[0], "name": f"User {i}", "avatar": f"/api/avatars/User {i}"}
+            for i in range(COUNT)
+            if i % 3 == 2
+        ],
     )
     await db.executemany(
-        "INSERT INTO agents (id, name, role_description, creator_id, tenant_id, max_triggers, min_poll_interval_min, "
-        "webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes) "
-        "VALUES (%(id)s,%(name)s,'QA',%(creator)s,%(tenant)s,10,5,10,'private','use',30)",
+        "INSERT INTO agents (id, name, avatar_url, role_description, creator_id, tenant_id, max_triggers, "
+        "min_poll_interval_min, webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes) "
+        "VALUES (%(id)s,%(name)s,%(avatar)s,'QA',%(creator)s,%(tenant)s,10,5,10,'private','use',30)",
         [
-            {"id": owner_id(i), "name": f"Agent {i}", "creator": creator, "tenant": tenant_ids[0]}
+            {
+                "id": owner_id(i),
+                "name": f"Agent {i}",
+                "avatar": f"/api/avatars/Agent {i}",
+                "creator": creator,
+                "tenant": tenant_ids[0],
+            }
             for i in range(COUNT)
             if i % 3 == 0
         ],
