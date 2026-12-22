@@ -1026,7 +1026,9 @@ without an error: to the highest listed level below it, else to the lowest level
   on/off budget (`off` disables it). A claude id keeps image input whatever the row says,
   and a non-claude id needs an entry or it takes the wrong protocol.
 - gemini (google plugin): off, minimal (as low), low, medium, adaptive and high; Gemini 3
-  cannot be switched off (`off` becomes thinking level low); xhigh and max become high.
+  cannot be switched off (`off` becomes thinking level low); xhigh and max become high. Since
+  2026.12.17 only Gemini 2.5 leaves the level to Google on `adaptive`; other Gemini models run
+  at a fixed level (the model's default, else medium).
 - xai: frontier ids from 4.6 offer low to xhigh with no `off` (`none` becomes low, max
   becomes xhigh); grok-4.5 offers low to high; grok-4.3 offers `off` and minimal to high;
   grok-3-mini, 4.20 and build take no effort.
