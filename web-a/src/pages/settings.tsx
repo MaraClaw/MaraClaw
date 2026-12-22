@@ -2,10 +2,13 @@ import { LogOut } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 
 import { LanguageToggle } from '@/components/language-toggle'
+import { PersonAvatarEditor, type PersonAvatar } from '@/components/person-avatar-editor'
+import { Avatar } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { useAuth } from '@/hooks/use-auth'
+import { chooseMyAvatar, removeMyAvatar, uploadMyAvatar } from '@/lib/avatars-api'
 import { isPlatformAdminUser } from '@/lib/types/auth-guards'
 import { TransferPolicySettings } from './transfer-policy-settings'
 import { TenantEmailSettings } from './tenant-email-settings'
@@ -15,10 +18,16 @@ import { useTranslation } from '@/hooks/use-translation'
 import { languageName } from '@/lib/i18n'
 import { roleLabel } from '@/lib/users-api'
 
+function storeMyAvatar(avatar: PersonAvatar) {
+  if (avatar === null) return removeMyAvatar()
+  return typeof avatar === 'string' ? chooseMyAvatar(avatar) : uploadMyAvatar(avatar)
+}
+
 export function SettingsPage() {
   const { t, owned, locale } = useTranslation()
   const { user, logout, mustChangePassword } = useAuth()
   const navigate = useNavigate()
+  const name = user?.display_name || user?.email || ''
 
   function handleSignOut() {
     logout()
@@ -50,6 +59,11 @@ export function SettingsPage() {
           <CardDescription>{t('Signed-in operator session.')}</CardDescription>
         </CardHeader>
         <CardContent className="grid gap-3 text-sm [overflow-wrap:anywhere]">
+          <div className="border-b border-border/70 pb-4">
+            {mustChangePassword
+              ? <Avatar name={name} src={user?.avatar_url} kind="person" size="lg" />
+              : <PersonAvatarEditor name={name} src={user?.avatar_url} own store={storeMyAvatar} />}
+          </div>
           <div className="flex flex-wrap justify-between gap-2 border-b border-border/70 pb-3">
             <span className="text-muted-foreground">{t('Name')}</span>
             <span className="font-medium">{user?.display_name || '-'}</span>
