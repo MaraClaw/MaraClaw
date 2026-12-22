@@ -12,6 +12,7 @@ from app.services.tool_definition_types import (
     builtin_tool_config_fields,
 )
 from app.services.tool_definitions.aware import AWARE_TOOLS
+from app.services.tool_definitions.board import BOARD_TOOLS
 from app.services.tool_definitions.builtin import BUILTIN_TOOLS
 from app.services.tool_definitions.code import CODE_TOOLS
 from app.services.tool_definitions.communication import COMMUNICATION_TOOLS
@@ -46,6 +47,7 @@ FAMILY_TABLES: tuple[list[BuiltinToolDefinition], ...] = (
     OKR_STRAY_TOOLS,
     OKR_BUILTIN_TOOLS,
     DEPLOY_BUILTIN_TOOLS,
+    BOARD_TOOLS,
 )
 PRODUCER_TABLES: tuple[list[BuiltinToolDefinition], ...] = (BUILTIN_TOOLS, *FAMILY_TABLES, [FINISH_TOOL_SEED])
 
