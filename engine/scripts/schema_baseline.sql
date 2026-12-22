@@ -1083,6 +1083,30 @@ CREATE TABLE IF NOT EXISTS agents (
 	FOREIGN KEY(template_id) REFERENCES agent_templates (id)
 );
 
+-- Explicit legacy upgrade: accounts and agents from before avatars get the built-in one that a new one with their id gets
+-- (BuiltinAvatar.for_id), once, in the bootstrap that adds avatar_images. It replaces the address of another site too,
+-- which no page shows.
+DO $$ BEGIN
+    IF to_regclass(format('%I.avatar_images', current_schema())) IS NULL THEN
+        UPDATE agents SET avatar_url = '/api/avatars/builtin/' || (
+            ARRAY['crab', 'owl', 'fox', 'octopus', 'cat', 'bear', 'frog', 'penguin', 'rabbit', 'robot',
+                  'lion', 'panda', 'elephant', 'whale', 'turtle', 'bee', 'unicorn', 'alien', 'ghost', 'astronaut']
+        )[get_byte(uuid_send(id), 15) % 20 + 1] WHERE COALESCE(avatar_url, '') NOT LIKE '/%';
+        UPDATE users SET avatar_url = '/api/avatars/builtin/' || (
+            ARRAY['sun', 'moon', 'star', 'cloud', 'rainbow', 'mountain', 'wave', 'tree', 'cactus', 'flower', 'mushroom',
+                  'strawberry', 'avocado', 'pineapple', 'teacup', 'balloon', 'rocket', 'planet', 'lighthouse', 'snowman']
+        )[get_byte(uuid_send(id), 15) % 20 + 1] WHERE COALESCE(avatar_url, '') NOT LIKE '/%';
+    END IF;
+END $$;
+-- One image per account or agent. The id is the public address, so replacing an image gives it a new id.
+CREATE TABLE IF NOT EXISTS avatar_images (
+    id UUID PRIMARY KEY,
+    user_id UUID UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+    agent_id UUID UNIQUE REFERENCES agents(id) ON DELETE CASCADE,
+    image BYTEA NOT NULL CHECK (octet_length(image) BETWEEN 1 AND 262144),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (num_nonnulls(user_id, agent_id) = 1)
+);
 -- A checkpoint outlives payment. Only the runtime records an observed stop or explicitly resumes an agent.
 CREATE TABLE IF NOT EXISTS agent_billing_suspensions (
     agent_id UUID PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
