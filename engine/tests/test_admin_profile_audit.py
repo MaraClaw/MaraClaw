@@ -65,7 +65,7 @@ async def test_profile_http_persists_allowlisted_diff_in_target_tenant(
 
     # Then the unchanged API surface and company trail expose only the safe profile diff.
     assert response.status_code == 200, response.text
-    assert (response.json()["email"], response.json()["avatar_url"]) == ("edited@example.com", None)
+    assert (response.json()["email"], response.json()["avatar_url"]) == ("edited@example.com", target.avatar_url)
     assert await scenario.db.fetchone(
         "SELECT email,phone FROM org_members WHERE id=%(id)s", {"id": profile_member.id}
     ) == {
@@ -207,10 +207,11 @@ async def test_profile_audit_page_matches_legacy_array_with_safe_changes(admissi
     # When an authorized administrator opens the additive page surface.
     page = await profile_client.get(path + "/page", params=params, headers=scenario.headers(viewer))
     legacy = await profile_client.get(path, params=params, headers=scenario.headers(viewer))
-    # Then it exposes the existing event shape and the actor's avatar.
+    # Then it exposes the existing event shape and the actor's avatar, unless the actor is outside the viewer's company.
+    avatar_url = scenario.outsider.avatar_url if platform else None
     assert page.status_code == legacy.status_code == 200
     assert page.json() == {
-        "items": [event | {"actor_avatar_url": None} for event in legacy.json()],
+        "items": [event | {"actor_avatar_url": avatar_url} for event in legacy.json()],
         "next_cursor": None,
     }
     assert len(page.json()["items"]) == 1
