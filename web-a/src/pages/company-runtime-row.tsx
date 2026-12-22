@@ -1,6 +1,7 @@
 import { CircleCheck, CircleDashed, Clock, TriangleAlert, type LucideIcon } from 'lucide-react'
 import type { ComponentProps, ReactNode } from 'react'
 
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { useTranslation } from '@/hooks/use-translation'
@@ -36,7 +37,10 @@ export function CompanyRuntimeRow({ agent }: { readonly agent: RuntimeAgent }) {
   return (
     <Card role="article" aria-labelledby={`runtime-agent-${agent.agent_id}`} className="min-w-0 [overflow-wrap:anywhere]">
       <CardHeader>
-        <CardTitle id={`runtime-agent-${agent.agent_id}`}>{agent.name}</CardTitle>
+        <CardTitle id={`runtime-agent-${agent.agent_id}`} className="flex items-center gap-2.5">
+          <Avatar name={agent.name} src={agent.avatar_url} kind="agent" />
+          <span className="min-w-0">{agent.name}</span>
+        </CardTitle>
       </CardHeader>
       <CardContent>
         <dl className="grid gap-x-6 gap-y-4 text-sm sm:grid-cols-2">
