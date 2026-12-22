@@ -668,7 +668,7 @@ async def get_agent_permission_candidates(
                 "username": m.name or u.display_name or u.email or "User",
                 "email": m.email or (u.email if u else None),
                 "title": m.title or None,
-                "avatar_url": m.avatar_url or None,
+                "avatar_url": u.avatar_url or None,
             }
         )
 
