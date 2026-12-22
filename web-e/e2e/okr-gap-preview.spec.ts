@@ -1,5 +1,6 @@
 import { expect, test, type Page, type Request } from '@playwright/test'
 
+import { avatarUrl, expectAvatarImage, expectAvatarInitials, serveAvatarImages } from './avatar-fixture'
 import { gap, okrAgentId, prepareOutreach, previewPath, previewSize } from './okr-outreach-fixture'
 import { originalToken, replacementToken, writeFromOtherTab } from './session-fencing-fixture'
 
@@ -16,13 +17,16 @@ for (const width of [390, 1440]) {
   test(`a roster larger than the preview is one bounded read that counts everyone and lists twenty, at ${width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 900 })
     const state = await prepareOutreach(page, unexpectedNudge)
-    state.gaps = roster(57)
+    await serveAvatarImages(page)
+    state.gaps = [gap('Member 01', 'agent', avatarUrl(9)), ...roster(57).slice(1)]
 
     await page.goto('/app/okr')
 
     await expect(page.getByText(tracked(57))).toBeVisible()
     await expect(listed(page)).toHaveCount(previewSize)
     await expect(listed(page).first()).toContainText('Member 01')
+    await expectAvatarImage(listed(page).first(), avatarUrl(9))
+    await expectAvatarInitials(listed(page).last(), 'M2')
     await expect(listed(page).last()).toContainText('Member 20')
     await expect(page.getByText('Member 21')).toHaveCount(0)
     await state.beacon()
