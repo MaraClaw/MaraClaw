@@ -4,6 +4,7 @@ import { NotificationKind } from '../src/lib/notifications-api'
 import type { AgentLifecycle } from '../src/lib/agent-lifecycle-api'
 import type { AgentUpdate } from '../src/lib/openclaw-updates-api'
 import { lifecycleReady } from './agent-lifecycle-data'
+import { avatarUrl, expectAvatarImage, expectAvatarInitials, serveAvatarImages } from './avatar-fixture'
 import { noticeRow, recordCalls, routeNoticePages } from './openclaw-update-pages-fixture'
 import { originalAgent, originalToken, prepareWorkspace, replacementUser } from './session-fencing-fixture'
 
@@ -215,13 +216,18 @@ test.describe('notice pages', () => {
   test('a long fleet is walked a page at a time and only the page on screen is polled', async ({ page }, testInfo) => {
     // Given five agents over three pages: Agents 0 and 2 are upgrading and Agent 1 is use-only.
     const { update } = await prepare(page)
-    let rows = [0, 1, 2, 3, 4].map((index) => noticeRow(index, index === 0 || index === 2 ? upgrading(update) : { ...update, can_upgrade: index !== 1 }))
+    await serveAvatarImages(page)
+    let rows = [0, 1, 2, 3, 4].map((index) => ({
+      ...noticeRow(index, index === 0 || index === 2 ? upgrading(update) : { ...update, can_upgrade: index !== 1 }), ...(index === 0 ? { avatar_url: avatarUrl(10) } : {}),
+    }))
     const control = await routeNoticePages(page, notice, () => rows, 2)
     const log = recordCalls(page)
     await page.clock.install()
     // When the first page opens, then the second loads slowly.
     await page.goto(`/app/updates/${notice.id}`)
     await expect(page.getByRole('heading', { name: 'Agent 1', exact: true })).toBeVisible()
+    await expectAvatarImage(page.getByRole('heading', { name: 'Agent 0', exact: true }).locator('..'), avatarUrl(10))
+    await expectAvatarInitials(page.getByRole('heading', { name: 'Agent 1', exact: true }).locator('..'), 'A1')
     await expect(page.getByText('If you only have use access, contact an agent manager to upgrade.')).toHaveCount(1)
     const release = Promise.withResolvers<void>()
     control.held.set('p2', release.promise)

@@ -181,6 +181,9 @@ async def test_stats_match_per_tenant_dao_answers_on_every_route(world: CompanyW
     # Given tenants with no rows, users only, agents only, both, and org admins with and without identity.
     seeded = await _seed_uneven("p")
     expected = {tenant_id: await _oracle(tenant_id) for tenant_id in seeded}
+    await world.db.execute("UPDATE users SET avatar_url = '/api/avatars/' || display_name")
+    for tenant_id, want in expected.items():
+        want["org_admin_avatar_url"] = "/api/avatars/early-p@x.test" if tenant_id == seeded[4] else None
 
     # When each route that returns CompanyStats answers.
     legacy = await _get(world, "/companies")

@@ -196,6 +196,4 @@ async def test_provider_creation_keeps_identity_link_and_member_role(domain_matc
     assert fields["role"] == "member"
     assert fields["tenant_id"] == (None if domain_matched else fallback.id)
     assert identity.email_verified is False
-    update.assert_awaited_once_with(
-        db_obj=user, obj_in={"registration_source": "feishu", "avatar_url": None, "is_active": True}
-    )
+    update.assert_awaited_once_with(db_obj=user, obj_in={"registration_source": "feishu", "is_active": True})

@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useId, useState } from 'react'
 
 import { ErrorToast } from '@/components/error-toast'
+import { Avatar } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { RefreshButton } from '@/components/ui/refresh-button'
 import { Card, CardContent, CardHeader } from '@/components/ui/card'
@@ -60,8 +61,14 @@ export function BroadcastHistory() {
           {data.items.map((item) => <li key={item.broadcast_id} className="flex min-w-0 flex-col gap-3 py-5 first:pt-0 last:pb-0">
             <h3 className="font-display text-lg font-semibold whitespace-pre-wrap">{item.title}</h3>
             <p className="whitespace-pre-wrap text-sm leading-relaxed">{item.body || t('No body')}</p>
-            <div className="flex flex-wrap gap-x-4 gap-y-2 text-sm text-muted-foreground">
-              <p>{t('Published by')} <span className="text-foreground">{item.sender_name}</span></p>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-muted-foreground">
+              <p className="flex min-w-0 flex-wrap items-center gap-x-1.5">
+                {t('Published by')}{' '}
+                <span className="flex min-w-0 items-center gap-1.5 text-foreground">
+                  <Avatar name={item.sender_name} src={item.sender_avatar_url} kind="person" />
+                  <span className="min-w-0">{item.sender_name}</span>
+                </span>
+              </p>
               <time dateTime={item.published_at}>{date(item.published_at, timeFormat)}</time>
             </div>
             <dl className="grid gap-3 text-sm sm:grid-cols-3">

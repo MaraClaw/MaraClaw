@@ -7,6 +7,7 @@ import { toast } from 'sonner'
 import { CompanyPlanBadge } from '@/components/companies/company-plan-badge'
 import { CompanyStatusIcon } from '@/components/companies/company-status-icon'
 import { CreateCompanyForm } from '@/components/companies/create-company-form'
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { ErrorToast } from '@/components/error-toast'
 import { Button } from '@/components/ui/button'
@@ -106,7 +107,15 @@ export function CompaniesPage() {
                 </CardTitle>
                 <CardDescription>
                   {company.slug}
-                  {company.org_admin_email ? ` · ${company.org_admin_email}` : ''}
+                  {company.org_admin_email ? (
+                    <>
+                      {' · '}
+                      <span className="inline-flex max-w-full items-center gap-1.5 align-middle">
+                        <Avatar name={company.org_admin_email} src={company.org_admin_avatar_url} kind="person" />
+                        <span className="min-w-0 [overflow-wrap:anywhere]">{company.org_admin_email}</span>
+                      </span>
+                    </>
+                  ) : null}
                   {company.phone ? ` · ${formatPhone(company.phone)}` : ''}
                 </CardDescription>
               </div>

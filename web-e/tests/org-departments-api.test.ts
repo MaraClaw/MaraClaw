@@ -153,8 +153,8 @@ test('members page encodes the id and position, forwards the signal, and strips 
   const forwarded: (AbortSignal | null | undefined)[] = []
   const requested: string[] = []
   const members = [
-    { membership_id: '0c929328-fb2a-4b51-83fc-284bf606a040', display_name: 'Alex' },
-    { membership_id: '91efb1f0-503b-4bb4-8a40-4792f8a8c029', display_name: 'Alex' },
+    { membership_id: '0c929328-fb2a-4b51-83fc-284bf606a040', display_name: 'Alex', avatar_url: '/api/avatars/alex' },
+    { membership_id: '91efb1f0-503b-4bb4-8a40-4792f8a8c029', display_name: 'Alex', avatar_url: null },
     { membership_id: '169eb789-1689-49c0-aa96-5da877a58036', display_name: null },
   ]
   context.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {

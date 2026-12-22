@@ -312,3 +312,41 @@ async def test_org_admin_reads_every_conversation_read_only_and_cannot_delete_th
     assert deleted.status_code == 409
     assert deleted.json()["detail"] == {"reason": "canonical_session_required", "session_id": first["id"]}
     assert (await seeded.client.get(f"{base}/{first['id']}/messages")).status_code == 200
+
+
+async def test_all_sessions_show_current_account_and_peer_agent_avatars(seeded: Seeded) -> None:
+    # Given two members and a peer agent with avatars, where one member has since moved to another company.
+    home, elsewhere, moved_id = uuid4(), uuid4(), await _user("member")
+    async with connection_ctx() as db:
+        await db.execute(
+            "INSERT INTO tenants (id, name, slug, tier) VALUES (%(home)s, 'Home', 'home', 'ultra'), "
+            "(%(elsewhere)s, 'Elsewhere', 'elsewhere', 'ultra')",
+            {"home": home, "elsewhere": elsewhere},
+        )
+        await db.execute("UPDATE agents SET tenant_id = %(home)s, avatar_url = '/api/avatars/' || name", {"home": home})
+        for user_id, tenant_id in ((seeded.other_id, home), (seeded.admin_id, home), (moved_id, elsewhere)):
+            _ = await db.execute("INSERT INTO identities (id) VALUES (%(id)s)", {"id": user_id})
+            await db.execute(
+                "UPDATE users SET identity_id = id, tenant_id = %(tenant)s, avatar_url = '/api/avatars/' || id "
+                "WHERE id = %(id)s",
+                {"id": user_id, "tenant": tenant_id},
+            )
+    theirs = await _session(seeded, minutes=1, created=1, owner=seeded.other_id)
+    left = await _session(seeded, minutes=2, created=2, owner=moved_id)
+    between = await _session(
+        seeded, minutes=3, created=3, owner=seeded.other_id, channel="agent", peer_agent_id=seeded.peer_id
+    )
+    # When the org admin reads every conversation and then only their own.
+    everything = {str(row["id"]): row for row in await _traverse(seeded, "all", 50)}
+    own = (await seeded.admin.get(f"/api/agents/{seeded.agent_id}/sessions")).json()
+    # Then a person's row shows the person, an agent pair only the peer, and the member who left nobody.
+    assert (everything[str(theirs)]["user_avatar_url"], everything[str(theirs)]["peer_agent_avatar_url"]) == (
+        f"/api/avatars/{seeded.other_id}",
+        None,
+    )
+    assert (everything[str(between)]["user_avatar_url"], everything[str(between)]["peer_agent_avatar_url"]) == (
+        None,
+        "/api/avatars/Peer agent",
+    )
+    assert everything[str(left)]["user_avatar_url"] is None
+    assert [row["user_avatar_url"] for row in own] == [f"/api/avatars/{seeded.admin_id}"]

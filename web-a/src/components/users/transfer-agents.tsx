@@ -3,6 +3,7 @@ import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-quer
 import { useEffect, useId, useRef, useState } from 'react'
 
 import { ErrorToast } from '@/components/error-toast'
+import { Avatar } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
@@ -66,6 +67,7 @@ function TransferForm({ scope, sourceName }: { readonly scope: TransferScope; re
             <input type="checkbox" name="agent_ids" value={agent.id} className="mt-0.5 size-5 shrink-0 accent-primary" checked={selected.includes(agent.id)}
               disabled={!selected.includes(agent.id) && selected.length >= 100}
               onChange={(event) => { setSelected((values) => event.target.checked ? [...values, agent.id] : values.filter((id) => id !== agent.id)); setValidation('') }} />
+            <Avatar name={agent.name} src={agent.avatar_url} kind="agent" />
             <span className="min-w-0"><span className="font-medium">{agent.name}</span><span className="mt-1 block text-xs text-muted-foreground">{owned(agentStatusLabel(agent.status, agent.is_expired))}</span></span>
           </label>)}
         </div>}

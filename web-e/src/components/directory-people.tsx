@@ -1,8 +1,8 @@
 import { Loader2 } from 'lucide-react'
-import { useState, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { useWorkspaceSession } from '@/hooks/session-workspace'
 import { userFacingRequestError } from '@/lib/http'
 import { RequestErrorToast } from '@/components/request-error-toast'
 
@@ -42,7 +42,7 @@ export function PersonCard({ name, avatarUrl, description, badge, detail }: {
       <CardHeader className="flex flex-row items-start justify-between gap-3">
         <div className="min-w-0">
           <CardTitle className="flex min-w-0 items-center gap-2.5">
-            <PersonAvatar name={name} src={avatarUrl} />
+            <Avatar name={name} src={avatarUrl} kind="person" />
             <span className="min-w-0 wrap-break-word">{name}</span>
           </CardTitle>
           {description ? <CardDescription className="wrap-break-word">{description}</CardDescription> : null}
@@ -58,42 +58,4 @@ export function PersonCard({ name, avatarUrl, description, badge, detail }: {
       ) : null}
     </Card>
   )
-}
-
-function PersonAvatar({ name, src }: { readonly name: string; readonly src?: string | null }) {
-  const scope = useWorkspaceSession()
-  const [failed, setFailed] = useState(false)
-  if (src && !failed) {
-    return (
-      <img
-        src={src}
-        alt=""
-        width={28}
-        height={28}
-        aria-hidden
-        draggable={false}
-        onError={scope.effect(() => setFailed(true))}
-        className="size-7 shrink-0 rounded-full object-cover outline outline-1 -outline-offset-1 outline-black/10 dark:outline-white/10"
-      />
-    )
-  }
-  return (
-    <span
-      aria-hidden
-      className="inline-flex size-7 shrink-0 items-center justify-center rounded-full bg-muted text-[0.65rem] font-medium text-muted-foreground"
-    >
-      {initialsFromName(name)}
-    </span>
-  )
-}
-
-function initialsFromName(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean)
-  if (parts.length === 0) return '?'
-  if (parts.length === 1) {
-    const [first] = parts
-    return first.slice(0, 2).toUpperCase()
-  }
-  const [first, last] = [parts[0], parts[parts.length - 1]]
-  return `${first[0] ?? ''}${last[0] ?? ''}`.toUpperCase()
 }

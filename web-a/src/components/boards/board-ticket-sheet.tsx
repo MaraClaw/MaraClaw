@@ -7,6 +7,7 @@ import { BoardSheetContent } from '@/components/boards/board-sheet'
 import { BoardTicketDetail } from '@/components/boards/board-ticket-detail'
 import { useBoardView } from '@/components/boards/board-view-context'
 import { keepSheetOpenInForm } from '@/components/boards/escape-cancels'
+import { Avatar } from '@/components/ui/avatar'
 import { useTranslation } from '@/hooks/use-translation'
 import type { BoardTicketOut } from '@/lib/board-tickets-api'
 import { boardTicketOptions } from '@/lib/board-tickets-query'
@@ -50,9 +51,16 @@ function BoardTicketPanel({ ticketId, onRemoved, onCloseAutoFocus }: {
       title={ticket.data?.title ?? t('Ticket')}
       description={ticket.data === undefined
         ? t('Ticket details')
-        : t('In {column}. Added by {name} on {date}.', {
-          column, name: ticket.data.author_name, date: date(ticket.data.created_at, { dateStyle: 'medium' }),
-        })}
+        : (
+          <span className="flex items-center gap-2">
+            <Avatar name={ticket.data.author_name} src={ticket.data.author_avatar_url} kind="person" />
+            <span className="min-w-0">
+              {t('In {column}. Added by {name} on {date}.', {
+                column, name: ticket.data.author_name, date: date(ticket.data.created_at, { dateStyle: 'medium' }),
+              })}
+            </span>
+          </span>
+        )}
       onEscapeKeyDown={keepSheetOpenInForm} onCloseAutoFocus={onCloseAutoFocus}
     >
       {ticket.isPending ? (

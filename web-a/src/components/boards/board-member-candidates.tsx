@@ -2,6 +2,7 @@ import { useId, useRef, useState } from 'react'
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
 
 import { BoardRequestFailure } from '@/components/boards/board-request-failure'
+import { Avatar } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -63,9 +64,12 @@ export function BoardMemberCandidates({ board }: { readonly board: BoardOut }) {
             <ul aria-busy={candidates.isPlaceholderData} className="space-y-2">
               {people.map((person) => (
                 <li key={person.user_id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-xl border border-border px-3 py-2">
-                  <div className="min-w-0 flex-1 basis-40">
-                    <p className="wrap-break-word text-sm font-medium text-foreground">{person.display_name}</p>
-                    {person.email ? <p className="wrap-anywhere text-xs text-muted-foreground">{person.email}</p> : null}
+                  <div className="flex min-w-0 flex-1 basis-53 items-center gap-3">
+                    <Avatar name={person.display_name} src={person.avatar_url} kind="person" size="md" />
+                    <div className="min-w-0">
+                      <p className="wrap-break-word text-sm font-medium text-foreground">{person.display_name}</p>
+                      {person.email ? <p className="wrap-anywhere text-xs text-muted-foreground">{person.email}</p> : null}
+                    </div>
                   </div>
                   <Button
                     variant="outline" size="sm" className="h-11"

@@ -90,7 +90,7 @@ from app.services.okr_audience import is_covered, tracked_agents, tracked_people
 from app.services.okr_cursor import encode_objective_cursor, parse_objective_cursor
 from app.services.okr_daily_page import read_daily_page
 from app.services.okr_outreach_accept import accept_outreach
-from app.services.okr_owners import owner_names, resolve_owner
+from app.services.okr_owners import ObjectiveOwner, objective_owners, resolve_owner
 from app.services.okr_periods import advance_period, compute_current_period, compute_period_for_date
 from app.services.okr_relationships import sync_okr_agent_relationships as _sync_okr_agent_relationships
 
@@ -447,7 +447,7 @@ def _kr_to_out(kr: OKRKeyResultRecord) -> KeyResultOut:
 def _obj_to_out(
     obj: OKRObjectiveRecord,
     krs: list[OKRKeyResultRecord] | None = None,
-    owner_name: str | None = None,
+    owner: ObjectiveOwner | None = None,
 ) -> ObjectiveOut:
     return ObjectiveOut(
         id=str(obj.id),
@@ -455,7 +455,8 @@ def _obj_to_out(
         description=obj.description,
         owner_type=obj.owner_type,
         owner_id=str(obj.owner_id) if obj.owner_id else None,
-        owner_name=owner_name,
+        owner_name=owner.name if owner else None,
+        owner_avatar_url=owner.avatar_url if owner else None,
         period_start=obj.period_start.isoformat(),
         period_end=obj.period_end.isoformat(),
         status=obj.status,
@@ -490,14 +491,11 @@ async def list_objectives(
     for kr in all_krs:
         krs_by_obj.setdefault(kr.objective_id, []).append(kr)
 
-    names = await owner_names(_require_tenant_id(user), objectives)
-
-    def _resolve_name(obj: OKRObjectiveRecord) -> str | None:
-        if not obj.owner_id:
-            return None
-        return names.get((obj.owner_type, obj.owner_id)) if obj.owner_type in ("user", "agent") else None
-
-    return [_obj_to_out(o, krs_by_obj.get(o.id, []), owner_name=_resolve_name(o)) for o in objectives]
+    owners = await objective_owners(_require_tenant_id(user), objectives)
+    return [
+        _obj_to_out(o, krs_by_obj.get(o.id, []), owners.get((o.owner_type, o.owner_id)) if o.owner_id else None)
+        for o in objectives
+    ]
 
 
 @router.get("/objectives/page", response_model=ObjectivePageOut)
@@ -523,11 +521,11 @@ async def list_objectives_page(
     krs_by_obj: dict[uuid.UUID, list[OKRKeyResultRecord]] = {}
     for kr in await okr_key_result_dao.list_for_objectives([obj.id for obj in objectives]):
         krs_by_obj.setdefault(kr.objective_id, []).append(kr)
-    names = await owner_names(tenant_id, objectives)
+    owners = await objective_owners(tenant_id, objectives)
     return ObjectivePageOut(
         items=[
             _obj_to_out(
-                obj, krs_by_obj.get(obj.id, []), names.get((obj.owner_type, obj.owner_id)) if obj.owner_id else None
+                obj, krs_by_obj.get(obj.id, []), owners.get((obj.owner_type, obj.owner_id)) if obj.owner_id else None
             )
             for obj in objectives
         ],
@@ -1143,7 +1141,12 @@ async def members_without_okr_preview(user: UserRecord = Depends(get_current_use
     return {
         "total": preview.total,
         "members_without_okr": [
-            {"id": str(member.id), "type": member.type, "display_name": member.display_name}
+            {
+                "id": str(member.id),
+                "type": member.type,
+                "display_name": member.display_name,
+                "avatar_url": member.avatar_url,
+            }
             for member in preview.members
         ],
         "last_outreach_error": await _last_outreach_error(user, settings.okr_agent_id),

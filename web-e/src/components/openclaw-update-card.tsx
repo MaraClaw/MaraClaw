@@ -1,6 +1,7 @@
 import { useTranslation } from '@/hooks/use-translation'
 import type { ReactNode } from 'react'
 
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader } from '@/components/ui/card'
 import { assertNever } from '@/lib/openclaw-update-policy'
@@ -16,9 +17,10 @@ function runStatus(run: OpenClawRun): string {
   }
 }
 
-export function OpenClawUpdateCard({ update, heading = 'OpenClaw upgrade', submitting = false, children }: {
+export function OpenClawUpdateCard({ update, agent, submitting = false, children }: {
   readonly update: AgentUpdate
-  readonly heading?: string
+  /** Heads the card with this agent; without one the heading names the upgrade. */
+  readonly agent?: { readonly name: string; readonly avatar_url?: string | null }
   readonly submitting?: boolean
   readonly children: ReactNode
 }) {
@@ -27,7 +29,10 @@ export function OpenClawUpdateCard({ update, heading = 'OpenClaw upgrade', submi
     <Card className="gap-4 bg-accent/40 [overflow-wrap:anywhere]">
       <CardHeader>
         <div className="flex flex-wrap items-center gap-2">
-          <h2 className="font-display text-base font-semibold">{heading === 'OpenClaw upgrade' ? translate('OpenClaw upgrade') : heading}</h2>
+          <div className="flex min-w-0 items-center gap-2">
+            {agent ? <Avatar name={agent.name} src={agent.avatar_url} kind="agent" className="dark:bg-accent" /> : null}
+            <h2 className="min-w-0 font-display text-base font-semibold">{agent?.name ?? translate('OpenClaw upgrade')}</h2>
+          </div>
           {update.notice ? <Badge variant="soft">{update.notice.mandatory ? translate("Mandatory") : translate("Optional")}</Badge> : null}
         </div>
         {update.notice ? <p className="text-sm font-medium">{update.notice.title}</p> : null}

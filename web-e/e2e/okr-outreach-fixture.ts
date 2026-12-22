@@ -8,7 +8,7 @@ export const okrAgentId = '8f3f0c5e-1c43-4a3e-9d0b-6a8f5f0f0a11'
 export const previewSize = 20
 export const previewPath = '/api/okr/members-without-okr/preview'
 
-export const gap = (name: string, type: 'agent' | 'user') => ({ id: `${type}-${name}`, type, display_name: name })
+export const gap = (name: string, type: 'agent' | 'user', avatar_url: string | null = null) => ({ id: `${type}-${name}`, type, display_name: name, avatar_url })
 export type OutreachAnswer = { readonly status?: number; readonly json: unknown }
 export type OutreachState = {
   /** Everyone still without an OKR: the preview counts all of them and lists the first `previewSize`. */
@@ -138,7 +138,7 @@ export async function prepareOutreach(
         state.people = state.people.filter((name) => !path.endsWith(`/${name}`))
         return route.fulfill({ json: { status: 'ok' } })
       }
-      return route.fulfill({ json: { items: state.people.map(relationship), next_cursor: null, has_more: false } })
+      return route.fulfill({ json: { items: state.people.map((name) => relationship(name)), next_cursor: null, has_more: false } })
     })
   }
   return state

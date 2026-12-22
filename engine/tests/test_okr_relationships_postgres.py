@@ -401,6 +401,30 @@ async def test_preview_counts_a_platform_linked_alias_beyond_the_page_once(
     assert_preview_matches(detailed, preview, ordered=GAP_PREVIEW_LIMIT)
 
 
+async def test_both_gap_reads_show_the_accounts_avatar_never_the_providers_photo(
+    relationship_database: RelationshipDatabase,
+) -> None:
+    data = relationship_database
+    _ = await track(data, [Tracked("Ana", login="ana"), Tracked("Bo", login="bo"), Tracked("Cy")])
+    _ = await track_agent(data, "Ops", fields={"avatar_url": "/api/avatars/Ops"})
+    elsewhere = await add_tenant("Elsewhere")
+    async with connection_ctx() as db:
+        await db.execute("UPDATE org_members SET avatar_url = 'https://provider.example/photo.png'")
+        await db.execute("UPDATE users SET avatar_url = '/api/avatars/' || display_name")
+        await db.execute("UPDATE users SET tenant_id = %(id)s WHERE display_name = 'bo'", {"id": elsewhere})
+
+    detailed, preview = await read_both(data)
+
+    # Bo's login has joined another company, so only the name is left here.
+    for members in (detailed["members_without_okr"], preview["members_without_okr"]):
+        assert {member["display_name"]: member.get("avatar_url") or None for member in members} == {
+            "Ana": "/api/avatars/ana",
+            "Bo": None,
+            "Cy": None,
+            "Ops": "/api/avatars/Ops",
+        }
+
+
 async def test_a_twice_tracked_member_and_agent_is_one_gap_in_both_reads(
     relationship_database: RelationshipDatabase,
 ) -> None:
@@ -470,6 +494,9 @@ async def test_preview_falls_back_to_the_company_like_the_full_list(
     _ = await add_user(elsewhere, "Foreign user")
     await add_objective(data, Objective(busy.id))
     await add_objective(data, Objective(busy_worker.id, owner_type="agent"))
+    async with connection_ctx() as db:
+        await db.execute("UPDATE users SET avatar_url = '/api/avatars/' || id")
+        await db.execute("UPDATE agents SET avatar_url = '/api/avatars/' || id")
 
     detailed, preview = await read_both(data)
 

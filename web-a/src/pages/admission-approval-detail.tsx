@@ -6,6 +6,7 @@ import { useForm } from 'react-hook-form'
 import { useParams } from 'react-router-dom'
 import { z } from 'zod'
 
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { ErrorToast } from '@/components/error-toast'
 import { Button } from '@/components/ui/button'
@@ -41,7 +42,10 @@ function AdmissionReview({ request, ready }: { readonly request: AdmissionDetail
   const canDecide = ready && request.status === 'pending' && !decision.isPending
   const conflict = decision.error instanceof ApiError && decision.error.status === 409
   const fields = [
-    ['Applicant email', request.applicant.email ?? t('Not provided')],
+    ['Applicant email', <span className="flex items-center gap-2">
+      <Avatar name={request.applicant.email ?? t('Applicant')} src={request.applicant.avatar_url} kind="person" />
+      <span className="min-w-0">{request.applicant.email ?? t('Not provided')}</span>
+    </span>],
     ['Applicant ID', request.applicant.id],
     ['Source organization', request.source_tenant?.name ?? t('No source organization')],
     ['Target organization', request.target_tenant.name],

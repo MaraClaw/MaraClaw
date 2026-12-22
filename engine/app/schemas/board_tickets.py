@@ -197,6 +197,7 @@ class BoardTicketOut(BaseModel):
     assignee: BoardTicketAssigneeOut | None
     author_id: UUID | None
     author_name: str
+    author_avatar_url: str | None = None
     mentions: list[BoardMentionOut]
     version: int
     created_at: datetime
@@ -244,6 +245,7 @@ class BoardCommentOut(BaseModel):
     author_user_id: UUID | None
     author_agent_id: UUID | None
     author_name: str
+    author_avatar_url: str | None = None
     mentions: list[BoardMentionOut]
     created_at: datetime
     updated_at: datetime

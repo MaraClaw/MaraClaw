@@ -99,7 +99,11 @@ async def notice_detail(user: UserRecord, notice_id: UUID) -> NoticeDetailOut:
         if level in (PermissionAccessLevel.MANAGE, PermissionAccessLevel.USE):
             agents.append(
                 NoticeAgentOut(
-                    agent_id=agent.id, name=agent.name, status=agent.status, update=await agent_update(agent, level)
+                    agent_id=agent.id,
+                    name=agent.name,
+                    avatar_url=agent.avatar_url or None,
+                    status=agent.status,
+                    update=await agent_update(agent, level),
                 )
             )
     return NoticeDetailOut(notice=notice_out(notice), agents=agents)
@@ -139,6 +143,7 @@ async def _page_rows(page: Sequence[_Accessible]) -> list[NoticeAgentOut]:
         NoticeAgentOut(
             agent_id=agent.id,
             name=agent.name,
+            avatar_url=agent.avatar_url or None,
             status=agent.status,
             update=_update_out(*updates[agent.id], level),
         )

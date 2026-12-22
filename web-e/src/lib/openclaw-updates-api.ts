@@ -27,7 +27,7 @@ export const agentUpdateSchema = z.object({
 const noticePageSchema = z.object({
   notice: noticeSchema,
   agents: z.array(z.object({
-    agent_id: z.uuid(), name: z.string(), status: z.string(), update: agentUpdateSchema,
+    agent_id: z.uuid(), name: z.string(), avatar_url: z.string().nullish(), status: z.string(), update: agentUpdateSchema,
   }).readonly()).readonly(),
   next_cursor: z.string().min(1).nullable(),
 }).readonly()

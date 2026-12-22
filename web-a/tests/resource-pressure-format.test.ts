@@ -23,7 +23,7 @@ const en = formattersFor('en')
 const vi = formattersFor('vi')
 const summary = ResourcePressureTenantSummarySchema.parse(summaryRow)
 const quietSummary = ResourcePressureTenantSummarySchema.parse(quietSummaryRow)
-const episode = ResourcePressureEpisodeOutSchema.parse(episodeRow)
+const episode = ResourcePressureEpisodeOutSchema.parse({ ...episodeRow, agent_avatar_url: '/api/avatars/sales' })
 const cpuEpisode = ResourcePressureEpisodeOutSchema.parse(cpuEpisodeRow)
 
 test('bytes read as GiB from one GiB up and as MiB below it', () => {
@@ -89,7 +89,7 @@ test('an open memory episode shows bytes against its limit and a still-open end'
   const row = episodeRowView(episode, en)
   // Then
   assert.deepEqual(row, {
-    id: episode.id, agent: 'Sales assistant', agentRemoved: false, resource: 'Memory', kind: 'Above threshold', tier: 'PRO',
+    id: episode.id, agent: 'Sales assistant', agentAvatar: '/api/avatars/sales', agentRemoved: false, resource: 'Memory', kind: 'Above threshold', tier: 'PRO',
     peak: '1.85 GiB', limit: '2 GiB', peakRatio: '92.7%', threshold: '90%',
     started: en.date('2026-11-12T08:00:00Z', dateTimeFormat), startedAt: '2026-11-12T08:00:00Z',
     lastSeen: en.date('2026-11-12T08:30:00Z', dateTimeFormat), lastSeenAt: '2026-11-12T08:30:00Z',

@@ -196,6 +196,17 @@
             "title": "Action",
             "type": "string"
           },
+          "actor_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actor Avatar Url"
+          },
           "actor_email": {
             "anyOf": [
               {
@@ -599,6 +610,17 @@
             "title": "Agents Count",
             "type": "integer"
           },
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
           "created_at": {
             "anyOf": [
               {
@@ -714,6 +736,17 @@
       },
       "AdmissionApplicant": {
         "properties": {
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
           "email": {
             "anyOf": [
               {
@@ -1107,6 +1140,55 @@
         "title": "AgentApprovalResponse",
         "type": "object"
       },
+      "AgentAvatar": {
+        "description": "Drawn in ``app/assets/agent_avatars``.",
+        "enum": [
+          "crab",
+          "owl",
+          "fox",
+          "octopus",
+          "cat",
+          "bear",
+          "frog",
+          "penguin",
+          "rabbit",
+          "robot",
+          "lion",
+          "panda",
+          "elephant",
+          "whale",
+          "turtle",
+          "bee",
+          "unicorn",
+          "alien",
+          "ghost",
+          "astronaut"
+        ],
+        "title": "AgentAvatar",
+        "type": "string",
+        "x-enum-varnames": [
+          "CRAB",
+          "OWL",
+          "FOX",
+          "OCTOPUS",
+          "CAT",
+          "BEAR",
+          "FROG",
+          "PENGUIN",
+          "RABBIT",
+          "ROBOT",
+          "LION",
+          "PANDA",
+          "ELEPHANT",
+          "WHALE",
+          "TURTLE",
+          "BEE",
+          "UNICORN",
+          "ALIEN",
+          "GHOST",
+          "ASTRONAUT"
+        ]
+      },
       "AgentConversationResponse": {
         "properties": {
           "conv_id": {
@@ -1172,17 +1254,6 @@
                 "type": "null"
               }
             ]
-          },
-          "avatar_url": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Avatar Url"
           },
           "bio": {
             "anyOf": [
@@ -3034,17 +3105,6 @@
               }
             ]
           },
-          "avatar_url": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Avatar Url"
-          },
           "bio": {
             "anyOf": [
               {
@@ -3881,6 +3941,21 @@
         "title": "AuthUser",
         "type": "object"
       },
+      "AvatarOut": {
+        "description": "The owner's avatar after a write.",
+        "properties": {
+          "avatar_url": {
+            "description": "Root-relative address of the uploaded image or the built-in avatar.",
+            "title": "Avatar Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "avatar_url"
+        ],
+        "title": "AvatarOut",
+        "type": "object"
+      },
       "BillingCode": {
         "enum": [
           "not_found",
@@ -4185,6 +4260,17 @@
             ],
             "title": "Author Agent Id"
           },
+          "author_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author Avatar Url"
+          },
           "author_kind": {
             "$ref": "#/components/schemas/BoardCommentAuthorKind"
           },
@@ -4295,6 +4381,17 @@
               }
             ],
             "title": "Author Agent Id"
+          },
+          "author_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author Avatar Url"
           },
           "author_kind": {
             "$ref": "#/components/schemas/BoardCommentAuthorKind"
@@ -4830,6 +4927,17 @@
               }
             ]
           },
+          "author_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author Avatar Url"
+          },
           "author_id": {
             "anyOf": [
               {
@@ -4981,6 +5089,17 @@
                 "type": "null"
               }
             ]
+          },
+          "author_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author Avatar Url"
           },
           "author_id": {
             "anyOf": [
@@ -5145,6 +5264,51 @@
           "items"
         ],
         "title": "BoardsStatusOut",
+        "type": "object"
+      },
+      "Body_set_agent_avatar_api_avatars_agents__agent_id__put": {
+        "properties": {
+          "file": {
+            "contentMediaType": "application/octet-stream",
+            "format": "binary",
+            "title": "File",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "title": "Body_set_agent_avatar_api_avatars_agents__agent_id__put",
+        "type": "object"
+      },
+      "Body_set_my_avatar_api_avatars_me_put": {
+        "properties": {
+          "file": {
+            "contentMediaType": "application/octet-stream",
+            "format": "binary",
+            "title": "File",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "title": "Body_set_my_avatar_api_avatars_me_put",
+        "type": "object"
+      },
+      "Body_set_user_avatar_api_avatars_users__user_id__put": {
+        "properties": {
+          "file": {
+            "contentMediaType": "application/octet-stream",
+            "format": "binary",
+            "title": "File",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "title": "Body_set_user_avatar_api_avatars_users__user_id__put",
         "type": "object"
       },
       "Body_submit_organization_admission_api_organization_admissions_post": {
@@ -5328,6 +5492,30 @@
           "content"
         ],
         "title": "BrowseWriteIn",
+        "type": "object"
+      },
+      "BuiltinAgentAvatarIn": {
+        "properties": {
+          "name": {
+            "$ref": "#/components/schemas/AgentAvatar"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "BuiltinAgentAvatarIn",
+        "type": "object"
+      },
+      "BuiltinUserAvatarIn": {
+        "properties": {
+          "name": {
+            "$ref": "#/components/schemas/UserAvatar"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "BuiltinUserAvatarIn",
         "type": "object"
       },
       "BulkToolUpdateItem": {
@@ -7048,6 +7236,17 @@
       },
       "ClawbookAdminComment": {
         "properties": {
+          "author_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author Avatar Url"
+          },
           "author_id": {
             "format": "uuid",
             "title": "Author Id",
@@ -7128,6 +7327,17 @@
       },
       "ClawbookAdminPost": {
         "properties": {
+          "author_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author Avatar Url"
+          },
           "author_id": {
             "format": "uuid",
             "title": "Author Id",
@@ -7369,6 +7579,17 @@
       },
       "CommentOut": {
         "properties": {
+          "author_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author Avatar Url"
+          },
           "author_id": {
             "format": "uuid",
             "title": "Author Id",
@@ -7845,6 +8066,17 @@
             "title": "Agent Id",
             "type": "string"
           },
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
           "blocking_codes": {
             "items": {
               "$ref": "#/components/schemas/AgentWorkBlockCode"
@@ -8264,6 +8496,17 @@
             "title": "Name",
             "type": "string"
           },
+          "org_admin_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Org Admin Avatar Url"
+          },
           "org_admin_email": {
             "anyOf": [
               {
@@ -8423,6 +8666,17 @@
           "agents_count": {
             "title": "Agents Count",
             "type": "integer"
+          },
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
           },
           "display_name": {
             "anyOf": [
@@ -8598,6 +8852,17 @@
             "format": "uuid",
             "title": "Agent Id",
             "type": "string"
+          },
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
           },
           "container_id": {
             "title": "Container Id",
@@ -8855,6 +9120,17 @@
             "title": "Access Mode",
             "type": "string"
           },
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
           "creator": {
             "$ref": "#/components/schemas/PersonRef"
           },
@@ -8912,6 +9188,17 @@
             "title": "Approved At",
             "type": "string"
           },
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
           "counted": {
             "title": "Counted",
             "type": "boolean"
@@ -8951,6 +9238,17 @@
                 "type": "null"
               }
             ]
+          },
+          "agent_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Avatar Url"
           },
           "agent_id": {
             "format": "uuid",
@@ -9137,6 +9435,17 @@
       },
       "DeletionSummary": {
         "properties": {
+          "agent_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Avatar Url"
+          },
           "agent_id": {
             "format": "uuid",
             "title": "Agent Id",
@@ -9320,6 +9629,17 @@
       },
       "DepartmentMemberOut": {
         "properties": {
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
           "display_name": {
             "title": "Display Name",
             "type": "string"
@@ -10574,6 +10894,17 @@
       },
       "GapPreviewMember": {
         "properties": {
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
           "display_name": {
             "title": "Display Name",
             "type": "string"
@@ -13788,6 +14119,17 @@
             "title": "Agent Id",
             "type": "string"
           },
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
           "name": {
             "title": "Name",
             "type": "string"
@@ -13983,6 +14325,17 @@
           "send_email": {
             "title": "Send Email",
             "type": "boolean"
+          },
+          "sender_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sender Avatar Url"
           },
           "sender_id": {
             "anyOf": [
@@ -14875,6 +15228,17 @@
             "title": "Key Results",
             "type": "array"
           },
+          "owner_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Avatar Url"
+          },
           "owner_id": {
             "anyOf": [
               {
@@ -15250,6 +15614,17 @@
       },
       "OrgAdminOut": {
         "properties": {
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
           "created_at": {
             "anyOf": [
               {
@@ -16728,6 +17103,17 @@
       },
       "PersonRef": {
         "properties": {
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
           "display_name": {
             "title": "Display Name",
             "type": "string"
@@ -16974,6 +17360,17 @@
       },
       "PlatformAdminOut": {
         "properties": {
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
           "created_at": {
             "anyOf": [
               {
@@ -17138,6 +17535,17 @@
       },
       "PostDetail": {
         "properties": {
+          "author_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author Avatar Url"
+          },
           "author_id": {
             "format": "uuid",
             "title": "Author Id",
@@ -17207,6 +17615,17 @@
       },
       "PostOut": {
         "properties": {
+          "author_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author Avatar Url"
+          },
           "author_id": {
             "format": "uuid",
             "title": "Author Id",
@@ -18106,6 +18525,17 @@
       "ResourcePressureEpisodeOut": {
         "description": "Units: bytes for memory, workspace_disk and managed_storage; millicpus for cpu.",
         "properties": {
+          "agent_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Avatar Url"
+          },
           "agent_id": {
             "anyOf": [
               {
@@ -19324,6 +19754,17 @@
             "title": "Participant Type",
             "type": "string"
           },
+          "peer_agent_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Peer Agent Avatar Url"
+          },
           "peer_agent_id": {
             "anyOf": [
               {
@@ -19359,6 +19800,17 @@
             "default": 0,
             "title": "Unread Count",
             "type": "integer"
+          },
+          "user_avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Avatar Url"
           },
           "user_id": {
             "title": "User Id",
@@ -22578,6 +23030,17 @@
       },
       "UserAgentOut": {
         "properties": {
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
           "daily_messages": {
             "anyOf": [
               {
@@ -22643,6 +23106,55 @@
         "title": "UserAgentOut",
         "type": "object"
       },
+      "UserAvatar": {
+        "description": "Drawn in ``app/assets/user_avatars``.",
+        "enum": [
+          "sun",
+          "moon",
+          "star",
+          "cloud",
+          "rainbow",
+          "mountain",
+          "wave",
+          "tree",
+          "cactus",
+          "flower",
+          "mushroom",
+          "strawberry",
+          "avocado",
+          "pineapple",
+          "teacup",
+          "balloon",
+          "rocket",
+          "planet",
+          "lighthouse",
+          "snowman"
+        ],
+        "title": "UserAvatar",
+        "type": "string",
+        "x-enum-varnames": [
+          "SUN",
+          "MOON",
+          "STAR",
+          "CLOUD",
+          "RAINBOW",
+          "MOUNTAIN",
+          "WAVE",
+          "TREE",
+          "CACTUS",
+          "FLOWER",
+          "MUSHROOM",
+          "STRAWBERRY",
+          "AVOCADO",
+          "PINEAPPLE",
+          "TEACUP",
+          "BALLOON",
+          "ROCKET",
+          "PLANET",
+          "LIGHTHOUSE",
+          "SNOWMAN"
+        ]
+      },
       "UserDetailOut": {
         "properties": {
           "agents": {
@@ -22656,6 +23168,17 @@
             "default": 0,
             "title": "Agents Count",
             "type": "integer"
+          },
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
           },
           "created_at": {
             "anyOf": [
@@ -22923,17 +23446,6 @@
       },
       "UserUpdate": {
         "properties": {
-          "avatar_url": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Avatar Url"
-          },
           "display_name": {
             "anyOf": [
               {
@@ -23715,7 +24227,7 @@
   },
   "info": {
     "title": "MaraClaw",
-    "version": "1.1.195"
+    "version": "1.1.200"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -38373,6 +38885,525 @@
         "summary": "Unbind Identity",
         "tags": [
           "auth"
+        ]
+      }
+    },
+    "/api/avatars/agents/{agent_id}": {
+      "delete": {
+        "operationId": "delete_2f6170692f617661746172732f6167656e74732f7b6167656e745f69647d",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AvatarOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Remove Agent Avatar",
+        "tags": [
+          "avatars"
+        ]
+      },
+      "put": {
+        "operationId": "put_2f6170692f617661746172732f6167656e74732f7b6167656e745f69647d",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_set_agent_avatar_api_avatars_agents__agent_id__put"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AvatarOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Set Agent Avatar",
+        "tags": [
+          "avatars"
+        ]
+      }
+    },
+    "/api/avatars/agents/{agent_id}/builtin": {
+      "put": {
+        "operationId": "put_2f6170692f617661746172732f6167656e74732f7b6167656e745f69647d2f6275696c74696e",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BuiltinAgentAvatarIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AvatarOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Choose Builtin Agent Avatar",
+        "tags": [
+          "avatars"
+        ]
+      }
+    },
+    "/api/avatars/builtin/{name}": {
+      "get": {
+        "operationId": "get_2f6170692f617661746172732f6275696c74696e2f7b6e616d657d",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/AgentAvatar"
+                },
+                {
+                  "$ref": "#/components/schemas/UserAvatar"
+                }
+              ],
+              "title": "Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Builtin Avatar",
+        "tags": [
+          "avatars"
+        ]
+      }
+    },
+    "/api/avatars/me": {
+      "delete": {
+        "operationId": "delete_2f6170692f617661746172732f6d65",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AvatarOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Remove My Avatar",
+        "tags": [
+          "avatars"
+        ]
+      },
+      "put": {
+        "operationId": "put_2f6170692f617661746172732f6d65",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_set_my_avatar_api_avatars_me_put"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AvatarOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Set My Avatar",
+        "tags": [
+          "avatars"
+        ]
+      }
+    },
+    "/api/avatars/me/builtin": {
+      "put": {
+        "operationId": "put_2f6170692f617661746172732f6d652f6275696c74696e",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BuiltinUserAvatarIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AvatarOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Choose My Builtin Avatar",
+        "tags": [
+          "avatars"
+        ]
+      }
+    },
+    "/api/avatars/users/{user_id}": {
+      "delete": {
+        "operationId": "delete_2f6170692f617661746172732f75736572732f7b757365725f69647d",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AvatarOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Remove User Avatar",
+        "tags": [
+          "avatars"
+        ]
+      },
+      "put": {
+        "operationId": "put_2f6170692f617661746172732f75736572732f7b757365725f69647d",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_set_user_avatar_api_avatars_users__user_id__put"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AvatarOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Set User Avatar",
+        "tags": [
+          "avatars"
+        ]
+      }
+    },
+    "/api/avatars/users/{user_id}/builtin": {
+      "put": {
+        "operationId": "put_2f6170692f617661746172732f75736572732f7b757365725f69647d2f6275696c74696e",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BuiltinUserAvatarIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AvatarOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Choose Builtin User Avatar",
+        "tags": [
+          "avatars"
+        ]
+      }
+    },
+    "/api/avatars/{avatar_id}": {
+      "get": {
+        "description": "Serve an avatar without a login: an ``<img>`` cannot send the token, and the address is unguessable.",
+        "operationId": "get_2f6170692f617661746172732f7b6176617461725f69647d",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "avatar_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Avatar Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Avatar",
+        "tags": [
+          "avatars"
         ]
       }
     },
@@ -55505,6 +56536,7 @@
       "AgentApprovalResolveRequest",
       "AgentApprovalResolvedResponse",
       "AgentApprovalResponse",
+      "AgentAvatar",
       "AgentConversationResponse",
       "AgentCreate",
       "AgentDailyMessagesOut",
@@ -55538,6 +56570,7 @@
       "AssignmentOut",
       "AssignmentsOut",
       "AuthUser",
+      "AvatarOut",
       "BillingCode",
       "BoardAdminsOut",
       "BoardAdminsSet",
@@ -55831,6 +56864,7 @@
       "TriggerUpdate",
       "UploadPolicy",
       "UserActiveUpdate",
+      "UserAvatar",
       "UserDetailOut",
       "UserLogin",
       "UserPageEligibility",
@@ -55870,6 +56904,7 @@
       "AgentApprovalResolveRequest",
       "AgentApprovalResolvedResponse",
       "AgentApprovalResponse",
+      "AgentAvatar",
       "AgentConversationResponse",
       "AgentCreate",
       "AgentDailyMessagesOut",
@@ -55916,6 +56951,7 @@
       "AtlassianToolPreview",
       "AttachmentRef",
       "AuthUser",
+      "AvatarOut",
       "BillingCode",
       "BoardAccess",
       "BoardAdminsOut",
@@ -56313,6 +57349,7 @@
       "UploadPolicy",
       "UserActiveUpdate",
       "UserAgentOut",
+      "UserAvatar",
       "UserDetailOut",
       "UserLogin",
       "UserPageEligibility",

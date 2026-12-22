@@ -4,6 +4,7 @@ import { BoardRequestFailure } from '@/components/boards/board-request-failure'
 import { BoardTicketDetail } from '@/components/boards/board-ticket-detail'
 import { useBoardView } from '@/components/boards/board-view-context'
 import { keepSheetOpenInForm } from '@/components/boards/escape-cancels'
+import { Avatar } from '@/components/ui/avatar'
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { useQuery, useWorkspaceSession } from '@/hooks/session-workspace'
 import { useTranslation } from '@/hooks/use-translation'
@@ -46,13 +47,16 @@ function BoardTicketPanel({ ticketId, onRemoved }: { readonly ticketId: string; 
     <>
       <SheetHeader className="pr-14">
         <SheetTitle className="wrap-break-word">{ticket.data?.title ?? translate('Ticket')}</SheetTitle>
-        <SheetDescription className="wrap-break-word">
-          {ticket.data === undefined
-            ? translate('Ticket details')
-            : translate('In {column}. Added by {name} on {date}.', {
-              column, name: ticket.data.author_name, date: formatDate(ticket.data.created_at, { dateStyle: 'medium' }),
-            })}
-        </SheetDescription>
+        <div className="flex items-center gap-2">
+          {ticket.data === undefined ? null : <Avatar name={ticket.data.author_name} src={ticket.data.author_avatar_url} kind="person" />}
+          <SheetDescription className="min-w-0 wrap-break-word">
+            {ticket.data === undefined
+              ? translate('Ticket details')
+              : translate('In {column}. Added by {name} on {date}.', {
+                column, name: ticket.data.author_name, date: formatDate(ticket.data.created_at, { dateStyle: 'medium' }),
+              })}
+          </SheetDescription>
+        </div>
       </SheetHeader>
       {ticket.isPending ? (
         <p role="status" className="p-6 text-sm text-muted-foreground">{translate('Loading ticket…')}</p>

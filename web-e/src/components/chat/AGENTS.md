@@ -4,6 +4,7 @@ Scope: windowed transcript and live reply rendering, response copy, attachment d
 
 ## Files
 
+- `agent-reply.tsx`: `AgentReply` puts the agent's picture with its bubble, for finished and streaming replies: always above it, so the bubble's place and width rule stay as they are and a resize cannot shift the row a reader is anchored to (a picture that moves beside the bubble at a breakpoint does). `ChatSpeaker` comes from `agent-chat.tsx` and is null in an agent-to-agent conversation, whose history does not say which agent wrote a line; while a URL-opened conversation is still unknown the picture keeps its room and stays invisible.
 - `attachment-card.tsx`: `AttachmentCard`, attachment name/actions and preview dialog shell.
 - `attachment-download.tsx`: `AttachmentDownload`, guarded ticket-to-anchor download action.
 - `attachment-image.tsx`: `AttachmentImage`, Blob-backed image loading/error display.
@@ -19,7 +20,7 @@ Scope: windowed transcript and live reply rendering, response copy, attachment d
 - `message-content.tsx`: `ChatMessageContent`, message text and attachment-card composition.
 - `office-viewer.ts`: `createOfficeViewer` and `NavigableOfficeViewer`, uniform Office adapter.
 - `response-copy.tsx`: `ResponseCopy`, exact source clipboard text and source-bound success/failure feedback.
-- `session-list.tsx`: `SessionList`, a collapsed `Other conversations` navigation at the top of the scrolling thread (never a header or sidebar: the chat panel must keep filling the workspace). It lists loaded sessions as links: the caller's own conversation first, labelled `Your conversation` and linking to the default chat route, then other owners by `username` (or title) with a `Read-only` badge when the session is not writable. It offers Load older conversations and renders nothing when only the caller's own conversation is loaded and no further page exists. Data comes from the paged sessions query in `agent-chat.tsx`.
+- `session-list.tsx`: `SessionList`, a collapsed `Other conversations` navigation at the top of the scrolling thread (never a header or sidebar: the chat panel must keep filling the workspace). It lists loaded sessions as links: the caller's own conversation first, labelled `Your conversation` and linking to the default chat route, then other owners by `username` (or title) with a `Read-only` badge when the session is not writable. A picture stands before the other person, or before the other agent of an agent-to-agent conversation; groups, your own conversations and conversations where the listed peer is this agent itself have none. It offers Load older conversations and renders nothing when only the caller's own conversation is loaded and no further page exists. Data comes from the paged sessions query in `agent-chat.tsx`.
 - `skill-mention-input.tsx`: native composer and installed-skill picker; accent chips are an aria-hidden, noninteractive background mirror, never a second editor.
 - `transcript.tsx`: `ChatTranscript`, memoized rows, measured wrappers, focus registration, spacer gaps, delivery/retry state and timestamps.
 

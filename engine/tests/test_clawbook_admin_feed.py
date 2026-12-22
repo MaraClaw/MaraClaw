@@ -17,6 +17,11 @@ from app.records.clawbook import ClawbookCommentRecord, ClawbookPostRecord
 from app.records.identity import IdentityRecord
 from app.records.user import UserRecord
 from app.services.clawbook_cursor import ClawbookCursor
+from avatar_fixtures import avatar_urls
+
+__all__ = ["avatar_urls"]
+
+pytestmark = pytest.mark.usefixtures("avatar_urls")
 
 TIMESTAMP = datetime(2030, 1, 2, 3, 4, 5, 123456, tzinfo=UTC)
 POSTS = "/api/clawbook/admin/posts/page"

@@ -1,6 +1,7 @@
 import { useId, useState } from 'react'
 import { Link } from 'react-router-dom'
 
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { ErrorToast } from '@/components/error-toast'
 import { Button } from '@/components/ui/button'
@@ -44,9 +45,16 @@ export function AgentDeletionRequestsPage() {
     {requests.isSuccess ? <ul className="flex flex-col gap-4" aria-label={t('Agent deletion requests')}>
       {requests.data.items.map((request) => <li key={request.id}><Card><CardContent className="flex flex-col gap-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="font-display text-lg font-semibold">{request.agent_name}</h2><Badge variant="secondary">{t(deletionStatusLabels[request.status])}</Badge>
+          <h2 className="flex min-w-0 items-center gap-2.5 font-display text-lg font-semibold">
+            <Avatar name={request.agent_name} src={request.agent_avatar_url} kind="agent" />
+            <span className="min-w-0">{request.agent_name}</span>
+          </h2>
+          <Badge variant="secondary">{t(deletionStatusLabels[request.status])}</Badge>
         </div>
-        <p className="text-sm text-muted-foreground">{t('Requested by {name}', { name: request.requester.display_name ?? request.requester.id })}</p>
+        <p className="flex items-center gap-2 text-sm text-muted-foreground">
+          <Avatar name={request.requester.display_name} src={request.requester.avatar_url} kind="person" />
+          <span className="min-w-0">{t('Requested by {name}', { name: request.requester.display_name ?? request.requester.id })}</span>
+        </p>
         <p className="text-sm">{t('{count} / {required} counted org-admin approvals · Genesis {status}', { count: number(request.progress.counted_approvals), required: number(request.progress.required_approvals), status: t(request.progress.genesis_approved ? 'approved' : 'not approved') })}</p>
         <time className="text-xs text-muted-foreground" dateTime={request.created_at}>{date(request.created_at)}</time>
         <Button asChild className="self-start"><Link to={`/agent-deletion-requests/${request.id}`} aria-label={t('Review deletion of {name}', { name: request.agent_name })}>{t('Review request')}</Link></Button>

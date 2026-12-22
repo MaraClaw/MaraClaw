@@ -20,6 +20,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from app.config import get_settings
 from app.core.domain.users import UserRole
 from app.dao.admin_audit_dao import admin_audit_log_dao
+from app.dao.avatar_dao import avatar_dao
 from app.schemas.admin_audit import AdminAuditPageItem, AdminAuditPageOut
 
 MAX_CURSOR_LENGTH = 1024
@@ -122,7 +123,14 @@ async def list_admin_audit_page(
         limit=page_size,
         before=(position.created_at, position.id) if position is not None else None,
     )
-    items = [AdminAuditPageItem.model_validate(row) for row in rows[:page_size]]
+    visible = rows[:page_size]
+    avatars = await avatar_dao.urls_for(
+        None if scope.role == UserRole.PLATFORM_ADMIN else scope.tenant_id, user_ids=[row.actor_id for row in visible]
+    )
+    items = [
+        AdminAuditPageItem.model_validate(row).model_copy(update={"actor_avatar_url": avatars.of_user(row.actor_id)})
+        for row in visible
+    ]
     next_cursor = None
     if len(rows) > page_size:
         last = items[-1]

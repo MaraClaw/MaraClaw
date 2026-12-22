@@ -1,6 +1,6 @@
 from base64 import b64decode, urlsafe_b64encode
 from binascii import Error as Base64Error
-from typing import ClassVar, Literal, Self
+from typing import ClassVar, Literal, NotRequired, Self
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -131,6 +131,7 @@ class NotificationBroadcastHistoryItem(TypedDict):
     broadcast_id: UUID
     sender_id: UUID | None
     sender_name: str
+    sender_avatar_url: NotRequired[str | None]
     title: str
     body: str
     send_email: bool

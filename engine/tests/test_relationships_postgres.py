@@ -55,6 +55,46 @@ from app.services.agent_context import _load_relationships_from_db
 __all__ = ["access_cache_unavailable", "relationship_database", "statements"]
 
 
+async def test_linked_members_show_their_accounts_avatar_never_the_providers_photo(
+    relationship_database: RelationshipDatabase,
+) -> None:
+    data = relationship_database
+    elsewhere = await add_tenant("Elsewhere")
+    accounts = {
+        "Photographed": await add_user(data.tenant_id, "Photographed"),
+        "Plain": await add_user(data.tenant_id, "Plain"),
+        "Moved": await add_user(elsewhere, "Moved"),
+    }
+    for name in ("Photographed", "Moved"):
+        _ = await user_dao.update(db_obj=accounts[name], obj_in={"avatar_url": f"/api/avatars/{name}"})
+    for name in (*accounts, "Unlinked"):
+        member = await add_member(data.tenant_id, name, user_id=accounts[name].id if name in accounts else None)
+        _ = await agent_relationship_dao.create(
+            obj_in={"agent_id": data.agent.id, "member_id": member.id, "relation": "collaborator"}
+        )
+    async with connection_ctx() as db:
+        await db.execute("UPDATE org_members SET avatar_url = 'https://provider.example/photo.png'")
+
+    listed = (await data.client.get(data.path)).json()
+    page = (await data.client.get(data.path + "page")).json()["items"]
+    candidates = (await data.client.get(data.path + "member-candidates")).json()
+
+    for rows in (listed, page):
+        shown = {row["member"]["name"]: row["member"]["avatar_url"] for row in rows}
+        assert {name: shown[name] for name in (*accounts, "Unlinked")} == {
+            "Photographed": "/api/avatars/Photographed",
+            "Plain": accounts["Plain"].avatar_url,
+            "Moved": None,
+            "Unlinked": None,
+        }
+    offered = {candidate["name"]: candidate["avatar_url"] for candidate in candidates}
+    assert (offered["Photographed"], offered["Plain"], offered["Unlinked"]) == (
+        "/api/avatars/Photographed",
+        accounts["Plain"].avatar_url,
+        None,
+    )
+
+
 @pytest.mark.parametrize("same_member", [False, True])
 async def test_racing_adds_preserve_members_and_update_existing_identity(
     relationship_database: RelationshipDatabase, same_member: bool

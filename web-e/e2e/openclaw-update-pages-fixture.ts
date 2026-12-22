@@ -3,7 +3,7 @@ import { expect, type Page } from '@playwright/test'
 import type { AgentUpdate, OpenClawNotice } from '../src/lib/openclaw-updates-api'
 import { originalAgent, originalToken } from './session-fencing-fixture'
 
-export type NoticeRow = { readonly agent_id: string, readonly name: string, readonly status: string, readonly update: AgentUpdate }
+export type NoticeRow = { readonly agent_id: string, readonly name: string, readonly avatar_url?: string, readonly status: string, readonly update: AgentUpdate }
 
 export function noticeRow(
   index: number, update: AgentUpdate, agentId = `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,

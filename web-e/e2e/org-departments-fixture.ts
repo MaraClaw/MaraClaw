@@ -1,6 +1,7 @@
 import { expect, type Page } from '@playwright/test'
 import { z } from 'zod'
 
+import { avatarUrl, serveAvatarImages } from './avatar-fixture'
 import {
   originalCompany, originalToken, originalUser, prepareWorkspace, replacementCompany, replacementToken, replacementUser,
 } from './session-fencing-fixture'
@@ -10,12 +11,12 @@ export const orgDepartment: Department = { id: '9ddf213c-41cf-4bce-ad6d-363c2612
 export const siblingDepartment = { id: '8020bd61-452d-42cf-9695-5752abc129a2', name: 'Customer experience and business operations' }
 export const directoryPath = '/app/directory?tab=departments'
 export const orgMembers = [
-  { membership_id: '0c929328-fb2a-4b51-83fc-284bf606a040', display_name: 'Alex Morgan' },
+  { membership_id: '0c929328-fb2a-4b51-83fc-284bf606a040', display_name: 'Alex Morgan', avatar_url: avatarUrl(2) },
   { membership_id: '91efb1f0-503b-4bb4-8a40-4792f8a8c029', display_name: 'Alex Morgan' },
   { membership_id: '169eb789-1689-49c0-aa96-5da877a58036', display_name: null },
   { membership_id: '1dbec938-cfca-4c75-8dbf-3df663483b89', display_name: '   ' },
 ]
-type Roster = readonly { readonly membership_id: string, readonly display_name: string | null }[]
+type Roster = readonly { readonly membership_id: string, readonly display_name: string | null, readonly avatar_url?: string }[]
 
 /** `count` distinct members whose names sort in order, so a page reads as a run such as Member 051 to Member 100. */
 export function longRoster(count: number): Roster {
@@ -80,6 +81,7 @@ function rosterPage(department: string, members: Roster, url: URL) {
 
 export async function prepareOrgDepartments(page: Page, role = 'member', switchToken = replacementToken) {
   await prepareWorkspace(page, switchToken === originalToken ? { ...originalUser, tenant_id: replacementCompany.id } : replacementUser, switchToken)
+  await serveAvatarImages(page)
   const patches: { name: string }[] = []
   const rosterRequests: string[] = []
   const state = {

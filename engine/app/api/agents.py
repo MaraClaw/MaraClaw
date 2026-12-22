@@ -20,6 +20,7 @@ from app.core.permissions import (
     check_agent_access,
     compute_agent_access_decision,
     compute_agent_access_decisions,
+    editable_agent,
     is_agent_creator,
     list_visible_agents,
 )
@@ -436,6 +437,7 @@ async def get_agent_permissions(
                 "name": u.display_name or u.email or "User",
                 "username": u.display_name or u.email or "User",
                 "email": u.email,
+                "avatar_url": u.avatar_url or None,
                 "role": u.role,
                 "access_level": PermissionAccessLevel.MANAGE
                 if is_required
@@ -667,7 +669,7 @@ async def get_agent_permission_candidates(
                 "username": m.name or u.display_name or u.email or "User",
                 "email": m.email or (u.email if u else None),
                 "title": m.title or None,
-                "avatar_url": m.avatar_url or None,
+                "avatar_url": u.avatar_url or None,
             }
         )
 
@@ -682,15 +684,8 @@ async def update_agent(
     agent_id: uuid.UUID, data: AgentUpdate, current_user: UserRecord = Depends(get_current_user)
 ) -> AgentUpdatedResponse:
     """Update agent settings (creator or admin)."""
-    agent, _access = await check_agent_access(current_user, agent_id)
-
+    agent = await editable_agent(current_user, agent_id)
     is_admin = current_user.role in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN)
-
-    if not is_agent_creator(current_user, agent) and not is_admin:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="Only creator or admin can update agent settings"
-        )
-
     update_data = object_mapping_from(data.model_dump(exclude_unset=True))
 
     if "primary_model_id" in update_data or "fallback_model_id" in update_data:
@@ -764,16 +759,10 @@ async def update_agent(
     else:
         agent = await agent_dao.update(db_obj=agent, obj_in=update_data)
 
-    if "name" in update_data or "avatar_url" in update_data:
+    if "name" in update_data:
         p = await participant_dao.get_by_type_ref("agent", agent_id)
         if p:
-            p_updates: dict[str, object] = {}
-            if "name" in update_data:
-                p_updates["display_name"] = agent.name
-            if "avatar_url" in update_data:
-                p_updates["avatar_url"] = agent.avatar_url
-            if p_updates:
-                _ = await participant_dao.update(db_obj=p, obj_in=p_updates)
+            _ = await participant_dao.update(db_obj=p, obj_in={"display_name": agent.name})
 
     out_model = await _agent_to_out(agent, current_user)
     out = AgentUpdatedResponse(**agent_model_dump(out_model))

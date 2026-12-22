@@ -126,6 +126,7 @@ async def test_admin_feed_pages_every_tenant_post_and_flags_what_the_member_feed
         "author_id",
         "author_type",
         "author_name",
+        "author_avatar_url",
         "content",
         "likes_count",
         "comments_count",

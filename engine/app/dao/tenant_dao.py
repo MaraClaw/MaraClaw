@@ -51,6 +51,7 @@ class TenantUsageStats:
     total_tokens: int = 0
     cache_read_tokens_total: int = 0
     org_admin_email: str | None = None
+    org_admin_avatar_url: str | None = None
 
 
 _USAGE_STATS_SQL = f"""
@@ -61,7 +62,8 @@ SELECT t.id AS tenant_id,
        COALESCE(a.agent_running_count, 0) AS agent_running_count,
        COALESCE(a.total_tokens, 0) AS total_tokens,
        COALESCE(a.cache_read_tokens_total, 0) AS cache_read_tokens_total,
-       o.email AS org_admin_email
+       o.email AS org_admin_email,
+       NULLIF(o.avatar_url, '') AS org_admin_avatar_url
 FROM unnest(%(ids)s::uuid[]) AS t(id)
 LEFT JOIN (
     SELECT tenant_id, COUNT(*) AS user_count, COUNT(*) FILTER (WHERE is_active IS TRUE) AS active_user_count
@@ -73,7 +75,7 @@ LEFT JOIN (
     FROM agents WHERE tenant_id = ANY(%(ids)s) GROUP BY tenant_id
 ) a ON a.tenant_id = t.id
 LEFT JOIN (
-    SELECT DISTINCT ON (u.tenant_id) u.tenant_id, i.email
+    SELECT DISTINCT ON (u.tenant_id) u.tenant_id, i.email, u.avatar_url
     FROM users u JOIN identities i ON i.id = u.identity_id
     WHERE u.tenant_id = ANY(%(ids)s) AND u.role = '{UserRole.ORG_ADMIN}'
     ORDER BY u.tenant_id, u.created_at ASC NULLS LAST, u.id
@@ -324,6 +326,7 @@ class TenantDAO(BaseDAO[TenantRecord]):
                 total_tokens=int_from_row(row["total_tokens"]),
                 cache_read_tokens_total=int_from_row(row["cache_read_tokens_total"]),
                 org_admin_email=str_from_row_opt(row["org_admin_email"]),
+                org_admin_avatar_url=str_from_row_opt(row["org_admin_avatar_url"]),
             )
             for row in rows
         }

@@ -26,7 +26,10 @@ from app.records.workspace import WorkspaceEditLockRecord, WorkspaceFileRevision
 from app.schemas import content_response_catalog as catalog, content_response_files as file_contracts
 from app.services.storage_runtime.local import LocalStorageBackend
 from app.services.workspace_collaboration import WorkspaceWriteResult
+from avatar_fixtures import avatar_urls
 from openclaw_update_gate_fixtures import open_guest_write_gate
+
+__all__ = ["avatar_urls"]
 
 
 @pytest.fixture(autouse=True)
@@ -574,6 +577,7 @@ async def test_public_page_remains_html_with_security_headers(
     assert response.headers["x-content-type-options"] == "nosniff"
 
 
+@pytest.mark.usefixtures("avatar_urls")
 @pytest.mark.parametrize("operation", ["stats", "delete", "like", "unlike", "feed"])
 async def test_clawbook_transport_keeps_wrappers_and_existing_post_encoding(
     client: httpx.AsyncClient, actor: UserRecord, monkeypatch: pytest.MonkeyPatch, operation: str

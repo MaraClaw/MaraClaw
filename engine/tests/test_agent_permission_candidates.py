@@ -39,6 +39,7 @@ async def test_get_agent_permission_candidates_resolves_and_lazy_load_safety(mon
         status="active",
         user_id=member_1_user_id,
         email="member1@example.com",
+        avatar_url="https://provider.example/photo.png",
     )
     member_2 = OrgMemberRecord(
         id=uuid.uuid4(),
@@ -47,6 +48,7 @@ async def test_get_agent_permission_candidates_resolves_and_lazy_load_safety(mon
         status="active",
         user_id=None,
         email="member2@example.com",
+        avatar_url="https://provider.example/photo.png",
     )
 
     identity_1 = SimpleNamespace(email="member1@example.com")
@@ -56,6 +58,7 @@ async def test_get_agent_permission_candidates_resolves_and_lazy_load_safety(mon
         tenant_id=tenant_id,
         display_name="Member One",
         email="member1@example.com",
+        avatar_url="/api/avatars/one",
     )
 
     identity_2 = SimpleNamespace(email="member2@example.com")
@@ -65,6 +68,7 @@ async def test_get_agent_permission_candidates_resolves_and_lazy_load_safety(mon
         tenant_id=tenant_id,
         display_name="Member Two",
         email="member2@example.com",
+        avatar_url=None,
     )
 
     async def fake_list_permission_candidates(*, tenant_id, search=None, limit=50):
@@ -97,6 +101,8 @@ async def test_get_agent_permission_candidates_resolves_and_lazy_load_safety(mon
     assert result["users"][0]["username"] == "Member One"
     assert result["users"][1]["name"] == "Member Two"
     assert result["users"][1]["username"] == "Member Two"
+    # The account's avatar, or none: never the photo the identity provider sent for the member.
+    assert [user["avatar_url"] for user in result["users"]] == ["/api/avatars/one", None]
 
 
 def _unlinked_member(tenant_id: uuid.UUID) -> OrgMemberRecord:

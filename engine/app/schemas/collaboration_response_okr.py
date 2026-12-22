@@ -48,6 +48,7 @@ class GapPreviewMember(TypedDict):
     id: str
     type: Literal["user", "agent"]
     display_name: str
+    avatar_url: NotRequired[str | None]
 
 
 class OkrGapPreviewOut(TypedDict):

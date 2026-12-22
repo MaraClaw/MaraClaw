@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from uuid import UUID
 
 from app.dao.agent_dao import agent_dao
@@ -29,26 +30,38 @@ async def resolve_owner(tenant_id: UUID, owner_type: str, owner_id: UUID) -> UUI
     return None
 
 
-async def owner_names(tenant_id: UUID, objectives: Sequence[OKRObjectiveRecord]) -> dict[tuple[str, UUID], str]:
+@dataclass(frozen=True, slots=True)
+class ObjectiveOwner:
+    name: str
+    avatar_url: str | None
+
+
+async def objective_owners(
+    tenant_id: UUID, objectives: Sequence[OKRObjectiveRecord]
+) -> dict[tuple[str, UUID], ObjectiveOwner]:
+    """Who owns each objective, keyed by owner type and id; an owner of another company is absent.
+
+    An owner kept as an org member shows the avatar of the linked account, never the identity provider's photo.
+    """
     user_ids = {o.owner_id for o in objectives if o.owner_type == "user" and o.owner_id}
     agent_ids = {o.owner_id for o in objectives if o.owner_type == "agent" and o.owner_id}
     users = await user_dao.get_many_with_identity(list(user_ids)) if user_ids else {}
-    names = {
-        user.id: user.display_name or user.email or "User" for user in users.values() if user.tenant_id == tenant_id
+    owners = {
+        ("user", user.id): ObjectiveOwner(user.display_name or user.email or "User", user.avatar_url or None)
+        for user in users.values()
+        if user.tenant_id == tenant_id
     }
     missing = user_ids - users.keys()
     members = await org_member_dao.get_many(list(missing)) if missing else []
     linked_ids = [member.user_id for member in members if member.tenant_id == tenant_id and member.user_id]
     linked = await user_dao.get_many(linked_ids) if linked_ids else []
-    valid_linked = {user.id for user in linked if user.tenant_id == tenant_id}
-    names.update(
-        {
-            member.id: member.name
-            for member in members
-            if member.tenant_id == tenant_id and (not member.user_id or member.user_id in valid_linked)
-        }
-    )
+    accounts = {user.id: user for user in linked if user.tenant_id == tenant_id}
+    for member in members:
+        account = accounts.get(member.user_id) if member.user_id else None
+        if member.tenant_id == tenant_id and (not member.user_id or account):
+            owners["user", member.id] = ObjectiveOwner(member.name, (account.avatar_url or None) if account else None)
     agents = await agent_dao.get_many(list(agent_ids)) if agent_ids else []
-    user_names = {("user", owner_id): name for owner_id, name in names.items()}
-    user_names.update({("agent", agent.id): agent.name for agent in agents if agent.tenant_id == tenant_id})
-    return user_names
+    for agent in agents:
+        if agent.tenant_id == tenant_id:
+            owners["agent", agent.id] = ObjectiveOwner(agent.name, agent.avatar_url or None)
+    return owners

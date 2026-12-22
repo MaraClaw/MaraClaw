@@ -37,7 +37,8 @@ export async function navigateChat(page: Page, path: string) {
 export type SessionRow = {
   readonly id: string; readonly agent_id: string; readonly user_id: string; readonly title: string
   readonly source_channel: string; readonly is_primary: boolean; readonly writable: boolean; readonly created_at: string
-  readonly username?: string; readonly is_group?: boolean
+  readonly username?: string; readonly is_group?: boolean; readonly user_avatar_url?: string | null
+  readonly peer_agent_id?: string; readonly peer_agent_name?: string; readonly peer_agent_avatar_url?: string | null
   readonly last_message_at?: string; readonly message_count: number; readonly unread_count: number
 }
 export const sessionRow = (index: number, agent_id = originalAgent.id): SessionRow => ({

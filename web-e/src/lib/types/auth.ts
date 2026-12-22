@@ -7,7 +7,7 @@ export type { UserRole } from '../engine-contracts.generated.ts'
 export type SuggestedOrg = EngineSuggestedOrg
 export type IdentityOut = MemberIdentityOut
 export type UserOut = Pick<MemberAuthUser, 'id' | 'display_name' | 'role'> &
-  Partial<Pick<MemberAuthUser, 'identity_id' | 'created_at' | 'is_active' | 'must_change_password' | 'timezone'>> & {
+  Partial<Pick<MemberAuthUser, 'identity_id' | 'avatar_url' | 'created_at' | 'is_active' | 'must_change_password' | 'timezone'>> & {
     readonly email: string | null
     readonly tenant_id: string | null
     readonly email_verified: boolean

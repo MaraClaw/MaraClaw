@@ -6,9 +6,10 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import ClassVar, final, override
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from app.core.cache_contracts import SessionCacheObservation
+from app.core.domain.avatars import UserAvatar
 from app.core.domain.users import UserRole
 from app.core.json_types import (
     int_from_row,
@@ -25,6 +26,7 @@ from app.core.session_cache import (
     set_cached_user,
 )
 from app.core.single_flight import SingleFlight
+from app.dao.avatar_dao import builtin_avatar_url
 from app.dao.base import BaseDAO, as_uuid
 from app.dao.board_release_sql import release_user_from_boards
 from app.dao.mention_patterns import like_patterns
@@ -155,6 +157,12 @@ class UserDAO(BaseDAO[UserRecord]):
         )
     }
     record_factory = staticmethod(_user_record_from_row)
+
+    @override
+    async def create(self, *, obj_in: Mapping[str, object]) -> UserRecord:
+        user_id = uuid_from_row(obj_in["id"]) if "id" in obj_in else uuid4()
+        avatar_url = builtin_avatar_url(UserAvatar.for_id(user_id))
+        return await super().create(obj_in={"avatar_url": avatar_url, **obj_in, "id": user_id})
 
     def _identity_select(self) -> str:
         return ", ".join(f"i.{col} AS i_{col}" for col in _IDENTITY_COLUMNS)

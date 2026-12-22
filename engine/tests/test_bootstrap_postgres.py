@@ -1,6 +1,6 @@
 import os
 import re
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -18,6 +18,7 @@ from psycopg.rows import DictRow, dict_row
 
 from advisory_lock_fixtures import held_advisory_lock, wait_for_advisory_waiters
 from app.config import get_settings
+from app.core.domain.avatars import AgentAvatar, BuiltinAvatar, UserAvatar
 from app.core.domain.channels import ChannelType
 from app.core.domain.gateway import GatewayMessageStatus
 from app.core.domain.users import UserRole
@@ -25,6 +26,7 @@ from app.core.json_types import int_from_row
 from app.core.row_memo import clear_row_memo
 from app.core.security import check_generations, create_access_token, load_user_from_access_token
 from app.dao.agent_dao import agent_dao
+from app.dao.avatar_dao import builtin_avatar_url
 from app.dao.channel_config_dao import channel_config_dao
 from app.dao.gateway_message_dao import gateway_message_dao
 from app.dao.trigger_dao import trigger_execution_dao
@@ -1522,6 +1524,54 @@ async def test_legacy_tenants_without_the_boards_switch_are_upgraded_in_place(sc
         {"slug": "legacy-a", "boards_enabled": True},
         {"slug": "legacy-b", "boards_enabled": False},
     ]
+
+
+@pytest.mark.parametrize(
+    ("avatars", "insert", "update", "select"),
+    [
+        (
+            AgentAvatar,
+            insert_agent,
+            "UPDATE agents SET id = %(id)s, avatar_url = %(url)s WHERE id = %(old)s",
+            "SELECT id, avatar_url FROM agents WHERE id = ANY(%(ids)s)",
+        ),
+        (
+            UserAvatar,
+            lambda db, company, _creator: member(db, company),
+            "UPDATE users SET id = %(id)s, avatar_url = %(url)s WHERE id = %(old)s",
+            "SELECT id, avatar_url FROM users WHERE id = ANY(%(ids)s)",
+        ),
+    ],
+    ids=["agents", "accounts"],
+)
+async def test_rows_older_than_avatars_get_the_builtin_one_of_their_id_once(
+    schema_db: DbConnection,
+    avatars: type[BuiltinAvatar],
+    insert: Callable[[DbConnection, UUID, UUID], Awaitable[UUID]],
+    update: str,
+    select: str,
+) -> None:
+    # Given a database from before avatars: an empty address, another site's, one a page can show, and none.
+    await bootstrap_db.main()
+    company = await insert_tenant(schema_db)
+    creator = await member(schema_db, company)
+    # The last byte of an id decides the avatar, so these reach every one of them, from both ends of the range.
+    ids = [UUID(bytes=uuid4().bytes[:15] + bytes([last])) for last in (*range(24), *range(232, 256))]
+    old_addresses = ("", "https://sso.example/photo.png", "/kept", *(None for _ in ids[3:]))
+    for row_id, address in zip(ids, old_addresses, strict=True):
+        old = await insert(schema_db, company, creator)
+        await schema_db.execute(update, {"id": row_id, "url": address, "old": old})
+    await schema_db.execute("DROP TABLE avatar_images")
+
+    # When bootstrap upgrades it, Then each gets the avatar the application would have given it.
+    await bootstrap_db.main()
+    upgraded = {row_id: builtin_avatar_url(avatars.for_id(row_id)) for row_id in ids} | {ids[2]: "/kept"}
+    assert {row["id"]: row["avatar_url"] for row in await schema_db.fetchall(select, {"ids": ids})} == upgraded
+
+    # When bootstrap reruns, Then it touches none.
+    await schema_db.execute(update, {"id": ids[3], "url": None, "old": ids[3]})
+    await bootstrap_db.main()
+    assert (await schema_db.fetchall(select, {"ids": [ids[3]]}))[0]["avatar_url"] is None
 
 
 async def test_deactivation_writers_revoke_earlier_sessions_and_activation_never_does(

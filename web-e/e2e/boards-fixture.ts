@@ -113,7 +113,7 @@ export async function prepareBoards(page: Page, options: Partial<BoardsState> = 
         const added = state.candidates.find((item) => item.user_id === user_id)
         if (!manages || !added) return reply(422, { detail: code('invalid_board_user', 'This person cannot be put on a board', { user_id }) })
         state.candidates = state.candidates.filter((item) => item !== added)
-        const person = member(0, added.display_name, { user_id, email: added.email })
+        const person = member(0, added.display_name, { user_id, email: added.email, avatar_url: added.avatar_url })
         state.members = [...state.members, person]
         return reply(201, person)
       }

@@ -99,6 +99,7 @@ async def test_live_tied_pages_return_every_complete_objective_once(okr_postgres
     for i, item in zip(expected_indices, seen, strict=True):
         assert [kr.id for kr in item.key_results] == kr_ids(i)
         assert item.owner_name == (None if i % 3 == 1 else f"{'Agent' if i % 3 == 0 else 'User'} {i}")
+        assert item.owner_avatar_url == (None if i % 3 == 1 else f"/api/avatars/{item.owner_name}")
 
 
 @pytest.mark.parametrize(

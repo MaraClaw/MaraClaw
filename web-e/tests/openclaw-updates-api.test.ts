@@ -8,7 +8,7 @@ import { getAgentOpenClawUpdate, getOpenClawUpdatePage, upgradeAgentOpenClaw } f
 import { agentId, notice, run, update } from './openclaw-update-fixture.ts'
 import { assertForwardsCancellation } from './cancellation-fixture.ts'
 
-const agents = [{ agent_id: agentId, name: 'Helper', status: 'stopped', update }]
+const agents = [{ agent_id: agentId, name: 'Helper', avatar_url: '/api/avatars/helper', status: 'stopped', update }]
 
 test('a notice page parses the notice, its agents and the continuation, and encodes the cursor it sends', async (t) => {
   // Given

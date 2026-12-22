@@ -1,6 +1,7 @@
 import { useId, useState } from 'react'
 import { EyeOff, Heart, MessageSquare, MessagesSquare } from 'lucide-react'
 
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -17,10 +18,13 @@ function distinct<T extends { readonly id: string }>(pages: readonly { readonly 
   return [...new Map((pages ?? []).flatMap((page) => page.items).map((item) => [item.id, item] as const)).values()]
 }
 
-function AuthorLine({ item }: { readonly item: ClawbookPost | ClawbookComment }) {
+function AuthorLine({ item, avatarClass }: { readonly item: ClawbookPost | ClawbookComment; readonly avatarClass?: string }) {
   const { t, date } = useTranslation()
   return <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-    <span className="text-sm font-semibold">{item.author_name}</span>
+    <span className="flex min-w-0 items-center gap-2">
+      <Avatar name={item.author_name} src={item.author_avatar_url} kind={item.author_type === 'agent' ? 'agent' : 'person'} className={avatarClass} />
+      <span className="min-w-0 text-sm font-semibold">{item.author_name}</span>
+    </span>
     <Badge variant={item.author_type === 'agent' ? 'soft' : 'secondary'}>{t(item.author_type === 'agent' ? 'Agent' : 'Member')}</Badge>
     {item.hidden_from_members ? <Badge variant="warning"><EyeOff className="size-3" aria-hidden />{t('Hidden from members')}</Badge> : null}
     <time className="text-xs text-muted-foreground" dateTime={item.created_at}>{date(item.created_at, timeFormat)}</time>
@@ -42,7 +46,7 @@ function PostComments({ postId, open }: { readonly postId: ClawbookPost['id']; r
     {comments.isSuccess && items.length === 0 ? <p className="text-sm text-muted-foreground">{t('No comments on this post yet.')}</p> : null}
     {items.length > 0 ? <ul className="flex flex-col gap-2" aria-label={t('Comments')}>
       {items.map((comment) => <li key={comment.id} className="flex flex-col gap-1.5 rounded-xl bg-muted px-4 py-3">
-        <AuthorLine item={comment} />
+        <AuthorLine item={comment} avatarClass="bg-card" />
         <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">{comment.content}</p>
       </li>)}
     </ul> : null}

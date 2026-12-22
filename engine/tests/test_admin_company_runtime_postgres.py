@@ -66,6 +66,7 @@ async def _agents(world: CompanyWorld, count: int, first: int = 1):
                 "tenant_id": company,
                 "creator_id": owner,
                 "name": f"Agent {number}",
+                "avatar_url": f"/api/avatars/{number}",
                 "status": "running",
                 "container_id": f"guest-{number}",
                 "api_key_hash": "private-api-hash",
@@ -111,11 +112,11 @@ async def test_inventory_id_pages_batch_sql_and_owner_refresh(world, client, ins
         response = await client.get(path, headers=world.headers, params=params)
         assert response.status_code == 200
         page = CompanyRuntimePageOut.model_validate_json(response.content)
-        observed.extend(item.agent_id for item in page.items)
+        observed.extend((item.agent_id, item.avatar_url) for item in page.items)
         cursor = page.next_cursor
         if cursor is None:
             break
-    assert observed == [agent.id for agent in agents]
+    assert observed == [(agent.id, f"/api/avatars/{agent.id.int}") for agent in agents]
     await world.db.execute("UPDATE users SET is_active=false WHERE id=%(id)s", {"id": owner})
     refreshed = await client.get(path, headers=world.headers, params={"limit": 2})
     assert [item["blocking_codes"] for item in refreshed.json()["items"]] == [["owner_inactive"], ["owner_inactive"]]

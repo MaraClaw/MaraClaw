@@ -26,6 +26,7 @@ from app.core.domain.agents import (
     PermissionGrantScope,
 )
 from app.core.domain.approvals import ApprovalAction, ApprovalExecutionOutcome, ApprovalStatus
+from app.core.domain.avatars import AgentAvatar, UserAvatar
 from app.core.domain.channels import ChannelType
 from app.core.domain.focus import FocusKind, FocusStatus
 from app.core.domain.notifications import BroadcastJobStatus
@@ -60,6 +61,7 @@ from app.records.organization_plan import (
     OrganizationStorageLimitBytes,
     OrganizationWorkspaceDiskBytes,
 )
+from app.schemas.avatars import AvatarOut
 from app.schemas.chat_wire import CHAT_SERVER_EVENT_ADAPTER, ChatEventType, ChatRejectionReason
 from app.schemas.organization_admission import OrganizationAdmissionAcknowledgment
 from app.schemas.organization_billing import OrganizationBillingErrorResponse, OrganizationBillingInvoiceDetail
@@ -131,6 +133,7 @@ AUDITED_HTTP_MODULES = frozenset(
 ENUM_TYPES: tuple[type[StrEnum | IntEnum], ...] = (
     ActivityAction,
     AgentAccessReason,
+    AgentAvatar,
     AgentPermissionScope,
     AgentSharingMode,
     AgentStatus,
@@ -150,6 +153,7 @@ ENUM_TYPES: tuple[type[StrEnum | IntEnum], ...] = (
     TaskStatus,
     TaskType,
     TriggerExecutionStatus,
+    UserAvatar,
     UserRole,
     NotificationKind,
     CancelReason,
@@ -227,7 +231,7 @@ def explicit_schemas() -> dict[str, JsonValue]:
     schemas["OrganizationAdmissionAcknowledgment"] = OrganizationAdmissionAcknowledgment.model_json_schema(
         ref_template="#/components/schemas/{model}"
     )
-    # Multipart upload (unaudited) and the app-level domain exception handler.
-    for model in (OrganizationBillingInvoiceDetail, OrganizationBillingErrorResponse):
+    # Multipart uploads (unaudited) and the app-level domain exception handler.
+    for model in (AvatarOut, OrganizationBillingInvoiceDetail, OrganizationBillingErrorResponse):
         schemas[model.__name__] = model.model_json_schema(ref_template="#/components/schemas/{model}")
     return schemas

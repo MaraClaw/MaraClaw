@@ -9,6 +9,7 @@ import { AdmissionAccessGate } from '@/components/layout/admission-access-gate'
 import { NavIcon, type NavIconName } from '@/components/layout/nav-icon'
 import { RequestErrorToast } from '@/components/request-error-toast'
 import { ThemeToggle } from '@/components/theme-toggle'
+import { Avatar } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { useAuth } from '@/hooks/use-auth'
 import { useAdmissionAccess } from '@/hooks/use-admission-access'
@@ -144,7 +145,15 @@ function AppShellFrame() {
           ))}
         </nav>
         <div className="border-t border-border p-3">
-          <p className="truncate px-2 text-xs text-muted-foreground">{user?.email}</p>
+          {user ? (
+            <div className="flex items-center gap-2 px-1">
+              <Avatar name={user.display_name || user.email || ''} src={user.avatar_url} kind="person" />
+              <div className="min-w-0 leading-tight">
+                {user.display_name ? <p className="truncate text-sm font-medium" title={user.display_name}>{user.display_name}</p> : null}
+                {user.email ? <p className="truncate text-xs text-muted-foreground" title={user.email}>{user.email}</p> : null}
+              </div>
+            </div>
+          ) : null}
           <div className="mt-2 flex items-center gap-1">
             <ThemeToggle />
             <Button variant="ghost" size="sm" className="flex-1" onClick={scope.effect(logout)}>

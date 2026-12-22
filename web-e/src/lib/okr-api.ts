@@ -25,7 +25,7 @@ const okrGapPreviewSchema = OkrGapPreviewOutSchema.extend({
   })
 }).transform(({ total, members_without_okr, last_outreach_error }) => ({
   total,
-  members_without_okr: members_without_okr.map(({ id, type, display_name }) => ({ id, type, display_name })),
+  members_without_okr: members_without_okr.map(({ id, type, display_name, avatar_url }) => ({ id, type, display_name, avatar_url })),
   last_outreach_error: last_outreach_error && {
     message: last_outreach_error.message, timestamp: last_outreach_error.timestamp, is_read: last_outreach_error.is_read,
   },

@@ -5,6 +5,7 @@ import { organizationAdmission } from '../tests/organization-admission-fixtures.
 import { capacityPaymentSettingsRequestSchema, capacityPaymentSettingsSchema, type CapacityOrder } from '../src/lib/capacity-api.ts'
 import { organizationAdmissionDecisionSchema } from '../src/lib/organization-admissions-api.ts'
 import type { CompanyRuntimePageOut } from '../src/lib/engine-contracts.generated.ts'
+import { avatarsReply, type SyntheticAvatars } from './synthetic-avatars.ts'
 import { boardsReply, type SyntheticBoards } from './synthetic-boards.ts'
 import { company, rosterReply, type SyntheticRoster } from './synthetic-roster.ts'
 
@@ -30,7 +31,7 @@ export function syntheticState(actor: Actor = 'platform_admin', theme: 'light' |
     theme,
     user: {
       id: operator.id, identity_id: '33333333-3333-4333-8333-333333333333',
-      email: 'operator@example.test', display_name: operator.displayName, avatar_url: null,
+      email: 'operator@example.test', display_name: operator.displayName, avatar_url: null as string | null,
       role: platform || actor === 'anonymous' ? 'platform_admin' : actor,
       is_platform_admin: platform, tenant_id: platform ? null : company.id,
       is_genesis: actor === 'genesis_platform_admin',
@@ -47,6 +48,7 @@ export function syntheticState(actor: Actor = 'platform_admin', theme: 'light' |
     capacityQueue: new Map<string, CapacityQueuePage>(),
     capacityQueueRequests: [] as { status: string | null; cursor: string | null; offset: string | null; limit: string | null }[],
     runtime: null as CompanyRuntimePageOut | null,
+    avatars: null as SyntheticAvatars | null,
     roster: null as SyntheticRoster | null,
     boards: null as SyntheticBoards | null,
     paymentSettings: capacityPaymentSettingsSchema.parse({
@@ -68,6 +70,11 @@ export async function installSyntheticApi(context: BrowserContext, baseURL: stri
     const method = request.method()
     const path = url.pathname
     if (url.origin === new URL(baseURL).origin && !/^\/(api|ws|p)(\/|$)/.test(path)) return route.continue()
+    // Before the request is recorded: an upload has no JSON body to read.
+    const pictured = state.avatars && path.startsWith('/api/avatars/')
+      ? avatarsReply(state.avatars, request, path, state.user, [...(state.roster?.users ?? []), ...(state.roster?.platformAdmins ?? [])])
+      : null
+    if (pictured) return route.fulfill(pictured)
     state.requests.push({ method, path, body: request.postData() ? request.postDataJSON() : null })
     const boarded = state.boards ? boardsReply(state.boards, method, url, request) : null
     if (boarded?.status === 204) return route.fulfill({ status: 204 })

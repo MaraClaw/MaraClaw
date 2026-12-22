@@ -11,6 +11,9 @@ import { AgentDeletionRequest } from '@/components/agent-deletion-request'
 import { AgentRuntimeLossNotice } from '@/components/agent-runtime-loss-notice'
 import { AgentSetupStatus } from '@/components/agent-setup-status'
 import { AgentLifecycleStatus } from '@/components/agent-lifecycle-status'
+import { AvatarEditor } from '@/components/avatar-editor'
+import { BuiltinAvatarPicker } from '@/components/builtin-avatar-picker'
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -23,11 +26,18 @@ import { useAgentExpiry } from '@/hooks/use-agent-expiry'
 import { agentLifecycleKey } from '@/hooks/agent-lifecycle-options'
 import { agentUpdateKey } from '@/hooks/openclaw-update-options'
 import { useOpenClawUpdate } from '@/hooks/use-openclaw-update'
+import { chooseAgentAvatar, removeAgentAvatar, uploadAgentAvatar } from '@/lib/avatars-api'
+import { agentAvatarNames } from '@/lib/builtin-avatar-names'
+import { AgentAvatarValues, type AgentAvatar } from '@/lib/engine-contracts.generated'
+import { userFacingRequestError } from '@/lib/http'
 import { getAgentMetrics, startAgent, stopAgent, updateAgent, type AgentOut } from '@/lib/workspace-api'
 import type { AgentLifecycle } from '@/lib/agent-lifecycle-api'
 import { canRequestAgentDeletion, lifecycleStartBlock } from '@/lib/agent-lifecycle-policy'
 import { stopAnsweredBusy } from '@/lib/agent-runtime-loss'
 import { AgentGogcli } from './agent-gogcli'
+
+/** Every other list that draws an agent; the agent itself is under its own key. */
+const avatarQueryKeys = [['agents'], ['sessions'], ['boards'], ['clawbook'], ['okr'], ['openclaw-update-detail']] as const
 
 export function AgentSettingsPage() {
   const { t: translate, owned, formatNumber } = useTranslation()
@@ -39,6 +49,7 @@ export function AgentSettingsPage() {
   const upgrading = openclaw.gate === 'upgrading'
   const isCreator = user?.id === agent.creator_id
   const isOrgAdmin = user?.role === 'org_admin'
+  const canEdit = isCreator || isOrgAdmin
   const canManage = agent.access_level === 'manage' || isCreator
   const setup = useAgentSetup(agent.id, canManage)
   const lifecycle = useAgentLifecycle(agent.id, canManage)
@@ -93,12 +104,31 @@ export function AgentSettingsPage() {
       toast.error(translate("Only the creator or an admin can update this agent"))
     },
   })
+  const avatar = useMutation({
+    mutationFn: (image: Blob | AgentAvatar | null) => {
+      if (image === null) return removeAgentAvatar(agent.id)
+      return typeof image === 'string' ? chooseAgentAvatar(agent.id, image) : uploadAgentAvatar(agent.id, image)
+    },
+    onSuccess(_, image) {
+      toast.success(translate(image === null ? "Image removed" : "Image saved"))
+      for (const queryKey of avatarQueryKeys) void queryClient.invalidateQueries({ queryKey })
+      // Held until this page shows the change, so the editor never offers to remove an image that is gone.
+      return queryClient.invalidateQueries({ queryKey: ['agent', agent.id] })
+    },
+    onError(error, image) {
+      toast.error(userFacingRequestError(error, translate(image === null ? "Unable to remove the image. Try again." : "Unable to save the image. Try again.")))
+    },
+  })
+  const storeAvatar = (image: Blob | AgentAvatar | null) => avatar.mutateAsync(image).then(() => true, () => false)
 
   return (
     <div className="mx-auto max-w-xl space-y-4 p-6">
       <div>
         <div className="flex flex-wrap items-center gap-2">
-          <h1 className="font-display text-xl font-semibold">{agent.name}</h1>
+          <div className="flex min-w-0 items-center gap-3">
+            <Avatar name={agent.name} src={agent.avatar_url} kind="agent" size="md" />
+            <h1 className="min-w-0 font-display text-xl font-semibold wrap-anywhere">{agent.name}</h1>
+          </div>
           <Badge variant="soft" aria-label={translate("Recorded runtime status")}>{owned(agent.status)}</Badge>
           {expired ? <Badge>{translate("Expired")}</Badge> : null}
           {agent.access_level ? <Badge variant="soft">{owned(agent.access_level)}</Badge> : null}
@@ -143,6 +173,11 @@ export function AgentSettingsPage() {
         ) : null}
       </div>
 
+      {canEdit ? (
+        <AvatarEditor name={agent.name} src={agent.avatar_url} kind="agent" onSave={storeAvatar} onRemove={() => storeAvatar(null)}>
+          <BuiltinAvatarPicker kind="agent" avatars={AgentAvatarValues} nameOf={(name) => translate(agentAvatarNames[name])} src={agent.avatar_url} onChoose={storeAvatar} />
+        </AvatarEditor>
+      ) : null}
       <div className="space-y-2">
         <Label htmlFor="hb-hours">{translate("Active hours")}</Label>
         <Input
@@ -152,7 +187,7 @@ export function AgentSettingsPage() {
           disabled={!isCreator}
         />
       </div>
-      {isCreator || isOrgAdmin ? (
+      {canEdit ? (
         <Button onClick={() => save.mutate()} disabled={save.isPending || upgrading}>
           {translate("Save")}</Button>
       ) : (

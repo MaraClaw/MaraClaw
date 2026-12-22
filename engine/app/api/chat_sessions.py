@@ -48,6 +48,7 @@ class SessionOut(BaseModel):
     agent_id: str
     user_id: str
     username: str | None = None
+    user_avatar_url: str | None = None
     source_channel: str = "web"  # web / feishu / discord / slack / agent
     title: str
     created_at: str
@@ -59,6 +60,7 @@ class SessionOut(BaseModel):
     # Agent-to-agent session fields
     peer_agent_id: str | None = None
     peer_agent_name: str | None = None
+    peer_agent_avatar_url: str | None = None
     participant_type: str = "user"  # 'user' | 'agent'
     # Group chat session fields
     is_group: bool = False
@@ -149,16 +151,20 @@ async def _all_scope_outs(
 
     user_ids = list({s.user_id for s in sessions if not s.is_group and s.source_channel != "agent" and s.user_id})
     user_names: dict[str, str] = {}
+    user_avatars: dict[str, str | None] = {}
     if user_ids:
         async with connection_ctx() as conn:
+            # Someone who joined another company keeps their name here, not the avatar they show there.
             rows = await conn.fetchall(
-                "SELECT u.id, COALESCE(NULLIF(u.display_name, ''), NULLIF(i.email, ''), 'User') AS display "
+                "SELECT u.id, COALESCE(NULLIF(u.display_name, ''), NULLIF(i.email, ''), 'User') AS display, "
+                "CASE WHEN u.tenant_id IS NULL OR u.tenant_id = %(tenant)s THEN u.avatar_url END AS avatar_url "
                 "FROM users u JOIN identities i ON u.identity_id = i.id "
                 "WHERE u.id = ANY(%(ids)s)",
-                {"ids": user_ids},
+                {"ids": user_ids, "tenant": current_user.tenant_id},
             )
         for row in rows:
             user_names[str(row["id"])] = str_from_row(row.get("display"), "Unknown") or "Unknown"
+            user_avatars[str(row["id"])] = str_from_row(row.get("avatar_url")) or None
 
     agent_ids_to_fetch: set[uuid.UUID] = set()
     for s in sessions:
@@ -166,14 +172,18 @@ async def _all_scope_outs(
             agent_ids_to_fetch.add(s.agent_id)
             agent_ids_to_fetch.add(s.peer_agent_id)
     agent_names: dict[str, str] = {}
+    agent_avatars: dict[str, str | None] = {}
     if agent_ids_to_fetch:
         async with connection_ctx() as conn:
             rows = await conn.fetchall(
-                "SELECT id, name FROM agents WHERE id = ANY(%(ids)s)",
-                {"ids": list(agent_ids_to_fetch)},
+                "SELECT id, name, "
+                "CASE WHEN tenant_id IS NULL OR tenant_id = %(tenant)s THEN avatar_url END AS avatar_url "
+                "FROM agents WHERE id = ANY(%(ids)s)",
+                {"ids": list(agent_ids_to_fetch), "tenant": current_user.tenant_id},
             )
         for row in rows:
             agent_names[str(row["id"])] = str_from_row(row.get("name"), "Agent") or "Agent"
+            agent_avatars[str(row["id"])] = str_from_row(row.get("avatar_url")) or None
 
     for session in sessions:
         count = message_counts.get(str(session.id), 0)
@@ -181,8 +191,10 @@ async def _all_scope_outs(
             continue
 
         display = None
+        user_avatar_url = None
         peer_agent_id = None
         peer_agent_name = None
+        peer_agent_avatar_url = None
         participant_type = "user"
 
         if session.source_channel == "agent" and session.peer_agent_id:
@@ -191,11 +203,13 @@ async def _all_scope_outs(
             a1_name = agent_names.get(str(session.agent_id), "Agent")
             a2_name = agent_names.get(str(session.peer_agent_id), "Agent")
             peer_agent_name = a2_name
+            peer_agent_avatar_url = agent_avatars.get(peer_agent_id)
             display = f"Agent {a1_name} - {a2_name}"
         elif session.is_group:
             display = session.group_name or session.title or "Group Chat"
         else:
             display = user_names.get(str(session.user_id), "Unknown")
+            user_avatar_url = user_avatars.get(str(session.user_id))
 
         out.append(
             SessionOut(
@@ -203,6 +217,7 @@ async def _all_scope_outs(
                 agent_id=str(session.agent_id),
                 user_id=str(session.user_id),
                 username=display,
+                user_avatar_url=user_avatar_url,
                 source_channel=session.source_channel,
                 title=session.title,
                 created_at=session.created_at.isoformat() if session.created_at else "",
@@ -213,6 +228,7 @@ async def _all_scope_outs(
                 writable=_writable_for(session, current_user),
                 peer_agent_id=peer_agent_id,
                 peer_agent_name=peer_agent_name,
+                peer_agent_avatar_url=peer_agent_avatar_url,
                 participant_type="group" if session.is_group else participant_type,
                 is_group=session.is_group,
                 group_name=session.group_name,
@@ -248,6 +264,7 @@ async def _mine_scope_outs(
                 id=str(session.id),
                 agent_id=str(session.agent_id),
                 user_id=str(session.user_id),
+                user_avatar_url=current_user.avatar_url or None,
                 source_channel=session.source_channel,
                 title=session.title,
                 created_at=session.created_at.isoformat() if session.created_at else "",

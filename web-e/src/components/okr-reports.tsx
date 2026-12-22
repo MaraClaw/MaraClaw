@@ -1,6 +1,7 @@
 import { useTranslation } from '@/hooks/use-translation'
 import { useRef, useState } from 'react'
 import { toast } from 'sonner'
+import { Avatar } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useMutation, useQuery, useWorkspaceSession } from '@/hooks/session-workspace'
@@ -100,8 +101,9 @@ export function OkrReports({ isAdmin, enabled }: { readonly isAdmin: boolean; re
             {formatNumber(gaps.data.total)} {translate("tracked members without an OKR this period.")}</p> : <p role="status" className="text-sm text-muted-foreground">{translate("Loading members without OKRs…")}</p>}
           <ul className="min-h-5 space-y-1 text-sm">
             {(gaps.data?.members_without_okr ?? []).map((member) => (
-              <li key={`${member.type}-${member.id}`}>
-                {member.display_name} <span className="text-muted-foreground">{owned(member.type)}</span>
+              <li key={`${member.type}-${member.id}`} className="flex items-center gap-2">
+                <Avatar name={member.display_name} src={member.avatar_url} kind={member.type === 'agent' ? 'agent' : 'person'} />
+                <span className="min-w-0">{member.display_name} <span className="text-muted-foreground">{owned(member.type)}</span></span>
               </li>
             ))}
           </ul>

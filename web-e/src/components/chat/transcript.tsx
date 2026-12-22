@@ -5,11 +5,14 @@ import type { ChatTranscriptViewport } from '@/hooks/use-chat-scroll'
 import { Button } from '@/components/ui/button'
 import type { ChatLine } from '@/lib/chat/transcript'
 import { cn } from '@/lib/utils'
+import { AgentReply, type ChatSpeaker } from './agent-reply'
 import { ChatMessageContent } from './message-content'
 
 
 type RowProps = {
   readonly agentId: string
+  /** The agent the replies are from; null when the conversation has more than one. */
+  readonly speaker: ChatSpeaker | null
   readonly line: ChatLine
   readonly entry: string
   readonly slow: boolean
@@ -17,13 +20,13 @@ type RowProps = {
   readonly onRetry: (line: ChatLine) => void
 }
 
-const TranscriptRow = memo(function TranscriptRow({ agentId, line, entry, slow, socketStopped, onRetry }: RowProps) {
+const TranscriptRow = memo(function TranscriptRow({ agentId, speaker, line, entry, slow, socketStopped, onRetry }: RowProps) {
   const { t: translate, formatDate } = useTranslation()
   const date = line.created_at ? new Date(line.created_at) : null
   const hasTime = date !== null && Number.isFinite(date.getTime())
   const accepted = line.role === 'user' && !line.pending && (line.delivery === 'accepted'
     || (line.delivery === undefined && line.fromHistory && Boolean(line.message_id)))
-  return <article data-chat-entry={entry} className={cn(
+  const bubble = <article data-chat-entry={entry} className={cn(
     'text-sm whitespace-pre-wrap',
     line.role === 'user' ? 'chat-bubble chat-user-bubble ml-auto mr-2 rounded-tr-none'
       : line.role === 'assistant' ? 'chat-bubble chat-agent-bubble ml-2 rounded-tl-none'
@@ -41,6 +44,7 @@ const TranscriptRow = memo(function TranscriptRow({ agentId, line, entry, slow, 
       {accepted ? <CheckCheck role="img" aria-label={translate('Accepted')} className="size-3.5 shrink-0" /> : null}
     </div> : null}
   </article>
+  return line.role === 'assistant' ? <AgentReply speaker={speaker}>{bubble}</AgentReply> : bubble
 })
 
 function MeasuredRow({ id, viewport, children }: { readonly id: string; readonly viewport: ChatTranscriptViewport; readonly children: React.ReactNode }) {

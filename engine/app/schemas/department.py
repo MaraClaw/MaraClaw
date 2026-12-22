@@ -104,6 +104,7 @@ class DepartmentMemberOut(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
     membership_id: UUID
     display_name: str
+    avatar_url: str | None = None
 
 
 class DepartmentMembersOut(BaseModel):

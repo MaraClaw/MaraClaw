@@ -22,6 +22,8 @@ from app.db.errors import LockNotAvailableError
 from app.services import board_writes
 from app.services.board_agent_access import AgentRefusal, AgentRefusedError, Granted, agent_grant
 from app.services.board_comments import create_agent_comment
+from app.services.board_moves import move_ticket_as_agent
+from app.services.board_tickets import patch_ticket_as_agent
 from board_agent_pg_fixtures import handed
 from board_tickets_pg_fixtures import Tickets, people_scenario, tickets
 from test_board_tickets_postgres import Hold, holds, wait_for_a_waiter
@@ -128,3 +130,21 @@ async def test_a_mention_taken_back_while_the_write_waits_for_the_board_row_refu
     assert refused.value.reason is AgentRefusal.NO_MENTION
     assert await tickets.count("board_comments") == 0
     assert await tickets.version() == version
+
+
+async def test_an_agents_comment_shows_the_agent_and_its_ticket_edits_and_moves_the_tickets_author(tickets: Tickets):
+    # Given an agent handed a ticket of a person who has an avatar.
+    agent, ticket = await handed(tickets)
+    await tickets.s.db.execute("UPDATE users SET avatar_url = '/api/avatars/' || display_name")
+    await tickets.s.db.execute("UPDATE agents SET avatar_url = '/api/avatars/agent'")
+    await tickets.s.db.execute("UPDATE board_tickets SET author_id = %s", (tickets.id("ba"),))
+    grant = await granted(agent, ticket)
+
+    # When the agent comments on the ticket, edits it and moves it.
+    comment = await create_agent_comment(grant, "Done")
+    edited = await patch_ticket_as_agent(grant, title="Shipped", description=None)
+    moved = await move_ticket_as_agent(grant, tickets.done, None)
+
+    # Then the comment shows the agent and the ticket still shows the person.
+    assert comment.author_avatar_url == "/api/avatars/agent"
+    assert (edited.author_avatar_url, moved.ticket.author_avatar_url) == ("/api/avatars/ba", "/api/avatars/ba")

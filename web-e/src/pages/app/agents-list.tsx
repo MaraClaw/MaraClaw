@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom'
 
 import { RequestErrorToast } from '@/components/request-error-toast'
 import { AgentAccessExplanation } from '@/components/agent-access-explanation'
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -58,7 +59,10 @@ export function AgentsListPage() {
             <Card className="h-full transition-colors hover:border-primary/40">
               <CardHeader>
                 <CardTitle className="flex items-center justify-between gap-2 text-base">
-                  <span className="truncate">{agent.name}</span>
+                  <span className="flex min-w-0 items-center gap-3">
+                    <Avatar name={agent.name} src={agent.avatar_url} kind="agent" size="md" />
+                    <span className="truncate">{agent.name}</span>
+                  </span>
                   <Badge variant="soft">{owned(agent.status)}</Badge>
                 </CardTitle>
               </CardHeader>

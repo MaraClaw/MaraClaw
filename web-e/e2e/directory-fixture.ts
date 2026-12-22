@@ -1,11 +1,12 @@
 import { expect, type Page } from '@playwright/test'
 
 import type { DirectoryUser } from '../src/lib/directory-api'
+import { avatarUrl } from './avatar-fixture'
 import { prepareOrgDepartments } from './org-departments-fixture'
 import { originalToken, originalUser, replacementToken } from './session-fencing-fixture'
 
 export const dana = {
-  ...originalUser, display_name: 'Dana Woods', email: 'dana@example.test', title: 'Product engineer', role: 'org_admin',
+  ...originalUser, display_name: 'Dana Woods', email: 'dana@example.test', title: 'Product engineer', role: 'org_admin', avatar_url: avatarUrl(1),
 } satisfies DirectoryUser
 export const rowan = {
   ...originalUser, id: '49926b42-c074-4aa1-9aa1-54f0adbf70b9',

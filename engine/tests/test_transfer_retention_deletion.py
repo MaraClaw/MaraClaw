@@ -7,6 +7,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app.api import agents, tenants
 from app.core.security import get_current_user
+from app.dao.tenant_dao import tenant_dao
 from app.db.session import bind_crud_connection
 from app.services import tenant_provisioning
 from company_admission_fixtures import AdmissionScenario
@@ -30,9 +31,10 @@ async def test_retained_transfer_blocks_deletion_before_teardown(
     if resource == "agent":
         await scenario.db.execute("UPDATE agents SET access_mode='company' WHERE id=%(id)s", {"id": agent_id})
     if resource == "source_tenant":
-        await scenario.db.execute(
-            "UPDATE tenants SET is_default_end_user_org=false WHERE id=%(id)s", {"id": scenario.source_id}
-        )
+        # Through the DAO: the deletion reads the company from the shared cache, which a plain UPDATE leaves stale.
+        source = await tenant_dao.get(scenario.source_id)
+        assert source is not None
+        _ = await tenant_dao.update(db_obj=source, obj_in={"is_default_end_user_org": False})
     app = FastAPI()
     app.include_router(agents.router, prefix="/api", dependencies=[Depends(bind_crud_connection)])
     app.include_router(tenants.router, prefix="/api", dependencies=[Depends(bind_crud_connection)])

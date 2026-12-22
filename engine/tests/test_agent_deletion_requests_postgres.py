@@ -72,6 +72,7 @@ async def test_request_trims_reason_notifies_reviewers_without_the_private_reaso
     assert set(body["agent"]) == {
         "id",
         "name",
+        "avatar_url",
         "role_description",
         "access_mode",
         "status",
@@ -351,6 +352,31 @@ async def test_detail_records_company_admin_views_only(deletion_scenario: Deleti
     reviewer = await scenario.call("oa2", "GET", f"/agent-deletion-requests/{request_id}")
     assert reviewer.json()["viewer"] == {"can_approve": True, "has_viewed": True, "has_approved": False}
     assert (await scenario.call("other", "GET", f"/agent-deletion-requests/{request_id}")).status_code == 404
+
+
+async def test_avatars_belong_to_the_people_and_agent_still_in_the_company(deletion_scenario: DeletionScenario):
+    scenario = deletion_scenario
+    for who in ("owner", "oa2"):
+        await scenario.set_user(who, avatar_url=f"/api/avatars/{who}")
+    agent_id, request_id = await _pending(scenario)
+    await scenario.db.execute("UPDATE agents SET avatar_url = '/api/avatars/bot' WHERE id = %(id)s", {"id": agent_id})
+    body = (await scenario.approve("oa2", request_id)).json()
+    [listed] = (await scenario.call("genesis", "GET", "/agent-deletion-requests")).json()["items"]
+    for summary in (body, listed):
+        assert summary["requester"]["avatar_url"] == "/api/avatars/owner"
+        assert summary["agent_avatar_url"] == "/api/avatars/bot"
+    assert body["agent"]["avatar_url"] == "/api/avatars/bot"
+    assert body["agent"]["creator"]["avatar_url"] == "/api/avatars/owner"
+    assert [approval["avatar_url"] for approval in body["approvals"]] == ["/api/avatars/oa2"]
+    # The deleted agent and the reviewer who joined another company keep their names, not their avatars.
+    await scenario.set_user("oa2", tenant_id=scenario.foreign_tenant_id)
+    after = (await scenario.approve("genesis", request_id)).json()
+    assert after["status"] == "executed"
+    assert (after["agent_name"], after["agent_avatar_url"], after["agent"]) == ("Ops Bot", None, None)
+    assert [(approval["display_name"], approval["avatar_url"]) for approval in after["approvals"]] == [
+        ("oa2", None),
+        ("genesis", scenario["genesis"].avatar_url),
+    ]
 
 
 async def test_rolled_back_execution_keeps_agent_and_defers_cleanup(deletion_scenario: DeletionScenario):

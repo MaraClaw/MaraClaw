@@ -87,6 +87,7 @@ def agent(actor: UserRecord, monkeypatch: pytest.MonkeyPatch) -> AgentRecord:
     )
     for module in (agents, relationships, advanced):
         monkeypatch.setattr(module, "check_agent_access", AsyncMock(return_value=(record, "manage")))
+    monkeypatch.setattr(agents, "editable_agent", AsyncMock(return_value=record))
     monkeypatch.setattr(agents, "_lazy_reset_token_counters", AsyncMock(return_value=False))
     monkeypatch.setattr(agents, "get_runtime_loss", AsyncMock(return_value=None))
     monkeypatch.setattr(onboarding, "is_onboarded", AsyncMock(return_value=False))
@@ -405,7 +406,10 @@ async def test_missing_okr_preview_is_one_bounded_read_without_the_roster_or_war
     okr_agent_id = agent.id if tracked else None
     period = (date(2026, 10, 1), date(2026, 12, 31))
     listed = tuple(
-        GapMember(uuid4(), "agent" if index % 2 else "user", f"Name {index}") for index in range(GAP_PREVIEW_LIMIT)
+        GapMember(
+            uuid4(), "agent" if index % 2 else "user", f"Name {index}", f"/api/avatars/{index}" if index else None
+        )
+        for index in range(GAP_PREVIEW_LIMIT)
     )
     gap_preview = AsyncMock(return_value=GapPreview(total=57, members=listed))
     failure = AsyncMock(
@@ -423,7 +427,13 @@ async def test_missing_okr_preview_is_one_bounded_read_without_the_roster_or_war
     payload = TypeAdapter(OkrGapPreviewOut).validate_json(response.content)
     assert payload["total"] == 57
     assert payload["members_without_okr"] == [
-        {"id": str(member.id), "type": member.type, "display_name": member.display_name} for member in listed
+        {
+            "id": str(member.id),
+            "type": member.type,
+            "display_name": member.display_name,
+            "avatar_url": member.avatar_url,
+        }
+        for member in listed
     ]
     assert payload["last_outreach_error"] == (
         {"message": "failure", "timestamp": "", "is_read": False} if tracked else None

@@ -54,6 +54,7 @@ def run(
 
 class AgentFields(TypedDict, total=False):
     name: str
+    avatar_url: str | None
     tenant_id: uuid.UUID | None
     status: str
     container_id: str | None
@@ -261,7 +262,8 @@ async def test_unknown_notice_is_404_and_a_lost_insert_race_replays_the_winner(c
 
 async def test_notice_page_lists_only_accessible_agents_with_their_own_state(client, actor, monkeypatch):
     shown = notice(mandatory=True)
-    managed, shared, hidden = agent(name="Mine"), agent(name="Shared"), agent(name="Foreign", tenant_id=uuid.uuid4())
+    managed, shared = agent(name="Mine", avatar_url="/api/avatars/mine"), agent(name="Shared")
+    hidden = agent(name="Foreign", tenant_id=uuid.uuid4())
     levels = {managed.id: "manage", shared.id: "use", hidden.id: None}
     monkeypatch.setattr(service.openclaw_update_notice_dao, "get", AsyncMock(return_value=shown))
     monkeypatch.setattr(service, "list_visible_agents", AsyncMock(return_value=[managed, shared, hidden]))
@@ -279,6 +281,7 @@ async def test_notice_page_lists_only_accessible_agents_with_their_own_state(cli
         (str(managed.id), "Mine", "running", True, True),
         (str(shared.id), "Shared", "running", False, True),
     ]
+    assert [a["avatar_url"] for a in body["agents"]] == ["/api/avatars/mine", None]
     assert str(hidden.id) not in response.text
 
 

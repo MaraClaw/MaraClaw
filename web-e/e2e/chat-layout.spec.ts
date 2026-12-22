@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { expectAvatarInitials } from './avatar-fixture'
 import { readOnlySession, chatPath, message, prepareChat } from './chat-identity-fixture'
 import { originalAgent } from './session-fencing-fixture'
 
@@ -36,6 +37,11 @@ for (const width of [390, 1440, 1920]) {
             width: element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
             cap: 42 * parseFloat(getComputedStyle(document.documentElement).fontSize) }
         })
+        // The agent's avatar stands above its bubble, whose place and width stay as they are without one.
+        await expect(thread.getByText('OA', { exact: true })).toHaveCount(4)
+        for (const entry of ['agent-short', 'agent-multiline', 'agent-unbroken', 'bubble-assistant']) {
+          await expectAvatarInitials(thread.locator(`[data-transcript-row]:has([data-chat-entry="${entry}"])`), 'OA')
+        }
         for (const entry of ['bubble-short', 'bubble-multiline', 'bubble-unbroken', 'agent-short', 'agent-multiline', 'agent-unbroken', 'bubble-tool']) {
           const row = page.locator(`[data-chat-entry="${entry}"]`)
           const geometry = await row.evaluate((element) => {

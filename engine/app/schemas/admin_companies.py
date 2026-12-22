@@ -42,6 +42,7 @@ class CompanyStats(CompanyOption):
     total_tokens: int = 0
     cache_read_tokens_total: int = 0
     org_admin_email: str | None = None
+    org_admin_avatar_url: str | None = None
     tier: OrganizationPlanId
     phone: str | None = None
 
@@ -133,6 +134,7 @@ class CompanyRuntimeAgentOut(BaseModel):
 
     agent_id: uuid.UUID
     name: str
+    avatar_url: str | None = None
     creator_id: uuid.UUID
     recorded_status: AgentStatus
     recorded_container_id: str | None
@@ -184,6 +186,7 @@ class CompanyTierOwnerOverage(BaseModel):
 
     user_id: uuid.UUID
     display_name: str | None
+    avatar_url: str | None = None
     agents_count: int
     limit: int
     overage: int
@@ -194,6 +197,7 @@ class CompanyTierRunningGuest(BaseModel):
 
     agent_id: uuid.UUID
     name: str
+    avatar_url: str | None = None
     container_id: str
 
 

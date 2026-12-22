@@ -88,9 +88,10 @@ async def add_agent(
 ) -> UUID:
     agent_id = uuid4()
     await db.execute(
-        "INSERT INTO agents (id, name, role_description, creator_id, tenant_id, max_triggers, min_poll_interval_min, "
-        "webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes, status, container_id, "
-        "created_at) VALUES (%(id)s, 'A', '', %(creator)s, %(tenant)s, 20, 5, 5, %(mode)s, %(level)s, 240, "
+        "INSERT INTO agents (id, name, avatar_url, role_description, creator_id, tenant_id, max_triggers, "
+        "min_poll_interval_min, webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes, "
+        "status, container_id, created_at) VALUES (%(id)s, 'A', '/api/avatars/a', '', %(creator)s, %(tenant)s, 20, 5, 5, "
+        "%(mode)s, %(level)s, 240, "
         "'running', 'old', %(created)s)",
         {
             "id": agent_id,
@@ -202,6 +203,7 @@ async def test_pages_concatenate_to_the_legacy_view_and_match_every_single_read(
     legacy = await service.notice_detail(world.viewer, world.mandatory)
     expected = [row.model_dump(mode="json") for row in legacy.agents]
     assert len(expected) == ACCESSIBLE
+    assert {row["avatar_url"] for row in expected} == {"/api/avatars/a"}
     assert await pages.walk(world.mandatory, limit) == expected
     for row in expected:
         found = await agent_dao.get(UUID(row["agent_id"]))

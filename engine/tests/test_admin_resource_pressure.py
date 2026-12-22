@@ -29,6 +29,7 @@ from app.dao.agent_resource_pressure_episode_dao import (
     TenantPressureAggregate,
     TenantResourcePeak,
 )
+from app.dao.avatar_dao import AvatarUrls
 from app.dao.user_dao import FreshPrincipal, user_dao
 from app.records.agent_resource_pressure_episode import (
     AgentResourcePressureEpisodeRecord,
@@ -50,7 +51,10 @@ from app.services import (
     agent_resource_pressure_summary_page as summary_page,
     agent_resource_pressure_tickets as tickets,
 )
+from avatar_fixtures import avatar_urls
 from user_roster_export_fixtures import TicketRedis
+
+__all__ = ["avatar_urls"]
 
 BASE = "/api/admin/resource-pressure"
 NOW = datetime(2026, 11, 13, 12, 0, tzinfo=UTC)
@@ -271,18 +275,20 @@ def _listing(name: str, *, tenant: str = "Acme", agent_id: UUID | None = None) -
 
 
 async def test_the_real_episode_page_serializes_rows_and_rejects_a_bad_cursor(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, avatar_urls: AsyncMock
 ):
     agent_id = uuid4()
     store = Listing([_listing("Ops", agent_id=agent_id)])
     monkeypatch.setattr(report, "agent_resource_pressure_episode_dao", store)
+    avatar_urls.return_value = AvatarUrls({}, {agent_id: "/api/avatars/ops"})
 
     page = await client.get(BASE + "/episodes", params={"resource": "cpu"})
     bad = await client.get(BASE + "/episodes", params={"cursor": "garbage"})
 
     assert page.status_code == 200
     (item,) = page.json()["items"]
-    assert item["agent_id"] == str(agent_id)
+    assert (item["agent_id"], item["agent_avatar_url"]) == (str(agent_id), "/api/avatars/ops")
+    avatar_urls.assert_awaited_once_with(None, agent_ids=[agent_id])
     assert (item["tenant_name"], item["tier"], item["resource"], item["kind"]) == ("Acme", "max", "cpu", "threshold")
     assert (item["limit_value"], item["peak_value"], item["sample_count"], item["ended_at"]) == (1500, 1450, 1, None)
     assert item["detail"] == {"tier_limit": 1500}

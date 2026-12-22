@@ -14,7 +14,8 @@ One statement answers both, so the count and the names describe the same audienc
 * a relationship row that names another company's member or agent tracks no one;
 * when there is no OKR agent, or it tracks no login and no agent, every live agent and every login of the company
   joins the audience;
-* the audience lists a person or agent once however many relationship rows name it, as the full list does.
+* the audience lists a person or agent once however many relationship rows name it, as the full list does;
+* a person shows the avatar of their login while it is in the company, never the photo an identity provider sent.
 
 Tracked people come first, then tracked agents, then the company's agents and logins; the full list leaves its order
 among agents and logins to the database, so the preview orders those by id.
@@ -50,6 +51,7 @@ class GapMember:
     id: UUID
     type: GapMemberType
     display_name: str
+    avatar_url: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +97,7 @@ _PEOPLE = (
 
 _TRACKED_AGENTS = (
     "tracked_agents AS ("
-    "SELECT a.id, a.name, r.id AS sort_id "
+    "SELECT a.id, a.name, a.avatar_url, r.id AS sort_id "
     "FROM agent_agent_relationships r JOIN agents a ON a.id = r.target_agent_id "
     f"WHERE r.agent_id = %(okr_agent_id)s AND {_LIVE_AGENT})"
 )
@@ -111,19 +113,21 @@ _FALLBACK = (
 # `section`, `bucket` and `sort_id` the display order.
 _AUDIENCE = (
     "audience AS ("
-    "SELECT 'user' AS kind, member_id AS id, name AS display_name, user_id AS alias_id, 0 AS section, bucket, sort_id "
-    "FROM people "
-    "UNION ALL SELECT 'agent', id, name, NULL, 1, 0, sort_id FROM tracked_agents "
-    "UNION ALL SELECT 'agent', a.id, a.name, NULL, 2, 0, a.id FROM agents a CROSS JOIN fallback f "
+    "SELECT 'user' AS kind, p.member_id AS id, p.name AS display_name, u.avatar_url, p.user_id AS alias_id, "
+    "0 AS section, p.bucket, p.sort_id "
+    "FROM people p LEFT JOIN users u ON u.id = p.user_id AND u.tenant_id = %(tenant_id)s "
+    "UNION ALL SELECT 'agent', id, name, avatar_url, NULL, 1, 0, sort_id FROM tracked_agents "
+    "UNION ALL SELECT 'agent', a.id, a.name, a.avatar_url, NULL, 2, 0, a.id FROM agents a CROSS JOIN fallback f "
     f"WHERE f.applies AND {_LIVE_AGENT} "
-    "UNION ALL SELECT 'user', u.id, COALESCE(NULLIF(u.display_name, ''), NULLIF(i.email, ''), 'User'), NULL, 3, 0, u.id "
+    "UNION ALL SELECT 'user', u.id, COALESCE(NULLIF(u.display_name, ''), NULLIF(i.email, ''), 'User'), u.avatar_url, "
+    "NULL, 3, 0, u.id "
     "FROM users u LEFT JOIN identities i ON i.id = u.identity_id CROSS JOIN fallback f "
     "WHERE f.applies AND u.tenant_id = %(tenant_id)s)"
 )
 
 _MISSING = (
     "missing AS ("
-    "SELECT DISTINCT ON (kind, id) kind, id, display_name, section, bucket, sort_id FROM audience a "
+    "SELECT DISTINCT ON (kind, id) kind, id, display_name, avatar_url, section, bucket, sort_id FROM audience a "
     "WHERE NOT EXISTS (SELECT 1 FROM covered c WHERE c.owner_id = a.id) "
     "AND NOT EXISTS (SELECT 1 FROM covered c WHERE c.owner_id = a.alias_id) "
     "ORDER BY kind, id, section, bucket, sort_id)"
@@ -136,7 +140,7 @@ def gap_preview_statement(covered_owners: str) -> str:
     return (
         f"WITH covered AS (SELECT DISTINCT owner_id FROM ({covered_owners}) owners), "
         f"{_TRACKED}, {_KEYED}, {_PEOPLE}, {_TRACKED_AGENTS}, {_FALLBACK}, {_AUDIENCE}, {_MISSING} "
-        "SELECT kind, id, display_name, count(*) OVER () AS total FROM missing "
+        "SELECT kind, id, display_name, avatar_url, count(*) OVER () AS total FROM missing "
         "ORDER BY section, bucket, sort_id LIMIT %(limit)s"
     )
 
@@ -158,7 +162,12 @@ def gap_preview_from_rows(rows: Sequence[Mapping[str, object]]) -> GapPreview:
     if not rows:
         return GapPreview(0, ())
     members = tuple(
-        GapMember(uuid_from_row(row["id"]), _MEMBER_TYPES[str_from_row(row["kind"])], str_from_row(row["display_name"]))
+        GapMember(
+            uuid_from_row(row["id"]),
+            _MEMBER_TYPES[str_from_row(row["kind"])],
+            str_from_row(row["display_name"]),
+            str_from_row(row["avatar_url"]) or None,
+        )
         for row in rows
     )
     return GapPreview(int_from_row(rows[0]["total"]), members)

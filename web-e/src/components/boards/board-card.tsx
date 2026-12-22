@@ -2,9 +2,9 @@ import { draggable } from '@atlaskit/pragmatic-drag-and-drop/adapter/element-ada
 import { GripVerticalIcon } from 'lucide-react'
 import { memo, useEffect, useRef, useState } from 'react'
 
-import { BoardAvatar } from '@/components/boards/board-avatar'
 import { BoardMoveMenu } from '@/components/boards/board-move-menu'
 import { useBoardView } from '@/components/boards/board-view-context'
+import { Avatar } from '@/components/ui/avatar'
 import { useTranslation } from '@/hooks/use-translation'
 import { ticketDragData } from '@/lib/board-drag'
 import type { BoardTicketCardOut } from '@/lib/board-tickets-api'
@@ -49,7 +49,7 @@ export const BoardCard = memo(function BoardCard({ ticket }: { readonly ticket: 
         {ticket.assignee === null ? null : <span className="sr-only">{translate('Assigned to {name}', { name: ticket.assignee.display_name })}</span>}
       </button>
       <div className="flex shrink-0 items-center gap-1 pr-1 pl-1">
-        {ticket.assignee === null ? null : <BoardAvatar name={ticket.assignee.display_name} src={ticket.assignee.avatar_url} />}
+        {ticket.assignee === null ? null : <Avatar name={ticket.assignee.display_name} src={ticket.assignee.avatar_url} kind="person" />}
         <BoardMoveMenu ticket={ticket} />
       </div>
     </article>

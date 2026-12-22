@@ -127,6 +127,30 @@ async def test_reports_arriving_between_requests_never_duplicate_or_hide_a_membe
     assert (refreshed.items[0].status, refreshed.items[0].content) == ("revised", "Rewritten")
 
 
+async def test_members_show_their_accounts_avatar_never_the_providers_photo(okr_daily_postgres: OKRPostgres) -> None:
+    seeded = okr_daily_postgres
+    moved = str(human_id(1))
+    for statement in (
+        "UPDATE org_members SET avatar_url = 'https://provider.example/photo.png'",
+        "UPDATE users SET avatar_url = '/api/avatars/' || id",
+        "UPDATE agents SET avatar_url = '/api/avatars/' || id",
+    ):
+        await seeded.db.execute(statement)
+    await seeded.db.execute(
+        "UPDATE users SET tenant_id = (SELECT id FROM tenants WHERE id <> %(tenant)s) WHERE id = %(id)s",
+        {"tenant": seeded.tenant_id, "id": human_id(1)},
+    )
+
+    seen = await _walk(seeded, DAILY_DAY, 50)
+    posted = await seeded.client.post(DAILY_PATH, json={"report_date": OTHER_DAY.isoformat(), "content": "Shipped"})
+
+    unlinked = {str(UUID(int=200_000 + i)) for i in range(0, HUMANS + 1, 5)}
+    for item in seen:
+        assert item.avatar_url == (None if item.member_id in {*unlinked, moved} else f"/api/avatars/{item.member_id}")
+    assert seen == await _full_read(seeded, DAILY_DAY)
+    assert posted.json()["avatar_url"] == f"/api/avatars/{posted.json()['member_id']}"
+
+
 async def test_duplicate_relationship_rows_never_repeat_a_member(okr_daily_postgres: OKRPostgres) -> None:
     await okr_daily_postgres.db.execute(
         "INSERT INTO agent_relationships (id, agent_id, member_id, relation, description) "

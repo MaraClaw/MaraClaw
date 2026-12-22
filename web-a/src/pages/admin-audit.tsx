@@ -5,6 +5,7 @@ import { useForm } from 'react-hook-form'
 import { z } from 'zod'
 
 import { ErrorToast } from '@/components/error-toast'
+import { Avatar } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { RefreshButton } from '@/components/ui/refresh-button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -145,7 +146,10 @@ export function AdminAuditPage() {
                       <h3 className="min-w-0 font-semibold">{event.action}</h3>
                       <p className="text-sm text-muted-foreground">{event.created_at ? <time dateTime={event.created_at}>{date(event.created_at, timeFormat)}</time> : t('Time unavailable')}</p>
                     </div>
-                    <p className="text-sm text-muted-foreground">{event.actor_email ?? t('Actor unavailable')} <span>({event.actor_role})</span></p>
+                    <p className="flex items-center gap-2 text-sm text-muted-foreground">
+                      {event.actor_email ? <Avatar name={event.actor_email} src={event.actor_avatar_url} kind="person" /> : null}
+                      <span className="min-w-0">{event.actor_email ?? t('Actor unavailable')} <span>({event.actor_role})</span></span>
+                    </p>
                     <p className="text-sm">{t('Target: {target}', { target: `${event.target_type} / ${event.target_id ?? t('ID unavailable')}` })}</p>
                     <details className="min-w-0 border-t border-border pt-1">
                       <summary className="min-h-11 cursor-pointer content-center rounded-md py-2 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{t('View event details')}</summary>

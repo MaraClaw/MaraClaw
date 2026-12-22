@@ -190,7 +190,7 @@ async def list_company_members(tenant_id: uuid.UUID) -> list[CompanyMember]:
             member_type="user",
             member_id=user.id,
             display_name=user.display_name,
-            avatar_url=user.avatar_url,
+            avatar_url=user.avatar_url or None,
             group_label=user.title or "Members",
         )
         for user in users
@@ -200,7 +200,7 @@ async def list_company_members(tenant_id: uuid.UUID) -> list[CompanyMember]:
             member_type="agent",
             member_id=agent.id,
             display_name=agent.name,
-            avatar_url=agent.avatar_url,
+            avatar_url=agent.avatar_url or None,
             group_label="Digital Employees",
         )
         for agent in agents
@@ -238,7 +238,7 @@ async def list_tracked_okr_members(tenant_id: uuid.UUID) -> list[CompanyMember]:
             member_type="agent",
             member_id=agent.id,
             display_name=agent.name,
-            avatar_url=agent.avatar_url,
+            avatar_url=agent.avatar_url or None,
             group_label="Digital Employees",
         )
         for agent in agents

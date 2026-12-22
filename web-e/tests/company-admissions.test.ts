@@ -65,7 +65,7 @@ for (const status of ['pending', 'approved', 'rejected', 'withdrawn'] as const) 
   test(`detail parses the persisted ${status} result and encodes its id`, async (context) => {
     // Given
     const detail = {
-      ...summary, status, applicant: { id: 'member', email: 'member@example.test' },
+      ...summary, status, applicant: { id: 'member', email: 'member@example.test', avatar_url: '/api/avatars/member' },
       source_tenant: { id: 'source', name: 'KABERs' }, decided_by_user_id: null,
     }
     context.mock.method(globalThis, 'fetch', async (path: string) => {

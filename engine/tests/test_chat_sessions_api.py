@@ -285,7 +285,9 @@ async def test_only_company_admins_view_other_users_session_messages(monkeypatch
 async def test_create_session_resumes_the_callers_own_conversation(monkeypatch):
     user_id = uuid.uuid4()
     agent_id = uuid.uuid4()
-    current_user: Any = SimpleNamespace(id=user_id, role="member", tenant_id=uuid.uuid4())
+    current_user: Any = SimpleNamespace(
+        id=user_id, role="member", tenant_id=uuid.uuid4(), avatar_url="/api/avatars/member"
+    )
     canonical = ChatSessionRecord(
         id=uuid.uuid4(),
         agent_id=agent_id,
@@ -315,6 +317,7 @@ async def test_create_session_resumes_the_callers_own_conversation(monkeypatch):
     ensure.assert_awaited_with(agent_id, user_id)
     assert (first.id, first.agent_id, first.user_id) == (str(canonical.id), str(agent_id), str(user_id))
     assert (first.source_channel, first.is_primary, first.writable, first.message_count) == ("web", True, True, 0)
+    assert first.user_avatar_url == "/api/avatars/member"
 
 
 @pytest.mark.parametrize("source_channel", ["web", "agent"])
@@ -487,7 +490,7 @@ class _SessionStore:
 
 
 def _viewer(role: str = "member", *, creator: bool = False) -> tuple[Any, Any]:
-    viewer = SimpleNamespace(id=uuid.uuid4(), role=role, tenant_id=uuid.uuid4())
+    viewer = SimpleNamespace(id=uuid.uuid4(), role=role, tenant_id=uuid.uuid4(), avatar_url=None)
     agent = SimpleNamespace(id=uuid.uuid4(), creator_id=viewer.id if creator else uuid.uuid4())
     return viewer, agent
 

@@ -591,6 +591,20 @@ async def test_the_summary_suggests_a_tier_from_episodes_recorded_under_the_curr
     assert by_name["Acme"].oom_count == 1
 
 
+async def test_the_episode_page_shows_the_agents_avatar_in_every_company(deletion_scenario: DeletionScenario):
+    scenario = deletion_scenario
+    agents = await _seed_report(scenario)
+    await scenario.db.execute("UPDATE agents SET avatar_url = '/api/avatars/' || id WHERE id = %s", (agents["one"],))
+
+    page = await report.episode_page(EpisodeFilters(), cursor=None, limit=10)
+
+    assert {item.agent_id: item.agent_avatar_url for item in page.items} == {
+        agents["one"]: f"/api/avatars/{agents['one']}",
+        agents["two"]: None,
+        None: None,
+    }
+
+
 async def test_the_csv_export_pages_through_every_episode_once(
     deletion_scenario: DeletionScenario, monkeypatch: pytest.MonkeyPatch
 ):
@@ -855,7 +869,11 @@ async def test_tier_preview_reads_real_capacity_owner_usage_and_running_guests_w
 ):
     scenario = deletion_scenario
     running = await scenario.agent("owner", status="stopped")
-    await scenario.db.execute("UPDATE agents SET container_id = 'tier-running' WHERE id = %(id)s", {"id": running})
+    await scenario.db.execute(
+        "UPDATE agents SET container_id = 'tier-running', avatar_url = '/api/avatars/ops' WHERE id = %(id)s",
+        {"id": running},
+    )
+    await scenario.set_user("owner", avatar_url="/api/avatars/owner")
     _ = await scenario.agent("owner")
     _ = await scenario.agent("owner")
 
@@ -874,8 +892,12 @@ async def test_tier_preview_reads_real_capacity_owner_usage_and_running_guests_w
         0,
         1,
     )
-    assert [(owner.user_id, owner.overage) for owner in preview.owners_over_limit] == [(scenario["owner"].id, 1)]
-    assert [(guest.agent_id, guest.container_id) for guest in preview.running_guests] == [(running, "tier-running")]
+    assert [(owner.user_id, owner.avatar_url, owner.overage) for owner in preview.owners_over_limit] == [
+        (scenario["owner"].id, "/api/avatars/owner", 1)
+    ]
+    assert [(guest.agent_id, guest.avatar_url, guest.container_id) for guest in preview.running_guests] == [
+        (running, "/api/avatars/ops", "tier-running")
+    ]
     assert preview.guest_observation_available is True
     assert (await tenant_dao.tiers_for([scenario.tenant_id]))[scenario.tenant_id] is OrganizationPlanId.ULTRA
     assert scenario.runtime_calls == []

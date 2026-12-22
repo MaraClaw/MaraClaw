@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { LANGUAGE_STORAGE_KEY } from '../src/lib/i18n/translation'
-import { chatPath, complete, firstSession, message, navigateChat, peerMember, prepareChat, readOnlySession, sessionRow } from './chat-identity-fixture'
+import { avatarUrl, expectAvatarImage, expectAvatarInitials, serveAvatarImages } from './avatar-fixture'
+import { chatPath, complete, firstSession, message, navigateChat, peerMember, prepareChat, readOnlySession, secondSession, sessionRow } from './chat-identity-fixture'
 import { originalAgent, originalUser } from './session-fencing-fixture'
 import { prepareVideoChat, videoAttachment, videoMessage } from './attachment-video-fixture'
 
@@ -202,4 +203,53 @@ test('a lookup the engine refuses leaves a URL-opened session read-only', async 
   await expect(page.getByRole('textbox', { name: `Message ${originalAgent.name}` })).toHaveCount(0)
   expect(chat.lookups).toEqual([missing])
   expect(chat.sockets).toEqual([])
+})
+
+test('replies carry the agent’s picture, and a conversation between two agents names no speaker', async ({ page }) => {
+  // Given
+  const chat = await prepareChat(page, [message('own-question', 'A question', 'user'), message('own-reply', 'An answer')])
+  await page.route(`**/api/agents/${originalAgent.id}`, (route) => route.fulfill({ json: { ...originalAgent, avatar_url: avatarUrl(1) } }))
+  await serveAvatarImages(page)
+  // When
+  await page.goto(chatPath())
+  const socket = await chat.socket()
+  // Then only the agent's side carries it, finished or still streaming
+  const thread = page.locator('.chat-thread')
+  await expectAvatarImage(thread.locator('[data-transcript-row]').filter({ hasText: 'An answer' }), avatarUrl(1))
+  await expect(thread.locator('[data-transcript-row]').filter({ hasText: 'A question' }).locator('img')).toHaveCount(0)
+  socket.route.send(JSON.stringify({ type: 'chunk', turn_id: '11111111-1111-4111-8111-111111111111', seq: 0, content: 'Streaming' }))
+  await expect(page.locator('article[aria-live="polite"]')).toContainText('Streaming')
+  await expect(thread.locator('img')).toHaveCount(2)
+  // When the member opens the conversation of two agents
+  await navigateChat(page, chatPath(secondSession))
+  // Then its replies carry no picture and no initials
+  await expect(page.getByText('Current second session', { exact: true })).toBeVisible()
+  await expect(thread.locator('img')).toHaveCount(0)
+  await expect(thread.getByText('OA', { exact: true })).toHaveCount(0)
+})
+
+test('listed conversations show the colleague or the other agent, and nobody for a group, your own, or one this agent is the other side of', async ({ page }) => {
+  // Given
+  const chat = await prepareChat(page, [], { role: 'org_admin' })
+  await serveAvatarImages(page)
+  chat.setSessions([
+    { ...sessionRow(1), user_id: peerMember.id, username: peerMember.username, user_avatar_url: avatarUrl(1) },
+    { ...sessionRow(2), user_id: peerMember.id, username: 'Rowan Chen', user_avatar_url: null },
+    { ...sessionRow(3), source_channel: 'agent', username: 'Agent Helper - Scout', peer_agent_name: 'Scout', peer_agent_avatar_url: avatarUrl(2) },
+    { ...sessionRow(4), is_group: true, username: 'Sales group', user_avatar_url: avatarUrl(1) },
+    { ...sessionRow(5), user_avatar_url: avatarUrl(1) },
+    { ...sessionRow(6), source_channel: 'agent', username: 'Agent Atlas - Original', peer_agent_id: originalAgent.id, peer_agent_name: originalAgent.name, peer_agent_avatar_url: avatarUrl(3) },
+  ])
+  await page.goto(ownPath)
+  await chat.socket()
+  // When
+  const conversations = await openConversations(page)
+  // Then
+  await expectAvatarImage(conversations.getByRole('link', { name: /^Peer member/ }), avatarUrl(1))
+  await expectAvatarInitials(conversations.getByRole('link', { name: /^Rowan Chen/ }), 'RC')
+  await expectAvatarImage(conversations.getByRole('link', { name: /^Agent Helper - Scout/ }), avatarUrl(2))
+  for (const name of [/^Your conversation/, /^Sales group/, /^Older thread 5/, /^Agent Atlas - Original/]) {
+    await expect(conversations.getByRole('link', { name })).toBeVisible()
+    await expect(conversations.getByRole('link', { name }).locator('img, [aria-hidden="true"]')).toHaveCount(0)
+  }
 })

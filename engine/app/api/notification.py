@@ -12,6 +12,7 @@ from app.core.domain.users import UserRole
 from app.core.notification_kinds import NotificationKind
 from app.core.security import get_current_user
 from app.dao.agent_dao import agent_dao
+from app.dao.avatar_dao import avatar_dao
 from app.dao.broadcast_email_dao import broadcast_email_dao
 from app.dao.broadcast_history_dao import broadcast_history_dao
 from app.dao.broadcast_job_dao import broadcast_job_dao
@@ -343,7 +344,13 @@ async def list_broadcast_history(
         next_cursor = BroadcastHistoryCursor.model_validate(
             {"version": 1, "published_at": last.published_at, "broadcast_id": last.broadcast_id}
         ).encode()
-    return {"items": [broadcast_history_item(item) for item in items], "next_cursor": next_cursor}
+    avatars = await avatar_dao.urls_for(tenant_id, user_ids=[item.sender_id for item in items])
+    return {
+        "items": [
+            {**broadcast_history_item(item), "sender_avatar_url": avatars.of_user(item.sender_id)} for item in items
+        ],
+        "next_cursor": next_cursor,
+    }
 
 
 @router.get("/notifications/broadcast/{broadcast_id}/email-status")

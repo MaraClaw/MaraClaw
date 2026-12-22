@@ -52,7 +52,7 @@ for (const [name, body] of [
 }
 
 const previewPath = '/api/okr/members-without-okr/preview'
-const previewMember = (name: string, type: 'agent' | 'user' = 'user') => ({ id: `${type}-${name}`, type, display_name: name })
+const previewMember = (name: string, type: 'agent' | 'user' = 'user') => ({ id: `${type}-${name}`, type, display_name: name, avatar_url: null })
 const preview = (overrides: Record<string, unknown> = {}) => ({
   total: 1, members_without_okr: [previewMember('Ada Bot', 'agent')], last_outreach_error: null, ...overrides,
 })
@@ -94,13 +94,13 @@ test('Given an answer that still carries the roster fields, when the preview loa
     ...preview(),
     okr_agent_id: okrAgent, company_okr_exists: true, period_start: '2026-10-01', period_end: '2026-12-31',
     tracked_user_ids: ['user-1'], tracked_agent_ids: ['agent-1'], channel_warnings: [{ detail: 'Zalo is offline' }],
-    members_without_okr: [{ ...previewMember('Ada Bot', 'agent'), avatar_url: '', channel: null, channel_user_id: null }],
+    members_without_okr: [{ ...previewMember('Ada Bot', 'agent'), avatar_url: '/api/avatars/ada', channel: null, channel_user_id: null }],
   })
   // When
   const gaps = await okrGapPreview()
   // Then
   assert.deepEqual(Object.keys(gaps).sort(), ['last_outreach_error', 'members_without_okr', 'total'])
-  assert.deepEqual(gaps.members_without_okr, [previewMember('Ada Bot', 'agent')])
+  assert.deepEqual(gaps.members_without_okr, [{ ...previewMember('Ada Bot', 'agent'), avatar_url: '/api/avatars/ada' }])
 })
 
 test('Given a recorded outreach failure, when the preview loads, then the failure rides along', async (context) => {

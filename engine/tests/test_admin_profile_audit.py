@@ -49,7 +49,7 @@ async def test_profile_http_persists_allowlisted_diff_in_target_tenant(
     scenario = admission_scenario
     target = scenario.additional
 
-    # When profile and contact fields change alongside a credential-bearing avatar URL.
+    # When profile and contact fields change alongside fields no profile edit accepts.
     response = await profile_client.patch(
         f"/api/org/users/{target.id}",
         json={
@@ -57,7 +57,7 @@ async def test_profile_http_persists_allowlisted_diff_in_target_tenant(
             "title": "Operations",
             "email": "edited@example.com",
             "primary_mobile": "123456789",
-            "avatar_url": "https://avatar-user:avatar-password@images.test/member?token=avatar-secret",
+            "avatar_url": "https://images.test/member.png",
             "password_hash": "ignored-secret",
         },
         headers=scenario.headers(scenario.outsider),
@@ -65,7 +65,7 @@ async def test_profile_http_persists_allowlisted_diff_in_target_tenant(
 
     # Then the unchanged API surface and company trail expose only the safe profile diff.
     assert response.status_code == 200, response.text
-    assert response.json()["email"] == "edited@example.com"
+    assert (response.json()["email"], response.json()["avatar_url"]) == ("edited@example.com", target.avatar_url)
     assert await scenario.db.fetchone(
         "SELECT email,phone FROM org_members WHERE id=%(id)s", {"id": profile_member.id}
     ) == {
@@ -83,7 +83,7 @@ async def test_profile_http_persists_allowlisted_diff_in_target_tenant(
         "email": {"before": "additional@acme.test", "after": "edited@example.com"},
         "primary_mobile": {"before": None, "after": "123456789"},
     }
-    assert event.details == {"avatar_changed": True}
+    assert event.details == {}
     assert await admin_audit_log_dao.list_recent(tenant_id=scenario.source_id) == []
 
 
@@ -186,33 +186,20 @@ async def test_foreign_org_admin_profile_rejection_has_no_audit(
     assert await scenario.db.fetchval("SELECT count(*) FROM admin_audit_logs") == 0
 
 
-@pytest.mark.parametrize("avatar", [False, True])
-async def test_profile_audit_records_avatar_indicator_without_url_or_noop_event(
-    admission_scenario: AdmissionScenario, avatar: bool
-):
-    # Given an edit that leaves the safe profile fields unchanged.
+async def test_a_profile_edit_that_changes_nothing_has_no_audit_event(admission_scenario: AdmissionScenario):
     scenario = admission_scenario
-    data = UserUpdate(avatar_url="https://user:password@images.test/avatar?token=secret") if avatar else UserUpdate()
 
-    # When only an avatar is changed, or the entire request is a no-op.
-    await organization.admin_update_user(scenario.additional.id, data, scenario.outsider)
+    await organization.admin_update_user(scenario.additional.id, UserUpdate(), scenario.outsider)
 
-    # Then only the avatar change has an event, containing no URL material.
-    events = await admin_audit_log_dao.list_recent(tenant_id=scenario.target_id)
-    assert len(events) == int(avatar)
-    if avatar:
-        assert events[0].changes == {}
-        assert events[0].details == {"avatar_changed": True}
+    assert await admin_audit_log_dao.list_recent(tenant_id=scenario.target_id) == []
 
 
 @pytest.mark.parametrize("platform", [False, True])
 async def test_profile_audit_page_matches_legacy_array_with_safe_changes(admission_scenario, profile_client, platform):
-    # Given a successful profile edit with safe and sensitive input fields.
+    # Given a successful profile edit.
     scenario = admission_scenario
     await organization.admin_update_user(
-        scenario.additional.id,
-        UserUpdate(display_name="Changed profile", avatar_url="https://user:secret@images.test/avatar?token=secret"),
-        scenario.outsider,
+        scenario.additional.id, UserUpdate(display_name="Changed profile"), scenario.outsider
     )
     path = "/api/admin/audit-logs" if platform else "/api/users/admin-audit-logs"
     viewer = scenario.outsider if platform else scenario.genesis
@@ -220,9 +207,13 @@ async def test_profile_audit_page_matches_legacy_array_with_safe_changes(admissi
     # When an authorized administrator opens the additive page surface.
     page = await profile_client.get(path + "/page", params=params, headers=scenario.headers(viewer))
     legacy = await profile_client.get(path, params=params, headers=scenario.headers(viewer))
-    # Then it exposes the existing safe event shape, not the sensitive profile input.
+    # Then it exposes the existing event shape and the actor's avatar, unless the actor is outside the viewer's company.
+    avatar_url = scenario.outsider.avatar_url if platform else None
     assert page.status_code == legacy.status_code == 200
-    assert page.json() == {"items": legacy.json(), "next_cursor": None}
+    assert page.json() == {
+        "items": [event | {"actor_avatar_url": avatar_url} for event in legacy.json()],
+        "next_cursor": None,
+    }
     assert len(page.json()["items"]) == 1
     assert page.json()["items"][0]["changes"] == {"display_name": {"before": "additional", "after": "Changed profile"}}
-    assert page.json()["items"][0]["details"] == {"avatar_changed": True}
+    assert page.json()["items"][0]["details"] == {}

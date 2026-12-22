@@ -92,7 +92,7 @@ export type AgentPermissions = {
   effective_access_level?: string
   scope_type?: string
   scope_ids?: string[]
-  user_access?: Array<{ id: string; name?: string; email?: string; access_level: 'use' | 'manage' }>
+  user_access?: Array<{ id: string; name?: string; email?: string; avatar_url?: string | null; access_level: 'use' | 'manage' }>
   readonly department_ids: readonly string[]
   readonly department_access: readonly { readonly id: string; readonly name: string; readonly access_level: 'use' }[]
 }

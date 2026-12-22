@@ -34,7 +34,10 @@ from app.services import (
     agent_resource_pressure_summary_page as summary_page,
 )
 from app.services.organization_plans import plan_for
+from avatar_fixtures import avatar_urls
 from resource_pressure_page_fixtures import walk_summary
+
+__all__ = ["avatar_urls"]
 
 GIB = 1024**3
 PRO, MAX, ULTRA = OrganizationPlanId.PRO, OrganizationPlanId.MAX, OrganizationPlanId.ULTRA
@@ -303,6 +306,7 @@ def _listings(count: int) -> list[EpisodeListing]:
     return [EpisodeListing(_episode(started=NOW - timedelta(minutes=index)), f"Org {index}") for index in range(count)]
 
 
+@pytest.mark.usefixtures("avatar_urls")
 async def test_a_page_asks_for_one_more_row_and_hands_out_a_cursor_only_when_there_is_more(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -325,6 +329,7 @@ async def test_a_page_asks_for_one_more_row_and_hands_out_a_cursor_only_when_the
     assert store.calls[1][1] == EpisodePosition(boundary.started_at, boundary.id)
 
 
+@pytest.mark.usefixtures("avatar_urls")
 async def test_an_exactly_full_last_page_has_no_cursor_and_a_bad_cursor_reads_nothing(monkeypatch: pytest.MonkeyPatch):
     store = FakeListing(_listings(2))
     monkeypatch.setattr(report, "agent_resource_pressure_episode_dao", store)

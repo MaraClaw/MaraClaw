@@ -3,6 +3,7 @@ import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
 
 import { BoardRequestFailure } from '@/components/boards/board-request-failure'
 import { cancelOnEscape, escapeCancelsMark } from '@/components/boards/escape-cancels'
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { removeBoardMemberOptions } from '@/hooks/board-options'
@@ -72,9 +73,12 @@ export function BoardMembers({ board }: { readonly board: BoardOut }) {
               const label = person.display_name
               return (
                 <li key={person.user_id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-xl border border-border px-3 py-2">
-                  <div className="min-w-0 flex-1 basis-40">
-                    <p className="wrap-break-word text-sm font-medium text-foreground">{label}</p>
-                    {person.email ? <p className="wrap-anywhere text-xs text-muted-foreground">{person.email}</p> : null}
+                  <div className="flex min-w-0 flex-1 basis-53 items-center gap-3">
+                    <Avatar name={label} src={person.avatar_url} kind="person" size="md" />
+                    <div className="min-w-0">
+                      <p className="wrap-break-word text-sm font-medium text-foreground">{label}</p>
+                      {person.email ? <p className="wrap-anywhere text-xs text-muted-foreground">{person.email}</p> : null}
+                    </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     {person.is_active ? null : <Badge variant="secondary">{t('Inactive')}</Badge>}

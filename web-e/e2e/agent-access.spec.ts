@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 
+import { avatarUrl, expectAvatarImage, expectAvatarInitials, serveAvatarImages } from './avatar-fixture'
 import { prepareChat } from './chat-identity-fixture'
 import { originalAgent, originalToken, originalUser, prepareWorkspace, replacementToken, replacementUser, writeFromOtherTab } from './session-fencing-fixture'
 
@@ -65,4 +66,26 @@ test('session replacement discards the old agent while a shared detail read is p
     await expect(page.getByRole('heading', { name: 'Original session agent', exact: true })).toHaveCount(0)
     await expect(replacement).toBeVisible()
   } finally { release.resolve() }
+})
+
+test('the people with access show their picture or their initials', async ({ page }) => {
+  // Given: a manager who did not create the agent, so neither handover nor approvals are read.
+  await prepareWorkspace(page)
+  await serveAvatarImages(page)
+  await page.route(`**/api/agents/${originalAgent.id}`, (route) => route.fulfill({ json: { ...originalAgent, creator_id: replacementUser.id } }))
+  await page.route(`**/api/agents/${originalAgent.id}/permissions/candidates`, (route) => route.fulfill({ json: { users: [] } }))
+  await page.route(`**/api/agents/${originalAgent.id}/permissions`, (route) => route.fulfill({ json: {
+    can_manage: true, access_level: 'use', scope_type: 'custom', scope_ids: [], department_ids: [], department_access: [],
+    user_access: [
+      { id: originalUser.id, name: 'Dana Woods', email: 'dana@example.test', avatar_url: avatarUrl(1), access_level: 'manage' },
+      { id: replacementUser.id, name: 'Rowan Chen', email: 'rowan@example.test', avatar_url: null, access_level: 'use' },
+    ],
+  } }))
+  await page.route(`**/api/agents/${originalAgent.id}/permissions/departments`, (route) => route.fulfill({ json: { departments: [] } }))
+  await page.route('**/api/departments/options/page?*', (route) => route.fulfill({ json: { items: [], next_cursor: null } }))
+  // When
+  await page.goto(`/app/agents/${originalAgent.id}/permissions`)
+  // Then
+  await expectAvatarImage(page.getByRole('listitem').filter({ hasText: 'Dana Woods' }), avatarUrl(1))
+  await expectAvatarInitials(page.getByRole('listitem').filter({ hasText: 'Rowan Chen' }), 'RC')
 })

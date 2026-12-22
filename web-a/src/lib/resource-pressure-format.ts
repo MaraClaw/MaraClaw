@@ -89,6 +89,7 @@ export function episodeRowView(episode: ResourcePressureEpisode, { t, number, da
   return {
     id: episode.id,
     agent: episode.agent_name,
+    agentAvatar: episode.agent_avatar_url,
     agentRemoved: episode.agent_id === null,
     resource: t(resourceLabels[episode.resource]),
     kind: t(kindLabels[episode.kind]),

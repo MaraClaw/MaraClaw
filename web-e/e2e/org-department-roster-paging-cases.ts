@@ -31,8 +31,8 @@ async function holdContinuation(page: Page, department: { id: string }) {
 async function expectRun(roster: Locator, first: number, last: number) {
   const names = roster.getByRole('listitem')
   await expect(names).toHaveCount(last - first + 1)
-  await expect(names.first()).toHaveText(memberName(first))
-  await expect(names.last()).toHaveText(memberName(last))
+  await expect(names.first().getByText(memberName(first), { exact: true })).toBeVisible()
+  await expect(names.last().getByText(memberName(last), { exact: true })).toBeVisible()
 }
 
 export function registerOrgDepartmentRosterPagingTests() {

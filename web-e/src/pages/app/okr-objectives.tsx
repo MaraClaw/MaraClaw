@@ -5,6 +5,7 @@ import { toast } from 'sonner'
 
 import { RequestErrorToast } from '@/components/request-error-toast'
 import { AddKeyResult } from '@/components/okr-reports'
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -64,9 +65,14 @@ export function OkrObjectives({ period, isAdmin }: { readonly period: OkrPeriod;
         {(objectives.data?.items ?? []).map((objective) => (
           <li key={objective.id} className="rounded-2xl border border-border p-4">
             <div className="flex items-start justify-between gap-2">
-              <div>
+              <div className="min-w-0">
                 <p className="font-medium">{objective.title}</p>
-                <p className="text-xs text-muted-foreground">{objective.owner_name ?? owned(objective.owner_type)} · {owned(objective.status)}</p>
+                <div className="mt-1 flex items-center gap-2">
+                  {objective.owner_type !== 'company' && objective.owner_name ? (
+                    <Avatar name={objective.owner_name} src={objective.owner_avatar_url} kind={objective.owner_type === 'agent' ? 'agent' : 'person'} />
+                  ) : null}
+                  <p className="min-w-0 text-xs text-muted-foreground">{objective.owner_name ?? owned(objective.owner_type)} · {owned(objective.status)}</p>
+                </div>
               </div>
               <Badge variant="soft">{objective.owner_type}</Badge>
             </div>

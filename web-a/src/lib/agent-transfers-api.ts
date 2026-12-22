@@ -15,7 +15,7 @@ const resultSchema = OwnershipTransferResponseSchema.strip().extend({
 const sourceSchema = z.object({
   id: z.string(), tenant_id: z.string().nullable(), role: z.string(), is_active: z.boolean(),
   agents: z.array(z.object({
-    id: z.uuid(), name: z.string(), is_system: z.boolean(), status: z.string(), is_expired: z.boolean(),
+    id: z.uuid(), name: z.string(), avatar_url: z.string().nullish(), is_system: z.boolean(), status: z.string(), is_expired: z.boolean(),
   }).readonly()).readonly(),
 }).readonly()
 

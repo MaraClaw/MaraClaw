@@ -129,7 +129,7 @@ class OrgDepartmentDAO(BaseDAO[OrgDepartmentRecord]):
     async def list_members(self, tenant_id: UUID, department_id: UUID) -> list[DepartmentMemberOut]:
         async with self.session() as db:
             rows = await db.fetchall(
-                "SELECT u.id AS membership_id, u.display_name FROM users u "
+                "SELECT u.id AS membership_id, u.display_name, NULLIF(u.avatar_url, '') AS avatar_url FROM users u "
                 "JOIN local_department_memberships m ON m.user_id = u.id AND m.tenant_id = u.tenant_id "
                 "JOIN local_departments d ON d.id = m.department_id AND d.tenant_id = m.tenant_id "
                 "LEFT JOIN identities i ON i.id = u.identity_id "
@@ -157,8 +157,8 @@ class OrgDepartmentDAO(BaseDAO[OrgDepartmentRecord]):
             seek_sql = "AND (u.display_name, u.id) > (%(after_name)s, %(after_id)s) "
         async with self.session() as db:
             rows = await db.fetchall(
-                "SELECT page.membership_id, page.display_name FROM local_departments d LEFT JOIN LATERAL ("
-                "SELECT u.id AS membership_id, u.display_name FROM users u "
+                "SELECT page.membership_id, page.display_name, page.avatar_url FROM local_departments d LEFT JOIN LATERAL ("
+                "SELECT u.id AS membership_id, u.display_name, NULLIF(u.avatar_url, '') AS avatar_url FROM users u "
                 "JOIN local_department_memberships m ON m.user_id = u.id AND m.tenant_id = u.tenant_id "
                 "LEFT JOIN identities i ON i.id = u.identity_id "
                 "WHERE m.department_id = d.id AND m.tenant_id = d.tenant_id "

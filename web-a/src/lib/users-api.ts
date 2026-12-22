@@ -9,6 +9,7 @@ export type AgentDailyMessages = z.infer<typeof agentDailyMessagesSchema>
 export type UserAgent = {
   id: string
   name: string
+  avatar_url?: string | null
   status: string
   is_expired: boolean
   is_system: boolean
@@ -31,6 +32,7 @@ export type AdminUser = {
   id: string
   email: string | null
   display_name: string | null
+  avatar_url?: string | null
   role: string
   is_active: boolean
   is_genesis?: boolean
@@ -44,6 +46,7 @@ export type PlatformAdmin = {
   id: string
   email: string | null
   display_name: string | null
+  avatar_url?: string | null
   role: string
   is_active: boolean
   is_genesis: boolean
@@ -75,6 +78,7 @@ export function asAdminUser(admin: PlatformAdmin): AdminUser {
     id: admin.id,
     email: admin.email,
     display_name: admin.display_name,
+    avatar_url: admin.avatar_url,
     role: admin.role || 'platform_admin',
     is_active: admin.is_active,
     is_genesis: admin.is_genesis,
@@ -93,7 +97,7 @@ export async function listUsers(tenantId?: string, signal?: AbortSignal): Promis
 const usersPageSchema = z.object({
   items: z.array(z.object({
     id: z.string(), email: z.string().nullable(),
-    display_name: z.string().nullable(), role: z.string(), is_active: z.boolean(),
+    display_name: z.string().nullable(), avatar_url: z.string().nullish(), role: z.string(), is_active: z.boolean(),
     is_genesis: z.boolean().optional(), tenant_id: z.string().nullable(),
     agents_count: z.number(), created_at: z.string().nullable(), source: z.string(),
   })),
@@ -160,6 +164,7 @@ export async function setOrgAdminActive(userId: string, isActive: boolean): Prom
     id: string
     email: string | null
     display_name: string | null
+    avatar_url?: string | null
     role: string
     is_active: boolean
     is_genesis?: boolean
@@ -173,6 +178,7 @@ export async function setOrgAdminActive(userId: string, isActive: boolean): Prom
     id: updated.id,
     email: updated.email,
     display_name: updated.display_name,
+    avatar_url: updated.avatar_url,
     role: updated.role,
     is_active: updated.is_active,
     is_genesis: updated.is_genesis,

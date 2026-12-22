@@ -13,9 +13,13 @@ from app.api import admin, users
 from app.core import security
 from app.core.json_types import object_mapping_from
 from app.dao.admin_audit_dao import admin_audit_log_dao
+from app.dao.avatar_dao import AvatarUrls
 from app.records.audit import AdminAuditLogRecord
 from app.records.identity import IdentityRecord
 from app.records.user import UserRecord
+from avatar_fixtures import avatar_urls
+
+__all__ = ["avatar_urls"]
 
 _PLATFORM = "/api/admin/audit-logs"
 _ORG = "/api/users/admin-audit-logs"
@@ -85,7 +89,7 @@ async def test_app_auth_and_force_change_precede_cursor_decoding(
 @pytest.mark.parametrize(("path", "role"), [(_PLATFORM, "platform_admin"), (_ORG, "org_admin")])
 @pytest.mark.parametrize("target_type", [None, "", "tenant", " Tenant%_' OR 1=1 -- "])
 async def test_array_endpoints_are_unchanged_and_page_items_match(
-    client, principal, monkeypatch, path, role, target_type
+    client, principal, monkeypatch, avatar_urls, path, role, target_type
 ):
     # Given one persisted-shaped event and an authorized caller.
     principal.role = role
@@ -106,6 +110,7 @@ async def test_array_endpoints_are_unchanged_and_page_items_match(
     page_query = AsyncMock(return_value=[row])
     monkeypatch.setattr(admin_audit_log_dao, "list_recent", recent)
     monkeypatch.setattr(admin_audit_log_dao, "list_page", page_query)
+    avatar_urls.return_value = AvatarUrls({principal.id: "/api/avatars/actor"}, {})
     headers = {"Authorization": "Bearer fixture-token"}
     params = {"action": "tenant_create", "limit": 0, "tenant_id": str(uuid4()), "actor_id": str(principal.id)}
     if target_type is not None:
@@ -113,10 +118,13 @@ async def test_array_endpoints_are_unchanged_and_page_items_match(
     # When existing and additive clients request the same event.
     legacy = await client.get(path, params={**params, "start_at": "invalid", "end_at": "0"}, headers=headers)
     page = await client.get(path + "/page", params=params, headers=headers)
-    # Then the old API is still an array with the same item fields and precision.
+    # Then the old API is still an array with the same item fields and precision; only a page adds the actor's avatar.
     assert legacy.status_code == page.status_code == 200
     assert isinstance(legacy.json(), list)
-    assert page.json() == {"items": legacy.json(), "next_cursor": None}
+    items = [{**item, "actor_avatar_url": "/api/avatars/actor"} for item in legacy.json()]
+    assert page.json() == {"items": items, "next_cursor": None}
+    reader = principal.tenant_id if role == "org_admin" else None
+    avatar_urls.assert_awaited_once_with(reader, user_ids=[principal.id])
     assert recent.await_args is not None
     assert page_query.await_args is not None
     expected_tenant = principal.tenant_id if role == "org_admin" else UUID(params["tenant_id"])

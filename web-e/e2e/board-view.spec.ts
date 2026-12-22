@@ -1,9 +1,11 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 
+import { avatarUrl, expectAvatarImage, expectAvatarInitials, serveAvatarImages } from './avatar-fixture'
 import { columnId, type BoardCall } from './boards-fixture'
 import {
-  alina, board, boardUrl, card, column, holdMentionSearch, isVersionRead, prepareBoardView, ticket, ticketGuid, ticketPageReads, tickets, writes,
+  alibi, alina, board, boardUrl, card, column, commentGuid, holdMentionSearch, isVersionRead, prepareBoardView, ticket, ticketGuid, ticketPageReads, tickets, writes,
 } from './board-view-fixture'
+import { originalUser } from './session-fencing-fixture'
 
 const moveButton = (scope: Locator, title: string) => scope.getByRole('button', { name: `Move "${title}" to…` })
 const moves = (calls: readonly BoardCall[]) => calls.filter((call) => call.method === 'POST' && call.path.endsWith('/move')).map((call) => call.body)
@@ -290,6 +292,22 @@ test('a move that lost to someone else puts the card back, shows the server\'s c
   await expect(page.getByText('Someone else changed this ticket. The latest version is shown.')).toBeVisible()
   await expect(card(todo, 'Renamed by Bao')).toBeVisible()
   await expect(column(page, 'Doing').locator('[data-ticket-card]')).toHaveText([/Ship it/])
+})
+
+test('the ticket sheet draws the author of the ticket and of each comment beside their names', async ({ page }) => {
+  const { world } = await prepareBoardView(page, [{ ...brief, author_avatar_url: avatarUrl(4) }])
+  await serveAvatarImages(page)
+  world.comments = [
+    { id: commentGuid(1), ticket_id: brief.id, author_user_id: originalUser.id, author_name: originalUser.display_name, body: 'From a person', mentions: [], edited: false },
+    { id: commentGuid(2), ticket_id: brief.id, author_user_id: null, author_agent_id: alibi.id, author_name: alibi.label, author_avatar_url: avatarUrl(5), body: 'From an agent', mentions: [], edited: false },
+  ]
+  await page.goto(`${boardUrl}?ticket=${brief.id}`)
+
+  const sheet = page.getByRole('dialog')
+  const comments = sheet.getByRole('listitem')
+  await expectAvatarImage(sheet.getByText(`Added by ${brief.author_name}`).locator('..'), avatarUrl(4))
+  await expectAvatarInitials(comments.filter({ hasText: 'From a person' }), 'OM')
+  await expectAvatarImage(comments.filter({ hasText: 'From an agent' }), avatarUrl(5))
 })
 
 for (const [motion, animation] of [['no-preference', 'pulse'], ['reduce', 'none']] as const) {

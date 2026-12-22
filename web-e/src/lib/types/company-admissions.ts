@@ -27,7 +27,7 @@ export const admissionPageRequestSchema = z.object({
   cursor: z.string().min(1).max(2048).optional(),
 }).readonly()
 export const admissionDetailSchema = summarySchema.extend({
-  applicant: z.object({ id: z.string(), email: z.string().nullable() }).readonly(),
+  applicant: z.object({ id: z.string(), email: z.string().nullable(), avatar_url: z.string().nullish() }).readonly(),
   source_tenant: tenantSchema.nullable(),
   decided_by_user_id: z.string().nullable(),
 }).readonly()

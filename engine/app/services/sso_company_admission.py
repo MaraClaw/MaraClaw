@@ -57,7 +57,7 @@ async def stage_sso_admission(
     return True
 
 
-async def create_sso_user(identity_id: UUID, display_name: str, *, source: str, avatar: str | None) -> UserRecord:
+async def create_sso_user(identity_id: UUID, display_name: str, *, source: str) -> UserRecord:
     from app.dao.identity_dao import identity_dao
     from app.services.org_membership import place_new_registration
     from app.services.registration_service import registration_service
@@ -74,8 +74,6 @@ async def create_sso_user(identity_id: UUID, display_name: str, *, source: str, 
         display_name=display_name,
         tenant_id=placement.tenant_id,
     )
-    updated = await user_dao.update(
-        db_obj=user, obj_in={"registration_source": source, "avatar_url": avatar, "is_active": True}
-    )
+    updated = await user_dao.update(db_obj=user, obj_in={"registration_source": source, "is_active": True})
     updated.identity = identity
     return updated

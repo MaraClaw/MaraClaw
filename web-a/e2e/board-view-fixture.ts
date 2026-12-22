@@ -19,17 +19,21 @@ export type StubTicket = {
   column_id: string
   title: string
   description: string
-  assignee: { id: string; display_name: string; avatar_url: null } | null
+  assignee: { id: string; display_name: string; avatar_url: string | null } | null
   author_id: string | null
   author_name: string
+  author_avatar_url?: string
   version: number
   mentions: StubMention[]
 }
 export type StubComment = {
   id: string
   ticket_id: string
-  author_user_id: string
+  /** An agent's comment carries the agent in place of a person. */
+  author_agent_id?: string
+  author_user_id: string | null
   author_name: string
+  author_avatar_url?: string
   body: string
   mentions: StubMention[]
   edited: boolean
@@ -57,15 +61,15 @@ export function tickets(count: number, column: string, first = 1): StubTicket[] 
 }
 
 const fullTicket = (item: StubTicket) => ({
-  ...cardOf(item), board_id: roadmap.id, author_id: item.author_id, description: item.description, mentions: item.mentions,
+  ...cardOf(item), board_id: roadmap.id, author_id: item.author_id, author_avatar_url: item.author_avatar_url ?? null, description: item.description, mentions: item.mentions,
 })
 const cardOf = (item: StubTicket) => ({
   id: item.id, column_id: item.column_id, title: item.title, assignee: item.assignee, author_name: item.author_name,
   version: item.version, created_at: stamp, updated_at: stamp,
 })
 const commentOut = (item: StubComment) => ({
-  id: item.id, ticket_id: item.ticket_id, author_kind: 'user', author_user_id: item.author_user_id, author_agent_id: null,
-  author_name: item.author_name, body: item.body, mentions: item.mentions, edited: item.edited, created_at: stamp, updated_at: stamp,
+  id: item.id, ticket_id: item.ticket_id, author_kind: item.author_agent_id ? 'agent' : 'user', author_user_id: item.author_user_id, author_agent_id: item.author_agent_id ?? null,
+  author_name: item.author_name, author_avatar_url: item.author_avatar_url ?? null, body: item.body, mentions: item.mentions, edited: item.edited, created_at: stamp, updated_at: stamp,
 })
 
 const PAGE = 50

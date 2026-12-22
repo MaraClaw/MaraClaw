@@ -1,13 +1,17 @@
 import { useQuery } from '@tanstack/react-query'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
 
+import { PersonAvatarEditor, type PersonAvatar } from '@/components/person-avatar-editor'
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { ErrorToast } from '@/components/error-toast'
 import { BackButton } from '@/components/ui/back-button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { AgentDailyMessages } from '@/components/users/agent-daily-messages'
+import { useAuth } from '@/hooks/use-auth'
+import { canEditUserAvatar, chooseUserAvatar, removeUserAvatar, uploadUserAvatar } from '@/lib/avatars-api'
 import { ApiError } from '@/lib/http'
-import { agentStatusLabel, getUserDetail, roleLabel } from '@/lib/users-api'
+import { agentStatusLabel, getUserDetail, roleLabel, type UserDetail } from '@/lib/users-api'
 import { useTranslation } from '@/hooks/use-translation'
 
 export function UserDetailPage() {
@@ -44,7 +48,8 @@ export function UserDetailPage() {
       {person ? (
         <>
           <div>
-            <h1 className="font-display text-2xl font-semibold tracking-tight">
+            <UserAvatar key={person.id} person={person} />
+            <h1 className="mt-4 font-display text-2xl font-semibold tracking-tight">
               {person.display_name || person.email || t('User')}
             </h1>
             <p className="mt-2 text-muted-foreground">{person.email || t('No email')}</p>
@@ -96,11 +101,14 @@ export function UserDetailPage() {
                     key={agent.id}
                     className="flex flex-wrap items-start justify-between gap-3 border-b border-border py-3 last:border-0 last:pb-0 first:pt-0"
                   >
-                    <div>
-                      <p className="font-medium">{agent.name}</p>
-                      {agent.role_description ? (
-                        <p className="mt-0.5 text-sm text-muted-foreground">{agent.role_description}</p>
-                      ) : null}
+                    <div className="flex min-w-0 items-start gap-3">
+                      <Avatar name={agent.name} src={agent.avatar_url} kind="agent" />
+                      <div className="min-w-0">
+                        <p className="font-medium">{agent.name}</p>
+                        {agent.role_description ? (
+                          <p className="mt-0.5 text-sm text-muted-foreground">{agent.role_description}</p>
+                        ) : null}
+                      </div>
                     </div>
                     <Badge
                       variant={
@@ -123,6 +131,19 @@ export function UserDetailPage() {
       ) : null}
     </div>
   )
+}
+
+/** The person's picture, with the controls to change it where the engine takes the change. */
+function UserAvatar({ person }: { person: UserDetail }) {
+  const { user } = useAuth()
+  const name = person.display_name || person.email || ''
+  function store(avatar: PersonAvatar) {
+    if (avatar === null) return removeUserAvatar(person.id)
+    return typeof avatar === 'string' ? chooseUserAvatar(person.id, avatar) : uploadUserAvatar(person.id, avatar)
+  }
+  return canEditUserAvatar(user, person)
+    ? <PersonAvatarEditor name={name} src={person.avatar_url} own={person.id === user?.id} store={store} />
+    : <Avatar name={name} src={person.avatar_url} kind="person" size="lg" />
 }
 
 function UserStat({

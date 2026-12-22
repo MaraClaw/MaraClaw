@@ -611,6 +611,27 @@ def is_agent_creator(user: _UserLike, agent: _AgentLike) -> bool:
     return agent.creator_id == user.id
 
 
+async def editable_user(actor: UserRecord, user_id: uuid.UUID) -> UserRecord:
+    """The account an administrator may edit: any for a platform admin, else one of their company that is not one."""
+    user = await user_dao.get_with_identity(user_id)
+    if user is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
+    if not actor.is_platform_admin:
+        if actor.tenant_id is None or user.tenant_id != actor.tenant_id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
+        if user.is_platform_admin:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Cannot edit a platform admin")
+    return user
+
+
+async def editable_agent(actor: UserRecord, agent_id: uuid.UUID) -> AgentRecord:
+    """The agent whose settings the actor may change: its creator or an administrator, whatever access others hold."""
+    agent, _ = await check_agent_access(actor, agent_id)
+    if not is_agent_creator(actor, agent) and not _is_admin(actor):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only creator or admin can update agent settings")
+    return agent
+
+
 def is_agent_expired(agent: _AgentLike) -> bool:
     """Return True if the agent is manually marked expired or its expires_at is in the past."""
     expires_at = getattr(agent, "expires_at", None)

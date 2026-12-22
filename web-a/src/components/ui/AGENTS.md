@@ -1,9 +1,10 @@
 # UI primitives
 
-Scope: 15 source files, including styled controls, composition primitives and the select-options helper.
+Scope: 16 source files, including styled controls, composition primitives and the select-options helper.
 
 ## Files
 
+- `avatar.tsx`: `Avatar`, a person's (circle) or agent's (rounded square) picture at 28, 40 or 80 px, or initials when there is none or it does not load. Decorative (`aria-hidden`): always write the name beside it. Requests only root-relative addresses (`../../lib/avatar-path.ts`). The frame is `bg-muted`: on a muted surface pass a `className` background.
 - `back-button.tsx`: `BackButton` action and `BackLink` route control, with accessible labels and tooltips.
 - `badge.tsx`: status and variant badge rendering.
 - `button-variants.ts`: `buttonVariants` (cva); no `cn` import, so entry-chunk screens can use it without tailwind-merge.

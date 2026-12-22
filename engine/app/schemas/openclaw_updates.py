@@ -45,6 +45,7 @@ class PublishNoticeOut(BaseModel):
 class NoticeAgentOut(BaseModel):
     agent_id: UUID
     name: str
+    avatar_url: str | None = None
     status: str
     update: AgentUpdateOut
 

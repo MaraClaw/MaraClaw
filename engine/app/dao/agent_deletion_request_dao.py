@@ -27,6 +27,7 @@ _REVIEWER_JOIN = (
 class ApprovalRow:
     reviewer_id: UUID
     display_name: str
+    avatar_url: str | None
     is_genesis: bool
     approved_at: datetime
     counted: bool
@@ -203,7 +204,9 @@ class AgentDeletionRequestDAO(BaseDAO[AgentDeletionRequestRecord]):
     async def approvals(self, request: AgentDeletionRequestRecord) -> list[ApprovalRow]:
         async with self.session() as db:
             rows = await db.fetchall(
-                f"SELECT a.reviewer_id, a.approved_at, u.display_name, (u.is_genesis AND u.role = '{UserRole.ORG_ADMIN}') "
+                "SELECT a.reviewer_id, a.approved_at, u.display_name, "
+                "CASE WHEN u.tenant_id = %(tenant_id)s THEN u.avatar_url END AS avatar_url, "
+                f"(u.is_genesis AND u.role = '{UserRole.ORG_ADMIN}') "
                 f"AS is_genesis, COALESCE(({_ELIGIBLE_PARAM}), FALSE) AS counted "
                 "FROM agent_deletion_request_approvals a "
                 + _REVIEWER_JOIN.format(reviewer="a.reviewer_id")
@@ -214,6 +217,7 @@ class AgentDeletionRequestDAO(BaseDAO[AgentDeletionRequestRecord]):
                 ApprovalRow(
                     reviewer_id=uuid_from_row(row["reviewer_id"]),
                     display_name=str_from_row(row["display_name"]),
+                    avatar_url=str_from_row(row["avatar_url"]) or None,
                     is_genesis=json_as_bool(row["is_genesis"]),
                     approved_at=_required_time(row["approved_at"]),
                     counted=json_as_bool(row["counted"]),
