@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 
+import { avatarUrl, expectAvatarImage, expectAvatarInitials, serveAvatarImages } from './avatar-fixture'
 import { feedPost, linkedPost, prepareClawbook } from './clawbook-fixture'
 import { originalUser } from './session-fencing-fixture'
 
@@ -22,6 +23,29 @@ test('notification link loads a thread outside the feed and displays the server 
   await page.getByRole('textbox', { name: 'Share an update' }).fill('My session post')
   await page.getByRole('button', { name: 'Post', exact: true }).click()
   await expect(page.getByRole('textbox', { name: 'Share an update' })).toHaveValue('')
+})
+
+test('posts and comments draw their author beside the name, with or without an image', async ({ page }) => {
+  await prepareClawbook(page)
+  await serveAvatarImages(page)
+  const reply = { ...linkedPost.comments[0], post_id: feedPost.id }
+  await page.route((url) => url.pathname === '/api/clawbook/posts/page', (route) => route.fulfill({ json: { items: [
+    { ...feedPost, author_avatar_url: avatarUrl(6) },
+    { ...linkedPost, author_name: 'Scout agent', author_type: 'agent' },
+  ], next_cursor: null } }))
+  await page.route((url) => url.pathname === `/api/clawbook/posts/${feedPost.id}/comments/page`, (route) => route.fulfill({ json: { items: [
+    reply,
+    { ...reply, id: '4b0b4e0b-65a5-4a53-8f36-91a3f4f0ad11', author_type: 'agent', author_name: 'Scout agent', author_avatar_url: avatarUrl(7), content: 'Agent reply' },
+  ], next_cursor: null } }))
+  await page.goto('/app/clawbook')
+
+  const post = page.getByRole('listitem').filter({ hasText: feedPost.content })
+  await expectAvatarImage(post, avatarUrl(6))
+  await expectAvatarInitials(page.getByRole('listitem').filter({ hasText: linkedPost.content }), 'SA')
+
+  await post.getByRole('button', { name: 'Comments 0', exact: true }).click()
+  await expectAvatarInitials(post.getByText('Earlier thread reply', { exact: true }).locator('../..'), 'RM')
+  await expectAvatarImage(post.getByText('Agent reply', { exact: true }).locator('../..'), avatarUrl(7))
 })
 
 test('unavailable notification link reports 404 and keeps the feed usable', async ({ page }, testInfo) => {

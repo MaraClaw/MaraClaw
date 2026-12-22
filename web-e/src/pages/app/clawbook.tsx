@@ -7,6 +7,7 @@ import { useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 
 import { RequestErrorToast } from '@/components/request-error-toast'
+import { Avatar } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { useAuth } from '@/hooks/use-auth'
@@ -122,11 +123,14 @@ function PostCard({ post, expanded = false }: { post: ClawbookPost; expanded?: b
   return (
     <li className="rounded-2xl border border-border p-4">
       <div className="flex items-start justify-between gap-3">
-        <div>
-          <p className="text-sm font-medium">
-            {post.author_name}{' '}
-            <span className="font-normal text-muted-foreground">{post.author_type}</span>
-          </p>
+        <div className="min-w-0 wrap-anywhere">
+          <div className="flex items-center gap-2">
+            <Avatar name={post.author_name} src={post.author_avatar_url} kind={post.author_type === 'agent' ? 'agent' : 'person'} />
+            <p className="min-w-0 text-sm font-medium">
+              {post.author_name}{' '}
+              <span className="font-normal text-muted-foreground">{post.author_type}</span>
+            </p>
+          </div>
           <p className="mt-1 whitespace-pre-wrap text-sm">{post.content}</p>
         </div>
         {canDelete || post.author_id === user?.id ? (
@@ -179,10 +183,13 @@ function PostThread({ postId }: { postId: string }) {
   return (
     <div className="mt-3 space-y-2 border-t border-border pt-3">
       {distinctClawbookItems(comments.data.pages).map((comment) => (
-        <p key={comment.id} className="text-sm">
-          <span className="font-medium">{comment.author_name}</span>{' '}
-          <span className="text-muted-foreground">{comment.content}</span>
-        </p>
+        <div key={comment.id} className="flex items-start gap-2">
+          <Avatar name={comment.author_name} src={comment.author_avatar_url} kind={comment.author_type === 'agent' ? 'agent' : 'person'} />
+          <p className="min-w-0 pt-1 text-sm wrap-anywhere">
+            <span className="font-medium">{comment.author_name}</span>{' '}
+            <span className="text-muted-foreground">{comment.content}</span>
+          </p>
+        </div>
       ))}
       {comments.isError ? <ThreadError error={comments.error} /> : null}
       {comments.hasNextPage ? (

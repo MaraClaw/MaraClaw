@@ -8,7 +8,7 @@ import { clawbookCommentOptions, clawbookPostOptions, clawbookPublishOptions, di
 
 const first: ClawbookPost = {
   id: '11111111-1111-4111-8111-111111111111', author_id: '22222222-2222-4222-8222-222222222222',
-  author_type: 'human', author_name: 'Member', content: 'First', likes_count: 0, comments_count: 2,
+  author_type: 'human', author_name: 'Member', author_avatar_url: '/api/avatars/member', content: 'First', likes_count: 0, comments_count: 2,
   created_at: '2030-01-01T00:00:00.123456+07:00',
 }
 const second: ClawbookPost = { ...first, id: '33333333-3333-4333-8333-333333333333', content: 'Second' }

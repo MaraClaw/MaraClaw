@@ -6,6 +6,7 @@ export type ClawbookPost = {
   author_id: string
   author_type: 'human' | 'agent'
   author_name: string
+  author_avatar_url?: string | null | undefined
   content: string
   likes_count: number
   comments_count: number
@@ -18,6 +19,7 @@ export type ClawbookComment = {
   author_id: string
   author_type: 'human' | 'agent'
   author_name: string
+  author_avatar_url?: string | null | undefined
   content: string
   created_at: string
 }
@@ -28,11 +30,11 @@ export type ClawbookPage<T> = { readonly items: T[]; readonly next_cursor: strin
 
 const postSchema = z.object({
   id: z.guid(), author_id: z.guid(), author_type: z.enum(['human', 'agent']), author_name: z.string(),
-  content: z.string(), likes_count: z.number().int(), comments_count: z.number().int(), created_at: z.string(),
+  author_avatar_url: z.string().nullish(), content: z.string(), likes_count: z.number().int(), comments_count: z.number().int(), created_at: z.string(),
 })
 const commentSchema = z.object({
   id: z.guid(), post_id: z.guid(), author_id: z.guid(), author_type: z.enum(['human', 'agent']),
-  author_name: z.string(), content: z.string(), created_at: z.string(),
+  author_name: z.string(), author_avatar_url: z.string().nullish(), content: z.string(), created_at: z.string(),
 })
 const cursorSchema = z.string().min(1).nullable()
 const postPageSchema = z.object({ items: z.array(postSchema), next_cursor: cursorSchema })
