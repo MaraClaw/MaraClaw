@@ -212,18 +212,22 @@ async def test_roster_filters_membership_and_identity_policy(
 
     assert response.status_code == 200
     assert response.json() == {
-        "members": [{"membership_id": str(store.membership_id), "display_name": "Same Name"}] if included else []
+        "members": [{"membership_id": str(store.membership_id), "display_name": "Same Name", "avatar_url": None}]
+        if included
+        else []
     }
 
 
 async def test_roster_preserves_blank_names_without_identity_fallback(roster_store: RosterStore) -> None:
     store = roster_store
-    await store.db.execute("UPDATE users SET display_name = '' WHERE id = %s", (store.membership_id,))
+    await store.db.execute("UPDATE users SET display_name = '', avatar_url = '' WHERE id = %s", (store.membership_id,))
 
     response = await read_roster(store, store.department_id)
 
     assert response.status_code == 200
-    assert response.json() == {"members": [{"membership_id": str(store.membership_id), "display_name": ""}]}
+    assert response.json() == {
+        "members": [{"membership_id": str(store.membership_id), "display_name": "", "avatar_url": None}]
+    }
 
 
 async def test_roster_includes_active_membership_without_linked_identity(roster_store: RosterStore) -> None:
@@ -233,7 +237,9 @@ async def test_roster_includes_active_membership_without_linked_identity(roster_
     response = await read_roster(store, store.department_id)
 
     assert response.status_code == 200
-    assert response.json() == {"members": [{"membership_id": str(store.membership_id), "display_name": "Same Name"}]}
+    assert response.json() == {
+        "members": [{"membership_id": str(store.membership_id), "display_name": "Same Name", "avatar_url": None}]
+    }
 
 
 @pytest.mark.parametrize("contamination", ["user_tenant", "assignment_tenant", "department_tenant"])
@@ -298,13 +304,13 @@ async def test_roster_orders_duplicate_names_by_membership_id_across_multiple_de
 
     assert response.status_code == 200
     assert response.json() == {
-        "members": [{"membership_id": str(store.membership_id), "display_name": "Same Name"}]
+        "members": [{"membership_id": str(store.membership_id), "display_name": "Same Name", "avatar_url": None}]
         if second_department
         else [
-            {"membership_id": str(UUID(int=3)), "display_name": "Aaron"},
-            {"membership_id": str(UUID(int=1)), "display_name": "Same Name"},
-            {"membership_id": str(store.membership_id), "display_name": "Same Name"},
-            {"membership_id": str(UUID(int=4)), "display_name": "Zoe"},
+            {"membership_id": str(UUID(int=3)), "display_name": "Aaron", "avatar_url": None},
+            {"membership_id": str(UUID(int=1)), "display_name": "Same Name", "avatar_url": None},
+            {"membership_id": str(store.membership_id), "display_name": "Same Name", "avatar_url": None},
+            {"membership_id": str(UUID(int=4)), "display_name": "Zoe", "avatar_url": None},
         ]
     }
 
@@ -356,16 +362,18 @@ async def test_roster_pages_walk_the_legacy_order_across_tied_and_unnamed_member
 ) -> None:
     store = roster_store
     await enroll(store, TIED_AND_UNNAMED)
-    legacy = [member["membership_id"] for member in (await read_roster(store, store.department_id)).json()["members"]]
+    await store.db.execute("UPDATE users SET avatar_url = '/api/avatars/' || id")
+    legacy = (await read_roster(store, store.department_id)).json()["members"]
 
     pages = await traverse(store, store.department_id, limit)
 
     assert len(legacy) == 11
-    assert [identity for page in pages for identity in page_ids(page)] == legacy
+    assert all(member["avatar_url"] == f"/api/avatars/{member['membership_id']}" for member in legacy)
+    assert [member for page in pages for member in page["items"]] == legacy
     assert [len(page_ids(page)) for page in pages] == [limit] * (11 // limit) + [11 % limit] * (11 % limit > 0)
     assert [page["next_cursor"] is None for page in pages] == [False] * (len(pages) - 1) + [True]
     assert all(set(page) == {"items", "next_cursor"} for page in pages)
-    assert all(set(item) == {"membership_id", "display_name"} for page in pages for item in page["items"])
+    assert all(set(item) == {"membership_id", "display_name", "avatar_url"} for page in pages for item in page["items"])
 
 
 async def test_roster_pages_count_only_eligible_members_and_keep_exclusions(roster_store: RosterStore) -> None:

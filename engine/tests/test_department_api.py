@@ -275,7 +275,8 @@ def test_roster_is_minimal_own_tenant_and_read_only(directory, monkeypatch, role
     response = client.get(f"/api/departments/{first.id}/members?tenant_id={uuid4()}")
 
     assert response.status_code == 200
-    assert response.json() == {"members": [{"membership_id": str(subject.id), "display_name": display_name}]}
+    member = {"membership_id": str(subject.id), "display_name": display_name, "avatar_url": None}
+    assert response.json() == {"members": [member]}
     assert assignments == {subject.id: {first.id}}
     assert rest[-1] == before
     mutations.assert_not_awaited()
@@ -319,7 +320,8 @@ def test_roster_page_is_minimal_bounded_and_continues_only_its_own_department(
     page = client.get(f"/api/departments/{first.id}/members/page?limit=1&tenant_id={uuid4()}")
 
     assert page.status_code == 200
-    assert page.json()["items"] == [{"membership_id": str(subject.id), "display_name": display_name}]
+    member = {"membership_id": str(subject.id), "display_name": display_name, "avatar_url": None}
+    assert page.json()["items"] == [member]
     assert set(page.json()) == {"items", "next_cursor"}
     reader.assert_awaited_once_with(actor.tenant_id, first.id, None, 1)
     reader.reset_mock()
@@ -338,7 +340,7 @@ def test_roster_page_without_more_members_has_no_continuation(directory, monkeyp
     response = client.get(f"/api/departments/{first.id}/members/page")
 
     assert response.json() == {
-        "items": [{"membership_id": str(subject.id), "display_name": subject.display_name}],
+        "items": [{"membership_id": str(subject.id), "display_name": subject.display_name, "avatar_url": None}],
         "next_cursor": None,
     }
 
