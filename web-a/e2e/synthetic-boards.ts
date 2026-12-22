@@ -8,7 +8,7 @@ export type BoardReply = { readonly status: number; readonly json?: unknown }
 
 type BoardRole = 'org_admin' | 'board_admin' | 'board_member'
 type SyntheticBoard = { id: string; name: string; role: BoardRole; version: number; created_at: string }
-type SyntheticPerson = { user_id: string; email: string; display_name: string }
+type SyntheticPerson = { user_id: string; email: string; display_name: string; avatar_url: string | null }
 
 const pad = (value: number) => String(value).padStart(2, '0')
 export const boardId = (index: number) => `b${String(index).padStart(7, '0')}-0000-4000-8000-000000000000`
@@ -32,7 +32,7 @@ export function syntheticBoards(options: {
   readonly candidatesPageSize?: number
 } = {}) {
   const people: SyntheticPerson[] = Array.from({ length: options.people ?? 30 }, (_, index) => ({
-    user_id: personId(index + 1), email: personEmail(index + 1), display_name: personName(index + 1),
+    user_id: personId(index + 1), email: personEmail(index + 1), display_name: personName(index + 1), avatar_url: null,
   }))
   const boards: SyntheticBoard[] = (options.names ?? []).map((name, index) => ({
     id: boardId(index + 1), name, role: 'org_admin', version: 1, created_at: '2026-12-01T00:00:00Z',
@@ -106,7 +106,7 @@ export function boardsReply(state: SyntheticBoards, method: string, url: URL, re
   }
   if (route[2] === undefined && method === 'GET') return reply(board)
   if (route[2] === 'members' && method === 'GET') {
-    const rows = state.people.map((person) => ({ ...person, avatar_url: null, is_active: true, role: admins.has(person.user_id) ? 'admin' : 'member' }))
+    const rows = state.people.map((person) => ({ ...person, is_active: true, role: admins.has(person.user_id) ? 'admin' : 'member' }))
       .filter((row) => row.role === 'admin' || row.user_id === personId(30))
     return reply(page(rows, url, state.membersPageSize))
   }
@@ -114,7 +114,7 @@ export function boardsReply(state: SyntheticBoards, method: string, url: URL, re
     const query = (url.searchParams.get('q') ?? '').trim().toLowerCase()
     state.candidateQueries.push(query)
     const rows = state.people.filter((person) => `${person.display_name} ${person.email}`.toLowerCase().includes(query))
-      .map((person) => ({ ...person, avatar_url: null, board_role: admins.has(person.user_id) ? 'admin' : null }))
+      .map((person) => ({ ...person, board_role: admins.has(person.user_id) ? 'admin' : null }))
     return reply(page(rows, url, state.candidatesPageSize))
   }
   if (route[2] === 'admins' && method === 'PUT') {
@@ -123,7 +123,7 @@ export function boardsReply(state: SyntheticBoards, method: string, url: URL, re
       return refusal(422, 'invalid_board_user', 'This person cannot be put on a board', { user_id: state.invalidUser })
     }
     state.admins.set(board.id, new Set(user_ids))
-    return reply({ items: state.people.filter((person) => user_ids.includes(person.user_id)).map((person) => ({ ...person, avatar_url: null, is_active: true, role: 'admin' })) })
+    return reply({ items: state.people.filter((person) => user_ids.includes(person.user_id)).map((person) => ({ ...person, is_active: true, role: 'admin' })) })
   }
   return null
 }

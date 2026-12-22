@@ -31,13 +31,13 @@ export function syntheticRoster(pageCount = 20, pageSize = 50) {
   const departments = ['Operations', 'Engineering', 'Finance'].map((name, index) => syntheticDepartment(index + 1, name))
   const users = Array.from({ length: pageCount * pageSize }, (_, index) => ({
     id: `44444444-4444-4444-8444-${pad(index + 1)}`, email: `member${index + 1}@example.test`,
-    display_name: `Member ${String(index + 1).padStart(4, '0')}`, role: 'member', is_active: true, is_genesis: false,
+    display_name: `Member ${String(index + 1).padStart(4, '0')}`, avatar_url: null as string | null, role: 'member', is_active: true, is_genesis: false,
     tenant_id: company.id, agents_count: 1, created_at: '2026-11-01T00:00:00Z', source: 'local',
   }))
   return {
     pageSize, departments, users,
     companies: [company, secondCompany],
-    platformAdmins: [] as { id: string; email: string; display_name: string; role: 'platform_admin'; is_active: boolean; is_genesis: boolean; created_at: string }[],
+    platformAdmins: [] as { id: string; email: string; display_name: string; avatar_url?: string | null; role: 'platform_admin'; is_active: boolean; is_genesis: boolean; created_at: string }[],
     secondDepartments: [] as ReturnType<typeof syntheticDepartment>[],
     directoryRequests: [] as { tenant: string | null; search: string | null; cursor: string | null; limit: string | null }[],
     directoryHolds: new Map<string, Promise<void>>(),
