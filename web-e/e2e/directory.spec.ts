@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 
+import { avatarUrl, expectAvatarImage, expectAvatarInitials } from './avatar-fixture'
 import { dana, peoplePageRoute, prepareDirectory } from './directory-fixture'
 import { registerPeoplePaginationTests } from './directory-pagination-cases'
 import { directoryPath, orgDepartment, rosterRequest } from './org-departments-fixture'
@@ -20,6 +21,8 @@ for (const entry of [
       await expect(page.getByRole('heading', { name: orgDepartment.name, exact: true })).toBeVisible()
     } else {
       await expect(page.getByText('Dana Woods', { exact: true })).toBeVisible()
+      await expectAvatarImage(page.locator('[data-slot="card"]').filter({ hasText: 'Dana Woods' }), avatarUrl(1))
+      if (!entry.query) await expectAvatarInitials(page.locator('[data-slot="card"]').filter({ hasText: 'Rowan Chen' }), 'RC')
       await expect(page.getByRole('searchbox', { name: 'Search directory' })).toHaveValue(entry.query)
       if (entry.query) await expect(page.getByText('Rowan Chen', { exact: true })).toHaveCount(0)
     }
@@ -45,7 +48,8 @@ for (const query of ['  DANA  ', 'dana@example', 'Dana Woods', 'engineer', 'org_
     await expect(page.getByText('Rowan Chen', { exact: true })).toHaveCount(0)
     expect(new URL(page.url()).searchParams.get('q')).toBe(query)
     expect(retiredRequests).toEqual([])
-    expect(requests.at(-1)?.searchParams.get('search')).toBe(query.trim().toLowerCase())
+    // The list empties as soon as the search starts, which can be before its request goes out.
+    await expect.poll(() => requests.at(-1)?.searchParams.get('search')).toBe(query.trim().toLowerCase())
   })
 }
 
