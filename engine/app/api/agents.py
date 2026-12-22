@@ -758,16 +758,10 @@ async def update_agent(
     else:
         agent = await agent_dao.update(db_obj=agent, obj_in=update_data)
 
-    if "name" in update_data or "avatar_url" in update_data:
+    if "name" in update_data:
         p = await participant_dao.get_by_type_ref("agent", agent_id)
         if p:
-            p_updates: dict[str, object] = {}
-            if "name" in update_data:
-                p_updates["display_name"] = agent.name
-            if "avatar_url" in update_data:
-                p_updates["avatar_url"] = agent.avatar_url
-            if p_updates:
-                _ = await participant_dao.update(db_obj=p, obj_in=p_updates)
+            _ = await participant_dao.update(db_obj=p, obj_in={"display_name": agent.name})
 
     out_model = await _agent_to_out(agent, current_user)
     out = AgentUpdatedResponse(**agent_model_dump(out_model))

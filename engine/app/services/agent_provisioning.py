@@ -102,7 +102,6 @@ async def provision_agent(
         "role_description": data.role_description,
         "bio": data.bio,
         "welcome_message": data.welcome_message,
-        "avatar_url": data.avatar_url,
         "creator_id": context.actor.id,
         "tenant_id": context.tenant_id,
         "agent_type": AgentType.OPENCLAW,
@@ -126,9 +125,7 @@ async def provision_agent(
     if bool(data.autonomy_policy):
         values["autonomy_policy"] = data.autonomy_policy
     agent = await agent_dao.create(obj_in=values)
-    _ = await participant_dao.create(
-        obj_in={"type": "agent", "ref_id": agent.id, "display_name": agent.name, "avatar_url": agent.avatar_url}
-    )
+    _ = await participant_dao.create(obj_in={"type": "agent", "ref_id": agent.id, "display_name": agent.name})
     if scope == "company":
         _ = await agent_permission_dao.create(
             obj_in={"agent_id": agent.id, "scope_type": PermissionGrantScope.COMPANY, "access_level": access_level}

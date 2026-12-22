@@ -221,7 +221,6 @@ class IdentityUnbindRequest(BaseModel):
 class UserUpdate(BaseModel):
     email: EmailStr | None = None
     display_name: str | None = None
-    avatar_url: str | None = None
     title: str | None = None
     primary_mobile: str | None = None
     timezone: str | None = None
@@ -242,7 +241,6 @@ class AgentCreate(BaseModel):
     role_description: str = Field(default="", max_length=500, description="Role description, max 500 characters")
     bio: str | None = None
     welcome_message: str | None = None
-    avatar_url: str | None = None
     # Soul
     soul: str = Field(default="", max_length=20000, description="Full soul.md; empty uses the default scaffold soul")
     personality: str = ""
@@ -339,7 +337,6 @@ class AgentUpdate(BaseModel):
     role_description: str | None = None
     bio: str | None = None
     welcome_message: str | None = None
-    avatar_url: str | None = None
     autonomy_policy: JsonObject | None = None
     primary_model_id: uuid.UUID | None = None
     fallback_model_id: uuid.UUID | None = None

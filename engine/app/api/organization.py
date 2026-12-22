@@ -126,7 +126,6 @@ async def admin_update_user(
             "email": user.email,
             "primary_mobile": user.primary_mobile,
         }
-        before_avatar = user.avatar_url
         user_fields: dict[str, object] = {}
         identity_fields: dict[str, object] = {}
         for field, value in update_data.items():
@@ -162,8 +161,7 @@ async def admin_update_user(
             "primary_mobile": result.primary_mobile,
         }
         changes = {field: field_change(value, after[field]) for field, value in before.items() if value != after[field]}
-        avatar_changed = before_avatar != result.avatar_url
-        if changes or avatar_changed:
+        if changes:
             await write_admin_audit(
                 actor=current_user,
                 action="user.profile_updated",
@@ -171,7 +169,5 @@ async def admin_update_user(
                 target_id=result.id,
                 tenant_id=result.tenant_id,
                 changes=changes,
-                # Avatar URLs can contain credentials; record only the change indicator.
-                details={"avatar_changed": avatar_changed},
             )
         return AuthUser.model_validate(result)
