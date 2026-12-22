@@ -30,7 +30,7 @@ AVATAR_PIXELS: Final = 256
 _FORMATS: Final = ("PNG", "JPEG", "WEBP")
 _UNREADABLE: Final = "This file could not be read as a PNG, JPEG or WebP image"
 _TOO_LARGE: Final = f"The image must be at most {MAX_SIDE_PIXELS} pixels wide and high"
-# A decoded upload takes up to 16 MB, so only a few are decoded at once.
+# Decoding holds up to three copies of 16 MB, so only a few uploads are decoded at once.
 _DECODERS: Final = anyio.CapacityLimiter(4)
 
 
