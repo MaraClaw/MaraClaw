@@ -27,7 +27,6 @@ BUILTIN_AVATARS: Final[Mapping[BuiltinAvatar, bytes]] = {
 MAX_UPLOAD_BYTES: Final = 1024 * 1024
 MAX_SIDE_PIXELS: Final = 2048
 AVATAR_PIXELS: Final = 256
-MAX_STORED_BYTES: Final = 256 * 1024
 _FORMATS: Final = ("PNG", "JPEG", "WEBP")
 _UNREADABLE: Final = "This file could not be read as a PNG, JPEG or WebP image"
 _TOO_LARGE: Final = f"The image must be at most {MAX_SIDE_PIXELS} pixels wide and high"

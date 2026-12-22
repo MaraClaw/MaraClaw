@@ -6,7 +6,7 @@ from io import BytesIO
 import pytest
 from PIL import Image
 
-from app.services.avatars import AVATAR_PIXELS, MAX_STORED_BYTES, AvatarImageError, render_avatar
+from app.services.avatars import AVATAR_PIXELS, AvatarImageError, render_avatar
 
 _ORIENTATION = 0x0112
 _GPS = 0x8825
@@ -77,7 +77,8 @@ def test_an_animation_becomes_its_first_frame() -> None:
 
 def test_the_least_compressible_image_fits_the_stored_size() -> None:
     noise = Image.frombytes("RGBA", (512, 512), os.urandom(512 * 512 * 4))
-    assert len(render_avatar(encoded(noise, "WEBP", quality=60))) <= MAX_STORED_BYTES
+    # The check on ``avatar_images.image``.
+    assert len(render_avatar(encoded(noise, "WEBP", quality=60))) <= 256 * 1024
 
 
 @pytest.mark.parametrize(
