@@ -11,6 +11,7 @@ Hand-maintained shadcn **new-york** primitives (Radix + CVA + `cn`). Shared by l
 | File | Exports | Used for |
 |------|---------|----------|
 | `button.tsx`, `button-variants.ts` | `Button`, `buttonVariants` (separate modules) | Landing, auth, `/app` |
+| `avatar.tsx` | `Avatar`, `AvatarKind` | A person's (circle) or agent's (rounded square) picture at 28, 40 or 80 px beside their name, or initials when there is none or it does not load. Decorative (`aria-hidden`): always write the name beside it. Requests only root-relative addresses (`lib/avatar-path.ts`); the frame is `bg-muted`: on a muted surface pass a `className` background. The same file as in `web-a` |
 | `badge.tsx`, `badge-variants.ts` | `Badge`, `badgeVariants` (separate modules) | Landing, auth chrome, status labels in directory, admissions and agent tabs |
 | `card.tsx` | `Card`, `CardHeader`, `CardTitle`, `CardDescription`, `CardContent`, `CardFooter` | Landing sections, settings, agents list, directory, update cards |
 | `accordion.tsx` | `Accordion`, `AccordionItem`, `AccordionTrigger`, `AccordionContent` | Faq |
