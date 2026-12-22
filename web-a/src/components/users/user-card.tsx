@@ -1,6 +1,7 @@
 import { useRef, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -33,10 +34,13 @@ export function UserCard({
         className="absolute inset-0 z-10 rounded-[inherit] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
         onClick={() => onOpen(card.current?.getBoundingClientRect().top ?? 0)}
       />
-      <CardHeader className="flex flex-row items-start justify-between gap-4">
-        <div>
-          <CardTitle>{row.display_name || row.email || t('User')}</CardTitle>
-          <CardDescription>{row.email || t('No email')}</CardDescription>
+      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-x-4 gap-y-3">
+        <div className="flex min-w-0 flex-1 basis-56 items-start gap-3 [overflow-wrap:anywhere]">
+          <Avatar name={row.display_name || row.email || ''} src={row.avatar_url} kind="person" size="md" />
+          <div className="min-w-0">
+            <CardTitle>{row.display_name || row.email || t('User')}</CardTitle>
+            <CardDescription>{row.email || t('No email')}</CardDescription>
+          </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="secondary">{owned(roleLabel(row.role))}</Badge>

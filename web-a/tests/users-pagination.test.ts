@@ -14,7 +14,7 @@ import { ownDownloadDocument, ownRosterSession, rosterTicket, rosterScope } from
 const row: AdminUser = {
   id: 'member', email: 'member@example.test', display_name: 'Member',
   role: 'member', is_active: false, is_genesis: false, tenant_id: 'alpha', agents_count: 3,
-  created_at: '2026-10-20T00:00:00Z', source: 'local',
+  created_at: '2026-10-20T00:00:00Z', source: 'local', avatar_url: '/api/avatars/member',
 }
 const scope = { tenantId: 'alpha', search: '', generation: 1 }
 
