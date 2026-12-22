@@ -83,12 +83,16 @@ async def test_linked_members_show_their_accounts_avatar_never_the_providers_pho
         shown = {row["member"]["name"]: row["member"]["avatar_url"] for row in rows}
         assert {name: shown[name] for name in (*accounts, "Unlinked")} == {
             "Photographed": "/api/avatars/Photographed",
-            "Plain": None,
+            "Plain": accounts["Plain"].avatar_url,
             "Moved": None,
             "Unlinked": None,
         }
     offered = {candidate["name"]: candidate["avatar_url"] for candidate in candidates}
-    assert (offered["Photographed"], offered["Plain"], offered["Unlinked"]) == ("/api/avatars/Photographed", None, None)
+    assert (offered["Photographed"], offered["Plain"], offered["Unlinked"]) == (
+        "/api/avatars/Photographed",
+        accounts["Plain"].avatar_url,
+        None,
+    )
 
 
 @pytest.mark.parametrize("same_member", [False, True])
