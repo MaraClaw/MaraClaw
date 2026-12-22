@@ -188,7 +188,7 @@ export function registerPeoplePaginationTests() {
       await requested.promise
       // When
       await writeFromOtherTab(page, replacementToken)
-      await expect(page.getByText(replacementUser.email, { exact: true })).toBeVisible()
+      await expect(page.getByRole('main').getByText(replacementUser.email, { exact: true })).toBeVisible()
     } finally { release.resolve() }
     await finished.promise
     // Then
