@@ -3,6 +3,7 @@ import { useState, type ComponentProps } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 
 import { RequestErrorToast } from '@/components/request-error-toast'
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { BackLink } from '@/components/ui/back-button'
 import { Button } from '@/components/ui/button'
@@ -105,7 +106,10 @@ function AdmissionDetail({ id }: { readonly id: string }) {
             <Link className="inline-flex min-h-11 items-center font-medium text-primary hover:underline" to={`/app/admissions/transfers/${encodeURIComponent(request.transfer.transfer_request_id)}`}>{translate("View saved transfer policy")}</Link>
           </section> : null}
           <dl className="grid gap-4 rounded-xl border border-border p-4 text-sm sm:grid-cols-2">
-            <div><dt className="text-muted-foreground">{translate("Applicant")}</dt><dd>{request.applicant.email ?? request.applicant.id}</dd></div>
+            <div><dt className="text-muted-foreground">{translate("Applicant")}</dt><dd className="flex items-center gap-2">
+              {request.applicant.email ? <Avatar name={request.applicant.email} src={request.applicant.avatar_url} kind="person" /> : null}
+              <span className="min-w-0 wrap-anywhere">{request.applicant.email ?? request.applicant.id}</span>
+            </dd></div>
             <div><dt className="text-muted-foreground">{translate("Source organization")}</dt><dd>{request.source_tenant?.name ?? translate("No organization")}</dd></div>
             <div><dt className="text-muted-foreground">{translate("Method")}</dt><dd>{owned(methods[request.method])}</dd></div>
             <div><dt className="text-muted-foreground">{translate("Submitted")}</dt><dd><time dateTime={request.created_at} title={formatDate(request.created_at, { dateStyle: 'medium', timeStyle: 'short' })}>{relativeTime(request.created_at, undefined, locale)}</time></dd></div>

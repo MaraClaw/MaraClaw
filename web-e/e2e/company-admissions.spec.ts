@@ -2,6 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 import type { AdmissionDetail } from '../src/lib/types/company-admissions'
 import type { NotificationRow } from '../src/lib/notifications-api'
 import { completedOnboarding } from './admission-access-fixture'
+import { avatarUrl, expectAvatarImage, serveAvatarImages } from './avatar-fixture'
 
 const tokenKey = 'maraclaw-enduser-token'
 const source = { id: 'bdd07e40-83a6-48f3-9049-5ffae4774f75', name: 'KABERs', slug: 'kabers' }
@@ -105,6 +106,19 @@ for (const width of [390, 1440]) {
   }
 }
 
+test('the applicant is drawn beside their email, and not at all when only an id is left', async ({ page }) => {
+  await prepare(page, { ...pending, applicant: { ...pending.applicant, avatar_url: avatarUrl(8) } })
+  await serveAvatarImages(page)
+  await page.goto(`/app/admissions/${pending.id}`)
+  await expectAvatarImage(page.getByRole('definition').filter({ hasText: member.email }), avatarUrl(8))
+
+  await page.unrouteAll()
+  await prepare(page, { ...pending, applicant: { id: member.id, email: null } })
+  await page.reload()
+  const applicant = page.getByRole('definition').filter({ hasText: member.id })
+  await expect(applicant).toBeVisible()
+  await expect(applicant.locator('[aria-hidden]')).toHaveCount(0)
+})
 for (const flow of ['invitation join', 'invite transfer'] as const) {
   test(`${flow} persists a pending request without replacing the source session`, async ({ page }) => {
     // Given
