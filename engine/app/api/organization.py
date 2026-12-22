@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from app.api.organization_cursor import decode_cursor, encode_cursor
 from app.core.domain.users import UserRole
 from app.core.json_types import json_as_str, object_mapping_from
+from app.core.permissions import editable_user
 from app.core.security import get_current_admin, get_current_user
 from app.dao.identity_dao import identity_dao
 from app.dao.user_dao import DirectoryPagePosition, user_dao
@@ -90,18 +91,14 @@ async def admin_update_user(
 ):
     """Admin update user profile."""
     async with optional_connection_ctx():
-        user = await user_dao.get_with_identity(user_id)
-        if not user:
-            raise HTTPException(status_code=404, detail="User not found")
-
+        user = await editable_user(current_user, user_id)
         update_data = object_mapping_from(data.model_dump(exclude_unset=True))
-        if not current_user.is_platform_admin:
-            if current_user.tenant_id is None or user.tenant_id != current_user.tenant_id:
-                raise HTTPException(status_code=404, detail="User not found")
-            if user.is_platform_admin:
-                raise HTTPException(status_code=403, detail="Cannot edit a platform admin")
-            if user.is_genesis and {"email", "primary_mobile"}.intersection(update_data):
-                raise HTTPException(status_code=403, detail="Cannot edit a genesis user's identity")
+        if (
+            not current_user.is_platform_admin
+            and user.is_genesis
+            and {"email", "primary_mobile"}.intersection(update_data)
+        ):
+            raise HTTPException(status_code=403, detail="Cannot edit a genesis user's identity")
         email = json_as_str(update_data.get("email"))
         primary_mobile = json_as_str(update_data.get("primary_mobile"))
 

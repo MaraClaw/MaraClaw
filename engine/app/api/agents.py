@@ -20,6 +20,7 @@ from app.core.permissions import (
     check_agent_access,
     compute_agent_access_decision,
     compute_agent_access_decisions,
+    editable_agent,
     is_agent_creator,
     list_visible_agents,
 )
@@ -682,15 +683,8 @@ async def update_agent(
     agent_id: uuid.UUID, data: AgentUpdate, current_user: UserRecord = Depends(get_current_user)
 ) -> AgentUpdatedResponse:
     """Update agent settings (creator or admin)."""
-    agent, _access = await check_agent_access(current_user, agent_id)
-
+    agent = await editable_agent(current_user, agent_id)
     is_admin = current_user.role in (UserRole.PLATFORM_ADMIN, UserRole.ORG_ADMIN)
-
-    if not is_agent_creator(current_user, agent) and not is_admin:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="Only creator or admin can update agent settings"
-        )
-
     update_data = object_mapping_from(data.model_dump(exclude_unset=True))
 
     if "primary_model_id" in update_data or "fallback_model_id" in update_data:

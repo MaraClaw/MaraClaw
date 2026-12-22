@@ -61,6 +61,7 @@ async def surface(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[AsyncC
     monkeypatch.setattr(agents, "persist_agent_setup", AsyncMock())
     monkeypatch.setattr(agents, "flush_request_transaction", AsyncMock())
     monkeypatch.setattr(agents, "check_agent_access", AsyncMock(return_value=(agent, PermissionAccessLevel.MANAGE)))
+    monkeypatch.setattr(agents, "editable_agent", AsyncMock(return_value=agent))
     monkeypatch.setattr(agents, "_lazy_reset_token_counters", AsyncMock(return_value=False))
     monkeypatch.setattr(agents, "get_runtime_loss", AsyncMock(return_value=None))
     monkeypatch.setattr(agents.user_dao, "get_with_identity", AsyncMock(return_value=actor))
