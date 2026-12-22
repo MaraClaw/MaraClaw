@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 
+import { avatarUrl, expectAvatarImage, expectAvatarInitials } from './avatar-fixture'
 import { directoryPath, orgDepartment, orgMembers, prepareOrgDepartments, rosterRequest, siblingDepartment } from './org-departments-fixture'
 import {
   originalToken, replacementCompany, replacementToken, switchFromSettings, tokenKey, writeFromOtherTab,
@@ -34,6 +35,8 @@ export function registerOrgDepartmentRosterTests() {
     await expect(roster.getByRole('listitem')).toHaveCount(4)
     await expect(roster.getByText('Alex Morgan', { exact: true })).toHaveCount(2)
     await expect(roster.getByText('Name unavailable', { exact: true })).toHaveCount(2)
+    for (const [index, initials] of [[1, 'AM'], [2, '?'], [3, '?']] as const) await expectAvatarInitials(roster.getByRole('listitem').nth(index), initials)
+    await expectAvatarImage(roster.getByRole('listitem').first(), avatarUrl(2))
     await expect(roster).not.toContainText(/private-roster|@example/)
     expect(state.rosterRequests).toEqual([rosterRequest(orgDepartment)])
     await expect(page.getByRole('button', { name: `Show members for ${siblingDepartment.name}`, exact: true })).toHaveAttribute('aria-expanded', 'false')

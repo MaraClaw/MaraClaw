@@ -2,6 +2,7 @@ import { useTranslation } from '@/hooks/use-translation'
 import { useId, useLayoutEffect, useRef, useState } from 'react'
 
 import { RequestErrorToast } from '@/components/request-error-toast'
+import { Avatar } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -53,7 +54,10 @@ export function OrgDepartmentCard({ department, canEdit }: {
         return roster.data.items.length === 0
           ? <p role="status" className="text-base leading-normal text-muted-foreground sm:text-sm">{translate("No members in this department yet.")}</p>
           : <ul className="space-y-2 text-lg leading-normal sm:text-sm" aria-label={translate('{department} member names', { department: department.name })}>
-            {roster.data.items.map((member) => <li key={member.membership_id} className="wrap-anywhere">{member.display_name?.trim() || translate("Name unavailable")}</li>)}
+            {roster.data.items.map((member) => <li key={member.membership_id} className="flex items-center gap-2">
+              <Avatar name={member.display_name ?? ''} src={member.avatar_url} kind="person" />
+              <span className="min-w-0 wrap-anywhere">{member.display_name?.trim() || translate("Name unavailable")}</span>
+            </li>)}
           </ul>
       default:
         return roster satisfies never

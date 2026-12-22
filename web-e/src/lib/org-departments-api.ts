@@ -12,6 +12,7 @@ const optionsPageSchema = DepartmentOptionsPageOutSchema.strip().extend({
 const departmentMemberSchema = z.object({
   membership_id: z.uuid(),
   display_name: z.string().nullable(),
+  avatar_url: z.string().nullish(),
 }).readonly()
 const membersPageSchema = z.object({
   items: z.array(departmentMemberSchema).readonly(),
