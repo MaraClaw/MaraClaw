@@ -13,6 +13,7 @@ class AdminAuditPageItem(BaseModel):
     actor_id: UUID | None = None
     actor_role: str
     actor_email: str | None = None
+    actor_avatar_url: str | None = None
     action: str
     target_type: str
     target_id: UUID | None = None

@@ -207,9 +207,12 @@ async def test_profile_audit_page_matches_legacy_array_with_safe_changes(admissi
     # When an authorized administrator opens the additive page surface.
     page = await profile_client.get(path + "/page", params=params, headers=scenario.headers(viewer))
     legacy = await profile_client.get(path, params=params, headers=scenario.headers(viewer))
-    # Then it exposes the existing safe event shape, not the sensitive profile input.
+    # Then it exposes the existing event shape and the actor's avatar.
     assert page.status_code == legacy.status_code == 200
-    assert page.json() == {"items": legacy.json(), "next_cursor": None}
+    assert page.json() == {
+        "items": [event | {"actor_avatar_url": None} for event in legacy.json()],
+        "next_cursor": None,
+    }
     assert len(page.json()["items"]) == 1
     assert page.json()["items"][0]["changes"] == {"display_name": {"before": "additional", "after": "Changed profile"}}
     assert page.json()["items"][0]["details"] == {}

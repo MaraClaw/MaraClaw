@@ -265,3 +265,32 @@ async def test_postgres_window_continuation_remains_nonsnapshot(admission_scenar
     page = AdminAuditPageOut.model_validate_json(response.content)
     assert [item.id for item in page.items] == [UUID(int=3)]
     assert page.next_cursor is not None
+
+
+async def test_postgres_pages_show_the_avatars_of_the_actors_the_reader_may_see(admission_scenario, audit_client):
+    # Given company events by its own administrator, by an administrator who belongs elsewhere, and by no one.
+    scenario = admission_scenario
+    actors = {UUID(int=1): scenario.genesis.id, UUID(int=2): scenario.outsider.id, UUID(int=3): None}
+    for event, actor in actors.items():
+        await admin_audit_log_dao.create(
+            obj_in={
+                "id": event,
+                "actor_id": actor,
+                "actor_role": "org_admin",
+                "action": "fixture.audit",
+                "target_type": "tenant",
+                "tenant_id": scenario.target_id,
+                "created_at": _NOW,
+            }
+        )
+    await scenario.db.execute("UPDATE users SET avatar_url = '/api/avatars/' || display_name")
+    # When a platform administrator and the company's administrator read the trail.
+    shown: dict[str, dict[UUID, str | None]] = {}
+    for path, user in ((_PLATFORM, scenario.outsider), (_ORG, scenario.genesis)):
+        response = await audit_client.get(path, params={"action": "fixture.audit"}, headers=scenario.headers(user))
+        page = AdminAuditPageOut.model_validate_json(response.content)
+        shown[path] = {item.id: item.actor_avatar_url for item in page.items}
+    # Then the platform sees every actor's avatar and the company none of another company's.
+    genesis, outsider = "/api/avatars/genesis", "/api/avatars/outsider"
+    assert shown[_PLATFORM] == {UUID(int=1): genesis, UUID(int=2): outsider, UUID(int=3): None}
+    assert shown[_ORG] == {UUID(int=1): genesis, UUID(int=2): None, UUID(int=3): None}

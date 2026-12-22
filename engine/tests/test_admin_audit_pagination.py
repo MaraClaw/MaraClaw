@@ -17,6 +17,9 @@ from app.core.json_types import json_loads_object
 from app.dao.admin_audit_dao import admin_audit_log_dao
 from app.records.audit import AdminAuditLogRecord
 from app.services.admin_audit_pagination import MAX_CURSOR_LENGTH, AdminAuditScope, list_admin_audit_page
+from avatar_fixtures import avatar_urls
+
+__all__ = ["avatar_urls"]
 
 _NOW = datetime(2026, 10, 24, 12, 0, 0, 123456, tzinfo=UTC)
 _SCOPE = AdminAuditScope(
@@ -25,7 +28,7 @@ _SCOPE = AdminAuditScope(
 
 
 @pytest.fixture
-def rows() -> list[AdminAuditLogRecord]:
+def rows(avatar_urls: AsyncMock) -> list[AdminAuditLogRecord]:
     return [
         AdminAuditLogRecord(
             id=UUID(int=number),
