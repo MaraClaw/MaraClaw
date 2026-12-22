@@ -437,6 +437,7 @@ async def get_agent_permissions(
                 "name": u.display_name or u.email or "User",
                 "username": u.display_name or u.email or "User",
                 "email": u.email,
+                "avatar_url": u.avatar_url or None,
                 "role": u.role,
                 "access_level": PermissionAccessLevel.MANAGE
                 if is_required

@@ -189,6 +189,7 @@ class PermissionDepartmentFields(TypedDict):
 class PermissionUserAccess(PermissionScopeName):
     username: str
     email: str | None
+    avatar_url: NotRequired[str | None]
     role: UserRole
     access_level: PermissionAccessLevel
     is_required: bool

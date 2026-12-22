@@ -85,6 +85,7 @@ async def test_custom_permissions_keep_implicit_managers_and_valid_direct_access
     # Given a custom agent with only a regular member explicitly granted use.
     store, client, agent, owner, member, admin, _foreign = permission_directory
     agent.access_mode = "custom"
+    member.avatar_url = "/api/avatars/member"
     store.actor = {"owner": owner, "admin": admin, "member": member}[requester]
     store.grants.append(
         AgentPermissionRecord(
@@ -111,4 +112,5 @@ async def test_custom_permissions_keep_implicit_managers_and_valid_direct_access
     assert users[str(owner.id)]["required_reason"] == "creator"
     assert users[str(admin.id)]["required_reason"] == "company_admin"
     assert users[str(member.id)]["access_level"] == "use"
+    assert (users[str(member.id)]["avatar_url"], users[str(owner.id)]["avatar_url"]) == ("/api/avatars/member", None)
     assert users[str(member.id)]["is_required"] is False
