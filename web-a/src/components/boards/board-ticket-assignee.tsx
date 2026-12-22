@@ -1,9 +1,9 @@
 import { keepPreviousData } from '@tanstack/react-query'
 import { useId, useRef, useState } from 'react'
 
-import { BoardAvatar } from '@/components/boards/board-avatar'
 import { useBoardView, type TicketSave } from '@/components/boards/board-view-context'
 import { cancelOnEscape, escapeCancelsMark } from '@/components/boards/escape-cancels'
+import { Avatar } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -41,7 +41,7 @@ export function BoardTicketAssignee({ base, save, saving }: { readonly base: Boa
           <p className="text-sm text-muted-foreground">{t('Unassigned')}</p>
         ) : (
           <p className="flex min-w-0 items-center gap-2 text-sm">
-            <BoardAvatar name={base.assignee.display_name} src={base.assignee.avatar_url} />
+            <Avatar name={base.assignee.display_name} src={base.assignee.avatar_url} kind="person" />
             <span className="min-w-0 wrap-break-word">{base.assignee.display_name}</span>
           </p>
         )}
@@ -67,7 +67,7 @@ export function BoardTicketAssignee({ base, save, saving }: { readonly base: Boa
                   onClick={() => save({ assigneeId: person.id }, { onSuccess: close })}
                   className="flex min-h-11 w-full items-center gap-2 rounded-lg px-2 text-left text-sm outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring aria-pressed:bg-muted"
                 >
-                  <BoardAvatar name={person.label} src={person.avatar_url} />
+                  <Avatar name={person.label} src={person.avatar_url} kind="person" />
                   <span className="min-w-0 flex-1 wrap-break-word">{person.label}</span>
                 </button>
               </li>
