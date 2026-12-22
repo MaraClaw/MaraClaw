@@ -495,7 +495,7 @@ class Settings(BaseSettings):
 
     # Docker (for Agent containers)
     DOCKER_NETWORK: str = "maraclaw_network"
-    MARACLAW_OPENCLAW_IMAGE: str = "arm64-openclaw:2026.12.16"
+    MARACLAW_OPENCLAW_IMAGE: str = "arm64-openclaw:2026.12.17"
     OPENCLAW_GATEWAY_PORT: int = 18789
     OPENCLAW_THINKING_DEFAULT: (
         Literal["off", "minimal", "low", "medium", "high", "xhigh", "adaptive", "max", "ultra"] | None
