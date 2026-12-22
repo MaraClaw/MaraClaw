@@ -168,4 +168,4 @@ async def list_page(actor: UserRecord, query: DeletionQuery) -> DeletionPage:
             created_at=last.created_at,
             id=last.id,
         ).encode()
-    return DeletionPage(items=await summarize_many(items), next_cursor=next_cursor)
+    return DeletionPage(items=await summarize_many(actor.tenant_id, items), next_cursor=next_cursor)

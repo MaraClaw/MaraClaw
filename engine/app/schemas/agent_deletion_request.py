@@ -17,6 +17,7 @@ class DeletionRequestCreate(BaseModel):
 class PersonRef(BaseModel):
     id: UUID
     display_name: str
+    avatar_url: str | None = None
 
 
 class DeletionProgress(BaseModel):
@@ -29,6 +30,7 @@ class DeletionSummary(BaseModel):
     id: UUID
     agent_id: UUID
     agent_name: str
+    agent_avatar_url: str | None = None
     status: Literal["pending", "executed", "cancelled"]
     cancel_reason: Literal["withdrawn", "owner_changed", "tenant_changed", "agent_gone"] | None
     requester: PersonRef
@@ -40,6 +42,7 @@ class DeletionSummary(BaseModel):
 class DeletionAgent(BaseModel):
     id: UUID
     name: str
+    avatar_url: str | None = None
     role_description: str
     access_mode: str
     status: str
@@ -57,6 +60,7 @@ class DeletionViewer(BaseModel):
 class DeletionApproval(BaseModel):
     reviewer_id: UUID
     display_name: str
+    avatar_url: str | None = None
     is_genesis: bool
     approved_at: datetime
     counted: bool
