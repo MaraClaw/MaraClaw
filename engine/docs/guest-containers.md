@@ -500,7 +500,7 @@ defaults to `auto`, which means `lean` below 8 GiB and `standard` above. Every g
 below that line, so guests already run the lean profile with a memory budget of 85% of their limit (1740.8, 2611.2 and
 3481.6 MiB). In disposable 2 GiB guests lean started Knowledge storage on first use (the first `knowledge_*` call was
 about 0.4 s slower than under `standard`), shared one worker host, and held about 140 to 200 MiB less total process
-memory after the same four turns. On 2026.12.15 and 2026.12.16 a 2 GiB guest with the generated config and a scripted loopback model held 0.7 to 1.1 GiB at idle and 1.2 to 1.3 GiB after four scripted `exec` turns by `docker stats`, under the 1740.8 MiB budget (2026-12-20). The Photon image sets `MALLOC_ARENA_MAX=2`, as OpenClaw's own image does.
+memory after the same four turns. From 2026.12.15 to 2026.12.17 a 2 GiB guest with the generated config and a scripted loopback model held 0.7 to 1.1 GiB at idle and 1.2 to 1.3 GiB after four scripted `exec` turns by `docker stats`, under the 1740.8 MiB budget (2026-12-22). The Photon image sets `MALLOC_ARENA_MAX=2`, as OpenClaw's own image does.
 
 The engine writes no `gateway.resources` key by default. `OPENCLAW_GUEST_RESOURCE_PROFILE` (`auto`, `standard` or
 `lean`, unset by default) writes `gateway.resources.profile`, but only for an agent whose state records OpenClaw
