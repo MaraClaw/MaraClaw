@@ -7,6 +7,7 @@ import { NavIcon, type NavIconName } from '@/components/layout/nav-icon'
 import { ThemeToggle } from '@/components/theme-toggle'
 import { useTranslation } from '@/hooks/use-translation'
 import type { PlainMessageKey } from '@/lib/translations'
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { useAuth } from '@/hooks/use-auth'
@@ -234,7 +235,11 @@ export function AdminShell() {
           ) : null}
         </nav>
         <div className="border-t border-border p-3">
-          <p className="truncate px-2 text-xs text-muted-foreground">{user?.email}</p>
+          <p className="flex items-center gap-2 px-2 text-xs font-medium">
+            <Avatar name={user?.display_name || user?.email || ''} src={user?.avatar_url} kind="person" />
+            <span className="min-w-0 truncate">{user?.display_name}</span>
+          </p>
+          <p className="mt-1.5 truncate px-2 text-xs text-muted-foreground">{user?.email}</p>
           <div className="mt-2 flex items-center gap-1">
             <ThemeToggle />
             <Button variant="ghost" size="sm" className="flex-1" onClick={logout}>
