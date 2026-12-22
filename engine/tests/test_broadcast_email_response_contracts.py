@@ -18,6 +18,9 @@ from app.records.broadcast_history import BroadcastHistoryRecord
 from app.records.broadcast_submission import BroadcastSubmissionClaim, BroadcastSubmissionRecord
 from app.records.user import UserRecord
 from app.schemas.notification_responses import BroadcastHistoryCursor, NotificationCursor
+from avatar_fixtures import avatar_urls
+
+__all__ = ["avatar_urls"]
 
 
 @pytest.fixture
@@ -306,7 +309,7 @@ def _history_record(member: UserRecord, minute: int) -> BroadcastHistoryRecord:
 
 
 async def test_broadcast_history_page_uses_caller_tenant_and_hides_lookahead_row(
-    client: httpx.AsyncClient, member: UserRecord, history: AsyncMock
+    client: httpx.AsyncClient, member: UserRecord, history: AsyncMock, avatar_urls: AsyncMock
 ) -> None:
     member.role = UserRole.ORG_ADMIN
     records = [_history_record(member, minute) for minute in (3, 2, 1)]
@@ -319,6 +322,7 @@ async def test_broadcast_history_page_uses_caller_tenant_and_hides_lookahead_row
         "broadcast_id",
         "sender_id",
         "sender_name",
+        "sender_avatar_url",
         "title",
         "body",
         "send_email",
@@ -330,8 +334,10 @@ async def test_broadcast_history_page_uses_caller_tenant_and_hides_lookahead_row
     position = BroadcastHistoryCursor.decode(page["next_cursor"])
     assert (position.published_at, position.broadcast_id) == (records[1].published_at, records[1].broadcast_id)
     history.list_page.assert_awaited_once_with(member.tenant_id, limit=2, before=None)
+    avatar_urls.assert_awaited_once_with(member.tenant_id, user_ids=[member.id, member.id])
 
 
+@pytest.mark.usefixtures("avatar_urls")
 async def test_broadcast_history_last_page_has_no_cursor_and_cursor_seeks(
     client: httpx.AsyncClient, member: UserRecord, history: AsyncMock
 ) -> None:

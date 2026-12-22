@@ -26,6 +26,7 @@ PUBLIC_FIELDS = {
     "broadcast_id",
     "sender_id",
     "sender_name",
+    "sender_avatar_url",
     "title",
     "body",
     "send_email",
@@ -185,6 +186,9 @@ async def test_sent_broadcast_is_read_back_through_the_route(broadcast_db: Persi
     tenant_id = await tenant(broadcast_db)
     sender = await _admin(broadcast_db, tenant_id, recipients=1)
     sent = await _send(sender, "draft-1", title="Hello", body="World")
+    await broadcast_db.admin.execute(
+        "UPDATE users SET avatar_url = '/api/avatars/alice' WHERE id = %(id)s", {"id": sender.id}
+    )
     async with _client(sender) as client:
         response = await client.get(HISTORY_PATH)
     assert response.status_code == 200
@@ -194,6 +198,7 @@ async def test_sent_broadcast_is_read_back_through_the_route(broadcast_db: Persi
     assert set(item) == PUBLIC_FIELDS
     assert item["broadcast_id"] == str(sent["broadcast_id"])
     assert (item["sender_id"], item["sender_name"]) == (str(sender.id), "Alice")
+    assert item["sender_avatar_url"] == "/api/avatars/alice"
     assert (item["title"], item["body"], item["send_email"]) == ("Hello", "World", False)
     assert (item["users_notified"], item["agents_notified"], item["emails_sent"]) == (1, 0, 0)
     assert datetime.fromisoformat(item["published_at"]).tzinfo is not None
