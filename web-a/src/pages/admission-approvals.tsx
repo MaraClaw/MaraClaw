@@ -4,6 +4,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useId, useState } from 'react'
 import { Link } from 'react-router-dom'
 
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { ErrorToast } from '@/components/error-toast'
 import { Button } from '@/components/ui/button'
@@ -69,7 +70,10 @@ export function AdmissionApprovalsPage() {
               <Badge variant={request.status === 'pending' ? 'warning' : 'secondary'}>{t(admissionStatusLabels[request.status])}</Badge>
               <time className="text-xs text-muted-foreground" dateTime={request.created_at} title={date(request.created_at)}>{distance(request.created_at)}</time>
             </div>
-            <h2 className="font-display text-base font-semibold">{request.applicant.email ?? t('Applicant')}</h2>
+            <h2 className="flex items-center gap-2.5 font-display text-base font-semibold">
+              <Avatar name={request.applicant.email ?? t('Applicant')} src={request.applicant.avatar_url} kind="person" />
+              <span className="min-w-0">{request.applicant.email ?? t('Applicant')}</span>
+            </h2>
             <p className="text-sm text-muted-foreground">{request.source_tenant?.name ?? t('No source organization')} → {request.target_tenant.name}</p>
             <p className="text-sm text-muted-foreground">{t(admissionMethodLabels[request.method])}</p>
             <Button asChild variant="outline" className={`self-start ${actionClass}`}>
