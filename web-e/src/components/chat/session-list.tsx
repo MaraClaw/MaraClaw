@@ -1,8 +1,9 @@
 import { useTranslation } from '@/hooks/use-translation'
-import { useId, useState } from 'react'
+import { useId, useState, type ComponentProps } from 'react'
 import { Link } from 'react-router-dom'
 
 import { RequestErrorToast } from '@/components/request-error-toast'
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { isOwnConversation, isWritableSession } from '@/lib/chat/sessions'
@@ -21,6 +22,13 @@ type SessionListProps = {
   readonly onLoadMore: () => void
 }
 
+/** Whom a conversation is with, or null for a group, for a conversation that names no one, and for one this agent was asked into. */
+function otherParty(session: SessionOut, agentId: string): ComponentProps<typeof Avatar> | null {
+  if (session.is_group || session.peer_agent_id === agentId) return null
+  if (session.peer_agent_name) return { name: session.peer_agent_name, src: session.peer_agent_avatar_url, kind: 'agent' }
+  return session.username ? { name: session.username, src: session.user_avatar_url, kind: 'person' } : null
+}
+
 export function SessionList({ agentId, userId, sessions, activeId, hasMore, loadingMore, error, onLoadMore }: SessionListProps) {
   const { t: translate, locale } = useTranslation()
   const [open, setOpen] = useState(false)
@@ -33,6 +41,7 @@ export function SessionList({ agentId, userId, sessions, activeId, hasMore, load
       <ul className="max-h-64 space-y-1 overflow-y-auto">
         {sessions.map((session) => {
           const own = isOwnConversation(session, userId)
+          const other = own ? null : otherParty(session, agentId)
           return <li key={session.id}>
             <Link
               className="flex min-h-11 items-center justify-between gap-3 rounded-lg px-3.5 hover:bg-foreground/5 focus-visible:outline-2 focus-visible:outline-ring aria-[current=page]:bg-foreground/10 aria-[current=page]:font-medium"
@@ -40,6 +49,7 @@ export function SessionList({ agentId, userId, sessions, activeId, hasMore, load
               aria-current={session.id === activeId ? 'page' : undefined}
             >
               <span className="flex min-w-0 items-center gap-2">
+                {other ? <Avatar {...other} className="bg-(--chat-incoming)" /> : null}
                 <span className="truncate">{own ? translate("Your conversation") : session.username ?? session.title}</span>
                 {session.user_id !== userId && !isWritableSession(session) ? <Badge variant="outline">{translate("Read-only")}</Badge> : null}
               </span>
