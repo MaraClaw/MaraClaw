@@ -410,7 +410,29 @@ mutation automatically. No persistent preview or change history is created.
 | Method | Path | Roles | Request | Response / notes |
 |--------|------|-------|---------|------------------|
 | `GET` | `/api/org/users` | any auth; admins may pass `tenant_id` | Query: `tenant_id?` | Active users, display-name ordered |
-| `PATCH` | `/api/org/users/{user_id}` | admin (`get_current_admin`) | `UserUpdate`: `email?`, `display_name?`, `avatar_url?`, `title?`, `primary_mobile?` | Uniqueness checks; updates shared org-member contact |
+| `PATCH` | `/api/org/users/{user_id}` | admin (`get_current_admin`) | `UserUpdate`: `email?`, `display_name?`, `title?`, `primary_mobile?` | Uniqueness checks; updates shared org-member contact |
+
+#### Avatars - `/api/avatars/*`
+
+**Router:** `app/api/avatars.py`. Every write answers `{ avatar_url: string }`.
+
+| Method | Path | Roles | Request | Notes |
+|--------|------|-------|---------|-------|
+| `PUT`, `DELETE` | `/api/avatars/me` | any signed-in account | `PUT`: multipart `file` | **403** while a password change is forced. `DELETE` puts the account back on the built-in avatar it started with |
+| `PUT`, `DELETE` | `/api/avatars/users/{user_id}` | admin (`get_current_admin`) | same | The accounts `PATCH /api/org/users/{user_id}` may edit. A change is audited as `user.profile_updated` with `details.avatar_changed` |
+| `PUT`, `DELETE` | `/api/avatars/agents/{agent_id}` | the agent's creator, admin | same | Other people with `manage` access: **403**. `DELETE` as above |
+| `PUT` | the three paths above plus `/builtin` | as above | JSON `name`: a `UserAvatar`, for an agent an `AgentAvatar` | Replaces an uploaded image; a name outside the owner's set is **422** |
+| `GET` | `/api/avatars/{avatar_id}` | public | - | 256x256 WebP, cached for a year; an unknown or replaced id is **404** and never cached |
+| `GET` | `/api/avatars/builtin/{name}` | public | - | SVG, cached for a day |
+
+An upload is a PNG, JPEG or WebP of at most 1 MB (**413**) and 2048 pixels a side (**400**, as is an unreadable file).
+The engine keeps the middle square, turned upright, without the file's metadata. A new image always gets a new address,
+so `avatar_url` can be cached for good. No other request changes `avatar_url`, and SSO sign-in does not copy the
+provider's photo.
+
+Every account and agent has an avatar: a new one starts with one of the twenty built-in drawings of its kind, picked by
+its id. A response still says `avatar_url: null` for a name without an account behind it, such as someone who left the
+company, and the web apps show the initials there.
 
 ### B4. Enterprise suite - `/api/enterprise/*`
 
