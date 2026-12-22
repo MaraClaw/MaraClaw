@@ -109,7 +109,6 @@ class OAuthPendingUserInfo(BaseModel):
     provider_user_id: str | None = None
     name: str = ""
     email: str = ""
-    avatar_url: str = ""
     mobile: str = ""
     raw_data: JsonObject
 
@@ -1017,7 +1016,6 @@ async def oauth_callback_flow(
             provider_user_id=pending.user_info.provider_user_id,
             name=pending.user_info.name,
             email=pending.user_info.email,
-            avatar_url=pending.user_info.avatar_url,
             mobile=pending.user_info.mobile,
             raw_data=pending.user_info.raw_data,
         )
@@ -1115,7 +1113,6 @@ async def oauth_callback_flow(
                     provider_user_id=user_info.provider_user_id,
                     name=user_info.name,
                     email=user_info.email,
-                    avatar_url=user_info.avatar_url,
                     mobile=user_info.mobile,
                     raw_data=user_info.raw_data,
                 ),

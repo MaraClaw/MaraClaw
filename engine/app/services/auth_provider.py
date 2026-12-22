@@ -60,7 +60,6 @@ class ExternalUserInfo:
     provider_user_id: str | None = None
     name: str = ""
     email: str = ""
-    avatar_url: str = ""
     mobile: str = ""
     raw_data: AuthProviderPayload = field(default_factory=dict[str, AuthProviderPayloadValue])
 
@@ -251,8 +250,6 @@ class BaseAuthProvider(ABC):
         identity_fields: dict[str, object] = {}
         if user_info.name and not user.display_name:
             user_fields["display_name"] = user_info.name
-        if user_info.avatar_url and user.avatar_url in (None, ""):
-            user_fields["avatar_url"] = user_info.avatar_url
         if user_info.email and user.email in (None, ""):
             identity_fields["email"] = user_info.email
         if user_info.mobile and user.primary_mobile in (None, ""):
@@ -290,7 +287,6 @@ class BaseAuthProvider(ABC):
             identity.id,
             user_info.name or user_info.email or "User",
             source=self.provider_type,
-            avatar=user_info.avatar_url or None,
         )
 
 
@@ -356,7 +352,6 @@ class FeishuAuthProvider(BaseAuthProvider):
                 provider_union_id=self._payload_string(info_data, "union_id") or None,
                 name=self._payload_string(info_data, "name"),
                 email=self._payload_string(info_data, "email"),
-                avatar_url=self._payload_string(info_data, "avatar_url"),
                 mobile=self._payload_string(info_data, "mobile"),
                 raw_data=info_data,
             )
@@ -445,7 +440,6 @@ class DingTalkAuthProvider(BaseAuthProvider):
                 provider_union_id=self._payload_string(info_data, "unionId") or None,
                 name=self._payload_string(info_data, "nick"),
                 email=self._payload_string(info_data, "email"),
-                avatar_url=self._payload_string(info_data, "avatarUrl"),
                 mobile=self._payload_string(info_data, "mobile"),
                 raw_data=info_data,
             )
@@ -608,7 +602,6 @@ class WeComAuthProvider(BaseAuthProvider):
 
         Priority for each field:
           - email: sensitive_data (getuserdetail) > biz_mail > basic_data (user/get)
-          - avatar: sensitive_data > basic_data
           - mobile: sensitive_data only (restricted post-2022 in user/get)
           - name: basic_data (non-sensitive, from user/get)
         """
@@ -630,9 +623,6 @@ class WeComAuthProvider(BaseAuthProvider):
                 or self._payload_string(basic, "biz_mail")
             )
 
-            # Avatar from getuserdetail (restricted post-2022 in user/get)
-            avatar_url = self._payload_string(sensitive, "avatar") or self._payload_string(basic, "avatar")
-
             # Mobile only from getuserdetail (restricted post-2022 in user/get)
             mobile = self._payload_string(sensitive, "mobile")
 
@@ -644,7 +634,6 @@ class WeComAuthProvider(BaseAuthProvider):
                 provider_user_id=userid,
                 name=name,
                 email=email,
-                avatar_url=avatar_url,
                 mobile=mobile,
                 raw_data=raw,
             )
@@ -727,7 +716,6 @@ class GoogleWorkspaceAuthProvider(BaseAuthProvider):
             provider_user_id=self._payload_string(info, "sub"),
             name=self._payload_string(info, "name") or self._payload_string(info, "email"),
             email=self._payload_string(info, "email"),
-            avatar_url=self._payload_string(info, "picture"),
             raw_data=info,
         )
 
@@ -821,7 +809,6 @@ class GoogleAuthProvider(BaseAuthProvider):
                 provider_user_id=self._payload_string(data, "sub"),
                 name=self._payload_string(data, "name"),
                 email=self._payload_string(data, "email"),
-                avatar_url=self._payload_string(data, "picture"),
                 raw_data=data,
             )
 
@@ -908,7 +895,6 @@ class GitHubAuthProvider(BaseAuthProvider):
                 provider_user_id=str(user_data.get("id", "")),
                 name=name,
                 email=email,
-                avatar_url=self._payload_string(user_data, "avatar_url"),
                 raw_data=user_data,
             )
 
