@@ -61,6 +61,7 @@ const companyStatsSchema = companyOptionSchema.extend({
   inactive_user_count: z.number().int().nonnegative(),
   agent_count: z.number().int().nonnegative(),
   org_admin_email: z.string().nullable(),
+  org_admin_avatar_url: z.string().nullish(),
   phone: z.string().nullable(),
   tier: z.enum(OrganizationPlanIdValues),
 })

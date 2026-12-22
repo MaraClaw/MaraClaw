@@ -21,7 +21,7 @@ const row = {
   id: 'alpha', name: 'Zebra Company', slug: 'zebra', is_active: true,
   sso_enabled: false, sso_domain: null, is_system: false, is_default_end_user_org: false,
   can_disable: true, created_at: null, user_count: 7, active_user_count: 5,
-  inactive_user_count: 2, agent_count: 3, org_admin_email: null, phone: '+84912345678', tier: 'pro' as const,
+  inactive_user_count: 2, agent_count: 3, org_admin_email: null, org_admin_avatar_url: '/api/avatars/admin', phone: '+84912345678', tier: 'pro' as const,
 }
 
 const companyId = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
