@@ -183,6 +183,11 @@ export function AgentChatPage() {
   const writable = readOnlyId !== activeId
     && (sessionId ? isWritableSession(activeSession) : activeSession?.writable !== false)
   const resolving = Boolean(sessionId) && activeSession === undefined && !lookupQuery.isError
+  // Two agents talk in an agent-to-agent conversation and its history does not say which one wrote a line.
+  const agentToAgent = activeSession?.source_channel === 'agent'
+  const speakerKnown = !sessionId || activeSession !== undefined
+  const speaker = useMemo(() => agentToAgent ? null : { name: agent.name, avatar: agent.avatar_url, known: speakerKnown },
+    [agentToAgent, agent.name, agent.avatar_url, speakerKnown])
   const installedSkillsQuery = useWorkspaceQuery({
     ...installedAgentSkillsOptions(agent.id),
     enabled: authSession.isCurrent(mountedOwner) && Boolean(token) && writable,
@@ -674,9 +679,9 @@ export function AgentChatPage() {
             <RequestErrorToast error={ownSessionQuery.error} message="Could not open your conversation." />
             <Button size="sm" variant="outline" className="h-11" onClick={() => { if (isCurrent()) void ownSessionQuery.refetch() }}>{translate("Retry your conversation")}</Button>
           </div> : null}
-          <ChatTranscript lines={lines} viewport={threadScroll} agentId={agent.id} slow={slow} socketStopped={socketStopped} onRetry={retry} />
+          <ChatTranscript lines={lines} viewport={threadScroll} agentId={agent.id} speaker={speaker} slow={slow} socketStopped={socketStopped} onRetry={retry} />
           {thinking ? <p className="text-xs text-muted-foreground italic">{thinking}</p> : null}
-          <LiveReply store={liveStore} onRender={threadScroll.updateScroll} />
+          <LiveReply speaker={speaker} store={liveStore} onRender={threadScroll.updateScroll} />
           {busy && !live && !slow && !((offline || suspended) && !accepted) ? <ThinkingStatus /> : null}
           <p role="status" className="text-xs text-muted-foreground">
             {busy && !live && slow && accepted
