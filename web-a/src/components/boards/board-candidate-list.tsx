@@ -30,6 +30,7 @@ export function BoardCandidateList({ tenant, boardId, hidden, draft, disabled, o
   const settled = search.trim() === query
   const people = (candidates.data?.pages ?? []).flatMap((page) => page.items)
     .filter((person) => !hidden.has(person.user_id))
+    .map((person): BoardPerson => ({ id: person.user_id, name: person.display_name, email: person.email, avatar: person.avatar_url }))
   return (
     <div className="flex flex-col gap-2">
       <Label htmlFor={`${id}-search`}>{t('Search people')}</Label>
@@ -40,9 +41,8 @@ export function BoardCandidateList({ tenant, boardId, hidden, draft, disabled, o
           <div className="max-h-64 overflow-y-auto rounded-xl border border-border p-3">
             {people.map((person) => (
               <BoardPersonOption
-                key={person.user_id} checked={draft.has(person.user_id)} disabled={disabled}
-                person={{ id: person.user_id, name: person.display_name, email: person.email }}
-                onChange={(checked) => onToggle({ id: person.user_id, name: person.display_name, email: person.email }, checked)}
+                key={person.id} person={person} checked={draft.has(person.id)} disabled={disabled}
+                onChange={(checked) => onToggle(person, checked)}
               />
             ))}
           </div>

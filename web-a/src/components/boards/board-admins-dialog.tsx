@@ -20,7 +20,7 @@ function useSaveBoardAdmins(tenant: string | null) {
   return useSessionMutation(setBoardAdminsOptions(useQueryClient(), tenant))
 }
 
-const person = (admin: BoardMemberOut): BoardPerson => ({ id: admin.user_id, name: admin.display_name, email: admin.email })
+const person = (admin: BoardMemberOut): BoardPerson => ({ id: admin.user_id, name: admin.display_name, email: admin.email, avatar: admin.avatar_url })
 
 function AdminsPicker({ board, tenant, saved, save, onDone }: {
   readonly board: BoardOut
