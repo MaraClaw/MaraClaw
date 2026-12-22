@@ -520,13 +520,14 @@ async def test_the_picker_lists_the_board_access_set_by_email_then_the_agents_th
     # Then they are the organization admin and the board's people by email, a person with no email by name, then the
     # agents the board admin sees: the shared one and their own private one. No one else is in the list.
     users = sorted(
-        (people[who].email or people[who].display_name, people[who].id) for who in ("oa", "ba", "bm", "nameless")
+        (people[who].email or people[who].display_name, people[who].id, people[who].avatar_url)
+        for who in ("oa", "ba", "bm", "nameless")
     )
     agents = [(roadmap.agents["shared"], "Helper"), (roadmap.agents["notes"], "Notes")]
     assert response.status_code == 200
     assert response.json() == {
         "items": [
-            *({"kind": "user", "id": str(uid), "label": label, "avatar_url": None} for label, uid in users),
+            *({"kind": "user", "id": str(uid), "label": label, "avatar_url": url} for label, uid, url in users),
             *({"kind": "agent", "id": str(aid), "label": label, "avatar_url": None} for aid, label in agents),
         ],
         "next_cursor": None,
