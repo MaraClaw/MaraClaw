@@ -5,6 +5,7 @@ import { useBoardView } from '@/components/boards/board-view-context'
 import { cancelOnEscape, escapeCancelsMark } from '@/components/boards/escape-cancels'
 import { MentionComposer } from '@/components/boards/mention-composer'
 import { MentionText } from '@/components/boards/mention-text'
+import { Avatar } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { deleteCommentOptions, patchCommentOptions } from '@/hooks/board-ticket-options'
@@ -79,8 +80,9 @@ export function BoardComment({ ticketId, comment }: { readonly ticketId: string;
 
   return (
     <article className="space-y-2">
-      <header className="flex flex-wrap items-baseline gap-x-2 text-sm">
-        <span className="font-medium wrap-break-word">{comment.author_name}</span>
+      <header className="flex flex-wrap items-center gap-x-2 text-sm">
+        <Avatar name={comment.author_name} src={comment.author_avatar_url} kind={comment.author_kind === 'agent' ? 'agent' : 'person'} />
+        <span className="min-w-0 font-medium wrap-break-word">{comment.author_name}</span>
         {comment.author_kind === 'agent' ? <span className="text-xs text-muted-foreground">{translate('Agent')}</span> : null}
         <time dateTime={comment.created_at} className="text-xs text-muted-foreground">{formatDate(comment.created_at, { dateStyle: 'medium', timeStyle: 'short' })}</time>
         {comment.edited ? <span className="text-xs text-muted-foreground">{translate('Edited')}</span> : null}

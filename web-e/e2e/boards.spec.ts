@@ -1,7 +1,8 @@
 import { expect, test, type Page } from '@playwright/test'
 
 import { prepareBoardView, ticket } from './board-view-fixture'
-import { ada, bao, boardLimit, checklist, columnId, guid, member, pageCursor, prepareBoards, roadmap, ticketId, unknownBoardId, type BoardCall } from './boards-fixture'
+import { avatarUrl, expectAvatarImage, expectAvatarInitials, serveAvatarImages } from './avatar-fixture'
+import { ada, bao, boardLimit, candidate, checklist, columnId, guid, member, pageCursor, prepareBoards, roadmap, ticketId, unknownBoardId, type BoardCall } from './boards-fixture'
 
 const railOff = ['Agents', 'Clawbook', 'OKR', 'Directory', 'Inbox', 'Settings']
 const railOn = ['Agents', 'Clawbook', 'Boards', 'OKR', 'Directory', 'Inbox', 'Settings']
@@ -95,12 +96,17 @@ test('an organization with no boards explains where they are created', async ({ 
 })
 
 test('a board admin adds a person from the search and the person joins the list', async ({ page }, testInfo) => {
-  const { calls } = await prepareBoards(page)
+  const { calls } = await prepareBoards(page, { candidates: [
+    { ...candidate(1, 'Cam Candidate'), avatar_url: avatarUrl(1) }, candidate(2, 'Cuong Candidate'), candidate(3, 'Dung Other'),
+  ] })
+  await serveAvatarImages(page)
   await page.goto(`/app/boards/${roadmap.id}`)
   await expect(page.getByRole('heading', { name: 'Roadmap', exact: true })).toBeVisible()
   const dialog = await openSettings(page, 'Add people')
 
   await expect(dialog.getByText('Cam Candidate', { exact: true })).toBeVisible()
+  await expectAvatarImage(dialog.getByRole('listitem').filter({ hasText: 'Cam Candidate' }), avatarUrl(1))
+  await expectAvatarInitials(dialog.getByRole('listitem').filter({ hasText: 'Dung Other' }), 'DO')
   await expect(dialog.getByText('Dung Other', { exact: true })).toBeVisible()
   await dialog.getByRole('searchbox', { name: 'Search by name or email' }).pressSequentially('cam')
   await expect(dialog.getByText('Cuong Candidate', { exact: true })).toHaveCount(0)
@@ -116,6 +122,8 @@ test('a board admin adds a person from the search and the person joins the list'
 
   await dialog.getByRole('tab', { name: 'Members', exact: true }).click()
   await expect(dialog.getByText('Cam Candidate', { exact: true })).toBeVisible()
+  await expectAvatarImage(dialog.getByRole('listitem').filter({ hasText: 'Cam Candidate' }), avatarUrl(1))
+  await expectAvatarInitials(dialog.getByRole('listitem').filter({ hasText: 'Ada Admin' }), 'AA')
 })
 
 test('a refused add shows the engine reason and keeps the row', async ({ page }) => {
