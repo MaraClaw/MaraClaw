@@ -88,7 +88,7 @@ async def detail(request: CompanyAdmissionRecord) -> RequestDetail:
         decided_at=summary.decided_at,
         decision_reason=summary.decision_reason,
         transfer=summary.transfer,
-        applicant=AdmissionApplicant(id=applicant.id, email=applicant.email),
+        applicant=AdmissionApplicant(id=applicant.id, email=applicant.email, avatar_url=applicant.avatar_url or None),
         source_tenant=AdmissionTenant(id=source.id, name=source.name) if source else None,
         decided_by_user_id=request.decided_by_user_id,
     )

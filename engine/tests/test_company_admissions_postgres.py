@@ -3,6 +3,7 @@ from uuid import UUID
 
 import pytest
 
+from app.dao.user_dao import user_dao
 from app.schemas.company_admission import RequestDetail
 from company_admission_fixtures import AdmissionScenario, admission_scenario, review_page, seed_review
 
@@ -179,6 +180,7 @@ async def test_review_pages_ignore_inserts_above_the_position(admission_scenario
 async def test_request_detail_access_is_applicant_or_target_genesis(admission_scenario: AdmissionScenario):
     scenario = admission_scenario
     request_id = await scenario.submit()
+    await user_dao.update(db_obj=await scenario.current_applicant(), obj_in={"avatar_url": "/api/avatars/applicant"})
     own = await scenario.client.get(
         f"/api/company-admissions/{request_id}", headers=scenario.headers(scenario.applicant)
     )
@@ -190,6 +192,8 @@ async def test_request_detail_access_is_applicant_or_target_genesis(admission_sc
     assert own.status_code == 200
     assert denied.status_code == 403
     assert review.json()[0]["applicant"]["id"] == str(scenario.applicant.id)
+    assert own.json()["applicant"]["avatar_url"] == "/api/avatars/applicant"
+    assert review.json()[0]["applicant"]["avatar_url"] == "/api/avatars/applicant"
     assert "username" not in own.json()["applicant"]
     assert "username" not in review.json()[0]["applicant"]
     assert mine.json()[0]["id"] == request_id

@@ -16,6 +16,7 @@ class AdmissionTenant(BaseModel):
 class AdmissionApplicant(BaseModel):
     id: UUID
     email: str | None
+    avatar_url: str | None = None
 
 
 class RequestSummary(BaseModel):
