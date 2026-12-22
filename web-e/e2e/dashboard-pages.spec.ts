@@ -98,3 +98,31 @@ test('changing agents retires a held relationship page and clears selection', as
     await expect(page.getByRole('navigation', { name: 'Relationship pages' }).getByRole('status')).toHaveText('Page 1')
   } finally { release.resolve() }
 })
+
+test('objectives and daily reports show whose they are, and a company objective shows nobody', async ({ page }) => {
+  // Given
+  await prepareDashboardPages(page)
+  await page.route('**/api/okr/objectives/page?**', (route) => route.fulfill({ json: { items: [
+    { ...objective('Grow revenue'), owner_type: 'user', owner_id: 'user-1', owner_name: 'Dana Woods', owner_avatar_url: avatarUrl(1) },
+    { ...objective('Answer faster'), owner_type: 'agent', owner_id: 'agent-1', owner_name: 'Helper Bot', owner_avatar_url: null },
+    objective('Company goal'),
+  ], next_cursor: null } }))
+  await page.route('**/api/okr/member-daily-reports/page?**', (route) => {
+    const report_date = new URL(route.request().url()).searchParams.get('report_date')
+    const report = { group_label: '', content: 'Shipped the plan', report_date, status: 'submitted' }
+    return route.fulfill({ json: { items: [
+      { ...report, id: `user:user-1:${report_date}`, member_id: 'user-1', member_type: 'user', display_name: 'Rowan Chen', avatar_url: null },
+      { ...report, id: `agent:agent-1:${report_date}`, member_id: 'agent-1', member_type: 'agent', display_name: 'Scout Bot', avatar_url: avatarUrl(2) },
+    ], next_cursor: null } })
+  })
+  // When
+  await page.goto('/app/okr')
+  // Then
+  const objectives = page.getByRole('list', { name: 'Objectives', exact: true }).locator('> li')
+  await expectAvatarImage(objectives.filter({ hasText: 'Grow revenue' }), avatarUrl(1))
+  await expectAvatarInitials(objectives.filter({ hasText: 'Answer faster' }), 'HB')
+  await expect(objectives.filter({ hasText: 'Company goal' }).locator('img, [aria-hidden="true"]')).toHaveCount(0)
+  const reports = page.getByRole('list', { name: 'Today’s reports', exact: true }).getByRole('listitem')
+  await expectAvatarInitials(reports.filter({ hasText: 'Rowan Chen' }), 'RC')
+  await expectAvatarImage(reports.filter({ hasText: 'Scout Bot' }), avatarUrl(2))
+})

@@ -221,8 +221,8 @@ async function routeDailyReports(page: Page, failuresOnSecondPage = 0, hold?: { 
   return { requests, dates }
 }
 
-const firstDailyPage = [/^Ada Bot missing$/, /^Bo Chen submitted\s*Reviewed the plan$/]
-const secondDailyPage = [/^Cy Young missing$/, /^Dee Park missing$/]
+const firstDailyPage = [/Ada Bot missing$/, /Bo Chen submitted\s*Reviewed the plan$/]
+const secondDailyPage = [/Cy Young missing$/, /Dee Park missing$/]
 
 test('daily reports move past the first page and a submission refreshes only the page it was made from', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 900 })
@@ -240,7 +240,7 @@ test('daily reports move past the first page and a submission refreshes only the
   await page.getByPlaceholder('What did you finish today?').fill('Shipped the report page')
   await page.getByRole('button', { name: 'Submit my report' }).click()
 
-  await expect(rows).toHaveText([/^Cy Young submitted\s*Shipped the report page$/, /^Dee Park missing$/])
+  await expect(rows).toHaveText([/Cy Young submitted\s*Shipped the report page$/, /Dee Park missing$/])
   await expect(page.getByPlaceholder('What did you finish today?')).toHaveValue('')
   expect(daily.requests).toEqual([null, dailyCursor, dailyCursor])
   await page.screenshot({ path: testInfo.outputPath('okr-daily-reports-page-2.png'), fullPage: true })
@@ -287,7 +287,7 @@ test('a submission replaces a second page read still pending from before it', as
     release.resolve()
   }
 
-  await expect(rows).toHaveText([/^Cy Young submitted\s*Shipped the report page$/, /^Dee Park missing$/])
+  await expect(rows).toHaveText([/Cy Young submitted\s*Shipped the report page$/, /Dee Park missing$/])
   await expect(pages.getByRole('status')).toHaveText('Page 2')
   expect(daily.requests).toEqual([null, dailyCursor, dailyCursor])
 })

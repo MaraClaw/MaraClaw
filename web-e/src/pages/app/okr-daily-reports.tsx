@@ -3,6 +3,7 @@ import { useState } from 'react'
 import { toast } from 'sonner'
 
 import { RequestErrorToast } from '@/components/request-error-toast'
+import { Avatar } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { useMutation, useQuery, useWorkspaceSession } from '@/hooks/session-workspace'
@@ -62,8 +63,13 @@ export function OkrDailyReports() {
       <ul className="space-y-2" aria-label={translate("Today’s reports")}>
         {(reports.data?.items ?? []).map((item) => (
           <li key={item.id} className="rounded-xl border border-border px-3 py-2 text-sm">
-            <span className="font-medium">{item.display_name}</span>{' '}
-            <span className="text-muted-foreground">{owned(item.status)}</span>
+            <div className="flex items-center gap-2">
+              <Avatar name={item.display_name} src={item.avatar_url} kind={item.member_type === 'agent' ? 'agent' : 'person'} />
+              <p className="min-w-0">
+                <span className="font-medium">{item.display_name}</span>{' '}
+                <span className="text-muted-foreground">{owned(item.status)}</span>
+              </p>
+            </div>
             {item.content ? <p className="mt-1 whitespace-pre-wrap">{item.content}</p> : null}
           </li>
         ))}
