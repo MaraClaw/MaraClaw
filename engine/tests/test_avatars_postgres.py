@@ -14,14 +14,17 @@ from httpx import ASGITransport, AsyncClient, Response
 from PIL import Image
 
 from app.api import avatars
+from app.core.acl_locks import lock_tenants, lock_user
 from app.core.domain.avatars import AgentAvatar, UserAvatar
 from app.dao import agent_dao
 from app.dao.admin_audit_dao import admin_audit_log_dao
 from app.dao.avatar_dao import builtin_avatar_url
 from app.dao.user_dao import user_dao
+from app.db.session import connection_ctx
 from app.records.agent import AgentRecord
 from app.records.user import UserRecord
 from app.services.avatars import MAX_UPLOAD_BYTES, save_avatar
+from catalog_seed_fixtures import wait_for_lock_waiters
 from company_admission_fixtures import AdmissionScenario, admission_scenario
 
 __all__ = ["admission_scenario"]
@@ -304,6 +307,32 @@ async def test_two_admins_changing_each_other_do_not_block_each_other(client: Av
 
     # An audit entry lost to a deadlock would only be logged.
     assert len(await admin_audit_log_dao.list_recent(tenant_id=client.scenario.target_id)) == 10
+
+
+async def test_an_admin_change_and_a_company_change_of_one_member_do_not_deadlock(client: AvatarClient):
+    # Given a change of a member that holds the company first, in the order of ``acl_locks``.
+    scenario, member = client.scenario, client.scenario.additional
+    held, go_on = asyncio.Event(), asyncio.Event()
+
+    async def change_membership() -> None:
+        async with connection_ctx() as db:
+            await lock_tenants(db, (member.tenant_id,))
+            held.set()
+            await go_on.wait()
+            await lock_user(db, member.id, member.tenant_id)
+
+    async with asyncio.timeout(20), asyncio.TaskGroup() as tasks:
+        _ = tasks.create_task(change_membership())
+        _ = await held.wait()
+
+        # When an admin gives that member an image meanwhile. Its address is always a new one, so an entry is due.
+        change = tasks.create_task(client.put(f"users/{member.id}", scenario.genesis))
+        await wait_for_lock_waiters(scenario.db, 1)
+        go_on.set()
+
+    # Then both finish, and the admin's change is audited: an entry lost to a deadlock would only be logged.
+    assert change.result().status_code == 200
+    assert len(await admin_audit_log_dao.list_recent(tenant_id=scenario.target_id)) == 1
 
 
 async def test_an_upload_racing_the_deletion_of_its_agent_leaves_nothing(client: AvatarClient):

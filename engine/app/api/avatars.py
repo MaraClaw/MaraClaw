@@ -9,6 +9,7 @@ from typing import Final
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 
 from app.api.multipart_body import MULTIPART_OVERHEAD_BYTES, MultipartBodyRoute
+from app.core.acl_locks import lock_tenants
 from app.core.domain.avatars import AgentAvatar, UserAvatar
 from app.core.permissions import editable_agent, editable_user
 from app.core.security import get_current_admin, get_current_user
@@ -43,7 +44,9 @@ async def _uploaded_image(file: UploadFile) -> bytes:
 
 
 async def _save_for_admin(admin: UserRecord, target: UserRecord, avatar: bytes | UserAvatar | None) -> AvatarOut:
-    async with connection_ctx():
+    async with connection_ctx() as db:
+        # The audit entry refers to the company, which a change of membership locks before the member.
+        await lock_tenants(db, (target.tenant_id,), shared=True)
         url = await save_avatar(target, avatar)
         if url != target.avatar_url:
             await write_admin_audit(
