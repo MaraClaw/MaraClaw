@@ -122,6 +122,7 @@ async def test_boards_turned_off_closes_every_ticket_route_with_the_typed_403(ti
 async def test_a_created_ticket_comes_back_whole_at_the_bottom_with_the_board_version(tickets: Tickets):
     # Given a board holding one ticket.
     first = await tickets.seed(position="a0")
+    await tickets.s.db.execute("UPDATE users SET avatar_url = '/api/avatars/' || display_name")
     before = await tickets.version()
     ticket_id = uuid4()
 
@@ -139,9 +140,10 @@ async def test_a_created_ticket_comes_back_whole_at_the_bottom_with_the_board_ve
         "column_id": str(tickets.todo),
         "title": "Ship it",
         "description": "Plain <b>text</b>",
-        "assignee": {"id": str(tickets.id("ba")), "display_name": "ba", "avatar_url": None},
+        "assignee": {"id": str(tickets.id("ba")), "display_name": "ba", "avatar_url": "/api/avatars/ba"},
         "author_id": str(tickets.id("bm")),
         "author_name": "bm",
+        "author_avatar_url": "/api/avatars/bm",
         "mentions": [],
         "version": 1,
         "created_at": ANY,
@@ -150,6 +152,33 @@ async def test_a_created_ticket_comes_back_whole_at_the_bottom_with_the_board_ve
     }
     assert await tickets.order() == [first, ticket_id]
     assert await tickets.version() == before + 1
+
+
+async def test_every_answer_holding_a_ticket_shows_its_authors_avatar_whoever_asks(tickets: Tickets):
+    # Given a ticket written by a person with an avatar.
+    await tickets.s.db.execute("UPDATE users SET avatar_url = '/api/avatars/' || display_name")
+    ticket = await tickets.seed(author=tickets.id("plain"))
+    path = f"/boards/{tickets.roadmap}/tickets/{ticket}"
+
+    # When someone else reads it, edits it, moves it, repeats that move, and writes against versions it no longer has.
+    read = await tickets.call("bm", "GET", path)
+    edited = await tickets.call("bm", "PATCH", path, {"expected_version": 1, "title": "New"})
+    moved = await tickets.move("bm", ticket, tickets.doing, version=2)
+    repeated = await tickets.move("bm", ticket, tickets.doing, version=2)
+    stale_edit = await tickets.call("bm", "PATCH", path, {"expected_version": 1, "title": "Newer"})
+    stale_move = await tickets.move("bm", ticket, tickets.done, version=1)
+
+    # Then each answer shows the avatar of the author, not of the writer.
+    assert (edited.status_code, moved.status_code, repeated.status_code) == (200, 200, 200)
+    assert (stale_edit.status_code, stale_move.status_code) == (409, 409)
+    shown = [read.json(), edited.json(), moved.json()["ticket"], repeated.json()["ticket"]]
+    shown += [stale_edit.json()["detail"]["ticket"], stale_move.json()["detail"]["ticket"]]
+    assert [body["author_avatar_url"] for body in shown] == ["/api/avatars/plain"] * 6
+
+    # And once the author works at another company, the ticket keeps their name without the avatar they show there.
+    await tickets.s.db.execute("UPDATE users SET tenant_id = %s WHERE id = %s", (tickets.s.other, tickets.id("plain")))
+    left = (await tickets.call("bm", "GET", path)).json()
+    assert (left["author_name"], left["author_avatar_url"]) == (read.json()["author_name"], None)
 
 
 async def test_after_id_puts_a_new_ticket_at_the_top_or_right_after_a_ticket_of_its_column(tickets: Tickets):

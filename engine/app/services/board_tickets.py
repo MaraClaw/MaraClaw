@@ -9,6 +9,9 @@ Every write goes through ``board_writes.lock_for_write``: what it names is locke
 write of the transaction) and the writer's access is read again under it. A refusal after that is raised, and the
 request's rollback gives the version back, so the board version moves with every write and only with a write. An
 agent's edit of the text of the ticket it was handed goes through ``lock_for_agent_write`` instead (``patch_ticket_as_agent``).
+
+An answer shows the avatar the ticket's author has now. A write reads it before it locks the board, so the row is not
+held for it.
 """
 
 from dataclasses import dataclass
@@ -71,7 +74,7 @@ async def ticket_on_board(board_id: UUID, ticket_id: UUID) -> BoardTicketRecord:
     return ticket
 
 
-async def ticket_out(ticket: BoardTicketRecord) -> BoardTicketOut:
+async def ticket_out(ticket: BoardTicketRecord, author_avatar_url: str | None) -> BoardTicketOut:
     """The whole ticket: its assignee, and the labels of the people and agents its description mentions."""
     assignee = None
     if ticket.assignee_id is not None:
@@ -87,6 +90,7 @@ async def ticket_out(ticket: BoardTicketRecord) -> BoardTicketOut:
         assignee=None if assignee is None else BoardTicketAssigneeOut.model_validate(assignee, from_attributes=True),
         author_id=ticket.author_id,
         author_name=ticket.author_name,
+        author_avatar_url=author_avatar_url,
         mentions=[BoardMentionOut.model_validate(label, from_attributes=True) for label in labels.get(ticket.id, [])],
         version=ticket.version,
         created_at=ticket.created_at,
@@ -94,16 +98,17 @@ async def ticket_out(ticket: BoardTicketRecord) -> BoardTicketOut:
     )
 
 
-async def write_out(ticket: BoardTicketRecord, board_version: int) -> BoardTicketWriteOut:
+async def write_out(
+    ticket: BoardTicketRecord, board_version: int, author_avatar_url: str | None
+) -> BoardTicketWriteOut:
     """The ticket as a write answers it, with the version the write moved the board to."""
-    return BoardTicketWriteOut.model_validate(
-        {**(await ticket_out(ticket)).model_dump(), "board_version": board_version}
-    )
+    out = await ticket_out(ticket, author_avatar_url)
+    return BoardTicketWriteOut.model_validate({**out.model_dump(), "board_version": board_version})
 
 
-async def stale_ticket(ticket: BoardTicketRecord, board_version: int) -> HTTPException:
+async def stale_ticket(ticket: BoardTicketRecord, board_version: int, author_avatar_url: str | None) -> HTTPException:
     """The 409 for a write made against a version that is not the ticket's now: it holds the ticket as it is."""
-    current = await ticket_out(ticket)
+    current = await ticket_out(ticket, author_avatar_url)
     return HTTPException(
         409,
         detail={
@@ -115,10 +120,12 @@ async def stale_ticket(ticket: BoardTicketRecord, board_version: int) -> HTTPExc
     )
 
 
-async def stale_or_gone(board_id: UUID, ticket_id: UUID, board_version: int) -> HTTPException:
+async def stale_or_gone(
+    board_id: UUID, ticket_id: UUID, board_version: int, author_avatar_url: str | None
+) -> HTTPException:
     """The refusal for an edit that matched no row: the 409 with the ticket as it is, or the 404 when it is gone."""
     ticket = await board_ticket_dao.get_in_board(ticket_id, board_id)
-    return ticket_not_found() if ticket is None else await stale_ticket(ticket, board_version)
+    return ticket_not_found() if ticket is None else await stale_ticket(ticket, board_version, author_avatar_url)
 
 
 def _invalid_assignee() -> HTTPException:
@@ -146,7 +153,8 @@ async def _repeat(
     """The answer to a create whose id is taken: the ticket itself when it is a repeat, else the 409."""
     if existing is None or not await _is_repeat(board, existing, data):
         raise conflict(TICKET_ID_TAKEN_CODE, "A ticket with this id already exists")
-    return CreatedTicket(await write_out(existing, board_version), created=False)
+    avatar_url = await board_ticket_dao.author_avatar(existing.id, board.id)
+    return CreatedTicket(await write_out(existing, board_version, avatar_url), created=False)
 
 
 def _place(data: BoardTicketCreate) -> PlaceAt:
@@ -221,14 +229,15 @@ async def create_ticket(caller: BoardCaller, board_id: UUID, data: BoardTicketCr
                     author=caller.user,
                     agent_ids=mentioned.new_agent_ids,
                 )
-            return CreatedTicket(await write_out(ticket, locked.version), created=True)
+            return CreatedTicket(await write_out(ticket, locked.version, caller.user.avatar_url or None), created=True)
 
     return await retry_position_conflicts(attempt)
 
 
 async def get_ticket(caller: BoardCaller, board_id: UUID, ticket_id: UUID) -> BoardTicketOut:
     _ = await visible_board(caller, board_id)
-    return await ticket_out(await ticket_on_board(board_id, ticket_id))
+    ticket = await ticket_on_board(board_id, ticket_id)
+    return await ticket_out(ticket, await board_ticket_dao.author_avatar(ticket_id, board_id))
 
 
 async def patch_ticket(
@@ -241,6 +250,7 @@ async def patch_ticket(
     """
     board = (await visible_board(caller, board_id)).board
     ticket = await ticket_on_board(board_id, ticket_id)
+    avatar_url = await board_ticket_dao.author_avatar(ticket_id, board_id)
     sent = data.model_fields_set
     changes: dict[str, object] = {}
     if "title" in sent and data.title != ticket.title:
@@ -252,9 +262,9 @@ async def patch_ticket(
     refs = data.mentions if "description" in sent else None
     retold = refs is not None and await board_mention_dao.targets(board.tenant_id, ticket.id) != wanted_targets(refs)
     if not changes and not retold:
-        return await write_out(ticket, board.version)
+        return await write_out(ticket, board.version, avatar_url)
     if ticket.version != data.expected_version:
-        raise await stale_ticket(ticket, board.version)
+        raise await stale_ticket(ticket, board.version, avatar_url)
     assignee_id = data.assignee_id if "assignee_id" in changes else None
     named = () if refs is None else refs
     async with connection_ctx() as db:
@@ -266,7 +276,7 @@ async def patch_ticket(
             await _require_assignee(board, assignee_id)
         updated = await board_ticket_dao.update_if_version(ticket.id, board.id, data.expected_version, changes)
         if updated is None:
-            raise await stale_or_gone(board.id, ticket.id, locked.version - 1)
+            raise await stale_or_gone(board.id, ticket.id, locked.version - 1, avatar_url)
         if refs is not None:
             mentioned = await apply_mentions(
                 db,
@@ -285,7 +295,7 @@ async def patch_ticket(
                 author=caller.user,
                 agent_ids=mentioned.new_agent_ids,
             )
-        return await write_out(updated, locked.version)
+        return await write_out(updated, locked.version, avatar_url)
 
 
 async def patch_ticket_as_agent(grant: Granted, *, title: str | None, description: str | None) -> BoardTicketWriteOut:
@@ -295,6 +305,7 @@ async def patch_ticket_as_agent(grant: Granted, *, title: str | None, descriptio
     assignee, and no mention is read or written, so the ledger keeps what it says about the old text. An edit that
     changes nothing writes nothing, as for a person.
     """
+    avatar_url = await board_ticket_dao.author_avatar(grant.ticket.id, grant.board.id)
     async with connection_ctx() as db:
         locked = await lock_for_agent_write(db, grant)
         ticket = await board_ticket_dao.lock_in_board(grant.ticket.id, grant.board.id)
@@ -307,11 +318,11 @@ async def patch_ticket_as_agent(grant: Granted, *, title: str | None, descriptio
             changes["description"] = description
         if not changes:
             await db.rollback()
-            return await write_out(ticket, locked.version - 1)
+            return await write_out(ticket, locked.version - 1, avatar_url)
         updated = await board_ticket_dao.update_if_version(ticket.id, grant.board.id, ticket.version, changes)
         if updated is None:
-            raise await stale_or_gone(grant.board.id, ticket.id, locked.version - 1)
-        return await write_out(updated, locked.version)
+            raise await stale_or_gone(grant.board.id, ticket.id, locked.version - 1, avatar_url)
+        return await write_out(updated, locked.version, avatar_url)
 
 
 async def delete_ticket(caller: BoardCaller, board_id: UUID, ticket_id: UUID) -> None:

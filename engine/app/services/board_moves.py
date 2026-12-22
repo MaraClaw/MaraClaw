@@ -37,11 +37,12 @@ async def _move_locked(
     ticket_id: UUID,
     query: PlacementQuery,
     expected_version: int | None,
+    author_avatar_url: str | None,
 ) -> BoardTicketMoveOut:
     """Move the ticket once the board row is locked and bumped to ``version``; the place is judged here, under that row.
 
     ``expected_version`` is the ticket version the mover read. None takes the ticket's own, for a mover that reads it
-    under the lock, which therefore never meets a stale one.
+    under the lock, which therefore never meets a stale one. ``author_avatar_url`` is read before that lock.
     """
     before = version - 1
     ticket = await board_ticket_dao.lock_in_board(ticket_id, board.id)
@@ -51,18 +52,18 @@ async def _move_locked(
     judge_place(near, query, INVALID_MOVE_TARGET_CODE)
     if sits_in_place(ticket, query.column_id, near):
         await db.rollback()
-        return BoardTicketMoveOut(ticket=await ticket_out(ticket), board_version=before)
+        return BoardTicketMoveOut(ticket=await ticket_out(ticket, author_avatar_url), board_version=before)
     expected = ticket.version if expected_version is None else expected_version
     if ticket.version != expected:
-        raise await stale_ticket(ticket, before)
+        raise await stale_ticket(ticket, before, author_avatar_url)
     slot = await make_slot(query, near)
     if slot.renumbered:
         await board_ticket_dao.renumber(board.id, query.column_id, slot.renumbered)
     changes = {"column_id": query.column_id, "position": slot.key}
     moved = await board_ticket_dao.update_if_version(ticket.id, board.id, expected, changes)
     if moved is None:
-        raise await stale_or_gone(board.id, ticket.id, before)
-    return BoardTicketMoveOut(ticket=await ticket_out(moved), board_version=version)
+        raise await stale_or_gone(board.id, ticket.id, before, author_avatar_url)
+    return BoardTicketMoveOut(ticket=await ticket_out(moved, author_avatar_url), board_version=version)
 
 
 async def move_ticket(
@@ -77,11 +78,12 @@ async def move_ticket(
     board = (await visible_board(caller, board_id)).board
     at = PlaceAt.TOP if data.after_id is None else PlaceAt.AFTER
     query = PlacementQuery(board.id, data.to_column_id, at, data.after_id, ticket_id)
+    avatar_url = await board_ticket_dao.author_avatar(ticket_id, board.id)
 
     async def attempt() -> BoardTicketMoveOut:
         async with connection_ctx() as db:
             locked = await lock_for_write(db, caller, board)
-            return await _move_locked(db, board, locked.version, ticket_id, query, data.expected_version)
+            return await _move_locked(db, board, locked.version, ticket_id, query, data.expected_version, avatar_url)
 
     return await retry_position_conflicts(attempt)
 
@@ -94,10 +96,11 @@ async def move_ticket_as_agent(grant: Granted, to_column_id: UUID, after_id: UUI
     """
     at = PlaceAt.TOP if after_id is None else PlaceAt.AFTER
     query = PlacementQuery(grant.board.id, to_column_id, at, after_id, grant.ticket.id)
+    avatar_url = await board_ticket_dao.author_avatar(grant.ticket.id, grant.board.id)
 
     async def attempt() -> BoardTicketMoveOut:
         async with connection_ctx() as db:
             locked = await lock_for_agent_write(db, grant)
-            return await _move_locked(db, grant.board, locked.version, grant.ticket.id, query, None)
+            return await _move_locked(db, grant.board, locked.version, grant.ticket.id, query, None, avatar_url)
 
     return await retry_position_conflicts(attempt)

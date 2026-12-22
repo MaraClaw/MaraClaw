@@ -563,6 +563,16 @@ class BoardTicketDAO(BaseDAO[BoardTicketRecord]):
             )
         return {assignee.id: assignee for assignee in map(BoardAssignee.from_row, rows)}
 
+    async def author_avatar(self, ticket_id: UUID, board_id: UUID) -> str | None:
+        """The avatar of the person who wrote the ticket, None once they are not in its company or have none."""
+        async with self.session() as db:
+            url = await db.fetchval(
+                f"SELECT u.avatar_url FROM {self.table} t JOIN users u ON u.id = t.author_id AND u.tenant_id = t.tenant_id "
+                "WHERE t.id = %(ticket)s AND t.board_id = %(board)s",
+                {"ticket": ticket_id, "board": board_id},
+            )
+        return str_from_row(url) or None
+
     async def count_for_board(self, board_id: UUID, tenant_id: UUID) -> int:
         async with self.session() as db:
             return int_from_row(
