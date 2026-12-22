@@ -1,4 +1,5 @@
 import { expect, type Page } from '@playwright/test'
+import { avatarUrl, serveAvatarImages } from './avatar-fixture'
 import { originalAgent, originalCompany, originalToken, originalUser, prepareWorkspace, replacementAgent, replacementToken, replacementUser } from './session-fencing-fixture'
 
 export const currentPeriod = { start: '2026-10-01', end: '2026-12-31', label: 'Current quarter', is_current: true }
@@ -14,15 +15,16 @@ export function objective(title: string, period = currentPeriod) {
     ] }
 }
 
-export function relationship(name: string) {
+export function relationship(name: string, avatar_url: string | null = null) {
   return { id: name, member_id: name, relation: 'collaborator', relation_label: 'Collaborator', description: '',
     access_allowed: true, access_status: 'active', access_status_reason: null,
-    member: { name, title: '', department_path: '', avatar_url: null, email: `${name}@fixture.test`, provider_name: null,
+    member: { name, title: '', department_path: '', avatar_url, email: `${name}@fixture.test`, provider_name: null,
       provider_type: null, user_id: null, is_platform_user: false } }
 }
 
 export async function prepareDashboardPages(page: Page) {
   await prepareWorkspace(page)
+  await serveAvatarImages(page)
   await page.route('**/api/member/auth/me', (route) => route.fulfill({ json: {
     ...originalUser, role: 'org_admin',
     ...(route.request().headers().authorization === `Bearer ${replacementToken}` ? { id: replacementUser.id } : {}),
@@ -92,7 +94,7 @@ export async function prepareDashboardPages(page: Page) {
     const cursor = url.searchParams.get('cursor')
     relationshipRequests.push(cursor)
     const items = cursor ? [relationship('Unseen'), ...(added ? [relationship('Added')] : [])]
-      : removed ? [] : [relationship(url.pathname.includes(replacementAgent.id) || request.headers().authorization === `Bearer ${replacementToken}` ? 'Replacement person' : 'First')]
+      : removed ? [] : [relationship(url.pathname.includes(replacementAgent.id) || request.headers().authorization === `Bearer ${replacementToken}` ? 'Replacement person' : 'First', avatarUrl(3))]
     return route.fulfill({ json: { items, next_cursor: cursor ? null : relationshipCursor, has_more: !cursor } })
   })
   return { objectiveRequests, relationshipRequests }

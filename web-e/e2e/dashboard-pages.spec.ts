@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { avatarUrl, expectAvatarImage, expectAvatarInitials } from './avatar-fixture'
 import { currentPeriod, objective, objectiveCursor, prepareDashboardPages, previousPeriod, relationship, relationshipCursor } from './dashboard-pages-fixture'
 import { originalAgent, replacementAgent } from './session-fencing-fixture'
 
@@ -52,9 +53,12 @@ test('relationship add preserves unseen rows and delete restarts the visible pag
   await page.goto(`/app/agents/${originalAgent.id}/relationships`)
   await expect(page.getByText('First', { exact: true })).toBeVisible()
   expect(relationshipRequests).toEqual([null])
+  const rows = page.getByRole('list', { name: 'Relationships', exact: true }).getByRole('listitem')
+  await expectAvatarImage(rows.filter({ hasText: 'First' }), avatarUrl(3))
   const nav = page.getByRole('navigation', { name: 'Relationship pages' })
   await nav.getByRole('button', { name: 'Next' }).click()
   await expect(page.getByText('Unseen', { exact: true })).toBeVisible()
+  await expectAvatarInitials(rows.filter({ hasText: 'Unseen' }), 'UN')
   await page.getByLabel('Choose a person').selectOption('Added')
   await page.getByRole('button', { name: 'Add', exact: true }).click()
   await expect(page.getByText('Relationship saved', { exact: true })).toBeVisible()

@@ -138,7 +138,7 @@ export async function prepareOutreach(
         state.people = state.people.filter((name) => !path.endsWith(`/${name}`))
         return route.fulfill({ json: { status: 'ok' } })
       }
-      return route.fulfill({ json: { items: state.people.map(relationship), next_cursor: null, has_more: false } })
+      return route.fulfill({ json: { items: state.people.map((name) => relationship(name)), next_cursor: null, has_more: false } })
     })
   }
   return state

@@ -5,6 +5,7 @@ import { useOutletContext } from 'react-router-dom'
 import { toast } from 'sonner'
 
 import { RequestErrorToast } from '@/components/request-error-toast'
+import { Avatar } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Select } from '@/components/ui/select'
@@ -120,10 +121,13 @@ function AgentRelationships({ agent }: { readonly agent: AgentOut }) {
       {rows.data?.items.length === 0 ? <p className="text-sm text-muted-foreground">{translate("No relationships yet.")}</p> : null}
       <ul className="space-y-2" aria-label={translate("Relationships")}>
         {(rows.data?.items ?? []).map((row) => (
-          <li key={row.id} className="flex items-center justify-between rounded-xl border border-border px-3 py-2">
-            <div>
-              <p className="text-sm font-medium">{row.member?.name || row.member_id}</p>
-              <p className="text-xs text-muted-foreground">{row.member?.email}</p>
+          <li key={row.id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-xl border border-border px-3 py-2">
+            <div className="flex min-w-0 flex-1 basis-40 items-center gap-2">
+              {row.member?.name ? <Avatar name={row.member.name} src={row.member.avatar_url} kind="person" /> : null}
+              <div className="min-w-0 wrap-anywhere">
+                <p className="text-sm font-medium">{row.member?.name || row.member_id}</p>
+                <p className="text-xs text-muted-foreground">{row.member?.email}</p>
+              </div>
             </div>
             <div className="flex items-center gap-2">
               <Badge variant="soft">{row.relation_label || row.relation}</Badge>
