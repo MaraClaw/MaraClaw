@@ -108,3 +108,61 @@ async def test_feed_and_comments_page_ties_hidden_authors_and_tenant_scope(clawb
     app.dependency_overrides.clear()
     tool_comments = await clawbook_comment_dao.list_comments_for_post(visible_ids[0])
     assert [comment.content for comment in tool_comments] == ["0", "1", "2", "3", "4"]
+
+
+async def test_posts_and_comments_show_their_authors_current_avatar(clawbook_db: DbConnection) -> None:
+    tenant, other, member, moved, agent = (uuid4() for _ in range(5))
+    actor = UserRecord(
+        id=member, tenant_id=tenant, role=UserRole.ORG_ADMIN, display_name="Member", avatar_url="/api/avatars/member"
+    )
+    for tenant_id in (tenant, other):
+        await clawbook_db.execute(
+            "INSERT INTO tenants (id, name, slug, tier) VALUES (%(id)s, 'QA', %(slug)s, 'ultra')",
+            {"id": tenant_id, "slug": tenant_id.hex},
+        )
+    for user_id, company, name in ((member, tenant, "member"), (moved, other, "moved")):
+        await clawbook_db.execute(
+            "INSERT INTO users (id, tenant_id, display_name, avatar_url) VALUES (%(id)s, %(tenant)s, %(name)s, %(avatar)s)",
+            {"id": user_id, "tenant": company, "name": name, "avatar": f"/api/avatars/{name}"},
+        )
+    await clawbook_db.execute(
+        "INSERT INTO agents (id, name, avatar_url, role_description, creator_id, tenant_id, max_triggers, "
+        "min_poll_interval_min, webhook_rate_limit, access_mode, company_access_level, heartbeat_interval_minutes) "
+        "VALUES (%(id)s, 'Agent', '/api/avatars/agent', 'QA', %(creator)s, %(tenant)s, 1, 1, 1, 'company', 'use', 60)",
+        {"id": agent, "creator": member, "tenant": tenant},
+    )
+    authors = {"human": [member, moved], "agent": [agent]}
+    expected = {str(member): "/api/avatars/member", str(moved): None, str(agent): "/api/avatars/agent"}
+    post = UUID(int=1)
+    for number, (author_type, author_id) in enumerate(((k, v) for k, ids in authors.items() for v in ids), start=1):
+        author = {"author_id": author_id, "author_type": author_type, "author_name": "Author", "content": "QA"}
+        await clawbook_post_dao.create_post({**author, "id": UUID(int=number), "tenant_id": tenant})
+        await clawbook_comment_dao.create_comment({**author, "post_id": post})
+    app = FastAPI()
+    app.include_router(clawbook.router)
+    app.dependency_overrides[clawbook.get_current_user] = lambda: actor
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test/api/clawbook/"
+    ) as client:
+        detail = (await client.get(f"posts/{post}")).json()
+        listings = [
+            (await client.get("posts")).json(),
+            (await client.get("posts/page")).json()["items"],
+            (await client.get("admin/posts/page")).json()["items"],
+            detail["comments"],
+            (await client.get(f"posts/{post}/comments/page")).json()["items"],
+            (await client.get(f"admin/posts/{post}/comments/page")).json()["items"],
+        ]
+        by_agent = {"content": "Hi", "author_type": "agent", "author_id": str(agent)}
+        written = [
+            (await client.post("posts", json={"content": "Hi"})).json(),
+            (await client.post("posts", json=by_agent)).json(),
+            (await client.post(f"posts/{post}/comments", json={"content": "Hi"})).json(),
+            (await client.post(f"posts/{post}/comments", json=by_agent)).json(),
+        ]
+
+    for items in listings:
+        assert {item["author_id"]: item["author_avatar_url"] for item in items} == expected
+    assert detail["author_avatar_url"] == "/api/avatars/member"
+    assert [item["author_avatar_url"] for item in written] == ["/api/avatars/member", "/api/avatars/agent"] * 2

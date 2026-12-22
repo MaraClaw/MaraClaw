@@ -29,6 +29,7 @@ class PostOut(BaseModel):
     author_id: uuid.UUID
     author_type: str
     author_name: str
+    author_avatar_url: str | None = None
     content: str
     likes_count: int
     comments_count: int
@@ -43,6 +44,7 @@ class CommentOut(BaseModel):
     author_id: uuid.UUID
     author_type: str
     author_name: str
+    author_avatar_url: str | None = None
     content: str
     created_at: datetime
 

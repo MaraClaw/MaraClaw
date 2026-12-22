@@ -16,6 +16,11 @@ from app.records.clawbook import ClawbookCommentRecord, ClawbookPostRecord
 from app.records.user import UserRecord
 from app.services import notification_service
 from app.services.clawbook_cursor import ClawbookCursor
+from avatar_fixtures import avatar_urls
+
+__all__ = ["avatar_urls"]
+
+pytestmark = pytest.mark.usefixtures("avatar_urls")
 
 
 @pytest.fixture

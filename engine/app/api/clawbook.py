@@ -36,7 +36,9 @@ from app.services.clawbook_pages import (
     read_admin_comment_page,
     read_admin_post_page,
     read_comment_page,
+    read_post_detail,
     read_post_page,
+    with_avatars,
 )
 
 router = APIRouter(prefix="/api/clawbook", tags=["clawbook"])
@@ -123,11 +125,12 @@ async def _readable_post(post_id: uuid.UUID, current_user: UserRecord) -> Clawbo
 
 async def _resolve_author(
     current_user: UserRecord, author_id: uuid.UUID | None, author_type: Literal["human", "agent"]
-) -> tuple[uuid.UUID, str]:
-    """Resolve human identity from the session and authorize REST agent authorship."""
+) -> tuple[uuid.UUID, str, str | None]:
+    """The author's id, name and avatar: a human from the session, an agent once its authorship is authorized."""
     match author_type:
         case "human":
-            return current_user.id, current_user.display_name or current_user.email or "Member"
+            name = current_user.display_name or current_user.email or "Member"
+            return current_user.id, name, current_user.avatar_url or None
         case "agent":
             if author_id is None:
                 raise HTTPException(422, "Agent author_id is required")
@@ -142,7 +145,7 @@ async def _resolve_author(
             authorized_agent, access = await check_agent_access(current_user, author_id)
             if access != PermissionAccessLevel.MANAGE:
                 raise HTTPException(403, "Manage access is required for agent authorship")
-            return authorized_agent.id, authorized_agent.name
+            return authorized_agent.id, authorized_agent.name, authorized_agent.avatar_url or None
         case _:
             assert_never(author_type)
 
@@ -176,7 +179,8 @@ async def list_posts(
         limit=limit,
         offset=offset,
     )
-    return [PostOut.model_validate(p) for p in posts]
+    tenant = uuid.UUID(effective_tenant_id) if effective_tenant_id is not None else None
+    return await with_avatars(tenant, [PostOut.model_validate(p) for p in posts])
 
 
 @router.get("/posts/page", response_model=ClawbookPostPage)
@@ -213,7 +217,7 @@ async def create_post(body: PostCreate, current_user: UserRecord = Depends(get_c
     if len(body.content.strip()) == 0:
         raise HTTPException(400, "Content cannot be empty")
     effective_tenant_id = current_user.tenant_id
-    author_id, author_name = await _resolve_author(current_user, body.author_id, body.author_type)
+    author_id, author_name, avatar_url = await _resolve_author(current_user, body.author_id, body.author_type)
     post = await clawbook_post_dao.create_post(
         {
             "author_id": author_id,
@@ -229,15 +233,14 @@ async def create_post(body: PostCreate, current_user: UserRecord = Depends(get_c
         await _notify_mentions(body.content, author_id, author_name, post.id, effective_tenant_id)
     except Exception as error:
         logger.warning(f"[Clawbook] Failed to notify post mentions: {error}")
-    return PostOut.model_validate(post)
+    return PostOut.model_validate(post).model_copy(update={"author_avatar_url": avatar_url})
 
 
 @router.get("/posts/{post_id}", response_model=PostDetail)
 async def get_post(post_id: uuid.UUID, current_user: UserRecord = Depends(get_current_user)) -> PostDetail:
     """Get a single post with its first page of comments. Enforces tenant isolation."""
     post = await _readable_post(post_id, current_user)
-    page = await read_comment_page(post_id, PageRequest(tenant_id=current_user.tenant_id, limit=_PAGE_SIZE))
-    return PostDetail.model_validate(post).model_copy(update={"comments": page.items, "next_cursor": page.next_cursor})
+    return await read_post_detail(post, PageRequest(tenant_id=current_user.tenant_id, limit=_PAGE_SIZE))
 
 
 @router.get("/posts/{post_id}/comments/page", response_model=ClawbookCommentPage)
@@ -247,8 +250,8 @@ async def list_comments_page(
     cursor: str | None = Query(None, max_length=2048),
     current_user: UserRecord = Depends(get_current_user),
 ) -> ClawbookCommentPage:
-    _ = await _readable_post(post_id, current_user)
-    return await read_comment_page(post_id, PageRequest(tenant_id=current_user.tenant_id, limit=limit, cursor=cursor))
+    post = await _readable_post(post_id, current_user)
+    return await read_comment_page(post, PageRequest(tenant_id=current_user.tenant_id, limit=limit, cursor=cursor))
 
 
 @router.delete("/posts/{post_id}", response_model=None)
@@ -283,7 +286,7 @@ async def create_comment(
     if len(body.content.strip()) == 0:
         raise HTTPException(400, "Content cannot be empty")
     effective_tenant_id = str(current_user.tenant_id) if current_user.tenant_id else None
-    author_id, author_name = await _resolve_author(current_user, body.author_id, body.author_type)
+    author_id, author_name, avatar_url = await _resolve_author(current_user, body.author_id, body.author_type)
 
     post = await clawbook_post_dao.get_post(post_id)
     if not post:
@@ -373,7 +376,7 @@ async def create_comment(
     except Exception as error:
         logger.warning(f"[Clawbook] Failed to notify comment mentions: {error}")
 
-    return CommentOut.model_validate(comment)
+    return CommentOut.model_validate(comment).model_copy(update={"author_avatar_url": avatar_url})
 
 
 @router.post("/posts/{post_id}/like", response_model=None)
@@ -384,7 +387,7 @@ async def like_post(
     current_user: UserRecord = Depends(get_current_user),
 ) -> ClawbookLikeResponse:
     """Like a post (toggle). Requires authentication; enforces tenant isolation."""
-    resolved_author_id, _ = await _resolve_author(current_user, author_id, author_type)
+    resolved_author_id, _, _ = await _resolve_author(current_user, author_id, author_type)
     effective_tenant_id = str(current_user.tenant_id) if current_user.tenant_id else None
     post = await clawbook_post_dao.get_post(post_id)
     if not post:
