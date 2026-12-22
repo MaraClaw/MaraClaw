@@ -38,12 +38,24 @@ class _Run(BaseModel):
     run_terminal: StrictBool = Field(default=False, alias="runTerminal")
 
 
+class DeliveryMirror(BaseModel):
+    """The mark OpenClaw puts on an assistant row that it wrote itself."""
+
+    kind: JsonValue = None
+
+    @property
+    def fallback_notice(self) -> bool:
+        """The row "Model switched from ...", recorded after a fallback model's answer under that answer's run id."""
+        return self.kind == "model-fallback"
+
+
 class _Message(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(populate_by_name=True)
     role: str
     content: str | list[_TextBlock]
     stop_reason: str | None = Field(default=None, alias="stopReason")
     run: _Run = Field(alias="__openclaw")
+    mirror: DeliveryMirror = Field(default_factory=DeliveryMirror, alias="openclawDeliveryMirror")
 
 
 class _Envelope(BaseModel):
@@ -361,7 +373,12 @@ def _decode(rows: list[tuple[str, int, str | None, bytes | None]]) -> tuple[Tran
             replies.append(TranscriptRow(str(physical), int(seq), None))
             continue
         message = event.message
-        if event.type != "message" or message.role != "assistant" or message.stop_reason not in ("stop", "end_turn"):
+        if (
+            event.type != "message"
+            or message.role != "assistant"
+            or message.stop_reason not in ("stop", "end_turn")
+            or message.mirror.fallback_notice
+        ):
             replies.append(TranscriptRow(str(physical), int(seq), None))
             continue
         content = message.content

@@ -34,6 +34,7 @@ def append(
     text: str = "Finished\nMEDIA:/home/node/custom-state/media/result.jpg",
     event_id: str | None = None,
     run_terminal: bool = False,
+    mirror: dict[str, str] | None = None,
 ) -> None:
     event = {
         "type": "message",
@@ -44,6 +45,7 @@ def append(
             "stopReason": "stop",
             "content": [{"type": "text", "text": text}],
             "__openclaw": {"runId": run, **({"runTerminal": True} if run_terminal else {})},
+            **({"openclawDeliveryMirror": mirror} if mirror is not None else {}),
         },
     }
     db.execute(
@@ -126,6 +128,28 @@ def test_terminal_lookup_is_ambiguous_when_two_attempts_of_a_turn_replied(tmp_pa
 
         with open_transcript(tmp_path) as source, pytest.raises(ReplyMediaError, match="ambiguous_terminal_media"):
             source.terminal("key", NATIVE)
+
+
+def test_a_model_fallback_notice_is_not_a_reply_of_its_run(tmp_path: Path) -> None:
+    from app.services.openclaw_transcript import TranscriptQuery, open_transcript
+
+    # Given the answer of a fallback model and the notice OpenClaw records after it under the same run id.
+    with closing(transcript(tmp_path / "agents/main/agent/openclaw-agent.sqlite")) as db:
+        db.execute("INSERT INTO session_windows VALUES ('s', 'key')")
+        append(db, "s", 1, run=NATIVE, text="The answer")
+        notice = "Model switched from custom/a to vllm/b (overloaded)."
+        append(db, "s", 2, run=NATIVE, text=notice, mirror={"kind": "model-fallback", "runId": NATIVE})
+
+        # When the engine reads the run's terminal reply and the page the delayed replies come from.
+        with open_transcript(tmp_path) as source:
+            reply = source.terminal("key", NATIVE)
+            ((answer, skipped),) = source.read([TranscriptQuery("key", {})])
+
+    # Then only the answer is a reply, and the notice still moves the cursor.
+    assert reply is not None
+    assert reply.text == "The answer"
+    assert answer.event == reply
+    assert (skipped.seq, skipped.event) == (2, None)
 
 
 def test_delayed_reply_reader_sees_live_wal_and_pages_all_physical_sessions(tmp_path: Path) -> None:
