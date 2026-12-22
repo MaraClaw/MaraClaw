@@ -155,7 +155,7 @@ def test_a_provider_without_a_bundled_id_gets_a_full_entry(provider: str, env_ke
             "baseUrl": "https://llm.example/v1",
             "api": "openai-completions",
             "apiKey": "${" + env_key + "}",
-            "models": [{"id": "m1", "name": "m1"}],
+            "models": [{"id": "m1", "name": "m1", "reasoning": False}],
         }
     }
 
@@ -167,7 +167,7 @@ def test_a_provider_without_a_bundled_id_keeps_its_entry_at_the_registry_default
         "baseUrl": "https://api.deepseek.com/v1",
         "api": "openai-completions",
         "apiKey": "${DEEPSEEK_API_KEY}",
-        "models": [{"id": "deepseek-v4-pro", "name": "deepseek-v4-pro"}],
+        "models": [{"id": "deepseek-v4-pro", "name": "deepseek-v4-pro", "reasoning": False}],
     }
 
 
@@ -268,7 +268,7 @@ def test_model_capabilities_reach_the_entry() -> None:
 def test_a_reasoning_effort_of_none_leaves_reasoning_off() -> None:
     result = providers(row("custom", base_url="https://llm.example/v1", reasoning_effort="none"))
 
-    assert result["custom"].get("models") == [{"id": "m1", "name": "m1"}]
+    assert result["custom"].get("models") == [{"id": "m1", "name": "m1", "reasoning": False}]
 
 
 def test_primary_and_fallback_on_one_endpoint_share_one_entry() -> None:
@@ -414,7 +414,7 @@ def test_a_catalog_row_cannot_take_the_endpoint_of_a_keyless_assigned_row() -> N
             "baseUrl": "http://10.0.0.5:8000/v1",
             "api": "openai-completions",
             "auth": "none",
-            "models": [{"id": "internal", "name": "internal"}],
+            "models": [{"id": "internal", "name": "internal", "reasoning": False}],
         }
     }
     assert endpoints.conflicts == ()
@@ -471,7 +471,7 @@ def test_a_self_hosted_row_gets_a_full_entry_even_at_its_default_endpoint(provid
             "baseUrl": default,
             "api": "openai-completions",
             "apiKey": "${" + variable + "}",
-            "models": [{"id": "m1", "name": "m1"}],
+            "models": [{"id": "m1", "name": "m1", "reasoning": False}],
         }
     }
 
@@ -552,7 +552,7 @@ def test_a_models_compat_follows_any_row_that_sets_an_effort(
     result = providers(*(row("deepseek", "m1", reasoning_effort=effort) for effort in efforts))
 
     model = (result["deepseek"].get("models") or [])[0]
-    assert ("reasoning" in model) is reasoning
+    assert model.get("reasoning") is reasoning
     assert ("compat" in model) is compat
 
 

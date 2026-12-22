@@ -316,7 +316,7 @@ def test_a_custom_endpoint_adds_the_providers_block_and_nothing_else(
                 "baseUrl": "https://llm.example/v1",
                 "api": "openai-completions",
                 "apiKey": "${CUSTOM_API_KEY}",
-                "models": [{"id": "m1", "name": "m1"}],
+                "models": [{"id": "m1", "name": "m1", "reasoning": False}],
             }
         }
     }
@@ -466,6 +466,8 @@ def expected_policy(provider: str, case: str) -> tuple[dict[str, object], JsonOb
         model["input"] = ["text", "image"]
     if above_none or (effort is not None and shape.off_reasoning):
         model["reasoning"] = True
+    elif shape.form == "full" and shape.api == "openai-completions":
+        model["reasoning"] = False
     if effort is not None and shape.compat is not None:
         model["compat"] = shape.compat
     models: list[JsonValue] = [model]
@@ -1191,7 +1193,7 @@ def test_a_keyed_catalog_row_never_gives_a_keyless_assigned_row_its_key_or_its_e
             "baseUrl": "http://10.0.0.5:8000/v1",
             "api": "openai-completions",
             "auth": "none",
-            "models": [{"id": "internal-model", "name": "internal-model"}],
+            "models": [{"id": "internal-model", "name": "internal-model", "reasoning": False}],
         }
     }
     log.warning.assert_not_called()
@@ -1251,7 +1253,10 @@ def test_a_catalog_row_on_the_endpoint_of_an_assigned_row_adds_its_model_to_that
     config = generated(manager, assigned, catalog=(sibling,))
 
     entry = json_object_from(providers_of(config)["custom"])
-    assert entry.pop("models") == [{"id": "m1", "name": "m1"}, {"id": "m2", "name": "m2"}]
+    assert entry.pop("models") == [
+        {"id": "m1", "name": "m1", "reasoning": False},
+        {"id": "m2", "name": "m2", "reasoning": False},
+    ]
     head_entry = json_object_from(providers_of(head)["custom"])
     _ = head_entry.pop("models")
     assert entry == head_entry

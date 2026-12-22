@@ -929,6 +929,14 @@ entry (openai, openrouter, anthropic, gemini) lists only the rows that declare o
 three, so an effort of `none` alone leaves it without an entry. Rows of one model name merge:
 vision on any row, the largest positive max output, an effort on any row.
 
+Every other model of an `openai-completions` entry gets `reasoning: false`. Since 2026.12.17 OpenClaw stores the
+thinking a model streams when its entry leaves `reasoning` out, and sends it back in every later request
+(`reasoning_content`, `reasoning` or `reasoning_text`), or as plain text to the next model after a switch. It retries
+without the field only for a 400 that calls it unsupported in wording it recognises. In a lab with a scripted
+endpoint, two other 400 wordings and a 422 failed the turn and the next one in the same session, while with
+`reasoning: false` 2026.12.17 sent the same requests as 2026.12.16 (2026-12-22). A row with an effort above `none`
+keeps and returns its thinking, as before, and so do the ids OpenClaw knows to require it, such as `kimi-k2.6`.
+
 - Bundled ids (openai, openrouter, anthropic, xai, gemini) keep their plugin's protocol,
   catalog and key handling. A row at the default URL, which is what the admin form prefills,
   and without a declaration leaves the config byte-identical to before, except that a gemini
