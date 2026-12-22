@@ -189,6 +189,7 @@ async def test_list_companies(monkeypatch):
                 total_tokens=10,
                 cache_read_tokens_total=1,
                 org_admin_email="oa@acme.com",
+                org_admin_avatar_url="/api/avatars/oa",
             )
         }
     )
@@ -197,6 +198,7 @@ async def test_list_companies(monkeypatch):
     usage.assert_awaited_once_with([tenant.id])
     assert len(result) == 1
     assert result[0].org_admin_email == "oa@acme.com"
+    assert result[0].org_admin_avatar_url == "/api/avatars/oa"
     assert result[0].user_count == 3
     assert result[0].active_user_count == 2
     assert result[0].inactive_user_count == 1

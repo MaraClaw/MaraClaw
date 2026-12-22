@@ -42,6 +42,7 @@ class CompanyStats(CompanyOption):
     total_tokens: int = 0
     cache_read_tokens_total: int = 0
     org_admin_email: str | None = None
+    org_admin_avatar_url: str | None = None
     tier: OrganizationPlanId
     phone: str | None = None
 
