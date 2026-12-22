@@ -5,6 +5,7 @@ import { useForm } from 'react-hook-form'
 import { z } from 'zod'
 
 import { ErrorToast } from '@/components/error-toast'
+import { Avatar } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -136,9 +137,14 @@ export function UpgradeSignalsEpisodes({ tenantId, company, filters }: {
                 const row = episodeRowView(episode, { t, number, date })
                 return (
                   <tr key={row.id} className="border-t border-border align-top">
-                    <th scope="row" className="min-w-36 break-words px-3 py-2.5 text-start font-medium">
-                      {row.agent}
-                      {row.agentRemoved ? <span className="block text-xs font-normal text-muted-foreground">{t('Agent removed')}</span> : null}
+                    <th scope="row" className="min-w-45 break-words px-3 py-2.5 text-start font-medium">
+                      <span className="flex items-start gap-2">
+                        <Avatar name={row.agent} src={row.agentAvatar} kind="agent" className="-my-1" />
+                        <span className="min-w-0">
+                          {row.agent}
+                          {row.agentRemoved ? <span className="block text-xs font-normal text-muted-foreground">{t('Agent removed')}</span> : null}
+                        </span>
+                      </span>
                     </th>
                     <td className="whitespace-nowrap px-3 py-2.5">{row.resource}</td>
                     <td className="whitespace-nowrap px-3 py-2.5">{row.kind}</td>
