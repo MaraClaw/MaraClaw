@@ -58,6 +58,7 @@ async def company_runtime_page(company_id: UUID, cursor: str | None, limit: int)
                 CompanyRuntimeAgentOut(
                     agent_id=agent.id,
                     name=agent.name,
+                    avatar_url=agent.avatar_url or None,
                     creator_id=agent.creator_id,
                     recorded_status=agent.status,
                     recorded_container_id=agent.container_id,

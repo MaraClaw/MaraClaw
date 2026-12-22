@@ -134,6 +134,7 @@ class CompanyRuntimeAgentOut(BaseModel):
 
     agent_id: uuid.UUID
     name: str
+    avatar_url: str | None = None
     creator_id: uuid.UUID
     recorded_status: AgentStatus
     recorded_container_id: str | None
