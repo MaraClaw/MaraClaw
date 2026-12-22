@@ -1,9 +1,9 @@
 import { keepPreviousData } from '@tanstack/react-query'
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type SyntheticEvent } from 'react'
 
-import { BoardAvatar } from '@/components/boards/board-avatar'
 import { useBoardView } from '@/components/boards/board-view-context'
 import { escapeCancelsMark } from '@/components/boards/escape-cancels'
+import { Avatar } from '@/components/ui/avatar'
 import { Textarea } from '@/components/ui/textarea'
 import { useQuery } from '@/hooks/session-workspace'
 import { useDebouncedValue } from '@/hooks/use-debounced-value'
@@ -139,7 +139,7 @@ export function MentionComposer({ id, value, refs, onChange, maxLength, ariaLabe
             onPointerDown={(event) => event.preventDefault()} onClick={() => choose(candidate)}
             className="flex min-h-11 cursor-pointer items-center gap-2 rounded-lg px-2 text-sm aria-selected:bg-muted"
           >
-            <BoardAvatar name={candidate.label} src={candidate.avatar_url} />
+            <Avatar name={candidate.label} src={candidate.avatar_url} kind={candidate.kind === 'agent' ? 'agent' : 'person'} />
             <span className="min-w-0 flex-1 wrap-break-word">{candidate.label}</span>
             {candidate.kind === 'agent' ? <span className="shrink-0 text-xs text-muted-foreground">{translate('Agent')}</span> : null}
           </li>
