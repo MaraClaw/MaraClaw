@@ -41,6 +41,7 @@ Scope: 16 source files, including styled controls, composition primitives and th
 ## Gotchas
 
 - `Button` supplies no default `type`; specify it for non-submit form actions.
+- `Select` list items are keyed by place and label, because Radix keeps the text an item was mounted with for typing on the closed list.
 - `Select.className` styles the wrapper; its `ref` targets the native select. `fit` sizes to content (`w-max`); default is full width.
 - Pointer-committed select changes blur; keyboard-committed changes retain focus.
 - Opening Select options keeps logical focus inside the control without forwarding blur; the expanded listbox inherits the field's accessible name. Multiple/size listboxes stay native.
