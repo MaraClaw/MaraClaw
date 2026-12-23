@@ -1,6 +1,6 @@
 import type { Locator, Page } from '@playwright/test'
 
-import { alina, boardView, columnId, holdMentionSearch, isVersionRead, roadmap, ticket, ticketGuid, ticketPageReads, tickets } from './board-view-fixture.ts'
+import { alina, boardView, columnId, holdMentionSearch, isVersionRead, nextPoll, roadmap, ticket, ticketGuid, ticketPageReads, tickets } from './board-view-fixture.ts'
 import { test, expect } from './fixtures.ts'
 import type { BoardCall } from './synthetic-boards.ts'
 
@@ -141,14 +141,7 @@ test('S14.1 an idle board sends nothing but the version read', async ({ page, ap
   await expect.poll(() => calls.filter(isVersionRead).length).toBeGreaterThanOrEqual(1)
 
   const settled = calls.length
-  let reads = calls.filter(isVersionRead).length
-  for (let step = 0; step < 3; step += 1) {
-    await page.clock.runFor(15_000)
-    const before = reads
-    await expect.poll(() => calls.filter(isVersionRead).length).toBeGreaterThan(before)
-    reads = calls.filter(isVersionRead).length
-  }
-  expect(reads).toBeGreaterThanOrEqual(4)
+  for (let step = 0; step < 3; step += 1) await nextPoll(page, calls)
   expect(calls.slice(settled).every(isVersionRead)).toBe(true)
 })
 
@@ -161,7 +154,7 @@ test('a change another person makes shows up on the next poll without a reload',
   await expect.poll(() => calls.filter(isVersionRead).length).toBeGreaterThanOrEqual(1)
 
   world.bump(ticketGuid(1), { title: 'Write the brief again' })
-  await page.clock.runFor(15_000)
+  await nextPoll(page, calls)
   await expect(card(column(page, 'To do'), 'Write the brief again')).toBeVisible()
   expect(ticketPageReads(calls).length).toBeGreaterThanOrEqual(2)
 })
