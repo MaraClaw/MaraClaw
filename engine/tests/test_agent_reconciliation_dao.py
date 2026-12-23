@@ -42,17 +42,12 @@ class RuntimeRows:
         return {"id": self.row["id"]}
 
     async def fetchall(self, query: str, params: Mapping[str, object] | None = None) -> list[dict[str, object]]:
-        if query.startswith(("SELECT tenant_id", "UPDATE")):
+        if query.startswith("SELECT DISTINCT a.tenant_id"):
             return []
         assert "WHERE status = 'stopped' AND container_id IS NOT NULL" in query
         if self.row is not None and self.row["status"] == "stopped" and self.row["container_id"] is not None:
             return [dict(self.row)]
         return []
-
-    async def execute(self, query: str, params: Mapping[str, object]) -> None:
-        assert query.startswith("UPDATE agent_start_operations o SET state='cancelled',updated_at=now() FROM agents a ")
-        assert "WHERE o.agent_id=a.id AND o.state='pending' AND (a.is_expired OR a.expires_at <= %(now)s)" in query
-        assert params == {"now": NOW}
 
     @asynccontextmanager
     async def session(self) -> AsyncGenerator[RuntimeRows]:

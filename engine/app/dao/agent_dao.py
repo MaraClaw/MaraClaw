@@ -52,6 +52,9 @@ _GATEWAY_ACTIVE_SQL = (
     "WHERE tenants.id = agents.tenant_id AND tenants.is_active IS TRUE))"
     f" AND {billable_work_sql('agents')}"
 )
+_EXPIRED_AGENT_SQL = "(a.is_expired IS TRUE OR a.expires_at <= %(now)s)"
+_UNSETTLED_EXPIRY_SQL = "(a.is_expired IS FALSE OR a.status <> 'stopped' OR a.heartbeat_enabled IS TRUE)"
+_LOCKED_TENANT_SQL = "(a.tenant_id IS NULL OR a.tenant_id = ANY(%(tenant_ids)s))"
 
 VISIBLE_TO_USER_SQL = (
     "a.tenant_id = %(tenant_id)s AND EXISTS ("
@@ -474,26 +477,26 @@ class AgentDAO(BaseDAO[AgentRecord]):
 
         async with self.session() as db:
             candidates = await db.fetchall(
-                "SELECT tenant_id FROM agents WHERE is_expired IS TRUE OR expires_at <= %(now)s "
-                "OR (status = 'stopped' AND container_id IS NOT NULL)",
+                f"SELECT DISTINCT a.tenant_id FROM agents a WHERE {_EXPIRED_AGENT_SQL} AND ({_UNSETTLED_EXPIRY_SQL} "
+                "OR EXISTS (SELECT 1 FROM agent_start_operations o WHERE o.agent_id = a.id AND o.state = 'pending'))",
                 {"now": now},
             )
-            await lock_tenants(
-                db, (uuid_from_row(row["tenant_id"]) for row in candidates if row["tenant_id"] is not None)
-            )
-            expired = await db.fetchall(
-                "UPDATE agents SET is_expired = TRUE, status = 'stopped', heartbeat_enabled = FALSE "
-                "WHERE (is_expired IS TRUE OR expires_at <= %(now)s) "
-                "AND (is_expired IS FALSE OR status <> 'stopped' OR heartbeat_enabled IS TRUE) RETURNING id",
-                {"now": now},
-            )
-            for row in expired:
-                memo_drop("agent", uuid_from_row(row["id"]))
-            await db.execute(
-                "UPDATE agent_start_operations o SET state='cancelled',updated_at=now() FROM agents a "
-                "WHERE o.agent_id=a.id AND o.state='pending' AND (a.is_expired OR a.expires_at <= %(now)s)",
-                {"now": now},
-            )
+            tenant_ids = [uuid_from_row(row["tenant_id"]) for row in candidates if row["tenant_id"] is not None]
+            await lock_tenants(db, tenant_ids)
+            if candidates:
+                params: dict[str, object] = {"now": now, "tenant_ids": tenant_ids}
+                expired = await db.fetchall(
+                    "UPDATE agents a SET is_expired = TRUE, status = 'stopped', heartbeat_enabled = FALSE "
+                    f"WHERE {_EXPIRED_AGENT_SQL} AND {_UNSETTLED_EXPIRY_SQL} AND {_LOCKED_TENANT_SQL} RETURNING a.id",
+                    params,
+                )
+                for row in expired:
+                    memo_drop("agent", uuid_from_row(row["id"]))
+                await db.execute(
+                    "UPDATE agent_start_operations o SET state = 'cancelled', updated_at = now() FROM agents a "
+                    f"WHERE o.agent_id = a.id AND o.state = 'pending' AND {_EXPIRED_AGENT_SQL} AND {_LOCKED_TENANT_SQL}",
+                    params,
+                )
             rows = await db.fetchall(
                 f"SELECT {self._select_list()} FROM agents WHERE status = 'stopped' AND container_id IS NOT NULL"
             )

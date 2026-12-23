@@ -411,6 +411,7 @@ async def test_expired_heartbeat_disabled_container_retries_false_stop_after_com
     agent = replace(_agent(), heartbeat_enabled=False, expires_at=datetime(2020, 1, 1, tzinfo=UTC))
     events = []
     queries = []
+    fetchone = AsyncMock(return_value={"id": agent.tenant_id})
 
     async def current(agent_id: UUID) -> AgentRecord:
         assert agent_id == agent.id
@@ -419,8 +420,8 @@ async def test_expired_heartbeat_disabled_container_retries_false_stop_after_com
 
     async def fetchall(sql, params=None):
         queries.append(sql)
-        if sql.startswith("SELECT tenant_id"):
-            return [{"tenant_id": agent.tenant_id}]
+        if sql.startswith("SELECT DISTINCT a.tenant_id"):
+            return [] if agent.is_expired else [{"tenant_id": agent.tenant_id}]
         if sql.startswith("UPDATE agents"):
             agent.status, agent.is_expired = AgentStatus.STOPPED, True
             return [{"id": agent.id}]
@@ -429,9 +430,7 @@ async def test_expired_heartbeat_disabled_container_retries_false_stop_after_com
     @asynccontextmanager
     async def context():
         events.append("transaction")
-        yield SimpleNamespace(
-            fetchall=fetchall, fetchone=AsyncMock(return_value={"id": agent.tenant_id}), execute=AsyncMock()
-        )
+        yield SimpleNamespace(fetchall=fetchall, fetchone=fetchone, execute=AsyncMock())
         events.append("commit")
 
     results = iter([False, True])
@@ -454,7 +453,9 @@ async def test_expired_heartbeat_disabled_container_retries_false_stop_after_com
     # Then: the failed stop remains discoverable, and each attempt follows its commit.
     assert events == ["transaction", "commit", "stop"] * 2
     assert agent.container_id == "fake"
-    assert "heartbeat_enabled" not in queries[0]
+    # And: only the pass that expired the agent locked its tenant and wrote to agents.
+    fetchone.assert_awaited_once()
+    assert sum(sql.startswith("UPDATE agents") for sql in queries) == 1
 
 
 async def test_promotion_lock_wait_rereads_stop_before_claim(monkeypatch):
