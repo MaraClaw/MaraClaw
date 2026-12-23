@@ -52,6 +52,9 @@ def never_reach_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
 
 class EnvelopeTicket(BaseModel):
     id: str
+    key: str
+    type: str
+    priority: str
     title: str
     description: str
     column_id: str
@@ -116,6 +119,7 @@ async def test_a_granted_agent_reads_its_ticket_the_columns_of_its_board_and_the
     shown = [comment.body for comment in data.comments]
     assert data.ticket.id == str(ticket)
     assert data.ticket.column_id == str(tickets.todo)
+    assert (data.ticket.key, data.ticket.type, data.ticket.priority) == ("ROAD-1", "task", "medium")
     assert [column.name for column in data.columns] == ["To do", "Doing", "Done"]
     assert shown[:-1] == [f"Comment {number}" for number in range(3, 22)]
     assert len(shown[-1]) == 800

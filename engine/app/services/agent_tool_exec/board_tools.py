@@ -163,6 +163,9 @@ async def get_ticket(arguments: ToolArguments, agent_id: UUID) -> str:
     payload: dict[str, object] = {
         "ticket": {
             "id": str(ticket.id),
+            "key": f"{grant.board.key}-{ticket.number}",
+            "type": ticket.type,
+            "priority": ticket.priority,
             "title": ticket.title,
             "description": ticket.description,
             "column_id": str(ticket.column_id),
