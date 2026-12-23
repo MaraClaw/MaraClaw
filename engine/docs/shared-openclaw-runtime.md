@@ -158,7 +158,11 @@ consecutive release doubles its wait from 1 to at most 30 seconds, during which
 scans and wakes skip that lane (other lanes are unaffected and the scan interval is
 unchanged). A claim refused before any RPC also paces its requested lane on
 `lock_timeout`, `config_unwritable`, `model_unavailable`, `agent_unavailable` or
-`reconnecting`; the input stays pending. An empty, active, not-yet-due, lost,
+`reconnecting`; the input stays pending. The refusals a claim raises pace the lane
+the same way: an active or required upgrade, a pending company-transfer cleanup, an
+expired agent and an agent that may not take new work. The end of an upgrade run and
+a completed transfer cleanup forget the agent's pacing in their own process and wake
+its lanes. An empty, active, not-yet-due, lost,
 missing-lane or cancelled claim leaves pacing untouched. Any terminal or uncertain
 outcome clears it; a restart or another instance starts again at one second.
 An uncertain head blocks its lane until a conclusive completion or one of the exact
