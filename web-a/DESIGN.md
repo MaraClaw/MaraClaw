@@ -16,6 +16,8 @@ Existing shell owns scrolling. Page: centered, full width, `max-w-3xl`, `gap-6`.
 
 Layout: Payments - select an eligible review queue or payment settings -> existing fixed header, responsive SectionRail and scroll-body shell; scroll owner: the Payments content region, with desktop admin navigation and SectionRail scrolling independently; anti-patterns: document scrolling, nested form scrollers, fixed actions and reordered focus. Organization admission quote fields use two columns at sm and one on mobile.
 
+Layout: Board ticket window - a ticket's text and comments beside its status and details -> supporting pane (https://raw.githubusercontent.com/changeroa/StyleGallery/main/patterns/split-sidebar/supporting-pane.md), two columns from `lg` and one below in the order text, details, comments, which is also the DOM order; full screen below `sm`; scroll owner: the window body under its fixed top bar; anti-patterns: a second scroller per column, a value cut off beside its name.
+
 Layout: Settings - read profile, organization settings and credentials in order -> existing centered max-w-2xl stack (https://github.com/changeroa/StyleGallery/blob/main/patterns/stacking/stack.md); scroll owner: #main, with existing desktop navigation scrolling independently; anti-patterns: nested form scrollers, fixed actions and reordered focus.
 
 ## 5. Primitives and states
