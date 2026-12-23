@@ -245,6 +245,16 @@ class OpenClawUpdateRunDAO(BaseDAO[OpenClawUpdateRunRecord]):
             )
             return [OpenClawUpdateRunRecord.from_row(row) for row in rows]
 
+    async def mark_artifacts_removed(self, run_id: UUID) -> None:
+        """Note that a succeeded run's leftovers are gone; ``updated_at`` stays its completion time."""
+        async with self.session() as db:
+            await db.execute(
+                "UPDATE openclaw_update_runs "
+                "SET journal = journal || jsonb_build_object('artifacts_removed_at', clock_timestamp()) "
+                "WHERE id = %(id)s AND state = 'succeeded'",
+                {"id": run_id},
+            )
+
     async def begin_cutover(self, run_id: UUID, journal: RunJournal) -> bool:
         """CAS ``pending`` -> ``cutover`` with the journal written first."""
         async with self.session() as db:
