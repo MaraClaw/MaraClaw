@@ -36,6 +36,7 @@ from anyio import to_thread
 from fastapi import HTTPException
 
 from app.core.logging import logger
+from app.core.row_memo import memo_drop
 from app.dao.agent_dao import agent_dao
 from app.db.errors import DbError
 from app.db.session import optional_connection_ctx
@@ -102,6 +103,8 @@ async def push_company_models_to_guests(tenant_id: UUID, *, wait_for_busy: bool 
         try:
             async with guest_write_section(listed.id):
                 async with optional_connection_ctx():
+                    # The row memo lasts as long as the task, and the renewal loop does not clear it between its rounds.
+                    memo_drop("agent", listed.id)
                     agent = await agent_dao.get(listed.id)
                     if agent is None or agent.tenant_id != tenant_id or agent.setup_pending:
                         continue

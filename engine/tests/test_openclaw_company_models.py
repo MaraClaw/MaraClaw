@@ -16,6 +16,7 @@ import pytest
 
 from app.api import background_tasks, enterprise as enterprise_api
 from app.core.domain.agents import AgentStatus
+from app.core.row_memo import memo_get, memo_set
 from app.dao.llm_dao import llm_model_dao
 from app.db.errors import DbError
 from app.records.agent import AgentRecord
@@ -491,3 +492,26 @@ async def test_activating_a_subscription_model_schedules_the_guest_push(monkeypa
 
     # Then
     assert scheduled == [f"push company models tenant={_TENANT}"]
+
+
+@pytest.mark.asyncio
+async def test_a_pass_ignores_a_memoized_agent_row(monkeypatch, tmp_path):
+    # Given a task that memoized a guest's row before its models were edited, as the renewal loop can.
+    guest = _agent()
+    _ = _push_world(monkeypatch, tmp_path, [guest], needing=set())
+    stale, current = _model("old-main"), _model("new-main")
+    models = {row.id: row for row in (stale, current)}
+    monkeypatch.setattr(llm_model_dao, "get_many", AsyncMock(side_effect=lambda ids: [models[i] for i in ids]))
+
+    async def get_memoized(agent_id: uuid.UUID) -> AgentRecord:
+        cached = memo_get("agent", agent_id)
+        return cached if isinstance(cached, AgentRecord) else replace(guest, primary_model_id=current.id)
+
+    monkeypatch.setattr(push.agent_dao, "get", get_memoized)
+    memo_set("agent", guest.id, replace(guest, primary_model_id=stale.id))
+
+    # When the company's models are pushed from that task.
+    await push.push_company_models_to_guests(_TENANT)
+
+    # Then the guest gets the current model, not the remembered one.
+    assert _defaults_model(tmp_path / str(guest.id)) == {"primary": "anthropic/new-main"}
