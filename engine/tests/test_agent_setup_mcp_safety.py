@@ -239,3 +239,28 @@ async def test_publication_waits_for_the_workspace_lock(lifecycle, monkeypatch):
     row = await agent_setup_mcp_dao.get(agent.id, claim.server_id)
     assert row is not None
     assert row.state == "succeeded"
+
+
+async def test_import_deadline_records_a_retryable_failure(lifecycle, monkeypatch):
+    # Given an import whose registry requests never end
+    agent, claim = await ready_claim(lifecycle)
+    answered = asyncio.Event()
+
+    async def prepare(_server, _agent):
+        await answered.wait()
+        return MCPImportOutcome(None, "")
+
+    monkeypatch.setattr(worker, "IMPORT_DEADLINE_SECONDS", 0.05)
+    monkeypatch.setattr(worker, "prepare_smithery_import", prepare)
+    # When it runs past its deadline
+    task = asyncio.create_task(worker.run_agent_setup_mcp(claim))
+    try:
+        # The import drains on cancel, so a missed deadline must not end in a cancelled wait
+        await asyncio.wait((task,), timeout=5)
+        assert task.done()
+    finally:
+        answered.set()
+        await asyncio.gather(task, return_exceptions=True)
+    # Then the failure is recorded and the member may retry it
+    [status] = await agent_setup_mcp_dao.statuses(agent.id)
+    assert (status.state, status.warning_code, status.retryable) == ("warning", "import_failed", True)

@@ -1558,7 +1558,10 @@ check of its claim and one around publishing. The registry requests between them
 run without the lock and without a database transaction, so the agent can take file
 writes, starts and stops meanwhile. The second section checks claim, lease, owner,
 tenant, transfer and upgrade again before it publishes; if an upgrade is active
-then, the claim is released and the import runs again after the upgrade. See the
+then, the claim is released and the import runs again after the upgrade. The
+registry requests of one import have 120 seconds in total
+(`IMPORT_DEADLINE_SECONDS`). A timeout is recorded as `import_failed`, which can be
+retried. See the
 [queue DAO](../app/dao/agent_setup_mcp_dao.py) and
 [worker](../app/services/agent_setup_mcp_worker.py).
 
@@ -1574,7 +1577,7 @@ Each recorded result exposes only `server_id`, `state`
 | `unsupported_remote_transport` | The server is not available through the supported remote import path; not retryable |
 | `connection_failed` | Provider connection failed |
 | `tools_unverified` | Live tool discovery did not yield verified tools |
-| `import_failed` | Import could not be completed |
+| `import_failed` | Import could not be completed, or its registry requests ran past 120 seconds |
 
 The durable record contains no raw exceptions, authorization URLs or secrets.
 Saved connection/configuration is reused when available. Managers retry exactly

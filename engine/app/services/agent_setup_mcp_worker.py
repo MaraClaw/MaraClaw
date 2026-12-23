@@ -1,4 +1,5 @@
 import asyncio
+from typing import Final
 
 import anyio
 from fastapi import HTTPException
@@ -13,6 +14,9 @@ from app.services.agent_setup_lock import drain_on_cancel, setup_workspace_lock
 from app.services.agent_setup_mcp import active_mcp_claim
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
 from app.services.smithery_import import MCPImportOutcome, prepare_smithery_import, publish_smithery_import
+
+IMPORT_DEADLINE_SECONDS: Final = 120.0
+"""Limit on one import's Smithery requests: above the 105 s of their own timeouts, below the 300 s claim lease."""
 
 
 class MCPClaimLostError(Exception):
@@ -33,7 +37,8 @@ async def _execute(claim: AgentSetupMCPWork) -> None:
             return
     # The registry can be slow, so no lock or transaction is held here. The second check decides whether to publish.
     try:
-        outcome = await prepare_smithery_import(claim.server_id, claim.agent_id)
+        async with asyncio.timeout(IMPORT_DEADLINE_SECONDS):
+            outcome = await prepare_smithery_import(claim.server_id, claim.agent_id)
     except Exception:
         logger.warning("Optional MCP import failed agent_id={} server_id={}", claim.agent_id, claim.server_id)
         outcome = MCPImportOutcome("import_failed", "")
