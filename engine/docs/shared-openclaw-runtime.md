@@ -100,6 +100,9 @@ its `parentId` chain, the restart-resume input whose `provenance` is
 event reads. Entry and events come from one contained, read-only live-WAL SQLite
 snapshot bounded in time, entry size and the newest 1000 events of the session's
 current window; event lookup ignores the advanced reply cursor and never rewinds it.
+The events are read only when the entry already meets every entry condition of the
+killed run or of the resumed run above; a cancelled queued turn is settled from its
+`session_pending_inputs` row without them.
 Each delivered page opens one snapshot per agent for both kinds of evidence. A
 transcript or settlement failure is logged with that turn's IDs; the scan still
 checks later turns and advances the delivered cursor. A database error withholds
