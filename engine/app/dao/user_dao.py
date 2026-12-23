@@ -348,6 +348,35 @@ class UserDAO(BaseDAO[UserRecord]):
                 "membership_generation": int_from_row(row["membership_generation"]),
             }
 
+    async def get_mint_generations(
+        self, user_id: UUID, identity_id: UUID | None = None
+    ) -> UserGenerationsProjection | None:
+        """Both revocation counters for a new token, in one statement; None without an identity to count.
+
+        With ``identity_id`` the subject may have no membership yet, which counts from 0.
+        """
+        async with self.read_session() as db:
+            if identity_id is None:
+                row = await db.fetchone(
+                    "SELECT i.auth_generation, u.membership_generation "
+                    "FROM users u JOIN identities i ON i.id = u.identity_id "
+                    "WHERE u.id = %(user_id)s",
+                    {"user_id": user_id},
+                )
+            else:
+                row = await db.fetchone(
+                    "SELECT i.auth_generation, COALESCE(u.membership_generation, 0) AS membership_generation "
+                    "FROM identities i LEFT JOIN users u ON u.id = %(user_id)s "
+                    "WHERE i.id = %(identity_id)s",
+                    {"user_id": user_id, "identity_id": identity_id},
+                )
+            if row is None:
+                return None
+            return {
+                "auth_generation": int_from_row(row["auth_generation"]),
+                "membership_generation": int_from_row(row["membership_generation"]),
+            }
+
     @override
     async def update(self, *, db_obj: UserRecord, obj_in: Mapping[str, object]) -> UserRecord:
         if not {"tenant_id", "role", "is_active", "identity_id"}.intersection(obj_in):

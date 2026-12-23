@@ -158,32 +158,21 @@ def decrypt_data(ciphertext: str, key: str) -> str:
 async def create_access_token(
     user_id: str, role: str, expires_delta: timedelta | None = None, *, identity_id: uuid.UUID | None = None
 ) -> str:
-    """Create a JWT access token."""
-    if identity_id is None:
-        try:
-            uid = uuid.UUID(user_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token subject") from exc
-        user = await user_dao.get(uid)
-        if user is None or user.identity_id is None:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity not found")
-        identity_id = user.identity_id
-        membership_generation = await user_dao.get_membership_generation(uid)
-        if membership_generation is None:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity not found")
-    else:
-        # An identity-only subject (no users row yet) has no membership to revoke.
-        membership_generation = await user_dao.get_membership_generation(uuid.UUID(user_id)) or 0
-    generation = await identity_dao.get_auth_generation(identity_id)
-    if generation is None:
+    """Create a JWT access token with the revocation counters as the caller's connection reads them at this moment."""
+    try:
+        uid = uuid.UUID(user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token subject") from exc
+    generations = await user_dao.get_mint_generations(uid, identity_id)
+    if generations is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity not found")
     expire = datetime.now(UTC) + (expires_delta or timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES))
     to_encode: AccessTokenClaims = {
         "sub": user_id,
         "role": role,
         "exp": expire,
-        "gen": generation,
-        "mgen": membership_generation,
+        "gen": generations["auth_generation"],
+        "mgen": generations["membership_generation"],
     }
     return str(jwt.encode(dict(to_encode), settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM))
 

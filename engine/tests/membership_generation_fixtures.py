@@ -24,6 +24,23 @@ async def pinned_generations(user_id: UUID, identity_id: UUID) -> UserGeneration
     return {"auth_generation": auth_generation, "membership_generation": membership_generation}
 
 
+async def pinned_mint_generations(user_id: UUID, identity_id: UUID | None = None) -> UserGenerationsProjection | None:
+    """Both counters of a new token, each pin awaited once; a known identity without a membership counts from 0."""
+    subject = identity_id
+    if subject is None:
+        user = await user_dao.get(user_id)
+        subject = None if user is None else user.identity_id
+    if subject is None:
+        return None
+    auth_generation = await identity_dao.get_auth_generation(subject)
+    membership_generation = await user_dao.get_membership_generation(user_id)
+    if membership_generation is None and identity_id is not None:
+        membership_generation = 0
+    if auth_generation is None or membership_generation is None:
+        return None
+    return {"auth_generation": auth_generation, "membership_generation": membership_generation}
+
+
 def pin_membership_generation(monkeypatch: pytest.MonkeyPatch, value: int | None = 0) -> AsyncMock:
     """Make the membership read return ``value`` (0 matches tokens minted by the same fixture).
 
@@ -33,6 +50,7 @@ def pin_membership_generation(monkeypatch: pytest.MonkeyPatch, value: int | None
     read = AsyncMock(return_value=value)
     monkeypatch.setattr(user_dao, "get_membership_generation", read)
     monkeypatch.setattr(user_dao, "get_generations", pinned_generations)
+    monkeypatch.setattr(user_dao, "get_mint_generations", pinned_mint_generations)
     return read
 
 
@@ -60,7 +78,7 @@ class _Cursor:
             return {"id": params["id"]}
         if query.startswith("SELECT membership_generation"):
             return {"membership_generation": self._parent.generation}
-        if query.startswith("SELECT i.auth_generation, u.membership_generation"):
+        if query.startswith("SELECT i.auth_generation, "):
             return {"auth_generation": self._parent.auth_generation, "membership_generation": self._parent.generation}
         if query.startswith("SELECT tenant_id FROM users"):
             return {"tenant_id": user.tenant_id}

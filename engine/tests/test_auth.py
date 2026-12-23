@@ -205,7 +205,7 @@ class _MembershipDb:
 
     async def fetchone(self, sql: str, params: dict[str, uuid.UUID]) -> dict[str, object]:
         row = self.rows[params["user_id"]]
-        if sql.startswith("SELECT i.auth_generation, u.membership_generation"):
+        if sql.startswith("SELECT i.auth_generation, "):
             return {"auth_generation": self.auth_generation, "membership_generation": row.generation}
         if sql.startswith("SELECT membership_generation"):
             return {"membership_generation": row.generation}
@@ -270,8 +270,6 @@ def world(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> It
     ]
     db = _MembershipDb(memberships)
     monkeypatch.setattr(user_dao, "session", db.session)
-    monkeypatch.setattr(user_dao, "get", AsyncMock(side_effect=lambda user_id: db.rows[user_id].user))
-    monkeypatch.setattr(security.identity_dao, "get_auth_generation", AsyncMock(return_value=5))
     monkeypatch.setattr(user_dao, "read_session", db.session)
     yield _World(memberships, ttl=ttl, invalidate=invalidate)
     redis_cache.reset_circuit()
@@ -507,6 +505,38 @@ async def test_a_session_cache_hit_request_costs_one_redis_round_trip_and_one_sq
     assert "auth_generation" in raw.executed[0][0]
     redis_cache.reset_circuit()
     clear_row_memo()
+
+
+def _identified_user(*, must_change_password: bool = False, identity_active: bool = True) -> UserRecord:
+    identity = IdentityRecord(
+        id=uuid.uuid4(),
+        email="member@example.com",
+        email_verified=True,
+        is_active=identity_active,
+        must_change_password=must_change_password,
+    )
+    return UserRecord(id=uuid.uuid4(), identity_id=identity.id, tenant_id=uuid.uuid4(), identity=identity)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["membership", "explicit-identity"])
+async def test_a_mint_reads_both_stored_counters_with_one_statement(
+    monkeypatch: pytest.MonkeyPatch, explicit: bool
+) -> None:
+    user = _identified_user()
+    with recording_user_writes(monkeypatch, user) as raw:
+        raw.auth_generation, raw.generation = 9, 4
+        token = await create_access_token(str(user.id), "member", identity_id=user.identity_id if explicit else None)
+
+    claims = security.decode_access_token(token)
+    assert (claims["gen"], claims["mgen"]) == (9, 4)
+    assert len(raw.executed) == 1
+
+
+@pytest.mark.parametrize("identity_id", [None, uuid.UUID(int=1)], ids=["membership", "explicit-identity"])
+async def test_a_mint_refuses_a_malformed_subject(identity_id: uuid.UUID | None) -> None:
+    with pytest.raises(HTTPException) as refused:
+        await create_access_token("not-a-uuid", "member", identity_id=identity_id)
+    assert (refused.value.status_code, refused.value.detail) == (401, "Invalid token subject")
 
 
 @pytest.mark.asyncio
