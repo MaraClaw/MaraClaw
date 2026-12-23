@@ -291,6 +291,13 @@ class UserDAO(BaseDAO[UserRecord]):
             }
         return FreshPrincipal(_user_from_joined_row(row), generations)
 
+    async def get_bearer_principal(self, user_id: UUID, *, fresh: bool) -> FreshPrincipal | None:
+        """The fresh principal of a bearer check; without ``fresh`` its user also serves later reads of the request."""
+        principal = await self.get_fresh_principal(user_id)
+        if principal is not None and not fresh:
+            await set_cached_user(principal.user)
+        return principal
+
     async def _identity_id_of(self, user_id: UUID) -> UUID | None:
         async with self.read_session() as db:
             return uuid_from_row_opt(

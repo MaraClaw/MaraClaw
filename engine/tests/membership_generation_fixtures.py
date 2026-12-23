@@ -10,7 +10,7 @@ import pytest
 
 from app.dao.identity_dao import identity_dao
 from app.dao.projection_contracts import UserGenerationsProjection
-from app.dao.user_dao import user_dao
+from app.dao.user_dao import _IDENTITY_COLUMNS, _USER_COLUMNS, FreshPrincipal, user_dao
 from app.db import session as session_module
 from app.records.user import UserRecord
 
@@ -22,6 +22,16 @@ async def pinned_generations(user_id: UUID, identity_id: UUID) -> UserGeneration
     if auth_generation is None or membership_generation is None:
         return None
     return {"auth_generation": auth_generation, "membership_generation": membership_generation}
+
+
+async def pinned_bearer_principal(user_id: UUID, *, fresh: bool) -> FreshPrincipal | None:
+    """The user ``user_dao.get_with_identity`` answers, beside both counters from the pins."""
+    user = await (user_dao.get_with_identity(user_id, fresh=True) if fresh else user_dao.get_with_identity(user_id))
+    if user is None:
+        return None
+    return FreshPrincipal(
+        user, None if user.identity_id is None else await pinned_generations(user.id, user.identity_id)
+    )
 
 
 async def pinned_mint_generations(user_id: UUID, identity_id: UUID | None = None) -> UserGenerationsProjection | None:
@@ -44,12 +54,14 @@ async def pinned_mint_generations(user_id: UUID, identity_id: UUID | None = None
 def pin_membership_generation(monkeypatch: pytest.MonkeyPatch, value: int | None = 0) -> AsyncMock:
     """Make the membership read return ``value`` (0 matches tokens minted by the same fixture).
 
-    The one-statement generation read answers from this pin and from whatever ``identity_dao.get_auth_generation``
-    returns when it runs, so a test pins the two counters the way it always has.
+    The one-statement reads (the generation check, the bearer's principal and the mint) answer from this pin and from
+    whatever ``identity_dao.get_auth_generation`` returns when they run, so a test pins the two counters the way it
+    always has. ``get_fresh_principal`` is left alone: the chat suites pin it themselves.
     """
     read = AsyncMock(return_value=value)
     monkeypatch.setattr(user_dao, "get_membership_generation", read)
     monkeypatch.setattr(user_dao, "get_generations", pinned_generations)
+    monkeypatch.setattr(user_dao, "get_bearer_principal", pinned_bearer_principal)
     monkeypatch.setattr(user_dao, "get_mint_generations", pinned_mint_generations)
     return read
 
@@ -80,6 +92,8 @@ class _Cursor:
             return {"membership_generation": self._parent.generation}
         if query.startswith("SELECT i.auth_generation, "):
             return {"auth_generation": self._parent.auth_generation, "membership_generation": self._parent.generation}
+        if "AS i_auth_generation" in query:
+            return self._principal_row()
         if query.startswith("SELECT tenant_id FROM users"):
             return {"tenant_id": user.tenant_id}
         is_active = user.is_active
@@ -94,6 +108,13 @@ class _Cursor:
             "is_active": is_active,
             "registration_source": "web",
         }
+
+    def _principal_row(self) -> dict[str, object]:
+        user, identity = self._parent.user, self._parent.user.identity
+        row: dict[str, object] = {column: getattr(user, column) for column in _USER_COLUMNS}
+        row.update({f"i_{column}": getattr(identity, column, None) for column in _IDENTITY_COLUMNS})
+        row.update(i_auth_generation=self._parent.auth_generation, u_membership_generation=self._parent.generation)
+        return row
 
     async def fetchall(self) -> list[dict[str, object]]:
         query, _params = self._parent.executed[-1]
