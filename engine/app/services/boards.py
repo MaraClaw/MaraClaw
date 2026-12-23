@@ -9,6 +9,8 @@ cannot both take the last slot. A limit never deletes: a downgrade leaves every 
 ones, and a board kept while the feature is off still counts. A system organization gets the literal limit of its tier.
 """
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import ClassVar
 from uuid import UUID
 
@@ -37,11 +39,13 @@ from app.services.board_access import (
     require_boards_enabled,
     visible_boards,
 )
+from app.services.board_keys import board_key
 from app.services.coded_errors import conflict
 from app.services.organization_plans import tier_for_tenant
 
 BOARD_LIMIT_CODE = "board_limit_reached"
 BOARD_NAME_TAKEN_CODE = "board_name_taken"
+BOARD_NAME_INDEX = "ux_boards_tenant_name"
 
 
 class BoardLimitReachedError(Exception):
@@ -61,8 +65,15 @@ class BoardLimitReachedError(Exception):
         return {"code": self.code, "message": self.message, "limit": self.limit, "used": self.used}
 
 
-def _name_taken() -> HTTPException:
-    return conflict(BOARD_NAME_TAKEN_CODE, "A board with this name already exists")
+@contextmanager
+def _unique_name() -> Generator[None]:
+    """The typed 409 for a name another board of the organization holds in any case; any other unique violation passes."""
+    try:
+        yield
+    except UniqueViolationError as exc:
+        if exc.constraint != BOARD_NAME_INDEX:
+            raise
+        raise conflict(BOARD_NAME_TAKEN_CODE, "A board with this name already exists") from exc
 
 
 async def _limit_and_used(tenant_id: UUID) -> tuple[int, int]:
@@ -130,7 +141,12 @@ async def bump_board(board_id: UUID, tenant_id: UUID) -> None:
 def board_out(visible: VisibleBoard) -> BoardOut:
     board = visible.board
     return BoardOut(
-        id=board.id, name=board.name, version=board.version, created_at=board.created_at, role=visible.access
+        id=board.id,
+        name=board.name,
+        key=board.key,
+        version=board.version,
+        created_at=board.created_at,
+        role=visible.access,
     )
 
 
@@ -148,17 +164,19 @@ async def boards_status(caller: BoardCaller) -> BoardsStatusOut:
 async def create_board(caller: BoardCaller, name: str) -> BoardOut:
     """Create a board in the caller's organization: 403 unless they are its org admin, 409 at the tier's limit.
 
-    The slot is judged and the board inserted in one transaction under the organization lock.
+    The slot is judged, the key chosen among those in use and the board inserted in one transaction under the
+    organization lock.
     """
     if not is_org_admin(caller.user, caller.tenant.id):
         raise forbidden(ORG_ADMINS)
     async with connection_ctx() as db:
         actor = await lock_writer(db, caller)
         await require_board_slot(db, caller.tenant.id)
-        try:
-            board = await board_dao.create(obj_in={"tenant_id": caller.tenant.id, "name": name, "created_by": actor.id})
-        except UniqueViolationError as exc:
-            raise _name_taken() from exc
+        key = board_key(name, {board.key for board in await board_dao.list_for_tenant(caller.tenant.id)})
+        with _unique_name():
+            board = await board_dao.create(
+                obj_in={"tenant_id": caller.tenant.id, "name": name, "key": key, "created_by": actor.id}
+            )
         await write_admin_audit(
             actor=actor,
             action="board.create",
@@ -180,10 +198,8 @@ async def rename_board(caller: BoardCaller, board_id: UUID, name: str) -> BoardO
     async with connection_ctx() as db:
         actor = await lock_writer(db, caller)
         before = await board_dao.get_for_tenant(board_id, caller.tenant.id)
-        try:
+        with _unique_name():
             renamed = None if before is None else await board_dao.rename(board_id, caller.tenant.id, name)
-        except UniqueViolationError as exc:
-            raise _name_taken() from exc
         if before is None or renamed is None:
             raise board_not_found()
         await write_admin_audit(

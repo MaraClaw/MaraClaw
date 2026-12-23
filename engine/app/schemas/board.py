@@ -25,12 +25,13 @@ class BoardRename(BoardCreate):
 
 
 class BoardOut(BaseModel):
-    """One board and what the caller may do on it."""
+    """One board and what the caller may do on it. ``key`` and a ticket's number make the ticket's name, ROAD-12."""
 
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
 
     id: UUID
     name: str
+    key: str
     version: int
     created_at: datetime
     role: BoardAccess

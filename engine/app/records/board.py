@@ -13,11 +13,15 @@ from app.core.domain.boards import BoardCommentAuthorKind, BoardMentionKind, Boa
 
 @dataclass(frozen=True, slots=True)
 class BoardRecord:
-    """One board of a company. ``version`` moves one step on every write to the board or to anything on it."""
+    """One board of a company. ``version`` moves one step on every write to the board or to anything on it.
+
+    ``key`` and a ticket's number make the ticket's name, ROAD-12; it stays when the board is renamed.
+    """
 
     id: UUID
     tenant_id: UUID
     name: str
+    key: str
     version: int
     created_by: UUID | None
     created_at: datetime

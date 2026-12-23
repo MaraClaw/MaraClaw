@@ -115,6 +115,7 @@ class BoardDAO(BaseDAO[BoardRecord]):
         "id",
         "tenant_id",
         "name",
+        "key",
         "version",
         "created_by",
         "created_at",

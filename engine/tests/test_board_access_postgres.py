@@ -161,6 +161,20 @@ async def test_two_concurrent_creates_with_one_slot_left_on_pro_give_exactly_one
     assert await scenario.count() == 2
 
 
+async def test_two_boards_created_at_once_under_names_that_start_alike_get_keys_of_their_own(
+    board_scenario: BoardScenario,
+):
+    # Given Acme with room for both.
+    scenario = board_scenario
+
+    # When two org admins create boards at the same moment whose names give one key.
+    responses = await asyncio.gather(scenario.create("oa", "Racer A"), scenario.create("oa2", "Racer B"))
+
+    # Then both boards exist, the second under the next key.
+    assert [response.status_code for response in responses] == [201, 201]
+    assert {response.json()["key"] for response in responses} == {"RACE", "RACE2"}
+
+
 @pytest.mark.parametrize(
     ("tier", "limit"),
     [(OrganizationPlanId.PRO, 2), (OrganizationPlanId.MAX, 3), (OrganizationPlanId.ULTRA, 5)],
