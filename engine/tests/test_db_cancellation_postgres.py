@@ -3,6 +3,7 @@
 import os
 from collections.abc import AsyncIterator
 from typing import Literal
+from unittest.mock import AsyncMock
 
 import anyio
 import pytest
@@ -23,6 +24,7 @@ from app.db.session import (
     flush_request_transaction,
     get_connection,
     run_after_commit,
+    single_read_ctx,
     transaction,
 )
 from app.db.transaction_pool import RequestConnection, RequestCursor
@@ -284,3 +286,70 @@ async def test_a_cancelled_request_returns_its_connection_without_the_limit(
             tasks.cancel_scope.cancel()
 
     await _assert_returned_at_once(request_pool, borrowed[0], observer, last_query="ROLLBACK")
+
+
+async def test_a_single_read_sends_only_its_statement_while_a_transactional_read_leaves_one_open(
+    connections: tuple[DbConnection, AsyncConnection[DictRow]],
+    request_pool: EnginePool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _db, observer = connections
+    limit = AsyncMock()
+    monkeypatch.setattr(RequestConnection, "apply_request_limit", limit)
+
+    async with single_read_ctx() as db:
+        raw = db.raw
+        assert await db.fetchval("SELECT 1 AS single_read") == 1
+        assert raw.info.transaction_status == TransactionStatus.IDLE
+
+    await _assert_returned_at_once(request_pool, raw, observer, last_query="SELECT 1 AS single_read")
+    limit.assert_not_awaited()
+    async with connection_ctx() as db:
+        assert db.raw is raw
+        assert await db.fetchval("SELECT 1 AS single_read") == 1
+        assert raw.info.transaction_status == TransactionStatus.INTRANS
+
+
+async def test_a_cancelled_single_read_returns_a_transactional_connection(
+    connections: tuple[DbConnection, AsyncConnection[DictRow]], request_pool: EnginePool
+) -> None:
+    _db, observer = connections
+    borrowed: list[AsyncConnection[DictRow]] = []
+    async with connection_ctx() as db:
+        await db.execute("CREATE TEMP TABLE single_read_probe (value integer)")
+
+    async def sleeping_read(*, task_status: TaskStatus[None]) -> None:
+        async with single_read_ctx() as db:
+            borrowed.append(db.raw)
+            task_status.started()
+            _ = await db.fetchval("SELECT pg_sleep(60)")
+            pytest.fail("cancelled query returned normally")
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tasks:
+            await tasks.start(sleeping_read)
+            await _until_sleeping(observer, borrowed[0].info.backend_pid)
+            tasks.cancel_scope.cancel()
+
+    async def failing_insert() -> None:
+        async with connection_ctx() as db:
+            assert db.raw.info.backend_pid == borrowed[0].info.backend_pid
+            assert db.raw.autocommit is False
+            await db.execute("INSERT INTO single_read_probe VALUES (1)")
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await failing_insert()
+    async with request_pool.connection() as reused:
+        assert await DbConnection(reused).fetchval("SELECT count(*) FROM single_read_probe") == 0
+
+
+async def test_a_connection_whose_autocommit_cannot_be_turned_off_is_replaced(request_pool: EnginePool) -> None:
+    async with single_read_ctx() as db:
+        pid = db.raw.info.backend_pid
+        await db.execute("BEGIN")
+
+    with anyio.fail_after(10):
+        async with request_pool.connection() as replacement:
+            assert replacement.info.backend_pid != pid
+            assert replacement.autocommit is False

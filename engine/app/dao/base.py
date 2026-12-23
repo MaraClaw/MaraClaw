@@ -16,7 +16,7 @@ from uuid import UUID, uuid4
 
 from app.core.json_types import is_any_list, is_str_dict, object_attr, object_call
 from app.db.connection import DbConnection
-from app.db.session import connection_ctx
+from app.db.session import connection_ctx, single_read_ctx
 from app.db.types import as_jsonb
 
 
@@ -37,6 +37,12 @@ class BaseDAO[RecordT]:
     async def session(self) -> AsyncGenerator[DbConnection]:
         """Yield a context-bound psycopg connection (joins outer transaction when present)."""
         async with connection_ctx() as db:
+            yield db
+
+    @asynccontextmanager
+    async def read_session(self) -> AsyncGenerator[DbConnection]:
+        """Yield the bound connection, or one without a transaction, for a method that runs one plain SELECT."""
+        async with single_read_ctx() as db:
             yield db
 
     def _select_list(self, alias: str | None = None) -> str:

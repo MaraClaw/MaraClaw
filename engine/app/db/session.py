@@ -14,7 +14,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from anyio import CancelScope
+from psycopg import AsyncConnection
 from psycopg.pq import TransactionStatus
+from psycopg.rows import DictRow
 
 from app.config import get_settings
 from app.core.logging import logger
@@ -189,6 +191,30 @@ async def connection_ctx() -> AsyncGenerator[DbConnection]:
 
     async with _own_pooled_transaction(get_pool()) as db:
         yield db
+
+
+async def _restore_transactions(raw: AsyncConnection[DictRow]) -> None:
+    try:
+        await raw.set_autocommit(False)
+    except Exception as exc:
+        logger.opt(exception=exc).warning("Could not turn autocommit off; closing the connection")
+        await raw.close()
+
+
+@asynccontextmanager
+async def single_read_ctx() -> AsyncGenerator[DbConnection]:
+    """Join the bound connection, or borrow one in autocommit mode for exactly one plain SELECT."""
+    existing = _conn_ctx.get()
+    if existing is not None:
+        yield existing
+        return
+    async with get_pool().connection() as raw:
+        try:
+            await raw.set_autocommit(True)
+            yield DbConnection(raw)
+        finally:
+            with CancelScope(shield=True):
+                await _restore_transactions(raw)
 
 
 async def _set_statement_timeout(db: DbConnection, value: str) -> None:

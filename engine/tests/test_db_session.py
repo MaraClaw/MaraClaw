@@ -42,6 +42,7 @@ from app.db.session import (
     flush_request_transaction,
     get_connection,
     long_running_statement,
+    single_read_ctx,
     transaction,
 )
 from app.db.transaction_pool import RequestConnection
@@ -105,6 +106,7 @@ class _FakeCursor:
     async def execute(self, query: object, params: object = None) -> None:
         self._last = str(query)
         self._parent.executed.append((self._last, params))
+        self._parent.autocommit_of_statements.append(self._parent.autocommit)
         if "set_config('statement_timeout'" in self._last:
             value = cast("dict[str, str]", params)["value"]
             if value in self._parent.failing_values:
@@ -147,9 +149,23 @@ class _FakeRawConnection:
         self.timeouts: list[str] = []
         self.failing_values: set[str] = set()
         self.info = SimpleNamespace(transaction_status=TransactionStatus.INTRANS)
+        self.autocommit = False
+        self.autocommit_calls: list[bool] = []
+        self.autocommit_of_statements: list[bool] = []
+        self.restore_failure: Exception | None = None
+        self.closes = 0
 
     def cursor(self) -> _FakeCursor:
         return _FakeCursor(self)
+
+    async def set_autocommit(self, value: bool) -> None:
+        self.autocommit_calls.append(value)
+        if not value and self.restore_failure is not None:
+            raise self.restore_failure
+        self.autocommit = value
+
+    async def close(self) -> None:
+        self.closes += 1
 
     async def commit(self) -> None:
         self.commits += 1
@@ -251,6 +267,61 @@ async def test_nested_transaction_joins_existing(monkeypatch: pytest.MonkeyPatch
     # Only the outer scope commits once.
     assert raw.commits == 1
     assert raw.rollbacks == 0
+
+
+@pytest.mark.asyncio
+async def test_a_standalone_single_read_runs_in_autocommit_mode_without_binding_its_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = _FakeRawConnection()
+    monkeypatch.setattr(session_module, "get_pool", lambda: _FakePool(raw))
+
+    async with single_read_ctx() as db:
+        assert get_connection() is None
+        await db.execute("SELECT 1")
+
+    assert raw.autocommit_of_statements == [True]
+    assert raw.autocommit is False
+    assert (raw.commits, raw.rollbacks, raw.closes) == (0, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_single_read_joins_the_bound_connection_and_its_transaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = _FakeRawConnection()
+    monkeypatch.setattr(session_module, "get_pool", lambda: _FakePool(raw))
+
+    async with connection_ctx() as outer:
+        async with single_read_ctx() as inner:
+            assert inner is outer
+            await inner.execute("SELECT 1")
+        assert raw.commits == 0
+
+    assert raw.autocommit_calls == []
+    assert raw.autocommit_of_statements == [False]
+    assert raw.commits == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore_fails", [False, True], ids=["restored", "restore-fails"])
+async def test_a_failing_single_read_keeps_its_error_and_never_returns_an_autocommit_connection(
+    monkeypatch: pytest.MonkeyPatch, restore_fails: bool
+) -> None:
+    raw = _FakeRawConnection()
+    monkeypatch.setattr(session_module, "get_pool", lambda: _FakePool(raw))
+    if restore_fails:
+        raw.restore_failure = OSError("the connection is lost")
+
+    async def failing_read() -> None:
+        async with single_read_ctx() as db:
+            await db.execute("SELECT 1")
+            raise ValueError("read failed")
+
+    with pytest.raises(ValueError, match="read failed"):
+        await failing_read()
+
+    assert raw.autocommit_calls == [True, False]
+    assert raw.autocommit is restore_fails
+    assert raw.closes == (1 if restore_fails else 0)
 
 
 @pytest.mark.asyncio
