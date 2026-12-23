@@ -20,6 +20,7 @@ from app.services import openclaw_routing
 from app.services.openclaw_delayed_replies import MAX_PUBLISH_ATTEMPTS, DelayedReplyRecovery
 from app.services.openclaw_turns import runtime_session_key
 from app.services.realtime_runtime.contracts import RoutingOutcome
+from catalog_seed_fixtures import recorded_statements
 from test_chat_submission_postgres import ReceiptDatabase
 from test_openclaw_delayed_replies import append, transcript
 
@@ -328,6 +329,32 @@ async def test_reclaimed_native_run_stays_native_and_its_model_ref_stays_redacte
     assert len(messages) == 2
     assert all("secret-model-v3" not in row.content for row in messages)
     assert all("secret-model-v3" not in str(event) for event in case.events)
+
+
+async def test_native_runs_answers_every_run_id_of_a_page_in_one_statement(recovery_case: RecoveryCase) -> None:
+    # Given the native turn, another agent's message and run ids that belong to no message.
+    case, db = recovery_case, recovery_case.db
+    own = str(case.native.id)
+    foreign = str(await another_agents_message(db))
+    run_ids = (own, own.upper(), foreign, str(uuid4()), "tool:background:ok")
+
+    async with transaction(db.first):
+        # When the run ids of a page are asked at once.
+        with recorded_statements() as log:
+            native = await openclaw_reply_dao.native_runs(db.agent.id, run_ids)
+        # Then one statement answers with the given spellings of this agent's own turn.
+        assert native == {own, own.upper()}
+        assert len(log.statements) == 1
+        assert not await openclaw_reply_dao.is_native_run(db.agent.id, foreign)
+
+
+async def test_native_runs_asks_nothing_when_no_run_id_is_a_uuid(recovery_case: RecoveryCase) -> None:
+    case = recovery_case
+    async with transaction(case.db.first):
+        with recorded_statements() as log:
+            native = await openclaw_reply_dao.native_runs(case.db.agent.id, ("tool:background:ok", "cron:nightly"))
+    assert native == frozenset()
+    assert log.statements == []
 
 
 async def test_publication_survives_restart_after_chat_commit(

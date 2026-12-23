@@ -73,17 +73,25 @@ class OpenClawReplyDAO(BaseDAO[OpenClawReplyBinding]):
             return OpenClawReplyBinding.from_row(row) if row is not None else None
 
     async def is_native_run(self, agent_id: UUID, run_id: str) -> bool:
-        try:
-            native_id = UUID(run_id)
-        except ValueError:
-            return False
+        return run_id in await self.native_runs(agent_id, (run_id,))
+
+    async def native_runs(self, agent_id: UUID, run_ids: Collection[str]) -> frozenset[str]:
+        """Those of ``run_ids`` that are this agent's own turns; an id that is no UUID is never one."""
+        parsed: dict[str, UUID] = {}
+        for run_id in run_ids:
+            try:
+                parsed[run_id] = UUID(run_id)
+            except ValueError:
+                continue
+        if not parsed:
+            return frozenset()
         async with self.session() as db:
-            return bool(
-                await db.fetchval(
-                    "SELECT EXISTS (SELECT 1 FROM gateway_messages WHERE id = %(id)s AND agent_id = %(agent)s)",
-                    {"id": native_id, "agent": agent_id},
-                )
+            rows = await db.fetchall(
+                "SELECT id FROM gateway_messages WHERE id = ANY(%(ids)s) AND agent_id = %(agent)s",
+                {"ids": list(parsed.values()), "agent": agent_id},
             )
+        found = {uuid_from_row(row["id"]) for row in rows}
+        return frozenset(run_id for run_id, native_id in parsed.items() if native_id in found)
 
     async def published_reply(self, binding: OpenClawReplyBinding, event_id: str) -> ChatMessageRecord | None:
         async with self.session() as db:
