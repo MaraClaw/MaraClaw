@@ -413,6 +413,8 @@ async def _prepare_adapter(agent_dir: Path) -> None:
     from app.services.openclaw_gateway_config import prepare_native_gateway_files
 
     await drain_on_cancel(anyio.to_thread.run_sync(prepare_native_gateway_files, agent_dir))
+    # The staging finishes even past a deadline: leave here, before the exec starts.
+    await anyio.lowlevel.checkpoint_if_cancelled()
 
 
 async def _inspect[T](work: Callable[[], T], lane: ThreadLane | None) -> T:

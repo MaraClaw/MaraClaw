@@ -1839,3 +1839,26 @@ async def test_a_deadline_during_an_inspection_ends_the_pause_when_that_inspecti
     assert inspections == ["resolve"]
     assert calls == []
     assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
+
+
+@pytest.mark.asyncio
+async def test_a_deadline_during_the_adapter_staging_ends_the_pause_before_its_exec(
+    monkeypatch, tmp_path, no_queued_start
+):
+    monkeypatch.setattr(supervisor, "STOP_DEADLINE_SECONDS", 0.05)
+    turn = _Turn(monkeypatch, tmp_path)
+    held = ParkedThread()
+    monkeypatch.setattr(openclaw_gateway_config, "prepare_native_gateway_files", lambda _directory: held.run())
+    calls = answer_pause(monkeypatch, tmp_path, goal_control)
+    clock = freeze_loop_clock(monkeypatch)
+    stop = asyncio.create_task(supervisor.stop_task_goal(doing_task(turn.agent), "note", log_failure=False))
+    try:
+        await parked_before_the_pause_ends(held, stop)
+        await clock.advance(supervisor.STOP_DEADLINE_SECONDS)
+        assert not stop.done()  # the running staging is waited for
+    finally:
+        held.release.set()
+        outcome = await asyncio.wait_for(stop, 5)
+    assert outcome == rpc.GoalPauseOutcome(rpc.GoalPauseResult.FAILED, None, "deadline")
+    assert calls == []
+    assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
