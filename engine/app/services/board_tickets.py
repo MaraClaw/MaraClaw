@@ -8,7 +8,7 @@ other payload under it, or an id that another board or organization holds, is a 
 Every write goes through ``board_writes.lock_for_write``: what it names is locked, the board row is bumped (the first
 write of the transaction) and the writer's access is read again under it. A refusal after that is raised, and the
 request's rollback gives the version back, so the board version moves with every write and only with a write. An
-agent's edit of the text of the ticket it was handed goes through ``lock_for_agent_write`` instead (``patch_ticket_as_agent``).
+agent's edit of the ticket it was handed goes through ``lock_for_agent_write`` instead (``patch_ticket_as_agent``).
 
 An answer shows the avatar the ticket's author has now. A write reads it before it locks the board, so the row is not
 held for it.
@@ -20,7 +20,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
-from app.core.domain.boards import MAX_TICKETS_PER_BOARD
+from app.core.domain.boards import MAX_TICKETS_PER_BOARD, BoardTicketPriority, BoardTicketType
 from app.dao.board_dao import board_dao, board_mention_dao, board_ticket_dao
 from app.dao.board_placement import PlaceAt, PlacementQuery
 from app.db.session import connection_ctx
@@ -313,12 +313,19 @@ async def patch_ticket(
         return await write_out(updated, locked.version, avatar_url)
 
 
-async def patch_ticket_as_agent(grant: Granted, *, title: str | None, description: str | None) -> BoardTicketWriteOut:
-    """Change the title or the description of the ticket of ``grant``, whichever is sent, against the version it has now.
+async def patch_ticket_as_agent(
+    grant: Granted,
+    *,
+    title: str | None = None,
+    description: str | None = None,
+    ticket_type: BoardTicketType | None = None,
+    priority: BoardTicketPriority | None = None,
+) -> BoardTicketWriteOut:
+    """Change the text, the type or the priority of the ticket of ``grant``, whichever is sent, against its version now.
 
-    The ticket is read under the board row, so the edit never races a person's. It changes the text and nothing else: no
-    assignee, and no mention is read or written, so the ledger keeps what it says about the old text. An edit that
-    changes nothing writes nothing, as for a person.
+    The ticket is read under the board row, so the edit never races a person's. It never changes the assignee, and no
+    mention is read or written, so the ledger keeps what it says about the old text. An edit that changes nothing
+    writes nothing, as for a person.
     """
     avatar_url = await board_ticket_dao.author_avatar(grant.ticket.id, grant.board.id)
     async with connection_ctx() as db:
@@ -331,6 +338,10 @@ async def patch_ticket_as_agent(grant: Granted, *, title: str | None, descriptio
             changes["title"] = title
         if description is not None and description != ticket.description:
             changes["description"] = description
+        if ticket_type is not None and ticket_type is not ticket.type:
+            changes["type"] = ticket_type.value
+        if priority is not None and priority is not ticket.priority:
+            changes["priority"] = priority.value
         if not changes:
             await db.rollback()
             return await write_out(ticket, locked.version - 1, avatar_url)

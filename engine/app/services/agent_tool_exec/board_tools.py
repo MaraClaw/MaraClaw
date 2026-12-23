@@ -1,4 +1,4 @@
-"""What the four board tools do for an agent: read its ticket, comment on it, move it and edit its text.
+"""What the four board tools do for an agent: read its ticket, comment on it, move it and edit it.
 
 Every call is judged afresh by ``board_agent_access.agent_grant`` and acts only on the one ticket it names. The person
 a run is made for is never asked: in every run the engine makes that is the agent's creator, not whoever mentioned the
@@ -10,6 +10,7 @@ the envelope appears once.
 
 import json
 from collections.abc import Awaitable
+from enum import StrEnum
 from typing import Final, cast
 from uuid import UUID
 
@@ -20,6 +21,8 @@ from app.core.domain.boards import (
     MAX_TICKET_DESCRIPTION_LENGTH,
     MAX_TICKET_TITLE_LENGTH,
     BoardCommentAuthorKind,
+    BoardTicketPriority,
+    BoardTicketType,
 )
 from app.core.json_types import is_json_object
 from app.dao.board_dao import board_column_dao, board_comment_dao
@@ -110,6 +113,16 @@ def _required_text(arguments: ToolArguments, key: str, limit: int) -> str:
     if text is None:
         raise BoardToolError(f"Error: {key} is required.")
     return text
+
+
+def _optional_choice[ChoiceT: StrEnum](arguments: ToolArguments, key: str, choices: type[ChoiceT]) -> ChoiceT | None:
+    """The argument ``key`` as one of ``choices``, None when it is left out."""
+    if arguments.get(key) is None:
+        return None
+    try:
+        return choices(tool_arg_str(arguments[key]) or "")
+    except ValueError:
+        raise BoardToolError(f"Error: {key} must be one of: {', '.join(choices)}.") from None
 
 
 def _clip(text: str, limit: int) -> str:
@@ -210,7 +223,11 @@ async def update_ticket(arguments: ToolArguments, agent_id: UUID) -> str:
     grant = await _granted(arguments, agent_id)
     title = _optional_text(arguments, "title", MAX_TICKET_TITLE_LENGTH)
     description = _optional_text(arguments, "description", MAX_TICKET_DESCRIPTION_LENGTH, blank_ok=True)
-    if title is None and description is None:
-        raise BoardToolError("Error: send a title, a description or both.")
-    updated = await patch_ticket_as_agent(grant, title=title, description=description)
+    ticket_type = _optional_choice(arguments, "type", BoardTicketType)
+    priority = _optional_choice(arguments, "priority", BoardTicketPriority)
+    if title is None and description is None and ticket_type is None and priority is None:
+        raise BoardToolError("Error: send at least one of title, description, type and priority.")
+    updated = await patch_ticket_as_agent(
+        grant, title=title, description=description, ticket_type=ticket_type, priority=priority
+    )
     return f"Updated ticket {updated.id}."

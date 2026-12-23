@@ -4,7 +4,7 @@ Every row is a default tool that only a one-shot run offers: the run the board s
 its task and sees them, and no other run of any agent is offered one.
 """
 
-from app.core.domain.boards import BoardToolName
+from app.core.domain.boards import BoardTicketPriority, BoardTicketType, BoardToolName
 from app.services.tool_definition_types import BuiltinToolDefinition
 
 BOARD_TOOLS: list[BuiltinToolDefinition] = [
@@ -80,8 +80,8 @@ BOARD_TOOLS: list[BuiltinToolDefinition] = [
         "name": BoardToolName.UPDATE_TICKET.value,
         "display_name": "Board: Edit Ticket",
         "description": (
-            "Change the title or the description of the board ticket you were mentioned on. Send only what should change, "
-            "and at least one of the two. It does not reassign the ticket and does not process mentions."
+            "Change the title, the description, the type or the priority of the board ticket you were mentioned on. Send "
+            "only what should change, and at least one of the four. It does not reassign the ticket and does not process mentions."
         ),
         "category": "board",
         "icon": "✏️",
@@ -94,6 +94,16 @@ BOARD_TOOLS: list[BuiltinToolDefinition] = [
                 "description": {
                     "type": "string",
                     "description": "The new description, up to 10000 characters; it replaces the old one",
+                },
+                "type": {
+                    "type": "string",
+                    "enum": [kind.value for kind in BoardTicketType],
+                    "description": "What kind of work the ticket is",
+                },
+                "priority": {
+                    "type": "string",
+                    "enum": [priority.value for priority in BoardTicketPriority],
+                    "description": "How soon the ticket is wanted, the most urgent first",
                 },
             },
             "required": ["ticket_id"],

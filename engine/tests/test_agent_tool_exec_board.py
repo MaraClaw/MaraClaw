@@ -219,6 +219,39 @@ async def test_a_granted_agent_edits_the_text_of_its_ticket_and_never_its_assign
     assert (row["title"], row["description"]) == ("Third", "New text")
 
 
+async def test_a_granted_agent_sets_the_type_and_the_priority_of_its_ticket(tickets: Tickets):
+    # Given a ticket handed to an agent.
+    agent, ticket = await handed(tickets)
+    creator, version = tickets.id("oa"), await tickets.version()
+    ref = str(ticket)
+
+    # When it makes the ticket a bug, then an urgent one, and then repeats both.
+    answers = [
+        await run_tool(agent, creator, EDIT, {"ticket_id": ref, "type": "bug"}),
+        await run_tool(agent, creator, EDIT, {"ticket_id": ref, "priority": "highest"}),
+        await run_tool(agent, creator, EDIT, {"ticket_id": ref, "type": "bug", "priority": "highest"}),
+    ]
+
+    # Then each is confirmed by the sentence a dispatch looks for, the text is as it was and the repeat moved nothing.
+    assert answers == [f"Updated ticket {ticket}."] * 3
+    row = await tickets.row(ticket)
+    assert (row["type"], row["priority"], row["title"]) == ("bug", "highest", "Ticket")
+    assert await tickets.version() == version + 2
+
+
+async def test_a_type_or_priority_that_does_not_exist_is_answered_with_the_ones_that_do(tickets: Tickets):
+    # Given a ticket handed to an agent.
+    agent, ticket = await handed(tickets)
+
+    # When it sends a value of its own making, Then the answer names every value it may send.
+    for name, value, allowed in (
+        ("type", "epic", "task, bug, story"),
+        ("priority", "urgent", "highest, high, medium, low, lowest"),
+    ):
+        result = await run_tool(agent, tickets.id("oa"), EDIT, {"ticket_id": str(ticket), name: value})
+        assert result == f"Error: {name} must be one of: {allowed}."
+
+
 async def test_a_move_and_an_edit_are_left_in_the_activity_log_of_the_agent(tickets: Tickets):
     # Given a ticket handed to an agent.
     agent, ticket = await handed(tickets)
@@ -364,6 +397,8 @@ async def test_malformed_calls_are_answered_with_an_error_and_change_nothing(tic
         (EDIT, {"ticket_id": ref}),
         (EDIT, {"ticket_id": ref, "title": ""}),
         (EDIT, {"ticket_id": ref, "title": "x" * (MAX_TICKET_TITLE_LENGTH + 1)}),
+        (EDIT, {"ticket_id": ref, "title": "Fine", "type": "epic"}),
+        (EDIT, {"ticket_id": ref, "priority": 7}),
     ]
     before = await snapshot(tickets)
 
