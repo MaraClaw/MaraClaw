@@ -137,6 +137,7 @@ class Runtime:
                 PROGRESS_BUDGET_SECONDS as AGENT_SETUP_BUDGET_SECONDS,
                 start_agent_setup_worker,
             )
+            from app.services.agent_setup_mcp_worker import run_pass as import_optional_mcp
             from app.services.agent_start_reconciler import (
                 PROGRESS_BUDGET_SECONDS as AGENT_START_BUDGET_SECONDS,
                 agent_start_reconciler_loop,
@@ -248,6 +249,7 @@ class Runtime:
                 ("chat_goal", partial(recover_goals, draining), restarts),
                 ("okr_outreach", partial(recover_outreach, draining), restarts),
                 ("board_dispatch", partial(recover_board_dispatch, draining), restarts),
+                ("agent_setup_mcp", import_optional_mcp, restarts),
             ):
                 self.tasks.start_supervised(
                     name,

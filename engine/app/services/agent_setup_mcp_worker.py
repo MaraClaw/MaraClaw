@@ -5,10 +5,12 @@ import anyio
 from fastapi import HTTPException
 from psycopg import Error as PsycopgError
 
-from app.core.logging import logger
+from app.core.logging import logger, new_trace_id
+from app.core.row_memo import clear_row_memo
 from app.dao.agent_setup_mcp_dao import agent_setup_mcp_dao
 from app.db.errors import DbError
 from app.records.agent_setup_mcp import AgentSetupMCPWork
+from app.runtime.tasks import loop_progress
 from app.services.agent_manager import agent_manager
 from app.services.agent_setup_lock import drain_on_cancel, setup_workspace_lock
 from app.services.agent_setup_mcp import active_mcp_claim
@@ -82,3 +84,18 @@ async def run_agent_setup_mcp(claim: AgentSetupMCPWork) -> None:
         await agent_setup_mcp_dao.release(claim)
     except MCPClaimLostError:
         return
+
+
+async def run_pass() -> None:
+    """Claim one optional import and run it; an idle pass returns at once.
+
+    It takes no ``draining`` check: the recovery loop checks for shutdown before each pass, and a pass claims one row.
+    The import is exempt from the loop's progress budget: its requests have their own deadline, its lock waits have none.
+    """
+    new_trace_id()
+    clear_row_memo()
+    claim = await agent_setup_mcp_dao.claim()
+    if claim is None:
+        return
+    with loop_progress().exempt(restart_on_error=False):
+        await run_agent_setup_mcp(claim)

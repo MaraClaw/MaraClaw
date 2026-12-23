@@ -1545,9 +1545,10 @@ and lock ordering. Status never exposes replay files, credentials or raw errors.
 ## Optional MCP Warnings And Exact-Server Retry
 
 Creation also seeds `agent_setup_mcp_work` for captured template server IDs,
-keyed by `(agent_id, server_id)`. The existing setup worker services this durable
-queue separately, alternating
-required and optional work. Optional imports become eligible only after required
+keyed by `(agent_id, server_id)`. A worker loop of its own (`agent_setup_mcp`)
+services this durable queue, one import at a time, so a slow registry delays only
+optional tools while the `agent_setup` loop goes on with required setups. Optional
+imports become eligible only after required
 setup succeeds, with captured ownership/tenant, current owner/identity/tenant
 activity, expiry, transfer and active-upgrade checks. Claims are leased; pending
 work and expired running claims can be recovered after worker restart. Old claims

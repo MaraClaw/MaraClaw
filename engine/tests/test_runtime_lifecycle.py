@@ -1630,6 +1630,7 @@ async def test_recovery_beats_only_after_a_finished_pass_and_stops_claiming_at_d
         ("chat_goal", "chat_goal_operation_dao.take_due", "recover_goal_operation"),
         ("discord_intake", "discord_intake_dao.claim", "_finish"),
         ("dingtalk_intake", "dingtalk_intake_dao.claim", "_finish"),
+        ("agent_setup_mcp", "agent_setup_mcp_dao.claim", "run_agent_setup_mcp"),
     ],
 )
 async def test_drain_during_recovery_stops_the_next_claim(
