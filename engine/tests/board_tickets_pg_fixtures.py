@@ -146,9 +146,12 @@ class Tickets:
         )
         keys = generate_n_keys_between(str_from_row_opt(last), None, count)
         await self.s.db.execute(
-            "INSERT INTO board_tickets (id, tenant_id, board_id, column_id, title, position, author_name) "
-            "SELECT gen_random_uuid(), c.tenant_id, c.board_id, c.id, 'Ticket ' || u.n, u.k, 'Ana' "
-            "FROM unnest(%(keys)s::text[]) WITH ORDINALITY AS u(k, n), board_columns AS c WHERE c.id = %(column)s",
+            "WITH board AS (UPDATE boards SET last_ticket_number = last_ticket_number + cardinality(%(keys)s::text[]) "
+            "WHERE id = (SELECT board_id FROM board_columns WHERE id = %(column)s) "
+            "RETURNING id, tenant_id, last_ticket_number - cardinality(%(keys)s::text[]) AS used) "
+            "INSERT INTO board_tickets (id, tenant_id, board_id, column_id, number, title, position, author_name) "
+            "SELECT gen_random_uuid(), b.tenant_id, b.id, %(column)s, b.used + u.n, 'Ticket ' || u.n, u.k, 'Ana' "
+            "FROM unnest(%(keys)s::text[]) WITH ORDINALITY AS u(k, n), board AS b",
             {"keys": keys, "column": column},
         )
 
