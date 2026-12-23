@@ -1551,7 +1551,14 @@ required and optional work. Optional imports become eligible only after required
 setup succeeds, with captured ownership/tenant, current owner/identity/tenant
 activity, expiry, transfer and active-upgrade checks. Claims are leased; pending
 work and expired running claims can be recovered after worker restart. Old claims
-cannot publish after losing ownership or eligibility. See the
+cannot publish after losing ownership or eligibility.
+
+An import holds the per-agent workspace lock in two short sections, one around the
+check of its claim and one around publishing. The registry requests between them
+run without the lock and without a database transaction, so the agent can take file
+writes, starts and stops meanwhile. The second section checks claim, lease, owner,
+tenant, transfer and upgrade again before it publishes; if an upgrade is active
+then, the claim is released and the import runs again after the upgrade. See the
 [queue DAO](../app/dao/agent_setup_mcp_dao.py) and
 [worker](../app/services/agent_setup_mcp_worker.py).
 

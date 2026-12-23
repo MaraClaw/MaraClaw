@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -169,3 +170,72 @@ async def test_cancellation_drains_import_and_releases_workspace_lock(lifecycle,
         row = await agent_setup_mcp_dao.get(agent.id, claim.server_id)
         assert row is not None
         assert row.state == "succeeded"
+
+
+async def test_workspace_lock_is_free_while_the_import_waits(lifecycle, monkeypatch):
+    # Given an import parked on its registry requests
+    agent, claim = await ready_claim(lifecycle)
+    entered, resume = asyncio.Event(), asyncio.Event()
+    publish = AsyncMock()
+
+    async def prepare(_server, _agent):
+        entered.set()
+        await resume.wait()
+        return MCPImportOutcome(None, "")
+
+    monkeypatch.setattr(worker, "prepare_smithery_import", prepare)
+    monkeypatch.setattr(worker, "publish_smithery_import", publish)
+    task = asyncio.create_task(worker.run_agent_setup_mcp(claim))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        # When another writer takes the lock, the owner is disabled under it and the import is let go
+        async with worker.setup_workspace_lock(worker.agent_manager._agent_dir(agent.id), timeout_seconds=1):
+            await restrict(lifecycle, agent.id, "owner_disabled")
+            resume.set()
+        await asyncio.wait_for(task, 5)
+    finally:
+        resume.set()
+        await asyncio.gather(task, return_exceptions=True)
+    # Then the first claim check is out of date and nothing is published
+    publish.assert_not_awaited()
+
+
+async def test_publication_waits_for_the_workspace_lock(lifecycle, monkeypatch):
+    # Given an import whose registry requests end while another writer holds the workspace lock
+    agent, claim = await ready_claim(lifecycle)
+    entered, resume, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    publish = AsyncMock(return_value=MCPImportOutcome(None, ""))
+    workspace_lock = worker.setup_workspace_lock
+
+    async def prepare(_server, _agent):
+        entered.set()
+        await resume.wait()
+        return MCPImportOutcome(None, "")
+
+    @asynccontextmanager
+    async def observed_lock(path):
+        if resume.is_set():
+            waiting.set()
+        async with workspace_lock(path):
+            yield
+
+    monkeypatch.setattr(worker, "setup_workspace_lock", observed_lock)
+    monkeypatch.setattr(worker, "prepare_smithery_import", prepare)
+    monkeypatch.setattr(worker, "publish_smithery_import", publish)
+    task = asyncio.create_task(worker.run_agent_setup_mcp(claim))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        async with workspace_lock(worker.agent_manager._agent_dir(agent.id), timeout_seconds=1):
+            resume.set()
+            await asyncio.wait_for(waiting.wait(), 5)
+            # Then nothing is published beside that writer
+            publish.assert_not_awaited()
+        await asyncio.wait_for(task, 5)
+    finally:
+        resume.set()
+        await asyncio.gather(task, return_exceptions=True)
+    # And the result is published once the lock is free
+    publish.assert_awaited_once()
+    row = await agent_setup_mcp_dao.get(agent.id, claim.server_id)
+    assert row is not None
+    assert row.state == "succeeded"

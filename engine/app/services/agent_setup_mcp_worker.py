@@ -27,21 +27,22 @@ async def _renew(claim: AgentSetupMCPWork) -> None:
 
 
 async def _execute(claim: AgentSetupMCPWork) -> None:
-    async with setup_workspace_lock(agent_manager._agent_dir(claim.agent_id)):
-        async with active_mcp_claim(claim) as active:
-            if not active:
-                return
-        try:
-            outcome = await prepare_smithery_import(claim.server_id, claim.agent_id)
-        except Exception:
-            logger.warning("Optional MCP import failed agent_id={} server_id={}", claim.agent_id, claim.server_id)
-            outcome = MCPImportOutcome("import_failed", "")
-        async with active_mcp_claim(claim) as active:
-            if not active:
-                return
-            outcome = await publish_smithery_import(claim.agent_id, outcome)
-            if not await agent_setup_mcp_dao.finish(claim, outcome.warning_code):
-                raise MCPClaimLostError
+    agent_dir = agent_manager._agent_dir(claim.agent_id)
+    async with setup_workspace_lock(agent_dir), active_mcp_claim(claim) as active:
+        if not active:
+            return
+    # The registry can be slow, so no lock or transaction is held here. The second check decides whether to publish.
+    try:
+        outcome = await prepare_smithery_import(claim.server_id, claim.agent_id)
+    except Exception:
+        logger.warning("Optional MCP import failed agent_id={} server_id={}", claim.agent_id, claim.server_id)
+        outcome = MCPImportOutcome("import_failed", "")
+    async with setup_workspace_lock(agent_dir), active_mcp_claim(claim) as active:
+        if not active:
+            return
+        outcome = await publish_smithery_import(claim.agent_id, outcome)
+        if not await agent_setup_mcp_dao.finish(claim, outcome.warning_code):
+            raise MCPClaimLostError
 
 
 async def _with_renewal(claim: AgentSetupMCPWork) -> None:
