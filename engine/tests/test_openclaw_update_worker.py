@@ -32,6 +32,14 @@ from progress_fakes import FakeClock, Pacer
 from thread_lane_fixtures import forbid_shared_threads
 
 
+@pytest.fixture(autouse=True)
+def woken(monkeypatch: pytest.MonkeyPatch) -> list[AgentRecord]:
+    """The agents a pass wakes; the real wake would start the native dispatcher."""
+    agents: list[AgentRecord] = []
+    monkeypatch.setattr(worker, "wake_agent_lanes", agents.append)
+    return agents
+
+
 async def test_busy_run_does_not_block_the_next_run_in_the_same_pass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

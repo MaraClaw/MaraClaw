@@ -12,9 +12,12 @@ from app.core.logging import logger, new_trace_id
 from app.core.row_memo import clear_row_memo
 from app.core.thread_slots import SlotsBusyError
 from app.db.errors import DbError
+from app.records.openclaw_update import OpenClawUpdateRunRecord
 from app.runtime.tasks import LoopProgress, capped_backoff, loop_progress
 from app.services.agent_manager import agent_manager
 from app.services.docker_capacity import DockerBusyError, DockerPriority, run_docker
+from app.services.openclaw_release_backoff import release_backoff
+from app.services.openclaw_routing import wake_agent_lanes
 from app.services.openclaw_update_docker import UpgradeDocker
 from app.services.openclaw_update_executor import UpgradeExecutor
 from app.services.openclaw_update_store import PostgresUpgradeStore, UpgradeStore
@@ -44,7 +47,23 @@ async def drive_active_runs(store: UpgradeStore, executor: UpgradeExecutor, prog
             )
         except Exception:
             logger.exception("[OpenClawUpdate] run crashed run={} agent={}", run.id, run.agent_id)
+        await _wake_ended_run(store, run)
     return len(runs)
+
+
+async def _wake_ended_run(store: UpgradeStore, run: OpenClawUpdateRunRecord) -> None:
+    """Once ``run`` has ended, forget its agent's paced lanes and wake them; an active run changes nothing."""
+    try:
+        current = await store.get_run(run.id)
+        if current is None or current.active:
+            return
+        agent = await store.get_agent(run.agent_id)
+    except Exception:
+        logger.exception("[OpenClawUpdate] wake after run failed run={} agent={}", run.id, run.agent_id)
+        return
+    if agent is not None:
+        release_backoff.forget_agent(agent.id)
+        wake_agent_lanes(agent)
 
 
 async def _acquire_docker(store: UpgradeStore, progress: LoopProgress) -> DockerClient:
