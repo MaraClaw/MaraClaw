@@ -373,6 +373,7 @@ class FakeStore:
                 run
                 for run in self.runs.values()
                 if run.state == "succeeded"
+                and "artifacts_removed_at" not in run.journal
                 and self.updated_at.get(run.id, run.created_at or since) >= since
                 and (after is None or run.id > after)
             ),

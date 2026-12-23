@@ -432,11 +432,12 @@ class UpgradeExecutor:
     async def _cleanup_success(self, candidate: OpenClawUpdateRunRecord, agent_dir: Path) -> None:
         """Caller holds the exclusive workspace lock, including the immediate publish path."""
         run = await self.store.get_run(candidate.id)
-        if run is None or run.state != "succeeded":
+        if run is None or run.state != "succeeded" or "artifacts_removed_at" in run.journal:
             return
         if await self.store.active_for_agent(run.agent_id) is not None:
             return
         agent = await self.store.get_agent(run.agent_id)
+        removed = True
         for cleanup in (
             lambda: self._remove_owned(run, agent.container_id if agent is not None else None),
             lambda: self._files(drop_snapshot, agent_dir, run.id),
@@ -444,7 +445,11 @@ class UpgradeExecutor:
             try:
                 await cleanup()
             except (ClientNotFoundError, DockerBusyError, DockerException, GuestOwnershipError, OSError) as exc:
+                removed = False
                 logger.warning("[OpenClawUpdate] post-success cleanup left an artifact run={}: {}", run.id, exc)
+        if removed:
+            # Written last: a worker that dies first repeats the cleanup; marked earlier, it would strand the leftovers.
+            await self.store.mark_artifacts_removed(run.id)
 
     async def _ready(self, reference: str, *, refusal: str | None = None) -> bool:
         """Two consecutive in-guest ``/readyz`` passes, excluding time spent waiting for Docker admission.

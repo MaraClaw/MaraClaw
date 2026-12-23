@@ -488,6 +488,12 @@ async def test_executor_with_the_real_store_publishes_pins_and_lifts_the_gate(
     assert row["container_id"] == next(iter(docker.containers))
     assert row["status"] == "running"
     await assert_work_allowed(agent_id)
+    # And the cleanup that follows publication marked the run, so the sweep no longer lists it.
+    cleaned = await runs.get(run.id)
+    assert cleaned is not None
+    assert cleaned.journal.get("old_container_id") == "old"
+    assert "artifacts_removed_at" in cleaned.journal
+    assert await runs.list_recent_succeeded(datetime.now(UTC) - timedelta(days=1), None) == []
 
 
 async def test_executor_with_the_real_store_rolls_back_without_resurrecting_a_disabled_agent(
@@ -570,3 +576,12 @@ async def test_recent_succeeded_query_is_bounded_paged_and_uses_completion_time(
     active = await PostgresUpgradeStore().active_for_agent(agent_id)
     assert active is not None
     assert active.id == UUID(int=104)
+    # When a run of the first page and the failed run are marked as cleaned.
+    marked, failed = first[0].id, UUID(int=103)
+    completed_at = await one(db, "SELECT updated_at FROM openclaw_update_runs WHERE id = %(id)s", id=marked)
+    await PostgresUpgradeStore().mark_artifacts_removed(marked)
+    await runs.mark_artifacts_removed(failed)
+    # Then the page leaves out the marked run without moving its completion time, and the failed one stays untouched.
+    assert [run.id.int for run in await runs.list_recent_succeeded(since, None)] == list(range(3, 103))
+    assert await one(db, "SELECT updated_at FROM openclaw_update_runs WHERE id = %(id)s", id=marked) == completed_at
+    assert await one(db, "SELECT journal FROM openclaw_update_runs WHERE id = %(id)s", id=failed) == {}

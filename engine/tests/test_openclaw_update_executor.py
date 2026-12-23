@@ -800,15 +800,33 @@ async def test_reconcile_reclaims_published_crash_artifacts_and_is_idempotent(le
     assert parked is not None
     h.docker.containers["unrelated"] = FakeContainer("unrelated", parked, OLD_IMAGE)
     # When a restarted executor sweeps, and another restart repeats the same candidate.
+    unmarked = h.stored_run.journal
     await UpgradeExecutor(h.store, h.docker, h.manager).reconcile_success_artifacts()
+    # A worker that died after the cleanup and before the mark leaves the journal as it was.
+    h.store.runs[h.run.id] = replace(h.stored_run, journal=unmarked)
     await UpgradeExecutor(h.store, h.docker, h.manager).reconcile_success_artifacts()
-    # Then only the journal's old ID and full-UUID snapshot were removed, exactly once.
+    # Then only the journal's old ID and full-UUID snapshot were removed, exactly once, and the run is marked.
     assert h.docker.calls == [("remove", "old-id")]
     assert set(h.docker.containers) == {h.stored_agent.container_id, "unrelated"}
     assert not snapshot_path(h.agent_dir, h.run.id).exists()
     assert sibling.is_dir()
     assert (h.agent_dir / "workspace" / "written-by-new-writer.txt").read_text() == "new"
     assert h.stored_run.state == "succeeded"
+    assert "artifacts_removed_at" in h.stored_run.journal
+
+
+async def test_a_cleaned_run_is_not_visited_again(h: Harness) -> None:
+    # Given an upgrade whose parked guest and snapshot were both removed right after publication.
+    await h.executor.process(h.run.id)
+    assert h.stored_run.state == "succeeded"
+    h.docker.inspected.clear()
+    # When later sweeps run while another owner holds the workspace, which a sweep waits for without a limit.
+    async with setup_workspace_lock(h.agent_dir):
+        with fail_after(5):
+            for _ in range(3):
+                await h.executor.reconcile_success_artifacts()
+    # Then none of them asked for the lock or looked at Docker.
+    assert h.docker.inspected == []
 
 
 @pytest.mark.parametrize("state", ["pending", "cutover"])
@@ -823,6 +841,7 @@ async def test_reconcile_skips_agents_with_active_runs(leaked: Harness, state: s
     assert h.docker.calls == []
     assert "old-id" in h.docker.containers
     assert snapshot_path(h.agent_dir, h.run.id).is_dir()
+    assert "artifacts_removed_at" not in h.stored_run.journal
 
 
 @pytest.mark.parametrize("owner", [None, "foreign-agent"])
@@ -839,6 +858,7 @@ async def test_reconcile_refuses_foreign_or_unlabelled_container_but_drops_snaps
     assert "old-id" in h.docker.containers
     assert h.stored_run.state == "succeeded"
     assert not snapshot_path(h.agent_dir, h.run.id).exists()
+    assert "artifacts_removed_at" not in h.stored_run.journal
 
 
 @pytest.mark.parametrize("by_name", [False, True])
@@ -982,12 +1002,14 @@ async def test_reconcile_retries_a_logged_cleanup_failure(
         await h.executor.reconcile_success_artifacts()
     assert ("old-id" in h.docker.containers) == (operation == "container")
     assert snapshot_path(h.agent_dir, h.run.id).exists() == (operation == "snapshot")
+    assert "artifacts_removed_at" not in h.stored_run.journal
     # When another executor retries the succeeded journal after the transient failure clears.
     await UpgradeExecutor(h.store, h.docker, h.manager).reconcile_success_artifacts()
     # Then the surviving artifact is reclaimed without altering publication.
     assert "old-id" not in h.docker.containers
     assert not snapshot_path(h.agent_dir, h.run.id).exists()
     assert h.stored_run.state == "succeeded"
+    assert "artifacts_removed_at" in h.stored_run.journal
 
 
 async def test_post_publication_store_error_never_rolls_back_success(
@@ -1039,6 +1061,38 @@ async def test_reconcile_rereads_after_waiting_for_another_workspace_owner(
             await completed.wait()
     # Then the sweep uses the fresh locked state, not the originally selected candidate.
     assert h.docker.calls == []
+    assert snapshot_path(h.agent_dir, h.run.id).is_dir()
+
+
+async def test_reconcile_skips_a_run_marked_while_it_waited(leaked: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given the candidate is discovered while another worker owns the real workspace lock.
+    h = leaked
+    h.docker.inspected.clear()
+    listed, completed = Event(), Event()
+    list_recent = FakeStore.list_recent_succeeded
+
+    async def discovered(store: FakeStore, since: datetime, after: uuid.UUID | None) -> list[OpenClawUpdateRunRecord]:
+        runs = await list_recent(store, since, after)
+        listed.set()
+        return runs
+
+    async def sweep() -> None:
+        await h.executor.reconcile_success_artifacts()
+        completed.set()
+
+    monkeypatch.setattr(FakeStore, "list_recent_succeeded", discovered)
+    # When that owner marks the artifacts removed after discovery but before releasing the workspace.
+    with fail_after(5):
+        async with create_task_group() as group:
+            async with setup_workspace_lock(h.agent_dir):
+                group.start_soon(sweep)
+                await listed.wait()
+                await h.store.mark_artifacts_removed(h.run.id)
+                assert not completed.is_set()
+            await completed.wait()
+    # Then the sweep returns on the fresh locked reread, before any cleanup.
+    assert h.docker.inspected == []
+    assert "old-id" in h.docker.containers
     assert snapshot_path(h.agent_dir, h.run.id).is_dir()
 
 
@@ -1279,11 +1333,13 @@ async def test_a_refusal_after_publication_leaves_the_parked_guest_for_the_sweep
     assert lane.refused == ["inspect"]
     assert "old-id" in h.docker.containers
     assert not snapshot_path(h.agent_dir, h.run.id).exists()
+    assert "artifacts_removed_at" not in h.stored_run.journal
     # When the lane frees and the sweep revisits the run.
     lane.lift()
     await h.executor.reconcile_success_artifacts()
     # Then the parked guest is removed.
     assert "old-id" not in h.docker.containers
+    assert "artifacts_removed_at" in h.stored_run.journal
 
 
 async def test_a_start_the_lane_refuses_is_not_replayed_and_the_original_comes_back(h: Harness) -> None:
@@ -1562,11 +1618,13 @@ async def test_a_refusal_after_publication_leaves_the_snapshot_for_the_sweep(
     assert files.refused == ["drop_snapshot"]
     assert "old-id" not in h.docker.containers
     assert snapshot_path(h.agent_dir, h.run.id).is_dir()
+    assert "artifacts_removed_at" not in h.stored_run.journal
     # When the lane frees and the sweep revisits the run.
     files.lift()
     await h.executor.reconcile_success_artifacts()
     # Then the snapshot is removed.
     assert not snapshot_path(h.agent_dir, h.run.id).exists()
+    assert "artifacts_removed_at" in h.stored_run.journal
 
 
 async def test_a_cancelled_worker_keeps_the_workspace_lock_until_the_snapshot_copy_has_returned(

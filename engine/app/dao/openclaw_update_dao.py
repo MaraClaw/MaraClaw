@@ -235,11 +235,12 @@ class OpenClawUpdateRunDAO(BaseDAO[OpenClawUpdateRunRecord]):
             return [OpenClawUpdateRunRecord.from_row(row) for row in rows]
 
     async def list_recent_succeeded(self, since: datetime, after: UUID | None) -> Sequence[OpenClawUpdateRunRecord]:
-        """Bounded keyset page by completion time, not the run's creation time."""
+        """Bounded keyset page by completion time, not the run's creation time, of runs not marked as cleaned."""
         async with self.session() as db:
             rows = await db.fetchall(
                 f"SELECT {self._select_list()} FROM openclaw_update_runs "
                 "WHERE state = 'succeeded' AND updated_at >= %(since)s "
+                "AND NOT (journal ? 'artifacts_removed_at') "
                 "AND id >= %(start)s AND id IS DISTINCT FROM %(after)s ORDER BY id LIMIT %(limit)s",
                 {"since": since, "start": after or NIL, "after": after, "limit": SUCCEEDED_SWEEP_LIMIT},
             )
