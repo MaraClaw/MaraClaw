@@ -686,8 +686,9 @@ and does not rerun it.
 under a claim. Otherwise it cancels the claim's start message if that is still `pending`, so no goal can appear. If it
 is not, it pauses the goal; while the pause finds no goal but the start message has been delivered to the guest, it
 asks again every 2 seconds. A failed lookup of the start message does not skip the pause. The whole stop gets 20
-seconds and never blocks or fails the mutation. When it could not stop the goal it writes one task log row saying so (a
-delete writes none, because it deletes the log with the task). A status write revokes the claim in the statement that
+seconds and never blocks or fails the mutation; a pause not yet sent to the guest by then is not sent. When it could not
+stop the goal it writes one task log row saying so (a delete writes none, because it deletes the log with the task).
+A status write revokes the claim in the statement that
 writes it, and a delete removes the row, so the supervisor no longer reads that goal. The pause stops the goal from
 continuing, not the agent turn already running, which can still finish its tool and model calls (see Limits under
 Chat goals).
