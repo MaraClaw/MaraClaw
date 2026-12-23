@@ -357,6 +357,23 @@ async def test_native_runs_asks_nothing_when_no_run_id_is_a_uuid(recovery_case: 
     assert log.statements == []
 
 
+async def test_a_page_without_a_publishable_row_does_not_wait_for_the_agent_row(recovery_case: RecoveryCase) -> None:
+    # Given only the native turn's own reply to read, while another connection holds the agent row.
+    case, db = recovery_case, recovery_case.db
+    case.sqlite.execute("DELETE FROM transcript_events WHERE seq = 2")
+    case.sqlite.commit()
+
+    async with db.second.raw.transaction():
+        await db.second.execute("SELECT id FROM agents WHERE id = %(id)s FOR UPDATE", {"id": db.agent.id})
+        # When the scan reads that page, then it finishes while the row is still held.
+        with anyio.fail_after(5):
+            assert await DelayedReplyRecovery().scan_once() == 0
+
+    async with transaction(db.first):
+        assert await db.first.fetchval("SELECT cursor FROM openclaw_reply_bindings") == {"physical": 1}
+    assert case.events == []
+
+
 async def test_a_cursor_that_moved_since_the_read_is_left_alone(recovery_case: RecoveryCase) -> None:
     case, db = recovery_case, recovery_case.db
     binding_id = case.native.reply_binding_id
