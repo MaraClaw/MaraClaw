@@ -981,6 +981,24 @@ async def test_fake_succeeded_query_filters_by_completion_time_and_pages() -> No
     assert [run.id.int for run in second] == [102]
 
 
+async def test_reconcile_advances_past_a_full_batch_it_leaves_unmarked(leaked: Harness) -> None:
+    # Given a full first page whose foreign containers can never be removed, followed by the crashed run.
+    h = leaked
+    h.docker.containers["foreign"] = FakeContainer("foreign", "foreign", OLD_IMAGE, agent_id="foreign-agent")
+    for index in range(1, 101):
+        run = replace(
+            h.stored_run, id=uuid.UUID(int=h.run.id.int - index), journal=RunJournal(old_container_id="foreign")
+        )
+        h.store.runs[run.id] = run
+    # When two bounded passes traverse the keyset.
+    await h.executor.reconcile_success_artifacts()
+    assert h.docker.calls == []
+    await h.executor.reconcile_success_artifacts()
+    # Then the runs that stay listed do not starve the leaked artifacts behind them.
+    assert h.docker.calls == [("remove", "old-id")]
+    assert "artifacts_removed_at" in h.stored_run.journal
+
+
 @pytest.mark.parametrize("operation", ["container", "snapshot"])
 async def test_reconcile_retries_a_logged_cleanup_failure(
     leaked: Harness, monkeypatch: pytest.MonkeyPatch, operation: str
