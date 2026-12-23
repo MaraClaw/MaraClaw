@@ -1,5 +1,6 @@
-import { expect, type Page } from '@playwright/test'
+import { expect, type Locator, type Page } from '@playwright/test'
 
+import type { BoardTicketPriority, BoardTicketType } from '../src/lib/board-ticket-kinds.ts'
 import { operator } from './synthetic-api.ts'
 import { boardId, syntheticBoards, type BoardCall, type BoardReply } from './synthetic-boards.ts'
 
@@ -17,6 +18,9 @@ export type StubMention = { kind: 'user' | 'agent'; id: string; label: string }
 export type StubTicket = {
   id: string
   column_id: string
+  number: number
+  type: BoardTicketType
+  priority: BoardTicketPriority
   title: string
   description: string
   assignee: { id: string; display_name: string; avatar_url: string | null } | null
@@ -50,7 +54,7 @@ const people = [alice, alina, alibi, bob]
 
 export function ticket(n: number, column: string, title = `Ticket ${n}`, extra: Partial<StubTicket> = {}): StubTicket {
   return {
-    id: ticketGuid(n), column_id: column, title, description: '', assignee: null, author_id: operator.id,
+    id: ticketGuid(n), column_id: column, number: n, type: 'task', priority: 'medium', title, description: '', assignee: null, author_id: operator.id,
     author_name: operator.displayName, version: 1, mentions: [], ...extra,
   }
 }
@@ -64,7 +68,7 @@ const fullTicket = (item: StubTicket) => ({
   ...cardOf(item), board_id: roadmap.id, author_id: item.author_id, author_avatar_url: item.author_avatar_url ?? null, description: item.description, mentions: item.mentions,
 })
 const cardOf = (item: StubTicket) => ({
-  id: item.id, column_id: item.column_id, title: item.title, assignee: item.assignee, author_name: item.author_name,
+  id: item.id, column_id: item.column_id, number: item.number, type: item.type, priority: item.priority, title: item.title, assignee: item.assignee, author_name: item.author_name,
   version: item.version, created_at: stamp, updated_at: stamp,
 })
 const commentOut = (item: StubComment) => ({
@@ -134,7 +138,7 @@ export function ticketWorld(initial: StubTicket[]) {
         const input = body as { id: string; column_id: string; title: string }
         const existing = find(input.id)
         if (existing !== undefined) return { status: 200, json: { ...fullTicket(existing), board_version: world.version } }
-        const created = ticket(0, input.column_id, input.title, { id: input.id })
+        const created = ticket(0, input.column_id, input.title, { id: input.id, number: Math.max(0, ...world.tickets.map((item) => item.number)) + 1 })
         world.tickets.push(created)
         write()
         return { status: 201, json: { ...fullTicket(created), board_version: world.version } }
@@ -145,7 +149,10 @@ export function ticketWorld(initial: StubTicket[]) {
         const rest = `${call.method} ${second ?? ''}`
         if (rest === 'GET ') return { status: 200, json: fullTicket(item) }
         if (rest === 'PATCH ') {
-          const patch = body as { expected_version: number; title?: string; description?: string; assignee_id?: string | null; mentions?: { kind: 'user' | 'agent'; id: string }[] }
+          const patch = body as {
+            expected_version: number; title?: string; description?: string; assignee_id?: string | null; mentions?: { kind: 'user' | 'agent'; id: string }[]
+            type?: BoardTicketType; priority?: BoardTicketPriority
+          }
           if (patch.expected_version !== item.version) return conflict(item, world.version)
           if (patch.title !== undefined) item.title = patch.title
           if (patch.description !== undefined) item.description = patch.description
@@ -154,6 +161,8 @@ export function ticketWorld(initial: StubTicket[]) {
             item.assignee = chosen === undefined ? null : { id: chosen.id, display_name: chosen.label, avatar_url: null }
           }
           if (patch.mentions !== undefined) item.mentions = patch.mentions.flatMap((ref) => people.filter((entry) => entry.id === ref.id))
+          if (patch.type !== undefined) item.type = patch.type
+          if (patch.priority !== undefined) item.priority = patch.priority
           item.version += 1
           write()
           return { status: 200, json: { ...fullTicket(item), board_version: world.version } }
@@ -211,33 +220,57 @@ export function ticketWorld(initial: StubTicket[]) {
 
 /**
  * The org-admin boards of `syntheticBoards` with a ticket world behind the first one: assign `boards` to `api.boards`.
- * `calls` lists every `/api/boards` request in browser order, with its query.
+ * `calls` lists every `/api/boards` request in browser order, with its query. `refuse` answers a request in the world's place.
  */
-export function boardView(initial: StubTicket[]) {
+export function boardView(initial: StubTicket[], refuse?: (call: BoardCall) => BoardReply | undefined) {
   const world = ticketWorld(initial)
   const calls: BoardCall[] = []
   const boards = syntheticBoards({ names: [roadmap.name] })
-  boards.view = (call) => { calls.push(call); return world.handle(call) }
+  boards.view = (call) => { calls.push(call); return refuse?.(call) ?? world.handle(call) }
   return { boards, calls, world }
 }
 
-/**
- * Holds back the answer to the mention search for `search` until `release()`: the browser sends the request and waits, and the board
- * routes behind this one see the call only once it is released. Register it after the board routes.
- */
-export async function holdMentionSearch(page: Page, search: string) {
+// Holds back the answer to the requests `matches` until `release()`: the browser sends one and waits (`arrived`), and the
+// board routes behind this one see the call only once it is released. Register it after the board routes.
+async function holdRequests(page: Page, matches: (url: URL) => boolean) {
+  let arrive: () => void = () => undefined
   let release: () => void = () => undefined
+  const arrived = new Promise<void>((resolve) => { arrive = resolve })
   const released = new Promise<void>((resolve) => { release = resolve })
-  await page.route(
-    (url) => url.pathname.endsWith('/mention-candidates') && url.searchParams.get('q') === search,
-    async (route) => {
-      await released
-      await route.fallback()
-    },
-  )
-  return { release: () => release() }
+  await page.route(matches, async (route) => {
+    arrive()
+    await released
+    await route.fallback()
+  })
+  return { arrived, release: () => release() }
 }
 
+/** Holds back the answer to the mention search for `search`. */
+export const holdMentionSearch = (page: Page, search: string) =>
+  holdRequests(page, (url) => url.pathname.endsWith('/mention-candidates') && url.searchParams.get('q') === search)
+
+/** Holds back every page of a column's tickets after its first. */
+export const holdLaterPages = (page: Page) =>
+  holdRequests(page, (url) => /\/columns\/[^/]+\/tickets$/.test(url.pathname) && url.searchParams.has('cursor'))
+
+/** Holds back every ticket move. */
+export const holdTicketMove = (page: Page) => holdRequests(page, (url) => url.pathname.endsWith('/move'))
+
+/** Holds back every ticket create. */
+export const holdTicketCreate = (page: Page) => holdRequests(page, (url) => /^\/api\/boards\/[^/]+\/tickets$/.test(url.pathname))
+
+/** Picks an option of one of the app's selects with the pointer, from the list the select opens. */
+export async function pick(field: Locator, option: string) {
+  await field.click()
+  await field.page().getByRole('listbox').getByRole('option', { name: option, exact: true }).click()
+}
+
+export const boardUrl = `/boards/${roadmap.id}`
+export const board = (page: Page) => page.getByRole('region', { name: 'Board columns' })
+export const column = (page: Page, name: string) => board(page).getByRole('listitem').filter({ has: page.getByRole('heading', { name, exact: true, level: 2 }) })
+export const card = (scope: Locator, title: string) => scope.locator('[data-ticket-card]').filter({ hasText: title })
+
+export const commentGuid = (n: number) => guid('d', n)
 export const isVersionRead = (call: BoardCall) => call.method === 'GET' && call.path.endsWith('/version')
 /** Moves the page's clock on until the board reads its version again, however late the page got the answer to the read before. */
 export async function nextPoll(page: Page, calls: readonly BoardCall[]) {
