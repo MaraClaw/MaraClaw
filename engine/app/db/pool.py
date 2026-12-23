@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from functools import partial
 from typing import Literal
-from weakref import WeakSet
 
 from psycopg import AsyncConnection
 from psycopg.conninfo import conninfo_to_dict
@@ -30,8 +28,6 @@ type PoolConfigure = Callable[[AsyncConnection[DictRow]], Awaitable[None]]
 
 _pool: EnginePool | None = None
 _durable: tuple[EnginePool, EnginePool] | None = None
-# Connections of the main pool whose session currently carries a request lock_timeout; only these need the reset.
-_request_lock_timeout_set: WeakSet[AsyncConnection[DictRow]] = WeakSet()
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,28 +60,10 @@ def _pool_configure(limits: SessionLimits) -> PoolConfigure:
     return configure
 
 
-async def set_request_lock_timeout(db: DbConnection, timeout_ms: int) -> None:
-    """Survive request flushes via a direct session setting or a lazy limit per proxied transaction."""
+def set_request_lock_timeout(db: DbConnection, timeout_ms: int) -> None:
+    """Limit lock waits in every transaction of this checkout; zero clears the limit."""
     if isinstance(db.raw, transaction_pool.RequestConnection):
         db.raw.request_lock_ms = timeout_ms
-        return
-    await db.execute("SELECT set_config('lock_timeout', %(ms)s, false)", {"ms": str(timeout_ms)})
-    _request_lock_timeout_set.add(db.raw)
-
-
-async def _reset_request_lock_timeout(conn: AsyncConnection[DictRow]) -> None:
-    """A proxy checkout only needs its local marker cleared. RESET applies to direct sessions only."""
-    if isinstance(conn, transaction_pool.RequestConnection):
-        conn.request_lock_ms = 0
-        return
-    if conn not in _request_lock_timeout_set:
-        return
-    _request_lock_timeout_set.discard(conn)
-    await conn.set_autocommit(True)
-    try:
-        await conn.execute("RESET lock_timeout")
-    finally:
-        await conn.set_autocommit(False)
 
 
 def _session_limits() -> SessionLimits:
@@ -142,18 +120,18 @@ async def init_pool(
     limits = _session_limits()
     proxy = getattr(settings, "DATABASE_POOL_MODE", "direct") == "transaction"
     kwargs = _connection_kwargs(info, settings.PROCESS_ROLE, "main")
+    kwargs["cursor_factory"] = transaction_pool.RequestCursor
     if proxy:
         durable_info = transaction_pool.durable_conninfo(info, settings.DATABASE_PGBOUNCER_DURABLE_DATABASE)
-        main_pool = partial(AsyncConnectionPool, connection_class=transaction_pool.RequestConnection)
-        kwargs.update(prepare_threshold=None, connect_timeout=5, cursor_factory=transaction_pool.RequestCursor)
+        kwargs.update(prepare_threshold=None, connect_timeout=5)
     else:
         durable_info = None
-        main_pool = AsyncConnectionPool
 
     # Do not subscript the constructor: tests replace AsyncConnectionPool with a
     # non-generic FakePool that raises TypeError on __class_getitem__.
-    pool: EnginePool = main_pool(
+    pool: EnginePool = AsyncConnectionPool(
         conninfo=info,
+        connection_class=transaction_pool.RequestConnection,
         min_size=pool_min,
         max_size=pool_max,
         timeout=wait_timeout,
@@ -161,7 +139,6 @@ async def init_pool(
         open=False,
         configure=transaction_pool.configure_proxy if proxy else _pool_configure(limits),
         check=_check_pooled_connection,
-        reset=_reset_request_lock_timeout,
         kwargs=kwargs,
         name="maraclaw",
         max_idle=max_idle,

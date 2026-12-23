@@ -159,6 +159,7 @@ async def _own_pooled_transaction(pool: EnginePool) -> AsyncGenerator[DbConnecti
                                 yield db
                             await _commit_batch(db, pending)
                         finally:
+                            set_request_lock_timeout(db, 0)
                             if not pending.committed:
                                 _dispatch_completion(batch)
             finally:
@@ -262,8 +263,8 @@ async def bind_crud_connection() -> AsyncIterator[None]:
     When the process pool is unset (unit tests without ``init_pool``), this is
     a no-op so ASGI tests keep working.
 
-    Direct pooling applies ``DATABASE_REQUEST_LOCK_TIMEOUT_MS`` as a session-level ``lock_timeout`` and resets it
-    on return. Transaction pooling applies it locally on first use of each transaction. Zero leaves the server default.
+    ``DATABASE_REQUEST_LOCK_TIMEOUT_MS`` marks the checkout, and the connection applies it as a transaction-local
+    ``lock_timeout`` on first use of each transaction. Zero leaves the server default.
     """
     try:
         _ = get_pool()
@@ -273,7 +274,7 @@ async def bind_crud_connection() -> AsyncIterator[None]:
     async with connection_ctx() as db:
         timeout_ms = get_settings().DATABASE_REQUEST_LOCK_TIMEOUT_MS
         if timeout_ms:
-            await set_request_lock_timeout(db, timeout_ms)
+            set_request_lock_timeout(db, timeout_ms)
         yield
 
 

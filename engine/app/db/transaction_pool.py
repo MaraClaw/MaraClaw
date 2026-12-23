@@ -1,4 +1,4 @@
-"""PgBouncer transaction mode: no connection-level GUCs or prepared statements."""
+"""Transaction-local request lock limits in both pool modes, and the PgBouncer aliases of transaction mode."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ async def configure_proxy(conn: AsyncConnection[DictRow]) -> None:
 
 
 class RequestConnection(AsyncConnection[DictRow]):
-    """The request's limit belongs to its checkout, not to a PgBouncer server."""
+    """The request's limit belongs to its checkout, not to the PostgreSQL session behind it."""
 
     request_lock_ms: int = 0
 

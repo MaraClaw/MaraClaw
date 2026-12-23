@@ -35,7 +35,6 @@ def pool(monkeypatch: pytest.MonkeyPatch) -> Iterator[CountingPool]:
 
     async def execute(query: str, params: Params = None) -> None:
         assert query in {
-            "SELECT set_config('lock_timeout', %(ms)s, false)",
             "SELECT is_active FROM tenants WHERE id = %(id)s FOR UPDATE",
             "SELECT id FROM users WHERE id = %(id)s FOR UPDATE",
             "SELECT id FROM identities WHERE id = %(id)s FOR UPDATE",

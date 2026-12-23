@@ -9,7 +9,7 @@ from contextvars import Context
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Self, cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import UUID, uuid4
 
 import anyio
@@ -44,6 +44,7 @@ from app.db.session import (
     long_running_statement,
     transaction,
 )
+from app.db.transaction_pool import RequestConnection
 from app.records.cache_invalidation import CacheInvalidation, CacheInvalidationKind
 from app.records.user import UserRecord
 from app.services import agent_setup_lock, okr_daily_collection, openclaw_update_exclusion as exclusion
@@ -1002,34 +1003,38 @@ async def test_guest_write_exclusion_authorizes_in_one_scope_then_holds_no_check
 
 
 @pytest.mark.asyncio
-async def test_bind_crud_connection_sets_the_request_lock_timeout_at_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
-    raw = _FakeRawConnection()
+async def test_bind_crud_connection_marks_the_checkout_until_it_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = MagicMock(spec=RequestConnection, request_lock_ms=0)
     monkeypatch.setattr(session_module, "get_pool", lambda: _FakePool(raw))
     monkeypatch.setattr(session_module.get_settings(), "DATABASE_REQUEST_LOCK_TIMEOUT_MS", 2500)
 
     agen = bind_crud_connection()
     await agen.__anext__()
+    assert raw.request_lock_ms == 2500
     await flush_request_transaction()
+    assert raw.request_lock_ms == 2500
     with pytest.raises(StopAsyncIteration):
         await agen.__anext__()
 
-    # Session level, once, and never SET LOCAL (which the mid-request commit above would have discarded).
-    assert raw.executed == [("SELECT set_config('lock_timeout', %(ms)s, false)", {"ms": "2500"})]
-    assert raw.commits == 2
+    assert raw.request_lock_ms == 0
+    assert raw.commit.await_count == 2
+    raw.cursor.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_zero_request_lock_timeout_leaves_the_server_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    raw = _FakeRawConnection()
+    raw = MagicMock(spec=RequestConnection, request_lock_ms=0)
     monkeypatch.setattr(session_module, "get_pool", lambda: _FakePool(raw))
     monkeypatch.setattr(session_module.get_settings(), "DATABASE_REQUEST_LOCK_TIMEOUT_MS", 0)
 
     agen = bind_crud_connection()
     await agen.__anext__()
+    assert raw.request_lock_ms == 0
     with pytest.raises(StopAsyncIteration):
         await agen.__anext__()
 
-    assert raw.executed == []
+    assert raw.request_lock_ms == 0
+    raw.cursor.assert_not_called()
 
 
 @pytest.mark.asyncio

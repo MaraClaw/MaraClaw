@@ -6,16 +6,26 @@ from typing import Literal
 
 import anyio
 import pytest
+from anyio.abc import TaskStatus
 from psycopg import AsyncConnection
 from psycopg.errors import LockNotAvailable, UniqueViolation
 from psycopg.pq import TransactionStatus
 from psycopg.rows import DictRow, dict_row
-from psycopg_pool import AsyncConnectionPool
 
-from app.db import pool as pool_module
+from app.config import Settings
+from app.db import pool as pool_module, session as session_module
 from app.db.connection import DbConnection
 from app.db.errors import DbOverloadError, LockNotAvailableError, LockWaitTimeoutError, UniqueViolationError
-from app.db.session import get_connection, run_after_commit, transaction
+from app.db.pool import EnginePool
+from app.db.session import (
+    bind_crud_connection,
+    connection_ctx,
+    flush_request_transaction,
+    get_connection,
+    run_after_commit,
+    transaction,
+)
+from app.db.transaction_pool import RequestConnection, RequestCursor
 
 
 @pytest.fixture
@@ -24,7 +34,7 @@ async def connections() -> AsyncIterator[tuple[DbConnection, AsyncConnection[Dic
     if not conninfo:
         pytest.skip("BOOTSTRAP_TEST_DATABASE_URL is required for isolated PostgreSQL QA")
     async with (
-        await AsyncConnection[DictRow].connect(conninfo, row_factory=dict_row) as raw,
+        await RequestConnection.connect(conninfo, row_factory=dict_row, cursor_factory=RequestCursor) as raw,
         await AsyncConnection[DictRow].connect(conninfo, autocommit=True, row_factory=dict_row) as observer,
     ):
         await raw.execute("CREATE TEMP TABLE cancellation_probe (value integer PRIMARY KEY)")
@@ -34,6 +44,57 @@ async def connections() -> AsyncIterator[tuple[DbConnection, AsyncConnection[Dic
         finally:
             # A broken cancellation may leave ACTIVE protocol state; closing is always safe.
             await raw.close()
+
+
+@pytest.fixture
+async def request_pool(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[EnginePool]:
+    """The process pool in direct mode, with one connection and a request lock timeout of 173 ms."""
+    conninfo = os.environ.get("BOOTSTRAP_TEST_DATABASE_URL", "")
+    if not conninfo:
+        pytest.skip("BOOTSTRAP_TEST_DATABASE_URL is required for isolated PostgreSQL QA")
+    settings = Settings.model_validate(
+        {
+            "DATABASE_URL": conninfo,
+            "DATABASE_POOL_MODE": "direct",
+            "DATABASE_POOL_MIN_SIZE": 1,
+            "DATABASE_POOL_MAX_SIZE": 1,
+            "DATABASE_REQUEST_LOCK_TIMEOUT_MS": 173,
+        }
+    )
+    monkeypatch.setattr(pool_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(session_module, "get_settings", lambda: settings)
+    try:
+        yield await pool_module.init_pool()
+    finally:
+        await pool_module.close_pool()
+
+
+async def _until_sleeping(observer: AsyncConnection[DictRow], pid: int) -> None:
+    """Observe server-side execution, rather than guessing when the query has started."""
+    while True:
+        cursor = await observer.execute(
+            "SELECT wait_event FROM pg_stat_activity WHERE pid = %(pid)s",
+            {"pid": pid},
+        )
+        row = await cursor.fetchone()
+        if row is not None and row["wait_event"] == "PgSleep":
+            return
+
+
+async def _assert_returned_at_once(
+    pool: EnginePool, raw: AsyncConnection[DictRow], observer: AsyncConnection[DictRow], *, last_query: str
+) -> None:
+    """Call it with nothing awaited since the scope ended: a return through a pool worker is still pending then."""
+    assert pool_module.pool_stats()[0].available == 1
+    cursor = await observer.execute(
+        "SELECT query FROM pg_stat_activity WHERE pid = %(pid)s", {"pid": raw.info.backend_pid}
+    )
+    assert await cursor.fetchone() == {"query": last_query}
+    async with pool.connection() as reused:
+        assert reused is raw
+        assert isinstance(reused, RequestConnection)
+        assert reused.request_lock_ms == 0
+        assert await DbConnection(reused).fetchval("SHOW lock_timeout") == "0"
 
 
 @pytest.mark.parametrize("method", ["execute", "executemany", "fetchone", "fetchall", "fetchval"])
@@ -60,18 +121,10 @@ async def test_active_query_cancellation_rolls_back_and_connection_can_be_reused
             cancelled.set()
             raise
 
-    # Observe server-side execution, rather than guessing when the query has started.
     with anyio.fail_after(10):
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(worker)
-            while True:
-                cursor = await observer.execute(
-                    "SELECT wait_event FROM pg_stat_activity WHERE pid = %(pid)s",
-                    {"pid": db.raw.info.backend_pid},
-                )
-                row = await cursor.fetchone()
-                if row is not None and row["wait_event"] == "PgSleep":
-                    break
+            await _until_sleeping(observer, db.raw.info.backend_pid)
             tasks.cancel_scope.cancel()
 
     assert cancelled.is_set()
@@ -133,7 +186,7 @@ async def test_request_lock_timeout_is_a_503_overload_while_nowait_keeps_its_bus
     try:
         async with holder.transaction():
             _ = await holder.execute("SELECT id FROM request_lock_probe FOR UPDATE")
-            await pool_module.set_request_lock_timeout(db, 150)
+            pool_module.set_request_lock_timeout(db, 150)
 
             # When the request waits for that row, its wait expires as an overload that is still a lock error.
             with pytest.raises(LockWaitTimeoutError) as waited:
@@ -174,26 +227,60 @@ async def test_a_55p03_raised_by_server_side_code_with_the_timeout_text_is_not_a
     assert raised.value.orig.diag.source_function not in (None, "ProcessInterrupts")
 
 
-async def test_pool_reset_removes_the_request_lock_timeout_before_the_connection_is_reused() -> None:
-    conninfo = os.environ.get("BOOTSTRAP_TEST_DATABASE_URL", "")
-    if not conninfo:
-        pytest.skip("BOOTSTRAP_TEST_DATABASE_URL is required for isolated PostgreSQL QA")
-    pool = AsyncConnectionPool[AsyncConnection[DictRow]](
-        conninfo,
-        min_size=1,
-        max_size=1,
-        open=False,
-        reset=pool_module._reset_request_lock_timeout,
-        kwargs={"autocommit": False, "row_factory": dict_row},
-    )
-    await pool.open()
-    try:
-        async with pool.connection() as raw:
-            await pool_module.set_request_lock_timeout(DbConnection(raw), 4321)
-            await raw.commit()
-            assert await DbConnection(raw).fetchval("SHOW lock_timeout") == "4321ms"
-            await raw.commit()
-        async with pool.connection() as reused:
-            assert await DbConnection(reused).fetchval("SHOW lock_timeout") == "0"
-    finally:
-        await pool.close()
+async def test_the_request_limit_ends_with_each_transaction_and_the_return_sends_nothing(
+    connections: tuple[DbConnection, AsyncConnection[DictRow]], request_pool: EnginePool
+) -> None:
+    _db, observer = connections
+    borrowed: list[AsyncConnection[DictRow]] = []
+    async for _request in bind_crud_connection():
+        db = get_connection()
+        assert db is not None
+        borrowed.append(db.raw)
+        assert await db.fetchval("SHOW lock_timeout") == "173ms"
+        await flush_request_transaction()
+        assert await db.fetchval("SHOW lock_timeout") == "173ms"
+
+    await _assert_returned_at_once(request_pool, borrowed[0], observer, last_query="COMMIT")
+
+
+async def test_a_failed_request_returns_its_connection_without_the_limit(
+    connections: tuple[DbConnection, AsyncConnection[DictRow]], request_pool: EnginePool
+) -> None:
+    _db, observer = connections
+    borrowed: list[AsyncConnection[DictRow]] = []
+
+    async def failing_scope() -> None:
+        async with connection_ctx() as db:
+            pool_module.set_request_lock_timeout(db, 173)
+            borrowed.append(db.raw)
+            assert await db.fetchval("SHOW lock_timeout") == "173ms"
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await failing_scope()
+
+    await _assert_returned_at_once(request_pool, borrowed[0], observer, last_query="ROLLBACK")
+
+
+async def test_a_cancelled_request_returns_its_connection_without_the_limit(
+    connections: tuple[DbConnection, AsyncConnection[DictRow]], request_pool: EnginePool
+) -> None:
+    _db, observer = connections
+    borrowed: list[AsyncConnection[DictRow]] = []
+
+    async def sleeping_scope(*, task_status: TaskStatus[None]) -> None:
+        async with connection_ctx() as db:
+            pool_module.set_request_lock_timeout(db, 173)
+            borrowed.append(db.raw)
+            assert await db.fetchval("SHOW lock_timeout") == "173ms"
+            task_status.started()
+            await db.execute("SELECT pg_sleep(60)")
+            pytest.fail("cancelled query returned normally")
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tasks:
+            await tasks.start(sleeping_scope)
+            await _until_sleeping(observer, borrowed[0].info.backend_pid)
+            tasks.cancel_scope.cancel()
+
+    await _assert_returned_at_once(request_pool, borrowed[0], observer, last_query="ROLLBACK")
