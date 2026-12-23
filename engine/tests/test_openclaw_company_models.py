@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import json
 import uuid
@@ -23,6 +24,7 @@ from app.records.agent import AgentRecord
 from app.records.llm import LLMModelRecord
 from app.services import enterprise_llm, openclaw_company_models as push, openclaw_update_exclusion
 from app.services.agent_manager import agent_manager
+from app.services.llm.turn import ModelBundle
 from app.services.openclaw_login_import import LoginImportWave
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
 
@@ -492,6 +494,197 @@ async def test_activating_a_subscription_model_schedules_the_guest_push(monkeypa
 
     # Then
     assert scheduled == [f"push company models tenant={_TENANT}"]
+
+
+class _HeldPass:
+    """Stands in for the guest write of a pass: records each written primary and holds the first write until released.
+
+    ``failing_write`` is the number of the write, counted from 1, that raises an error the pass does not catch.
+    """
+
+    def __init__(self, monkeypatch) -> None:
+        self.model = _model("old-main")
+        self.written: list[str] = []
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.failing_write = 0
+
+        async def bundle(_agent: AgentRecord) -> ModelBundle:
+            return ModelBundle(self.model)
+
+        async def write(_agent: AgentRecord, loaded: ModelBundle, _selected: object) -> None:
+            assert loaded.primary is not None
+            self.written.append(loaded.primary.model)
+            number = len(self.written)
+            if number == 1:
+                self.entered.set()
+                await self.release.wait()
+            if number == self.failing_write:
+                raise RuntimeError("write broke")
+
+        monkeypatch.setattr(push, "load_agent_model_bundle", bundle)
+        monkeypatch.setattr(push, "apply_guest_model", write)
+
+
+@pytest.mark.asyncio
+async def test_edits_during_a_pass_share_one_following_pass(monkeypatch, tmp_path):
+    # Given a pass held in the middle of writing the company's one guest.
+    guest = _agent()
+    _ = _push_world(monkeypatch, tmp_path, [guest], needing=set())
+    listing = AsyncMock(return_value=[guest])
+    monkeypatch.setattr(push.agent_dao, "list_for_tenant", listing)
+    held = _HeldPass(monkeypatch)
+    pushes = [asyncio.create_task(push.push_company_models_to_guests(_TENANT))]
+    try:
+        await asyncio.wait_for(held.entered.wait(), 5)
+        # When the model is edited and four more pushes arrive while that pass runs.
+        held.model = _model("new-main")
+        pushes += [asyncio.create_task(push.push_company_models_to_guests(_TENANT)) for _ in range(4)]
+        await asyncio.sleep(0)
+    finally:
+        held.release.set()
+    await asyncio.wait_for(asyncio.gather(*pushes), 5)
+
+    # Then they share one following pass, which writes the new model, and nothing stays behind.
+    assert listing.await_count == 2
+    assert held.written == ["old-main", "new-main"]
+    assert push._company_passes == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["cancelled", "failed"])
+async def test_a_waiting_edit_gets_its_own_pass_when_the_running_one_ends_early(monkeypatch, tmp_path, ending):
+    # Given a held pass and a second push waiting for it.
+    guest = _agent()
+    _ = _push_world(monkeypatch, tmp_path, [guest], needing=set())
+    held = _HeldPass(monkeypatch)
+    pushes = [asyncio.create_task(push.push_company_models_to_guests(_TENANT))]
+    try:
+        await asyncio.wait_for(held.entered.wait(), 5)
+        held.model = _model("new-main")
+        pushes.append(asyncio.create_task(push.push_company_models_to_guests(_TENANT)))
+        await asyncio.sleep(0)
+        # When the running pass is cancelled, or its guest write fails with an error the pass does not catch.
+        if ending == "cancelled":
+            _ = pushes[0].cancel()
+        else:
+            held.failing_write = 1
+    finally:
+        held.release.set()
+    first, second = await asyncio.wait_for(asyncio.gather(*pushes, return_exceptions=True), 5)
+
+    # Then the waiting push runs a complete pass of its own, and the company is not left marked as running.
+    assert isinstance(first, asyncio.CancelledError if ending == "cancelled" else RuntimeError)
+    assert second is None
+    assert held.written == ["old-main", "new-main"]
+    assert push._company_passes == {}
+
+
+@pytest.mark.asyncio
+async def test_a_following_pass_that_fails_is_not_taken_for_a_finished_one(monkeypatch, tmp_path):
+    # Given two pushes waiting behind a held pass, and a guest write that fails in the pass the first of them runs.
+    guest = _agent()
+    _ = _push_world(monkeypatch, tmp_path, [guest], needing=set())
+    held = _HeldPass(monkeypatch)
+    held.failing_write = 2
+    pushes = [asyncio.create_task(push.push_company_models_to_guests(_TENANT))]
+    try:
+        await asyncio.wait_for(held.entered.wait(), 5)
+        held.model = _model("new-main")
+        pushes += [asyncio.create_task(push.push_company_models_to_guests(_TENANT)) for _ in range(2)]
+        await asyncio.sleep(0)
+    finally:
+        held.release.set()
+    first, second, third = await asyncio.wait_for(asyncio.gather(*pushes, return_exceptions=True), 5)
+
+    # Then the last push runs the pass itself.
+    assert (first, third) == (None, None)
+    assert isinstance(second, RuntimeError)
+    assert held.written == ["old-main", "new-main", "new-main"]
+    assert push._company_passes == {}
+
+
+@pytest.mark.asyncio
+async def test_a_login_wave_does_not_delay_the_next_pass(monkeypatch, tmp_path):
+    # Given a running guest that needs a login, and a first login wave that does not end.
+    guest = _agent(status=AgentStatus.RUNNING, container_id="container-1")
+    _ = _push_world(monkeypatch, tmp_path, [guest], needing={guest.id})
+    held = _HeldPass(monkeypatch)
+    held.release.set()  # this test holds the wave, not a write
+    entered, finish = asyncio.Event(), asyncio.Event()
+    overlapped = LoginImportWave(guests=1, overlapped=True)
+
+    async def wave(_tenant_id: uuid.UUID, _agent_ids: list[uuid.UUID], *, wait_for_busy: bool) -> LoginImportWave:
+        if entered.is_set():
+            return overlapped
+        entered.set()
+        await finish.wait()
+        return LoginImportWave(guests=1, restarted=1)
+
+    monkeypatch.setattr(push, "restart_guests_for_login_import", wave)
+    first = asyncio.create_task(push.push_company_models_to_guests(_TENANT))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        # When another edit arrives while that wave still runs.
+        held.model = _model("new-main")
+        answer = await asyncio.wait_for(push.push_company_models_to_guests(_TENANT, wait_for_busy=False), 5)
+
+        # Then its pass writes the guest and answers with its own wave.
+        assert held.written == ["old-main", "new-main"]
+        assert answer == overlapped
+        assert not first.done()
+    finally:
+        finish.set()
+    await asyncio.wait_for(first, 5)
+
+
+@pytest.mark.asyncio
+async def test_callers_that_share_a_pass_keep_their_own_busy_rule(monkeypatch, tmp_path):
+    # Given a held pass over one guest, after which the company has another guest.
+    early = _agent(status=AgentStatus.RUNNING, container_id="container-1")
+    late = _agent(status=AgentStatus.RUNNING, container_id="container-2")
+    _ = _push_world(monkeypatch, tmp_path, [early, late], needing={early.id, late.id})
+    listing = AsyncMock(side_effect=[[early], [late]])
+    monkeypatch.setattr(push.agent_dao, "list_for_tenant", listing)
+    held = _HeldPass(monkeypatch)
+    wave = AsyncMock(return_value=None)
+    monkeypatch.setattr(push, "restart_guests_for_login_import", wave)
+    pushes = [asyncio.create_task(push.push_company_models_to_guests(_TENANT))]
+    try:
+        await asyncio.wait_for(held.entered.wait(), 5)
+        # When two more pushes arrive, one from an admin route and one from the renewal loop.
+        pushes.append(asyncio.create_task(push.push_company_models_to_guests(_TENANT)))
+        pushes.append(asyncio.create_task(push.push_company_models_to_guests(_TENANT, wait_for_busy=False)))
+        await asyncio.sleep(0)
+    finally:
+        held.release.set()
+    await asyncio.wait_for(asyncio.gather(*pushes), 5)
+
+    # Then both hand the guests of the one pass they share to a wave, each with its own rule.
+    assert listing.await_count == 2
+    held_pass, *shared = [(call.args[1], call.kwargs["wait_for_busy"]) for call in wave.await_args_list]
+    assert held_pass == ([early.id], True)
+    assert sorted(shared) == [([late.id], False), ([late.id], True)]
+
+
+@pytest.mark.asyncio
+async def test_passes_of_different_companies_do_not_wait_for_each_other(monkeypatch, tmp_path):
+    # Given a held pass of one company, and a second company without agents.
+    guest = _agent()
+    _ = _push_world(monkeypatch, tmp_path, [guest], needing=set())
+    other = uuid.uuid4()
+    listing = AsyncMock(side_effect=lambda tenant_id: [guest] if tenant_id == _TENANT else [])
+    monkeypatch.setattr(push.agent_dao, "list_for_tenant", listing)
+    held = _HeldPass(monkeypatch)
+    first = asyncio.create_task(push.push_company_models_to_guests(_TENANT))
+    try:
+        await asyncio.wait_for(held.entered.wait(), 5)
+        # When the second company is pushed, then it ends while the first company's pass is still held.
+        assert await asyncio.wait_for(push.push_company_models_to_guests(other), 5) is None
+        assert not first.done()
+    finally:
+        held.release.set()
+    await asyncio.wait_for(first, 5)
 
 
 @pytest.mark.asyncio
