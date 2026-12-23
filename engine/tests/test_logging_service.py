@@ -148,6 +148,75 @@ def test_stdlib_intercept_preserves_logger_name() -> None:
         logging.root.handlers = previous_handlers
 
 
+class _ConversionCounter:
+    def __init__(self) -> None:
+        self.conversions = 0
+
+    @override
+    def __str__(self) -> str:
+        self.conversions += 1
+        return "converted"
+
+
+def test_a_library_logger_without_its_own_level_refuses_debug_at_info() -> None:
+    sink = _capture(level="INFO")
+    library = logging.getLogger("tests.stdlib.inherited")
+    value = _ConversionCounter()
+
+    library.debug("%s", value)
+
+    assert not library.isEnabledFor(logging.DEBUG)
+    assert value.conversions == 0
+    assert sink.lines == []
+
+
+def test_a_library_logger_set_to_debug_is_not_formatted_at_info() -> None:
+    sink = _capture(level="INFO")
+    library = logging.getLogger("tests.stdlib.own_level")
+    value = _ConversionCounter()
+    library.setLevel(logging.DEBUG)
+    try:
+        assert library.isEnabledFor(logging.DEBUG)
+        library.debug("%s", value)
+    finally:
+        library.setLevel(logging.NOTSET)
+
+    assert value.conversions == 0
+    assert sink.lines == []
+
+
+def test_the_root_level_follows_each_reconfiguration() -> None:
+    name = "tests.stdlib.reconfigured"
+    observed: list[tuple[int, int]] = []
+
+    for level in ("INFO", "DEBUG", "INFO"):
+        sink = _capture(level=level)
+        logging.getLogger(name).debug("library-debug")
+        written = sum(name in line and "library-debug" in line for line in sink.lines)
+        observed.append((logging.root.level, written))
+        if level == "DEBUG":
+            assert logging.getLogger("httpx").level == logging.WARNING
+
+    assert observed == [(20, 0), (10, 1), (20, 0)]
+
+
+def test_a_library_exception_keeps_its_name_trace_id_and_traceback() -> None:
+    sink = _capture(level="INFO")
+    token = trace_id_var.set("abc123def456")
+    try:
+        try:
+            raise RuntimeError("boom")
+        except RuntimeError:
+            logging.getLogger("tests.stdlib.failing").exception("library-failed")
+    finally:
+        trace_id_var.reset(token)
+
+    assert "library-failed" in sink.lines[0]
+    assert "tests.stdlib.failing" in sink.lines[0]
+    assert "abc123def456" in sink.lines[0]
+    assert "RuntimeError: boom" in sink.text
+
+
 def test_queue_overflow_is_dropped() -> None:
     started = threading.Event()
     release = threading.Event()
