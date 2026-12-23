@@ -15,10 +15,10 @@ below. Deployment admission is not documented here.
 [Identity checks](../app/services/guest_identity.py) use the canonical name
 `maraclaw-agent-<full-agent-UUID>` and require the exact full UUID in the
 `maraclaw.agent_id` Docker label. Names alone do not prove ownership. Before
-stop/remove, the engine inspects both the recorded container reference and the
-canonical name. If either resolves to a container without the matching label,
-the operation fails before destructive work. Mutations use inspected container
-IDs, not a name-prefix match.
+stop/remove, the engine inspects the recorded container reference, then the
+canonical name unless the recorded container already carries it. If either
+resolves to a container without the matching label, the operation fails before
+destructive work. Mutations use inspected container IDs, not a name-prefix match.
 
 A legacy `maraclaw-agent-<first-eight-UUID-characters>` guest is also eligible for
 cleanup/replacement only when its label proves ownership. An unrelated legacy
@@ -537,8 +537,9 @@ reads report `error`.
 An expired launch has an **unknown** daemon-side outcome: the daemon may still
 complete a run, stop or remove. The engine does not retry blindly. Recovery is the
 next start's [owned-guest check](../app/services/guest_identity.py), which inspects
-the recorded container, the canonical name and the legacy short name, and accepts
-only a container labelled with this agent's `maraclaw.agent_id`.
+the recorded container, the canonical name (unless the recorded container already
+carries it) and the legacy short name, and accepts only a container labelled with
+this agent's `maraclaw.agent_id`.
 
 Calls that carry their own deadline keep it: native gateway turns
 ([RPC](../app/services/openclaw_gateway_rpc.py),
