@@ -36,7 +36,7 @@ class IdentityDAO(BaseDAO[IdentityRecord]):
     record_factory = staticmethod(IdentityRecord.from_row)
 
     async def get_auth_generation(self, identity_id: UUID) -> int | None:
-        async with self.session() as db:
+        async with self.read_session() as db:
             row = await db.fetchone(
                 "SELECT auth_generation FROM identities WHERE id = %(identity_id)s", {"identity_id": identity_id}
             )

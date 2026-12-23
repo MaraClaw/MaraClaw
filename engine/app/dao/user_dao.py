@@ -263,7 +263,7 @@ class UserDAO(BaseDAO[UserRecord]):
 
     async def _fetch_with_identity(self, user_id: UUID, extra_columns: str = "") -> Mapping[str, object] | None:
         """The membership joined to its identity row (all of its columns), and ``extra_columns`` when given."""
-        async with self.session() as db:
+        async with self.read_session() as db:
             return await db.fetchone(
                 f"SELECT {self._select_list('u')}, {self._identity_select()}{extra_columns} "
                 "FROM users u LEFT JOIN identities i ON i.id = u.identity_id "
@@ -292,7 +292,7 @@ class UserDAO(BaseDAO[UserRecord]):
         return FreshPrincipal(_user_from_joined_row(row), generations)
 
     async def _identity_id_of(self, user_id: UUID) -> UUID | None:
-        async with self.session() as db:
+        async with self.read_session() as db:
             return uuid_from_row_opt(
                 await db.fetchval("SELECT identity_id FROM users WHERE id = %(id)s", {"id": user_id})
             )
@@ -326,7 +326,7 @@ class UserDAO(BaseDAO[UserRecord]):
 
     async def get_membership_generation(self, user_id: UUID) -> int | None:
         """Read the revocation counter from SQL; never from the session snapshot, which does not carry it."""
-        async with self.session() as db:
+        async with self.read_session() as db:
             row = await db.fetchone(
                 "SELECT membership_generation FROM users WHERE id = %(user_id)s", {"user_id": user_id}
             )
@@ -334,7 +334,7 @@ class UserDAO(BaseDAO[UserRecord]):
 
     async def get_generations(self, user_id: UUID, identity_id: UUID) -> UserGenerationsProjection | None:
         """Both revocation counters from SQL in one statement; None unless the membership still has this identity."""
-        async with self.session() as db:
+        async with self.read_session() as db:
             row = await db.fetchone(
                 "SELECT i.auth_generation, u.membership_generation FROM users u "
                 "JOIN identities i ON i.id = u.identity_id "

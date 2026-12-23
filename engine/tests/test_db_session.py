@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Iterator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from contextvars import Context
 from pathlib import Path
@@ -33,7 +33,9 @@ from app.core import access_cache, redis_cache
 from app.core.security import get_current_user
 from app.dao.cache_invalidation_dao import cache_invalidation_dao
 from app.dao.chat_dao import chat_session_dao
+from app.dao.identity_dao import identity_dao
 from app.dao.org_member_dao import org_member_dao
+from app.dao.user_dao import user_dao
 from app.db import pool as pool_module, session as session_module
 from app.db.connection import DbConnection
 from app.db.session import (
@@ -322,6 +324,45 @@ async def test_a_failing_single_read_keeps_its_error_and_never_returns_an_autoco
     assert raw.autocommit_calls == [True, False]
     assert raw.autocommit is restore_fails
     assert raw.closes == (1 if restore_fails else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "read",
+    [
+        pytest.param(lambda: user_dao.get_generations(uuid4(), uuid4()), id="get_generations"),
+        pytest.param(lambda: user_dao.get_membership_generation(uuid4()), id="get_membership_generation"),
+        pytest.param(lambda: user_dao._identity_id_of(uuid4()), id="identity_id_of"),
+        pytest.param(lambda: user_dao.get_mint_generations(uuid4()), id="get_mint_generations"),
+        pytest.param(lambda: user_dao.get_mint_generations(uuid4(), uuid4()), id="get_mint_generations_of_identity"),
+        pytest.param(lambda: user_dao.get_fresh_principal(uuid4()), id="get_fresh_principal"),
+        pytest.param(lambda: user_dao.get_with_identity(uuid4(), fresh=True), id="get_with_identity"),
+        pytest.param(lambda: identity_dao.get_auth_generation(uuid4()), id="get_auth_generation"),
+    ],
+)
+async def test_an_unbound_identity_read_is_one_statement_without_a_transaction(
+    monkeypatch: pytest.MonkeyPatch, read: Callable[[], Awaitable[object]]
+) -> None:
+    raw = _FakeRawConnection()
+    monkeypatch.setattr(session_module, "get_pool", lambda: _FakePool(raw))
+
+    assert await read() is None
+
+    assert len(raw.executed) == 1
+    assert raw.autocommit_of_statements == [True]
+    assert raw.commits == 0
+    assert raw.autocommit is False
+
+
+@pytest.mark.asyncio
+async def test_other_dao_reads_stay_transactional(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = _FakeRawConnection()
+    monkeypatch.setattr(session_module, "get_pool", lambda: _FakePool(raw))
+
+    assert await identity_dao.get(uuid4()) is None
+
+    assert raw.autocommit_of_statements == [False]
+    assert raw.commits == 1
 
 
 @pytest.mark.asyncio

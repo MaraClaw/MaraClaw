@@ -22,6 +22,9 @@ class CountingRawConnection:
     def begin(self) -> None:
         self.in_transaction = True
 
+    async def set_autocommit(self, value: bool) -> None:
+        self.in_transaction = False
+
     async def commit(self) -> None:
         self.commits += 1
         self.in_transaction = False

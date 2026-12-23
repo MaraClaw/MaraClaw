@@ -272,6 +272,7 @@ def world(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> It
     monkeypatch.setattr(user_dao, "session", db.session)
     monkeypatch.setattr(user_dao, "get", AsyncMock(side_effect=lambda user_id: db.rows[user_id].user))
     monkeypatch.setattr(security.identity_dao, "get_auth_generation", AsyncMock(return_value=5))
+    monkeypatch.setattr(user_dao, "read_session", db.session)
     yield _World(memberships, ttl=ttl, invalidate=invalidate)
     redis_cache.reset_circuit()
     clear_row_memo()

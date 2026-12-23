@@ -94,6 +94,9 @@ class RecordingUserConnection:
     def cursor(self) -> _Cursor:
         return _Cursor(self)
 
+    async def set_autocommit(self, value: bool) -> None:
+        return None
+
     async def commit(self) -> None:
         return None
 
