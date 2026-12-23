@@ -33,6 +33,14 @@ def connector_role(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(get_settings(), "PROCESS_ROLE", "connector")
 
 
+@pytest.fixture(autouse=True)
+def woken(monkeypatch: pytest.MonkeyPatch) -> list[AgentRecord]:
+    """The agents a finished cleanup wakes; the real wake would start the native dispatcher."""
+    agents: list[AgentRecord] = []
+    monkeypatch.setattr(service, "wake_agent_lanes", agents.append)
+    return agents
+
+
 @pytest.fixture
 def settlements(monkeypatch: pytest.MonkeyPatch) -> list[Settlement]:
     """The calls that settle an intent, in order: complete, retry (with its error) or defer."""
