@@ -1,6 +1,7 @@
 import asyncio
 from itertools import chain, repeat
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from psycopg import OperationalError
@@ -8,7 +9,8 @@ from psycopg_pool import PoolTimeout
 
 import test_agent_setup
 from app.db.errors import DbError
-from app.services import agent_setup
+from app.records.agent_setup_mcp import AgentSetupMCPWork
+from app.services import agent_setup, agent_setup_mcp_worker
 from worker_progress_fixtures import WorkerHTTP, worker_http
 
 __all__ = ["worker_http"]
@@ -121,6 +123,18 @@ async def test_cancellation_is_preserved_when_release_database_is_unavailable(se
         await agent_setup.run_agent_setup(store.claim)
     # Then cancellation remains visible and no terminal state is fabricated.
     assert store.terminal == []
+
+
+async def test_optional_cancellation_is_preserved_when_release_database_is_unavailable(monkeypatch):
+    # Given cancellation during an optional import and an unavailable release database.
+    claim = AgentSetupMCPWork(uuid4(), "vendor/qa", uuid4(), None, uuid4(), "running", None, 1, uuid4(), None)
+    release = AsyncMock(side_effect=DbError("offline", orig=OperationalError()))
+    monkeypatch.setattr(agent_setup_mcp_worker, "_with_renewal", AsyncMock(side_effect=asyncio.CancelledError()))
+    monkeypatch.setattr(agent_setup_mcp_worker.agent_setup_mcp_dao, "release", release)
+    # When shutdown drains the import, then cancellation is not replaced by the database error.
+    with pytest.raises(asyncio.CancelledError):
+        await agent_setup_mcp_worker.run_agent_setup_mcp(claim)
+    release.assert_awaited_once_with(claim)
 
 
 def _start_worker(worker_http: WorkerHTTP, monkeypatch: pytest.MonkeyPatch) -> asyncio.Task[object]:

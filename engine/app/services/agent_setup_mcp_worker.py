@@ -2,9 +2,11 @@ import asyncio
 
 import anyio
 from fastapi import HTTPException
+from psycopg import Error as PsycopgError
 
 from app.core.logging import logger
 from app.dao.agent_setup_mcp_dao import agent_setup_mcp_dao
+from app.db.errors import DbError
 from app.records.agent_setup_mcp import AgentSetupMCPWork
 from app.services.agent_manager import agent_manager
 from app.services.agent_setup_lock import drain_on_cancel, setup_workspace_lock
@@ -57,7 +59,14 @@ async def run_agent_setup_mcp(claim: AgentSetupMCPWork) -> None:
     try:
         await drain_on_cancel(_with_renewal(claim))
     except asyncio.CancelledError:
-        await drain_on_cancel(agent_setup_mcp_dao.release(claim))
+        try:
+            await drain_on_cancel(agent_setup_mcp_dao.release(claim))
+        except DbError, PsycopgError, OSError:
+            logger.warning(
+                "Optional MCP import cancellation release deferred to lease expiry agent_id={} server_id={}",
+                claim.agent_id,
+                claim.server_id,
+            )
         raise
     except HTTPException as error:
         if error.status_code not in (401, 403, 404, 409, 423):
