@@ -4,7 +4,7 @@ import json
 import os
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
-from threading import Event, current_thread
+from threading import Event, current_thread, get_ident
 from types import SimpleNamespace
 from typing import Literal
 from unittest.mock import AsyncMock, Mock
@@ -35,13 +35,13 @@ from app.services.agent_manager import agent_manager
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.channels import channel_media
 from app.services.channels.channel_media import ChannelMediaError
-from app.services.guest_identity import GuestIdentity, GuestOwnershipError, GuestResolutionCache
+from app.services.guest_identity import GuestIdentity, GuestOwnershipError, GuestResolutionCache, resolve_guest
 from app.services.openclaw_native_capacity import native_capacity, shutdown_native_capacity
 from app.services.openclaw_turns import task_goal_conversation_id, task_goal_session_key
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
 from app.services.storage import LocalStorageBackend
 from app.services.turn_timing import AdapterTiming, TurnTimeline
-from guest_identity_fakes import owned_guest
+from guest_identity_fakes import Docker, Guest, owned_guest
 
 
 @pytest.fixture(autouse=True)
@@ -903,6 +903,31 @@ async def test_fresh_guest_state_gates_execution(monkeypatch, tmp_path, streamin
         assert executed == []
         assert not list(tmp_path.glob(".maraclaw-rpc-*.json"))
     assert stopped_clear.await_count == (1 if condition == "exec_error" else 0)
+
+
+async def test_a_cold_turn_inspects_twice_and_a_warm_turn_reads_fresh_state(monkeypatch, tmp_path):
+    # Given the real resolution over one canonical guest recorded as `recorded`.
+    turn = _Turn(monkeypatch, tmp_path)
+    turn.agent.container_id = "recorded"
+    docker = Docker(Guest("recorded", f"maraclaw-agent-{turn.agent.id}", str(turn.agent.id)))
+    stopped = AsyncMock()
+    monkeypatch.setattr(rpc, "resolve_guest", resolve_guest)
+    monkeypatch.setattr(rpc, "report_stopped_guest", stopped)
+    monkeypatch.setattr(agent_manager, "docker_client", docker)
+    legacy = f"maraclaw-agent-{str(turn.agent.id)[:8]}"
+    # When a cold turn resolves the guest and a warm turn finds it remembered.
+    assert isinstance(await turn.run(), rpc.TerminalOutcome)
+    assert docker.container.inspected == ["recorded", legacy]
+    assert isinstance(await turn.run(), rpc.TerminalOutcome)
+    assert docker.container.inspected == ["recorded", legacy, "recorded"]
+    # Then a guest that stopped since is refused on what the next inspect says, never on a remembered state.
+    docker.container.guests["recorded"].status = "exited"
+    assert await turn.run() == rpc.NotAdmittedOutcome(turn.message_id, "not_submitted", "guest_unavailable")
+    assert docker.container.inspected == ["recorded", legacy, "recorded", "recorded"]
+    assert turn.executed == 2
+    stopped.assert_awaited_once_with(turn.agent)
+    # And no inspect ran on the event loop.
+    assert get_ident() not in docker.container.threads
 
 
 @pytest.mark.asyncio

@@ -133,9 +133,13 @@ def owned_guest_containers(client: DockerClient, agent: AgentRecord) -> tuple[Gu
     """Preflight mandatory refs before mutation; a foreign obsolete alias is not this agent's guest."""
     recorded: object = getattr(agent, "container_id", None)
     refs = [recorded.strip()] if isinstance(recorded, str) and recorded.strip() else []
-    refs.append(guest_container_name(agent.id))
+    canonical = guest_container_name(agent.id)
+    refs.append(canonical)
     owned: dict[str, GuestSnapshot] = {}
     for reference in dict.fromkeys(refs):
+        # Docker names are unique: a proven guest that carries the canonical name rules out another holder of it.
+        if reference == canonical and any(guest.identity.name == canonical for guest in owned.values()):
+            continue
         container = _inspect(client, reference)
         if container is not None:
             require_guest_owner(agent.id, reference, container.identity.agent_id)

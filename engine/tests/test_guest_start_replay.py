@@ -102,6 +102,33 @@ async def test_stopped_guest_resumes_same_id(env):
     assert docker.runs == docker.removed == []
 
 
+async def test_resuming_a_stopped_guest_inspects_twice_before_docker_start(env, monkeypatch):
+    # Given an owned stopped guest, recording every reference inspected.
+    manager, docker, agent = env
+    docker.guests["old"].state.status = "exited"
+    agent.status = "stopped"
+    inspected: list[str] = []
+    before_start: list[str] = []
+    inspect, start = docker.inspect, docker.start
+
+    def recording_inspect(reference):
+        inspected.append(reference)
+        return inspect(reference)
+
+    def recording_start(reference):
+        before_start.extend(inspected)
+        start(reference)
+
+    monkeypatch.setattr(docker, "inspect", recording_inspect)
+    monkeypatch.setattr(docker, "start", recording_start)
+    # When Start resumes it.
+    result = await manager.start_container(agent)
+    # Then the ownership check is all that was asked about the guest before Docker starts it.
+    assert result == "old"
+    assert before_start == ["old", f"maraclaw-agent-{str(agent.id)[:8]}"]
+    assert docker.runs == docker.removed == []
+
+
 @pytest.mark.parametrize("conflict", [False, True])
 async def test_resume_never_starts_a_stopped_guest_on_a_half_replaced_skill(env, tmp_path, monkeypatch, conflict):
     # Given a stopped guest whose mounted directory was being updated when the installer died.

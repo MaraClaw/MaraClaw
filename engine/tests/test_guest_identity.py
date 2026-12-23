@@ -167,6 +167,35 @@ def test_replacement_propagates_inspect_errors_before_mutation(monkeypatch: pyte
     assert docker.container.calls == []
 
 
+@pytest.mark.parametrize(
+    ("guests", "inspected"),
+    [
+        pytest.param(
+            [Guest("recorded", f"maraclaw-agent-{FIRST}", str(FIRST))],
+            ["recorded", "maraclaw-agent-deadbeef"],
+            id="recorded-carries-the-canonical-name",
+        ),
+        pytest.param(
+            [Guest("recorded", "deployed-name", str(FIRST))],
+            ["recorded", f"maraclaw-agent-{FIRST}", "maraclaw-agent-deadbeef"],
+            id="recorded-has-another-name",
+        ),
+        pytest.param([], ["recorded", f"maraclaw-agent-{FIRST}", "maraclaw-agent-deadbeef"], id="recorded-is-gone"),
+    ],
+)
+def test_canonical_name_is_inspected_unless_the_recorded_guest_carries_it(
+    guests: list[Guest], inspected: list[str]
+) -> None:
+    # Given a recorded reference that resolves to a guest with or without the canonical name, or to nothing.
+    docker = Docker(*guests)
+    client: Any = docker
+    # When the agent's owned guests are read.
+    owned = owned_guest_containers(client, agent("recorded"))
+    # Then, Docker names being unique, only a recorded guest that carries the canonical name spares that inspect.
+    assert docker.container.inspected == inspected
+    assert [guest.id for guest in owned] == [guest.id for guest in guests]
+
+
 def test_owned_guest_carries_what_its_inspect_said_and_never_prints_the_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
