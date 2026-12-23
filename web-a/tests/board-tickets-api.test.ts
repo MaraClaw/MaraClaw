@@ -58,6 +58,15 @@ test('a patch sends the expected version and only the fields it changes, and nul
   assert.ok(seen.slice(1).every((request) => request.url.pathname === `${base}/tickets/${ticketId(1)}`))
 })
 
+test('a patch carries the ticket type and priority only when given', async (t) => {
+  const seen = serve(t, () => Response.json({ ...fullTicket(1, todo), board_version: 8 }))
+
+  await patchBoardTicket(boardId, ticketId(1), { expectedVersion: 1, type: 'story' })
+  await patchBoardTicket(boardId, ticketId(1), { expectedVersion: 2, priority: 'lowest' })
+
+  assert.deepEqual(seen.map((request) => request.body), [{ expected_version: 1, type: 'story' }, { expected_version: 2, priority: 'lowest' }])
+})
+
 test('a move names the target column, the ticket it follows (null for first) and the version it saw', async (t) => {
   const seen = serve(t, () => Response.json({ ticket: fullTicket(1, done, 3), board_version: 10 }))
 

@@ -7,7 +7,7 @@ export type BoardCall = { readonly method: string; readonly path: string; readon
 export type BoardReply = { readonly status: number; readonly json?: unknown }
 
 type BoardRole = 'org_admin' | 'board_admin' | 'board_member'
-type SyntheticBoard = { id: string; name: string; role: BoardRole; version: number; created_at: string }
+type SyntheticBoard = { id: string; name: string; key: string; role: BoardRole; version: number; created_at: string }
 type SyntheticPerson = { user_id: string; email: string; display_name: string; avatar_url: string | null }
 
 const pad = (value: number) => String(value).padStart(2, '0')
@@ -15,6 +15,8 @@ export const boardId = (index: number) => `b${String(index).padStart(7, '0')}-00
 export const personId = (index: number) => `c${String(index).padStart(7, '0')}-0000-4000-8000-000000000000`
 export const personName = (index: number) => `Person ${pad(index)}`
 export const personEmail = (index: number) => `person${pad(index)}@example.test`
+// The engine derives a board's ticket-key prefix from its name; four letters are enough for the views.
+const boardPrefix = (name: string) => name.replace(/[^a-z]/gi, '').slice(0, 4).toUpperCase() || 'BRD'
 
 /**
  * An organization's boards for the org-admin pages and the platform-admin switch. `refuse` makes the next create answer
@@ -35,7 +37,7 @@ export function syntheticBoards(options: {
     user_id: personId(index + 1), email: personEmail(index + 1), display_name: personName(index + 1), avatar_url: null,
   }))
   const boards: SyntheticBoard[] = (options.names ?? []).map((name, index) => ({
-    id: boardId(index + 1), name, role: 'org_admin', version: 1, created_at: '2026-12-01T00:00:00Z',
+    id: boardId(index + 1), name, key: boardPrefix(name), role: 'org_admin', version: 1, created_at: '2026-12-01T00:00:00Z',
   }))
   return {
     enabled: options.enabled ?? true,
@@ -84,7 +86,7 @@ export function boardsReply(state: SyntheticBoards, method: string, url: URL, re
     }
     const { name } = request.postDataJSON() as { name: string }
     if (state.boards.some((board) => board.name === name)) return refusal(409, 'board_name_taken', 'A board with this name already exists')
-    const board: SyntheticBoard = { id: boardId(state.boards.length + 100), name, role: 'org_admin', version: 1, created_at: '2026-12-19T00:00:00Z' }
+    const board: SyntheticBoard = { id: boardId(state.boards.length + 100), name, key: boardPrefix(name), role: 'org_admin', version: 1, created_at: '2026-12-19T00:00:00Z' }
     state.boards = [...state.boards, board]
     state.admins.set(board.id, new Set())
     return reply(board, 201)

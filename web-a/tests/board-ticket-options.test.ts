@@ -151,6 +151,9 @@ test('a new ticket appears at the bottom of its column at once, goes to the serv
   const settled = new MutationObserver(client, createTicketOptions(client, tenant, boardId, versions)).mutate(fresh)
   await until(client, () => ids(keys.doing).includes(ticketId(7)))
   assert.deepEqual(ids(keys.doing), ticketIds(4, 5, 7))
+  // The title-only composer names no type or priority: the card shows what the engine will give it, and no number yet.
+  const optimistic = client.getQueryData<ReturnType<typeof column>>(keys.doing)?.pages[0]?.items.find((item) => item.id === ticketId(7))
+  assert.deepEqual([optimistic?.number, optimistic?.type, optimistic?.priority], [0, 'task', 'medium'])
 
   gate.resolve(Response.json({ ...fullTicket(7, doing, 1, 'New one'), board_version: 10 }, { status: 201 }))
   await settled

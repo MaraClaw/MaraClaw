@@ -3,6 +3,7 @@ import type { QueryClient } from '@tanstack/react-query'
 import {
   appendTicket, insertTicket, removeTicket, replaceTicket, ticketCard, type ColumnPages,
 } from '../lib/board-ordering.ts'
+import { DEFAULT_TICKET_PRIORITY, DEFAULT_TICKET_TYPE } from '../lib/board-ticket-kinds.ts'
 import {
   createBoardComment, createBoardTicket, deleteBoardComment, deleteBoardTicket, moveBoardTicket, patchBoardComment, patchBoardTicket,
   type BoardTicketCardOut, type BoardTicketMoveOut, type BoardTicketWriteOut, type MentionRefIn, type TicketPatch,
@@ -131,9 +132,10 @@ export function createTicketOptions(client: QueryClient, tenant: string | null, 
       const loaded = saved[input.columnId]
       if (loaded !== undefined && loaded.pages.at(-1)?.next_cursor === null) {
         const now = new Date().toISOString()
+        // The engine numbers a ticket when it stores it, so this card has no number (0) until the answer arrives.
         const card: BoardTicketCardOut = {
-          id: input.id, column_id: input.columnId, title: input.title, assignee: null, author_name: input.authorName, version: 1,
-          created_at: now, updated_at: now,
+          id: input.id, column_id: input.columnId, number: 0, type: DEFAULT_TICKET_TYPE, priority: DEFAULT_TICKET_PRIORITY,
+          title: input.title, assignee: null, author_name: input.authorName, version: 1, created_at: now, updated_at: now,
         }
         editColumn(client, tenant, boardId, input.columnId, (pages) => appendTicket(pages, card))
       }

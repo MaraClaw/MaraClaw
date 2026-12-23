@@ -17,7 +17,7 @@ export const userId = '8d6f2a14-0c3b-4b9e-9f27-5e1a7c3d9b62'
 const stamp = '2030-01-01T00:00:00Z'
 
 export function card(n: number, columnId: string, version = 1, title = `Ticket ${n}`): BoardTicketCardOut {
-  return { id: ticketId(n), column_id: columnId, title, assignee: null, author_name: 'Ada', version, created_at: stamp, updated_at: stamp }
+  return { id: ticketId(n), column_id: columnId, number: n, type: 'task', priority: 'medium', title, assignee: null, author_name: 'Ada', version, created_at: stamp, updated_at: stamp }
 }
 
 export function fullTicket(n: number, columnId: string, version = 1, title = `Ticket ${n}`): BoardTicketOut {
