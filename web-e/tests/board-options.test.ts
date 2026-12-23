@@ -14,7 +14,7 @@ const otherBoard = 'c1b8d5f3-66e2-4b54-8b4c-1d2f3e4f5a61'
 const columnId = '3f2c9d51-7b0e-4e0b-8f61-2a6b1c9d7e11'
 const userId = '8d6f2a14-0c3b-4b9e-9f27-5e1a7c3d9b62'
 const person = { user_id: userId, email: 'ada@example.test', display_name: 'Ada', avatar_url: null, role: 'member', is_active: true }
-const status: BoardsStatusOut = { enabled: true, limit: 2, used: 1, items: [{ id: boardId, name: 'Roadmap', version: 1, created_at: '2030-01-01T00:00:00Z', role: 'board_admin' }] }
+const status: BoardsStatusOut = { enabled: true, limit: 2, used: 1, items: [{ id: boardId, name: 'Roadmap', key: 'ROAD', version: 1, created_at: '2030-01-01T00:00:00Z', role: 'board_admin' }] }
 
 function seeded(t: TestContext) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })

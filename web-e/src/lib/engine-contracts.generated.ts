@@ -342,13 +342,21 @@ export const BoardAccessValues = ["org_admin","board_admin","board_member"] as c
 export const BoardAccessSchema = z.intersection(z.union([z.literal("org_admin"), z.literal("board_admin"), z.literal("board_member")]), z.string());
 export type BoardAccess = z.infer<typeof BoardAccessSchema>;
 
-export const BoardOutSchema = z.looseObject({ ["created_at"]: z.iso.datetime({ offset: true, local: true }), ["id"]: z.guid(), ["name"]: z.string(), ["role"]: BoardAccessSchema, ["version"]: z.number().refine(Number.isInteger) });
+export const BoardOutSchema = z.looseObject({ ["created_at"]: z.iso.datetime({ offset: true, local: true }), ["id"]: z.guid(), ["key"]: z.string(), ["name"]: z.string(), ["role"]: BoardAccessSchema, ["version"]: z.number().refine(Number.isInteger) });
 export type BoardOut = z.infer<typeof BoardOutSchema>;
 
 export const BoardRenameSchema = z.strictObject({ ["name"]: z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 100) });
 export type BoardRename = z.infer<typeof BoardRenameSchema>;
 
-export const BoardTicketCreateSchema = z.strictObject({ ["after_id"]: z.union([z.guid(), z.null()]).optional(), ["assignee_id"]: z.union([z.guid(), z.null()]).optional(), ["column_id"]: z.guid(), ["description"]: z.string().refine(value => [...value].length <= 10000).optional(), ["id"]: z.guid(), ["mentions"]: z.array(MentionRefInSchema).max(100).optional(), ["title"]: z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 200) });
+export const BoardTicketPriorityValues = ["highest","high","medium","low","lowest"] as const;
+export const BoardTicketPrioritySchema = z.intersection(z.union([z.literal("highest"), z.literal("high"), z.literal("medium"), z.literal("low"), z.literal("lowest")]), z.string());
+export type BoardTicketPriority = z.infer<typeof BoardTicketPrioritySchema>;
+
+export const BoardTicketTypeValues = ["task","bug","story"] as const;
+export const BoardTicketTypeSchema = z.intersection(z.union([z.literal("task"), z.literal("bug"), z.literal("story")]), z.string());
+export type BoardTicketType = z.infer<typeof BoardTicketTypeSchema>;
+
+export const BoardTicketCreateSchema = z.strictObject({ ["after_id"]: z.union([z.guid(), z.null()]).optional(), ["assignee_id"]: z.union([z.guid(), z.null()]).optional(), ["column_id"]: z.guid(), ["description"]: z.string().refine(value => [...value].length <= 10000).optional(), ["id"]: z.guid(), ["mentions"]: z.array(MentionRefInSchema).max(100).optional(), ["priority"]: BoardTicketPrioritySchema.optional(), ["title"]: z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 200), ["type"]: BoardTicketTypeSchema.optional() });
 export type BoardTicketCreate = z.infer<typeof BoardTicketCreateSchema>;
 
 export const BoardTicketMoveSchema = z.strictObject({ ["after_id"]: z.union([z.guid(), z.null()]), ["expected_version"]: z.number().min(1).refine(Number.isInteger), ["to_column_id"]: z.guid() });
@@ -357,19 +365,19 @@ export type BoardTicketMove = z.infer<typeof BoardTicketMoveSchema>;
 export const BoardTicketAssigneeOutSchema = z.looseObject({ ["avatar_url"]: z.union([z.string(), z.null()]), ["display_name"]: z.string(), ["id"]: z.guid() });
 export type BoardTicketAssigneeOut = z.infer<typeof BoardTicketAssigneeOutSchema>;
 
-export const BoardTicketOutSchema = z.looseObject({ ["assignee"]: z.union([BoardTicketAssigneeOutSchema, z.null()]), ["author_avatar_url"]: z.union([z.string(), z.null()]).optional(), ["author_id"]: z.union([z.guid(), z.null()]), ["author_name"]: z.string(), ["board_id"]: z.guid(), ["column_id"]: z.guid(), ["created_at"]: z.iso.datetime({ offset: true, local: true }), ["description"]: z.string(), ["id"]: z.guid(), ["mentions"]: z.array(BoardMentionOutSchema), ["title"]: z.string(), ["updated_at"]: z.iso.datetime({ offset: true, local: true }), ["version"]: z.number().refine(Number.isInteger) });
+export const BoardTicketOutSchema = z.looseObject({ ["assignee"]: z.union([BoardTicketAssigneeOutSchema, z.null()]), ["author_avatar_url"]: z.union([z.string(), z.null()]).optional(), ["author_id"]: z.union([z.guid(), z.null()]), ["author_name"]: z.string(), ["board_id"]: z.guid(), ["column_id"]: z.guid(), ["created_at"]: z.iso.datetime({ offset: true, local: true }), ["description"]: z.string(), ["id"]: z.guid(), ["mentions"]: z.array(BoardMentionOutSchema), ["number"]: z.number().refine(Number.isInteger), ["priority"]: BoardTicketPrioritySchema, ["title"]: z.string(), ["type"]: BoardTicketTypeSchema, ["updated_at"]: z.iso.datetime({ offset: true, local: true }), ["version"]: z.number().refine(Number.isInteger) });
 export type BoardTicketOut = z.infer<typeof BoardTicketOutSchema>;
 
 export const BoardTicketMoveOutSchema = z.looseObject({ ["board_version"]: z.number().refine(Number.isInteger), ["ticket"]: BoardTicketOutSchema });
 export type BoardTicketMoveOut = z.infer<typeof BoardTicketMoveOutSchema>;
 
-export const BoardTicketPatchSchema = z.strictObject({ ["assignee_id"]: z.union([z.guid(), z.null()]).optional(), ["description"]: z.union([z.string().refine(value => [...value].length <= 10000), z.null()]).optional(), ["expected_version"]: z.number().min(1).refine(Number.isInteger), ["mentions"]: z.array(MentionRefInSchema).max(100).optional(), ["title"]: z.union([z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 200), z.null()]).optional() });
+export const BoardTicketPatchSchema = z.strictObject({ ["assignee_id"]: z.union([z.guid(), z.null()]).optional(), ["description"]: z.union([z.string().refine(value => [...value].length <= 10000), z.null()]).optional(), ["expected_version"]: z.number().min(1).refine(Number.isInteger), ["mentions"]: z.array(MentionRefInSchema).max(100).optional(), ["priority"]: z.union([BoardTicketPrioritySchema, z.null()]).optional(), ["title"]: z.union([z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 200), z.null()]).optional(), ["type"]: z.union([BoardTicketTypeSchema, z.null()]).optional() });
 export type BoardTicketPatch = z.infer<typeof BoardTicketPatchSchema>;
 
-export const BoardTicketWriteOutSchema = z.looseObject({ ["assignee"]: z.union([BoardTicketAssigneeOutSchema, z.null()]), ["author_avatar_url"]: z.union([z.string(), z.null()]).optional(), ["author_id"]: z.union([z.guid(), z.null()]), ["author_name"]: z.string(), ["board_id"]: z.guid(), ["board_version"]: z.number().refine(Number.isInteger), ["column_id"]: z.guid(), ["created_at"]: z.iso.datetime({ offset: true, local: true }), ["description"]: z.string(), ["id"]: z.guid(), ["mentions"]: z.array(BoardMentionOutSchema), ["title"]: z.string(), ["updated_at"]: z.iso.datetime({ offset: true, local: true }), ["version"]: z.number().refine(Number.isInteger) });
+export const BoardTicketWriteOutSchema = z.looseObject({ ["assignee"]: z.union([BoardTicketAssigneeOutSchema, z.null()]), ["author_avatar_url"]: z.union([z.string(), z.null()]).optional(), ["author_id"]: z.union([z.guid(), z.null()]), ["author_name"]: z.string(), ["board_id"]: z.guid(), ["board_version"]: z.number().refine(Number.isInteger), ["column_id"]: z.guid(), ["created_at"]: z.iso.datetime({ offset: true, local: true }), ["description"]: z.string(), ["id"]: z.guid(), ["mentions"]: z.array(BoardMentionOutSchema), ["number"]: z.number().refine(Number.isInteger), ["priority"]: BoardTicketPrioritySchema, ["title"]: z.string(), ["type"]: BoardTicketTypeSchema, ["updated_at"]: z.iso.datetime({ offset: true, local: true }), ["version"]: z.number().refine(Number.isInteger) });
 export type BoardTicketWriteOut = z.infer<typeof BoardTicketWriteOutSchema>;
 
-export const BoardTicketCardOutSchema = z.looseObject({ ["assignee"]: z.union([BoardTicketAssigneeOutSchema, z.null()]), ["author_name"]: z.string(), ["column_id"]: z.guid(), ["created_at"]: z.iso.datetime({ offset: true, local: true }), ["id"]: z.guid(), ["title"]: z.string(), ["updated_at"]: z.iso.datetime({ offset: true, local: true }), ["version"]: z.number().refine(Number.isInteger) });
+export const BoardTicketCardOutSchema = z.looseObject({ ["assignee"]: z.union([BoardTicketAssigneeOutSchema, z.null()]), ["author_name"]: z.string(), ["column_id"]: z.guid(), ["created_at"]: z.iso.datetime({ offset: true, local: true }), ["id"]: z.guid(), ["number"]: z.number().refine(Number.isInteger), ["priority"]: BoardTicketPrioritySchema, ["title"]: z.string(), ["type"]: BoardTicketTypeSchema, ["updated_at"]: z.iso.datetime({ offset: true, local: true }), ["version"]: z.number().refine(Number.isInteger) });
 export type BoardTicketCardOut = z.infer<typeof BoardTicketCardOutSchema>;
 
 export const BoardTicketsPageOutSchema = z.looseObject({ ["board_version"]: z.number().refine(Number.isInteger), ["items"]: z.array(BoardTicketCardOutSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length <= 1024), z.null()]) });

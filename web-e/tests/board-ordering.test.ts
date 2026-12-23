@@ -10,7 +10,7 @@ import type { BoardTicketCardOut, BoardTicketOut, BoardTicketsPageOut } from '..
 const col1 = '3f2c9d51-7b0e-4e0b-8f61-2a6b1c9d7e11'
 const col2 = '4a3d0e62-8c1f-4f1c-9a72-3b7c2d0e8f22'
 const card = (id: string, column = col1): BoardTicketCardOut => ({
-  id, column_id: column, title: `Ticket ${id}`, assignee: null, author_name: 'Ada', version: 1,
+  id, column_id: column, number: 1, type: 'task', priority: 'medium', title: `Ticket ${id}`, assignee: null, author_name: 'Ada', version: 1,
   created_at: '2030-01-01T00:00:00Z', updated_at: '2030-01-01T00:00:00Z',
 })
 const page = (ids: readonly string[], next: string | null = null, column = col1): BoardTicketsPageOut => ({
@@ -116,10 +116,11 @@ test('any paged list of rows with ids shows each row once, first copy wins', () 
 })
 
 test('the card keeps only what a card shows', () => {
+  const shown: BoardTicketCardOut = { ...card('a'), number: 12, type: 'bug', priority: 'high' }
   const full: BoardTicketOut = {
-    ...card('a'), board_id: 'b', author_id: 'u', description: 'long text', mentions: [{ kind: 'user', id: 'u', label: 'Ada' }],
+    ...shown, board_id: 'b', author_id: 'u', description: 'long text', mentions: [{ kind: 'user', id: 'u', label: 'Ada' }],
   }
-  assert.deepEqual(ticketCard(full), card('a'))
+  assert.deepEqual(ticketCard(full), shown)
 })
 
 test('focus returns to the moved card only while its element is on screen', () => {

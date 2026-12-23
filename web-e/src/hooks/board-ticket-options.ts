@@ -4,6 +4,9 @@ import {
   appendTicket, insertTicket, removeTicket, replaceTicket, ticketCard, type ColumnPages,
 } from '../lib/board-ordering.ts'
 import {
+  DEFAULT_TICKET_PRIORITY, DEFAULT_TICKET_TYPE, type BoardTicketPriority, type BoardTicketType,
+} from '../lib/board-ticket-kinds.ts'
+import {
   createBoardComment, createBoardTicket, deleteBoardComment, deleteBoardTicket, moveBoardTicket, patchBoardComment, patchBoardTicket,
   type BoardTicketAssigneeOut, type BoardTicketCardOut, type BoardTicketMoveOut, type BoardTicketWriteOut, type MentionRefIn, type TicketPatch,
 } from '../lib/board-tickets-api.ts'
@@ -123,16 +126,21 @@ export type CreateVariables = {
   readonly assignee?: BoardTicketAssigneeOut
   /** Shown on the card until the server answers with its own copy. */
   readonly authorName: string
+  /** Left out, the engine gives the ticket its default. */
+  readonly type?: BoardTicketType
+  readonly priority?: BoardTicketPriority
 }
 
 /** A new ticket joins the bottom of its column at once when the column is fully loaded; otherwise it appears once the server has placed it. */
 export function createTicketOptions(client: QueryClient, tenant: string | null, boardId: string, versions: VersionStore) {
   return {
-    mutationFn: ({ id, columnId, title, description, mentions, assignee }: CreateVariables) => createBoardTicket(boardId, {
+    mutationFn: ({ id, columnId, title, description, mentions, assignee, type, priority }: CreateVariables) => createBoardTicket(boardId, {
       id, columnId, title,
       ...(description === undefined ? {} : { description }),
       ...(mentions === undefined ? {} : { mentions }),
       ...(assignee === undefined ? {} : { assigneeId: assignee.id }),
+      ...(type === undefined ? {} : { type }),
+      ...(priority === undefined ? {} : { priority }),
     }),
     retry: false,
     onMutate: async (input: CreateVariables): Promise<Snapshots> => {
@@ -141,9 +149,10 @@ export function createTicketOptions(client: QueryClient, tenant: string | null, 
       const loaded = saved[input.columnId]
       if (loaded !== undefined && loaded.pages.at(-1)?.next_cursor === null) {
         const now = new Date().toISOString()
+        // The engine numbers a ticket when it stores it, so this card has no number (0) until the answer arrives.
         const card: BoardTicketCardOut = {
-          id: input.id, column_id: input.columnId, title: input.title, assignee: input.assignee ?? null, author_name: input.authorName, version: 1,
-          created_at: now, updated_at: now,
+          id: input.id, column_id: input.columnId, number: 0, type: input.type ?? DEFAULT_TICKET_TYPE, priority: input.priority ?? DEFAULT_TICKET_PRIORITY,
+          title: input.title, assignee: input.assignee ?? null, author_name: input.authorName, version: 1, created_at: now, updated_at: now,
         }
         editColumn(client, tenant, boardId, input.columnId, (pages) => appendTicket(pages, card))
       }

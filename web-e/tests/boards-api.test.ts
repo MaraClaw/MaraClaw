@@ -13,7 +13,7 @@ import { createTranslator, loadVietnamese } from '../src/lib/i18n/translation.ts
 const boardId = 'b0a7c4e2-55d1-4a43-9a3b-0c1f2d3e4f50'
 const columnId = '3f2c9d51-7b0e-4e0b-8f61-2a6b1c9d7e11'
 const userId = '8d6f2a14-0c3b-4b9e-9f27-5e1a7c3d9b62'
-const board = { id: boardId, name: 'Roadmap', version: 3, created_at: '2030-01-01T00:00:00Z', role: 'board_admin' }
+const board = { id: boardId, name: 'Roadmap', key: 'ROAD', version: 3, created_at: '2030-01-01T00:00:00Z', role: 'board_admin' }
 const member = { user_id: userId, email: 'ada@example.test', display_name: 'Ada', avatar_url: null, role: 'member', is_active: true }
 const candidate = { user_id: userId, email: 'ada@example.test', display_name: 'Ada', avatar_url: null, board_role: null }
 const cursor = 'opaque/+?='

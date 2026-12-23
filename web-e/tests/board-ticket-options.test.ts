@@ -151,6 +151,8 @@ test('a new ticket appears at the bottom of its column at once, goes to the serv
   const settled = new MutationObserver(client, createTicketOptions(client, tenant, boardId, versions)).mutate(fresh)
   await until(client, () => ids(keys.doing).includes(ticketId(7)))
   assert.deepEqual(ids(keys.doing), ticketIds(4, 5, 7))
+  const optimistic = client.getQueryData<ReturnType<typeof column>>(keys.doing)?.pages[0]?.items.find((item) => item.id === ticketId(7))
+  assert.deepEqual([optimistic?.number, optimistic?.type, optimistic?.priority], [0, 'task', 'medium'])
 
   gate.resolve(Response.json({ ...fullTicket(7, doing, 1, 'New one'), board_version: 10 }, { status: 201 }))
   await settled
@@ -178,6 +180,23 @@ test('a new ticket shows the person it is given to on its card before the server
 
   gate.resolve(Response.json({ ...fullTicket(7, doing, 1, 'New one'), board_version: 10 }, { status: 201 }))
   await settled
+})
+
+test('a new ticket goes out with the type and priority chosen for it, and its card shows them before the server answers', async (t) => {
+  const { client, keys, versions, ids } = world(t)
+  const gate = deferred<Response>()
+  const seen = serve(t, () => gate.promise)
+
+  const settled = new MutationObserver(client, createTicketOptions(client, tenant, boardId, versions))
+    .mutate({ id: ticketId(7), columnId: doing, title: 'Crash', authorName: 'Ada', type: 'bug', priority: 'high' })
+  await until(client, () => ids(keys.doing).includes(ticketId(7)))
+
+  const shown = client.getQueryData<ReturnType<typeof column>>(keys.doing)?.pages[0]?.items.find((item) => item.id === ticketId(7))
+  assert.deepEqual([shown?.number, shown?.type, shown?.priority], [0, 'bug', 'high'])
+
+  gate.resolve(Response.json({ ...fullTicket(7, doing, 1, 'Crash'), board_version: 10 }, { status: 201 }))
+  await settled
+  assert.deepEqual(seen.map((request) => request.body), [{ id: ticketId(7), column_id: doing, title: 'Crash', type: 'bug', priority: 'high' }])
 })
 
 test('a new ticket sends its description, the people it names and its assignee id to the server', async (t) => {

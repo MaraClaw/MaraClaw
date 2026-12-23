@@ -116,8 +116,8 @@ export const distinctTickets: (pages: readonly BoardTicketsPageOut[] | undefined
 
 /** A full ticket cut down to what its card shows. */
 export function ticketCard(ticket: BoardTicketOut): BoardTicketCardOut {
-  const { id, column_id, title, assignee, author_name, version, created_at, updated_at } = ticket
-  return { id, column_id, title, assignee, author_name, version, created_at, updated_at }
+  const { id, column_id, number, type, priority, title, assignee, author_name, version, created_at, updated_at } = ticket
+  return { id, column_id, number, type, priority, title, assignee, author_name, version, created_at, updated_at }
 }
 
 /** The ticket to focus after a render: the one just moved, once its card is back on screen (the virtualizer may have rebuilt it). */
