@@ -7,7 +7,7 @@ import type { VersionStore } from '@/lib/board-versions'
 
 /**
  * Keeps an open board current: one cheap read of the board's version every ten to fifteen seconds. A newer version
- * (someone else's change) reads every loaded column again; an idle board sends nothing else. A board that is gone or
+ * (someone else's change) reads the columns, their loaded tickets and the open ticket again; an idle board sends nothing else. A board that is gone or
  * turned off ends the poll and refreshes what the page shows about it.
  */
 export function useBoardPoll(tenant: string | null, boardId: string, versions: VersionStore) {
