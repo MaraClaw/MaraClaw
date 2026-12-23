@@ -42,7 +42,7 @@ export function BoardColumnsSettings({ board }: { readonly board: BoardOut }) {
   const list = useRef<HTMLOListElement>(null)
   const returnFocus = useRef<string | null>(null)
   const moved = useRef<{ readonly id: string; readonly direction: 'up' | 'down' } | null>(null)
-  const previousCount = useRef(items.length)
+  const deleted = useRef<string | null>(null)
   const nameId = useId()
   const nameProblemId = useId()
 
@@ -65,11 +65,12 @@ export function BoardColumnsSettings({ board }: { readonly board: BoardOut }) {
     ;(same && !same.disabled ? same : other)?.focus()
   }, [columns.data, move.isPending])
 
-  // A deleted column takes its row with it, so focus moves to the list's heading.
+  // A column deleted here takes its row with it, so focus moves to the list's heading; one deleted elsewhere leaves focus alone.
   useEffect(() => {
-    if (items.length < previousCount.current) heading.current?.focus()
-    previousCount.current = items.length
-  }, [items.length])
+    if (deleted.current === null || columns.data?.items.some((column) => column.id === deleted.current)) return
+    deleted.current = null
+    heading.current?.focus()
+  }, [columns.data])
 
   function close(selector: string | null) {
     returnFocus.current = selector
@@ -115,9 +116,11 @@ export function BoardColumnsSettings({ board }: { readonly board: BoardOut }) {
 
   function deleteColumn(columnId: string, moveTo?: string) {
     setProblem(null)
+    deleted.current = columnId
     remove.mutate(moveTo === undefined ? { columnId } : { columnId, moveTo }, {
       onSuccess() { setOpen(null); setAnnouncement(t('Column deleted.')) },
       onError(error) {
+        deleted.current = null
         // A column with tickets asks where they go instead of failing.
         if (boardFailure(error).code === 'column_not_empty') return setOpen({ id: columnId, mode: 'delete-target' })
         setProblem({ id: columnId, message: boardFailureMessage(error, 'delete-column', t) })

@@ -159,6 +159,29 @@ test('a change another person makes shows up on the next poll without a reload',
   expect(ticketPageReads(calls).length).toBeGreaterThanOrEqual(2)
 })
 
+test('a column someone else deletes leaves focus in the settings field being typed in', async ({ page, api }) => {
+  await page.clock.install()
+  const { boards, calls, world } = boardView([brief, ship])
+  api.boards = boards
+  await page.goto(boardUrl)
+  await expect(card(column(page, 'To do'), 'Write the brief')).toBeVisible()
+  await expect.poll(() => calls.filter(isVersionRead).length).toBeGreaterThanOrEqual(1)
+  await page.getByRole('button', { name: 'Board settings', exact: true }).click()
+  const settings = page.getByRole('dialog', { name: 'Board settings' })
+  await settings.getByRole('tab', { name: 'Columns', exact: true }).click()
+  await expect(settings.locator('[data-column-row]')).toHaveCount(3)
+  const name = settings.getByLabel('New column name', { exact: true })
+  await name.fill('Rev')
+
+  world.columns = world.columns.filter((item) => item.id !== columnId(3))
+  world.bump(brief.id, {})
+  await nextPoll(page, calls)
+  await expect(settings.locator('[data-column-row]')).toHaveCount(2)
+
+  await expect(name).toBeFocused()
+  await expect(name).toHaveValue('Rev')
+})
+
 test('S14.1 typing @ in a comment opens a combobox, Enter picks the highlighted person and the post names them by id', async ({ page, api }) => {
   const { boards, calls, world } = boardView([brief])
   api.boards = boards
