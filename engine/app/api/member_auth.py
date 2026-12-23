@@ -1,9 +1,10 @@
 """Member auth routes select their audience before invoking shared record flows."""
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, status
+from fastapi.security import HTTPAuthorizationCredentials
 
 from app.api import auth
-from app.core.security import get_authenticated_user, get_current_user
+from app.core.security import get_current_user, load_user_from_access_token, security
 from app.records.user import UserRecord
 from app.schemas.member_auth import MemberAuthUser, MemberRegisterInitResponse, MemberTokenResponse
 from app.schemas.schemas import (
@@ -22,9 +23,13 @@ from app.services.auth_throttle import throttle_sign_in
 router = APIRouter(prefix="/member/auth", tags=["member-auth"])
 
 
-async def get_member_user(current_user: UserRecord = Depends(get_authenticated_user)) -> UserRecord:
-    require_member_user(current_user)
-    return current_user
+async def get_member_user(credentials: HTTPAuthorizationCredentials = Depends(security)) -> UserRecord:
+    """The bearer's membership as SQL has it now: a session snapshot may still miss a promotion or a company move."""
+    user = await load_user_from_access_token(
+        credentials.credentials, require_active=False, enforce_password_change=False, fresh=True
+    )
+    require_member_user(user)
+    return user
 
 
 async def get_current_member(current_user: UserRecord = Depends(get_current_user)) -> UserRecord:
