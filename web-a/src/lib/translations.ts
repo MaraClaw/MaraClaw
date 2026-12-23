@@ -1873,8 +1873,6 @@ export const vietnamese = {
   'Add': 'Thêm',
   'Load more': 'Tải thêm',
   'Ticket': 'Thẻ',
-  'Ticket details': 'Chi tiết thẻ',
-  'In {column}. Added by {name} on {date}.': 'Trong {column}. Do {name} thêm vào {date}.',
   'Priority': 'Độ ưu tiên',
   'Task': 'Nhiệm vụ',
   'Bug': 'Lỗi',
