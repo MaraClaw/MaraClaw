@@ -40,6 +40,10 @@ class InterceptHandler(logging.Handler):
 
     @override
     def emit(self, record: logging.LogRecord) -> None:
+        service = get_logging_service()
+        level = coerce_level(record.levelname)
+        if not service.is_enabled_for(level):
+            return
         try:
             message = record.getMessage()
         except TypeError, ValueError:
@@ -49,8 +53,8 @@ class InterceptHandler(logging.Handler):
 
         exc = _logged_exception(record.exc_info)
 
-        get_logging_service().emit(
-            coerce_level(record.levelname),
+        service.emit(
+            level,
             message,
             (),
             {},
