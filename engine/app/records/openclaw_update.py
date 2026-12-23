@@ -23,7 +23,11 @@ ACTIVE_RUN_STATES: tuple[RunState, ...] = ("pending", "cutover")
 
 
 class RunJournal(TypedDict):
-    """Everything recovery needs to undo a cutover, written before each mutation."""
+    """Everything recovery needs to undo a cutover, written before each mutation.
+
+    ``artifacts_removed_at`` is the exception: it is written after a successful upgrade, once the parked guest and the
+    snapshot are gone, and plays no part in undoing it.
+    """
 
     target_image_id: NotRequired[str]
     old_container_id: NotRequired[str]
@@ -33,6 +37,7 @@ class RunJournal(TypedDict):
     parked_name: NotRequired[str]
     snapshot_dir: NotRequired[str]
     new_container_id: NotRequired[str]
+    artifacts_removed_at: NotRequired[str]
 
 
 _JOURNAL = TypeAdapter(RunJournal)
