@@ -932,10 +932,10 @@ async def test_reconcile_holds_exclusive_lock_through_both_removals(
         observed.append("container")
         remove(docker, reference)
 
-    def drop_locked(agent_dir: Path, run_id: uuid.UUID) -> None:
+    def drop_locked(agent_dir: Path, run_id: uuid.UUID, *, strict: bool) -> None:
         _assert_exclusive_workspace_lock(agent_dir)
         observed.append("snapshot")
-        drop_snapshot(agent_dir, run_id)
+        drop_snapshot(agent_dir, run_id, strict=strict)
 
     monkeypatch.setattr(FakeDocker, "remove", remove_locked)
     monkeypatch.setattr(executor_module, "drop_snapshot", drop_locked)
@@ -991,7 +991,7 @@ async def test_reconcile_retries_a_logged_cleanup_failure(
     def refuse_remove(_docker: FakeDocker, _reference: str) -> None:
         raise DockerException(["docker", "remove"], 1)
 
-    def refuse_drop(_agent_dir: Path, _run_id: uuid.UUID) -> None:
+    def refuse_drop(_agent_dir: Path, _run_id: uuid.UUID, *, strict: bool) -> None:
         raise OSError("snapshot temporarily unavailable")
 
     with monkeypatch.context() as patch:
@@ -1010,6 +1010,37 @@ async def test_reconcile_retries_a_logged_cleanup_failure(
     assert not snapshot_path(h.agent_dir, h.run.id).exists()
     assert h.stored_run.state == "succeeded"
     assert "artifacts_removed_at" in h.stored_run.journal
+
+
+async def test_reconcile_does_not_read_a_failed_snapshot_lookup_as_removed(leaked: Harness) -> None:
+    # Given the snapshots' directory is a symlink loop, so that looking anything up in it fails.
+    h = leaked
+    snapshots = snapshot_path(h.agent_dir, h.run.id).parent
+    aside = snapshots.rename(snapshots.with_name("aside"))
+    snapshots.symlink_to(snapshots)
+    # When the sweep comes to drop the snapshot.
+    await h.executor.reconcile_success_artifacts()
+    # Then the failure is not taken for "already gone", so the run stays unmarked.
+    assert "artifacts_removed_at" not in h.stored_run.journal
+    # When the directory can be read again and a later sweep retries.
+    snapshots.unlink()
+    _ = aside.rename(snapshots)
+    await UpgradeExecutor(h.store, h.docker, h.manager).reconcile_success_artifacts()
+    # Then the snapshot is removed and the run is marked.
+    assert not snapshot_path(h.agent_dir, h.run.id).exists()
+    assert "artifacts_removed_at" in h.stored_run.journal
+
+
+async def test_a_failed_snapshot_lookup_does_not_fail_a_rollback(h: Harness) -> None:
+    # Given the snapshots' directory is a symlink loop, so the cutover can neither copy into it nor look anything up.
+    snapshots = snapshot_path(h.agent_dir, h.run.id).parent
+    snapshots.symlink_to(snapshots)
+    # When the upgrade fails at the copy and is rolled back.
+    await h.executor.process(h.run.id)
+    # Then the original guest serves again and the agent is not reported as broken.
+    assert (h.stored_run.state, h.stored_run.failure_code) == ("failed", "cutover_failed")
+    assert h.stored_agent.status == "running"
+    assert h.docker.containers["old-id"].running
 
 
 async def test_post_publication_store_error_never_rolls_back_success(

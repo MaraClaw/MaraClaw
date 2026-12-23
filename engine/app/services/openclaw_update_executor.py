@@ -440,7 +440,7 @@ class UpgradeExecutor:
         removed = True
         for cleanup in (
             lambda: self._remove_owned(run, agent.container_id if agent is not None else None),
-            lambda: self._files(drop_snapshot, agent_dir, run.id),
+            lambda: self._files(partial(drop_snapshot, strict=True), agent_dir, run.id),
         ):
             try:
                 await cleanup()
