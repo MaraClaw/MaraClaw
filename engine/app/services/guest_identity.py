@@ -6,7 +6,7 @@ from typing import Final, final, override
 from uuid import UUID
 
 from pywhales import Container, DockerClient
-from pywhales.components.container.models import ContainerConfig, NetworkSettings
+from pywhales.components.container.models import ContainerConfig, ContainerState, NetworkSettings
 from pywhales.exceptions import NoSuchContainer
 
 from app.records.agent import AgentRecord
@@ -59,6 +59,17 @@ def oauth_doctor_container_name(agent_id: UUID) -> str:
 def require_guest_owner(agent_id: UUID, reference: str, actual_agent_id: str | None) -> None:
     if actual_agent_id != str(agent_id):
         raise GuestOwnershipError(agent_id, reference, actual_agent_id)
+
+
+def guest_is_down(state: ContainerState | None) -> bool:
+    """A missing or unclear state counts as up."""
+    return (
+        state is not None
+        and state.status in ("created", "exited", "dead")
+        and state.running is False
+        and state.restarting is False
+        and state.paused is False
+    )
 
 
 def inspect_guest_container(client: DockerClient, reference: str) -> Container:

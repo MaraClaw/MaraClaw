@@ -11,6 +11,7 @@ import anyio
 import pytest
 from pywhales import ClientNotFoundError
 from pywhales.client_config import ParsingError
+from pywhales.components.container.models import ContainerState
 
 from app.core.domain.agents import AgentStatus
 from app.records.agent import AgentRecord
@@ -18,7 +19,7 @@ from app.records.agent_deletion_cleanup import AgentDeletionCleanupRecord
 from app.services import agent_deletion_cleanup, agent_stops, company_transfer_cleanup
 from app.services.agent_deletion_history import FetchPieces
 from app.services.agent_setup_lock import setup_workspace_lock
-from app.services.guest_identity import GuestOwnershipError
+from app.services.guest_identity import GuestOwnershipError, guest_is_down
 
 
 @pytest.fixture(autouse=True)
@@ -248,3 +249,24 @@ async def test_foreign_deleted_guest_keeps_workspace_and_continues(
     await agent_stops.teardown_deleted_agents([agent_stops.AgentTeardown(agent) for agent in (first, second)])
     # Then the foreign writer blocks its archive but not the next agent's cleanup.
     assert archived == [second.id]
+
+
+def clear_state(status: str) -> ContainerState:
+    return ContainerState(status=status, running=False, paused=False, restarting=False)
+
+
+@pytest.mark.parametrize(
+    ("state", "down"),
+    [
+        *((clear_state(status), True) for status in ("created", "exited", "dead")),
+        *((clear_state(status), False) for status in ("running", "paused", "restarting", "removing")),
+        *(
+            (clear_state("exited").model_copy(update={flag: value}), False)
+            for flag in ("running", "paused", "restarting")
+            for value in (None, True)
+        ),
+        (None, False),
+    ],
+)
+def test_guest_is_down_requires_a_clear_state(state: ContainerState | None, down: bool) -> None:
+    assert guest_is_down(state) is down
