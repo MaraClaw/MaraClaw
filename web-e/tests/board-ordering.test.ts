@@ -55,6 +55,12 @@ test('moving to another column lands at its bottom, or at the top of an empty on
   assert.deepEqual(planMove({ kind: 'column', columnId: 'unloaded' }, ticket, columns), { toColumnId: 'unloaded', afterId: null, position: 1, count: 1 })
 })
 
+test('a move to a column that already lists the card never puts it behind itself', () => {
+  // The mover still holds a copy from before someone else moved the ticket to col2.
+  const columns = { [col1]: ['b'], [col2]: ['x', 'a'] }
+  assert.deepEqual(planMove({ kind: 'column', columnId: col2 }, { id: 'a', columnId: col1 }, columns), { toColumnId: col2, afterId: 'x', position: 2, count: 2 })
+})
+
 test('the pointer picks the slot whose middle it has not passed, and the slot below the last row past the end', () => {
   const rows = [{ index: 30, start: 2640, size: 80 }, { index: 31, start: 2728, size: 80 }]
   assert.equal(dropSlot(2600, rows), 30)
