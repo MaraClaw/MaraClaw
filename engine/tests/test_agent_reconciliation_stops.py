@@ -13,7 +13,7 @@ import anyio
 import pytest
 from pywhales import ClientNotFoundError
 from pywhales.client_config import ParsingError
-from pywhales.components.container.models import ContainerConfig, ContainerHostConfig, ContainerState
+from pywhales.components.container.models import ContainerConfig, ContainerHostConfig, ContainerState, Mount
 from pywhales.exceptions import DockerException, NoSuchContainer
 
 from app.core.domain.agents import AgentStatus
@@ -301,6 +301,8 @@ class Guest:
     config: ContainerConfig
     state: ContainerState | None
     host_config: ContainerHostConfig | None = None
+    mounts: list[Mount] | None = None
+    image: str | None = None
 
 
 def owned_guest(agent: AgentRecord, status: str, container_id: str | None = None) -> Guest:

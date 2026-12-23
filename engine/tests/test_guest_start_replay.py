@@ -671,7 +671,13 @@ async def test_the_doctor_runs_under_the_agents_own_name_and_a_label_no_ownershi
     assert AGENT_LABEL not in labels
     # And the engine's reader of the guest label sees no owner on it, so no guest scan counts it as the agent's guest.
     stranger = SimpleNamespace(
-        id="doctor-1", name=kwargs["name"], config=SimpleNamespace(labels=labels), host_config=None
+        id="doctor-1",
+        name=kwargs["name"],
+        config=SimpleNamespace(labels=labels),
+        host_config=None,
+        state=None,
+        mounts=None,
+        image=None,
     )
     client: Any = SimpleNamespace(container=SimpleNamespace(inspect=lambda _reference: stranger))
     identity = guest_identity._inspect(client, kwargs["name"])

@@ -1000,7 +1000,15 @@ async def test_the_oauth_doctor_has_its_own_name_and_a_label_no_ownership_reader
     labels = doctor_kwargs["labels"]
     assert isinstance(labels, dict)
     assert AGENT_LABEL not in labels
-    doctor = SimpleNamespace(id="doctor-1", name=name, config=SimpleNamespace(labels=labels), host_config=None)
+    doctor = SimpleNamespace(
+        id="doctor-1",
+        name=name,
+        config=SimpleNamespace(labels=labels),
+        host_config=None,
+        state=None,
+        mounts=None,
+        image=None,
+    )
     client: Any = SimpleNamespace(container=SimpleNamespace(inspect=lambda _reference: doctor))
     identity = guest_identity._inspect(client, name)
     assert identity is not None
@@ -1304,6 +1312,9 @@ async def test_start_container_writes_openclaw_config_at_state_root_and_passes_e
             name=f"maraclaw-agent-{str(agent_id)[:8]}",
             config=SimpleNamespace(labels={"maraclaw.agent_id": str(agent_id)}),
             host_config=SimpleNamespace(port_bindings={}),
+            state=None,
+            mounts=None,
+            image=None,
         )
     )
     monkeypatch.setattr(manager, "docker_client", docker_client, raising=False)
@@ -1477,6 +1488,9 @@ async def test_stop_container_clears_status_and_container_id_when_container_miss
             name="legacy-name",
             config=SimpleNamespace(labels={"maraclaw.agent_id": str(agent_id)}),
             host_config=SimpleNamespace(port_bindings={}),
+            state=None,
+            mounts=None,
+            image=None,
         ),
         stop_error=FakeNoSuchContainerError("missing"),
     )
@@ -1509,6 +1523,9 @@ async def test_remove_container_clears_only_container_id_when_container_missing(
             name="legacy-name",
             config=SimpleNamespace(labels={"maraclaw.agent_id": str(agent_id)}),
             host_config=SimpleNamespace(port_bindings={}),
+            state=None,
+            mounts=None,
+            image=None,
         ),
         stop_error=FakeNoSuchContainerError("missing"),
     )
@@ -1538,6 +1555,9 @@ async def test_stop_and_remove_container_use_pywhales_api_stop_time_and_remove(m
             name="legacy-name",
             config=SimpleNamespace(labels={"maraclaw.agent_id": str(agent.id)}),
             host_config=SimpleNamespace(port_bindings={}),
+            state=None,
+            mounts=None,
+            image=None,
         )
     )
     monkeypatch.setattr(manager, "docker_client", docker_client, raising=False)

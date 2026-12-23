@@ -12,6 +12,7 @@ class Guest:
     name: str
     owner: str | None
     published_port: str | None = None
+    status: str = "running"
 
 
 class Containers:
@@ -19,11 +20,13 @@ class Containers:
         self.guests = {guest.id: guest for guest in guests}
         self.calls: list[tuple[str, str]] = []
         self.threads: list[int] = []
+        self.inspected: list[str] = []
 
     def inspect(self, reference: str) -> SimpleNamespace:
         import threading
 
         self.threads.append(threading.get_ident())
+        self.inspected.append(reference)
         for guest in self.guests.values():
             if reference in (guest.id, guest.name):
                 labels = {"maraclaw.agent_id": guest.owner} if guest.owner is not None else {}
@@ -34,6 +37,9 @@ class Containers:
                     host_config=SimpleNamespace(
                         port_bindings={"18789/tcp": [SimpleNamespace(host_port=guest.published_port)]}
                     ),
+                    state=SimpleNamespace(status=guest.status, running=guest.status == "running", restarting=False),
+                    mounts=[SimpleNamespace(destination="/home/node/custom-state")],
+                    image="sha256:guest",
                 )
         raise NoSuchContainer(["docker", "inspect", reference], 1)
 

@@ -367,6 +367,9 @@ async def test_actual_docker_stop_runs_off_event_loop(monkeypatch):
         name=f"maraclaw-agent-{agent.id}",
         config=SimpleNamespace(labels={"maraclaw.agent_id": str(agent.id)}),
         host_config=SimpleNamespace(port_bindings={}),
+        state=None,
+        mounts=None,
+        image=None,
     )
     monkeypatch.setattr(
         agent_manager,
