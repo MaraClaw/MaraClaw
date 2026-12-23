@@ -16,10 +16,11 @@ type Snapshots = Readonly<Record<string, ColumnPages | undefined>>
 
 const distinct = (ids: readonly string[]) => [...new Set(ids)]
 
-// A change starts: whatever the board poll or a column read is fetching shows the board from before it, so it is cancelled.
-async function cancelReads(client: QueryClient, tenant: string | null, boardId: string, columnIds: readonly string[]) {
+// A change starts: whatever the board poll, a column read or a read of the changed ticket is fetching shows the board from before it, so it is cancelled.
+async function cancelReads(client: QueryClient, tenant: string | null, boardId: string, columnIds: readonly string[], ticketId?: string) {
   await Promise.all([
     client.cancelQueries({ queryKey: boardKeys.version(tenant, boardId) }),
+    ticketId === undefined ? undefined : client.cancelQueries({ queryKey: boardKeys.ticket(tenant, boardId, ticketId) }),
     ...distinct(columnIds).map((columnId) => client.cancelQueries({ queryKey: boardKeys.tickets(tenant, boardId, columnId) })),
   ])
 }
@@ -91,7 +92,7 @@ export function moveTicketOptions(client: QueryClient, tenant: string | null, bo
     retry: false,
     onMutate: async (move: MoveVariables): Promise<Snapshots> => {
       const columns = [move.fromColumnId, move.toColumnId]
-      await cancelReads(client, tenant, boardId, columns)
+      await cancelReads(client, tenant, boardId, columns, move.ticketId)
       const saved = snapshot(client, tenant, boardId, columns)
       applyMove(client, tenant, boardId, move)
       return saved
@@ -170,7 +171,7 @@ export function updateTicketOptions(client: QueryClient, tenant: string | null, 
   return {
     mutationFn: ({ ticketId, patch }: UpdateVariables) => patchBoardTicket(boardId, ticketId, patch),
     retry: false,
-    onMutate: ({ columnId }: UpdateVariables) => cancelReads(client, tenant, boardId, [columnId]),
+    onMutate: ({ columnId, ticketId }: UpdateVariables) => cancelReads(client, tenant, boardId, [columnId], ticketId),
     onSuccess: (data: BoardTicketWriteOut, { columnId }: UpdateVariables) => {
       const { ticket, boardVersion } = withoutVersion(data)
       versions.apply((tracker) => noteOwnWrite(tracker, boardVersion))
