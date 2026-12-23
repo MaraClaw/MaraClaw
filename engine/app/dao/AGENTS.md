@@ -4,7 +4,7 @@ Pure-psycopg repositories returning `app.records` dataclasses.
 
 ## Rules
 
-- `async with self.session() as db` → `DbConnection` (joins `connection_ctx`).
+- `async with self.session() as db` → `DbConnection` (joins `connection_ctx`). `self.read_session()` is for a method that runs one plain `SELECT` without a row lock: outside a bound connection it runs that statement without a transaction (`single_read_ctx`, see `../db/AGENTS.md`). `self.session()` stays the default.
 - Use `get_many(ids)` / `ANY(%(ids)s)` instead of looping `get()`.
 - Parameterized SQL only (`%(name)s`). No SQLAlchemy.
 - `BaseDAO.create` fills missing columns from the record dataclass **only if** `record_factory` is `Record.from_row` (not a lambda). `None` defaults are skipped so Postgres `DEFAULT now()` can apply.
