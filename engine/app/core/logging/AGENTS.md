@@ -12,7 +12,7 @@ Process-wide logging service. Application modules import `logger` from here, nev
 
 ## Performance
 
-- Level is checked before message formatting and caller capture.
+- Level is checked before message formatting and caller capture. This also holds for library records: the root logger takes the level of the service, and `InterceptHandler` checks it again before formatting.
 - A bounded queue (`LOG_QUEUE_SIZE`, default 8192) plus a daemon writer thread keep stdout I/O off the event loop. Overflow is dropped and counted.
 - Missing trace ids render as `-`. Do not allocate a UUID per line.
 - Exception tracebacks are rendered on the writer thread.
