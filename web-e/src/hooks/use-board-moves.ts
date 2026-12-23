@@ -10,14 +10,20 @@ import { useTranslation } from '@/hooks/use-translation'
 import { distinctTickets, dropPlan, planMove, type BoardMove, type ColumnPages, type MovePlan } from '@/lib/board-ordering'
 import type { ColumnDrop, TicketDrag } from '@/lib/board-drag'
 import { boardTicketsOptions } from '@/lib/board-tickets-query'
-import type { BoardTicketCardOut } from '@/lib/board-tickets-api'
+import type { BoardTicketCardOut, BoardTicketOut } from '@/lib/board-tickets-api'
 import type { VersionStore } from '@/lib/board-versions'
 import type { BoardColumnOut } from '@/lib/boards-api'
 import { boardFailureMessage } from '@/lib/boards-messages'
 import { boardKeys } from '@/lib/boards-query'
 
-/** The card control that is to take keyboard focus once it is on screen in `columnId`'s list: the move menu's button after a move, the card's own button after its sheet closes. */
+/** The card control that is to take keyboard focus once it is on screen in `columnId`'s list: the move menu's button after a move, the card's own button after its window closes. */
 export type FocusRequest = { readonly ticketId: string; readonly columnId: string; readonly part: 'move' | 'open' }
+
+/**
+ * Passed by a caller that keeps keyboard focus itself (the ticket window): no focus is asked for on a card, and the caller
+ * hears how the move ended. `onFailed` gets null when there was nothing to move.
+ */
+export type MoveReport = { readonly onSaved: (ticket: BoardTicketOut) => void; readonly onFailed: (error: unknown) => void }
 
 /** Where a card sits in its column's loaded tickets, and whether more are still to load. */
 export type TicketPosition = { readonly index: number; readonly count: number; readonly more: boolean }
@@ -58,41 +64,48 @@ export function useBoardMoves(args: Args) {
     return { index: ids.indexOf(ticket.id), count: ids.length, more: pagesOf(ticket.column_id)?.pages.at(-1)?.next_cursor != null }
   })
 
-  const submit = useStableCallback((ticket: BoardTicketCardOut, plan: MovePlan) => {
+  const submit = useStableCallback((ticket: BoardTicketCardOut, plan: MovePlan, report?: MoveReport) => {
     const complete = pagesOf(plan.toColumnId)?.pages.at(-1)?.next_cursor == null
     const column = columns.find((entry) => entry.id === plan.toColumnId)?.name ?? ''
-    setFocusRequest({ ticketId: ticket.id, columnId: plan.toColumnId, part: 'move' })
-    mutation.mutate(
+    if (report === undefined) setFocusRequest({ ticketId: ticket.id, columnId: plan.toColumnId, part: 'move' })
+    // Awaited rather than given callbacks: two moves can be on their way at once, and only the later one's callbacks would run.
+    mutation.mutateAsync(
       { ticketId: ticket.id, fromColumnId: ticket.column_id, toColumnId: plan.toColumnId, afterId: plan.afterId, expectedVersion: ticket.version },
-      {
-        onSuccess: () => {
-          const values = { title: ticket.title, column, position: plan.position, count: plan.count }
-          announce(complete
-            ? translate('Moved "{title}" to {column}, position {position} of {count}', values)
-            : translate('Moved "{title}" to {column}, position {position}', values))
-        },
-        onError: (error) => {
-          setFocusRequest({ ticketId: ticket.id, columnId: ticket.column_id, part: 'move' })
-          toast.error(boardFailureMessage(error, 'move-ticket', translate))
-        },
+    ).then(
+      ({ ticket: saved }) => {
+        const values = { title: ticket.title, column, position: plan.position, count: plan.count }
+        announce(complete
+          ? translate('Moved "{title}" to {column}, position {position} of {count}', values)
+          : translate('Moved "{title}" to {column}, position {position}', values))
+        report?.onSaved(saved)
+      },
+      (error: unknown) => {
+        // A session that has since been replaced has nothing left to be told.
+        if (!scope.isCurrent()) return
+        if (report === undefined) setFocusRequest({ ticketId: ticket.id, columnId: ticket.column_id, part: 'move' })
+        toast.error(boardFailureMessage(error, 'move-ticket', translate))
+        report?.onFailed(error)
       },
     )
   })
 
-  /** The menu's moves, which stand in for dragging. */
-  const moveTicket = useStableCallback(async (ticket: BoardTicketCardOut, move: BoardMove) => {
+  /** The menu's moves, which stand in for dragging, and the window's change of status. */
+  const moveTicket = useStableCallback(async (ticket: BoardTicketCardOut, move: BoardMove, report?: MoveReport) => {
     if (NEEDS_WHOLE_COLUMN.has(move.kind)) {
       try {
         await scope.run(() => loadAllPages(scope.client, args, move.kind === 'column' ? move.columnId : ticket.column_id))
       } catch (error) {
-        scope.rethrowCurrent(error)
+        // A session that has since been replaced has nothing left to be told.
+        if (!scope.isCurrent()) return
         toast.error(boardFailureMessage(error, 'load-tickets', translate))
+        report?.onFailed(error)
         return
       }
     }
     const ids = Object.fromEntries(columns.map((column) => [column.id, idsOf(column.id)]))
     const plan = planMove(move, { id: ticket.id, columnId: ticket.column_id }, ids)
-    if (plan !== null) submit(ticket, plan)
+    if (plan === null) report?.onFailed(null)
+    else submit(ticket, plan, report)
   })
 
   /** A card dropped on a column by the pointer. */
