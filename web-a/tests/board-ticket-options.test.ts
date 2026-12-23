@@ -103,22 +103,43 @@ test('a conflict that shows the ticket in a third column removes the stale copy 
   assert.deepEqual(invalidated(), ['done', 'doing', 'todo'].sort())
 })
 
-test('starting a move cancels the board poll and the reads of its two columns, and leaves every other read running', async (t) => {
-  const { client, keys, versions } = world(t)
-  const versionKey = boardKeys.version(tenant, boardId)
+// Starts one read per key and records which of them a change cancels.
+function running(client: QueryClient, keys: Readonly<Record<string, QueryKey>>) {
   const aborted = new Set<string>()
-  const running = (name: string, queryKey: QueryKey) => client.fetchQuery({
+  const reads = Object.entries(keys).map(([name, queryKey]) => client.fetchQuery({
     queryKey, staleTime: 0,
     queryFn: ({ signal }) => new Promise<null>((resolve) => { signal.addEventListener('abort', () => { aborted.add(name); resolve(null) }) }),
-  }).catch(() => undefined)
-  const reads = [running('version', versionKey), running('todo', keys.todo), running('doing', keys.doing), running('done', keys.done)]
+  }).catch(() => undefined))
+  return { aborted: () => [...aborted].sort(), settle: async () => { await client.cancelQueries(); await Promise.all(reads) } }
+}
+
+test('starting a move cancels the board poll, the reads of its two columns and the read of the moved ticket, and leaves every other read running', async (t) => {
+  const { client, keys, versions } = world(t)
+  const reads = running(client, {
+    version: boardKeys.version(tenant, boardId), todo: keys.todo, doing: keys.doing, done: keys.done,
+    ticket: boardKeys.ticket(tenant, boardId, ticketId(1)), otherTicket: boardKeys.ticket(tenant, boardId, ticketId(2)),
+  })
   serve(t, () => Response.json({ ticket: fullTicket(1, doing, 2), board_version: 9 }))
 
   await new MutationObserver(client, moveTicketOptions(client, tenant, boardId, versions)).mutate(moveOne)
 
-  assert.deepEqual([...aborted].sort(), ['doing', 'todo', 'version'])
-  await client.cancelQueries()
-  await Promise.all(reads)
+  assert.deepEqual(reads.aborted(), ['doing', 'ticket', 'todo', 'version'])
+  await reads.settle()
+})
+
+test('starting a save cancels the read of the saved ticket, so an older copy cannot land on top of the answer', async (t) => {
+  const { client, keys, versions } = world(t)
+  const reads = running(client, {
+    version: boardKeys.version(tenant, boardId), todo: keys.todo, doing: keys.doing,
+    ticket: boardKeys.ticket(tenant, boardId, ticketId(1)), otherTicket: boardKeys.ticket(tenant, boardId, ticketId(2)),
+  })
+  serve(t, () => Response.json({ ...fullTicket(1, todo, 2, 'Renamed'), board_version: 11 }))
+
+  await new MutationObserver(client, updateTicketOptions(client, tenant, boardId, versions))
+    .mutate({ ticketId: ticketId(1), columnId: todo, patch: { expectedVersion: 1, title: 'Renamed' } })
+
+  assert.deepEqual(reads.aborted(), ['ticket', 'todo', 'version'])
+  await reads.settle()
 })
 
 test('a new ticket appears at the bottom of its column at once, goes to the server under its own id, and is dropped again when refused', async (t) => {
