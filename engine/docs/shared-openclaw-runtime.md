@@ -858,9 +858,12 @@ It pages groups of 20 agents, reading up to 100 transcript rows per binding over
 one contained connection per agent. Each sweep has a two-second budget checked
 between agent groups, with a two-second scan interval and per-query read deadline.
 Unchanged empty bindings skip authorization locks and cursor writes unless receipts
-are pending or the sixty-second backstop is due. Change hints cover both open
-database and WAL descriptors. A durable cursor for each physical session avoids
-replaying history and still sees later rows appended to an older physical session.
+are pending or the sixty-second backstop is due. A page without pending media and
+without a publishable row moves the cursor by compare-and-set, with no
+authorization and no lock on the agent; every other page takes the authorized
+path. Change hints cover both open database and WAL descriptors. A durable cursor
+for each physical session avoids replaying history and still sees later rows
+appended to an older physical session.
 
 Only independent assistant `stop`/`end_turn` messages are recovered. Any run UUID
 already present in that agent's gateway queue is excluded in every queue status.
