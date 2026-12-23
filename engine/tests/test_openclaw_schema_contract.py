@@ -9,7 +9,7 @@ empty tables. Some paths stop before their query when a table is empty (``succes
 ``interruption`` need a ``session_nodes`` row), others turn ``sqlite3.Error`` into a quiet default
 (``read_turns``, ``_stored_oauth_profile_ids``, ``state_version``) or skip a missing table (``scrub_credentials``). ``build_guest``
 therefore seeds the one row each of those needs, and the cases assert what a path returns, not only that nothing was
-raised.
+raised. The fixtures' indexes also pin the query plans of the two transcript reads.
 
 Refresh recipe: add a guest for a new OpenClaw image (the next version bump):
 
@@ -58,8 +58,8 @@ import json
 import re
 import sqlite3
 import time
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import Callable, Generator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -70,7 +70,7 @@ from app.services.agent_manager import agent_manager
 from app.services.agent_state_snapshot_archive import SnapshotRejectedError, _check_quiescent
 from app.services.company_transfer_credentials import scrub_credentials
 from app.services.openclaw_guest_reads import GuestReadError, Turn, read_turns
-from app.services.openclaw_transcript import TranscriptQuery, open_transcript
+from app.services.openclaw_transcript import ReplyMediaError, TranscriptQuery, TranscriptSource, open_transcript
 from app.services.openclaw_update_floor import Version, state_version
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -232,3 +232,81 @@ def test_engine_reads_resolve_against_each_openclaw_schema(
 ) -> None:
     build_guest(tmp_path, guest)
     assert read(tmp_path) == expected
+
+
+@pytest.mark.parametrize("read", [transcript_page, transcript_terminal])
+@pytest.mark.parametrize("guest", GUESTS, ids=[guest.app_version for guest in GUESTS])
+def test_transcript_reads_search_events_by_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guest: Guest, read: Callable[[Path], object]
+) -> None:
+    build_guest(tmp_path, guest)
+    plan: list[str] = []
+    connect = TranscriptSource.connect
+
+    @contextmanager
+    def explained(source: TranscriptSource) -> Generator[sqlite3.Connection]:
+        statements: list[str] = []
+        with connect(source) as db:
+            db.set_trace_callback(statements.append)
+            yield db
+            db.set_trace_callback(None)
+            for statement in statements:
+                plan.extend(row[3] for row in db.execute("EXPLAIN QUERY PLAN " + statement))
+
+    monkeypatch.setattr(TranscriptSource, "connect", explained)
+    _ = read(tmp_path)
+
+    assert not any(line.startswith("SCAN e") for line in plan), plan
+    assert any(line.startswith("SEARCH w USING") for line in plan), plan
+    event_searches = [line for line in plan if line.startswith("SEARCH e USING")]
+    assert event_searches, plan
+    if read is transcript_page:
+        assert all("seq>?" in line for line in event_searches), plan
+
+
+def finished_reply(event_id: str, text: str) -> str:
+    message = {
+        "role": "assistant",
+        "stopReason": "stop",
+        "content": [{"type": "text", "text": text}],
+        "__openclaw": {"runId": RUN},
+    }
+    return json.dumps({"type": "message", "id": event_id, "message": message})
+
+
+def test_transcript_reads_cover_every_window_of_the_key(tmp_path: Path) -> None:
+    build_guest(tmp_path, next(guest for guest in GUESTS if guest.app_version == "2026.12.15"))
+    add_event = "INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, ?, ?, 0)"
+    with closing(sqlite3.connect(tmp_path / AGENT_DB)) as db, db:
+        _ = db.executemany(
+            "INSERT INTO session_windows (session_id, session_key, created_at, updated_at) VALUES (?, ?, 0, 0)",
+            [("first", KEY), ("second", KEY), ("foreign", "agent:main:hook:maraclaw:another")],
+        )
+        _ = db.executemany(
+            add_event,
+            [
+                ("first", 1, "{}"),
+                ("first", 2, "{}"),
+                ("first", 3, finished_reply("first-3", "from first")),
+                ("second", 1, "{}"),
+                ("second", 2, "{}"),
+                ("foreign", 1, finished_reply("foreign-1", "from foreign")),
+            ],
+        )
+
+    def page(after: dict[str, int]) -> list[tuple[str, int]]:
+        with open_transcript(tmp_path) as source:
+            (rows,) = source.read([TranscriptQuery(KEY, after)])
+        return [(row.session_id, row.seq) for row in rows]
+
+    assert page({}) == [("first", 1), ("second", 1), ("first", 2), ("second", 2), ("first", 3)]
+    assert page({"first": 2}) == [("second", 1), ("second", 2), ("first", 3)]
+    with open_transcript(tmp_path) as source:
+        reply = source.terminal(KEY, RUN)
+    assert reply is not None
+    assert reply.text == "from first"
+
+    with closing(sqlite3.connect(tmp_path / AGENT_DB)) as db, db:
+        _ = db.execute(add_event, ("second", 3, finished_reply("second-3", "from second")))
+    with open_transcript(tmp_path) as source, pytest.raises(ReplyMediaError, match="ambiguous_terminal_media"):
+        _ = source.terminal(KEY, RUN)

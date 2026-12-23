@@ -225,13 +225,14 @@ class TranscriptSource:
         with self.connect() as db:
             for query in queries:
                 db.set_progress_handler(_deadline_handler(2), 1000)
+                # SQLite keeps the written order of a CROSS JOIN, so the planner cannot go back to scanning all events.
                 rows = _rows.validate_python(
                     db.execute(
                         "SELECT e.session_id, e.seq, CASE WHEN length(e.event_json) <= ? THEN e.event_json END, "
-                        "CASE WHEN length(e.event_zstd) <= ? THEN e.event_zstd END FROM transcript_events e "
-                        "WHERE EXISTS (SELECT 1 FROM session_windows w "
-                        "WHERE w.session_id = e.session_id AND w.session_key = ?) "
-                        "AND e.seq > COALESCE((SELECT value FROM json_each(?) WHERE key = e.session_id), 0) "
+                        "CASE WHEN length(e.event_zstd) <= ? THEN e.event_zstd END FROM session_windows w "
+                        "CROSS JOIN transcript_events e ON e.session_id = w.session_id "
+                        "WHERE w.session_key = ? "
+                        "AND e.seq > COALESCE((SELECT value FROM json_each(?) WHERE key = w.session_id), 0) "
                         "ORDER BY e.seq, e.session_id LIMIT ?",
                         (MAX_EVENT_BYTES, MAX_EVENT_BYTES, query.session_key, json.dumps(query.after), limit),
                     ).fetchall()
@@ -245,9 +246,9 @@ class TranscriptSource:
             rows = _rows.validate_python(
                 db.execute(
                     "SELECT e.session_id, e.seq, CASE WHEN length(e.event_json) <= ? THEN e.event_json END, "
-                    "CASE WHEN length(e.event_zstd) <= ? THEN e.event_zstd END FROM transcript_events e "
-                    "WHERE EXISTS (SELECT 1 FROM session_windows w "
-                    "WHERE w.session_id = e.session_id AND w.session_key = ?) ORDER BY e.seq DESC LIMIT 1000",
+                    "CASE WHEN length(e.event_zstd) <= ? THEN e.event_zstd END FROM session_windows w "
+                    "CROSS JOIN transcript_events e ON e.session_id = w.session_id "
+                    "WHERE w.session_key = ? ORDER BY e.seq DESC LIMIT 1000",
                     (MAX_EVENT_BYTES, MAX_EVENT_BYTES, session_key),
                 ).fetchall()
             )
