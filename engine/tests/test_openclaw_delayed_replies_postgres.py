@@ -357,6 +357,18 @@ async def test_native_runs_asks_nothing_when_no_run_id_is_a_uuid(recovery_case: 
     assert log.statements == []
 
 
+async def test_a_cursor_that_moved_since_the_read_is_left_alone(recovery_case: RecoveryCase) -> None:
+    case, db = recovery_case, recovery_case.db
+    binding_id = case.native.reply_binding_id
+    assert binding_id is not None
+    async with transaction(db.first):
+        outdated = await openclaw_reply_dao.get(binding_id)
+        assert outdated is not None
+        await openclaw_reply_dao.checkpoint(binding_id, {"physical": 2})
+        await openclaw_reply_dao.advance_cursor(outdated, {"physical": 1})
+        assert await db.first.fetchval("SELECT cursor FROM openclaw_reply_bindings") == {"physical": 2}
+
+
 async def test_publication_survives_restart_after_chat_commit(
     recovery_case: RecoveryCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:

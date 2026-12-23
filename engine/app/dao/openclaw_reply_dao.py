@@ -212,5 +212,13 @@ class OpenClawReplyDAO(BaseDAO[OpenClawReplyBinding]):
                 {"id": binding_id, "cursor": as_jsonb(cursor)},
             )
 
+    async def advance_cursor(self, binding: OpenClawReplyBinding, cursor: dict[str, int]) -> None:
+        """Move the cursor only while it still holds what ``binding`` was read with; needs no binding lock."""
+        async with self.session() as db:
+            await db.execute(
+                "UPDATE openclaw_reply_bindings SET cursor = %(cursor)s WHERE id = %(id)s AND cursor = %(previous)s",
+                {"id": binding.id, "cursor": as_jsonb(cursor), "previous": as_jsonb(binding.cursor)},
+            )
+
 
 openclaw_reply_dao = OpenClawReplyDAO()
