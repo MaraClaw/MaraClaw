@@ -4,6 +4,7 @@ import asyncio
 import importlib.metadata
 import io
 import json
+import logging
 import multiprocessing as mp
 import os
 import resource
@@ -20,6 +21,7 @@ import pytest
 
 from app.config import get_settings
 from app.core.domain.documents import DocumentType
+from app.core.logging import configure_logging
 from app.services import document_parser
 from app.services.document_parser import (
     MAX_INPUT_BYTES,
@@ -317,6 +319,19 @@ def test_convert_document_when_resource_limited_then_raises_typed_error() -> Non
         convert_document(_fixture("resource_limited.ods"), "resource_limited.ods")
     assert exc.value.limit == "max_repeated_cells"
     assert "safety limit" in format_parse_failure(exc.value)
+
+
+def test_convert_document_when_resource_limited_and_only_errors_are_logged_then_still_refuses() -> None:
+    docling_logger = logging.getLogger("docling.backend.opendocument_backend")
+    configure_logging(level="ERROR")
+    try:
+        level = docling_logger.level
+        with pytest.raises(ResourceLimitedDocumentError) as exc:
+            convert_document(_fixture("resource_limited.ods"), "resource_limited.ods")
+        assert docling_logger.level == level
+    finally:
+        configure_logging()
+    assert exc.value.limit == "max_repeated_cells"
 
 
 def test_convert_document_when_archive_declares_too_many_members_then_raises_resource_limited() -> None:
