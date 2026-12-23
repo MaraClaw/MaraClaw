@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef } from 'react'
 
 import { BoardColumn } from '@/components/boards/board-column'
 import { BoardRequestFailure } from '@/components/boards/board-request-failure'
-import { BoardTicketSheet } from '@/components/boards/board-ticket-sheet'
+import { BoardTicketWindow } from '@/components/boards/board-ticket-window'
 import { BoardFocusContext, BoardViewContext, type BoardView } from '@/components/boards/board-view-context'
 import { useBoardMoves } from '@/hooks/use-board-moves'
 import { useBoardPoll } from '@/hooks/use-board-poll'
@@ -22,7 +22,7 @@ const NO_COLUMNS: readonly BoardColumnOut[] = []
 
 /**
  * The board's main area: it owns the page's remaining height and its own overflow container, so a wide row of columns
- * scrolls here and never moves the page. Each column scrolls its own tickets; a ticket opens in a sheet. `ticketId`
+ * scrolls here and never moves the page. Each column scrolls its own tickets; a ticket opens in a window. `ticketId`
  * is the open ticket (the page keeps it in the address) and `onTicketChange` opens or closes one.
  */
 export function BoardBody({ board, ticketId, onTicketChange }: {
@@ -94,7 +94,7 @@ export function BoardBody({ board, ticketId, onTicketChange }: {
             </ol>
           )}
         </section>
-        <BoardTicketSheet ticketId={ticketId} onClose={() => onTicketChange(null)} />
+        <BoardTicketWindow ticketId={ticketId} onClose={() => onTicketChange(null)} />
       </BoardFocusContext>
     </BoardViewContext>
   )

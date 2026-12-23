@@ -1456,8 +1456,6 @@ export const workspace = {
   "Save changes": "Lưu thay đổi",
   "Loading more tickets…": "Đang tải thêm thẻ…",
   "Ticket": "Thẻ",
-  "Ticket details": "Chi tiết thẻ",
-  "In {column}. Added by {name} on {date}.": "Trong {column}. Do {name} thêm vào {date}.",
   "Type": "Loại",
   "Priority": "Độ ưu tiên",
   "Task": "Nhiệm vụ",
