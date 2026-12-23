@@ -73,6 +73,7 @@ def new_ticket(
         "tenant_id": store.tenant,
         "board_id": board,
         "column_id": column,
+        "number": 9,
         "title": "Ship it",
         "description": "",
         "position": position,

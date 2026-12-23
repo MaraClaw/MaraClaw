@@ -138,6 +138,9 @@ async def test_a_created_ticket_comes_back_whole_at_the_bottom_with_the_board_ve
         "id": str(ticket_id),
         "board_id": str(tickets.roadmap),
         "column_id": str(tickets.todo),
+        "number": 2,
+        "type": "task",
+        "priority": "medium",
         "title": "Ship it",
         "description": "Plain <b>text</b>",
         "assignee": {"id": str(tickets.id("ba")), "display_name": "ba", "avatar_url": "/api/avatars/ba"},
@@ -152,6 +155,53 @@ async def test_a_created_ticket_comes_back_whole_at_the_bottom_with_the_board_ve
     }
     assert await tickets.order() == [first, ticket_id]
     assert await tickets.version() == before + 1
+
+
+async def test_tickets_are_numbered_per_board_and_a_deleted_tickets_number_is_not_used_again(tickets: Tickets):
+    # Given a ticket on another board, and three created on Roadmap.
+    _ = await add_ticket(tickets.s.db, tickets.ops_column, "a0")
+    created = [(await tickets.create("oa")).json() for _ in range(3)]
+
+    # When the last one is deleted and two more are created at the same moment.
+    gone = await tickets.call("oa", "DELETE", f"/boards/{tickets.roadmap}/tickets/{created[-1]['id']}")
+    racing = await asyncio.gather(tickets.create("bm"), tickets.create("oa"))
+
+    # Then Roadmap counted from 1 on its own and goes on after the number that was deleted.
+    assert gone.status_code == 204
+    assert [ticket["number"] for ticket in created] == [1, 2, 3]
+    assert sorted(response.json()["number"] for response in racing) == [4, 5]
+
+
+async def test_a_refused_create_uses_no_number(tickets: Tickets):
+    # Given a create that is refused after the board was locked.
+    refused = await tickets.create("oa", assignee_id=tickets.id("plain"))
+    assert refused.status_code == 422
+
+    # When the next ticket is created, Then it is the board's first.
+    assert (await tickets.create("oa")).json()["number"] == 1
+
+
+async def test_a_type_and_a_priority_are_set_when_a_ticket_is_created_and_changed_by_an_edit(tickets: Tickets):
+    # Given a ticket created as an urgent bug.
+    created = (await tickets.create("bm", type="bug", priority="highest")).json()
+    assert (created["type"], created["priority"]) == ("bug", "highest")
+    before = await tickets.version()
+
+    # When its type is changed alone, then its priority, and then both are sent as they are.
+    story = (await patch(tickets, "oa", created["id"], expected_version=1, type="story")).json()
+    low = (await patch(tickets, "ba", created["id"], expected_version=2, priority="low")).json()
+    same = (await patch(tickets, "ba", created["id"], expected_version=1, type="story", priority="low")).json()
+
+    # Then each edit changed what it named and moved the versions, and the last wrote nothing.
+    assert [(body["type"], body["priority"], body["version"]) for body in (story, low, same)] == [
+        ("story", "highest", 2),
+        ("story", "low", 3),
+        ("story", "low", 3),
+    ]
+    assert await tickets.version() == before + 2
+    # And a column shows them on the card.
+    [card] = (await read_page(tickets, "bm", tickets.todo)).json()["items"]
+    assert (card["number"], card["type"], card["priority"]) == (created["number"], "story", "low")
 
 
 async def test_every_answer_holding_a_ticket_shows_its_authors_avatar_whoever_asks(tickets: Tickets):
@@ -279,6 +329,8 @@ async def test_a_repeated_create_is_200_for_the_same_payload_and_409_for_any_oth
         {**fields, "title": "Other"},
         {**fields, "description": "other"},
         {**fields, "assignee_id": None},
+        {**fields, "type": "bug"},
+        {**fields, "priority": "high"},
         {**fields, "mentions": []},
         {**fields, "column_id": tickets.doing},
         {**fields, "id": ops_ticket},
@@ -304,6 +356,10 @@ async def test_identical_creates_racing_under_one_id_make_one_ticket_and_move_th
     assert sorted(response.status_code for response in responses) == [200] * 5 + [201]
     assert {response.json()["id"] for response in responses} == {str(fields["id"])}
     assert (await tickets.count("board_tickets"), await tickets.version()) == (1, before + 1)
+
+    # And the five that found it used no number.
+    assert {response.json()["number"] for response in responses} == {1}
+    assert (await tickets.create("bm")).json()["number"] == 2
 
 
 async def test_the_ticket_limit_is_counted_under_the_board_lock_and_refused_with_the_typed_409(tickets: Tickets):
@@ -366,6 +422,11 @@ async def test_an_assignee_must_be_someone_the_board_may_mention(tickets: Ticket
         {"unknown": 1},
         {"id": "not-a-uuid"},
         {"assignee_id": "not-a-uuid"},
+        {"type": "epic"},
+        {"type": None},
+        {"priority": "urgent"},
+        {"priority": None},
+        {"number": 7},
     ],
 )
 async def test_a_ticket_body_that_breaks_the_schema_is_a_422_that_changes_nothing(
@@ -536,6 +597,11 @@ async def test_a_patch_that_changes_nothing_writes_nothing_even_when_its_version
         {"expected_version": 1, "mentions": []},
         {"expected_version": 1, "title": "T", "unknown": 1},
         {"expected_version": 1, "assignee_id": "not-a-uuid"},
+        {"expected_version": 1, "type": "epic"},
+        {"expected_version": 1, "type": None},
+        {"expected_version": 1, "priority": "urgent"},
+        {"expected_version": 1, "priority": None},
+        {"expected_version": 1, "title": "T", "number": 7},
     ],
 )
 async def test_a_patch_body_that_breaks_the_schema_is_a_422_that_changes_nothing(
@@ -659,7 +725,19 @@ async def test_the_version_poll_is_the_boards_version_and_follows_every_write(ti
     assert second.json() == {"version": await tickets.version()}
 
 
-CARD_KEYS: Final = {"id", "column_id", "title", "assignee", "author_name", "version", "created_at", "updated_at"}
+CARD_KEYS: Final = {
+    "id",
+    "column_id",
+    "number",
+    "type",
+    "priority",
+    "title",
+    "assignee",
+    "author_name",
+    "version",
+    "created_at",
+    "updated_at",
+}
 
 
 async def read_page(t: Tickets, who: str, column: UUID, query: str = "") -> Response:

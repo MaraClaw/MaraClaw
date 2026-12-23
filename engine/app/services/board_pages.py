@@ -21,6 +21,9 @@ def _card(ticket: BoardTicketRecord, assignee: BoardAssignee | None) -> BoardTic
     return BoardTicketCardOut(
         id=ticket.id,
         column_id=ticket.column_id,
+        number=ticket.number,
+        type=ticket.type,
+        priority=ticket.priority,
         title=ticket.title,
         assignee=None if assignee is None else BoardTicketAssigneeOut.model_validate(assignee, from_attributes=True),
         author_name=ticket.author_name,

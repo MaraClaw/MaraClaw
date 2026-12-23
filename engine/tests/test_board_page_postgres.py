@@ -254,12 +254,12 @@ async def test_an_update_cannot_put_a_ticket_in_a_column_of_another_board_or_on_
     assert (current.position, current.version) == ("a0", 1)
 
 
-@pytest.mark.parametrize("column", ["id", "tenant_id", "board_id", "version", "author_id", "created_at"])
+@pytest.mark.parametrize("column", ["id", "tenant_id", "board_id", "number", "version", "author_id", "created_at"])
 async def test_an_update_refuses_a_column_a_ticket_may_not_change_this_way(store: BoardStore, column: str):
     # Given a ticket.
     board, _column, (ticket,) = await board_with_tickets(store, "a0")
 
-    # When an update names a column outside title, description, assignee, column and position.
+    # When an update names a column outside title, description, type, priority, assignee, column and position.
     with pytest.raises(ValueError):
         _ = await board_ticket_dao.update_if_version(ticket, board, 1, {column: uuid4()})
 
@@ -524,6 +524,7 @@ async def test_rows_are_created_through_the_base_dao_under_the_ids_the_caller_ch
             **scope,
             "id": ticket_id,
             "column_id": column,
+            "number": 1,
             "title": "Plan",
             "position": "a0",
             "author_id": ana,

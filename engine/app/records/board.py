@@ -8,7 +8,13 @@ from uuid import UUID
 
 from pydantic import TypeAdapter
 
-from app.core.domain.boards import BoardCommentAuthorKind, BoardMentionKind, BoardRole
+from app.core.domain.boards import (
+    BoardCommentAuthorKind,
+    BoardMentionKind,
+    BoardRole,
+    BoardTicketPriority,
+    BoardTicketType,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,13 +73,17 @@ class BoardColumnRecord:
 class BoardTicketRecord:
     """A ticket in one column of a board; ``position`` is a fractional key that sorts bytewise within the column.
 
-    ``author_name`` is the name the author had when they wrote it, kept after the author is deleted.
+    ``number`` counts the tickets of the board from 1 and is never used again. ``author_name`` is the name the author
+    had when they wrote it, kept after the author is deleted.
     """
 
     id: UUID
     tenant_id: UUID
     board_id: UUID
     column_id: UUID
+    number: int
+    type: BoardTicketType
+    priority: BoardTicketPriority
     title: str
     description: str
     position: str

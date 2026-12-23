@@ -60,7 +60,9 @@ Active members of the company with a live identity, if any, who are neither its 
 by role or by identity: those reach every board of their company, or none, with no row of their own.
 """
 _PEOPLE_SEEK: Final = "AND (u.display_name, u.id) > (%(after_name)s::text, %(after_id)s) "
-_EDITABLE_TICKET_COLUMNS: Final = frozenset({"title", "description", "assignee_id", "column_id", "position"})
+_EDITABLE_TICKET_COLUMNS: Final = frozenset(
+    {"title", "description", "type", "priority", "assignee_id", "column_id", "position"}
+)
 _ACCESS_SET: Final = (
     "FROM users u LEFT JOIN identities i ON i.id = u.identity_id "
     "WHERE u.tenant_id = %(tenant_id)s AND u.is_active IS TRUE "
@@ -162,6 +164,20 @@ class BoardDAO(BaseDAO[BoardRecord]):
                 {"id": board_id, "tenant": tenant_id},
             )
             return int_from_row(row["version"]) if row is not None else None
+
+    async def take_ticket_number(self, board_id: UUID, tenant_id: UUID) -> int | None:
+        """Give out the board's next ticket number, from 1; None when the company has no such board.
+
+        A number given out is never given again, even after its ticket is deleted. The caller holds the board row
+        (``bump_version``), and a rollback gives the number back.
+        """
+        async with self.session() as db:
+            row = await db.fetchone(
+                f"UPDATE {self.table} SET last_ticket_number = last_ticket_number + 1 "
+                "WHERE id = %(id)s AND tenant_id = %(tenant)s RETURNING last_ticket_number",
+                {"id": board_id, "tenant": tenant_id},
+            )
+            return int_from_row(row["last_ticket_number"]) if row is not None else None
 
     async def rename(self, board_id: UUID, tenant_id: UUID, name: str) -> BoardRecord | None:
         """Give the company's board a new name and move it one version forward; None when the company has no such board.
@@ -457,6 +473,9 @@ class BoardTicketDAO(BaseDAO[BoardTicketRecord]):
         "tenant_id",
         "board_id",
         "column_id",
+        "number",
+        "type",
+        "priority",
         "title",
         "description",
         "position",
@@ -616,8 +635,8 @@ class BoardTicketDAO(BaseDAO[BoardTicketRecord]):
     ) -> BoardTicketRecord | None:
         """Apply ``changes`` and move the ticket one version forward, only while it is on this board at ``expected_version``.
 
-        ``changes`` may set ``title``, ``description``, ``assignee_id`` (None clears it), ``column_id`` and ``position``;
-        any other column raises ValueError. None means nothing matched: the ticket is gone, sits on another board or has
+        ``changes`` may set ``title``, ``description``, ``type``, ``priority``, ``assignee_id`` (None clears it),
+        ``column_id`` and ``position``; any other column raises ValueError. None means nothing matched: the ticket is gone, sits on another board or has
         moved past the version the caller read.
         """
         unknown = changes.keys() - _EDITABLE_TICKET_COLUMNS
