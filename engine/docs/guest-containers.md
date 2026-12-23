@@ -1783,7 +1783,22 @@ archive path without this agent's identity marker is left in place with a warnin
 
 ## Reconciliation And Safe Observations
 
-The existing [stopped-container worker](../app/services/agent_stops.py) acquires
+When agents are due for a stop, each pass of the existing
+[stopped-container worker](../app/services/agent_stops.py) lists the guests once
+before its stops, by the agent owner label alone, and skips the agents whose guests
+are all down. An agent is skipped only if its recorded container is in the listing
+under its own label and every guest listed for it is `created`, `exited` or `dead`
+and reported as neither running, paused nor restarting. The listing is one
+`docker container list` plus one batch `docker container inspect` per 100
+containers, however many agents are stopped. A recorded container that is not in
+the listing can be gone or carry another owner's label, so its agent gets the
+per-agent check below. So does every agent when the listing fails, because a failed
+listing is not an empty one. Nothing is remembered between passes: a guest that
+someone starts by hand is stopped by the next pass. A full guest Docker lane skips
+the stops until the next pass, but orphan cleanup still runs, with a listing of its
+own. Immediate stops (company lifecycle, admin provisioning) skip the listing.
+
+For each agent that is left, the worker acquires
 the per-agent lock, discards cached row state and freshly reads a still-`stopped`
 record before stopping its guest. A missing reference is cleared with a database
 compare-and-set on agent ID, expected container ID and `stopped` status, so a

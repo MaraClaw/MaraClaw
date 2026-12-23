@@ -1,9 +1,11 @@
-from collections.abc import AsyncGenerator
+import builtins
+from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Unpack
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -11,7 +13,8 @@ import anyio
 import pytest
 from pywhales import ClientNotFoundError
 from pywhales.client_config import ParsingError
-from pywhales.components.container.models import ContainerState
+from pywhales.components.container.models import ContainerConfig, ContainerHostConfig, ContainerState
+from pywhales.exceptions import DockerException, NoSuchContainer
 
 from app.core.domain.agents import AgentStatus
 from app.records.agent import AgentRecord
@@ -19,17 +22,26 @@ from app.records.agent_deletion_cleanup import AgentDeletionCleanupRecord
 from app.services import agent_deletion_cleanup, agent_stops, company_transfer_cleanup
 from app.services.agent_deletion_history import FetchPieces
 from app.services.agent_setup_lock import setup_workspace_lock
-from app.services.guest_identity import GuestOwnershipError, guest_is_down
+from app.services.docker_capacity import DockerBusyError, DockerPriority, docker_priority
+from app.services.guest_identity import AGENT_LABEL, GuestOwnershipError, guest_container_name, guest_is_down
+from builtin_keyword_fakes import IncludeAllKeyword
 
 
 @pytest.fixture(autouse=True)
 def workspace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(agent_stops.agent_manager, "_agent_dir", lambda agent_id: tmp_path / str(agent_id))
+    # The pass lists guests first; without a client it never reaches the Docker daemon of the machine that runs this.
+    monkeypatch.setattr(agent_stops.agent_manager, "docker_client", None)
 
 
-def stopped_agent() -> AgentRecord:
+def stopped_agent(container_id: str = "old") -> AgentRecord:
     return AgentRecord(
-        id=uuid4(), name="A", creator_id=uuid4(), status=AgentStatus.STOPPED, container_id="old", container_port=3210
+        id=uuid4(),
+        name="A",
+        creator_id=uuid4(),
+        status=AgentStatus.STOPPED,
+        container_id=container_id,
+        container_port=3210,
     )
 
 
@@ -251,6 +263,16 @@ async def test_foreign_deleted_guest_keeps_workspace_and_continues(
     assert archived == [second.id]
 
 
+def guest_state(status: str) -> ContainerState:
+    """What Docker reports for the status; `Running` stays true while a guest is paused or restarting."""
+    return ContainerState(
+        status=status,
+        running=status in ("running", "paused", "restarting"),
+        paused=status == "paused",
+        restarting=status == "restarting",
+    )
+
+
 def clear_state(status: str) -> ContainerState:
     return ContainerState(status=status, running=False, paused=False, restarting=False)
 
@@ -270,3 +292,184 @@ def clear_state(status: str) -> ContainerState:
 )
 def test_guest_is_down_requires_a_clear_state(state: ContainerState | None, down: bool) -> None:
     assert guest_is_down(state) is down
+
+
+@dataclass
+class Guest:
+    id: str
+    name: str
+    config: ContainerConfig
+    state: ContainerState | None
+    host_config: ContainerHostConfig | None = None
+
+
+def owned_guest(agent: AgentRecord, status: str, container_id: str | None = None) -> Guest:
+    return Guest(
+        container_id or str(agent.container_id),
+        guest_container_name(agent.id),
+        ContainerConfig(labels={AGENT_LABEL: str(agent.id)}),
+        guest_state(status),
+    )
+
+
+class Containers:
+    """The Docker commands a pass may issue, recorded in the order they arrive."""
+
+    def __init__(self, *guests: Guest) -> None:
+        self.guests = guests
+        self.list_fault: Exception | None = None
+        self.listings = 0
+        self.inspected: builtins.list[str] = []
+        self.stopped: builtins.list[str] = []
+
+    def list(
+        self, *, filters: Iterable[tuple[str, str]], hydrate: bool, **kwargs: Unpack[IncludeAllKeyword]
+    ) -> builtins.list[Guest]:
+        # A network filter would hide a guest that runs on another network; the pass must not outrank interactive calls.
+        assert (builtins.list(filters), hydrate, kwargs["all"]) == ([("label", AGENT_LABEL)], True, True)
+        assert docker_priority.get() is DockerPriority.BACKGROUND
+        self.listings += 1
+        if self.list_fault is not None:
+            raise self.list_fault
+        return builtins.list(self.guests)
+
+    def inspect(self, reference: str) -> Guest:
+        self.inspected.append(reference)
+        for guest in self.guests:
+            if reference in (guest.id, guest.name):
+                return guest
+        raise NoSuchContainer(["docker", "inspect", reference], 1)
+
+    def stop(self, reference: str, *, time: int) -> None:
+        self.stopped.append(reference)
+
+
+@dataclass(frozen=True)
+class StopPass:
+    docker: Containers
+    get: AsyncMock
+    clear: AsyncMock
+    sweep: AsyncMock
+
+
+def stop_pass(monkeypatch: pytest.MonkeyPatch, agents: list[AgentRecord], *guests: Guest) -> StopPass:
+    """Stub everything around the stops; the real `agent_manager.stop_container` runs against the fake Docker."""
+    rows = {agent.id: agent for agent in agents}
+    stubs = StopPass(
+        docker=Containers(*guests),
+        get=AsyncMock(side_effect=lambda agent_id: replace(rows[agent_id])),
+        clear=AsyncMock(return_value=True),
+        sweep=AsyncMock(),
+    )
+    monkeypatch.setattr(agent_stops.agent_manager, "docker_client", SimpleNamespace(container=stubs.docker))
+    monkeypatch.setattr(agent_stops.agent_dao, "prepare_container_stops", AsyncMock(return_value=agents))
+    monkeypatch.setattr(agent_stops.agent_dao, "get", stubs.get)
+    monkeypatch.setattr(agent_stops.agent_dao, "clear_missing_stopped_container", stubs.clear)
+    monkeypatch.setattr(agent_stops, "reconcile_deletion_cleanup", AsyncMock())
+    monkeypatch.setattr(company_transfer_cleanup, "reconcile_transfer_cleanup", AsyncMock())
+    monkeypatch.setattr(agent_stops, "sweep_orphan_containers", stubs.sweep)
+    return stubs
+
+
+async def test_pass_over_exited_guests_only_lists(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given three agents that stopped long ago and whose guests are all down.
+    agents = [stopped_agent(container_id) for container_id in ("first", "second", "third")]
+    stubs = stop_pass(monkeypatch, agents, *(owned_guest(agent, "exited") for agent in agents))
+    now = datetime.now(UTC)
+    # When a pass runs.
+    await agent_stops.reconcile_stopped_containers(now)
+    # Then one listing answers for all of them, and the sweep gets its turn.
+    assert (stubs.docker.listings, stubs.docker.inspected, stubs.docker.stopped) == (1, [], [])
+    stubs.get.assert_not_awaited()
+    stubs.sweep.assert_awaited_once_with(now)
+
+
+@pytest.mark.parametrize("status", ["running", "restarting", "paused"])
+async def test_pass_stops_a_guest_that_is_up(monkeypatch: pytest.MonkeyPatch, status: str) -> None:
+    # Given a stopped agent whose guest is still up.
+    agent = stopped_agent()
+    stubs = stop_pass(monkeypatch, [agent], owned_guest(agent, status))
+    # When a pass runs.
+    await agent_stops.reconcile_stopped_containers(datetime.now(UTC))
+    # Then the fresh row is read and the guest is stopped once.
+    stubs.get.assert_awaited_once_with(agent.id)
+    assert (stubs.docker.listings, stubs.docker.stopped) == (1, ["old"])
+
+
+async def test_running_duplicate_keeps_the_agent_in_the_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given an exited recorded guest without the agent's name, and a second guest that runs under that name.
+    agent = stopped_agent()
+    recorded = replace(owned_guest(agent, "exited"), name="renamed")
+    stubs = stop_pass(monkeypatch, [agent], recorded, owned_guest(agent, "running", "duplicate"))
+    # When a pass runs.
+    await agent_stops.reconcile_stopped_containers(datetime.now(UTC))
+    # Then the agent is not skipped, and its stop reaches every guest it owns.
+    assert stubs.docker.stopped == ["old", "duplicate"]
+
+
+async def test_guest_started_by_hand_is_stopped_by_the_next_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a pass that saw the guest down and left it alone.
+    agent = stopped_agent()
+    guest = owned_guest(agent, "exited")
+    stubs = stop_pass(monkeypatch, [agent], guest)
+    await agent_stops.reconcile_stopped_containers(datetime.now(UTC))
+    assert stubs.docker.stopped == []
+    # When someone starts the container on the server before the next pass.
+    guest.state = guest_state("running")
+    await agent_stops.reconcile_stopped_containers(datetime.now(UTC))
+    # Then that pass stops it.
+    assert (stubs.docker.listings, stubs.docker.stopped) == (2, ["old"])
+
+
+async def test_unlisted_reference_is_checked_and_cleared(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a recorded guest that Docker neither lists nor finds.
+    agent = stopped_agent()
+    stubs = stop_pass(monkeypatch, [agent])
+    # When a pass runs.
+    await agent_stops.reconcile_stopped_containers(datetime.now(UTC))
+    # Then the per-agent check proves it missing and clears exactly that reference.
+    assert "old" in stubs.docker.inspected
+    assert stubs.docker.stopped == []
+    stubs.clear.assert_awaited_once_with(agent.id, "old")
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        ParsingError("truncated inspect"),
+        ClientNotFoundError("missing client"),
+        DockerException(["docker", "container", "list"], 1),
+        OSError("no descriptors left"),
+    ],
+)
+async def test_failed_listing_checks_every_guest(monkeypatch: pytest.MonkeyPatch, fault: Exception) -> None:
+    # Given one guest that is down and one that is up, and a listing that fails.
+    down, up = stopped_agent("down"), stopped_agent("up")
+    stubs = stop_pass(monkeypatch, [down, up], owned_guest(down, "exited"), owned_guest(up, "running"))
+    stubs.docker.list_fault = fault
+    now = datetime.now(UTC)
+    # When a pass runs.
+    await agent_stops.reconcile_stopped_containers(now)
+    # Then nothing is assumed about either guest: both are stopped, no reference is cleared and the sweep runs.
+    assert (stubs.docker.listings, stubs.docker.stopped) == (1, ["down", "up"])
+    stubs.clear.assert_not_awaited()
+    stubs.sweep.assert_awaited_once_with(now)
+
+
+async def test_busy_listing_skips_the_stops_this_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given a running guest and a Docker lane that refuses the listing.
+    agent = stopped_agent()
+    stubs = stop_pass(monkeypatch, [agent], owned_guest(agent, "running"))
+    now = datetime.now(UTC)
+    # When a pass runs.
+    with monkeypatch.context() as lane:
+        lane.setattr(agent_stops, "run_docker", AsyncMock(side_effect=DockerBusyError()))
+        await agent_stops.reconcile_stopped_containers(now)
+    # Then it adds no per-agent calls to the full lane, but still runs the sweep.
+    assert stubs.docker.stopped == []
+    stubs.get.assert_not_awaited()
+    stubs.sweep.assert_awaited_once_with(now)
+    # And the next pass, with room on the lane, stops the guest.
+    await agent_stops.reconcile_stopped_containers(now)
+    assert stubs.docker.stopped == ["old"]
+    assert stubs.sweep.await_count == 2

@@ -122,6 +122,7 @@ async def test_missing_reference_reconciliation_converges_without_repeating_stop
 
     monkeypatch.setattr(agent_stops.agent_manager, "_agent_dir", agent_dir)
     monkeypatch.setattr(agent_stops.agent_manager, "stop_container", missing)
+    monkeypatch.setattr(agent_stops.agent_manager, "docker_client", None)
     monkeypatch.setattr(agent_stops, "sweep_orphan_containers", AsyncMock())
     monkeypatch.setattr(agent_stops, "reconcile_deletion_cleanup", AsyncMock())
     monkeypatch.setattr("app.services.company_transfer_cleanup.reconcile_transfer_cleanup", AsyncMock())
