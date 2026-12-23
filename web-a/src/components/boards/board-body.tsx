@@ -79,7 +79,7 @@ export function BoardBody({ board, ticketId, onTicketChange }: {
               <span className="sr-only">{t('Loading columns…')}</span>
               {[0, 1, 2].map((column) => <div key={column} aria-hidden className="w-72 shrink-0 rounded-2xl bg-muted/50 motion-safe:animate-pulse sm:w-80" />)}
             </div>
-          ) : columns.isError ? (
+          ) : columns.isError && columns.data === undefined ? (
             <BoardRequestFailure error={columns.error} action="load" retrying={columns.isFetching} onRetry={() => { void columns.refetch() }} />
           ) : list.length === 0 ? (
             <p className="max-w-prose text-sm text-muted-foreground">
