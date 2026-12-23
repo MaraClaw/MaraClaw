@@ -70,8 +70,9 @@ async def materialize_agent_files(
     """Write the files storage holds under ``prefix`` into ``agent_dir``; False when storage holds nothing for it.
 
     With the mirror active only the durable store is listed, and only keys the mirror does not own are written, never
-    over a path a state snapshot just ``restored``. Otherwise the facade's tree is walked as it always was. Every
-    write is contained in ``agent_dir``.
+    over a path a state snapshot just ``restored``. Otherwise local storage that is the guest's own directory is left as
+    it is, without a walk, and any other facade tree is walked as it always was. Every write is contained in
+    ``agent_dir``.
 
     An interrupted replacement of a skill folder is settled first, so the guest never consumes half of it; a folder that
     stays unsettled (an object in it was changed since and must not be overwritten) is left as the guest has it, unless
@@ -84,6 +85,8 @@ async def materialize_agent_files(
         return True
     if not await storage.exists(prefix) and not await storage.is_dir(prefix):
         return False
+    if await anyio.to_thread.run_sync(_is_storage_source, storage, prefix, agent_dir):
+        return True
     for entry in await storage.list_dir(prefix):
         await materialize_entry(storage, entry.key, agent_dir, skipped=unsettled)
     return True
@@ -188,7 +191,7 @@ def _refuse_blocked_path(exc: OSError, rel: str) -> None:
 
 
 def _is_storage_source(storage: StorageBackend, storage_key: str, local_path: Path) -> bool:
-    """True when ``local_path`` is the very file local storage serves for ``storage_key``."""
+    """True when ``local_path`` is the very file or directory local storage serves for ``storage_key``."""
     return (
         isinstance(storage, LocalStorageBackend)
         and local_path.exists()
