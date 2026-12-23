@@ -2,9 +2,11 @@
 
 A released head is pending again, so the one-second recovery scan would otherwise reclaim it every tick while
 its cause (stopped guest, pending bootstrap, failed preparation) persists. A claim refused before any RPC for a
-cause that outlives one rescan (``transient_refusal``) paces the same way. Each consecutive release doubles the
-lane's wait, from one second up to ``MAX_SECONDS``. Any conclusive or uncertain outcome clears it. The state is
-an accelerator only: losing it (restart, another instance) just restores the one-second cadence.
+cause that outlives one rescan (``transient_refusal``) paces the same way, and so does a refusal a claim raises
+(upgrade gate, expired agent, ``HTTPException``). Each consecutive release doubles the lane's wait, from one
+second up to ``MAX_SECONDS``. Any conclusive or uncertain outcome clears it; a published guest, the end of an
+upgrade run or a completed transfer cleanup forgets the agent's lanes. The state is an accelerator only: losing
+it (restart, another instance) just restores the one-second cadence.
 """
 
 from __future__ import annotations
