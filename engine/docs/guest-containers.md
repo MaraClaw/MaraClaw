@@ -1347,7 +1347,14 @@ does not erase committed intent or prove that publication failed.
 
 The required worker-owned [start reconciler](../app/services/agent_start_reconciler.py)
 selects at most eight due starts and a separate batch of at most eight cancelled
-operations needing cleanup per pass, then waits ten seconds between passes. It
+operations needing cleanup per scan. Its loop has at most four operations in
+flight, starts and cleanups together, and a slow start does not hold up later
+scans. A scan waits at most ten seconds for its work before the pause of ten
+seconds. The next one fills the free lanes (a lane is one place for an operation
+of this loop, not a thread of the guest Docker lane): it skips agents that are
+still in flight and reads the rows that got no lane again. A slow start is never
+cancelled to free its lane. Requested starts and restarts for a login import take
+no lane and are not counted. The reconciler
 rechecks due state under the per-agent flock and reuses the same ensure-running
 path after a crash or failed attempt. Stop, expiry, disable, ownership transfer
 and deletion supersede start intent; recovery must not revive an ineligible agent.

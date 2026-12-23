@@ -1,9 +1,11 @@
+import asyncio
+from collections import deque
 from contextlib import suppress
 from functools import partial
-from typing import Literal
+from typing import Final, Literal
 from uuid import UUID
 
-from anyio import sleep
+from anyio import current_time, sleep
 from psycopg import Error as PsycopgError
 from pywhales.exceptions import DockerException, NoSuchContainer
 from redis.exceptions import RedisError
@@ -16,7 +18,7 @@ from app.db.session import flush_request_transaction
 from app.records.agent import AgentRecord
 from app.records.agent_start import AgentStartOperation
 from app.records.agent_start_retry import StartFailureCode
-from app.runtime.tasks import capped_backoff, loop_progress
+from app.runtime.tasks import cancel_tasks, capped_backoff, loop_progress
 from app.services.agent_manager import agent_manager
 from app.services.agent_runtime_loss import guest_published, report_runtime_loss
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError, drain_on_cancel, setup_workspace_lock
@@ -47,6 +49,10 @@ from app.services.openclaw_update_gate import (
 )
 
 PROGRESS_BUDGET_SECONDS = 300.0
+# Operations of this loop in flight at once. A page holds eight rows of each kind, so running ones that show up again
+# leave at least four rows for others.
+START_LANES: Final = 4
+SCAN_WAIT_SECONDS: Final = 10.0
 EXPECTED_START_FAULTS = (DbError, PsycopgError, RedisError, OSError, DockerException)
 
 # How one pass over a start operation ended: settled for now, refused by a typed check, or failed unexpectedly.
@@ -260,37 +266,70 @@ async def run_start_operation(operation: AgentStartOperation, *, due_only: bool,
     return "settled"
 
 
-async def reconcile_agent_starts_once(*, retrying: frozenset[UUID] = frozenset()) -> frozenset[UUID]:
-    operations = await start_store.outstanding()
-    if not operations:
-        # An empty due scan can mean prior failures are still backing off.
-        pending = frozenset(
-            {operation_id for operation_id in retrying if await start_store.halted(operation_id) is None}
-        )
-        if not pending:
-            loop_progress().beat()
-        return pending
-    failed = set(retrying)
-    for operation in operations:
-        failed.discard(operation.operation_id)
-        outcome = await run_start_operation(operation, due_only=True, priority=DockerPriority.BACKGROUND)
-        if outcome == "settled":
-            loop_progress().beat()
-        elif outcome == "failed":
-            failed.add(operation.operation_id)
-    return frozenset(failed)
+class StartLanes:
+    """Operations in flight; a slow one keeps its lane while later scans fill the others."""
+
+    def __init__(self) -> None:
+        self.running: dict[asyncio.Task[StartPass], AgentStartOperation] = {}
+        self.retrying: set[UUID] = set()
+
+    async def scan(self, *, wait_seconds: float | None = None) -> None:
+        _ = self._collect()
+        operations = await start_store.outstanding()
+        if not operations and not self.running:
+            # An empty due scan can mean prior failures are still backing off.
+            self.retrying = {op for op in self.retrying if await start_store.halted(op) is None}
+            if not self.retrying:
+                loop_progress().beat()
+            return
+        busy = {operation.agent_id for operation in self.running.values()}
+        waiting = deque(operation for operation in operations if operation.agent_id not in busy)
+        deadline = None if wait_seconds is None else current_time() + wait_seconds
+        while waiting or self.running:
+            while waiting and len(self.running) < START_LANES:
+                operation = waiting.popleft()
+                work = run_start_operation(operation, due_only=True, priority=DockerPriority.BACKGROUND)
+                self.running[asyncio.create_task(work, name=f"agent-start-{operation.agent_id}")] = operation
+            timeout = None if deadline is None else max(0.0, deadline - current_time())
+            _ = await asyncio.wait(self.running, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if not self._collect():
+                return
+
+    def _collect(self) -> bool:
+        finished = [task for task in self.running if task.done()]
+        for task in finished:
+            operation = self.running.pop(task)
+            outcome = "failed" if task.cancelled() else task.result()
+            self.retrying.discard(operation.operation_id)
+            if outcome == "settled":
+                loop_progress().beat()
+            elif outcome == "failed":
+                self.retrying.add(operation.operation_id)
+        return bool(finished)
+
+
+async def reconcile_agent_starts_once() -> None:
+    """One complete pass: every selected operation has ended when it returns."""
+    lanes = StartLanes()
+    try:
+        await lanes.scan()
+    finally:
+        await cancel_tasks(lanes.running, label="Guest start")
 
 
 async def agent_start_reconciler_loop() -> None:
     failures = 0
-    retrying: frozenset[UUID] = frozenset()
-    while True:
-        try:
-            retrying = await reconcile_agent_starts_once(retrying=retrying)
-        except Exception as exc:
-            logger.warning("Pending guest start scan failed: {}", type(exc).__name__)
-            await sleep(capped_backoff(failures, base_seconds=1, cap_seconds=30))
-            failures += 1
-            continue
-        failures = 0
-        await sleep(10)
+    lanes = StartLanes()
+    try:
+        while True:
+            try:
+                await lanes.scan(wait_seconds=SCAN_WAIT_SECONDS)
+            except Exception as exc:
+                logger.warning("Pending guest start scan failed: {}", type(exc).__name__)
+                await sleep(capped_backoff(failures, base_seconds=1, cap_seconds=30))
+                failures += 1
+                continue
+            failures = 0
+            await sleep(10)
+    finally:
+        await cancel_tasks(lanes.running, label="Guest start")

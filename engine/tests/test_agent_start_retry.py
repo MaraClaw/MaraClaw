@@ -68,8 +68,10 @@ async def test_scan_bounds_due_work_and_leaves_future_retry_untouched(start_db, 
     first = list(executor)
     await reconciler.reconcile_agent_starts_once()
     # Then the first scan is bounded and the second finishes only the remaining due work.
-    assert first == [record.id for _, record in pending[:8]]
-    assert executor == [record.id for _, record in pending[:10]]
+    assert len(first) == 8
+    assert set(first) == {record.id for _, record in pending[:8]}
+    assert len(executor) == 10
+    assert set(executor) == {record.id for _, record in pending[:10]}
     assert (await retry_metadata(start_db, future)).attempts == 0
 
 
@@ -326,4 +328,5 @@ async def test_cancelled_cleanup_has_separate_bounded_fair_budget(start_db, exec
     assert (first_cleanup, first_starts) == (8, 8)
     assert len(visited) == 16
     assert set(visited) == {operation.agent_id for operation, _record in cancelled}
-    assert executor == [record.id for _operation, record in pending]
+    assert len(executor) == 10
+    assert set(executor) == {record.id for _operation, record in pending}
