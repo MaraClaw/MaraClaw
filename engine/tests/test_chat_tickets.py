@@ -682,18 +682,32 @@ async def test_a_fresh_check_that_reloads_the_user_keeps_its_separate_reads_and_
     joined.projection.assert_not_awaited()
 
 
-async def test_a_check_that_is_not_fresh_still_gates_on_the_transfer_and_reads_the_agent_itself(joined, monkeypatch):
-    # Given the cached form of the check, which keeps its separate gate and agent reads.
-    gate = AsyncMock(return_value=False)
-    load = AsyncMock(return_value=joined.agent)
-    monkeypatch.setattr(company_transfer_cleanup_dao, "is_pending", gate)
-    monkeypatch.setattr(agent_dao, "get", load)
-
-    # When it runs, then the joined agent read is not involved.
+async def test_a_check_that_is_not_fresh_reads_the_agent_and_its_gate_together(joined):
+    # Given the cached form of the check, for a company-wide agent.
+    # When it runs, then one read answers the agent and its transfer gate, and no separate read runs.
     assert await permissions.check_agent_access(joined.user, joined.binding.agent_id) == (joined.agent, "use")
-    gate.assert_awaited_once_with(joined.binding.agent_id)
-    load.assert_awaited_once_with(joined.binding.agent_id)
-    joined.projection.assert_not_awaited()
+    joined.projection.assert_awaited_once_with(joined.binding.agent_id)
+    for separate in joined.separate:
+        separate.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("agent_exists", "transfer_pending", "status"),
+    [(True, True, 423), (False, True, 423), (False, False, 404)],
+    ids=["pending", "pending-and-missing", "missing"],
+)
+async def test_a_check_that_is_not_fresh_refuses_a_pending_transfer_ahead_of_a_missing_agent(
+    joined, monkeypatch, agent_exists, transfer_pending, status
+):
+    # Given a joined read that answers the agent or none, with or without a pending transfer.
+    pin_agent_projection(monkeypatch, joined.agent if agent_exists else None, transfer_pending=transfer_pending)
+
+    # When the cached form of the check runs, then the retryable 423 wins over the 404.
+    with pytest.raises(HTTPException) as refused:
+        await permissions.check_agent_access(joined.user, joined.binding.agent_id)
+    assert refused.value.status_code == status
+    if status == 423:
+        assert refused.value.detail == {"code": "transfer_cleanup_pending", "retryable": True}
 
 
 async def test_ticket_naming_a_session_never_creates_a_conversation(context, monkeypatch):

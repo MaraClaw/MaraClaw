@@ -12,6 +12,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
+from tests.chat_authorization_fixtures import pin_agent_projection
 from tests.test_redis_cache import FakeRedis
 
 from app.api.metrics import build_metrics_router
@@ -769,6 +770,7 @@ def acl_cache(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[_AclRedis, Any,
     monkeypatch.setattr(access_cache, "get_cache_redis", cache_redis)
     monkeypatch.setattr(access_cache, "_ttl_seconds", lambda: 45)
     monkeypatch.setattr(permissions.user_dao, "get", AsyncMock(return_value=user))
+    pin_agent_projection(monkeypatch, agent)
     monkeypatch.setattr(permissions.agent_dao, "get", AsyncMock(return_value=agent))
     monkeypatch.setattr(permissions.agent_permission_dao, "list_for_agent", AsyncMock(return_value=[grant]))
     yield redis, user, agent
@@ -857,18 +859,19 @@ async def test_acl_miss_reads_user_and_agent_again_after_the_version_and_hit_rea
     redis, user, agent = acl_cache
     user_get = AsyncMock(return_value=user)
     agent_get = AsyncMock(return_value=agent)
+    joined_read = pin_agent_projection(monkeypatch, agent)
     monkeypatch.setattr(permissions.user_dao, "get", user_get)
     monkeypatch.setattr(permissions.agent_dao, "get", agent_get)
 
     # When the first request misses and fills, and the second hits.
     await permissions.check_agent_access(user, agent.id)
-    miss_reads = agent_get.await_count
+    miss_reads = (joined_read.await_count, agent_get.await_count)
     access_cache.clear_request_memo()
     await permissions.check_agent_access(user, agent.id)
 
     # Then the miss read the agent on both sides of the version, the hit once, and each read the user after it.
-    assert miss_reads == 2
-    assert agent_get.await_count - miss_reads == 1
+    assert miss_reads == (1, 1)
+    assert (joined_read.await_count, agent_get.await_count) == (2, 1)
     assert user_get.await_count == 2
     assert redis.round_trips == 3
 
