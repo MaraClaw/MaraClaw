@@ -38,7 +38,7 @@ Config truth: `/components.json` (style new-york, baseColor zinc, cssVariables, 
 ## CONVENTIONS
 
 - Named exports only; `data-slot="…"` on roots.
-- `Select` keeps a native `<select>` as its trigger, ref, event and form owner: `rounded-xl` like Input/Button, custom chevron, `fit` hugs content. `select-options.ts` reads native labels/options for the named Radix listbox. Opening options does not forward internal blur; keyboard commits restore trigger focus, while pointer commits produce a real native blur, including a same-value pick. Multiple/size listboxes stay native.
+- `Select` keeps a native `<select>` as its trigger, ref, event and form owner: `rounded-xl` like Input/Button, custom chevron, `fit` hugs content. `select-options.ts` reads native labels/options for the named Radix listbox; a list item is keyed by its place and label, because Radix keeps the text an item was mounted with for typing on the closed list. Opening options does not forward internal blur; keyboard commits restore trigger focus, while pointer commits produce a real native blur, including a same-value pick. Multiple/size listboxes stay native.
 - Props: `React.ComponentProps<'…'> & VariantProps<…>` (and `asChild` via Slot where needed).
 - Function components (not legacy `forwardRef` wrappers unless required).
 - Project polish already baked in:
