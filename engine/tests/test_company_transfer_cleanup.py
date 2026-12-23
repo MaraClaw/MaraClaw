@@ -17,12 +17,14 @@ from app.records.agent import AgentRecord
 from app.records.company_transfer import TransferChoice
 from app.records.company_transfer_cleanup import TransferCleanupRecord
 from app.records.llm import LLMModelRecord
-from app.services import company_transfer_cleanup as service, workspace_mirror
+from app.services import company_transfer_cleanup as service, openclaw_release_backoff as backoff, workspace_mirror
 from app.services.agent_setup_lock import WorkspaceLockTimeoutError
 from app.services.agent_state_snapshot import SnapshotBusyError, SnapshotDeleteError, agent_prefix
 from app.services.docker_capacity import DockerBusyError
+from app.services.openclaw_native_capacity import LaneKey
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
 from state_snapshot_fakes import MemoryStore
+from test_openclaw_release_backoff import Clock
 
 type Settlement = tuple[str, UUID, UUID] | tuple[str, UUID, UUID, str]
 
@@ -316,9 +318,41 @@ async def test_a_paid_transfer_writes_the_catalog_of_the_target_company_into_the
     assert written == [(keyed,)]
 
 
+async def test_a_completed_cleanup_wakes_the_agent_after_the_workspace_lock(
+    snapshot_transfer: SnapshotTransfer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a queued cleanup whose agent has a lane waiting out a release backoff.
+    item, events, _store, agent_dir = snapshot_transfer
+    pacing = backoff.ReleaseBackoff(Clock())
+    monkeypatch.setattr(service, "release_backoff", pacing)
+    lane = LaneKey(item.agent_id, "thread")
+    _ = pacing.released(lane)
+    detached: list[AgentRecord] = []
+    wakes: list[tuple[AgentRecord, bool]] = []
+
+    async def detach(*, db_obj: AgentRecord, obj_in: object) -> AgentRecord:
+        events.append("detach")
+        detached.append(replace(db_obj))
+        return detached[-1]
+
+    def wake(agent: AgentRecord) -> None:
+        # flock conflicts between two opens of one file, so this succeeds only once the cleanup released the workspace.
+        with (agent_dir.parent / "_setup_locks" / f"{agent_dir.name}.lock").open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        wakes.append((agent, pacing.waiting(lane)))
+
+    monkeypatch.setattr(service.agent_dao, "update", detach)
+    monkeypatch.setattr(service, "wake_agent_lanes", wake)
+    # When the cleanup completes.
+    _ = await service.reconcile_transfer_cleanup()
+    # Then the detached agent is woken once, its lanes already forgotten, with the workspace free.
+    assert events == ["scrub", "delete snapshots", "detach", "complete"]
+    assert [(agent is detached[0], waiting) for agent, waiting in wakes] == [(True, False)]
+
+
 @pytest.mark.parametrize(("failure", "settled"), [("busy", "defer"), ("storage", ("retry", "snapshot_delete_failed"))])
 async def test_a_busy_or_failed_snapshot_deletion_leaves_the_transfer_cleanup_pending(
-    snapshot_transfer: SnapshotTransfer, failure: str, settled: str | tuple[str, str]
+    snapshot_transfer: SnapshotTransfer, woken: list[AgentRecord], failure: str, settled: str | tuple[str, str]
 ) -> None:
     # Given a snapshot of the agent in progress, or storage failing to delete.
     _item, events, store, agent_dir = snapshot_transfer
@@ -333,9 +367,10 @@ async def test_a_busy_or_failed_snapshot_deletion_leaves_the_transfer_cleanup_pe
         # When the cleanup runs.
         _ = await service.reconcile_transfer_cleanup()
     # Then the item stays pending, waiting for a later pass or backing off under its error, with the agent still
-    # attached and the snapshots kept.
+    # attached, the snapshots kept and no lane woken.
     assert events == ["scrub", settled]
     assert store.objects == before
+    assert woken == []
 
 
 @pytest.mark.parametrize(("role", "connector"), [("api", False), ("worker", False), ("connector", True), ("all", True)])
@@ -397,7 +432,7 @@ async def test_a_kick_runs_exactly_the_intents_it_was_given_and_never_reads_the_
 
 
 async def test_concurrent_kick_and_queue_passes_over_one_intent_tear_it_down_once_and_spend_no_attempt(
-    snapshot_transfer: SnapshotTransfer, monkeypatch: pytest.MonkeyPatch
+    snapshot_transfer: SnapshotTransfer, monkeypatch: pytest.MonkeyPatch, woken: list[AgentRecord]
 ) -> None:
     # Given a kick and two queue passes (the heartbeat child and the connector loop) over one free intent, whose
     # winner holds the real workspace lock while its Docker work is in flight.
@@ -437,3 +472,4 @@ async def test_concurrent_kick_and_queue_passes_over_one_intent_tear_it_down_onc
     assert events.count("defer") == 2
     assert events.count("complete") == 1
     assert not [event for event in events if isinstance(event, tuple)]
+    assert [agent.id for agent in woken] == [item.agent_id]
