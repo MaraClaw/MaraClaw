@@ -20,6 +20,7 @@ export const boardKeys = {
   boardTickets: (tenant: string | null, boardId: string) => ['admin-boards', tenant, 'tickets', boardId] as const,
   tickets: (tenant: string | null, boardId: string, columnId: string) => ['admin-boards', tenant, 'tickets', boardId, columnId] as const,
   version: (tenant: string | null, boardId: string) => ['admin-boards', tenant, 'version', boardId] as const,
+  boardTicketDetails: (tenant: string | null, boardId: string) => ['admin-boards', tenant, 'ticket', boardId] as const,
   ticket: (tenant: string | null, boardId: string, ticketId: string) => ['admin-boards', tenant, 'ticket', boardId, ticketId] as const,
   boardComments: (tenant: string | null, boardId: string) => ['admin-boards', tenant, 'comments', boardId] as const,
   comments: (tenant: string | null, boardId: string, ticketId: string) => ['admin-boards', tenant, 'comments', boardId, ticketId] as const,

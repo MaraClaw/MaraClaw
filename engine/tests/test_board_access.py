@@ -33,7 +33,14 @@ def person(
 
 def a_board(tenant: UUID = TENANT) -> BoardRecord:
     return BoardRecord(
-        id=uuid4(), tenant_id=tenant, name="Roadmap", version=1, created_by=None, created_at=NOW, updated_at=NOW
+        id=uuid4(),
+        tenant_id=tenant,
+        name="Roadmap",
+        key="ROAD",
+        version=1,
+        created_by=None,
+        created_at=NOW,
+        updated_at=NOW,
     )
 
 

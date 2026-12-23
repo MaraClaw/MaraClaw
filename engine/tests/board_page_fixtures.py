@@ -8,8 +8,10 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from app.core.json_types import str_from_row
 from app.db.connection import DbConnection
 from app.scripts import bootstrap_db
+from app.services.board_keys import board_key
 from test_openclaw_update_postgres import agent as insert_agent
 
 
@@ -45,9 +47,11 @@ async def add_agent(db: DbConnection, tenant: UUID, creator: UUID) -> UUID:
 
 async def add_board(db: DbConnection, tenant: UUID, name: str = "Roadmap", *, created_by: UUID | None = None) -> UUID:
     board = uuid4()
+    taken = await db.fetchall("SELECT key FROM boards WHERE tenant_id = %s", (tenant,))
+    key = board_key(name, {str_from_row(row["key"]) for row in taken})
     await db.execute(
-        "INSERT INTO boards (id, tenant_id, name, created_by) VALUES (%s, %s, %s, %s)",
-        (board, tenant, name, created_by),
+        "INSERT INTO boards (id, tenant_id, name, key, created_by) VALUES (%s, %s, %s, %s, %s)",
+        (board, tenant, name, key, created_by),
     )
     return board
 
@@ -81,9 +85,11 @@ async def add_ticket(
 ) -> UUID:
     ticket = uuid4()
     await db.execute(
-        "INSERT INTO board_tickets (id, tenant_id, board_id, column_id, title, description, position, author_id, "
-        "author_name, assignee_id) SELECT %(id)s, tenant_id, board_id, id, %(title)s, %(description)s, %(position)s, "
-        "%(author)s::uuid, 'Ana', %(assignee)s::uuid FROM board_columns WHERE id = %(column)s",
+        "WITH board AS (UPDATE boards SET last_ticket_number = last_ticket_number + 1 "
+        "WHERE id = (SELECT board_id FROM board_columns WHERE id = %(column)s) RETURNING id, tenant_id, last_ticket_number) "
+        "INSERT INTO board_tickets (id, tenant_id, board_id, column_id, number, title, description, position, author_id, "
+        "author_name, assignee_id) SELECT %(id)s, tenant_id, id, %(column)s, last_ticket_number, %(title)s, "
+        "%(description)s, %(position)s, %(author)s::uuid, 'Ana', %(assignee)s::uuid FROM board",
         {
             "id": ticket,
             "title": title,

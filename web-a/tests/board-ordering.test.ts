@@ -10,7 +10,7 @@ import type { BoardTicketCardOut, BoardTicketOut, BoardTicketsPageOut } from '..
 const col1 = '3f2c9d51-7b0e-4e0b-8f61-2a6b1c9d7e11'
 const col2 = '4a3d0e62-8c1f-4f1c-9a72-3b7c2d0e8f22'
 const card = (id: string, column = col1): BoardTicketCardOut => ({
-  id, column_id: column, title: `Ticket ${id}`, assignee: null, author_name: 'Ada', version: 1,
+  id, column_id: column, number: 1, type: 'task', priority: 'medium', title: `Ticket ${id}`, assignee: null, author_name: 'Ada', version: 1,
   created_at: '2030-01-01T00:00:00Z', updated_at: '2030-01-01T00:00:00Z',
 })
 const page = (ids: readonly string[], next: string | null = null, column = col1): BoardTicketsPageOut => ({
@@ -53,6 +53,12 @@ test('moving to another column lands at its bottom, or at the top of an empty on
   assert.deepEqual(planMove({ kind: 'column', columnId: 'other' }, ticket, columns), { toColumnId: 'other', afterId: null, position: 1, count: 1 })
   assert.equal(planMove({ kind: 'column', columnId: col1 }, ticket, columns), null)
   assert.deepEqual(planMove({ kind: 'column', columnId: 'unloaded' }, ticket, columns), { toColumnId: 'unloaded', afterId: null, position: 1, count: 1 })
+})
+
+test('a move to a column that already lists the card never puts it behind itself', () => {
+  // The mover still holds a copy from before someone else moved the ticket to col2.
+  const columns = { [col1]: ['b'], [col2]: ['x', 'a'] }
+  assert.deepEqual(planMove({ kind: 'column', columnId: col2 }, { id: 'a', columnId: col1 }, columns), { toColumnId: col2, afterId: 'x', position: 2, count: 2 })
 })
 
 test('the pointer picks the slot whose middle it has not passed, and the slot below the last row past the end', () => {
@@ -110,10 +116,11 @@ test('any paged list of rows with ids shows each row once, first copy wins', () 
 })
 
 test('the card keeps only what a card shows', () => {
+  const shown: BoardTicketCardOut = { ...card('a'), number: 12, type: 'bug', priority: 'high' }
   const full: BoardTicketOut = {
-    ...card('a'), board_id: 'b', author_id: 'u', description: 'long text', mentions: [{ kind: 'user', id: 'u', label: 'Ada' }],
+    ...shown, board_id: 'b', author_id: 'u', description: 'long text', mentions: [{ kind: 'user', id: 'u', label: 'Ada' }],
   }
-  assert.deepEqual(ticketCard(full), card('a'))
+  assert.deepEqual(ticketCard(full), shown)
 })
 
 test('focus returns to the moved card only while its element is on screen', () => {

@@ -11,7 +11,7 @@ import { columnDropData, readTicketDrag } from '@/lib/board-drag'
 import { afterIdAt, dropSlot, restoreTarget, slotOffset, type Row } from '@/lib/board-ordering'
 import type { BoardTicketCardOut } from '@/lib/board-tickets-api'
 
-const ROW_ESTIMATE = 60
+const ROW_ESTIMATE = 82
 const ROW_GAP = 8
 const OVERSCAN = 4
 // A page is asked for once the rows drawn come within this many rows of the end of what is loaded.

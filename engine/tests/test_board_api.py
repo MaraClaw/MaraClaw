@@ -93,7 +93,7 @@ async def test_the_status_read_lists_the_boards_each_person_reaches_with_the_rol
         # Then they see the boards they reach, their role on each, and the organization's numbers.
         assert [(item["name"], item["role"]) for item in body["items"]] == items
         assert (body["enabled"], body["limit"], body["used"]) == (True, 5, 2)
-        assert all(set(item) == {"id", "name", "version", "created_at", "role"} for item in body["items"])
+        assert all(set(item) == {"id", "name", "key", "version", "created_at", "role"} for item in body["items"])
 
 
 async def test_an_org_admin_creates_a_board_in_their_organization_under_the_trimmed_name(world: World):
@@ -107,6 +107,20 @@ async def test_an_org_admin_creates_a_board_in_their_organization_under_the_trim
     assert (body["name"], body["version"], body["role"]) == ("Launch", 1, "org_admin")
     assert (stored.tenant_id, stored.created_by, stored.name) == (world.acme_id, world.actor.id, "Launch")
     assert (await world.send(STATUS)).json()["used"] == 3
+
+
+async def test_a_board_gets_a_key_from_its_name_and_keeps_it_through_a_rename(world: World):
+    # Given Acme, whose Roadmap has the key ROAD, and Other, which has no board named like it.
+    assert {board.key for board in world.records.boards.values()} == {"ROAD", "OPS", "ELSE"}
+
+    # When Acme gets a board whose name starts alike and renames it, and Other gets one called Road trip too.
+    created = (await world.send(create_as("Road trip"))).json()
+    renamed = (await world.send(RENAME._replace(body={"name": "Launch"}), UUID(created["id"]))).json()
+    world.act_as("foreign_oa")
+    elsewhere = (await world.send(create_as("Road trip"))).json()
+
+    # Then the key is free of the one Acme uses, stays with the board, and is Other's own to give.
+    assert (created["key"], renamed["name"], renamed["key"], elsewhere["key"]) == ("ROAD2", "Launch", "ROAD2", "ROAD")
 
 
 async def test_a_name_of_exactly_one_hundred_characters_is_accepted(world: World):

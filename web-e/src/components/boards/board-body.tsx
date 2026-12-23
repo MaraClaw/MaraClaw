@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef } from 'react'
 
 import { BoardColumn } from '@/components/boards/board-column'
 import { BoardRequestFailure } from '@/components/boards/board-request-failure'
-import { BoardTicketSheet } from '@/components/boards/board-ticket-sheet'
+import { BoardTicketWindow } from '@/components/boards/board-ticket-window'
 import { BoardFocusContext, BoardViewContext, type BoardView } from '@/components/boards/board-view-context'
 import { useBoardMoves } from '@/hooks/use-board-moves'
 import { useBoardPoll } from '@/hooks/use-board-poll'
@@ -22,7 +22,7 @@ const NO_COLUMNS: readonly BoardColumnOut[] = []
 
 /**
  * The board's main area: it owns the page's remaining height and its own overflow container, so a wide row of columns
- * scrolls here and never moves the page. Each column scrolls its own tickets; a ticket opens in a sheet. `ticketId`
+ * scrolls here and never moves the page. Each column scrolls its own tickets; a ticket opens in a window. `ticketId`
  * is the open ticket (the page keeps it in the address) and `onTicketChange` opens or closes one.
  */
 export function BoardBody({ board, ticketId, onTicketChange }: {
@@ -46,8 +46,9 @@ export function BoardBody({ board, ticketId, onTicketChange }: {
   const userName = user?.display_name ?? ''
 
   const view = useMemo<BoardView>(() => ({
-    tenant, boardId: board.id, access: board.role, userId, userName, columns: list, versions, openTicket, moveTicket, positionOf, requestFocus,
-  }), [tenant, board.id, board.role, userId, userName, list, versions, openTicket, moveTicket, positionOf, requestFocus])
+    tenant, boardId: board.id, boardName: board.name, boardKey: board.key, access: board.role, userId, userName, columns: list, versions, openTicket,
+    moveTicket, positionOf, requestFocus,
+  }), [tenant, board.id, board.name, board.key, board.role, userId, userName, list, versions, openTicket, moveTicket, positionOf, requestFocus])
   const focus = useMemo(() => ({ request: focusRequest, done: clearFocusRequest }), [focusRequest, clearFocusRequest])
 
   // Every drop lands here: a dragged card may have scrolled out of its column and unmounted, so the board, not the card, hears it.
@@ -79,7 +80,7 @@ export function BoardBody({ board, ticketId, onTicketChange }: {
               <span className="sr-only">{translate('Loading columns…')}</span>
               {[0, 1, 2].map((column) => <div key={column} aria-hidden className="w-80 shrink-0 rounded-2xl bg-muted/50 motion-safe:animate-pulse sm:w-96" />)}
             </div>
-          ) : columns.isError ? (
+          ) : columns.isError && columns.data === undefined ? (
             <BoardRequestFailure error={columns.error} action="load" retrying={columns.isFetching} onRetry={() => { void columns.refetch() }} />
           ) : list.length === 0 ? (
             <p className="max-w-prose text-sm text-muted-foreground">
@@ -93,7 +94,7 @@ export function BoardBody({ board, ticketId, onTicketChange }: {
             </ol>
           )}
         </section>
-        <BoardTicketSheet ticketId={ticketId} onClose={() => onTicketChange(null)} />
+        <BoardTicketWindow ticketId={ticketId} onClose={() => onTicketChange(null)} />
       </BoardFocusContext>
     </BoardViewContext>
   )

@@ -4169,10 +4169,13 @@ SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_zalo_per
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_zalo_personal_media_sends_message
     ON zalo_personal_media_sends(account_id,message_id) WHERE message_id IS NOT NULL$ddl$);
 -- Kanban boards of a company (tenants.boards_enabled turns the feature on); version moves on every write to a board or anything on it.
+-- key names the board's tickets (ROAD-12); last_ticket_number is the highest number given out, so a deleted ticket's is not used again.
 CREATE TABLE IF NOT EXISTS boards (
     id UUID PRIMARY KEY,
     tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     name VARCHAR(100) NOT NULL CHECK (name = btrim(name) AND length(name) > 0),
+    key TEXT NOT NULL CHECK (key ~ '^[A-Z]{1,5}[0-9]*$'),
+    last_ticket_number INTEGER NOT NULL DEFAULT 0,
     version INTEGER NOT NULL DEFAULT 1,
     created_by UUID REFERENCES users(id) ON DELETE SET NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -4214,6 +4217,9 @@ CREATE TABLE IF NOT EXISTS board_tickets (
     tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     board_id UUID NOT NULL,
     column_id UUID NOT NULL,
+    number INTEGER NOT NULL CHECK (number > 0),
+    type TEXT NOT NULL DEFAULT 'task' CHECK (type IN ('task', 'bug', 'story')),
+    priority TEXT NOT NULL DEFAULT 'medium' CHECK (priority IN ('highest', 'high', 'medium', 'low', 'lowest')),
     title VARCHAR(200) NOT NULL CHECK (title = btrim(title) AND length(title) > 0),
     description TEXT NOT NULL DEFAULT '' CHECK (char_length(description) <= 10000),
     position TEXT COLLATE "C" NOT NULL CHECK (position ~ '^[0-9A-Za-z]+$'),
@@ -4227,6 +4233,49 @@ CREATE TABLE IF NOT EXISTS board_tickets (
     FOREIGN KEY (column_id, board_id) REFERENCES board_columns(id, board_id),
     CONSTRAINT uq_board_tickets_column_position UNIQUE (column_id, position) DEFERRABLE INITIALLY IMMEDIATE
 );
+-- Explicit legacy upgrade: boards and tickets from before tickets had keys, types and priorities. One block adds the
+-- columns, gives each board of a company the key app/services/board_keys.py makes from its name (the oldest board first)
+-- and numbers the tickets of a board in the order they were written. Versions and updated_at stay as they were. A rerun
+-- finds the column in the catalog and takes no lock.
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'boards'::regclass AND attname = 'key' AND attnum > 0 AND NOT attisdropped
+    ) THEN
+        ALTER TABLE boards
+            ADD COLUMN key TEXT CHECK (key ~ '^[A-Z]{1,5}[0-9]*$'),
+            ADD COLUMN last_ticket_number INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE board_tickets
+            ADD COLUMN number INTEGER CHECK (number > 0),
+            ADD COLUMN type TEXT NOT NULL DEFAULT 'task' CHECK (type IN ('task', 'bug', 'story')),
+            ADD COLUMN priority TEXT NOT NULL DEFAULT 'medium'
+                CHECK (priority IN ('highest', 'high', 'medium', 'low', 'lowest'));
+        -- chr(273) and chr(272) are the Vietnamese d with a stroke, which NFKD leaves whole.
+        WITH named AS (
+            SELECT id, tenant_id, created_at, COALESCE(NULLIF(upper(left(regexp_replace(
+                translate(normalize(name, NFKD), chr(273) || chr(272), 'dd') COLLATE "C", '[^A-Za-z]', '', 'g'
+            ), 4)), ''), 'BOARD') AS prefix
+            FROM boards
+        ), ranked AS (
+            SELECT id, prefix, row_number() OVER (PARTITION BY tenant_id, prefix ORDER BY created_at, id) AS place
+            FROM named
+        )
+        UPDATE boards AS b SET key = r.prefix || CASE WHEN r.place > 1 THEN r.place::text ELSE '' END
+        FROM ranked AS r WHERE r.id = b.id;
+        WITH ranked AS (
+            SELECT id, row_number() OVER (PARTITION BY board_id ORDER BY created_at, id) AS place FROM board_tickets
+        )
+        UPDATE board_tickets AS t SET number = r.place FROM ranked AS r WHERE r.id = t.id;
+        UPDATE boards AS b SET last_ticket_number = n.total
+        FROM (SELECT board_id, count(*) AS total FROM board_tickets GROUP BY board_id) AS n WHERE n.board_id = b.id;
+        ALTER TABLE boards ALTER COLUMN key SET NOT NULL;
+        ALTER TABLE board_tickets ALTER COLUMN number SET NOT NULL;
+    END IF;
+END $$;
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_boards_tenant_key
+    ON boards (tenant_id, key)$ddl$);
+SELECT pg_temp.baseline_ensure_index($ddl$CREATE UNIQUE INDEX IF NOT EXISTS ux_board_tickets_board_number
+    ON board_tickets (board_id, number)$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_tickets_column_page
     ON board_tickets (column_id, position, id)$ddl$);
 SELECT pg_temp.baseline_ensure_index($ddl$CREATE INDEX IF NOT EXISTS ix_board_tickets_tenant_board

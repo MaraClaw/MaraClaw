@@ -8,16 +8,26 @@ from uuid import UUID
 
 from pydantic import TypeAdapter
 
-from app.core.domain.boards import BoardCommentAuthorKind, BoardMentionKind, BoardRole
+from app.core.domain.boards import (
+    BoardCommentAuthorKind,
+    BoardMentionKind,
+    BoardRole,
+    BoardTicketPriority,
+    BoardTicketType,
+)
 
 
 @dataclass(frozen=True, slots=True)
 class BoardRecord:
-    """One board of a company. ``version`` moves one step on every write to the board or to anything on it."""
+    """One board of a company. ``version`` moves one step on every write to the board or to anything on it.
+
+    ``key`` and a ticket's number make the ticket's name, ROAD-12; it stays when the board is renamed.
+    """
 
     id: UUID
     tenant_id: UUID
     name: str
+    key: str
     version: int
     created_by: UUID | None
     created_at: datetime
@@ -63,13 +73,17 @@ class BoardColumnRecord:
 class BoardTicketRecord:
     """A ticket in one column of a board; ``position`` is a fractional key that sorts bytewise within the column.
 
-    ``author_name`` is the name the author had when they wrote it, kept after the author is deleted.
+    ``number`` counts the tickets of the board from 1 and is never used again. ``author_name`` is the name the author
+    had when they wrote it, kept after the author is deleted.
     """
 
     id: UUID
     tenant_id: UUID
     board_id: UUID
     column_id: UUID
+    number: int
+    type: BoardTicketType
+    priority: BoardTicketPriority
     title: str
     description: str
     position: str

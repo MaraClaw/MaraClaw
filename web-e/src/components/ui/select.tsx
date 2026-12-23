@@ -110,8 +110,9 @@ function Select({
             <SelectPrimitive.Viewport data-slot="select-viewport" className="select-options-viewport min-h-0 flex-1 p-1">
               {options.map((first, index) => {
                 if (first.group && first.group === options[index - 1]?.group) return null
+                // Radix keeps the text an item was mounted with for typing on the closed list, so a new label needs a new item.
                 const items = (first.group ? options.filter((option) => option.group === first.group) : [first]).map((option) => (
-                <SelectPrimitive.Item key={option.key} value={option.key} disabled={option.disabled} textValue={option.label}
+                <SelectPrimitive.Item key={`${option.key}:${option.label}`} value={option.key} disabled={option.disabled} textValue={option.label}
                   onPointerDown={() => { pointerCommit.current = true }}
                   onKeyDown={() => { pointerCommit.current = false }}
                   className="relative flex min-h-11 cursor-default items-center rounded-lg py-2 ps-3 pe-10 text-base outline-none select-none data-[state=checked]:bg-accent/60 data-[state=checked]:font-medium data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground data-[highlighted]:outline-2 data-[highlighted]:outline-solid data-[highlighted]:-outline-offset-2 data-[highlighted]:outline-ring data-[disabled]:text-muted-foreground sm:text-sm"

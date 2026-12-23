@@ -1,6 +1,6 @@
 import { createContext, useContext } from 'react'
 
-import type { FocusRequest, TicketPosition } from '@/hooks/use-board-moves'
+import type { FocusRequest, MoveReport, TicketPosition } from '@/hooks/use-board-moves'
 import type { BoardMove } from '@/lib/board-ordering'
 import type { BoardTicketCardOut, BoardTicketOut, TicketPatch } from '@/lib/board-tickets-api'
 import type { VersionStore } from '@/lib/board-versions'
@@ -10,13 +10,16 @@ import type { BoardAccess, BoardColumnOut } from '@/lib/boards-api'
 export type BoardView = {
   readonly tenant: string | null
   readonly boardId: string
+  readonly boardName: string
+  /** Heads every ticket's visible key, as in ROAD-12. */
+  readonly boardKey: string
   readonly access: BoardAccess
   readonly userId: string | null
   readonly userName: string
   readonly columns: readonly BoardColumnOut[]
   readonly versions: VersionStore
   readonly openTicket: (ticketId: string) => void
-  readonly moveTicket: (ticket: BoardTicketCardOut, move: BoardMove) => void
+  readonly moveTicket: (ticket: BoardTicketCardOut, move: BoardMove, report?: MoveReport) => void
   readonly positionOf: (ticket: BoardTicketCardOut) => TicketPosition
   readonly requestFocus: (request: FocusRequest) => void
 }

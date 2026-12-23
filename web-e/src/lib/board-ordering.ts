@@ -30,7 +30,8 @@ export function planMove(
 ): MovePlan | null {
   if (move.kind === 'column') {
     if (move.columnId === ticket.columnId) return null
-    const target = idsByColumn[move.columnId] ?? []
+    // The column may already list the card, when someone else moved it there after the mover's copy was read.
+    const target = (idsByColumn[move.columnId] ?? []).filter((id) => id !== ticket.id)
     return { toColumnId: move.columnId, afterId: target.at(-1) ?? null, position: target.length + 1, count: target.length + 1 }
   }
   const ids = idsByColumn[ticket.columnId] ?? []
@@ -115,8 +116,8 @@ export const distinctTickets: (pages: readonly BoardTicketsPageOut[] | undefined
 
 /** A full ticket cut down to what its card shows. */
 export function ticketCard(ticket: BoardTicketOut): BoardTicketCardOut {
-  const { id, column_id, title, assignee, author_name, version, created_at, updated_at } = ticket
-  return { id, column_id, title, assignee, author_name, version, created_at, updated_at }
+  const { id, column_id, number, type, priority, title, assignee, author_name, version, created_at, updated_at } = ticket
+  return { id, column_id, number, type, priority, title, assignee, author_name, version, created_at, updated_at }
 }
 
 /** The ticket to focus after a render: the one just moved, once its card is back on screen (the virtualizer may have rebuilt it). */

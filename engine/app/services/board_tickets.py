@@ -8,7 +8,7 @@ other payload under it, or an id that another board or organization holds, is a 
 Every write goes through ``board_writes.lock_for_write``: what it names is locked, the board row is bumped (the first
 write of the transaction) and the writer's access is read again under it. A refusal after that is raised, and the
 request's rollback gives the version back, so the board version moves with every write and only with a write. An
-agent's edit of the text of the ticket it was handed goes through ``lock_for_agent_write`` instead (``patch_ticket_as_agent``).
+agent's edit of the ticket it was handed goes through ``lock_for_agent_write`` instead (``patch_ticket_as_agent``).
 
 An answer shows the avatar the ticket's author has now. A write reads it before it locks the board, so the row is not
 held for it.
@@ -20,8 +20,8 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
-from app.core.domain.boards import MAX_TICKETS_PER_BOARD
-from app.dao.board_dao import board_mention_dao, board_ticket_dao
+from app.core.domain.boards import MAX_TICKETS_PER_BOARD, BoardTicketPriority, BoardTicketType
+from app.dao.board_dao import board_dao, board_mention_dao, board_ticket_dao
 from app.dao.board_placement import PlaceAt, PlacementQuery
 from app.db.session import connection_ctx
 from app.records.board import BoardRecord, BoardTicketRecord
@@ -33,7 +33,7 @@ from app.schemas.board_tickets import (
     BoardTicketPatch,
     BoardTicketWriteOut,
 )
-from app.services.board_access import BOARD_ADMINS, BoardCaller, forbidden, visible_board
+from app.services.board_access import BOARD_ADMINS, BoardCaller, board_not_found, forbidden, visible_board
 from app.services.board_agent_access import Granted
 from app.services.board_dispatch_accept import queue_dispatches
 from app.services.board_mentions import apply_mentions, wanted_targets
@@ -85,6 +85,9 @@ async def ticket_out(ticket: BoardTicketRecord, author_avatar_url: str | None) -
         id=ticket.id,
         board_id=ticket.board_id,
         column_id=ticket.column_id,
+        number=ticket.number,
+        type=ticket.type,
+        priority=ticket.priority,
         title=ticket.title,
         description=ticket.description,
         assignee=None if assignee is None else BoardTicketAssigneeOut.model_validate(assignee, from_attributes=True),
@@ -139,10 +142,12 @@ async def _require_assignee(board: BoardRecord, assignee_id: UUID) -> None:
 
 
 async def _is_repeat(board: BoardRecord, existing: BoardTicketRecord, data: BoardTicketCreate) -> bool:
-    """Whether ``existing`` is what a create of ``data`` made: the same board, column, text, assignee and mentions."""
+    """Whether ``existing`` is what a create of ``data`` made: the same board, column, fields and mentions."""
     if (existing.tenant_id, existing.board_id, existing.column_id) != (board.tenant_id, board.id, data.column_id):
         return False
     if (existing.title, existing.description, existing.assignee_id) != (data.title, data.description, data.assignee_id):
+        return False
+    if (existing.type, existing.priority) != (data.type, data.priority):
         return False
     return await board_mention_dao.targets(board.tenant_id, existing.id) == wanted_targets(data.mentions)
 
@@ -192,12 +197,18 @@ async def create_ticket(caller: BoardCaller, board_id: UUID, data: BoardTicketCr
             slot = await make_slot(query, near)
             if slot.renumbered:
                 await board_ticket_dao.renumber(board.id, data.column_id, slot.renumbered)
+            number = await board_dao.take_ticket_number(board.id, board.tenant_id)
+            if number is None:
+                raise board_not_found()
             ticket = await board_ticket_dao.insert(
                 {
                     "id": data.id,
                     "tenant_id": board.tenant_id,
                     "board_id": board.id,
                     "column_id": data.column_id,
+                    "number": number,
+                    "type": data.type,
+                    "priority": data.priority,
                     "title": data.title,
                     "description": data.description,
                     "position": slot.key,
@@ -257,6 +268,10 @@ async def patch_ticket(
         changes["title"] = data.title
     if "description" in sent and data.description != ticket.description:
         changes["description"] = data.description
+    if data.type is not None and data.type is not ticket.type:
+        changes["type"] = data.type.value
+    if data.priority is not None and data.priority is not ticket.priority:
+        changes["priority"] = data.priority.value
     if "assignee_id" in sent and data.assignee_id != ticket.assignee_id:
         changes["assignee_id"] = data.assignee_id
     refs = data.mentions if "description" in sent else None
@@ -298,12 +313,19 @@ async def patch_ticket(
         return await write_out(updated, locked.version, avatar_url)
 
 
-async def patch_ticket_as_agent(grant: Granted, *, title: str | None, description: str | None) -> BoardTicketWriteOut:
-    """Change the title or the description of the ticket of ``grant``, whichever is sent, against the version it has now.
+async def patch_ticket_as_agent(
+    grant: Granted,
+    *,
+    title: str | None = None,
+    description: str | None = None,
+    ticket_type: BoardTicketType | None = None,
+    priority: BoardTicketPriority | None = None,
+) -> BoardTicketWriteOut:
+    """Change the text, the type or the priority of the ticket of ``grant``, whichever is sent, against its version now.
 
-    The ticket is read under the board row, so the edit never races a person's. It changes the text and nothing else: no
-    assignee, and no mention is read or written, so the ledger keeps what it says about the old text. An edit that
-    changes nothing writes nothing, as for a person.
+    The ticket is read under the board row, so the edit never races a person's. It never changes the assignee, and no
+    mention is read or written, so the ledger keeps what it says about the old text. An edit that changes nothing
+    writes nothing, as for a person.
     """
     avatar_url = await board_ticket_dao.author_avatar(grant.ticket.id, grant.board.id)
     async with connection_ctx() as db:
@@ -316,6 +338,10 @@ async def patch_ticket_as_agent(grant: Granted, *, title: str | None, descriptio
             changes["title"] = title
         if description is not None and description != ticket.description:
             changes["description"] = description
+        if ticket_type is not None and ticket_type is not ticket.type:
+            changes["type"] = ticket_type.value
+        if priority is not None and priority is not ticket.priority:
+            changes["priority"] = priority.value
         if not changes:
             await db.rollback()
             return await write_out(ticket, locked.version - 1, avatar_url)

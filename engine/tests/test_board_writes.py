@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import HTTPException
 
-from app.core.domain.boards import MAX_MENTIONS_PER_TEXT, BoardAccess
+from app.core.domain.boards import MAX_MENTIONS_PER_TEXT, BoardAccess, BoardTicketPriority, BoardTicketType
 from app.dao.board_dao import board_column_dao, board_dao, board_member_dao
 from app.dao.board_placement import PlaceAt, Placement, PlacementQuery
 from app.db.connection import DbConnection
@@ -295,6 +295,9 @@ def ticket_at(column_id: UUID, position: str) -> BoardTicketRecord:
         tenant_id=uuid4(),
         board_id=uuid4(),
         column_id=column_id,
+        number=1,
+        type=BoardTicketType.TASK,
+        priority=BoardTicketPriority.MEDIUM,
         title="Fix the login",
         description="",
         position=position,

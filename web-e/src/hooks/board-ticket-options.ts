@@ -4,6 +4,9 @@ import {
   appendTicket, insertTicket, removeTicket, replaceTicket, ticketCard, type ColumnPages,
 } from '../lib/board-ordering.ts'
 import {
+  DEFAULT_TICKET_PRIORITY, DEFAULT_TICKET_TYPE, type BoardTicketPriority, type BoardTicketType,
+} from '../lib/board-ticket-kinds.ts'
+import {
   createBoardComment, createBoardTicket, deleteBoardComment, deleteBoardTicket, moveBoardTicket, patchBoardComment, patchBoardTicket,
   type BoardTicketAssigneeOut, type BoardTicketCardOut, type BoardTicketMoveOut, type BoardTicketWriteOut, type MentionRefIn, type TicketPatch,
 } from '../lib/board-tickets-api.ts'
@@ -16,10 +19,11 @@ type Snapshots = Readonly<Record<string, ColumnPages | undefined>>
 
 const distinct = (ids: readonly string[]) => [...new Set(ids)]
 
-// A change starts: whatever the board poll or a column read is fetching shows the board from before it, so it is cancelled.
-async function cancelReads(client: QueryClient, tenant: string | null, boardId: string, columnIds: readonly string[]) {
+// A change starts: whatever the board poll, a column read or a read of the changed ticket is fetching shows the board from before it, so it is cancelled.
+async function cancelReads(client: QueryClient, tenant: string | null, boardId: string, columnIds: readonly string[], ticketId?: string) {
   await Promise.all([
     client.cancelQueries({ queryKey: boardKeys.version(tenant, boardId) }),
+    ticketId === undefined ? undefined : client.cancelQueries({ queryKey: boardKeys.ticket(tenant, boardId, ticketId) }),
     ...distinct(columnIds).map((columnId) => client.cancelQueries({ queryKey: boardKeys.tickets(tenant, boardId, columnId) })),
   ])
 }
@@ -91,7 +95,7 @@ export function moveTicketOptions(client: QueryClient, tenant: string | null, bo
     retry: false,
     onMutate: async (move: MoveVariables): Promise<Snapshots> => {
       const columns = [move.fromColumnId, move.toColumnId]
-      await cancelReads(client, tenant, boardId, columns)
+      await cancelReads(client, tenant, boardId, columns, move.ticketId)
       const saved = snapshot(client, tenant, boardId, columns)
       applyMove(client, tenant, boardId, move)
       return saved
@@ -122,16 +126,21 @@ export type CreateVariables = {
   readonly assignee?: BoardTicketAssigneeOut
   /** Shown on the card until the server answers with its own copy. */
   readonly authorName: string
+  /** Left out, the engine gives the ticket its default. */
+  readonly type?: BoardTicketType
+  readonly priority?: BoardTicketPriority
 }
 
 /** A new ticket joins the bottom of its column at once when the column is fully loaded; otherwise it appears once the server has placed it. */
 export function createTicketOptions(client: QueryClient, tenant: string | null, boardId: string, versions: VersionStore) {
   return {
-    mutationFn: ({ id, columnId, title, description, mentions, assignee }: CreateVariables) => createBoardTicket(boardId, {
+    mutationFn: ({ id, columnId, title, description, mentions, assignee, type, priority }: CreateVariables) => createBoardTicket(boardId, {
       id, columnId, title,
       ...(description === undefined ? {} : { description }),
       ...(mentions === undefined ? {} : { mentions }),
       ...(assignee === undefined ? {} : { assigneeId: assignee.id }),
+      ...(type === undefined ? {} : { type }),
+      ...(priority === undefined ? {} : { priority }),
     }),
     retry: false,
     onMutate: async (input: CreateVariables): Promise<Snapshots> => {
@@ -140,9 +149,10 @@ export function createTicketOptions(client: QueryClient, tenant: string | null, 
       const loaded = saved[input.columnId]
       if (loaded !== undefined && loaded.pages.at(-1)?.next_cursor === null) {
         const now = new Date().toISOString()
+        // The engine numbers a ticket when it stores it, so this card has no number (0) until the answer arrives.
         const card: BoardTicketCardOut = {
-          id: input.id, column_id: input.columnId, title: input.title, assignee: input.assignee ?? null, author_name: input.authorName, version: 1,
-          created_at: now, updated_at: now,
+          id: input.id, column_id: input.columnId, number: 0, type: input.type ?? DEFAULT_TICKET_TYPE, priority: input.priority ?? DEFAULT_TICKET_PRIORITY,
+          title: input.title, assignee: input.assignee ?? null, author_name: input.authorName, version: 1, created_at: now, updated_at: now,
         }
         editColumn(client, tenant, boardId, input.columnId, (pages) => appendTicket(pages, card))
       }
@@ -170,7 +180,7 @@ export function updateTicketOptions(client: QueryClient, tenant: string | null, 
   return {
     mutationFn: ({ ticketId, patch }: UpdateVariables) => patchBoardTicket(boardId, ticketId, patch),
     retry: false,
-    onMutate: ({ columnId }: UpdateVariables) => cancelReads(client, tenant, boardId, [columnId]),
+    onMutate: ({ columnId, ticketId }: UpdateVariables) => cancelReads(client, tenant, boardId, [columnId], ticketId),
     onSuccess: (data: BoardTicketWriteOut, { columnId }: UpdateVariables) => {
       const { ticket, boardVersion } = withoutVersion(data)
       versions.apply((tracker) => noteOwnWrite(tracker, boardVersion))

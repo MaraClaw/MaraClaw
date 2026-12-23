@@ -103,22 +103,43 @@ test('a conflict that shows the ticket in a third column removes the stale copy 
   assert.deepEqual(invalidated(), ['done', 'doing', 'todo'].sort())
 })
 
-test('starting a move cancels the board poll and the reads of its two columns, and leaves every other read running', async (t) => {
-  const { client, keys, versions } = world(t)
-  const versionKey = boardKeys.version(tenant, boardId)
+// Starts one read per key and records which of them a change cancels.
+function running(client: QueryClient, keys: Readonly<Record<string, QueryKey>>) {
   const aborted = new Set<string>()
-  const running = (name: string, queryKey: QueryKey) => client.fetchQuery({
+  const reads = Object.entries(keys).map(([name, queryKey]) => client.fetchQuery({
     queryKey, staleTime: 0,
     queryFn: ({ signal }) => new Promise<null>((resolve) => { signal.addEventListener('abort', () => { aborted.add(name); resolve(null) }) }),
-  }).catch(() => undefined)
-  const reads = [running('version', versionKey), running('todo', keys.todo), running('doing', keys.doing), running('done', keys.done)]
+  }).catch(() => undefined))
+  return { aborted: () => [...aborted].sort(), settle: async () => { await client.cancelQueries(); await Promise.all(reads) } }
+}
+
+test('starting a move cancels the board poll, the reads of its two columns and the read of the moved ticket, and leaves every other read running', async (t) => {
+  const { client, keys, versions } = world(t)
+  const reads = running(client, {
+    version: boardKeys.version(tenant, boardId), todo: keys.todo, doing: keys.doing, done: keys.done,
+    ticket: boardKeys.ticket(tenant, boardId, ticketId(1)), otherTicket: boardKeys.ticket(tenant, boardId, ticketId(2)),
+  })
   serve(t, () => Response.json({ ticket: fullTicket(1, doing, 2), board_version: 9 }))
 
   await new MutationObserver(client, moveTicketOptions(client, tenant, boardId, versions)).mutate(moveOne)
 
-  assert.deepEqual([...aborted].sort(), ['doing', 'todo', 'version'])
-  await client.cancelQueries()
-  await Promise.all(reads)
+  assert.deepEqual(reads.aborted(), ['doing', 'ticket', 'todo', 'version'])
+  await reads.settle()
+})
+
+test('starting a save cancels the read of the saved ticket, so an older copy cannot land on top of the answer', async (t) => {
+  const { client, keys, versions } = world(t)
+  const reads = running(client, {
+    version: boardKeys.version(tenant, boardId), todo: keys.todo, doing: keys.doing,
+    ticket: boardKeys.ticket(tenant, boardId, ticketId(1)), otherTicket: boardKeys.ticket(tenant, boardId, ticketId(2)),
+  })
+  serve(t, () => Response.json({ ...fullTicket(1, todo, 2, 'Renamed'), board_version: 11 }))
+
+  await new MutationObserver(client, updateTicketOptions(client, tenant, boardId, versions))
+    .mutate({ ticketId: ticketId(1), columnId: todo, patch: { expectedVersion: 1, title: 'Renamed' } })
+
+  assert.deepEqual(reads.aborted(), ['ticket', 'todo', 'version'])
+  await reads.settle()
 })
 
 test('a new ticket appears at the bottom of its column at once, goes to the server under its own id, and is dropped again when refused', async (t) => {
@@ -130,6 +151,8 @@ test('a new ticket appears at the bottom of its column at once, goes to the serv
   const settled = new MutationObserver(client, createTicketOptions(client, tenant, boardId, versions)).mutate(fresh)
   await until(client, () => ids(keys.doing).includes(ticketId(7)))
   assert.deepEqual(ids(keys.doing), ticketIds(4, 5, 7))
+  const optimistic = client.getQueryData<ReturnType<typeof column>>(keys.doing)?.pages[0]?.items.find((item) => item.id === ticketId(7))
+  assert.deepEqual([optimistic?.number, optimistic?.type, optimistic?.priority], [0, 'task', 'medium'])
 
   gate.resolve(Response.json({ ...fullTicket(7, doing, 1, 'New one'), board_version: 10 }, { status: 201 }))
   await settled
@@ -157,6 +180,23 @@ test('a new ticket shows the person it is given to on its card before the server
 
   gate.resolve(Response.json({ ...fullTicket(7, doing, 1, 'New one'), board_version: 10 }, { status: 201 }))
   await settled
+})
+
+test('a new ticket goes out with the type and priority chosen for it, and its card shows them before the server answers', async (t) => {
+  const { client, keys, versions, ids } = world(t)
+  const gate = deferred<Response>()
+  const seen = serve(t, () => gate.promise)
+
+  const settled = new MutationObserver(client, createTicketOptions(client, tenant, boardId, versions))
+    .mutate({ id: ticketId(7), columnId: doing, title: 'Crash', authorName: 'Ada', type: 'bug', priority: 'high' })
+  await until(client, () => ids(keys.doing).includes(ticketId(7)))
+
+  const shown = client.getQueryData<ReturnType<typeof column>>(keys.doing)?.pages[0]?.items.find((item) => item.id === ticketId(7))
+  assert.deepEqual([shown?.number, shown?.type, shown?.priority], [0, 'bug', 'high'])
+
+  gate.resolve(Response.json({ ...fullTicket(7, doing, 1, 'Crash'), board_version: 10 }, { status: 201 }))
+  await settled
+  assert.deepEqual(seen.map((request) => request.body), [{ id: ticketId(7), column_id: doing, title: 'Crash', type: 'bug', priority: 'high' }])
 })
 
 test('a new ticket sends its description, the people it names and its assignee id to the server', async (t) => {

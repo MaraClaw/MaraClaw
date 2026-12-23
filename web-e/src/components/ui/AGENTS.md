@@ -16,7 +16,7 @@ Hand-maintained shadcn **new-york** primitives (Radix + CVA + `cn`). Shared by l
 | `card.tsx` | `Card`, `CardHeader`, `CardTitle`, `CardDescription`, `CardContent`, `CardFooter` | Landing sections, settings, agents list, directory, update cards |
 | `accordion.tsx` | `Accordion`, `AccordionItem`, `AccordionTrigger`, `AccordionContent` | Faq |
 | `separator.tsx` | `Separator` | SiteFooter |
-| `sheet.tsx` | `Sheet`, `SheetTrigger`, `SheetClose`, `SheetContent`, `SheetHeader`, `SheetTitle`, `SheetDescription` | Mobile nav (Dialog-based); Board settings (its Close button is a 44px target); the board ticket sheet (`onEscapeKeyDown` and `onCloseAutoFocus` keep an open form and return focus to the card) |
+| `sheet.tsx` | `Sheet`, `SheetTrigger`, `SheetClose`, `SheetContent`, `SheetHeader`, `SheetTitle`, `SheetDescription` | Mobile nav (Dialog-based); Board settings (its Close button is a 44px target) |
 | `tooltip.tsx` | `Tooltip`, `TooltipTrigger`, `TooltipContent`, `TooltipProvider`, `IconTooltip` | Agent Settings icon actions (`IconTooltip` wraps the control in a span so disabled buttons still show it; the button keeps its own `aria-label`) |
 | `input.tsx` | `Input` | Auth + workspace forms |
 | `label.tsx` | `Label` | Auth + workspace forms |
@@ -38,7 +38,7 @@ Config truth: `/components.json` (style new-york, baseColor zinc, cssVariables, 
 ## CONVENTIONS
 
 - Named exports only; `data-slot="…"` on roots.
-- `Select` keeps a native `<select>` as its trigger, ref, event and form owner: `rounded-xl` like Input/Button, custom chevron, `fit` hugs content. `select-options.ts` reads native labels/options for the named Radix listbox. Opening options does not forward internal blur; keyboard commits restore trigger focus, while pointer commits produce a real native blur, including a same-value pick. Multiple/size listboxes stay native.
+- `Select` keeps a native `<select>` as its trigger, ref, event and form owner: `rounded-xl` like Input/Button, custom chevron, `fit` hugs content. `select-options.ts` reads native labels/options for the named Radix listbox; a list item is keyed by its place and label, because Radix keeps the text an item was mounted with for typing on the closed list. Opening options does not forward internal blur; keyboard commits restore trigger focus, while pointer commits produce a real native blur, including a same-value pick. Multiple/size listboxes stay native.
 - Props: `React.ComponentProps<'…'> & VariantProps<…>` (and `asChild` via Slot where needed).
 - Function components (not legacy `forwardRef` wrappers unless required).
 - Project polish already baked in:

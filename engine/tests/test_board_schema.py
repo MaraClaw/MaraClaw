@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from psycopg.errors import NotNullViolation
 
 from app.core.domain.boards import (
     MAX_COMMENT_LENGTH,
@@ -17,6 +18,8 @@ from app.core.domain.boards import (
     BoardDispatchState,
     BoardMentionKind,
     BoardRole,
+    BoardTicketPriority,
+    BoardTicketType,
 )
 from app.core.json_types import int_from_row
 from app.db.connection import DbConnection
@@ -90,11 +93,13 @@ UNIQUE_CONSTRAINTS = {
 INDEXES = {
     "uq_boards_id_tenant",
     "ux_boards_tenant_name",
+    "ux_boards_tenant_key",
     "ix_board_members_user",
     "uq_board_columns_id_board",
     "uq_board_columns_board_position",
     "ux_board_columns_board_name",
     "uq_board_tickets_column_position",
+    "ux_board_tickets_board_number",
     "ix_board_tickets_column_page",
     "ix_board_tickets_tenant_board",
     "ix_board_tickets_assignee",
@@ -283,6 +288,46 @@ async def test_a_company_starts_with_boards_switched_off(board_store: BoardStore
         )
         == "NO"
     )
+
+
+async def test_a_board_key_is_unique_in_its_company_and_holds_letters_then_digits(board_store: BoardStore) -> None:
+    # Given a board, and another company with one under the same key.
+    db = board_store.db
+    board = await add_board(db, board_store.tenant, "Roadmap")
+    _ = await add_board(db, board_store.other, "Roadmap")
+    second = await add_board(db, board_store.tenant, "Support")
+    set_key = "UPDATE boards SET key = %s WHERE id = %s"
+
+    # When a second board of the first company takes that key, Then it is refused.
+    with pytest.raises(UniqueViolationError) as repeated:
+        await db.execute(set_key, (await db.fetchval("SELECT key FROM boards WHERE id = %s", (board,)), second))
+    assert repeated.value.constraint == "ux_boards_tenant_key"
+    # And a key is one to five capital letters, then digits.
+    for key in ("", "road", "2ROAD", "ROADMAP", "ROAD-2", "\u0110OI"):
+        await assert_refused(CheckViolationError, repr(key), db.execute(set_key, (key, second)))
+    await db.execute(set_key, ("BOARD12", second))
+
+
+async def test_a_ticket_number_is_positive_and_used_once_on_its_board(board_store: BoardStore) -> None:
+    # Given two boards, each with a ticket numbered 1, and a second ticket on the first.
+    db = board_store.db
+    first, other = await add_board(db, board_store.tenant, "First"), await add_board(db, board_store.tenant, "Other")
+    todo = await add_column(db, first, "To do", "a0")
+    _ = await add_ticket(db, todo, "a0")
+    second = await add_ticket(db, todo, "a1")
+    _ = await add_ticket(db, await add_column(db, other, "To do", "a0"), "a0")
+    numbers = await db.fetchall("SELECT number FROM board_tickets ORDER BY number")
+    assert [row["number"] for row in numbers] == [1, 1, 2]
+    set_number = "UPDATE board_tickets SET number = %s WHERE id = %s"
+
+    # When the second takes the first one's number, Then it is refused, and so are zero and no number at all.
+    with pytest.raises(UniqueViolationError) as repeated:
+        await db.execute(set_number, (1, second))
+    assert repeated.value.constraint == "ux_board_tickets_board_number"
+    await assert_refused(CheckViolationError, "number 0", db.execute(set_number, (0, second)))
+    with pytest.raises(DbError) as missing:
+        await db.execute(set_number, (None, second))
+    assert isinstance(missing.value.orig, NotNullViolation)
 
 
 async def parents(store: BoardStore, kind: str) -> tuple[UUID, UUID]:
@@ -566,8 +611,8 @@ async def test_a_ticket_cannot_sit_in_a_column_of_another_board(board_store: Boa
     # Then the table refuses it.
     with pytest.raises(ForeignKeyViolationError):
         await db.execute(
-            "INSERT INTO board_tickets (id, tenant_id, board_id, column_id, title, position, author_name) "
-            "VALUES (%s, %s, %s, %s, 'Ticket', 'a0', 'Ana')",
+            "INSERT INTO board_tickets (id, tenant_id, board_id, column_id, number, title, position, author_name) "
+            "VALUES (%s, %s, %s, %s, 1, 'Ticket', 'a0', 'Ana')",
             (uuid4(), tenant, first, column),
         )
 
@@ -584,8 +629,8 @@ async def test_a_ticket_cannot_sit_in_a_column_of_another_board(board_store: Boa
             "VALUES (%(board)s, %(id)s, %(tenant)s, 'member')"
         ),
         (
-            "INSERT INTO board_tickets (id, tenant_id, board_id, column_id, title, position, author_name) "
-            "VALUES (%(id)s, %(tenant)s, %(board)s, %(column)s, 'Ticket', 'a9', 'Ana')"
+            "INSERT INTO board_tickets (id, tenant_id, board_id, column_id, number, title, position, author_name) "
+            "VALUES (%(id)s, %(tenant)s, %(board)s, %(column)s, 1, 'Ticket', 'a9', 'Ana')"
         ),
     ],
     ids=["column", "member", "ticket"],
@@ -718,6 +763,8 @@ async def test_deleting_a_ticket_removes_its_comments_mentions_and_runs(board_st
     ("table", "column", "values"),
     [
         ("board_members", "role", BoardRole),
+        ("board_tickets", "type", BoardTicketType),
+        ("board_tickets", "priority", BoardTicketPriority),
         ("board_comments", "author_kind", BoardCommentAuthorKind),
         ("board_mentions", "target_kind", BoardMentionKind),
         ("board_agent_dispatches", "state", BoardDispatchState),

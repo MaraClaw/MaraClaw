@@ -4645,7 +4645,7 @@
         "type": "object"
       },
       "BoardOut": {
-        "description": "One board and what the caller may do on it.",
+        "description": "One board and what the caller may do on it. ``key`` and a ticket's number make the ticket's name, ROAD-12.",
         "properties": {
           "created_at": {
             "format": "date-time",
@@ -4655,6 +4655,10 @@
           "id": {
             "format": "uuid",
             "title": "Id",
+            "type": "string"
+          },
+          "key": {
+            "title": "Key",
             "type": "string"
           },
           "name": {
@@ -4672,6 +4676,7 @@
         "required": [
           "id",
           "name",
+          "key",
           "version",
           "created_at",
           "role"
@@ -4768,9 +4773,19 @@
             "title": "Id",
             "type": "string"
           },
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "priority": {
+            "$ref": "#/components/schemas/BoardTicketPriority"
+          },
           "title": {
             "title": "Title",
             "type": "string"
+          },
+          "type": {
+            "$ref": "#/components/schemas/BoardTicketType"
           },
           "updated_at": {
             "format": "date-time",
@@ -4785,6 +4800,9 @@
         "required": [
           "id",
           "column_id",
+          "number",
+          "type",
+          "priority",
           "title",
           "assignee",
           "author_name",
@@ -4847,11 +4865,19 @@
             "title": "Mentions",
             "type": "array"
           },
+          "priority": {
+            "$ref": "#/components/schemas/BoardTicketPriority",
+            "default": "medium"
+          },
           "title": {
             "maxLength": 200,
             "minLength": 1,
             "title": "Title",
             "type": "string"
+          },
+          "type": {
+            "$ref": "#/components/schemas/BoardTicketType",
+            "default": "task"
           }
         },
         "required": [
@@ -4915,7 +4941,7 @@
         "type": "object"
       },
       "BoardTicketOut": {
-        "description": "A whole ticket. ``author_id`` is None once the author left; ``author_name`` is the name they wrote it under.",
+        "description": "A whole ticket. ``number`` counts the tickets of its board from 1 and stays. ``author_id`` is None once the author left; ``author_name`` is the name they wrote it under.",
         "properties": {
           "assignee": {
             "anyOf": [
@@ -4985,9 +5011,19 @@
             "title": "Mentions",
             "type": "array"
           },
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "priority": {
+            "$ref": "#/components/schemas/BoardTicketPriority"
+          },
           "title": {
             "title": "Title",
             "type": "string"
+          },
+          "type": {
+            "$ref": "#/components/schemas/BoardTicketType"
           },
           "updated_at": {
             "format": "date-time",
@@ -5003,6 +5039,9 @@
           "id",
           "board_id",
           "column_id",
+          "number",
+          "type",
+          "priority",
           "title",
           "description",
           "assignee",
@@ -5018,7 +5057,7 @@
       },
       "BoardTicketPatch": {
         "additionalProperties": false,
-        "description": "An edit of a ticket, saved against the version the client read. Only the fields that are sent change.\n\n``title`` and ``description`` cannot be null; a null ``assignee_id`` clears the assignee. ``mentions`` are all the\nrefs of the new description, so a description sent without them mentions nobody, and ``mentions`` sent without a\n``description`` is refused: the refs belong to the text they were resolved in.",
+        "description": "An edit of a ticket, saved against the version the client read. Only the fields that are sent change.\n\nOnly ``assignee_id`` can be null, which clears the assignee. ``mentions`` are all the refs of the new description,\nso a description sent without them mentions nobody, and ``mentions`` sent without a ``description`` is refused: the\nrefs belong to the text they were resolved in.",
         "properties": {
           "assignee_id": {
             "anyOf": [
@@ -5057,6 +5096,16 @@
             "title": "Mentions",
             "type": "array"
           },
+          "priority": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BoardTicketPriority"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "title": {
             "anyOf": [
               {
@@ -5069,6 +5118,16 @@
               }
             ],
             "title": "Title"
+          },
+          "type": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BoardTicketType"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -5076,6 +5135,28 @@
         ],
         "title": "BoardTicketPatch",
         "type": "object"
+      },
+      "BoardTicketPriority": {
+        "description": "How soon a ticket is wanted, the most urgent first.",
+        "enum": [
+          "highest",
+          "high",
+          "medium",
+          "low",
+          "lowest"
+        ],
+        "title": "BoardTicketPriority",
+        "type": "string"
+      },
+      "BoardTicketType": {
+        "description": "What kind of work a ticket is.",
+        "enum": [
+          "task",
+          "bug",
+          "story"
+        ],
+        "title": "BoardTicketType",
+        "type": "string"
       },
       "BoardTicketWriteOut": {
         "description": "A ticket as a write answers it, with the board version that write moved the board to.",
@@ -5152,9 +5233,19 @@
             "title": "Mentions",
             "type": "array"
           },
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "priority": {
+            "$ref": "#/components/schemas/BoardTicketPriority"
+          },
           "title": {
             "title": "Title",
             "type": "string"
+          },
+          "type": {
+            "$ref": "#/components/schemas/BoardTicketType"
           },
           "updated_at": {
             "format": "date-time",
@@ -5170,6 +5261,9 @@
           "id",
           "board_id",
           "column_id",
+          "number",
+          "type",
+          "priority",
           "title",
           "description",
           "assignee",
@@ -56984,6 +57078,8 @@
       "BoardTicketMoveOut",
       "BoardTicketOut",
       "BoardTicketPatch",
+      "BoardTicketPriority",
+      "BoardTicketType",
       "BoardTicketWriteOut",
       "BoardTicketsPageOut",
       "BoardVersionOut",

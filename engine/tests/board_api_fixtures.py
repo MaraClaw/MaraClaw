@@ -28,6 +28,7 @@ from app.records.organization_plan import OrganizationPlanId
 from app.records.tenant import TenantRecord
 from app.records.user import UserRecord
 from app.services import admin_audit, boards as board_service
+from app.services.board_keys import board_key
 from app.services.boards import BoardLimitReachedError
 
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
@@ -109,10 +110,21 @@ class Records:
         assert isinstance(tenant_id, UUID)
         assert isinstance(name, str)
         assert isinstance(created_by, UUID)
+        key = obj_in["key"]
+        assert isinstance(key, str)
         if self.holds(tenant_id, name):
-            raise UniqueViolationError
+            raise UniqueViolationError(constraint="ux_boards_tenant_name")
+        if any((board.tenant_id, board.key) == (tenant_id, key) for board in self.boards.values()):
+            raise UniqueViolationError(constraint="ux_boards_tenant_key")
         board = BoardRecord(
-            id=uuid4(), tenant_id=tenant_id, name=name, version=1, created_by=created_by, created_at=NOW, updated_at=NOW
+            id=uuid4(),
+            tenant_id=tenant_id,
+            name=name,
+            key=key,
+            version=1,
+            created_by=created_by,
+            created_at=NOW,
+            updated_at=NOW,
         )
         self.boards[board.id] = board
         return board
@@ -122,7 +134,7 @@ class Records:
         if board is None:
             return None
         if self.holds(tenant_id, name, besides=board_id):
-            raise UniqueViolationError
+            raise UniqueViolationError(constraint="ux_boards_tenant_name")
         self.boards[board_id] = replace(board, name=name, version=board.version + 1)
         return self.boards[board_id]
 
@@ -211,7 +223,14 @@ def person(role: UserRole, tenant_id: UUID | None, *, platform: bool = False) ->
 
 def a_board(tenant_id: UUID, name: str) -> BoardRecord:
     return BoardRecord(
-        id=uuid4(), tenant_id=tenant_id, name=name, version=1, created_by=None, created_at=NOW, updated_at=NOW
+        id=uuid4(),
+        tenant_id=tenant_id,
+        name=name,
+        key=board_key(name, ()),
+        version=1,
+        created_by=None,
+        created_at=NOW,
+        updated_at=NOW,
     )
 
 

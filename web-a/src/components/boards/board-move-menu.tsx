@@ -1,4 +1,4 @@
-import { ArrowRightLeftIcon } from 'lucide-react'
+import { EllipsisIcon } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 
@@ -99,9 +99,9 @@ export function BoardMoveMenu({ ticket }: { readonly ticket: BoardTicketCardOut 
         ref={trigger} type="button" data-ticket-move aria-haspopup="menu" aria-expanded={open}
         aria-label={t('Move "{title}" to…', { title: ticket.title })}
         onClick={() => { if (open) close(false); else openMenu() }}
-        className="inline-flex size-11 shrink-0 items-center justify-center rounded-xl text-muted-foreground outline-none transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+        className="relative inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors after:absolute after:-inset-1.5 hover:bg-card hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring aria-expanded:bg-card aria-expanded:text-foreground motion-reduce:transition-none"
       >
-        <ArrowRightLeftIcon aria-hidden className="size-4" />
+        <EllipsisIcon aria-hidden className="size-4" />
       </button>
       {open ? createPortal(
         <div

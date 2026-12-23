@@ -16,7 +16,7 @@ export function BoardPage() {
   const { boardId = '' } = useParams()
   const { user } = useAuth()
   const [search, setSearch] = useSearchParams()
-  // The open ticket lives in the address (`?ticket=<id>`), so a link to it opens its sheet; opening adds a history entry, closing replaces it.
+  // The open ticket lives in the address (`?ticket=<id>`), so a link to it opens its window; opening adds a history entry, closing replaces it.
   const ticketId = search.get('ticket') || null
   const board = useQuery(boardOptions(user?.tenant_id ?? null, boardId))
   const back = <BackLink label={translate('Back to boards')} to="/app/boards" />

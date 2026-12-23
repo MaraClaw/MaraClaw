@@ -2,7 +2,8 @@ import {
   BoardCommentCreateSchema, BoardCommentPatchSchema, BoardCommentWriteOutSchema, BoardCommentsPageOutSchema,
   BoardTicketCreateSchema, BoardTicketMoveOutSchema, BoardTicketMoveSchema, BoardTicketOutSchema, BoardTicketPatchSchema,
   BoardTicketWriteOutSchema, BoardTicketsPageOutSchema, BoardVersionOutSchema, MentionCandidatesOutSchema,
-  type BoardCommentWriteOut, type BoardCommentsPageOut, type BoardTicketMoveOut, type BoardTicketOut, type BoardTicketWriteOut, type BoardTicketsPageOut, type BoardVersionOut, type MentionCandidatesOut, type MentionRefIn,
+  type BoardCommentWriteOut, type BoardCommentsPageOut, type BoardTicketMoveOut, type BoardTicketOut, type BoardTicketPriority, type BoardTicketType,
+  type BoardTicketWriteOut, type BoardTicketsPageOut, type BoardVersionOut, type MentionCandidatesOut, type MentionRefIn,
 } from './engine-contracts.generated.ts'
 import { apiRequest } from './http.ts'
 
@@ -43,9 +44,11 @@ export type TicketCreate = {
   readonly description?: string
   readonly assigneeId?: string
   readonly mentions?: readonly MentionRefIn[]
+  readonly type?: BoardTicketType
+  readonly priority?: BoardTicketPriority
 }
 
-/** The client picks the ticket id: a repeat of the same create answers 200 instead of making a second ticket. No `after_id` puts it at the bottom of the column. A description, an assignee and `mentions` (every person the description names) go along only when given. */
+/** The client picks the ticket id: a repeat of the same create answers 200 instead of making a second ticket. No `after_id` puts it at the bottom of the column. A description, an assignee, a type, a priority and `mentions` (every person the description names) go along only when given. */
 export function createBoardTicket(boardId: string, input: TicketCreate): Promise<BoardTicketWriteOut> {
   return apiRequest(`/api/boards/${encodeURIComponent(boardId)}/tickets`, {
     schema: BoardTicketWriteOutSchema, method: 'POST',
@@ -54,6 +57,8 @@ export function createBoardTicket(boardId: string, input: TicketCreate): Promise
       ...(input.description === undefined ? {} : { description: input.description }),
       ...(input.assigneeId === undefined ? {} : { assignee_id: input.assigneeId }),
       ...(input.mentions === undefined ? {} : { mentions: input.mentions }),
+      ...(input.type === undefined ? {} : { type: input.type }),
+      ...(input.priority === undefined ? {} : { priority: input.priority }),
     }),
   })
 }
@@ -70,6 +75,8 @@ export type TicketPatch = {
   readonly description?: string
   readonly assigneeId?: string | null
   readonly mentions?: readonly MentionRefIn[]
+  readonly type?: BoardTicketType
+  readonly priority?: BoardTicketPriority
 }
 
 /** Only the fields named change. `mentions` goes with a new `description` and lists every person it names. */
@@ -82,6 +89,8 @@ export function patchBoardTicket(boardId: string, ticketId: string, patch: Ticke
       ...(patch.description === undefined ? {} : { description: patch.description }),
       ...(patch.assigneeId === undefined ? {} : { assignee_id: patch.assigneeId }),
       ...(patch.mentions === undefined ? {} : { mentions: patch.mentions }),
+      ...(patch.type === undefined ? {} : { type: patch.type }),
+      ...(patch.priority === undefined ? {} : { priority: patch.priority }),
     }),
   })
 }

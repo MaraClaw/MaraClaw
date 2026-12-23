@@ -6,8 +6,8 @@ import { originalCompany, originalToken, prepareWorkspace } from './session-fenc
 export const guid = (kind: string, n: number) => `${kind}${String(n).padStart(7, '0')}-0000-4000-8000-000000000000`
 const createdAt = '2030-01-01T00:00:00Z'
 
-export const roadmap: BoardOut = { id: guid('b', 1), name: 'Roadmap', version: 1, created_at: createdAt, role: 'board_admin' }
-export const checklist: BoardOut = { id: guid('b', 2), name: 'Launch checklist', version: 1, created_at: createdAt, role: 'board_member' }
+export const roadmap: BoardOut = { id: guid('b', 1), name: 'Roadmap', key: 'ROAD', version: 1, created_at: createdAt, role: 'board_admin' }
+export const checklist: BoardOut = { id: guid('b', 2), name: 'Launch checklist', key: 'LAUN', version: 1, created_at: createdAt, role: 'board_member' }
 export const unknownBoardId = guid('b', 99)
 export const ticketId = guid('e', 1)
 

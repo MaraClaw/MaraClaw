@@ -16,6 +16,8 @@ from app.core.domain.boards import (
     MAX_TICKET_TITLE_LENGTH,
     BoardCommentAuthorKind,
     BoardMentionKind,
+    BoardTicketPriority,
+    BoardTicketType,
 )
 from app.schemas.board_members import MAX_PAGE_CURSOR_LENGTH
 from app.schemas.board_mentions import MentionRefIn
@@ -49,6 +51,8 @@ class BoardTicketCreate(BaseModel):
     column_id: UUID
     title: str = Field(min_length=1, max_length=MAX_TICKET_TITLE_LENGTH)
     description: str = Field("", max_length=MAX_TICKET_DESCRIPTION_LENGTH)
+    type: BoardTicketType = BoardTicketType.TASK
+    priority: BoardTicketPriority = BoardTicketPriority.MEDIUM
     assignee_id: UUID | None = None
     after_id: UUID | None = None
     mentions: list[MentionRefIn] = Field(default_factory=list, max_length=MAX_RAW_MENTIONS)
@@ -67,9 +71,9 @@ class BoardTicketCreate(BaseModel):
 class BoardTicketPatch(BaseModel):
     """An edit of a ticket, saved against the version the client read. Only the fields that are sent change.
 
-    ``title`` and ``description`` cannot be null; a null ``assignee_id`` clears the assignee. ``mentions`` are all the
-    refs of the new description, so a description sent without them mentions nobody, and ``mentions`` sent without a
-    ``description`` is refused: the refs belong to the text they were resolved in.
+    Only ``assignee_id`` can be null, which clears the assignee. ``mentions`` are all the refs of the new description,
+    so a description sent without them mentions nobody, and ``mentions`` sent without a ``description`` is refused: the
+    refs belong to the text they were resolved in.
     """
 
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
@@ -77,6 +81,8 @@ class BoardTicketPatch(BaseModel):
     expected_version: int = Field(ge=1)
     title: str | None = Field(None, min_length=1, max_length=MAX_TICKET_TITLE_LENGTH)
     description: str | None = Field(None, max_length=MAX_TICKET_DESCRIPTION_LENGTH)
+    type: BoardTicketType | None = None
+    priority: BoardTicketPriority | None = None
     assignee_id: UUID | None = None
     mentions: list[MentionRefIn] = Field(default_factory=list, max_length=MAX_RAW_MENTIONS)
 
@@ -93,12 +99,13 @@ class BoardTicketPatch(BaseModel):
     @model_validator(mode="after")
     def check_fields(self) -> Self:
         sent = self.model_fields_set
-        if ("title" in sent and self.title is None) or ("description" in sent and self.description is None):
-            raise ValueError("title and description cannot be null")
+        required = {"title": self.title, "description": self.description, "type": self.type, "priority": self.priority}
+        if any(name in sent and value is None for name, value in required.items()):
+            raise ValueError("title, description, type and priority cannot be null")
         if "mentions" in sent and "description" not in sent:
             raise ValueError("mentions are the refs of a description: send the description with them")
-        if not sent & {"title", "description", "assignee_id"}:
-            raise ValueError("Send at least one of title, description and assignee_id")
+        if not sent & {*required, "assignee_id"}:
+            raise ValueError("Send at least one of title, description, type, priority and assignee_id")
         return self
 
 
@@ -176,6 +183,9 @@ class BoardTicketCardOut(BaseModel):
 
     id: UUID
     column_id: UUID
+    number: int
+    type: BoardTicketType
+    priority: BoardTicketPriority
     title: str
     assignee: BoardTicketAssigneeOut | None
     author_name: str
@@ -185,13 +195,16 @@ class BoardTicketCardOut(BaseModel):
 
 
 class BoardTicketOut(BaseModel):
-    """A whole ticket. ``author_id`` is None once the author left; ``author_name`` is the name they wrote it under."""
+    """A whole ticket. ``number`` counts the tickets of its board from 1 and stays. ``author_id`` is None once the author left; ``author_name`` is the name they wrote it under."""
 
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
 
     id: UUID
     board_id: UUID
     column_id: UUID
+    number: int
+    type: BoardTicketType
+    priority: BoardTicketPriority
     title: str
     description: str
     assignee: BoardTicketAssigneeOut | None

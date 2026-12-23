@@ -55,6 +55,7 @@ def board_row(name: str = "Launch", version: int = 2) -> dict[str, object]:
         "id": BOARD,
         "tenant_id": COMPANY,
         "name": name,
+        "key": "LAUN",
         "version": version,
         "created_by": None,
         "created_at": NOW,

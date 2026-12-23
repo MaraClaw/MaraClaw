@@ -18,7 +18,7 @@ import { fetchCompanyBoards, updateCompanyBoards } from '../src/lib/companies-ap
 import { createFixture } from './helpers.ts'
 
 const id = (number: number) => `6${String(number).padStart(7, '0')}-0000-4000-8000-000000000000`
-const board = { id: id(1), name: 'Roadmap', role: 'org_admin', version: 1, created_at: '2026-12-01T00:00:00Z' }
+const board = { id: id(1), name: 'Roadmap', key: 'ROAD', role: 'org_admin', version: 1, created_at: '2026-12-01T00:00:00Z' }
 const status = { enabled: true, limit: 2, used: 1, items: [board] }
 const person = (number: number, role: 'admin' | 'member') => ({
   user_id: id(number), email: `person${number}@example.test`, display_name: `Person ${number}`, avatar_url: null, role, is_active: true,

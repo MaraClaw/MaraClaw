@@ -200,11 +200,11 @@ test.describe('organization admin', () => {
 
     await page.goto(`/boards/${roadmap.id}`)
     await showsPicture(page.locator('[data-ticket-card]'), person)
-    await page.getByRole('button', { name: 'Write the plan Assigned to Alice Cooper', exact: true }).click()
-    const sheet = page.getByRole('dialog')
-    await showsPicture(sheet, author)
-    await showsPicture(sheet.getByRole('article').filter({ hasText: 'Checked the numbers.' }), agent)
-    await showsInitials(sheet.getByRole('article').filter({ hasText: 'First pass is ready.' }), 'DR')
+    await page.getByRole('button', { name: 'Write the plan', exact: true }).click()
+    const ticketWindow = page.getByRole('dialog')
+    await showsPicture(ticketWindow.getByRole('group', { name: 'Reporter' }), author)
+    await showsPicture(ticketWindow.getByRole('article').filter({ hasText: 'Checked the numbers.' }), agent)
+    await showsInitials(ticketWindow.getByRole('article').filter({ hasText: 'First pass is ready.' }), 'DR')
     await page.keyboard.press('Escape')
 
     await page.getByRole('button', { name: 'Board settings', exact: true }).click()

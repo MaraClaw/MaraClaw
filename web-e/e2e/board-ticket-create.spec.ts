@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 
 import { columnId, type Refusal } from './boards-fixture'
 import {
-  alice, bob, boardBeacon, boardUrl, card, column, holdTicketCreate, isTicketCreate, prepareBoardView, ticket, ticketCreates, writes,
+  alice, bob, boardBeacon, boardUrl, card, column, holdTicketCreate, isTicketCreate, pick, prepareBoardView, ticket, ticketCreates, writes,
 } from './board-view-fixture'
 
 const brief = ticket(1, columnId(1), 'Write the brief')
@@ -21,7 +21,9 @@ function createDialog(page: Page) {
     dialog,
     title: dialog.getByRole('textbox', { name: 'Title', exact: true }),
     description: dialog.getByRole('combobox', { name: 'Description', exact: true }),
-    options: dialog.getByRole('option'),
+    options: dialog.getByRole('listbox', { name: 'People and agents' }).getByRole('option'),
+    type: dialog.getByRole('combobox', { name: 'Type', exact: true }),
+    priority: dialog.getByRole('combobox', { name: 'Priority', exact: true }),
     change: dialog.getByRole('button', { name: 'Change assignee', exact: true }),
     clear: dialog.getByRole('button', { name: 'Clear assignee', exact: true }),
     search: dialog.getByRole('textbox', { name: 'Search people', exact: true }),
@@ -64,7 +66,7 @@ test('E1 a title alone makes a ticket at the bottom of its column with no other 
   await expect(todo.locator('[data-ticket-card]')).toHaveText([/Write the brief/, /Review the brief/, /Plan the launch/])
 })
 
-test('E2 a ticket with a description, a mention and an assignee goes to the server whole, and its card and sheet show them', async ({ page }) => {
+test('E2 a ticket with a description, a mention and an assignee goes to the server whole, and its card and window show them', async ({ page }) => {
   const { calls } = await prepareBoardView(page, [brief, review])
   await page.goto(boardUrl)
   await expect(card(column(page, 'To do'), 'Review the brief')).toBeVisible()
@@ -94,10 +96,10 @@ test('E2 a ticket with a description, a mention and an assignee goes to the serv
   await expect(created.getByText('BS', { exact: true })).toBeVisible()
 
   await created.getByRole('button', { name: /^Plan the launch/ }).click()
-  const sheet = page.getByRole('dialog')
-  await expect(sheet.getByRole('heading', { name: 'Plan the launch' })).toBeVisible()
-  await expect(sheet.getByRole('region', { name: 'Description' })).toContainText(`Ask @${alice.label}`)
-  await expect(sheet.locator('[data-mention]')).toHaveText(`@${alice.label}`)
+  const opened = page.getByRole('dialog')
+  await expect(opened.getByRole('heading', { name: 'Plan the launch' })).toBeVisible()
+  await expect(opened.getByRole('region', { name: 'Description' })).toContainText(`Ask @${alice.label}`)
+  await expect(opened.locator('[data-mention]')).toHaveText(`@${alice.label}`)
 })
 
 test('E3 Escape closes one layer at a time, Enter in the people search sends nothing, and Escape or Cancel discards the draft without a write', async ({ page }) => {
@@ -164,6 +166,9 @@ test('E4 a create in flight cannot be dismissed, a refused one keeps the draft a
   try {
     await add.click()
     await hold.arrived
+    // The card drawn before the server answers has no number yet, so it shows no key.
+    await expect(cards.filter({ hasText: 'Plan the launch' })).toHaveCount(1)
+    await expect(cards.filter({ hasText: 'Plan the launch' })).not.toContainText('ROAD-')
     await expect(add).toBeDisabled()
     await expect(cancel).toBeDisabled()
     await page.keyboard.press('Escape')
@@ -203,4 +208,51 @@ test('E4 a create in flight cannot be dismissed, a refused one keeps the draft a
   expect(ids[1]).toBe(ids[0])
   expect(ids[2]).not.toBe(ids[0])
   expect(ids[3]).toBe(ids[2])
+})
+
+test('E5 a type changed after a refusal makes a new ticket id, and only what differs from the defaults is sent', async ({ page }) => {
+  let refusal: Refusal | undefined = ticketLimit
+  const { calls } = await prepareBoardView(page, [brief], { refuse: (call) => (isTicketCreate(call) ? refusal : undefined) })
+  await page.goto(boardUrl)
+  const todo = column(page, 'To do')
+  await expect(card(todo, 'Write the brief')).toBeVisible()
+
+  const { dialog, title, type, priority, add, alert } = await openCreateDialog(page)
+  await expect(type).toHaveValue('task')
+  await expect(priority).toHaveValue('medium')
+  await title.fill('Plan the launch')
+  await add.click()
+  await expect(alert).toContainText('This board already has 5000 tickets, the most it can hold.')
+
+  refusal = undefined
+  await pick(type, 'Bug')
+  await add.click()
+  await expect(dialog).toHaveCount(0)
+
+  const [first, second] = ticketCreates(calls)
+  expect(first).toEqual({ id: expect.any(String), column_id: columnId(1), title: 'Plan the launch' })
+  expect(second).toEqual({ id: expect.any(String), column_id: columnId(1), title: 'Plan the launch', type: 'bug' })
+  expect(second?.id).not.toBe(first?.id)
+  const created = card(todo, 'Plan the launch')
+  await expect(created.locator('[data-ticket-type="bug"]')).toBeVisible()
+  await expect(created.getByText('ROAD-2', { exact: true })).toBeVisible()
+})
+
+test('E6 a priority chosen in the dialog goes with the ticket, and a new dialog starts from the defaults again', async ({ page }) => {
+  const { calls } = await prepareBoardView(page, [brief])
+  await page.goto(boardUrl)
+  const todo = column(page, 'To do')
+  await expect(card(todo, 'Write the brief')).toBeVisible()
+
+  const { dialog, title, type, priority, add } = await openCreateDialog(page)
+  await title.fill('Plan the launch')
+  await pick(type, 'Story')
+  await pick(priority, 'Highest')
+  await add.click()
+  await expect(dialog).toHaveCount(0)
+  expect(ticketCreates(calls)).toEqual([{ id: expect.any(String), column_id: columnId(1), title: 'Plan the launch', type: 'story', priority: 'highest' }])
+
+  await trigger(page).click()
+  await expect(type).toHaveValue('task')
+  await expect(priority).toHaveValue('medium')
 })
