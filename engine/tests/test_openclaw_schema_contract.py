@@ -81,7 +81,8 @@ RUN = str(MESSAGE)
 KEY = f"agent:main:hook:maraclaw:{MESSAGE}"
 PROFILE = "openai-codex:default"
 # The entry of a run the restarted gateway did not resume (captured from real guests stopped mid-run with a per-start
-# resume scope): both evidence readers accept it and go on to their transcript and pending-input queries.
+# resume scope): only the interruption check reads events for it, along with the pending input; recovery stops at the
+# entry.
 ENTRY = {"status": "killed", "abortedLastRun": True, "lastRunId": RUN}
 
 

@@ -187,11 +187,10 @@ def _event(plain: str | None, compressed: bytes | None) -> SessionEvent | None:
         return None
 
 
-def read_session(db: sqlite3.Connection, session_key: str) -> GuestSession | None:
-    """The one entry of ``session_key`` and the newest ``MAX_RECOVERY_EVENTS`` events of its current transcript.
+def read_entry(db: sqlite3.Connection, session_key: str) -> tuple[str, SessionEntry] | None:
+    """The current session id and the one entry of ``session_key``.
 
-    ``None`` when a table is missing or the entry is absent, duplicated, oversized or malformed. Callers anchor every
-    rule on an event inside this window, so a run older than the window is never judged on a partial transcript.
+    ``None`` when a table is missing or the entry is absent, duplicated, oversized or malformed.
     """
     tables = db.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_nodes', 'transcript_events')"
@@ -209,9 +208,17 @@ def read_session(db: sqlite3.Connection, session_key: str) -> GuestSession | Non
         return None
     session_id, entry = nodes[0]
     try:
-        parsed = SessionEntry.model_validate_json(entry)
+        return session_id, SessionEntry.model_validate_json(entry)
     except ValidationError:
         return None
+
+
+def read_events(db: sqlite3.Connection, session_id: str) -> tuple[SessionEvent | None, ...]:
+    """The newest ``MAX_RECOVERY_EVENTS`` events of one transcript, as ``GuestSession.events`` holds them.
+
+    Callers anchor every rule on an event inside this window, so a run older than the window is never judged on a partial
+    transcript.
+    """
     rows = _rows.validate_python(
         db.execute(
             "SELECT seq, CASE WHEN length(event_json) <= ? THEN event_json END, "
@@ -220,7 +227,7 @@ def read_session(db: sqlite3.Connection, session_key: str) -> GuestSession | Non
             (MAX_EVENT_BYTES, MAX_EVENT_BYTES, session_id, MAX_RECOVERY_EVENTS),
         ).fetchall()
     )
-    return GuestSession(parsed, tuple(_event(plain, compressed) for _, plain, compressed in reversed(rows)))
+    return tuple(_event(plain, compressed) for _, plain, compressed in reversed(rows))
 
 
 def _final_reply(session: GuestSession, run_id: str) -> SessionEvent | None:
@@ -262,19 +269,20 @@ def successful_recovery(db: sqlite3.Connection, session_key: str, message_id: UU
     """
     db.set_progress_handler(_deadline_handler(READ_SECONDS), 1000)
     try:
-        session = read_session(db, session_key)
+        found = read_entry(db, session_key)
+        if found is None:
+            return None
+        session_id, entry = found
+        resumed = entry.last_run_id
+        if (
+            entry.status != "done"
+            or entry.aborted_last_run is not False
+            or not entry.at_rest
+            or not isinstance(resumed, str)
+        ):
+            return None
+        session = GuestSession(entry, read_events(db, session_id))
     except ValidationError:
-        return None
-    if session is None:
-        return None
-    entry = session.entry
-    resumed = entry.last_run_id
-    if (
-        entry.status != "done"
-        or entry.aborted_last_run is not False
-        or not entry.at_rest
-        or not isinstance(resumed, str)
-    ):
         return None
     final = _final_reply(session, resumed)
     if final is None or final.said is None or not final.said.run.clean:
