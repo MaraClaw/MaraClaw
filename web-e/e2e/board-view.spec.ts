@@ -3,7 +3,7 @@ import { expect, test, type Locator, type Page } from '@playwright/test'
 import { avatarUrl, expectAvatarImage, expectAvatarInitials, serveAvatarImages } from './avatar-fixture'
 import { columnId, type BoardCall } from './boards-fixture'
 import {
-  alibi, alina, board, boardUrl, card, column, commentGuid, holdMentionSearch, isVersionRead, prepareBoardView, ticket, ticketGuid, ticketPageReads, tickets, writes,
+  alibi, alina, board, boardUrl, card, column, commentGuid, holdMentionSearch, isVersionRead, nextPoll, prepareBoardView, ticket, ticketGuid, ticketPageReads, tickets, writes,
 } from './board-view-fixture'
 import { originalUser } from './session-fencing-fixture'
 
@@ -113,14 +113,7 @@ test('S12.3 an idle board sends nothing but the version read', async ({ page }) 
   await expect.poll(() => calls.filter(isVersionRead).length).toBeGreaterThanOrEqual(1)
 
   const settled = calls.length
-  let reads = calls.filter(isVersionRead).length
-  for (let step = 0; step < 3; step += 1) {
-    await page.clock.runFor(15_000)
-    const before = reads
-    await expect.poll(() => calls.filter(isVersionRead).length).toBeGreaterThan(before)
-    reads = calls.filter(isVersionRead).length
-  }
-  expect(reads).toBeGreaterThanOrEqual(4)
+  for (let step = 0; step < 3; step += 1) await nextPoll(page, calls)
   expect(calls.slice(settled).every(isVersionRead)).toBe(true)
 })
 
@@ -132,7 +125,7 @@ test('a change another person makes shows up on the next poll without a reload',
   await expect.poll(() => calls.filter(isVersionRead).length).toBeGreaterThanOrEqual(1)
 
   world.bump(ticketGuid(1), { title: 'Write the brief again' })
-  await page.clock.runFor(15_000)
+  await nextPoll(page, calls)
   await expect(card(column(page, 'To do'), 'Write the brief again')).toBeVisible()
   expect(ticketPageReads(calls).length).toBeGreaterThanOrEqual(2)
 })

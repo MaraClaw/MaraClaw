@@ -1,4 +1,4 @@
-import type { Locator, Page } from '@playwright/test'
+import { expect, type Locator, type Page } from '@playwright/test'
 
 import { columnId, guid, prepareBoards, roadmap, type BoardCall, type BoardReply, type BoardsState } from './boards-fixture'
 import { originalToken, originalUser } from './session-fencing-fixture'
@@ -257,6 +257,14 @@ export const holdMentionSearch = (page: Page, search: string) =>
 export const holdTicketCreate = (page: Page) => holdRequests(page, (url) => /^\/api\/boards\/[^/]+\/tickets$/.test(url.pathname))
 
 export const isVersionRead = (call: BoardCall) => call.method === 'GET' && call.path.endsWith('/version')
+/** Moves the page's clock on until the board reads its version again, however late the page got the answer to the read before. */
+export async function nextPoll(page: Page, calls: readonly BoardCall[]) {
+  const before = calls.filter(isVersionRead).length
+  await expect.poll(async () => {
+    await page.clock.runFor(5_000)
+    return calls.filter(isVersionRead).length
+  }).toBeGreaterThan(before)
+}
 export const ticketPageReads = (calls: readonly BoardCall[], column = columnId(1)) =>
   calls.filter((call) => call.method === 'GET' && call.path.endsWith(`/columns/${column}/tickets`))
 
