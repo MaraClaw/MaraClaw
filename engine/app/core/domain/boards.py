@@ -1,4 +1,5 @@
-"""Kanban boards: roles, mention and author kinds, agent dispatch states, limits and the agent tool names."""
+"""Kanban boards: roles, ticket types and priorities, mention and author kinds, agent dispatch states, limits and the
+agent tool names."""
 
 from enum import StrEnum
 from typing import Final
@@ -35,6 +36,24 @@ class BoardAccess(StrEnum):
     ORG_ADMIN = "org_admin"
     BOARD_ADMIN = "board_admin"
     BOARD_MEMBER = "board_member"
+
+
+class BoardTicketType(StrEnum):
+    """What kind of work a ticket is."""
+
+    TASK = "task"
+    BUG = "bug"
+    STORY = "story"
+
+
+class BoardTicketPriority(StrEnum):
+    """How soon a ticket is wanted, the most urgent first."""
+
+    HIGHEST = "highest"
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+    LOWEST = "lowest"
 
 
 class BoardMentionKind(StrEnum):
