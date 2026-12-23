@@ -46,8 +46,9 @@ export function BoardBody({ board, ticketId, onTicketChange }: {
   const userName = user?.display_name ?? ''
 
   const view = useMemo<BoardView>(() => ({
-    tenant, boardId: board.id, access: board.role, userId, userName, columns: list, versions, openTicket, moveTicket, positionOf, requestFocus,
-  }), [tenant, board.id, board.role, userId, userName, list, versions, openTicket, moveTicket, positionOf, requestFocus])
+    tenant, boardId: board.id, boardName: board.name, boardKey: board.key, access: board.role, userId, userName, columns: list, versions, openTicket,
+    moveTicket, positionOf, requestFocus,
+  }), [tenant, board.id, board.name, board.key, board.role, userId, userName, list, versions, openTicket, moveTicket, positionOf, requestFocus])
   const focus = useMemo(() => ({ request: focusRequest, done: clearFocusRequest }), [focusRequest, clearFocusRequest])
 
   // Every drop lands here: a dragged card may have scrolled out of its column and unmounted, so the board, not the card, hears it.

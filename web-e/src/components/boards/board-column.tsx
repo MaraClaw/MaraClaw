@@ -28,7 +28,7 @@ export function BoardColumn({ column }: { readonly column: BoardColumnOut }) {
       {tickets.isPending ? (
         <div className="space-y-2" role="status">
           <span className="sr-only">{translate('Loading tickets…')}</span>
-          {[0, 1, 2].map((row) => <div key={row} aria-hidden className="h-14 rounded-xl bg-muted motion-safe:animate-pulse" />)}
+          {[0, 1, 2].map((row) => <div key={row} aria-hidden className="h-20.5 rounded-sm bg-muted motion-safe:animate-pulse" />)}
         </div>
       ) : tickets.isError && items.length === 0 ? (
         <BoardRequestFailure error={tickets.error} action="load-tickets" retrying={tickets.isFetching} onRetry={() => { void tickets.refetch() }} />
