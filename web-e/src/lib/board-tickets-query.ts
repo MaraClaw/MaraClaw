@@ -40,7 +40,7 @@ export function boardTicketsOptions(tenant: string | null, boardId: string, colu
   }
 }
 
-/** The board's change counter, read every ten to fifteen seconds. A newer version than the tab has seen means someone else changed the board: every loaded column page (and the open ticket's comments) is read again from the top. */
+/** The board's change counter, read every ten to fifteen seconds. A newer version than the tab has seen means someone else changed the board: its columns, every loaded page of their tickets, the open ticket and its comments are read again from the top. */
 export function boardVersionOptions(client: QueryClient, tenant: string | null, boardId: string, versions: VersionStore) {
   return {
     queryKey: boardKeys.version(tenant, boardId),
@@ -49,7 +49,9 @@ export function boardVersionOptions(client: QueryClient, tenant: string | null, 
       const verdict = observeVersion(versions.read(), version)
       versions.apply(() => verdict.next)
       if (verdict.action === 'refresh') {
+        void client.invalidateQueries({ queryKey: boardKeys.columns(tenant, boardId) })
         void client.invalidateQueries({ queryKey: boardKeys.boardTickets(tenant, boardId) })
+        void client.invalidateQueries({ queryKey: boardKeys.boardTicketDetails(tenant, boardId) })
         void client.invalidateQueries({ queryKey: boardKeys.boardComments(tenant, boardId) })
       }
       return version

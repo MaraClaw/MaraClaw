@@ -84,7 +84,8 @@ function polled(t: Parameters<typeof serve>[0]) {
   const keys = {
     todo: boardKeys.tickets(tenant, boardId, todo), done: boardKeys.tickets(tenant, boardId, done),
     other: boardKeys.tickets(tenant, otherBoard, todo), comments: boardKeys.comments(tenant, boardId, ticketId(1)),
-    ticket: boardKeys.ticket(tenant, boardId, ticketId(1)),
+    columns: boardKeys.columns(tenant, boardId), otherColumns: boardKeys.columns(tenant, otherBoard),
+    ticket: boardKeys.ticket(tenant, boardId, ticketId(1)), otherTicket: boardKeys.ticket(tenant, otherBoard, ticketId(1)),
   }
   for (const key of Object.values(keys)) client.setQueryData(key, column(todo, [1]))
   const versions = versionStore(client, tenant, boardId)
@@ -93,7 +94,7 @@ function polled(t: Parameters<typeof serve>[0]) {
   return { client, versions, options, invalidated }
 }
 
-test('the first poll and a poll with nothing new change nothing, a newer version refreshes every column of this board and its comments', async (t) => {
+test('the first poll and a poll with nothing new change nothing, a newer version refreshes this board\'s columns, their tickets, its open ticket and its comments', async (t) => {
   const { versions, options, invalidated } = polled(t)
   let answer = 5
   serve(t, () => Response.json({ version: answer }))
@@ -104,7 +105,7 @@ test('the first poll and a poll with nothing new change nothing, a newer version
 
   answer = 7
   assert.equal(await options.queryFn({ signal }), 7)
-  assert.deepEqual(invalidated(), ['comments', 'done', 'todo'])
+  assert.deepEqual(invalidated(), ['columns', 'comments', 'done', 'ticket', 'todo'])
   assert.equal(versions.read().seen, 7)
 })
 
