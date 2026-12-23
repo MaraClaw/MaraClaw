@@ -1,10 +1,9 @@
 """Member auth routes select their audience before invoking shared record flows."""
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, status
 
 from app.api import auth
 from app.core.security import get_authenticated_user, get_current_user
-from app.dao import user_dao
 from app.records.user import UserRecord
 from app.schemas.member_auth import MemberAuthUser, MemberRegisterInitResponse, MemberTokenResponse
 from app.schemas.schemas import (
@@ -24,11 +23,8 @@ router = APIRouter(prefix="/member/auth", tags=["member-auth"])
 
 
 async def get_member_user(current_user: UserRecord = Depends(get_authenticated_user)) -> UserRecord:
-    user = await user_dao.get_with_identity(current_user.id, fresh=True)
-    if user is None:
-        raise HTTPException(status_code=404, detail="User not found")
-    require_member_user(user)
-    return user
+    require_member_user(current_user)
+    return current_user
 
 
 async def get_current_member(current_user: UserRecord = Depends(get_current_user)) -> UserRecord:
