@@ -30,7 +30,8 @@ export function planMove(
 ): MovePlan | null {
   if (move.kind === 'column') {
     if (move.columnId === ticket.columnId) return null
-    const target = idsByColumn[move.columnId] ?? []
+    // The column may already list the card, when someone else moved it there after the mover's copy was read.
+    const target = (idsByColumn[move.columnId] ?? []).filter((id) => id !== ticket.id)
     return { toColumnId: move.columnId, afterId: target.at(-1) ?? null, position: target.length + 1, count: target.length + 1 }
   }
   const ids = idsByColumn[ticket.columnId] ?? []
