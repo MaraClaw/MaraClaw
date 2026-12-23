@@ -4,6 +4,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from psycopg.types.json import Jsonb
+from tests.work_admission_fixtures import Trips, WorkIds
 
 import test_agent_start_postgres as fixtures
 from app.api.agent_lifecycle import router
@@ -142,6 +143,53 @@ async def test_use_only_and_foreign_tenant_cannot_read_projection(lifecycle_db, 
     # Then management authority is required before any projection is exposed.
     assert response.status_code == 403
     assert response.json()["detail"]["code"] == "agent_lifecycle_manage_required"
+
+
+@pytest.mark.parametrize("caller", ["member", "foreign_admin"])
+async def test_an_inactive_company_is_refused_before_the_manage_check(lifecycle_db, no_docker, caller):
+    # Given a caller whose own company is inactive and who could not manage the agent anyway.
+    _operation, record = await fixtures.pending_start(lifecycle_db)
+    company = record.tenant_id if caller == "member" else await tenant(lifecycle_db)
+    assert company is not None
+    requester = await member(lifecycle_db, company, role="member" if caller == "member" else "org_admin")
+    await lifecycle_db.execute("UPDATE tenants SET is_active=false WHERE id=%(id)s", {"id": company})
+    user = await load_user_principal(requester)
+    # When that caller reads the agent's lifecycle.
+    response = await get_lifecycle(record.id, user)
+    # Then the inactive company refuses before the manage check, and a missing agent still comes first.
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "tenant_inactive"
+    assert (await get_lifecycle(uuid4(), user)).status_code == 404
+
+
+async def test_a_caller_without_a_company_gets_the_manage_refusal(lifecycle_db, no_docker):
+    # Given a company's agent and a user who belongs to no company.
+    _operation, record = await fixtures.pending_start(lifecycle_db)
+    assert record.tenant_id is not None
+    requester = await member(lifecycle_db, record.tenant_id)
+    await lifecycle_db.execute("UPDATE users SET tenant_id=NULL WHERE id=%(id)s", {"id": requester})
+    user = await load_user_principal(requester)
+    # When that user reads the agent's lifecycle.
+    response = await get_lifecycle(record.id, user)
+    # Then there is no company to check and the manage check refuses.
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "agent_lifecycle_manage_required"
+
+
+async def test_a_pending_transfer_blocks_the_start(lifecycle_db, no_docker):
+    # Given a stopped agent with a pending company transfer.
+    _operation, record = await fixtures.pending_start(lifecycle_db)
+    assert record.tenant_id is not None
+    await Trips(lifecycle_db, WorkIds(record.id, record.creator_id, record.tenant_id)).trip("transfer")
+    user = await load_user_principal(record.creator_id)
+    # When its creator reads the lifecycle.
+    response = await get_lifecycle(record.id, user)
+    # Then the transfer is listed ahead of the stopped runtime and no start is offered.
+    assert response.status_code == 200
+    availability = response.json()["availability"]
+    assert availability["blocking_codes"] == ["transfer_pending", "runtime_stopped"]
+    assert not availability["policy_eligible"]
+    assert not availability["can_start"]
 
 
 @pytest.mark.parametrize("subject", ["user", "identity", "tenant", "membership"])
