@@ -1,9 +1,17 @@
 from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import Any
 
 from pywhales.exceptions import NoSuchContainer
 
-from app.services.guest_identity import GUEST_STOP_TIMEOUT_SECONDS
+from app.services.guest_identity import GUEST_STOP_TIMEOUT_SECONDS, GuestIdentity, GuestSnapshot
+
+RUNNING = SimpleNamespace(status="running", running=True, restarting=False)
+
+
+def owned_guest(state: Any = RUNNING) -> GuestSnapshot:
+    """What `resolve_guest` answers for the guest `owned`; `None` is a guest whose inspect had no state."""
+    return GuestSnapshot(GuestIdentity("owned", "owned", None, ()), state, None, None, None, None)
 
 
 @dataclass(slots=True)

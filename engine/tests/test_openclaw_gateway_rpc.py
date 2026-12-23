@@ -41,6 +41,7 @@ from app.services.openclaw_turns import task_goal_conversation_id, task_goal_ses
 from app.services.openclaw_update_gate import OpenClawUpdateInProgressError
 from app.services.storage import LocalStorageBackend
 from app.services.turn_timing import AdapterTiming, TurnTimeline
+from guest_identity_fakes import owned_guest
 
 
 @pytest.fixture(autouse=True)
@@ -397,7 +398,7 @@ async def test_exec_started_is_marked_just_before_the_exec_thread_and_adapter_ti
     monkeypatch.setattr(rpc, "guest_write_section", exclusion)
     monkeypatch.setattr(rpc, "assert_work_allowed", allowed)
     monkeypatch.setattr(rpc.agent_dao, "get", fresh)
-    monkeypatch.setattr(rpc, "resolve_guest", lambda *_: SimpleNamespace(id="owned"))
+    monkeypatch.setattr(rpc, "resolve_guest", lambda *_: owned_guest())
     monkeypatch.setattr(rpc, "_execute", execute)
     monkeypatch.setattr(agent_manager, "docker_client", running_client())
     monkeypatch.setattr(agent_manager, "_agent_dir", lambda _agent_id: tmp_path)
@@ -547,7 +548,7 @@ async def test_only_exact_bootstrap_refusal_is_not_admitted(monkeypatch, tmp_pat
     monkeypatch.setattr(rpc, "guest_write_section", exclusion)
     monkeypatch.setattr(rpc, "assert_work_allowed", allowed)
     monkeypatch.setattr(rpc.agent_dao, "get", fresh)
-    monkeypatch.setattr(rpc, "resolve_guest", lambda *_: SimpleNamespace(id="owned"))
+    monkeypatch.setattr(rpc, "resolve_guest", lambda *_: owned_guest())
     monkeypatch.setattr(rpc, "_execute", execute)
     monkeypatch.setattr(agent_manager, "docker_client", running_client())
     monkeypatch.setattr(agent_manager, "_agent_dir", lambda _agent_id: tmp_path)
@@ -634,7 +635,7 @@ async def test_filesystem_failure_is_not_submitted_only_before_execute(monkeypat
     monkeypatch.setattr(rpc, "guest_write_section", exclusion)
     monkeypatch.setattr(rpc, "assert_work_allowed", allowed)
     monkeypatch.setattr(rpc.agent_dao, "get", fresh)
-    monkeypatch.setattr(rpc, "resolve_guest", lambda *_: SimpleNamespace(id="owned"))
+    monkeypatch.setattr(rpc, "resolve_guest", lambda *_: owned_guest())
     monkeypatch.setattr(rpc, "uuid4", lambda: payload_id)
     monkeypatch.setattr(rpc, "_execute", execute)
     monkeypatch.setattr(agent_manager, "docker_client", running_client())
@@ -702,7 +703,7 @@ async def test_repeated_cancellation_keeps_payload_and_exclusion_until_execute_e
     monkeypatch.setattr(rpc, "guest_write_section", exclusion)
     monkeypatch.setattr(rpc, "assert_work_allowed", allowed)
     monkeypatch.setattr(rpc.agent_dao, "get", fresh)
-    monkeypatch.setattr(rpc, "resolve_guest", lambda *_: SimpleNamespace(id="owned"))
+    monkeypatch.setattr(rpc, "resolve_guest", lambda *_: owned_guest())
     monkeypatch.setattr(rpc, "_execute", execute)
     monkeypatch.setattr(agent_manager, "docker_client", running_client())
     monkeypatch.setattr(agent_manager, "_agent_dir", lambda _agent_id: tmp_path)
@@ -755,7 +756,7 @@ class _Turn:
 
         def resolve(*_args):
             self.resolutions += 1
-            return SimpleNamespace(id="owned")
+            return owned_guest()
 
         def execute(_container_id, _payload_name, _cancel):
             self.executed += 1
@@ -798,7 +799,7 @@ async def test_native_inspects_and_exec_use_dedicated_capacity(monkeypatch, tmp_
 
     def resolve(*_args):
         threads.append(current_thread().name)
-        return SimpleNamespace(id="owned")
+        return owned_guest()
 
     def inspect(_reference):
         threads.append(current_thread().name)
@@ -828,7 +829,7 @@ async def test_native_inspects_and_exec_use_dedicated_capacity(monkeypatch, tmp_
         tasks.append(asyncio.create_task(turn.run()))
         default_thread = await asyncio.wait_for(asyncio.to_thread(lambda: current_thread().name), 1)
         assert not default_thread.startswith("openclaw-native")
-        assert len(threads) == 3
+        assert len(threads) == 2
         assert all(name.startswith("openclaw-native") for name in threads)
     finally:
         release.set()
@@ -880,10 +881,14 @@ async def test_fresh_guest_state_gates_execution(monkeypatch, tmp_path, streamin
         executed.append(True)
         raise DockerException(["docker", "exec"], 1, stderr=b"execution failed")
 
+    def resolve(*_args):
+        return owned_guest(inspect("owned").state)
+
     if cached:
         turn.cache.put(turn.agent, GuestIdentity("owned", "owned", str(turn.agent.id), ()))
     monkeypatch.setattr(rpc, "streams_to_web", streams)
     monkeypatch.setattr(rpc, "response_guard", guard)
+    monkeypatch.setattr(rpc, "resolve_guest", resolve)
     monkeypatch.setattr(rpc, "_execute", execute)
     monkeypatch.setattr(rpc.DeltaRelay, "execute", execute)
     monkeypatch.setattr(agent_manager, "docker_client", SimpleNamespace(container=SimpleNamespace(inspect=inspect)))
@@ -1559,14 +1564,12 @@ async def test_pause_task_goal_needs_an_owned_running_guest_and_reports_no_platf
     def foreign(*_args):
         raise GuestOwnershipError(turn.agent.id, "foreign guest", str(uuid4()))
 
-    def exited(_reference):
-        return SimpleNamespace(state=SimpleNamespace(running=False, status="exited", restarting=False))
+    def exited(*_args):
+        return owned_guest(SimpleNamespace(running=False, status="exited", restarting=False))
 
     match condition:
         case "stopped":
-            monkeypatch.setattr(
-                agent_manager, "docker_client", SimpleNamespace(container=SimpleNamespace(inspect=exited))
-            )
+            monkeypatch.setattr(rpc, "resolve_guest", exited)
         case "missing":
             monkeypatch.setattr(rpc, "resolve_guest", lambda *_: None)
         case "unresolvable":

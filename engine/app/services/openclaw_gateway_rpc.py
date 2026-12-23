@@ -30,6 +30,7 @@ from pydantic import (
 )
 from pywhales import CancelToken, ClientNotFoundError, DockerClient, observation
 from pywhales.client_config import ParsingError
+from pywhales.components.container.models import ContainerState
 from pywhales.exceptions import DockerException, ObservationCancelled, ObservationLimitError, ObservationTimeout
 
 from app.core.logging import logger
@@ -444,26 +445,21 @@ async def _call_guest(
                     with observation(_policy, deadline=monotonic() + 10):
                         return resolve_guest(client, fresh)
 
-                guest = await drain_on_cancel(native_capacity().run(inspect))
-                if guest is None:
+                # The inspect that proves ownership also read the state, so a cold turn asks nothing more.
+                resolved = await drain_on_cancel(native_capacity().run(inspect))
+                if resolved is None:
                     if turn is not None:
                         await report_missing_guest(fresh)
                     return _Refused("not_submitted", "guest_unavailable")
+                guest, state = resolved.identity, resolved.state
                 guest_resolutions.put(fresh, guest)
+            else:
 
-            def inspect_state() -> tuple[bool, bool]:
-                with observation(_policy, deadline=monotonic() + 10):
-                    state = client.container.inspect(guest.id).state
-                    running = state is not None and state.running is True
-                    stopped = (
-                        not running
-                        and state is not None
-                        and state.status in ("exited", "created")
-                        and state.restarting is not True
-                    )
-                    return running, stopped
+                def inspect_state() -> ContainerState | None:
+                    with observation(_policy, deadline=monotonic() + 10):
+                        return client.container.inspect(guest.id).state
 
-            running, stopped = await drain_on_cancel(native_capacity().run(inspect_state))
+                state = await drain_on_cancel(native_capacity().run(inspect_state))
         except (
             ClientNotFoundError,
             DockerException,
@@ -477,6 +473,10 @@ async def _call_guest(
         ):
             guest_resolutions.drop(agent.id)
             return _Refused("not_submitted", "guest_unavailable")
+        running = state is not None and state.running is True
+        stopped = (
+            not running and state is not None and state.status in ("exited", "created") and state.restarting is not True
+        )
         if not running:
             guest_resolutions.drop(agent.id)
             if stopped and turn is not None:

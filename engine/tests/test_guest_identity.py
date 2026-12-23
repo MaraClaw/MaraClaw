@@ -1,5 +1,6 @@
 import threading
 from types import SimpleNamespace
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -8,7 +9,7 @@ from pywhales.exceptions import DockerException
 from app.core.domain.agents import AgentStatus
 from app.records.agent import AgentRecord
 from app.services.agent_manager import AgentManager, guest_container_name
-from app.services.guest_identity import GuestOwnershipError
+from app.services.guest_identity import GuestIdentity, GuestOwnershipError, owned_guest_containers
 from guest_identity_fakes import Docker, Guest
 
 FIRST = UUID("deadbeef-0000-4000-8000-000000000001")
@@ -164,3 +165,35 @@ def test_replacement_propagates_inspect_errors_before_mutation(monkeypatch: pyte
         subject._replace_existing_guest_container(agent("recorded"))
     # Then no destructive call was attempted.
     assert docker.container.calls == []
+
+
+def test_owned_guest_carries_what_its_inspect_said_and_never_prints_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given an owned guest whose environment holds a secret.
+    docker = Docker(Guest("recorded", f"maraclaw-agent-{FIRST}", str(FIRST), published_port="19876"))
+    original = docker.container.inspect
+    containers: list[SimpleNamespace] = []
+
+    def with_environment(reference: str) -> SimpleNamespace:
+        container = original(reference)
+        container.config.env = ["OPENCLAW_GATEWAY_TOKEN=gateway-secret"]
+        containers.append(container)
+        return container
+
+    monkeypatch.setattr(docker.container, "inspect", with_environment)
+    client: Any = docker
+    # When the agent's owned guests are read.
+    (snapshot,) = owned_guest_containers(client, agent("recorded"))
+    # Then the inspect that proved ownership also answers what a turn or a start reads.
+    container = containers[0]
+    assert snapshot.identity == GuestIdentity(
+        "recorded", f"maraclaw-agent-{FIRST}", str(FIRST), (("18789/tcp", "19876"),)
+    )
+    assert (snapshot.id, snapshot.state, snapshot.mounts) == ("recorded", container.state, container.mounts)
+    assert (snapshot.host_config, snapshot.config, snapshot.image) == (
+        container.host_config,
+        container.config,
+        container.image,
+    )
+    assert "gateway-secret" not in repr(snapshot)

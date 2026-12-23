@@ -682,7 +682,7 @@ async def test_the_doctor_runs_under_the_agents_own_name_and_a_label_no_ownershi
     client: Any = SimpleNamespace(container=SimpleNamespace(inspect=lambda _reference: stranger))
     identity = guest_identity._inspect(client, kwargs["name"])
     assert identity is not None
-    assert identity.agent_id is None
+    assert identity.identity.agent_id is None
 
 
 async def test_a_leftover_doctor_of_that_name_is_force_removed_before_the_next_run(env, login, monkeypatch):

@@ -1012,7 +1012,7 @@ async def test_the_oauth_doctor_has_its_own_name_and_a_label_no_ownership_reader
     client: Any = SimpleNamespace(container=SimpleNamespace(inspect=lambda _reference: doctor))
     identity = guest_identity._inspect(client, name)
     assert identity is not None
-    assert identity.agent_id is None
+    assert identity.identity.agent_id is None
 
 
 async def test_replace_container_removes_the_hand_off_files_a_doctor_leaves_behind(monkeypatch, tmp_path) -> None:
