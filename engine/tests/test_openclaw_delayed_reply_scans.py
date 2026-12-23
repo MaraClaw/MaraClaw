@@ -56,6 +56,7 @@ class FakeReplies:
         self.bindings = {binding.id: binding for binding in bindings}
         self.media: dict[UUID, tuple[TranscriptReply, ...]] = {}
         self.publications: dict[UUID, tuple[ChatMessageRecord, ...]] = {}
+        self.native: set[str] = set()
 
     async def page(self, after: UUID | None) -> tuple[OpenClawReplyBinding, ...]:
         self.counters.pages += 1
@@ -106,11 +107,19 @@ class FakeReplies:
         self.counters.checkpoints.append(dict(cursor))
         self.bindings[binding_id] = replace(self.bindings[binding_id], cursor=dict(cursor))
 
+    async def advance_cursor(self, binding: OpenClawReplyBinding, cursor: dict[str, int]) -> None:
+        stored = self.bindings.get(binding.id)
+        if stored is not None and stored.cursor == binding.cursor:
+            await self.checkpoint(binding.id, cursor)
+
     async def model_refs(self, _binding_id: UUID) -> list[str]:
         return []
 
-    async def is_native_run(self, _agent_id: UUID, _run_id: str) -> bool:
-        return False
+    async def is_native_run(self, _agent_id: UUID, run_id: str) -> bool:
+        return run_id in self.native
+
+    async def native_runs(self, _agent_id: UUID, run_ids: Collection[str]) -> frozenset[str]:
+        return frozenset(self.native.intersection(run_ids))
 
     async def persist(self, _binding: OpenClawReplyBinding, reply: TranscriptReply, _media: object) -> None:
         self.counters.persisted.append(reply.id)
