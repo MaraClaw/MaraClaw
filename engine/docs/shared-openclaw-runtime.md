@@ -671,11 +671,12 @@ Three settings bound a goal. The supervisor measures all of them; the adapter me
   names the likely reasons.
 
 A pause is one adapter exec, `op: goal_pause` (`pause_task_goal`): the adapter describes the session and pauses the
-goal, with a note, only when it is `active`. `GoalPauseResult.PAUSED` and `NO_GOAL` return the task to `pending` with a
-log row. `NOT_ACTIVE` settles nothing, because the goal may have just completed and the next pass reads its real
-status. `FAILED` keeps the task `doing`, warns once per task and cause every 10 minutes, and tries again on the next
-pass. A pause that keeps failing leaves the task `doing` until its lease expires; `recover_expired_leases` then
-returns it to `pending` with a log row and does not rerun it.
+goal, with a note, only when it is `active`. A pause runs on its own threads (`GOAL_PAUSE_LANE`), so it does not wait
+for turns. `GoalPauseResult.PAUSED` and `NO_GOAL` return the task to `pending` with a log row. `NOT_ACTIVE` settles
+nothing, because the goal may have just completed and the next pass reads its real status. `FAILED` keeps the task
+`doing`, warns once per task and cause every 10 minutes, and tries again on the next pass. A pause that keeps failing
+leaves the task `doing` until its lease expires; `recover_expired_leases` then returns it to `pending` with a log row
+and does not rerun it.
 
 ### Cancelling
 
