@@ -4,6 +4,7 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from typing import Final, final
@@ -221,7 +222,8 @@ class DelayedReplyRecovery:
         root = agent_manager._agent_dir(agent_id)
         try:
             with ExitStack() as stack:
-                source = await anyio.to_thread.run_sync(stack.enter_context, open_transcript(root))
+                # ``partial`` keeps the return type: ty loses it for a generic method passed straight to ``run_sync``.
+                source = await anyio.to_thread.run_sync(partial(stack.enter_context, open_transcript(root)))
                 now = self._clock()
                 due = [
                     binding
