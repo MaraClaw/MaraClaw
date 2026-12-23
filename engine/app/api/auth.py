@@ -1,6 +1,7 @@
 """Authentication API routes."""
 
 import uuid
+from collections.abc import Sequence
 from copy import copy, deepcopy
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
@@ -453,9 +454,11 @@ async def login_flow(
         )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
+    all_users: Sequence[UserRecord] | None = None
     if audience is AuthAudience.MEMBER:
         require_member_identity(identity)
-        for existing in await user_dao.get_by_identity_id(identity.id):
+        all_users = await user_dao.get_by_identity_id(identity.id, include_identity=True)
+        for existing in all_users:
             require_member_user(existing)
 
     # 2. Check Global Activity & Verification
@@ -482,6 +485,7 @@ async def login_flow(
                     identity.email_verified = True
                     identity.is_active = True
                     await activate_verified_memberships(tx_identity.id)
+            all_users = None  # The activation changed the memberships read above.
         else:
             # Find any user record (just for the task)
             async with connection_ctx():
@@ -501,11 +505,12 @@ async def login_flow(
             )
 
     # 3. Find all User records (tenants)
-    all_users = await user_dao.get_by_identity_id(identity.id, include_identity=True)
-    if audience is AuthAudience.MEMBER:
-        require_member_identity(identity)
-        for existing in all_users:
-            require_member_user(existing)
+    if all_users is None:
+        all_users = await user_dao.get_by_identity_id(identity.id, include_identity=True)
+        if audience is AuthAudience.MEMBER:
+            require_member_identity(identity)
+            for existing in all_users:
+                require_member_user(existing)
 
     if not all_users:
         raise HTTPException(
