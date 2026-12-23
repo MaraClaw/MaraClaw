@@ -22,6 +22,7 @@ from app.core.permissions import (
     compute_agent_access_decisions,
     editable_agent,
     is_agent_creator,
+    is_agent_expired,
     list_visible_agents,
 )
 from app.core.security import get_current_user
@@ -87,6 +88,8 @@ from app.services.enterprise_llm import (
     is_llm_pool_admin,
 )
 from app.services.openclaw_keys import mint_openclaw_gateway_key, write_gateway_api_key
+from app.services.openclaw_release_backoff import release_backoff
+from app.services.openclaw_routing import wake_agent_lanes
 from app.services.openclaw_update_exclusion import guest_write_exclusion
 from app.services.quota_guard import QuotaExceeded, check_agent_renewal_quota
 
@@ -758,6 +761,11 @@ async def update_agent(
             agent = await agent_dao.update(db_obj=agent, obj_in=update_data)
     else:
         agent = await agent_dao.update(db_obj=agent, obj_in=update_data)
+
+    if "expires_at" in update_data and not is_agent_expired(agent):
+        # Claims refused for the expiry paced the agent's lanes: its held turns run now, not after that wait.
+        release_backoff.forget_agent(agent.id)
+        wake_agent_lanes(agent)
 
     if "name" in update_data:
         p = await participant_dao.get_by_type_ref("agent", agent_id)

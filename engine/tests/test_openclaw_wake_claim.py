@@ -4,18 +4,24 @@ import asyncio
 from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
 
+from app.api import agents
 from app.config import get_settings
+from app.core.domain.users import UserRole
 from app.dao.agent_billing_gate import billing_refusal
 from app.dao.chat_dao import chat_session_dao
 from app.records.agent import AgentRecord
 from app.records.chat import ChatSessionRecord
 from app.records.gateway_message import GatewayMessageRecord
+from app.records.user import UserRecord
+from app.schemas.schemas import AgentOut, AgentUpdate
 from app.services import (
     openclaw_gateway_rpc as rpc,
     openclaw_release_backoff as backoff,
@@ -187,6 +193,45 @@ async def test_a_gated_lane_runs_at_once_after_it_is_forgotten_and_woken(
     # Then the turn runs without waiting out its delay.
     assert claim.await_count == 2
     execute.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("expires_in", "claims"),
+    [(timedelta(days=1), 2), (None, 2), (timedelta(days=-1), 1)],
+    ids=["later", "removed", "still-past"],
+)
+async def test_a_lane_refused_for_expiry_is_claimed_at_once_after_the_agent_is_renewed(
+    wakes: None,
+    pacing: backoff.ReleaseBackoff,
+    monkeypatch: pytest.MonkeyPatch,
+    expires_in: timedelta | None,
+    claims: int,
+) -> None:
+    # Given a pending turn whose claim was refused because its agent has expired.
+    now = datetime.now(UTC)
+    agent = AgentRecord(
+        id=uuid4(), name="Guest", creator_id=uuid4(), expires_at=now - timedelta(hours=1), created_at=now
+    )
+    requested = GatewayMessageRecord(uuid4(), agent.id, "turn", conversation_id="thread")
+    monkeypatch.setattr(routing.gateway_message_dao, "get_for_agent", AsyncMock(return_value=requested))
+    monkeypatch.setattr(routing.gateway_message_dao, "lane_heads_page", AsyncMock(return_value=([requested], None)))
+    monkeypatch.setattr(routing.gateway_message_dao, "lane_head", AsyncMock(return_value=requested))
+    claim = AsyncMock(side_effect=[AgentExpired("Guest"), None])
+    monkeypatch.setattr(wake_claim, "claim_ordinary_turn", claim)
+    routing.wake_shared_lane(agent, requested.id)
+    await join_wakes()
+    claim.assert_awaited_once()
+    # When an admin sets the agent's expiry while the clock stands still.
+    expires_at = None if expires_in is None else now + expires_in
+    monkeypatch.setattr(agents, "release_backoff", pacing)
+    monkeypatch.setattr(agents, "editable_agent", AsyncMock(return_value=agent))
+    monkeypatch.setattr(agents.agent_dao, "update", AsyncMock(return_value=replace(agent, expires_at=expires_at)))
+    monkeypatch.setattr(agents, "_agent_to_out", AsyncMock(return_value=AgentOut.model_validate(agent)))
+    admin = UserRecord(uuid4(), role=UserRole.ORG_ADMIN)
+    _ = await agents.update_agent(agent.id, AgentUpdate(expires_at=expires_at), admin)
+    await join_wakes()
+    # Then the lane is claimed again without waiting out its delay, but only once the agent may work.
+    assert claim.await_count == claims
 
 
 async def test_flock_held_agent_stops_costing_the_native_slot_while_a_free_agent_keeps_replying(
