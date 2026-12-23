@@ -10,6 +10,9 @@ import type { BoardAccess, BoardColumnOut } from '@/lib/boards-api'
 export type BoardView = {
   readonly tenant: string | null
   readonly boardId: string
+  readonly boardName: string
+  /** Heads every ticket's visible key, as in ROAD-12. */
+  readonly boardKey: string
   readonly access: BoardAccess
   readonly userId: string | null
   readonly userName: string
