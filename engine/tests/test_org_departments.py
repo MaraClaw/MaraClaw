@@ -6,6 +6,7 @@ from uuid import uuid4
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
+from tests.chat_authorization_fixtures import pin_agent_projection
 
 from app.core import access_cache, permissions
 from app.core.domain.agents import AgentSharingMode, PermissionAccessLevel, PermissionGrantScope
@@ -49,6 +50,7 @@ async def test_department_grant_is_dynamic_use(monkeypatch):
     agent = AgentRecord(
         id=uuid4(), name="Sales", tenant_id=tenant, creator_id=uuid4(), access_mode=AgentSharingMode.CUSTOM
     )
+    pin_agent_projection(monkeypatch, agent)
     monkeypatch.setattr(permissions.agent_dao, "get", AsyncMock(return_value=agent))
     monkeypatch.setattr(permissions.user_dao, "get", AsyncMock(return_value=user))
     monkeypatch.setattr(permissions.agent_permission_dao, "list_for_agent", AsyncMock(return_value=[]))

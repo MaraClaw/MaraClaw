@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
+from tests.chat_authorization_fixtures import pin_agent_projection
 
 from app.core import access_cache, permissions
 from app.core.access_cache import AclSnapshot
@@ -34,6 +35,7 @@ async def test_access_uses_identity_read_after_observed_version(monkeypatch, mut
     access_cache.clear_request_memo()
     monkeypatch.setattr(access_cache, "read_acl_snapshot", snapshot)
     monkeypatch.setattr(permissions.user_dao, "get", AsyncMock(return_value=current))
+    pin_agent_projection(monkeypatch, agent)
     monkeypatch.setattr(permissions.agent_dao, "get", AsyncMock(return_value=agent))
     monkeypatch.setattr(permissions.agent_permission_dao, "list_for_agent", AsyncMock(return_value=[]))
     monkeypatch.setattr(access_cache, "get_cached_level", AsyncMock(return_value=None))
