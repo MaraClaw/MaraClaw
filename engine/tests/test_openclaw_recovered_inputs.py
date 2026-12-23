@@ -6,18 +6,26 @@ restarted gateway resumed the interrupted run: a restart-resume input names it i
 """
 
 import json
-from collections.abc import Callable
+import sqlite3
+from collections.abc import Callable, Generator
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from app.services.openclaw_guest_reads import GuestReadError, TurnRead
+from app.services.openclaw_interrupted_inputs import Interruption
 from app.services.openclaw_recovered_inputs import MAX_RECOVERY_EVENTS, SuccessfulRecovery
-from app.services.openclaw_transcript import MAX_EVENT_BYTES
+from app.services.openclaw_transcript import MAX_EVENT_BYTES, TranscriptSource
 from test_openclaw_interrupted_inputs import (
+    COMPLETED,
+    K_KILLED,
+    KILLED_BEFORE_RESUME_STEP,
     MARKER,
     OTHER_RUN,
+    QUEUED_CANCELLED,
+    STOPPED_BEFORE_RESUME_STEP,
     Event,
     Session,
     as_attempt,
@@ -877,6 +885,85 @@ def test_a_reply_older_than_the_read_window_is_not_settled(tmp_path: Path) -> No
         assert read(tmp_path, R_STOPPED.turn()) == TurnRead(None, None)
     finally:
         db.close()
+
+
+@pytest.fixture
+def event_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    seen: list[str] = []
+    connect = TranscriptSource.connect
+
+    def note(statement: str) -> None:
+        if "FROM transcript_events" in statement:
+            seen.append(statement)
+
+    @contextmanager
+    def traced(source: TranscriptSource) -> Generator[sqlite3.Connection]:
+        with connect(source) as db:
+            db.set_trace_callback(note)
+            yield db
+
+    monkeypatch.setattr(TranscriptSource, "connect", traced)
+    return seen
+
+
+@pytest.mark.parametrize(
+    ("session", "index", "expected", "queries"),
+    [
+        pytest.param(KILLED_BEFORE_RESUME_STEP, 0, TurnRead(None, None), 0, id="run-in-flight"),
+        pytest.param(STOPPED_BEFORE_RESUME_STEP, 0, TurnRead(None, None), 0, id="resume-pending"),
+        pytest.param(R_STOPPED.with_entry(status="running"), 0, TurnRead(None, None), 0, id="running"),
+        pytest.param(QUEUED_CANCELLED, 1, TurnRead(None, Interruption.BEFORE_START), 0, id="queued-input-cancelled"),
+        pytest.param(K_KILLED, 0, TurnRead(None, Interruption.WHILE_RUNNING), 1, id="killed"),
+        pytest.param(
+            R_STOPPED,
+            0,
+            TurnRead(
+                SuccessfulRecovery(
+                    R_STOPPED.message,
+                    R_STOPPED.key,
+                    "9d355be2-cd8c-4dac-bfcc-1f8355fd6164",
+                    "33010f3d-ee3a-4484-988c-fc285c8e6b94",
+                ),
+                None,
+            ),
+            1,
+            id="resumed",
+        ),
+        pytest.param(COMPLETED, 0, TurnRead(None, None), 1, id="completed"),
+    ],
+)
+def test_events_are_read_only_when_the_entry_allows_an_answer(
+    tmp_path: Path, event_reads: list[str], session: Session, index: int, expected: TurnRead, queries: int
+) -> None:
+    with closing(open_guest(tmp_path)) as db:
+        seed(db, session)
+        assert read(tmp_path, session.turn(index)) == expected
+    assert len(event_reads) == queries
+
+
+def test_entry_and_events_come_from_one_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    connect = TranscriptSource.connect
+    with closing(open_guest(tmp_path)) as writer:
+        seed(writer, R_STOPPED)
+
+        def commit_as_the_events_are_asked(statement: str) -> None:
+            if "FROM transcript_events" in statement:
+                seed(writer, R_STOPPED.plus(Event(14, "not json")))
+
+        @contextmanager
+        def spy(source: TranscriptSource) -> Generator[sqlite3.Connection]:
+            with connect(source) as db:
+                db.set_trace_callback(commit_as_the_events_are_asked)
+                yield db
+
+        monkeypatch.setattr(TranscriptSource, "connect", spy)
+
+        running = read(tmp_path, R_STOPPED.turn())
+        later = read(tmp_path, R_STOPPED.turn())
+
+    assert isinstance(running.recovery, SuccessfulRecovery)
+    assert running.interrupted is None
+    assert later == TurnRead(None, None)
 
 
 def test_an_unreadable_guest_database_is_not_a_witness_either_way(tmp_path: Path) -> None:
