@@ -415,6 +415,16 @@ async def _prepare_adapter(agent_dir: Path) -> None:
     await drain_on_cancel(anyio.to_thread.run_sync(prepare_native_gateway_files, agent_dir))
 
 
+async def _inspect[T](work: Callable[[], T], lane: ThreadLane | None) -> T:
+    """One guest inspection: a turn's on the native executor, a goal pause's on its own lane."""
+    if lane is None:
+        return await drain_on_cancel(native_capacity().run(work))
+    result = await lane.run(work)
+    # The lane returns the result of running work even past a deadline: leave here, before the next step starts.
+    await anyio.lowlevel.checkpoint_if_cancelled()
+    return result
+
+
 async def _call_guest(
     client: DockerClient,
     agent: AgentRecord,
@@ -422,6 +432,7 @@ async def _call_guest(
     *,
     turn: _TurnContext | None = None,
     exec_seconds: int | None = None,
+    lane: ThreadLane | None = None,
 ) -> str | _Refused:
     """Run one adapter request in the agent's owned guest and return the adapter's output.
 
@@ -429,7 +440,8 @@ async def _call_guest(
     running guest, the request file staged beside the adapter and the bounded exec. ``build`` makes the request
     once the guest is known to run. A ``turn`` adds what only a claimed turn does: report a lost guest, hold the
     work gate right before the exec, mark timings and relay streamed deltas. ``exec_seconds`` replaces a turn's
-    exec deadline with a shorter one.
+    exec deadline with a shorter one. ``lane`` runs the inspections and the exec on its own threads instead of the
+    native executor, so a goal pause never waits for a turn.
     """
     from app.services.agent_manager import agent_manager
 
@@ -449,7 +461,7 @@ async def _call_guest(
                         return resolve_guest(client, fresh)
 
                 # The inspect that proves ownership also read the state, so a cold turn asks nothing more.
-                resolved = await drain_on_cancel(native_capacity().run(inspect))
+                resolved = await _inspect(inspect, lane)
                 if resolved is None:
                     if turn is not None:
                         await report_missing_guest(fresh)
@@ -462,7 +474,7 @@ async def _call_guest(
                     with observation(_policy, deadline=monotonic() + 10):
                         return client.container.inspect(guest.id).state
 
-                state = await drain_on_cancel(native_capacity().run(inspect_state))
+                state = await _inspect(inspect_state, lane)
         except (
             ClientNotFoundError,
             DockerException,
@@ -523,13 +535,17 @@ async def _call_guest(
             execute: Callable[[str, str, Event], str] = relay.execute if relay is not None else run
             if turn is not None:
                 turn.dispatch.handed_over = True
-            task = asyncio.create_task(native_capacity().run(execute, guest.id, payload_name, cancel))
+            call = partial(execute, guest.id, payload_name, cancel)
+            task = asyncio.create_task(native_capacity().run(call) if lane is None else lane.run(call))
             try:
                 output = await asyncio.shield(task)
                 if relay is not None and consumer is not None:
                     await relay.drain(consumer)
             except asyncio.CancelledError:
                 cancel.set()
+                if lane is not None:
+                    # A queued exec leaves the queue; a running one is waited for below.
+                    _ = task.cancel()
                 with anyio.CancelScope(shield=True):
                     while not task.done():
                         try:
@@ -676,7 +692,7 @@ async def pause_task_goal(agent: AgentRecord, task_id: UUID, token: UUID, note: 
         }
 
     try:
-        output = await _call_guest(client, agent, build, exec_seconds=GOAL_PAUSE_EXEC_SECONDS)
+        output = await _call_guest(client, agent, build, exec_seconds=GOAL_PAUSE_EXEC_SECONDS, lane=GOAL_PAUSE_LANE)
     except Exception as exc:
         if not guest_busy(exc):
             raise
