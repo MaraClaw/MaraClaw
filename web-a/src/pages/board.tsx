@@ -19,7 +19,7 @@ export function BoardPage() {
   const { user } = useAuth()
   const tenant = user?.tenant_id ?? null
   const [search, setSearch] = useSearchParams()
-  // The open ticket lives in the address (`?ticket=<id>`), so a link to it opens its panel; opening adds a history entry, closing replaces it.
+  // The open ticket lives in the address (`?ticket=<id>`), so a link to it opens its window; opening adds a history entry, closing replaces it.
   const ticketId = search.get('ticket') || null
   const board = useQuery(boardOptions(tenant, boardId))
   // Read from the cache only: a refusal anywhere on the board (the poll included) files "turned off" there.
