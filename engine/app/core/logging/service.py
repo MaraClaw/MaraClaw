@@ -212,6 +212,11 @@ class LoggingService:
         """Records rejected by a full queue since the service was created; a plain read, so no lock is taken."""
         return self._dropped_total
 
+    @property
+    def min_level(self) -> int:
+        """The lowest level that is written."""
+        return self._min_level
+
     def is_enabled_for(self, level: int) -> bool:
         return level >= self._min_level
 
