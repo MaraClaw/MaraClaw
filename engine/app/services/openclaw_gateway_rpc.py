@@ -34,6 +34,7 @@ from pywhales.components.container.models import ContainerState
 from pywhales.exceptions import DockerException, ObservationCancelled, ObservationLimitError, ObservationTimeout
 
 from app.core.logging import logger
+from app.core.thread_lanes import ThreadLane
 from app.dao.agent_dao import agent_dao
 from app.dao.openclaw_turn_input_dao import openclaw_turn_input_dao
 from app.records.agent import AgentRecord
@@ -355,6 +356,8 @@ def _parse_goal_control(output: str, operation_id: str) -> GoalPauseOutcome:
 _TURN_EXEC_SECONDS = 960
 # The adapter ends a goal pause by itself after 30 s; this is the exec deadline around it, far below a turn's.
 GOAL_PAUSE_EXEC_SECONDS = 45
+# A pause has threads of its own, so it never waits for a turn's. Four are enough: it is short and a stop gives up soon.
+GOAL_PAUSE_LANE = ThreadLane(4, name="task-goal-pause-lane")
 
 
 def _execute(container_id: str, payload_name: str, cancel: Event, seconds: int = _TURN_EXEC_SECONDS) -> str:
