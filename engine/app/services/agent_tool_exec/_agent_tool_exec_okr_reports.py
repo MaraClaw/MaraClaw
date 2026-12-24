@@ -3,6 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import date as date_cls
 
+from app.core.domain.okr import MemberType
 from app.core.logging import logger
 from app.dao.agent_dao import agent_dao
 from app.dao.okr_dao import member_daily_report_dao
@@ -103,7 +104,7 @@ async def _upsert_member_daily_report(agent_id: uuid.UUID | None, arguments: Too
         content_value = arguments.get("content")
         content = content_value.strip() if isinstance(content_value, str) else ""
         member_type_value = arguments.get("member_type")
-        member_type = member_type_value if isinstance(member_type_value, str) else "user"
+        member_type = member_type_value if isinstance(member_type_value, str) else MemberType.USER
         member_id_value = arguments.get("member_id")
         member_id_raw = member_id_value if isinstance(member_id_value, str) else ""
         member_name_value = arguments.get("member_name")

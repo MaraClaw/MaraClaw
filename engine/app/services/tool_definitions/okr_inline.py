@@ -1,5 +1,6 @@
 """Seed rows extracted from builtin.py. Data only."""
 
+from app.core.domain.okr import MemberType
 from app.services.tool_definition_types import BuiltinToolDefinition
 
 OKR_INLINE_TOOLS: list[BuiltinToolDefinition] = [
@@ -312,7 +313,7 @@ OKR_INLINE_TOOLS: list[BuiltinToolDefinition] = [
                 },
                 "member_type": {
                     "type": "string",
-                    "enum": ["user", "agent"],
+                    "enum": [kind.value for kind in MemberType],
                     "description": "Member type. Defaults to user if omitted.",
                 },
                 "member_id": {
