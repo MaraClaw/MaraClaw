@@ -9,23 +9,25 @@ export function registerLongHistoryTests() {
       created_at: new Date(Date.UTC(2029, 0, 1) + index * 1000).toISOString(),
     }))
     const chat = await prepareChat(page, history)
-    const cursors: (string | null)[] = []
+    // Earlier pages only: the chat also reads the newest page again every 5 seconds, without a cursor.
+    const cursors: string[] = []
     page.on('request', (request) => {
       const url = new URL(request.url())
-      if (url.pathname.endsWith('/messages/page')) cursors.push(url.searchParams.get('cursor'))
+      const cursor = url.searchParams.get('cursor')
+      if (url.pathname.endsWith('/messages/page') && cursor !== null) cursors.push(cursor)
     })
     await page.goto(chatPath())
     await chat.socket()
     const thread = page.locator('main [aria-busy]')
     await expect(page.locator('[data-chat-entry="long-1199"]')).toBeInViewport()
     await thread.evaluate((element) => { element.scrollTop = 120 })
-    await expect.poll(chat.requests).toBe(2)
+    await expect.poll(() => cursors.length).toBe(1)
     for (let count = 150; count <= 1200; count += 50) {
       const earlier = page.getByRole('button', { name: 'Load earlier messages', exact: true })
       await expect(earlier).toBeEnabled()
       await earlier.evaluate((element) => { if (element instanceof HTMLElement) element.focus({ preventScroll: true }) })
       await earlier.press('Enter')
-      await expect.poll(chat.requests).toBe(count / 50)
+      await expect.poll(() => cursors.length).toBe(count / 50 - 1)
     }
     await expect(page.getByText('Beginning of conversation', { exact: true })).toHaveCount(1)
     expect(await page.locator('[data-chat-entry]').count()).toBeLessThan(40)
