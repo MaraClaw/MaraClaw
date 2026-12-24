@@ -2,11 +2,16 @@
 
 from datetime import date
 from typing import Final
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic import TypeAdapter
 
+from app.api import okr
+from app.dao.agent_relationship_dao import agent_relationship_dao
+from app.dao.okr_dao import company_report_dao
+from app.records.agent_relationship import AgentRelationshipRecord
+from app.records.okr import CompanyReportRecord
 from app.schemas.okr import MemberDailyReportOut, MemberDailyReportPageOut
 from okr_daily_postgres_fixtures import (
     DAILY_DAY,
@@ -15,6 +20,7 @@ from okr_daily_postgres_fixtures import (
     EMPTY_DAY,
     EXCLUDED,
     HUMANS,
+    OKR_AGENT,
     OTHER_DAY,
     ROSTER_COUNT,
     agent_id,
@@ -53,6 +59,17 @@ async def _full_read(seeded: OKRPostgres, day: date) -> list[MemberDailyReportOu
     response = await seeded.client.get(DAILY_PATH, params={"report_date": day.isoformat()})
     assert response.status_code == 200, response.text
     return sorted(_FULL.validate_json(response.content), key=_order)
+
+
+async def _submit(seeded: OKRPostgres, **target: str) -> MemberDailyReportOut:
+    body = {"report_date": EMPTY_DAY.isoformat(), "content": "Shipped", **target}
+    response = await seeded.client.post(DAILY_PATH, json=body)
+    assert response.status_code == 200, response.text
+    return MemberDailyReportOut.model_validate_json(response.content)
+
+
+def _label(item: MemberDailyReportOut) -> tuple[str, str | None, str]:
+    return item.display_name, item.avatar_url, item.group_label
 
 
 @pytest.mark.parametrize("day", [DAILY_DAY, EMPTY_DAY], ids=["reported", "no-reports"])
@@ -227,3 +244,112 @@ async def test_a_cursor_belongs_to_its_day_and_company_and_bad_queries_read_noth
     assert MemberDailyReportPageOut.model_validate_json(foreign.content) == MemberDailyReportPageOut(
         items=[], next_cursor=None
     )
+
+
+async def test_a_submission_holds_the_reporting_lock_only_while_it_writes(
+    okr_daily_postgres: OKRPostgres, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seeded = okr_daily_postgres
+    published = await company_report_dao.publish(
+        CompanyReportRecord(uuid4(), seeded.tenant_id, "daily", EMPTY_DAY, EMPTY_DAY), expected_updated_at=None
+    )
+    assert published.needs_refresh is False
+    seen: list[tuple[str, bool, object, object]] = []
+
+    async def look(moment: str) -> None:
+        scope = {"tenant": seeded.tenant_id, "day": EMPTY_DAY}
+        lock_is_free = await seeded.db.fetchval(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended(%(key)s, 0))",
+            {"key": f"okr-reporting:{seeded.tenant_id}"},
+        )
+        reports = await seeded.db.fetchval(
+            "SELECT count(*) FROM member_daily_reports WHERE tenant_id = %(tenant)s AND report_date = %(day)s", scope
+        )
+        needs_refresh = await seeded.db.fetchval(
+            "SELECT needs_refresh FROM company_reports WHERE tenant_id = %(tenant)s AND period_start = %(day)s", scope
+        )
+        seen.append((moment, lock_is_free is True, reports, needs_refresh))
+
+    get_tracked_person = agent_relationship_dao.get_tracked_person
+    flush_request_transaction = okr.flush_request_transaction
+
+    async def observed_lookup(agent_id: UUID, person_id: UUID) -> AgentRelationshipRecord | None:
+        relationship = await get_tracked_person(agent_id, person_id)
+        await look("lookup")
+        return relationship
+
+    async def observed_commit() -> None:
+        await look("before the commit")
+        await flush_request_transaction()
+        await look("after the commit")
+
+    monkeypatch.setattr(agent_relationship_dao, "get_tracked_person", observed_lookup)
+    monkeypatch.setattr(okr, "flush_request_transaction", observed_commit)
+
+    _ = await _submit(seeded)
+
+    assert seen == [
+        ("lookup", True, 0, False),
+        ("before the commit", False, 0, False),
+        ("after the commit", True, 1, True),
+    ]
+
+
+async def test_a_submission_is_labelled_like_the_roster(
+    okr_daily_postgres: OKRPostgres, sql_reads: list[SQLRead]
+) -> None:
+    seeded = okr_daily_postgres
+    for statement in (
+        "UPDATE users SET role = 'org_admin' WHERE display_name = 'Reader'",
+        "UPDATE users SET avatar_url = '/api/avatars/' || id",
+        "UPDATE agents SET avatar_url = '/api/avatars/' || id",
+    ):
+        await seeded.db.execute(statement)
+    shown = {item.member_id: _label(item) for item in await _walk(seeded, EMPTY_DAY, 50)}
+    linked, unlinked, agent = human_id(1), human_id(0), agent_id(1)
+    linked_member, stopped_agent = UUID(int=200_001), EXCLUDED[1]
+    targets = (
+        ("user", linked),
+        ("user", unlinked),
+        ("agent", agent),
+        ("user", linked_member),
+        ("agent", stopped_agent),
+    )
+    sql_reads.clear()
+
+    posted = [await _submit(seeded, member_type=kind, member_id=str(member)) for kind, member in targets]
+
+    assert not [read for read in sql_reads if "agent_relationships" in read.sql]
+    assert [(item.member_type, item.member_id) for item in posted] == [(kind, str(member)) for kind, member in targets]
+    assert [_label(item) for item in posted[:3]] == [shown[str(member)] for member in (linked, unlinked, agent)]
+    assert [item.avatar_url for item in posted[:3]] == [f"/api/avatars/{linked}", None, f"/api/avatars/{agent}"]
+    assert [_label(item) for item in posted[3:]] == [
+        (str(member), None, "Members") for member in (linked_member, stopped_agent)
+    ]
+    stored = await seeded.db.fetchall(
+        "SELECT member_type, member_id FROM member_daily_reports WHERE report_date = %(day)s", {"day": EMPTY_DAY}
+    )
+    assert {(row["member_type"], row["member_id"]) for row in stored} == set(targets)
+
+
+async def test_a_person_linked_twice_keeps_the_last_label(okr_daily_postgres: OKRPostgres) -> None:
+    seeded = okr_daily_postgres
+    second = UUID(int=700_000)
+    await seeded.db.execute(
+        "INSERT INTO org_members (id, user_id, tenant_id, name, title, status) "
+        "SELECT %(member)s, id, tenant_id, 'Reader', 'Zzzz', 'active' FROM users "
+        "WHERE tenant_id = %(tenant)s AND display_name = 'Reader'",
+        {"member": second, "tenant": seeded.tenant_id},
+    )
+    await seeded.db.execute(
+        "INSERT INTO agent_relationships (id, agent_id, member_id, relation, description) "
+        "VALUES (gen_random_uuid(), %(okr)s, %(member)s, 'collaborator', '')",
+        {"okr": OKR_AGENT, "member": second},
+    )
+
+    posted = await _submit(seeded)
+
+    assert (posted.display_name, posted.group_label) == ("Reader", "Zzzz")
+    assert [item.group_label for item in await _walk(seeded, EMPTY_DAY, 50) if item.member_id == posted.member_id] == [
+        "Zzz"
+    ]
