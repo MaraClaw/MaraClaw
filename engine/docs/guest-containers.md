@@ -1235,6 +1235,18 @@ restart a running gateway. The lab guests started with this config; none had it 
   (not run beyond 68 skills) puts the default at 17-character descriptions after about 30 more skills and the pin at full
   descriptions until about 100 skills.
 
+Two OpenClaw 2026.12.18 defaults were decided separately. `agents.defaults.embeddedAgent.cyberFailover.mode` is pinned
+to `off` (default `auto`): 2026.12.18 retries a request that the model refused for safety on the configured fallback
+model and then prefers that model for the rest of the session, while with the pin the member sees the refusal of the
+model they chose. 2026.12.17 knows the key, so a rollback image accepts the config, and a guest entry of the same name
+loses. The pin does not touch the fallback for an unavailable model or a provider's own routing.
+
+`agents.defaults.compaction.idle` keeps OpenClaw's default (on). On 2026.12.18 a chat whose last request held at least
+150,000 prompt tokens and whose prompt cache has expired sends the model a shortened view of its history (at most
+64,000 bytes or 8% of the context window, whichever is smaller) with a pointer to `sessions_history` and
+`sessions_search`. The transcript keeps everything. 2026.12.17 did this only on a model switch (both read from the
+packages, not run). `false` would turn it off, and the idle summaries with it.
+
 Swarm is not pinned. The engine generates no `tools.swarm`, so `sessions_spawn` with `collect: true` works (lab,
 2026.12.1: accepted; with `tools.swarm` set to `false` the same call is refused with `sessions_spawn parameter "collect"
 requires tools.swarm.enabled=true`). Collectors that share a `groupId` follow OpenClaw's own Swarm cap, documented as 32
