@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 import redis.asyncio as redis
 
-from app.core import events, metrics, rate_limit, redis_cache, thread_slots
+from app.core import events, metrics, rate_limit, redis_cache, thread_slots, work_metrics
 from app.db import session
 from app.services import cache_invalidation_worker as worker, docker_capacity, openclaw_native_capacity
 
@@ -67,6 +67,7 @@ def test_the_domain_families_render_from_plain_state_with_no_redis_pool_or_break
             *openclaw_native_capacity.metric_families(),
             *thread_slots.metric_families(),
             *events.metric_families(),
+            *work_metrics.metric_families(),
         )
     )
 
@@ -90,6 +91,11 @@ def test_the_domain_families_render_from_plain_state_with_no_redis_pool_or_break
         "maraclaw_redis_pool_running",
         "maraclaw_redis_pool_waiting",
         "maraclaw_redis_pool_refused_total",
+        "maraclaw_model_call_duration_seconds",
+        "maraclaw_model_first_output_seconds",
+        "maraclaw_tool_duration_seconds",
+        "maraclaw_queue_oldest_due_age_seconds",
+        "maraclaw_snapshot_cache_reads_total",
     ):
         assert f"# TYPE {series} " in text
 
