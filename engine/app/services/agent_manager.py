@@ -774,6 +774,9 @@ class AgentManager:
             "maxConcurrent": 2,
             "runTimeoutSeconds": 900,
         }
+        # Since 2026.12.18 OpenClaw sends a turn the provider refused for safety to the fallback model, with recent
+        # history, and the session stays there. A member cannot undo that, so the refusal is the answer.
+        defaults["embeddedAgent"] = {"cyberFailover": {"mode": "off"}}
         if settings.OPENCLAW_ANTHROPIC_CACHE_RETENTION is not None:
             for ref, entry in aliases.items():
                 if ref.startswith(("anthropic/", "anthropic-vertex/")) and isinstance(entry, dict):
