@@ -868,6 +868,57 @@ gateway row with a pinned `im` intent.
 - A brand-new chat whose first message is a command is titled `/goal ...`.
 - web-e needs no change: the ack and the notice are ordinary assistant messages.
 
+## Chat side questions
+
+`/btw <question>`, or `/side`, asks the guest about a chat beside its turns (surfaces and limits:
+[channels](channels.md#side-questions-btw-and-side)). It is not a turn: there is no `gateway_messages` row for the
+question, no lane and no `chunk`, and the web socket gets no `status` `thinking` frame.
+
+`chat_side_command.py` parses the command. `chat_submissions.accept_submission` and
+`channels/submissions.accept_channel_event` call `chat_side_question.record_side_question` in the transaction that
+accepts the message. It inserts one `chat_side_questions` row and either leaves it open or, for a fixed reply, stores
+the answer at once. The partial unique index `uq_chat_side_questions_open` allows one open row per member and agent.
+After the commit the accepting process runs `answer_side_question`:
+
+- It waits for one of two slots per guest and engine process (`GUEST_SLOTS`), then for one of the eight the process has,
+  one per thread of `SIDE_QUESTION_LANE`. Both waits count against the question's 300 seconds (`ANSWER_SECONDS`).
+- `ask_side_question` runs the adapter with `op: side_question` on the threads of that lane, so it does not wait for
+  turns. The adapter sends one `chat.send` whose text is `/btw <question>` to the guest session of the
+  chat: the reply binding for a web chat and for a direct message (whose turns run in the canonical web session), the
+  session id for a group. A slash that starts a word in the question gets a leading U+200B, or OpenClaw would read
+  `/model` or `/think` there as a directive and change the chat's settings; the control characters OpenClaw deletes
+  before it looks for directives are deleted first. On the deadline the adapter aborts that
+  run by its id, which leaves the running turn alone. It does not reconnect: a lost socket fails the question.
+- The answer is redacted like any reply. The reply, `finished_at` and, for a provider chat, the gateway row and its
+  `im` intent commit together, under the lock a clear takes, so a cleared chat gets no answer. The organization is
+  locked before the agent, the order of an access change, so the two cannot deadlock. The asker must still have access,
+  and an answer from a guest conversation the chat no longer has is replaced by the "ask again" text.
+- While the runtime cleanup of a company transfer is pending (423), nobody can tell who may read the answer. The answer
+  is dropped, the question stays open, and the recovery pass tries again every 60 seconds (`RETRY_SECONDS`).
+
+A guest below OpenClaw 2026.12.18 is sent nothing (`gateway_outdated`): 2026.12.17 answers a side question without the
+agent's instructions and ignores its timeout. OpenClaw's own words for a failure go to the log, never to the chat.
+
+A process that shuts down hands its open question to the recovery pass by setting `expires_at` to now; one that dies
+leaves it to expire after 420 seconds (`EXPIRY_SECONDS`). The `chat_side_question` worker loop answers expired rows with
+"ask again" once and never asks the guest a second time.
+
+On the wire the echo of the question is a user `done` whose `turn_id` is its own `message_id`, and the answer is an
+assistant `done` whose `message_id`, `entry_id` and `turn_id` are the answer's id and whose `client_submission_id` is the
+question's. A resent submission is never asked or charged again and gets a stored answer back. History rows of both
+carry `side_question_id`, the `message_id` of the question; a question that ended without an answer, because the asker
+had lost access, carries none, so web-e does not wait for one. Readers that feed chat history to an agent leave both rows
+out: the `on_message` triggers (`trigger_runtime/message_watch.py`) and the OKR outreach context.
+
+Limits:
+
+- OpenClaw answers from the saved conversation with the session's model. It may run read-only tools; a call that would
+  change files or state is refused. A session on the Codex harness keeps that harness's own tools, writes included
+  (OpenClaw's `docs/tools/btw.md`, not run). The engine does not block that.
+- A side question uses the primary model even while the turn runs on a fallback, and it is missing from the session's
+  usage totals.
+- During a rollout an engine process that does not know the command queues it as an ordinary turn.
+
 ## Delayed terminal assistant replies
 
 The required worker loop `openclaw_delayed_replies` reads the pinned OpenClaw
