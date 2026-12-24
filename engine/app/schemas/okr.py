@@ -140,7 +140,7 @@ class WorkReportOut(BaseModel):
 
 class MemberDailyReportOut(BaseModel):
     id: str
-    member_type: str
+    member_type: MemberType
     member_id: str
     display_name: str
     avatar_url: str | None = None

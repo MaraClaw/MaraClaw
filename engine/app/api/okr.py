@@ -861,7 +861,7 @@ async def upsert_member_daily_report(
     await flush_request_transaction()
     return MemberDailyReportOut(
         id=str(report.id),
-        member_type=report.member_type,
+        member_type=target_member_type,
         member_id=str(report.member_id),
         display_name=member_meta.display_name if member_meta else str(report.member_id),
         avatar_url=member_meta.avatar_url if member_meta else None,
