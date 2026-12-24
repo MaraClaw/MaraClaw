@@ -69,11 +69,11 @@ def render_avatar(data: bytes) -> bytes:
 
 
 def render_logo(data: bytes) -> bytes:
-    """The whole square picture, re-encoded as PNG."""
+    """The whole square picture, upright, re-encoded as PNG so that nothing but pixels is kept."""
     with _opened_upload(data) as image:
         if image.width != image.height:
             raise AvatarImageError("Logo image must be a 1:1 square")
-        pixels = image.convert("RGBA")
+        pixels = ImageOps.exif_transpose(image).convert("RGBA")
     output = BytesIO()
     pixels.save(output, "PNG", optimize=True)
     return output.getvalue()
