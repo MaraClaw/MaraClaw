@@ -291,7 +291,11 @@ class OrgMemberDAO(BaseDAO[OrgMemberRecord]):
         search: str | None = None,
         limit: int = 50,
     ) -> Sequence[OrgMemberRecord]:
-        """Active org members for agent permission candidate picker."""
+        """Active org members for agent permission candidate picker, one per person.
+
+        Someone linked through several identity providers has a member record for each: the first by name stands for
+        them, so ``limit`` counts people. Unlinked records stay separate.
+        """
         params: dict[str, object] = {"tenant_id": tenant_id, "limit": limit}
         search_sql = ""
         if search not in (None, ""):
@@ -304,9 +308,12 @@ class OrgMemberDAO(BaseDAO[OrgMemberRecord]):
             )
         async with self.session() as db:
             rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM org_members "
-                f"WHERE tenant_id = %(tenant_id)s AND status = 'active'{search_sql} "
-                "ORDER BY name ASC LIMIT %(limit)s",
+                f"SELECT {self._select_list()} FROM ("
+                f"SELECT {self._select_list()}, "
+                "row_number() OVER (PARTITION BY COALESCE(user_id, id) ORDER BY name, id) AS record_rank "
+                "FROM org_members "
+                f"WHERE tenant_id = %(tenant_id)s AND status = 'active'{search_sql}"
+                ") people WHERE record_rank = 1 ORDER BY name, id LIMIT %(limit)s",
                 params,
             )
             return [OrgMemberRecord.from_row(row) for row in rows]

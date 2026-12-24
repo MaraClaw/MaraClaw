@@ -222,6 +222,21 @@ async def test_permission_and_relationship_membership_remains_tenant_scoped(stor
     assert [member.id for member in members] == [expected]
 
 
+async def test_permission_candidates_list_a_person_with_two_member_records_once(store: IdentityStore):
+    # Given one person linked through two providers, two unlinked namesakes and one more person than the limit
+    store.insert("identity_providers", {"id": UUID(int=101)})
+    second_record = store.member(1, provider_id=UUID(int=101), user_id=USER_ID, name="Ana Work")
+    first_record = store.member(2, user_id=USER_ID, name="Ana")
+    namesakes = [store.member(3, name="Ben"), store.member(4, name="Ben")]
+    store.member(5, name="Cleo")
+    # When
+    members = await org_member_dao.list_permission_candidates(tenant_id=TENANT_ID, limit=3)
+    found = await org_member_dao.list_permission_candidates(tenant_id=TENANT_ID, search="work")
+    # Then the limit counts people, and a search still finds a person by the name of either record
+    assert [member.id for member in members] == [first_record, *namesakes]
+    assert [member.id for member in found] == [second_record]
+
+
 @pytest.mark.parametrize("contact", ["email", "phone"])
 async def test_registration_links_existing_member_and_propagates_contacts(
     store: IdentityStore, monkeypatch: pytest.MonkeyPatch, contact: str
