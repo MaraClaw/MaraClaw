@@ -1,7 +1,7 @@
 import base64
 import json
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -134,12 +134,6 @@ async def test_org_admin_lists_all_sessions_with_their_own_conversation_first_an
     async def fake_list_all(_agent_id):
         return [session, canonical]
 
-    async def fake_message_counts(_ids, agent_id=None):
-        return {str(session.id): 3}
-
-    async def fake_unread_counts(*, session_ids, user_id, mine_only=False):
-        return {}
-
     class _Conn:
         async def fetchall(self, sql, params=None):
             if "identities" in sql:
@@ -156,8 +150,6 @@ async def test_org_admin_lists_all_sessions_with_their_own_conversation_first_an
     monkeypatch.setattr(chat_sessions_api, "check_agent_access", fake_check_agent_access)
     monkeypatch.setattr(chat_sessions_api.agent_dao, "get", fake_agent_get)
     monkeypatch.setattr(chat_sessions_api.chat_session_dao, "list_all_for_agent", fake_list_all)
-    monkeypatch.setattr(chat_sessions_api.chat_session_dao, "message_counts", fake_message_counts)
-    monkeypatch.setattr(chat_sessions_api.chat_session_dao, "unread_counts_for_user", fake_unread_counts)
     monkeypatch.setattr(chat_sessions_api, "connection_ctx", lambda: _Ctx())
     ensure = AsyncMock(return_value=canonical)
     monkeypatch.setattr(chat_sessions_api, "ensure_canonical_session", ensure)
@@ -170,10 +162,10 @@ async def test_org_admin_lists_all_sessions_with_their_own_conversation_first_an
 
     ensure.assert_awaited_once_with(agent_id, viewer_id)
     assert [row.id for row in sessions] == [str(canonical.id), str(session.id)]
-    assert (sessions[0].user_id, sessions[0].message_count, sessions[0].writable) == (str(viewer_id), 0, True)
+    assert (sessions[0].user_id, sessions[0].writable) == (str(viewer_id), True)
     assert sessions[1].user_id == str(owner_id)
     assert sessions[1].username == "Alice"
-    assert (sessions[1].message_count, sessions[1].writable) == (3, False)
+    assert sessions[1].writable is False
 
 
 @pytest.mark.asyncio
@@ -305,8 +297,6 @@ async def test_create_session_resumes_the_callers_own_conversation(monkeypatch):
         chat_sessions_api, "check_agent_access", AsyncMock(return_value=(SimpleNamespace(id=agent_id), "use"))
     )
     monkeypatch.setattr(chat_sessions_api, "ensure_canonical_session", ensure)
-    monkeypatch.setattr(chat_sessions_api.chat_session_dao, "message_counts", AsyncMock(return_value={}))
-    monkeypatch.setattr(chat_sessions_api.chat_session_dao, "unread_counts_for_user", AsyncMock(return_value={}))
 
     first = await chat_sessions_api.create_session(
         agent_id=agent_id, body=chat_sessions_api.CreateSessionIn(title="ignored"), current_user=current_user
@@ -319,7 +309,7 @@ async def test_create_session_resumes_the_callers_own_conversation(monkeypatch):
     assert ensure.await_count == 2
     ensure.assert_awaited_with(agent_id, user_id)
     assert (first.id, first.agent_id, first.user_id) == (str(canonical.id), str(agent_id), str(user_id))
-    assert (first.source_channel, first.is_primary, first.writable, first.message_count) == ("web", True, True, 0)
+    assert (first.source_channel, first.is_primary, first.writable) == ("web", True, True)
     assert first.user_avatar_url == "/api/avatars/member"
 
 
@@ -483,14 +473,12 @@ class _SessionStore:
             rows = [row for row in rows if _order_key(row) < boundary]
         return rows[:limit]
 
+    # The DAO lists keep the caller's own conversation once it has a message, so the route must not repeat it.
     async def legacy_all(self, *_args: object, **_kwargs: object) -> list[ChatSessionRecord]:
-        return self.scoped("all")
+        return [row for row in self.scoped("all") if self.counts[str(row.id)] > 0]
 
     async def legacy_mine(self, **_kwargs: object) -> list[ChatSessionRecord]:
-        return self.scoped("mine")
-
-    async def message_counts(self, ids: Sequence[str], *, agent_id: uuid.UUID | None = None) -> dict[str, int]:
-        return {sid: count for sid in ids if (count := self.counts.get(sid, 0)) > 0}
+        return [row for row in self.scoped("mine") if self.counts[str(row.id)] > 0]
 
 
 def _viewer(role: str = "member", *, creator: bool = False) -> tuple[Any, Any]:
@@ -523,8 +511,6 @@ def _wire(monkeypatch: pytest.MonkeyPatch, store: _SessionStore, agent: Any) -> 
     monkeypatch.setattr(chat_sessions_api.chat_session_dao, "list_page", store.list_page)
     monkeypatch.setattr(chat_sessions_api.chat_session_dao, "list_all_for_agent", store.legacy_all)
     monkeypatch.setattr(chat_sessions_api.chat_session_dao, "list_for_user", store.legacy_mine)
-    monkeypatch.setattr(chat_sessions_api.chat_session_dao, "message_counts", store.message_counts)
-    monkeypatch.setattr(chat_sessions_api.chat_session_dao, "unread_counts_for_user", AsyncMock(return_value={}))
     return {"ensure": ensure}
 
 
@@ -831,7 +817,31 @@ def _sql_capture(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[str, A
             return False
 
     monkeypatch.setattr(chat_session_dao, "session", lambda: _Ctx())
+    monkeypatch.setattr(chat_sessions_api, "connection_ctx", lambda: _Ctx())
     return calls
+
+
+async def test_no_session_route_counts_messages(monkeypatch):
+    calls = _sql_capture(monkeypatch)
+    viewer, agent = _viewer("org_admin")
+    own = ChatSessionRecord(
+        id=uuid.uuid4(), agent_id=agent.id, user_id=viewer.id, source_channel="web", is_primary=True, created_at=EPOCH
+    )
+    monkeypatch.setattr(chat_sessions_api, "check_agent_access", AsyncMock(return_value=(agent, "use")))
+    monkeypatch.setattr(chat_sessions_api.agent_dao, "get", AsyncMock(return_value=agent))
+    monkeypatch.setattr(chat_sessions_api, "ensure_canonical_session", AsyncMock(return_value=own))
+    monkeypatch.setattr(chat_sessions_api.chat_session_dao, "get_for_agent_or_peer", AsyncMock(return_value=own))
+
+    for scope in ("mine", "all"):
+        calls.clear()
+        _ = await chat_sessions_api.list_sessions(agent_id=agent.id, scope=scope, current_user=viewer)
+        _ = await chat_sessions_api.list_sessions_page(
+            agent_id=agent.id, scope=scope, limit=2, cursor=None, current_user=viewer
+        )
+        assert len([sql for sql, _ in calls if "FROM chat_sessions cs" in sql and "ORDER BY" in sql]) == 2
+        _ = await chat_sessions_api.get_session(agent.id, own.id, viewer)
+        _ = await chat_sessions_api.create_session(agent.id, chat_sessions_api.CreateSessionIn(), viewer)
+        assert not [sql for sql, _ in calls if "COUNT(" in sql and "chat_messages" in sql]
 
 
 async def test_dao_query_filters_empties_in_sql_and_orders_by_the_full_key(monkeypatch):
@@ -887,10 +897,9 @@ async def test_session_lookup_serves_url_opened_sessions_with_list_row_shape(mon
     archived = store.add(minutes=1, created=1)  # far below any loaded page
     monkeypatch.setattr(chat_sessions_api.chat_session_dao, "get_for_agent_or_peer", AsyncMock(return_value=archived))
     row = await chat_sessions_api.get_session(store.agent_id, archived.id, viewer)
-    assert (row.id, row.agent_id, row.message_count, row.username) == (
+    assert (row.id, row.agent_id, row.username) == (
         str(archived.id),
         str(store.agent_id),
-        1,
         f"User {str(viewer.id)[:4]}",
     )
     assert row.model_dump().keys() == chat_sessions_api.SessionOut.model_fields.keys()
@@ -987,19 +996,6 @@ async def test_session_lookup_reports_whether_the_caller_may_write(monkeypatch, 
 
 
 @pytest.mark.parametrize("scope", ["mine", "all"])
-async def test_unread_is_computed_for_the_canonical_conversation_like_any_other(monkeypatch, scope):
-    store, viewer = _store(monkeypatch)
-    unread = AsyncMock(return_value={str(store.canonical.id): 4})
-    monkeypatch.setattr(chat_sessions_api.chat_session_dao, "unread_counts_for_user", unread)
-
-    listed = await chat_sessions_api.list_sessions(agent_id=store.agent_id, scope=scope, current_user=viewer)
-    paged = await _page(store, viewer, scope=scope)
-
-    assert listed[0].id == paged.items[0].id == str(store.canonical.id)
-    assert listed[0].unread_count == paged.items[0].unread_count == 4
-
-
-@pytest.mark.parametrize("scope", ["mine", "all"])
 async def test_list_leads_with_the_callers_conversation_even_when_empty_and_never_repeats_it(monkeypatch, scope):
     store, viewer = _store(monkeypatch)
     _ = store.add(minutes=1, created=1)
@@ -1010,7 +1006,11 @@ async def test_list_leads_with_the_callers_conversation_even_when_empty_and_neve
 
     assert [row.id for row in listed] == [str(store.canonical.id), *(str(row.id) for row in store.visible(scope))]
     assert [row.id for row in listed].count(str(store.canonical.id)) == 1
-    assert listed[0].message_count == 0
+
+    store.counts[str(store.canonical.id)] = 1  # now the DAO list returns the conversation too
+    again = await chat_sessions_api.list_sessions(agent_id=store.agent_id, scope=scope, current_user=viewer)
+
+    assert [row.id for row in again] == [row.id for row in listed]
 
 
 def _delete_surface(

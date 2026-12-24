@@ -124,12 +124,17 @@ async def _session(
     return sid
 
 
-async def _say(seeded: Seeded, session_id: UUID, owner_id: UUID) -> None:
+async def _say(seeded: Seeded, session_id: UUID, owner_id: UUID, *, agent_id: UUID | None = None) -> None:
     async with connection_ctx() as db:
         await db.execute(
             "INSERT INTO chat_messages (id, agent_id, user_id, role, content, conversation_id) "
             "VALUES (%(id)s, %(agent)s, %(user)s, 'user', 'hello', %(conversation)s)",
-            {"id": uuid4(), "agent": seeded.agent_id, "user": owner_id, "conversation": str(session_id)},
+            {
+                "id": uuid4(),
+                "agent": agent_id or seeded.agent_id,
+                "user": owner_id,
+                "conversation": str(session_id),
+            },
         )
 
 
@@ -163,17 +168,24 @@ async def _traverse(seeded: Seeded, scope: str, limit: int) -> list[dict[str, ob
             return rows
 
 
-async def _dataset(seeded: Seeded) -> None:
-    # Ties on last_message_at and created_at, NULL last_message_at, empty sessions, peer-agent and foreign rows.
+async def _dataset(seeded: Seeded) -> set[str]:
+    """Ties on last_message_at and created_at, NULL last_message_at, empty sessions, peer-agent and foreign rows.
+
+    Answers the ids of the empty sessions.
+    """
+    empty: set[str] = set()
     for index in range(14):
         owner = seeded.creator_id if index % 2 else seeded.other_id
-        await _session(
+        messages = 0 if index in (3, 9) else 1
+        session_id = await _session(
             seeded,
             minutes=None if index % 4 == 0 else index // 3,
             created=index // 2,
             owner=owner,
-            messages=0 if index in (3, 9) else 1,
+            messages=messages,
         )
+        if messages == 0:
+            empty.add(str(session_id))
     await _session(
         seeded,
         minutes=2,
@@ -186,13 +198,14 @@ async def _dataset(seeded: Seeded) -> None:
     await _session(seeded, minutes=2, created=1, channel="trigger")
     # An agent that is its own peer matches both sides of the list.
     await _session(seeded, minutes=2, created=1, channel="agent", peer_agent_id=seeded.agent_id)
+    return empty
 
 
 @pytest.mark.parametrize("scope", ["mine", "all"])
 @pytest.mark.parametrize("limit", [1, 3, 50])
 async def test_live_pages_concatenate_to_todays_list_rows(seeded: Seeded, scope: str, limit: int) -> None:
     # Given a quiet dataset with ties, NULL last_message_at, empty sessions and peer-agent rows.
-    await _dataset(seeded)
+    empty = await _dataset(seeded)
     # When paging through the real route and fetching today's list.
     legacy = await _viewer(seeded, scope).get(f"/api/agents/{seeded.agent_id}/sessions", params={"scope": scope})
     paged = await _traverse(seeded, scope, limit)
@@ -214,7 +227,9 @@ async def test_live_pages_concatenate_to_todays_list_rows(seeded: Seeded, scope:
         for row in paged[1:]
     ]
     assert keys == sorted(keys, reverse=True)
-    assert not [row for row in paged[1:] if row["message_count"] == 0]
+    assert empty
+    assert not empty & {str(row["id"]) for row in paged}
+    assert not empty & set(by_id)
     assert all(row["writable"] is False for row in paged[1:] if row["source_channel"] == "web")
 
 
@@ -247,6 +262,25 @@ async def test_a_session_between_two_of_the_given_agents_is_listed_once(seeded: 
     # And the limit cuts that same order.
     cut = await chat_session_dao.list_agent_channel_sessions(agent_ids=own, limit=3)
     assert [row.id for row in cut] == listed[:3]
+
+
+async def test_each_list_hides_the_sessions_that_are_empty_to_it(seeded: Seeded) -> None:
+    # Given a session of the creator without a message and one whose only message carries the peer agent's id.
+    silent = await _session(seeded, minutes=1, created=1, messages=0)
+    foreign = await _session(seeded, minutes=2, created=2, messages=0)
+    await _say(seeded, foreign, seeded.creator_id, agent_id=seeded.peer_id)
+    # When the creator lists their own sessions and the org admin lists all of them.
+    listed: dict[str, set[object]] = {}
+    for scope in ("mine", "all"):
+        response = await _viewer(seeded, scope).get(f"/api/agents/{seeded.agent_id}/sessions", params={"scope": scope})
+        assert response.status_code == 200
+        listed[scope] = {row["id"] for row in response.json()}
+    # Then only a message of this agent counts for the own list, and one of either agent for the list of all.
+    assert not {str(silent), str(foreign)} & listed["mine"]
+    assert {str(silent), str(foreign)} & listed["all"] == {str(foreign)}
+    # And the senders that look for a conversation to write to still find the ones without a message.
+    found = await chat_session_dao.list_for_user(agent_id=seeded.agent_id, user_id=seeded.creator_id)
+    assert {silent, foreign} <= {row.id for row in found}
 
 
 async def test_live_cursor_survives_a_row_moving_up_mid_scroll(seeded: Seeded) -> None:

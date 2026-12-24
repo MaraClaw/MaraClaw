@@ -19946,11 +19946,6 @@
             ],
             "title": "Last Message At"
           },
-          "message_count": {
-            "default": 0,
-            "title": "Message Count",
-            "type": "integer"
-          },
           "participant_type": {
             "default": "user",
             "title": "Participant Type",
@@ -19997,11 +19992,6 @@
           "title": {
             "title": "Title",
             "type": "string"
-          },
-          "unread_count": {
-            "default": 0,
-            "title": "Unread Count",
-            "type": "integer"
           },
           "user_avatar_url": {
             "anyOf": [
