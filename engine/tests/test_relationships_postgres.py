@@ -39,6 +39,7 @@ from app.dao import (
     agent_dao,
     agent_permission_dao,
     agent_relationship_dao,
+    identity_dao,
     org_member_dao,
     user_dao,
 )
@@ -53,6 +54,8 @@ from app.services import access_relationships, okr_agent_hook
 from app.services.agent_context import _load_relationships_from_db
 
 __all__ = ["access_cache_unavailable", "relationship_database", "statements"]
+
+_ROW_LOCK = re.compile(r"\bFOR\s+(NO\s+KEY\s+|KEY\s+)?(UPDATE|SHARE)\b", re.IGNORECASE)
 
 
 async def test_linked_members_show_their_accounts_avatar_never_the_providers_photo(
@@ -201,6 +204,79 @@ async def test_access_reconciliation_and_nested_okr_hook_do_not_duplicate_new_pl
     assert len(rows) == 1
     assert rows[0].member is not None
     assert rows[0].member.user_id == data.actor.id
+
+
+async def set_stored_access_mode(agent_id: UUID, mode: AgentSharingMode) -> None:
+    """Plain SQL: no DAO write refreshes the row memo or a record the caller holds."""
+    async with connection_ctx() as db:
+        await db.execute("UPDATE agents SET access_mode = %(mode)s WHERE id = %(id)s", {"mode": mode, "id": agent_id})
+
+
+async def related_user_ids(agent_id: UUID) -> set[UUID]:
+    rows = await agent_relationship_dao.list_for_agent_with_members(agent_id)
+    return {row.member.user_id for row in rows if row.member is not None and row.member.user_id is not None}
+
+
+async def test_complete_relationships_are_read_without_row_locks(
+    relationship_database: RelationshipDatabase, statements: list[str]
+) -> None:
+    data = relationship_database
+    await set_stored_access_mode(data.agent.id, AgentSharingMode.CUSTOM)
+    data.agent.access_mode = AgentSharingMode.CUSTOM
+    reader = await add_user(data.tenant_id, "Reader")
+    locked_out = await add_user(data.tenant_id, "Locked out")
+    identity = await identity_dao.create_identity(email="locked-out@qa.test")
+    _ = await identity_dao.update(db_obj=identity, obj_in={"is_active": False})
+    _ = await user_dao.update(db_obj=locked_out, obj_in={"identity_id": identity.id})
+    await grant_user(data.agent.id, reader.id, "use")
+    await grant_user(data.agent.id, locked_out.id, "use")
+    assert await access_relationships.ensure_access_granted_platform_relationships(data.agent) is True
+    assert await related_user_ids(data.agent.id) == {data.actor.id, reader.id}
+
+    statements.clear()
+    for path in (data.path, data.path + "page"):
+        response = await data.client.get(path)
+        assert response.status_code == 200, response.text
+
+    assert statements
+    assert not [sql for sql in statements if _ROW_LOCK.search(sql)]
+    assert not [sql for sql in statements if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))]
+
+
+async def test_missing_relationship_is_added_under_tenant_then_agent_lock(
+    relationship_database: RelationshipDatabase, statements: list[str]
+) -> None:
+    data = relationship_database
+    await set_stored_access_mode(data.agent.id, AgentSharingMode.CUSTOM)
+    data.agent.access_mode = AgentSharingMode.CUSTOM
+    assert await access_relationships.ensure_access_granted_platform_relationships(data.agent) is True
+    reader = await add_user(data.tenant_id, "Reader")
+    await grant_user(data.agent.id, reader.id, "use")
+    statements.clear()
+
+    assert await access_relationships.ensure_access_granted_platform_relationships(data.agent) is True
+
+    locks = [sql for sql in statements if "FOR UPDATE" in sql]
+    assert re.search(r"\bFROM tenants\b", locks[0])
+    assert re.search(r"\bFROM agents\b", locks[1])
+    assert reader.id in await related_user_ids(data.agent.id)
+
+
+async def test_reconciliation_uses_the_stored_access_mode(relationship_database: RelationshipDatabase) -> None:
+    data = relationship_database
+    await set_stored_access_mode(data.agent.id, AgentSharingMode.PRIVATE)
+    data.agent.access_mode = AgentSharingMode.PRIVATE
+    assert await access_relationships.ensure_access_granted_platform_relationships(data.agent) is True
+    held = await agent_dao.get(data.agent.id)  # The row memo now serves this copy, as in a long agent task.
+    assert held is not None
+    await set_stored_access_mode(data.agent.id, AgentSharingMode.CUSTOM)
+    reader = await add_user(data.tenant_id, "Reader")
+    await grant_user(data.agent.id, reader.id, "use")
+
+    assert held.access_mode == AgentSharingMode.PRIVATE
+    assert await access_relationships.ensure_access_granted_platform_relationships(held) is True
+
+    assert reader.id in await related_user_ids(data.agent.id)
 
 
 @pytest.mark.parametrize("operation", ["replace", "delete"])
@@ -861,9 +937,7 @@ async def test_batch_reads_take_no_row_locks_and_do_not_wait_on_the_gateway_agen
             group.start_soon(evaluate_meanwhile)
 
     assert issued
-    assert not [
-        sql for sql in issued if re.search(r"\bFOR\s+(NO\s+KEY\s+|KEY\s+)?(UPDATE|SHARE)\b", sql, re.IGNORECASE)
-    ]
+    assert not [sql for sql in issued if _ROW_LOCK.search(sql)]
 
 
 _AGENT_LEADING_INDEXES = {
