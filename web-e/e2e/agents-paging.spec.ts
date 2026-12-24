@@ -1,4 +1,6 @@
 import { expect, test } from '@playwright/test'
+import { LANGUAGE_STORAGE_KEY } from '../src/lib/i18n/translation'
+import { workspace } from '../src/lib/i18n/workspace'
 import { avatarUrl, expectAvatarImage, expectAvatarInitials, serveAvatarImages } from './avatar-fixture'
 import { delayedAgent, originalAgent, originalToken, prepareWorkspace, replacementAgent, replacementToken, switchFromSettings, writeFromOtherTab } from './session-fencing-fixture'
 
@@ -162,5 +164,28 @@ for (const outcome of ['skip', 'complete'] as const) {
       await page.getByRole('link', { name: 'Agents', exact: true }).first().click()
       await expect(page.getByRole('link', { name: new RegExp(delayedAgent.name) })).toBeVisible()
     }
+  })
+}
+
+for (const locale of ['en', 'vi'] as const) {
+  test(`cards show unread counts up to 99, 99+ from 100 and no line for none (${locale})`, async ({ page }) => {
+    await prepareWorkspace(page)
+    await page.addInitScript(([key, value]) => localStorage.setItem(key, value), [LANGUAGE_STORAGE_KEY, locale] as const)
+    const items = [
+      { ...originalAgent, name: 'Agent at the limit', unread_count: 99 },
+      { ...delayedAgent, name: 'Agent over the limit', unread_count: 100 },
+      { ...replacementAgent, name: 'Agent with nothing new', unread_count: 0 },
+    ]
+    await page.route('**/api/agents/page?*', (route) => {
+      const limit = Number(new URL(route.request().url()).searchParams.get('limit'))
+      return route.fulfill({ json: { items: items.slice(0, limit), next_cursor: null, has_more: false } })
+    })
+    await page.goto('/app/agents')
+    const unread = locale === 'en' ? 'unread' : workspace.unread
+    const card = (name: string) => page.getByRole('link', { name: new RegExp(name) })
+    await expect(card('Agent at the limit').getByText(`99 ${unread}`, { exact: true })).toBeVisible()
+    await expect(card('Agent over the limit').getByText(`99+ ${unread}`, { exact: true })).toBeVisible()
+    await expect(card('Agent with nothing new')).toBeVisible()
+    await expect(card('Agent with nothing new').getByText(unread)).toHaveCount(0)
   })
 }
