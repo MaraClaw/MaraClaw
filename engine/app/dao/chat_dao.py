@@ -253,12 +253,12 @@ class ChatSessionDAO(BaseDAO[ChatSessionRecord]):
     ) -> Sequence[ChatSessionRecord]:
         """List recent sessions for an agent on a given source_channel (DM + optional groups)."""
         async with self.session() as db:
-            group_clause = "" if include_groups else "AND is_group IS FALSE "
+            group_clause = "" if include_groups else "AND cs.is_group IS FALSE "
             rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM chat_sessions "
-                "WHERE agent_id = %(agent_id)s AND source_channel = %(source_channel)s "
+                f"SELECT {self._select_list('cs')} FROM chat_sessions cs "
+                "WHERE cs.agent_id = %(agent_id)s AND cs.source_channel = %(source_channel)s "
                 f"{group_clause}"
-                "ORDER BY last_message_at DESC NULLS LAST, created_at DESC "
+                f"ORDER BY {_NEWEST_FIRST} "
                 "LIMIT %(limit)s",
                 {
                     "agent_id": agent_id,
