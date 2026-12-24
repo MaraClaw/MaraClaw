@@ -20,6 +20,7 @@ from app.core.json_types import (
     json_object_from,
     json_object_from_response,
 )
+from app.core.work_metrics import mark_first_output
 from app.services.llm.base import (
     ChunkCallback,
     LLMClient,
@@ -337,6 +338,7 @@ class AnthropicClient(LLMClient):
                         final_usage = _usage_from_json(usage_raw)
 
                 elif current_event == "content_block_start":
+                    mark_first_output()
                     block = json_object_from(data.get("content_block"))
                     idx = json_as_int(data.get("index"))
                     if block.get("type") == "tool_use":
@@ -358,6 +360,7 @@ class AnthropicClient(LLMClient):
                             await on_tool_delta(callback_data)
 
                 elif current_event == "content_block_delta":
+                    mark_first_output()
                     idx = json_as_int(data.get("index"))
                     delta = json_object_from(data.get("delta"))
                     delta_type = delta.get("type")
