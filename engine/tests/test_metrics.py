@@ -118,6 +118,71 @@ def test_sample_values_use_prometheus_number_syntax() -> None:
     ]
 
 
+def test_repeated_renders_match_the_stored_text() -> None:
+    # Given a histogram with two label sets, one that needs escaping, beside a counter and a gauge.
+    histogram = metrics.Histogram("work_seconds", "Work.", ("route", "status"), (0.125, 1.0))
+    histogram.observe(0.0625, "/a", "200")
+    histogram.observe(4.0, "/a", "200")
+    histogram.observe(0.5, 'b"\\\n', "500")
+
+    def rendered(done: float, open_now: float) -> str:
+        return metrics.render(
+            [
+                histogram.collect(),
+                metrics.counter_family("jobs", "Jobs.", (((("kind", 'q"\\\n'),), done), ((), 1))),
+                metrics.gauge_family("open", "Open.", (((("kind", "x"),), open_now),)),
+            ]
+        )
+
+    # When rendered, then the text is exactly the exposition of these numbers.
+    assert rendered(3, 0.5) == (
+        "# HELP work_seconds Work.\n"
+        "# TYPE work_seconds histogram\n"
+        'work_seconds_bucket{route="/a",status="200",le="0.125"} 1\n'
+        'work_seconds_bucket{route="/a",status="200",le="1"} 1\n'
+        'work_seconds_bucket{route="/a",status="200",le="+Inf"} 2\n'
+        'work_seconds_sum{route="/a",status="200"} 4.0625\n'
+        'work_seconds_count{route="/a",status="200"} 2\n'
+        'work_seconds_bucket{route="b\\"\\\\\\n",status="500",le="0.125"} 0\n'
+        'work_seconds_bucket{route="b\\"\\\\\\n",status="500",le="1"} 1\n'
+        'work_seconds_bucket{route="b\\"\\\\\\n",status="500",le="+Inf"} 1\n'
+        'work_seconds_sum{route="b\\"\\\\\\n",status="500"} 0.5\n'
+        'work_seconds_count{route="b\\"\\\\\\n",status="500"} 1\n'
+        "# HELP jobs_total Jobs.\n"
+        "# TYPE jobs_total counter\n"
+        'jobs_total{kind="q\\"\\\\\\n"} 3\n'
+        "jobs_total 1\n"
+        "# HELP open Open.\n"
+        "# TYPE open gauge\n"
+        'open{kind="x"} 0.5\n'
+    )
+
+    # When the numbers change, then only the numbers change.
+    histogram.observe(0.125, "/a", "200")
+    histogram.observe(2.0, 'b"\\\n', "500")
+    assert rendered(4, 7) == (
+        "# HELP work_seconds Work.\n"
+        "# TYPE work_seconds histogram\n"
+        'work_seconds_bucket{route="/a",status="200",le="0.125"} 2\n'
+        'work_seconds_bucket{route="/a",status="200",le="1"} 2\n'
+        'work_seconds_bucket{route="/a",status="200",le="+Inf"} 3\n'
+        'work_seconds_sum{route="/a",status="200"} 4.1875\n'
+        'work_seconds_count{route="/a",status="200"} 3\n'
+        'work_seconds_bucket{route="b\\"\\\\\\n",status="500",le="0.125"} 0\n'
+        'work_seconds_bucket{route="b\\"\\\\\\n",status="500",le="1"} 1\n'
+        'work_seconds_bucket{route="b\\"\\\\\\n",status="500",le="+Inf"} 2\n'
+        'work_seconds_sum{route="b\\"\\\\\\n",status="500"} 2.5\n'
+        'work_seconds_count{route="b\\"\\\\\\n",status="500"} 2\n'
+        "# HELP jobs_total Jobs.\n"
+        "# TYPE jobs_total counter\n"
+        'jobs_total{kind="q\\"\\\\\\n"} 4\n'
+        "jobs_total 1\n"
+        "# HELP open Open.\n"
+        "# TYPE open gauge\n"
+        'open{kind="x"} 7\n'
+    )
+
+
 def test_unknown_request_methods_share_one_label(monkeypatch: pytest.MonkeyPatch) -> None:
     histogram = metrics.Histogram("latency", "Latency.", ("method", "route", "status"), (1.0,))
     monkeypatch.setattr(metrics, "HTTP_REQUEST_SECONDS", histogram)
@@ -326,6 +391,53 @@ async def test_the_metrics_route_serves_prometheus_text_to_the_right_token(schem
         'maraclaw_thread_slots_running{lane="s3-lane"} 0',
         'maraclaw_redis_pool_waiting{pool="pubsub"} 0',
     } <= set(response.text.splitlines())
+
+
+async def test_a_second_scrape_formats_only_numbers(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given two routes that a first scrape has already rendered.
+    latency = metrics.Histogram("latency_seconds", "Latency.", ("method", "route", "status"), (0.125, 1.0))
+    monkeypatch.setattr(metrics, "HTTP_REQUEST_SECONDS", latency)
+    app = _app()
+    for route in ("/a", "/b"):
+        metrics.observe_http_request("GET", route, 200, 0.5)
+    assert (await _scrape(app, f"Bearer {TOKEN}")).status_code == 200
+
+    quoted: list[str] = []
+    numbers: list[float] = []
+    escape, number = metrics._escape, metrics._number
+
+    def record_escape(text: str, *, quote: bool) -> str:
+        if quote:
+            quoted.append(text)
+        return escape(text, quote=quote)
+
+    def record_number(value: float) -> str:
+        numbers.append(value)
+        return number(value)
+
+    monkeypatch.setattr(metrics, "_escape", record_escape)
+    monkeypatch.setattr(metrics, "_number", record_number)
+
+    # When the same routes are scraped again with new numbers.
+    for route in ("/a", "/b"):
+        metrics.observe_http_request("GET", route, 200, 0.0625)
+    lines = (await _scrape(app, f"Bearer {TOKEN}")).text.splitlines()
+
+    # Then no label value is escaped and no bucket bound is formatted, only one number per sample line.
+    assert quoted == []
+    assert len(numbers) == len([line for line in lines if not line.startswith("#")])
+    assert 'latency_seconds_count{method="GET",route="/b",status="200"} 2' in lines
+
+    # And a route first seen after a scrape is complete in the next one.
+    metrics.observe_http_request("POST", "/c", 201, 0.5)
+    lines = (await _scrape(app, f"Bearer {TOKEN}")).text.splitlines()
+    assert [line for line in lines if 'route="/c"' in line] == [
+        'latency_seconds_bucket{method="POST",route="/c",status="201",le="0.125"} 0',
+        'latency_seconds_bucket{method="POST",route="/c",status="201",le="1"} 1',
+        'latency_seconds_bucket{method="POST",route="/c",status="201",le="+Inf"} 1',
+        'latency_seconds_sum{method="POST",route="/c",status="201"} 0.5',
+        'latency_seconds_count{method="POST",route="/c",status="201"} 1',
+    ]
 
 
 async def test_http_scrape_sees_saturation_on_another_thread_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
