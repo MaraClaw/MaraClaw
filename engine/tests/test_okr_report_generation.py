@@ -184,7 +184,7 @@ async def test_member_committing_during_model_keeps_target_dirty(
 
     async def model(*_args: object, **_kwargs: object) -> str:
         assert get_connection() is None
-        await reporting.upsert_member_daily_report(TENANT, "user", MEMBER, DAY, "new progress")
+        await reporting.upsert_member_daily_report(TENANT, MemberType.USER, MEMBER, DAY, "new progress")
         return "snapshot content"
 
     monkeypatch.setattr(reporting, "_generate_llm_report_content", model)
@@ -263,7 +263,7 @@ async def test_older_generation_cannot_overwrite_newer_publish(
         with anyio.fail_after(3):
             await entered.wait()
         try:
-            await reporting.upsert_member_daily_report(TENANT, "user", MEMBER, DAY, "new snapshot input")
+            await reporting.upsert_member_daily_report(TENANT, MemberType.USER, MEMBER, DAY, "new snapshot input")
             latest = await generation.generate_company_report(TENANT, "daily", DAY)
         finally:
             release.set()
@@ -303,11 +303,11 @@ async def test_member_watermark_detects_earlier_database_timestamp(
     store: ReportStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    await reporting.upsert_member_daily_report(TENANT, "user", MEMBER, DAY, "before")
+    await reporting.upsert_member_daily_report(TENANT, MemberType.USER, MEMBER, DAY, "before")
     before = store.members[0].updated_at
 
     async def model(*_args: object, **_kwargs: object) -> str:
-        await reporting.upsert_member_daily_report(TENANT, "user", MEMBER, DAY, "after")
+        await reporting.upsert_member_daily_report(TENANT, MemberType.USER, MEMBER, DAY, "after")
         return "before snapshot"
 
     monkeypatch.setattr(reporting, "_generate_llm_report_content", model)
@@ -461,7 +461,7 @@ async def test_successful_probe_closes_the_circuit(monkeypatch: pytest.MonkeyPat
 
 @pytest.mark.parametrize("kind", ["weekly", "monthly"])
 async def test_rollup_stays_dirty_until_missing_intermediate_is_generated(kind: str, store: ReportStore) -> None:
-    await reporting.upsert_member_daily_report(TENANT, "user", MEMBER, DAY, "submitted progress")
+    await reporting.upsert_member_daily_report(TENANT, MemberType.USER, MEMBER, DAY, "submitted progress")
     first = await generation.generate_company_report(TENANT, kind, DAY)
     second = await generation.generate_company_report(TENANT, kind, DAY)
     assert first.needs_refresh is True
