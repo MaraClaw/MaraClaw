@@ -925,6 +925,8 @@ The required worker loop `openclaw_delayed_replies` reads the pinned OpenClaw
 2026.11.1 `agents/main/agent/openclaw-agent.sqlite` below the agent's mounted data
 root. It opens SQLite read-only against the live WAL; it does not copy only the
 main database, use `immutable`, extend the native socket lifetime or invoke a model.
+On a Mac development host OpenClaw 2026.12.18 has a rollback journal instead of a WAL, and a
+read during a commit can fail; the next pass reads again ([OpenClaw updates](openclaw-updates.md)).
 It pages groups of 20 agents, reading up to 100 transcript rows per binding over
 one contained connection per agent. Each sweep has a two-second budget checked
 between agent groups, with a two-second scan interval and per-query read deadline.
