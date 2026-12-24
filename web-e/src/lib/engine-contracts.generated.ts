@@ -959,13 +959,18 @@ export type MCPTestResponse = z.infer<typeof MCPTestResponseSchema>;
 export const MemberAuthUserSchema = z.looseObject({ ["avatar_url"]: z.union([z.string(), z.null()]).optional(), ["created_at"]: z.iso.datetime({ offset: true, local: true }), ["display_name"]: z.string(), ["email"]: z.union([z.string(), z.null()]).optional(), ["email_verified"]: z.boolean().optional(), ["id"]: z.guid(), ["identity_id"]: z.union([z.guid(), z.null()]).optional(), ["is_active"]: z.boolean(), ["is_genesis"]: z.boolean().optional(), ["must_change_password"]: z.boolean().optional(), ["primary_mobile"]: z.union([z.string(), z.null()]).optional(), ["registration_source"]: z.union([z.string(), z.null()]).optional(), ["role"]: z.intersection(z.union([z.literal("org_admin"), z.literal("agent_admin"), z.literal("member")]), z.string()), ["tenant_id"]: z.union([z.guid(), z.null()]).optional(), ["timezone"]: z.union([z.string(), z.null()]).optional(), ["title"]: z.union([z.string(), z.null()]).optional() });
 export type MemberAuthUser = z.infer<typeof MemberAuthUserSchema>;
 
-export const MemberDailyReportOutSchema = z.looseObject({ ["avatar_url"]: z.union([z.string(), z.null()]).optional(), ["content"]: z.string(), ["display_name"]: z.string(), ["group_label"]: z.string(), ["id"]: z.string(), ["member_id"]: z.string(), ["member_type"]: z.string(), ["report_date"]: z.string(), ["status"]: z.string(), ["submitted_at"]: z.union([z.string(), z.null()]).optional(), ["updated_at"]: z.union([z.string(), z.null()]).optional() });
+export const MemberTypeValues = ["user","agent"] as const;
+export const MemberType = { USER: "user", AGENT: "agent" } as const;
+export const MemberTypeSchema = z.intersection(z.union([z.literal("user"), z.literal("agent")]), z.string());
+export type MemberType = z.infer<typeof MemberTypeSchema>;
+
+export const MemberDailyReportOutSchema = z.looseObject({ ["avatar_url"]: z.union([z.string(), z.null()]).optional(), ["content"]: z.string(), ["display_name"]: z.string(), ["group_label"]: z.string(), ["id"]: z.string(), ["member_id"]: z.string(), ["member_type"]: MemberTypeSchema, ["report_date"]: z.string(), ["status"]: z.string(), ["submitted_at"]: z.union([z.string(), z.null()]).optional(), ["updated_at"]: z.union([z.string(), z.null()]).optional() });
 export type MemberDailyReportOut = z.infer<typeof MemberDailyReportOutSchema>;
 
 export const MemberDailyReportPageOutSchema = z.looseObject({ ["items"]: z.array(MemberDailyReportOutSchema), ["next_cursor"]: z.union([z.string().refine(value => [...value].length >= 1), z.null()]) });
 export type MemberDailyReportPageOut = z.infer<typeof MemberDailyReportPageOutSchema>;
 
-export const MemberDailyReportUpsertSchema = z.looseObject({ ["content"]: z.string(), ["member_id"]: z.union([z.string(), z.null()]).optional(), ["member_type"]: z.union([z.string(), z.null()]).optional(), ["report_date"]: z.string(), ["source"]: z.string().optional() });
+export const MemberDailyReportUpsertSchema = z.looseObject({ ["content"]: z.string(), ["member_id"]: z.union([z.guid(), z.null()]).optional(), ["member_type"]: z.union([MemberTypeSchema, z.null()]).optional(), ["report_date"]: z.string(), ["source"]: z.string().optional() });
 export type MemberDailyReportUpsert = z.infer<typeof MemberDailyReportUpsertSchema>;
 
 export const SuggestedOrgSchema = z.looseObject({ ["id"]: z.guid(), ["name"]: z.string(), ["slug"]: z.string() });
