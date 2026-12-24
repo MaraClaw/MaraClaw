@@ -20,11 +20,25 @@ function goalControl(result, status, code) {
   return { version: 1, kind: "goal_control", messageId: request.messageId, result, status, code };
 }
 
-const pause = request.op === "goal_pause";
+// A side question answers with its own line too. `text` is the answer or, on a failure, the gateway's own words for a log.
+function sideAnswer(result, text, code) {
+  return { version: 1, kind: "side_answer", messageId: request.messageId, result, text, code };
+}
 
-// A turn that failed before any socket was opened was not admitted; a pause failed. Both are conclusive.
+const pause = request.op === "goal_pause";
+// `side_question` runs OpenClaw's /btw beside the session's turns. It carries `question` instead of `message`, so an
+// adapter that does not know the operation refuses the request and never runs it as a turn.
+const side = request.op === "side_question";
+
+// Null for a turn, which reports an admission instead.
+function controlFailed(code) {
+  if (pause) return goalControl("failed", null, code);
+  return side ? sideAnswer("failed", "", code) : null;
+}
+
+// A turn that failed before any socket was opened was not admitted; a pause or a side question failed. All are conclusive.
 function refused(code) {
-  return pause ? goalControl("failed", null, code) : notAdmitted(code);
+  return controlFailed(code) ?? notAdmitted(code);
 }
 
 let early = null;
@@ -32,6 +46,9 @@ let token = "";
 // A pause carries no message, timeout or model, so it is validated on its own.
 const invalidPause = request.version !== 1 || typeof request.sessionKey !== "string" || !request.sessionKey ||
   typeof request.note !== "string";
+const invalidSide = request.version !== 1 || typeof request.sessionKey !== "string" || !request.sessionKey ||
+  typeof request.question !== "string" || !request.question ||
+  !Number.isInteger(request.timeoutSeconds) || request.timeoutSeconds <= 0;
 const invalidTurn = (request.version !== 1 && request.version !== 2) || (request.version === 2 && typeof request.stream !== "boolean") || typeof request.sessionKey !== "string" ||
     !request.sessionKey || typeof request.message !== "string" || !request.message ||
     !Number.isInteger(request.timeoutSeconds) || request.timeoutSeconds <= 0 ||
@@ -42,7 +59,7 @@ const invalidTurn = (request.version !== 1 && request.version !== 2) || (request
     (request.goal !== undefined && typeof request.goal !== "boolean") ||
     // The gateway refuses the identity prompt on a goal start, so a caller that sends both is wrong.
     (request.goal === true && request.extraSystemPrompt !== undefined);
-if (pause ? invalidPause : invalidTurn) {
+if (pause ? invalidPause : side ? invalidSide : invalidTurn) {
   process.stderr.write("invalid request\n");
   early = refused("invalid_request");
 } else {
@@ -84,6 +101,10 @@ const totalMs = 950_000;
 const waitSliceMs = 20_000;
 // A pause is one describe and one update, so its whole run is bounded far inside any turn deadline.
 const pauseMs = 30_000;
+// The gateway counts a side question's `timeoutSeconds` from its ack; ours adds the time to connect.
+const sideMs = side ? request.timeoutSeconds * 1000 + 10_000 : 0;
+// 2026.12.17 answers a side question without the agent's instructions and ignores its timeout.
+const sideMinimum = [2026, 12, 18];
 
 const result = early ?? await new Promise((resolve) => {
   let socket;
@@ -113,8 +134,9 @@ const result = early ?? await new Promise((resolve) => {
   let terminalAt = Infinity;
   let abortId = null;
   let abortCode = null;
+  let sideAt = Infinity;
   const totalAt = performance.now() + totalMs - abortWaitMs;
-  const totalTimer = setTimeout(() => fail("total_timeout"), pause ? pauseMs : totalMs - abortWaitMs);
+  const totalTimer = setTimeout(() => fail("total_timeout"), pause ? pauseMs : side ? sideMs : totalMs - abortWaitMs);
 
   function stamp(step) {
     timing[step] = Math.round(performance.now());
@@ -205,7 +227,7 @@ const result = early ?? await new Promise((resolve) => {
     } catch {
       // The outcome is already decided; a failing close must not keep it from being reported.
     }
-    if (pause) {
+    if (pause || side) {
       resolve(outcome);
       return;
     }
@@ -216,8 +238,12 @@ const result = early ?? await new Promise((resolve) => {
   }
 
   function fail(code) {
-    if (pause) {
-      finish(goalControl("failed", null, code));
+    if (side && !aborted && code.endsWith("_timeout") && (phase === "submitted" || phase === "accepted")) {
+      abortRun(code);
+      return;
+    }
+    if (pause || side) {
+      finish(controlFailed(code));
       return;
     }
     const deadlineCode = code === "terminal_timeout" || code === "total_timeout";
@@ -241,9 +267,10 @@ const result = early ?? await new Promise((resolve) => {
     aborted = true;
     abortId = randomUUID();
     abortCode = code;
+    const [method, params] = side ? ["chat.abort", { sessionKey: request.sessionKey, runId: runKey }] :
+      ["sessions.abort", { key: request.sessionKey, runId }];
     try {
-      socket.send(JSON.stringify({ type: "req", id: abortId, method: "sessions.abort",
-        params: { key: request.sessionKey, runId } }));
+      socket.send(JSON.stringify({ type: "req", id: abortId, method, params }));
     } catch {
       fail(code);
       return;
@@ -304,9 +331,9 @@ const result = early ?? await new Promise((resolve) => {
     deadline(20_000, "admission_timeout");
   }
 
-  // A refusal before anything was submitted: a turn was not admitted, a pause failed.
+  // A refusal before anything was submitted: a turn was not admitted, a pause or a side question failed.
   function reject(code) {
-    finish(pause ? goalControl("failed", null, code) : { kind: "not_admitted", admission: "rejected", code });
+    finish(controlFailed(code) ?? { kind: "not_admitted", admission: "rejected", code });
   }
 
   function sendConnect(id) {
@@ -337,7 +364,7 @@ const result = early ?? await new Promise((resolve) => {
   // gateway is restarting and a missing bootId leaves no way to tell, so neither resumes. The own abort ends the run.
   function lost(code, closeCode) {
     if (finished) return;
-    if ((reconcile !== null && !reconcile.original) || phase !== "accepted" || aborted || closeCode === 1012 ||
+    if (side || (reconcile !== null && !reconcile.original) || phase !== "accepted" || aborted || closeCode === 1012 ||
         typeof gateway.bootId !== "string" || gateway.bootId === "") {
       fail(code);
       return;
@@ -486,6 +513,54 @@ const result = early ?? await new Promise((resolve) => {
     }
   }
 
+  function answersSideQuestions(version) {
+    const parts = /^(\d+)\.(\d+)\.(\d+)/.exec(version)?.slice(1).map(Number);
+    const at = parts?.findIndex((part, index) => part !== sideMinimum[index]);
+    return parts !== undefined && (at === -1 || parts[at] > sideMinimum[at]);
+  }
+
+  // The gateway reads directives in the question (`/model`, `/think`) for this operator.admin caller, and they change the
+  // whole session. U+200B in front of a slash that starts a word keeps it text. The control characters the gateway deletes
+  // before it reads directives go first, or a slash behind one would start a word only there.
+  function submitSide() {
+    const question = request.question.replace(/[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
+      .replace(/(^|\s)\//g, "$1\u200b/");
+    sideAt = performance.now();
+    submit("chat.send", { sessionKey: request.sessionKey, message: `/btw ${question}`, idempotencyKey: runKey,
+      timeoutMs: request.timeoutSeconds * 1000 });
+  }
+
+  function sideResponse(frame) {
+    if (aborted) {
+      if (frame.id === abortId) fail(abortCode);
+      return;
+    }
+    if (frame.id !== agentId) return;
+    if (!frame.ok) {
+      finish(sideAnswer("failed", String(frame.error?.message ?? ""), "side_rejected"));
+    } else if (frame.payload?.runId !== runKey || frame.payload.status !== "started") {
+      fail("invalid_side_response");
+    } else {
+      phase = "accepted";
+      clearTimeout(timer);
+    }
+  }
+
+  // The answer is one `chat.side_result` event; the `chat` event that ends the run follows it.
+  function sideEvent(frame) {
+    const body = frame.payload;
+    if (aborted || body?.runId !== runKey) return;
+    if (frame.event === "chat.side_result") {
+      const text = typeof body.text === "string" ? body.text.trim() : "";
+      // The gateway ends a question at `timeoutMs` in the words of any other failure; only the time tells them apart.
+      const expired = performance.now() - sideAt >= request.timeoutSeconds * 1000;
+      if (body.isError === true) finish(sideAnswer("failed", text, expired ? "total_timeout" : "side_failed"));
+      else finish(text ? sideAnswer("answered", text, null) : sideAnswer("failed", "", "side_empty"));
+    } else if (frame.event === "chat" && ["final", "error", "aborted"].includes(body.state)) {
+      finish(sideAnswer("failed", String(body.errorMessage ?? ""), "side_unanswered"));
+    }
+  }
+
   // Only the socket currently in use may end the outcome: a late error or close on a replaced one is ignored.
   function open() {
     const ws = new WebSocket("ws://127.0.0.1:18789");
@@ -533,6 +608,7 @@ const result = early ?? await new Promise((resolve) => {
       return;
     }
     if (frame.type === "event") {
+      if (side) sideEvent(frame);
       noteStart(frame);
       if (streaming && phase === "accepted") onStreamEvent(frame);
       return;
@@ -555,6 +631,11 @@ const result = early ?? await new Promise((resolve) => {
           phase = "describe";
           clearTimeout(timer);
         }
+        return;
+      }
+      if (side) {
+        if (answersSideQuestions(frame.payload.server?.version)) submitSide();
+        else reject("gateway_outdated");
         return;
       }
       if (goal && !(Array.isArray(frame.payload.features?.capabilities) &&
@@ -581,6 +662,10 @@ const result = early ?? await new Promise((resolve) => {
     }
     if (pause) {
       pauseAnswer(frame);
+      return;
+    }
+    if (side) {
+      sideResponse(frame);
       return;
     }
     if (phase === "session" && frame.id === sessionRequestId) {

@@ -36,10 +36,12 @@ if (abortScenario) {
   globalThis.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms === expiry ? 5 : ms === 10000 ? 50 : ms, ...args);
 }
 // The goal total deadline (950 s - 10 s) or the goal_pause deadline (30 s) fires at once.
-const goalExpiry = {goal_total_deadline:940000, goal_pause_timeout:30000}[process.env.SCENARIO];
+// So does a side question's (its 300 s and 10 s to connect), and its 10 s abort window shrinks.
+const goalExpiry = {goal_total_deadline:940000, goal_pause_timeout:30000, side_timeout:310000}[process.env.SCENARIO];
 if (goalExpiry) {
   const realSetTimeout = globalThis.setTimeout;
-  globalThis.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms === goalExpiry ? 5 : ms, ...args);
+  const abortWindow = process.env.SCENARIO === "side_timeout" ? 50 : 10000;
+  globalThis.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms === goalExpiry ? 5 : ms === 10000 ? abortWindow : ms, ...args);
 }
 class FakeSocket {
   constructor(url) {
@@ -58,13 +60,21 @@ class FakeSocket {
     if (trace) process.stderr.write("SENT " + this.index + " " + frame.method + "\\n");
     this.methods = [...(this.methods ?? []), frame.method];
     // A goal script answers from script.goal[method]: {payload} is an ok answer, {error} a refusal, {close} drops the socket
-    // and a method it does not list stays unanswered. Each such frame is logged whole so a test can read what was sent.
+    // and a method it does not list stays unanswered. {before} and {events} are events around the answer and {closeAfter}
+    // drops the socket after them; {elapse} moves the virtual clock (resume.clock) on before the events. Each such frame is
+    // logged whole so a test can read what was sent.
     if (script?.goal && frame.method !== "connect" && frame.method !== "agent.wait") {
       process.stderr.write("FRAME " + JSON.stringify(frame) + "\\n");
       const spec = script.goal[frame.method];
       if (spec?.close) queueMicrotask(() => this.listeners.close(spec.close));
-      else if (spec) queueMicrotask(() => this.emit({type:"res",id:frame.id,ok:spec.error === undefined,
-        ...(spec.error ? {error:spec.error} : {payload:spec.payload})}));
+      else if (spec) queueMicrotask(() => {
+        for (const event of spec.before ?? []) this.emit({type:"event",...event});
+        this.emit({type:"res",id:frame.id,ok:spec.error === undefined,
+          ...(spec.error ? {error:spec.error} : {payload:spec.payload})});
+        if (spec.elapse) globalThis.__skew += spec.elapse;
+        for (const event of spec.events ?? []) this.emit({type:"event",...event});
+        if (spec.closeAfter) this.listeners.close(spec.closeAfter);
+      });
       return;
     }
     if (frame.method === "sessions.create") {
@@ -1102,4 +1112,117 @@ test("an invalid or tokenless goal_pause request fails as a goal_control line wi
   const tokenless = spawnAdapter("goal_pause", base, null, null);
   assert.equal(tokenless.status, 0, tokenless.stderr);
   assert.equal(tokenless.stdout, `${JSON.stringify(control("failed", null, "missing_gateway_token"))}\n`);
+});
+
+const answerLine = (result, text, code) => ({version:1, kind:"side_answer", messageId, result, text, code});
+const sideServer = {bootId:"boot-1", version:"2026.12.18"};
+const sideStarted = {payload:{runId:messageId, status:"started"}};
+const sideResult = (payload) => ({event:"chat.side_result", payload:{kind:"btw", runId:messageId, question:"why?", ...payload}});
+const chatEnd = (state, payload = {}) => ({event:"chat", payload:{runId:messageId, state, ...payload}});
+
+// A side question carries `question`, never `message` or a model, so an adapter that does not know it refuses the request.
+function sideQuestion(answers, { request = {}, scenario = "side_question", server = sideServer } = {}) {
+  return traced(scenario, {op:"side_question", question:"why?", message:undefined, modelRef:undefined, timeoutSeconds:300,
+    ...request}, {server, goal:answers, resume:{clock:true}});
+}
+
+test("side_question sends one /btw message under the message id and prints the answer", () => {
+  const run = sideQuestion({"chat.send":{...sideStarted, events:[sideResult({text:"Because."}), chatEnd("final")]}});
+  assert.deepEqual(run.outcome, answerLine("answered", "Because.", null));
+  assert.deepEqual(Object.keys(run.outcome), ["version", "kind", "messageId", "result", "text", "code"]);
+  assert.equal(run.timing, undefined);
+  assert.deepEqual(run.sentOn(1), ["connect", "chat.send"]);
+  assert.deepEqual(run.frames[0].params, {sessionKey, message:"/btw why?", idempotencyKey:messageId, timeoutMs:300000});
+});
+
+test("side_question hides every slash that starts a word from the gateway's directive parser", () => {
+  const question = "/model x/y or a/b?\n/think high  /status\thttp://x/y /";
+  const run = sideQuestion({"chat.send":{...sideStarted, events:[sideResult({text:"ok"})]}}, {request:{question}});
+  assert.equal(run.frames[0].params.message,
+    "/btw \u200b/model x/y or a/b?\n\u200b/think high  \u200b/status\thttp://x/y \u200b/");
+});
+
+test("side_question drops the control characters the gateway deletes before it reads directives", () => {
+  const question = "\u0001/model x/y\u007f \u0008/think\u001f high\u000b/exec\u000c\t/status\n\u000e/elevated on";
+  const run = sideQuestion({"chat.send":{...sideStarted, events:[sideResult({text:"ok"})]}}, {request:{question}});
+  assert.equal(run.frames[0].params.message,
+    "/btw \u200b/model x/y \u200b/think high/exec\t\u200b/status\n\u200b/elevated on");
+});
+
+test("side_question ignores another run's events and accepts an answer that overtakes its ack", () => {
+  const other = {runId:"other", text:"not mine"};
+  const run = sideQuestion({"chat.send":{...sideStarted, events:[sideResult(other), chatEnd("final", {runId:"other"}),
+    {event:"tick", payload:{}}, sideResult({text:"mine"})]}});
+  assert.deepEqual(run.outcome, answerLine("answered", "mine", null));
+  const early = sideQuestion({"chat.send":{before:[sideResult({text:"early"})], ...sideStarted}});
+  assert.deepEqual(early.outcome, answerLine("answered", "early", null));
+});
+
+test("side_question refuses a gateway older than 2026.12.18 before it sends anything", () => {
+  for (const version of ["2026.12.17", "2026.11.30", "2025.12.31", "dev", "", undefined]) {
+    const run = sideQuestion({}, {server:{bootId:"boot-1", version}});
+    assert.deepEqual(run.outcome, answerLine("failed", "", "gateway_outdated"), String(version));
+    assert.deepEqual(run.sentOn(1), ["connect"], String(version));
+  }
+  for (const version of ["2026.12.18", "2026.12.18-1", "2026.12.19", "2027.1.0"]) {
+    const run = sideQuestion({"chat.send":{...sideStarted, events:[sideResult({text:"ok"})]}}, {server:{bootId:"boot-1", version}});
+    assert.equal(run.outcome.result, "answered", version);
+  }
+});
+
+test("side_question fails with a code on a refusal, an empty or missing answer or a lost socket", () => {
+  for (const [spec, code, text] of [
+    [{error:{code:"INVALID_REQUEST", message:"unknown session"}}, "side_rejected", "unknown session"],
+    [{payload:{runId:messageId, status:"ok"}}, "invalid_side_response", ""],
+    [{payload:{runId:"other", status:"started"}}, "invalid_side_response", ""],
+    [{...sideStarted, events:[sideResult({text:"nothing is saved", isError:true})]}, "side_failed", "nothing is saved"],
+    [{...sideStarted, events:[sideResult({text:"  "})]}, "side_empty", ""],
+    [{...sideStarted, events:[sideResult({})]}, "side_empty", ""],
+    [{...sideStarted, events:[chatEnd("final")]}, "side_unanswered", ""],
+    [{...sideStarted, events:[chatEnd("error", {errorMessage:"no key"})]}, "side_unanswered", "no key"],
+    [{...sideStarted, events:[chatEnd("aborted")]}, "side_unanswered", ""],
+    [{close:{code:1006, reason:""}}, "socket_closed", ""],
+    [{...sideStarted, closeAfter:{code:1012, reason:"restart"}}, "socket_closed", ""],
+  ]) {
+    const run = sideQuestion({"chat.send":spec});
+    assert.deepEqual(run.outcome, answerLine("failed", text, code), JSON.stringify(spec));
+    assert.deepEqual(run.sentOn(1), ["connect", "chat.send"], JSON.stringify(spec));
+    assert.equal(run.sockets, 1);
+  }
+  assert.deepEqual(sideQuestion({}, {scenario:"protocol"}).outcome, answerLine("failed", "", "connect_rejected"));
+});
+
+test("side_question reports the gateway's own timeout, which is worded like any failure, as a timeout", () => {
+  const failed = sideResult({text:"Couldn't answer.", isError:true});
+  for (const [elapse, code] of [[299000, "side_failed"], [300000, "total_timeout"]]) {
+    const run = sideQuestion({"chat.send":{...sideStarted, elapse, events:[failed]}});
+    assert.deepEqual(run.outcome, answerLine("failed", "Couldn't answer.", code), String(elapse));
+  }
+  const late = sideQuestion({"chat.send":{...sideStarted, elapse:300000, events:[sideResult({text:"just in time"})]}});
+  assert.deepEqual(late.outcome, answerLine("answered", "just in time", null));
+});
+
+test("a side_question past its deadline aborts that run only, once, and fails", () => {
+  for (const answers of [
+    {"chat.send":sideStarted, "chat.abort":{payload:{ok:true}, before:[chatEnd("aborted")]}},
+    {"chat.send":sideStarted, "chat.abort":{error:{code:"UNAVAILABLE", message:"gone"}}},
+    {"chat.send":sideStarted},
+  ]) {
+    const run = sideQuestion(answers, {scenario:"side_timeout"});
+    assert.deepEqual(run.outcome, answerLine("failed", "", "total_timeout"));
+    assert.deepEqual(methodsOf(run), ["chat.send", "chat.abort"]);
+    assert.deepEqual(run.frames[1].params, {sessionKey, runId:messageId});
+  }
+});
+
+test("an invalid or tokenless side_question fails as a side_answer line without opening a socket", () => {
+  const base = {op:"side_question", question:"why?", message:undefined, modelRef:undefined, timeoutSeconds:300};
+  for (const invalid of [{sessionKey:""}, {sessionKey:undefined}, {question:""}, {question:5}, {question:undefined},
+    {timeoutSeconds:0}, {timeoutSeconds:1.5}, {timeoutSeconds:undefined}, {version:2}]) {
+    const child = spawnAdapter("side_question", {...base, ...invalid});
+    assert.equal(child.status, 0, `${JSON.stringify(invalid)}: ${child.error ?? ""}${child.stderr}`);
+    assert.equal(child.stdout, `${JSON.stringify(answerLine("failed", "", "invalid_request"))}\n`, JSON.stringify(invalid));
+  }
+  const tokenless = spawnAdapter("side_question", base, null, null);
+  assert.equal(tokenless.stdout, `${JSON.stringify(answerLine("failed", "", "missing_gateway_token"))}\n`);
 });
