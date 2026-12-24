@@ -22,7 +22,6 @@ from app.core.domain.users import UserRole
 from app.core.json_types import (
     JsonObject,
     datetime_from_row,
-    json_as_str_or,
     json_object_from,
     mapping_from_row,
     object_mapping_from,
@@ -36,7 +35,6 @@ from app.core.security import get_current_user
 from app.core.stored_credentials import PreservedCredential
 from app.dao.agent_dao import agent_dao
 from app.dao.channel_config_dao import channel_config_dao
-from app.dao.system_setting_dao import system_setting_dao
 from app.dao.tool_catalog_page import ToolCatalogPosition
 from app.dao.tool_config_dao import lock_agent_config
 from app.dao.tool_dao import agent_tool_dao, tool_dao
@@ -709,9 +707,6 @@ async def get_agent_tools_with_config(
         assigned_tool_ids=[uuid.UUID(tid) for tid in assignments],
     )
 
-    system_keys_cache: dict[str, str] = {}
-    system_settings_tool_map: dict[str, tuple[str, str]] = {}
-
     visible_tools: list[ToolRecord] = []
     for t in all_tools:
         if t.category == "feishu" and not has_feishu:
@@ -735,21 +730,8 @@ async def get_agent_tools_with_config(
         at = assignments.get(tid)
         enabled = at.enabled if at else t.is_default
 
-        raw_global = company_configs[t.id]
-
-        if t.name in system_settings_tool_map and ((api_key := raw_global.get("api_key")) is None or not api_key):
-            ss_key, ss_field = system_settings_tool_map[t.name]
-            if ss_key not in system_keys_cache:
-                try:
-                    value = json_object_from(await system_setting_dao.get_value(ss_key, {}))
-                    system_keys_cache[ss_key] = json_as_str_or(value.get(ss_field))
-                except Exception:
-                    system_keys_cache[ss_key] = ""
-            if system_keys_cache[ss_key]:
-                raw_global["api_key"] = system_keys_cache[ss_key]
-
         raw_agent = _decrypt_sensitive_fields(json_object_from(at.config if at else {}), t.config_schema)
-        masked_global = mask_sensitive_fields(raw_global, t.config_schema)
+        masked_global = mask_sensitive_fields(company_configs[t.id], t.config_schema)
 
         result.append(
             {
