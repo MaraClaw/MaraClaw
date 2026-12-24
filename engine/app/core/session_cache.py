@@ -10,11 +10,12 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Final
+from typing import Final, Literal
 from uuid import UUID
 
 from app.config import get_settings
 from app.core.cache_contracts import (
+    RedisValueRead,
     SessionCacheObservation,
     SessionIdentitySnapshot,
     SessionKeysRead,
@@ -41,6 +42,7 @@ from app.core.redis_cache import (
     read_version,
 )
 from app.core.row_memo import memo_drop, memo_drop_kind, memo_get, memo_set
+from app.core.work_metrics import record_cache_read
 from app.db.session import get_connection
 from app.records.identity import IdentityRecord
 from app.records.user import UserRecord
@@ -212,19 +214,19 @@ def _remember_identity(user_id: UUID, identity_id: UUID | None) -> None:
 
 async def _identity_generation(
     user_id: UUID, identity_id: UUID, hint: UUID | None, hinted_generation: str | None
-) -> str | None:
-    """The live generation of the identity a current snapshot names, or None when it cannot be vouched for.
+) -> RedisValueRead | None:
+    """The live generation of the identity a current snapshot names; its value is None when it cannot be vouched for.
 
-    Without a hint the generation is read now, after the user generation, in a second round trip. A hint that named
-    another identity read the wrong key, so that read is a miss and the hint is corrected for the next one.
+    Without a hint the generation is read now, after the user generation, in a second round trip, and None says Redis
+    gave no answer to it. A hint that named another identity read the wrong key, so that read is a miss and the hint is
+    corrected for the next one.
     """
     if hint is None:
-        read = await read_version(identity_version_key(identity_id))
-        return read.value if read is not None else None
+        return await read_version(identity_version_key(identity_id))
     if hint != identity_id:
         _remember_identity(user_id, identity_id)
-        return None
-    return hinted_generation
+        return RedisValueRead(None)
+    return RedisValueRead(hinted_generation)
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,24 +239,29 @@ class SessionLookup:
 
 async def _validated(
     user_id: UUID, hint: UUID | None, keys: SessionKeysRead, *, discover_identity: bool
-) -> UserRecord | None:
-    """The snapshot as a user when it is current for both generations that gate it, else None."""
+) -> UserRecord | Literal["miss", "bypass"]:
+    """The snapshot as a user when it is current for both generations that gate it, else why it is not.
+
+    ``miss`` when Redis answered without a current entry, ``bypass`` when it gave no answer.
+    """
     if not is_json_object(keys.snapshot):
-        return None
+        return "miss"
     cached = keys.snapshot
     user = _from_snapshot(cached)
     if user is None or user.id != user_id:
-        return None
+        return "miss"
     if user.identity_id != (user.identity.id if user.identity else None):
-        return None
+        return "miss"
     if keys.user_version is None or cached.get("u_ver") != keys.user_version:
-        return None
+        return "miss"
     if user.identity_id is not None:
         if hint is None and not discover_identity:
-            return None  # The SQL probe found no identity; a cached identity cannot stand in for it.
-        identity_version = await _identity_generation(user_id, user.identity_id, hint, keys.identity_version)
-        if identity_version is None or cached.get("i_ver") != identity_version:
-            return None
+            return "miss"  # The SQL probe found no identity; a cached identity cannot stand in for it.
+        generation = await _identity_generation(user_id, user.identity_id, hint, keys.identity_version)
+        if generation is None:
+            return "bypass"
+        if generation.value is None or cached.get("i_ver") != generation.value:
+            return "miss"
     return user
 
 
@@ -270,6 +277,7 @@ async def lookup_cached_user(
     if isinstance(memo, UserRecord):
         return SessionLookup(user=memo)
     if get_connection() is not None or _ttl() <= 0 or has_pending_snapshot_writes():
+        record_cache_read("session", "bypass")
         return SessionLookup()
     hint = _identity_hints.get(user_id)
     if hint is None and find_identity is not None:
@@ -281,13 +289,16 @@ async def lookup_cached_user(
         generation_ttl=None if find_identity is None else _generation_ttl(),
     )
     if keys is None:
+        record_cache_read("session", "bypass")
         return SessionLookup()
-    user = await _validated(user_id, hint, keys, discover_identity=find_identity is None)
-    if user is not None:
-        _remember_identity(user_id, user.identity_id)
-        memo_set(_MEMO_KIND, user_id, user)
+    found = await _validated(user_id, hint, keys, discover_identity=find_identity is None)
+    if isinstance(found, UserRecord):
+        record_cache_read("session", "hit")
+        _remember_identity(user_id, found.identity_id)
+        memo_set(_MEMO_KIND, user_id, found)
         logger.debug("session_cache hit")
-        return SessionLookup(user=user)
+        return SessionLookup(user=found)
+    record_cache_read("session", found)
     ident_ver = "0" if hint is None else keys.identity_version
     if keys.user_version is None or ident_ver is None:
         return SessionLookup()
