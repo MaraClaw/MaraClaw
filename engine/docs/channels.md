@@ -24,7 +24,8 @@ agent expiry and charge the actual sender's conversation quota.
 Receipt reservation, transcript persistence, quota charging, guest enqueue, and the
 originating IM reply intent commit together. A failed transaction leaves the event
 retryable. Distinct native event IDs remain distinct even when text is identical.
-A `/goal` command is the exception: it is consumed, not queued (see [The `/goal` command](#the-goal-command)).
+A `/goal` command and a side question are the exceptions: they are consumed, not queued (see
+[The `/goal` command](#the-goal-command) and [Side questions](#side-questions-btw-and-side)).
 A direct message is transcribed in the linked sender's canonical session
 (`binding.bind_channel_conversation` calls `ensure_canonical_session`) and answered
 through its provider-specific reply session. Unlinked senders are rejected, and the
@@ -380,6 +381,36 @@ repeats an uncertain start, and posts the pause outcome separately under the `:p
   page as a fresh run.
 - A brand-new chat whose first message is a command is titled after the command text,
   `/goal ...`.
+
+## Side questions: `/btw` and `/side`
+
+A member asks the agent something about the chat, while the agent works or when it is idle,
+by typing `/btw <question>` or `/side <question>` (the same command) in the web-e agent chat
+or in a provider chat. One labelled answer follows: `Side question: ` with the question on one
+line (cut at 200 characters), a blank line, then the answer. The agent's own conversation
+keeps neither, so the running turn and later turns do not see them. The mechanism is in
+[Chat side questions](shared-openclaw-runtime.md#chat-side-questions).
+
+- Grammar: `parse_side_question` (`app/services/chat_side_command.py`) is the only parser. The
+  command starts the message under the same rules as `/goal`; a colon may follow the word
+  (`/btw: why?`) and case does not matter. `/btwx` and `please /btw x` are not commands.
+- Surfaces are those of `/goal`. WhatsApp Personal, Zalo Personal, a message with a file and a
+  message typed from web-e into a provider or agent session stay ordinary turns.
+- In a group the answer goes to the group, where everyone can read it.
+- A question is charged like a turn (conversation quota and the agent's daily message). The
+  fixed replies cost nothing: no question after the command, a previous question still open,
+  or nothing in the chat to ask about yet.
+- A member has one open question per agent. A question has 300 seconds, the wait for a free
+  slot included. It is asked once and never repeated by the engine: a timeout, a refusal or
+  an engine restart is answered with a fixed text that says to ask again.
+- The agent must run OpenClaw 2026.12.18 or newer. An older one answers that it needs an
+  update first.
+- web-e shows the question and its answer in the chat history. A provider chat's history has
+  neither, like a `/goal` command, but the database keeps both texts, in
+  `chat_side_questions` and `gateway_messages`, like those of an ordinary provider turn.
+- The answer is text only: a file the agent names in it is not attached.
+- Slack delivers a message that starts with `/` only for a registered slash command, so a
+  member there writes the bot's mention first (`@bot /btw why?`).
 
 ## Personal QR WhatsApp connection recovery
 
