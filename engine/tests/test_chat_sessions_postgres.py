@@ -183,6 +183,8 @@ async def _dataset(seeded: Seeded) -> None:
         peer_agent_id=seeded.agent_id,
     )
     await _session(seeded, minutes=2, created=1, channel="trigger")
+    # An agent that is its own peer matches both sides of the list.
+    await _session(seeded, minutes=2, created=1, channel="agent", peer_agent_id=seeded.agent_id)
 
 
 @pytest.mark.parametrize("scope", ["mine", "all"])
@@ -202,7 +204,7 @@ async def test_live_pages_concatenate_to_todays_list_rows(seeded: Seeded, scope:
         True,
         True,
     )
-    assert {row["id"] for row in paged} == {row["id"] for row in legacy.json()}
+    assert [row["id"] for row in paged] == [row["id"] for row in legacy.json()]
     assert len({row["id"] for row in paged}) == len(paged)
     by_id = {row["id"]: row for row in legacy.json()}
     assert all(row == by_id[str(row["id"])] for row in paged)

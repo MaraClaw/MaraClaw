@@ -270,13 +270,7 @@ class ChatSessionDAO(BaseDAO[ChatSessionRecord]):
 
     async def list_all_for_agent(self, agent_id: UUID) -> Sequence[ChatSessionRecord]:
         async with self.session() as db:
-            rows = await db.fetchall(
-                f"SELECT {self._select_list()} FROM chat_sessions "
-                "WHERE agent_id = %(agent_id)s "
-                "   OR (peer_agent_id = %(agent_id)s AND source_channel = 'agent') "
-                "ORDER BY last_message_at DESC NULLS LAST, created_at DESC",
-                {"agent_id": agent_id},
-            )
+            rows = await db.fetchall(self._own_and_peer(), {"agent_id": agent_id})
             return [ChatSessionRecord.from_row(row) for row in rows]
 
     async def list_page(
