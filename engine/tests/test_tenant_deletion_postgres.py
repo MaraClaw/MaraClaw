@@ -296,6 +296,16 @@ _SLOW_DELETE_TRIGGER = (
 )
 
 
+async def _bulk_delete(deletion_pg: DeletionPostgres, bulk: str) -> None:
+    match bulk:
+        case "tenant":
+            await tenants.delete_tenant(deletion_pg.tenant_id, replace(deletion_pg.actor, role="platform_admin"))
+        case "agent":
+            await agent_dao.delete_with_related(deletion_pg.agent_id)
+        case _:
+            pytest.fail(f"Unknown bulk delete: {bulk}")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bulk", ["tenant", "agent"])
 async def test_bulk_delete_outlasts_statement_limit_and_restores_it_inside_the_request(
@@ -312,13 +322,7 @@ async def test_bulk_delete_outlasts_statement_limit_and_restores_it_inside_the_r
     # When the bulk delete runs inside an outer request transaction.
     async with connection_ctx() as db:
         before = await db.fetchval("SHOW statement_timeout")
-        match bulk:
-            case "tenant":
-                await tenants.delete_tenant(deletion_pg.tenant_id, replace(deletion_pg.actor, role="platform_admin"))
-            case "agent":
-                await agent_dao.delete_with_related(deletion_pg.agent_id)
-            case _:
-                pytest.fail(f"Unknown bulk delete: {bulk}")
+        await _bulk_delete(deletion_pg, bulk)
         after = await db.fetchval("SHOW statement_timeout")
         with pytest.raises(DbError) as cancelled:
             async with db.raw.transaction():
