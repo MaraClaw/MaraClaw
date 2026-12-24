@@ -1,4 +1,5 @@
-from collections.abc import AsyncGenerator
+import json
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -13,7 +14,7 @@ from tests.test_transaction_boundaries import pool
 from tests.transaction_pool_fakes import CountingPool
 
 from app.core.domain.okr import MemberType
-from app.core.json_types import JsonObject
+from app.core.json_types import JsonObject, is_json_object, is_json_value
 from app.dao.okr_collection_delivery_dao import DeliveryFence, DeliveryFenceError
 from app.dao.okr_dao import company_report_dao, member_daily_report_dao
 from app.db.session import get_connection
@@ -636,3 +637,137 @@ async def test_a_collection_without_an_execution_lease_fails_so_it_is_retried(ok
     with pytest.raises(ValueError, match="execution lease"):
         await okr.run_okr_firing(bare, guard=Mock())
     assert okr_run.calls == []
+
+
+async def _daily_source(
+    monkeypatch: pytest.MonkeyPatch, store: ReportStore, reports: dict[str, str], missing: Sequence[str] = ()
+) -> str:
+    """Generate the daily report for this roster and return the source data that reached the model."""
+    roster = {name: uuid4() for name in [*reports, *missing]}
+    members = [reporting.CompanyMember(MemberType.USER, roster[name], name, None, "People") for name in roster]
+    monkeypatch.setattr(reporting, "list_tracked_okr_members", AsyncMock(return_value=members))
+    for name, content in reports.items():
+        await store.member_create(
+            obj_in={
+                "tenant_id": TENANT,
+                "member_type": MemberType.USER,
+                "member_id": roster[name],
+                "report_date": DAY,
+                "content": content,
+            }
+        )
+    monkeypatch.setattr(
+        reporting,
+        "_resolve_report_models",
+        AsyncMock(return_value=reporting.ResolvedReportModels(health_model("primary"), None, None)),
+    )
+    sent: list[object] = []
+
+    async def complete(**kwargs: object) -> dict[str, object]:
+        sent.append(kwargs["messages"])
+        return {"choices": [{"message": {"content": "short answer"}}]}
+
+    monkeypatch.setattr(reporting, "chat_complete", complete)
+    await generation.generate_company_report(TENANT, "daily", DAY)
+
+    [messages] = sent
+    assert is_json_value(messages)
+    assert isinstance(messages, list)
+    user = messages[-1]
+    assert is_json_object(user)
+    content = user["content"]
+    assert isinstance(content, str)
+    return content.split("Source data (JSON):\n", 1)[1]
+
+
+def _quotes(lines: list[str]) -> list[list[str]]:
+    """The ``[author, text]`` pairs of a group's ``Bucket N: author: text | author: text`` lines."""
+    return [quote.split(": ", 1) for line in lines for quote in line.split(": ", 1)[1].split(" | ")]
+
+
+async def test_daily_reports_that_fit_keep_their_full_excerpt(
+    store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given 20 members with long reports
+    long_reports = {f"Member {number:03d}": "x" * 2000 for number in range(20)}
+
+    # When the daily report is generated
+    source = await _daily_source(monkeypatch, store, long_reports)
+
+    # Then each report arrives at the full excerpt length
+    payload = json.loads(source)
+    assert [len(item["content"]) for item in payload["submitted_reports"]] == [1200] * 20
+    # And the data carries no indentation and no second list of the submitters
+    assert source == json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    assert "submitted_members" not in payload
+
+    # Given 300 members whose short reports still fit together
+    short_reports = {f"Writer {number:03d}": "x" * 100 for number in range(300)}
+
+    # When the daily report is generated again
+    payload = json.loads(await _daily_source(monkeypatch, store, short_reports))
+
+    # Then no report is cut
+    assert [item["content"] for item in payload["submitted_reports"]] == ["x" * 100] * 300
+
+
+async def test_daily_reports_are_cut_alike_before_they_are_grouped(
+    store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given 100 long reports, which do not fit at 1,200 or at 600 characters each
+    reports = {f"Member {number:03d}": "x" * 2000 for number in range(100)}
+
+    # When the daily report is generated
+    payload = json.loads(await _daily_source(monkeypatch, store, reports))
+
+    # Then every member still has a single report, all cut to the same 300 characters
+    assert [item["member_name"] for item in payload["submitted_reports"]] == list(reports)
+    assert [len(item["content"]) for item in payload["submitted_reports"]] == [300] * 100
+    assert "submitted_groups" not in payload
+
+
+async def test_a_large_daily_roster_is_grouped_and_names_everyone(
+    store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given 400 long reports and 100 missing members, where one report opens with a blocker and another
+    # mentions one only far past any excerpt
+    reports = {f"Member {number:03d}": "x" * 2000 for number in range(400)}
+    reports["Member 045"] = "blocked " + "x" * 1992
+    reports["Member 065"] = "y" * 1992 + " blocked"
+    absent = [f"Absent {number:03d}" for number in range(100)]
+
+    # When the daily report is generated
+    source = await _daily_source(monkeypatch, store, reports, missing=absent)
+
+    # Then the grouped data stays within the budget and names everyone exactly once
+    assert len(source) <= generation.DAILY_SOURCE_CHAR_BUDGET
+    payload = json.loads(source)
+    groups = payload["submitted_groups"]
+    assert sorted(name for group in groups for name in group["members"]) == list(reports)
+    assert payload["missing_members"] == absent
+    assert payload["note"] == generation.GROUPED_NOTE
+    # And the risks of the blocked member's group quote that report with its author
+    [blocked_group] = [group for group in groups if "Member 045" in group["members"]]
+    [(author, text)] = _quotes(blocked_group["risks"])
+    assert author == "Member 045"
+    assert text.startswith("blocked ")
+    # And every text quoted as a risk shows the word that makes it one
+    risk_texts = [text for group in groups for _, text in _quotes(group["risks"])]
+    assert all(any(word in text.lower() for word in reporting.RISK_KEYWORDS) for text in risk_texts)
+
+
+async def test_a_roster_beyond_the_budget_still_names_everyone(
+    store: ReportStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a budget that no form of 40 long reports can meet
+    monkeypatch.setattr(generation, "DAILY_SOURCE_CHAR_BUDGET", 1_000)
+    reports = {f"Member {number:03d}": "x" * 2000 for number in range(40)}
+
+    # When the daily report is generated
+    source = await _daily_source(monkeypatch, store, reports)
+
+    # Then the shortest form is sent although it is too long, and it still names everyone
+    assert len(source) > 1_000
+    groups = json.loads(source)["submitted_groups"]
+    assert [name for group in groups for name in group["members"]] == list(reports)
+    assert {len(text) for group in groups for _, text in _quotes(group["updates"])} == {100}

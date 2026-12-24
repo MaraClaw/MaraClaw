@@ -1,12 +1,22 @@
+import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from uuid import UUID, uuid4
 
-from app.core.json_types import JsonObject
+from app.core.json_types import JsonObject, JsonValue
 from app.dao.okr_dao import company_report_dao, member_daily_report_dao
 from app.db.session import connection_ctx
 from app.records.okr import CompanyReportRecord
 from app.services import okr_reporting as reporting
+
+DAILY_SOURCE_CHAR_BUDGET = 60_000
+REPORT_CHAR_STEPS = (reporting.LLM_PROMPT_CHAR_LIMIT, 600, 300)
+GROUP_EXCERPT_CHAR_STEPS = (300, 100)
+GROUPED_NOTE = (
+    "Reports are grouped. Each group names everyone who submitted and quotes only some of their updates and risks. "
+    "Do not describe a member without a quote as inactive or missing."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +33,45 @@ class ReportInputs:
     @property
     def dirty(self) -> bool:
         return self.unrepresented or any(flagged for _, _, flagged in self.sources)
+
+
+def _daily_forms(base: JsonObject, submitted: list[reporting.SubmittedDailyItem]) -> Iterator[JsonObject]:
+    for limit in REPORT_CHAR_STEPS:
+        yield {
+            **base,
+            "submitted_reports": [
+                {"member_name": item["display_name"], "content": reporting._truncate_for_prompt(item["content"], limit)}
+                for item in submitted
+            ],
+        }
+    for limit in GROUP_EXCERPT_CHAR_STEPS:
+        excerpts: list[reporting.SubmittedDailyItem] = [
+            {"display_name": item["display_name"], "content": reporting._truncate_for_prompt(item["content"], limit)}
+            for item in submitted
+        ]
+        groups: list[JsonValue] = []
+        for number, bucket in enumerate(reporting._bucket_items(excerpts), start=1):
+            updates, risks = reporting._summarize_member_bucket(bucket, f"Bucket {number}")
+            names: list[JsonValue] = [item["display_name"] for item in bucket]
+            groups.append({"members": names, "updates": [*updates], "risks": [*risks]})
+        yield {**base, "note": GROUPED_NOTE, "submitted_groups": groups}
+
+
+def _daily_payload(
+    header: JsonObject, submitted: list[reporting.SubmittedDailyItem], missing: list[reporting.MissingDailyItem]
+) -> JsonObject:
+    base: JsonObject = {
+        **header,
+        "submitted_count": len(submitted),
+        "missing_count": len(missing),
+        "missing_members": [item["display_name"] for item in missing],
+    }
+    payload = base
+    # If no form fits, the last one is still sent: a dropped name would be reported as a missing person.
+    for payload in _daily_forms(base, submitted):
+        if len(json.dumps(payload, ensure_ascii=False, separators=(",", ":"))) <= DAILY_SOURCE_CHAR_BUDGET:
+            break
+    return payload
 
 
 async def _read_inputs(tenant_id: UUID, report_type: str, start: date, end: date) -> ReportInputs:
@@ -51,14 +100,7 @@ async def _read_inputs(tenant_id: UUID, report_type: str, start: date, end: date
                 submitted.append({"display_name": member.display_name, "content": row.content})
         submitted_count, missing_count = len(submitted), len(missing)
         content = reporting._build_company_daily_content(start, submitted_count, missing, submitted)
-        payload.update(
-            submitted_members=[item["display_name"] for item in submitted],
-            missing_members=[item["display_name"] for item in missing],
-            submitted_reports=[
-                {"member_name": item["display_name"], "content": reporting._truncate_for_prompt(item["content"])}
-                for item in submitted
-            ],
-        )
+        payload = _daily_payload(payload, submitted, missing)
     else:
         reader = (
             company_report_dao.list_dailies_in_range
@@ -105,8 +147,9 @@ async def _read_inputs(tenant_id: UUID, report_type: str, start: date, end: date
                 }
                 for row in reports
             ],
+            submitted_count=submitted_count,
+            missing_count=missing_count,
         )
-    payload.update(submitted_count=submitted_count, missing_count=missing_count)
     return ReportInputs(content, payload, submitted_count, missing_count, members, sources, roster, unrepresented)
 
 
