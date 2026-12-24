@@ -161,11 +161,14 @@ unchanged). A claim refused before any RPC also paces its requested lane on
 `reconnecting`; the input stays pending. The refusals a claim raises pace the lane
 the same way: an active or required upgrade, a pending company-transfer cleanup, an
 expired agent and an agent that may not take new work. The end of an upgrade run, a
-completed transfer cleanup, a renewed expiry (`PATCH /api/agents/{id}`) and every
-published guest, so also a restart after a billing stop, forget the agent's pacing in
-their own process and wake its lanes. An empty, active, not-yet-due, lost,
-missing-lane or cancelled claim leaves pacing untouched. Any terminal or uncertain
-outcome clears it; a restart or another instance starts again at one second.
+completed transfer cleanup, a renewed expiry (`PATCH /api/agents/{id}`), the
+reactivation of the agent's owner, an ownership transfer and every published guest
+forget the agent's pacing in their own process and wake its lanes. A published guest
+covers a restart after a billing stop, and a reactivated company or ordinary member
+too: their agents were stopped with them and need a start. An empty, active,
+not-yet-due, lost, missing-lane or cancelled claim leaves pacing untouched. Any
+terminal or uncertain outcome clears it; a restart or another instance starts again
+at one second.
 An uncertain head blocks its lane until a conclusive completion or one of the exact
 restart shapes above settles it; an engine-side `agent.wait` does not (see the `bootId` paragraph below). Any operator recovery must first establish that no old guest
 execution remains; a detached Gateway run is not proven cancelled by stopping the
